@@ -28,10 +28,8 @@ struct Smoke {
     viewporter: (u32, u32),
     // event observations
     got_ping: bool,
-    ping_serial: u32,
     ponged: bool,
     got_xdg_configure: bool,
-    xdg_serial: u32,
     got_toplevel_configure: bool,
     toplevel_w: i32,
     toplevel_h: i32,
@@ -73,16 +71,19 @@ unsafe extern "C" fn on_global(
     }
 }
 
-unsafe extern "C" fn on_ping(data: wl::P, _wm: wl::P, serial: u32) {
+unsafe extern "C" fn on_ping(data: wl::P, wm: wl::P, serial: u32) {
     let s = &mut *(data as *mut Smoke);
     s.got_ping = true;
-    s.ping_serial = serial;
+    let mut pong = [wl::WlArgument { u: serial }];
+    wl::marshal(wm, 3, std::ptr::null(), 1, 0, pong.as_mut_ptr());
+    s.ponged = true;
 }
 
-unsafe extern "C" fn on_xdg_configure(data: wl::P, _xs: wl::P, serial: u32) {
+unsafe extern "C" fn on_xdg_configure(data: wl::P, xs: wl::P, serial: u32) {
     let s = &mut *(data as *mut Smoke);
     s.got_xdg_configure = true;
-    s.xdg_serial = serial;
+    let mut ack = [wl::WlArgument { u: serial }];
+    wl::marshal(xs, 4, std::ptr::null(), 1, 0, ack.as_mut_ptr());
 }
 
 unsafe extern "C" fn on_toplevel_configure(
@@ -234,7 +235,7 @@ fn main() {
         &reg_listener as *const wl::WlRegistryListener as *const c_void,
         &mut smoke as *mut Smoke as wl::P,
     );
-    wl::roundtrip(display);
+    assert!(wl::roundtrip(display) >= 0, "registry roundtrip failed");
     assert_ne!(smoke.compositor.0, 0, "wl_compositor global missing");
     assert_ne!(smoke.shm.0, 0, "wl_shm global missing");
     assert_ne!(smoke.seat.0, 0, "wl_seat global missing");
@@ -385,6 +386,11 @@ fn main() {
         std::slice::from_raw_parts_mut(mapped as *mut u32, (w * h) as usize)
             .fill(0xFF33_6600);
     }
+    wl::marshal(surface, 6, std::ptr::null(), 1, 0, std::ptr::null_mut());
+    assert!(wl::roundtrip(display) >= 0, "initial commit failed");
+    while !smoke.got_xdg_configure {
+        assert!(wl::dispatch(display) >= 0, "initial configure failed");
+    }
     let mut attach_args = [
         wl::WlArgument { o: buffer },
         wl::WlArgument { i: 0 },
@@ -448,16 +454,7 @@ fn main() {
         let f = wl::flush(display);
         let r = wl::roundtrip(display);
         eprintln!("iter {i}: flush={f} roundtrip={r} error={}", wl::display_error(display));
-        if smoke.got_ping && !smoke.ponged {
-            let mut pong = [wl::WlArgument { u: smoke.ping_serial }];
-            wl::marshal(wm_base, 3, std::ptr::null(), 1, 0, pong.as_mut_ptr());
-            smoke.ponged = true;
-        }
-        if smoke.got_xdg_configure && smoke.xdg_serial != 0 {
-            let mut ack = [wl::WlArgument { u: smoke.xdg_serial }];
-            wl::marshal(xdg_surface, 4, std::ptr::null(), 1, 0, ack.as_mut_ptr());
-            smoke.xdg_serial = 0;
-        }
+        assert!(r >= 0, "presentation roundtrip failed");
         std::thread::sleep(Duration::from_millis(150));
     }
     wl::flush(display);
@@ -514,16 +511,15 @@ fn main() {
     assert!(dpi >= 48_000 && dpi <= 384_000, "dpi out of range: {dpi}");
 
     // Cleanup.
-    wl::destroy_proxy(frac_obj);
-    wl::destroy_proxy(buffer);
-    wl::destroy_proxy(pool);
+    wl::destroy_objects(display, &[
+        (frac_obj, 0), (toplevel, 0), (xdg_surface, 0), (surface, 0),
+        (buffer, 0), (pool, 1),
+    ]);
+    assert!(wl::roundtrip(display) >= 0, "window destruction failed");
     wl::unmap_fd(mapped, size as usize);
     wl::close_fd(fd);
     wl::destroy_proxy(pointer);
     wl::destroy_proxy(keyboard);
-    wl::destroy_proxy(toplevel);
-    wl::destroy_proxy(xdg_surface);
-    wl::destroy_proxy(surface);
     wl::destroy_proxy(viewporter);
     wl::destroy_proxy(frac_mgr);
     wl::destroy_proxy(wm_base);

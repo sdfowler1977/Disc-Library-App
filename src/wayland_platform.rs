@@ -38,6 +38,7 @@ const WM_SIZE: u32 = 5;
 /// surface, and the scale/snap state the resize path needs.
 struct Win {
     hwnd: H,
+    configured: bool,
     closed: bool,
     surface: wl::P,
     xdg_surface: wl::P,
@@ -53,7 +54,7 @@ struct Win {
     pool: wl::P,
     buffers: [wl::P; 2],
     slot_free: [bool; 2],
-    alloc_slot: usize,
+    alloc_width: u32,
     alloc_total: usize,
     /// A DVD preview window keeps permanent min==max size hints; a normal
     /// window only has a minimum, which a resize snap temporarily overrides.
@@ -71,6 +72,7 @@ impl Win {
     fn new(hwnd: H) -> Self {
         Self {
             hwnd,
+            configured: false,
             closed: false,
             surface: null_mut(),
             xdg_surface: null_mut(),
@@ -86,7 +88,7 @@ impl Win {
             pool: null_mut(),
             buffers: [null_mut(), null_mut()],
             slot_free: [false, false],
-            alloc_slot: 0,
+            alloc_width: 0,
             alloc_total: 0,
             fixed: false,
             base_min_w: 0,
@@ -140,6 +142,7 @@ pub(crate) struct WState {
     frac_scale_120: u32,
     session_scale_120: u32,
     shm_format: u32,
+    output: Output,
     screen_w: u32,
     screen_h: u32,
     hidden: bool,
@@ -149,7 +152,24 @@ pub(crate) struct WState {
     text: Option<Msg>,
 }
 
+#[derive(Default)]
+struct Output {
+    bound: bool,
+    mode: (u32, u32),
+    scale: u32,
+    rotated: bool,
+}
+
 impl WState {
+    fn update_bounds(&mut self) {
+        let (w, h) = self.output.mode;
+        let scale = self.output.scale.max(1);
+        let (w, h) = if self.output.rotated { (h, w) } else { (w, h) };
+        // Window geometry is in surface coordinates. apply_scale converts back to pixels.
+        self.screen_w = w / scale;
+        self.screen_h = h / scale;
+    }
+
     fn new() -> Self {
         Self {
             d: null_mut(),
@@ -190,6 +210,7 @@ impl WState {
             frac_scale_120: 0,
             session_scale_120: 120,
             shm_format: wl::WL_SHM_FORMAT_ARGB8888,
+            output: Output::default(),
             screen_w: 0,
             screen_h: 0,
             hidden: false,
@@ -241,7 +262,7 @@ static SEAT_LISTENER: wl::WlSeatListener = wl::WlSeatListener {
 
 static OUTPUT_LISTENER: wl::WlOutputListener = wl::WlOutputListener {
     geometry: Some(on_output_geometry),
-    mode: Some(on_output_ignore_u),
+    mode: Some(on_output_mode),
     done: Some(on_output_ignore),
     scale: Some(on_output_scale),
     name: Some(on_output_ignore_s),
@@ -318,6 +339,9 @@ unsafe extern "C" fn on_global(
     let Some(iface) = wl::interface_for_global(&iface_name) else {
         return;
     };
+    if iface_name == "wl_output" && state(|s| s.output.bound) {
+        return;
+    }
     let v = version.min(wl::interface_version(iface));
     let proxy = wl::bind_global(registry, name, iface, v);
     match iface_name.as_str() {
@@ -339,16 +363,12 @@ unsafe extern "C" fn on_global(
             );
         }
         "wl_output" => {
-            // The first output anchors the screen geometry; later outputs are
-            // left unbound because a single-window app never spans them.
-            let first = state(|s| s.screen_w == 0 && s.screen_h == 0);
-            if first {
-                wl::add_listener(
-                    proxy,
-                    &OUTPUT_LISTENER as *const wl::WlOutputListener as *const c_void,
-                    cell_ptr(),
-                );
-            }
+            state(|s| s.output.bound = true);
+            wl::add_listener(
+                proxy,
+                &OUTPUT_LISTENER as *const wl::WlOutputListener as *const c_void,
+                cell_ptr(),
+            );
         }
         "xdg_wm_base" => {
             state(|s| s.wm_base = proxy);
@@ -367,13 +387,11 @@ unsafe extern "C" fn on_global(
 unsafe extern "C" fn on_global_remove(_data: wl::P, _registry: wl::P, _name: u32) {}
 
 unsafe extern "C" fn on_shm_format(_data: wl::P, _shm: wl::P, format: u32) {
-    // The first announced format wins; every compositor this app targets
-    // announces ARGB8888, which is what a Cairo ARGB32 surface already holds.
-    state(|s| {
-        if s.shm_format == 0 || format == wl::WL_SHM_FORMAT_ARGB8888 {
-            s.shm_format = format;
-        }
-    });
+    // ARGB8888 is mandatory and matches the canvas. Its value (zero)
+    // must not be treated as an unset sentinel when other formats arrive.
+    if format == wl::WL_SHM_FORMAT_ARGB8888 {
+        state(|s| s.shm_format = format);
+    }
 }
 
 unsafe extern "C" fn on_seat_capabilities(_data: wl::P, seat: wl::P, caps: u32) {
@@ -426,37 +444,45 @@ unsafe extern "C" fn on_output_geometry(
     _output: wl::P,
     _x: i32,
     _y: i32,
-    w: i32,
-    h: i32,
+    _width_mm: i32,
+    _height_mm: i32,
     _flags: i32,
     _make: *const std::ffi::c_char,
     _model: *const std::ffi::c_char,
-    _transform: i32,
+    transform: i32,
 ) {
-    if w > 0 && h > 0 {
-        state(|s| {
-            s.screen_w = w as u32;
-            s.screen_h = h as u32;
-        });
-    }
+    state(|s| {
+        s.output.rotated = matches!(transform, 1 | 3 | 5 | 7);
+        s.update_bounds();
+    });
 }
 
 unsafe extern "C" fn on_output_scale(_data: wl::P, _output: wl::P, scale: i32) {
     if scale > 0 {
-        state(|s| s.out_scale_120 = (scale as u32) * 120);
+        state(|s| {
+            s.output.scale = scale as u32;
+            s.out_scale_120 = s.output.scale.saturating_mul(120);
+            s.update_bounds();
+        });
     }
 }
 
 unsafe extern "C" fn on_output_ignore(_data: wl::P, _output: wl::P) {}
 
-unsafe extern "C" fn on_output_ignore_u(
+unsafe extern "C" fn on_output_mode(
     _data: wl::P,
     _output: wl::P,
-    _flags: u32,
-    _w: i32,
-    _h: i32,
+    flags: u32,
+    w: i32,
+    h: i32,
     _refresh: i32,
 ) {
+    if flags & wl::WL_OUTPUT_MODE_CURRENT != 0 && w > 0 && h > 0 {
+        state(|s| {
+            s.output.mode = (w as u32, h as u32);
+            s.update_bounds();
+        });
+    }
 }
 
 unsafe extern "C" fn on_output_ignore_s(
@@ -497,8 +523,13 @@ unsafe extern "C" fn on_keymap(
             wl::safe_xkb_state_unref(s.xst);
             s.xst = null_mut();
         }
-        s.xkm = wl::safe_xkb_keymap_new_from_buffer(s.xctx, &buf);
-        s.xst = wl::safe_xkb_state_new(s.xkm);
+        if !s.xctx.is_null() && !buf.is_empty() && buf.len() == size as usize {
+            let text = buf.strip_suffix(&[0]).unwrap_or(&buf);
+            s.xkm = wl::safe_xkb_keymap_new_from_buffer(s.xctx, text);
+            if !s.xkm.is_null() {
+                s.xst = wl::safe_xkb_state_new(s.xkm);
+            }
+        }
     });
 }
 
@@ -532,6 +563,10 @@ unsafe extern "C" fn on_keyboard_leave(_data: wl::P, _keyboard: wl::P, _serial: 
     });
 }
 
+fn xkb_keycode(evdev: u32) -> Option<u32> {
+    evdev.checked_add(8)
+}
+
 unsafe extern "C" fn on_key(
     _data: wl::P,
     _keyboard: wl::P,
@@ -540,6 +575,7 @@ unsafe extern "C" fn on_key(
     key: u32,
     state_code: u32,
 ) {
+    let Some(key) = xkb_keycode(key) else { return };
     let pressed = state_code == wl::WL_KEYBOARD_KEY_STATE_PRESSED;
     state(|s| {
         if s.xst.is_null() {
@@ -567,7 +603,7 @@ unsafe extern "C" fn on_key(
                 buf.as_mut_ptr() as *mut std::ffi::c_char,
                 8,
             );
-            if n > 0 && (buf[0] >= 32 || buf[0] == 8) {
+            if n > 0 && (n as usize) < buf.len() && (buf[0] >= 32 || buf[0] == 8) {
                 let ch = std::str::from_utf8(&buf[..n as usize])
                     .ok()
                     .and_then(|v| v.chars().next())
@@ -758,7 +794,9 @@ unsafe extern "C" fn on_surface_preferred_buffer_scale(
         let ctx = scale_ctx(s);
         for w in s.wins.iter_mut() {
             if w.surface == surface {
-                apply_scale(w, ctx);
+                if w.configured {
+                    alloc_buffers(w, ctx);
+                }
             }
         }
     });
@@ -777,6 +815,11 @@ unsafe extern "C" fn on_xdg_configure(_data: wl::P, xdg_surface: wl::P, serial: 
     // xdg_surface proxy directly, so the ack targets it.
     let mut args = [wl::WlArgument { u: serial }];
     wl::marshal(xdg_surface, 4, null_mut(), 1, 0, args.as_mut_ptr());
+    state(|s| {
+        if let Some(win) = s.wins.iter_mut().find(|w| w.xdg_surface == xdg_surface) {
+            win.configured = true;
+        }
+    });
 }
 
 unsafe extern "C" fn on_xdg_toplevel_configure(
@@ -795,7 +838,7 @@ unsafe extern "C" fn on_xdg_toplevel_configure(
         if changed {
             win.surf_w = w as u32;
             win.surf_h = h as u32;
-            alloc_buffers(win, ctx);
+            if win.configured { alloc_buffers(win, ctx); }
             release_snap(win);
             s.pending.push_back(Msg {
                 hwnd: win.hwnd,
@@ -843,7 +886,9 @@ unsafe extern "C" fn on_fractional_preferred_scale(_data: wl::P, frac_obj: wl::P
         for w in s.wins.iter_mut() {
             if w.frac_obj == frac_obj {
                 w.preferred_scale_120 = scale;
-                apply_scale(w, ctx);
+                if w.configured {
+                    alloc_buffers(w, ctx);
+                }
             }
         }
     });
@@ -858,6 +903,7 @@ unsafe extern "C" fn on_fractional_preferred_scale(_data: wl::P, frac_obj: wl::P
 /// copy without borrowing `WState` twice.
 #[derive(Clone, Copy)]
 struct ScaleCtx {
+    display: wl::P,
     frac_scale_120: u32,
     out_scale_120: u32,
     session_scale_120: u32,
@@ -868,6 +914,7 @@ struct ScaleCtx {
 
 fn scale_ctx(s: &WState) -> ScaleCtx {
     ScaleCtx {
+        display: s.d,
         frac_scale_120: s.frac_scale_120,
         out_scale_120: s.out_scale_120,
         session_scale_120: s.session_scale_120,
@@ -927,6 +974,11 @@ fn apply_scale(w: &mut Win, ctx: ScaleCtx) {
     let f = s120 as f32 / 120.0;
     let bw = ((w.surf_w as f32) * f).round().max(1.0) as u32;
     let bh = ((w.surf_h as f32) * f).round().max(1.0) as u32;
+    if wl::proxy_version(w.surface) < 3 {
+        w.buf_w = w.surf_w;
+        w.buf_h = w.surf_h;
+        return;
+    }
     if s120 % 120 == 0 {
         let k = (s120 / 120).max(1) as i32;
         // wl_surface.set_buffer_scale (opcode 8) takes one int32.
@@ -965,32 +1017,24 @@ fn alloc_buffers(w: &mut Win, ctx: ScaleCtx) {
     if bw == 0 || bh == 0 {
         return;
     }
-    let stride = bw * 4;
-    let slot = bw * bh * 4;
-    let total = slot * 2;
-    if w.fd >= 0 && !w.buffers[0].is_null() && w.alloc_slot == slot {
-        w.slot_free = [true, true];
+    let total = bw.checked_mul(bh).and_then(|n| n.checked_mul(8))
+        .filter(|&n| i32::try_from(n).is_ok());
+    if w.fd >= 0 && total == Some(w.alloc_total) && w.alloc_width == w.buf_w {
         return;
     }
-    for b in w.buffers.iter() {
-        if !b.is_null() {
-            wl::destroy_proxy(*b);
-        }
-    }
-    if !w.pool.is_null() {
-        wl::destroy_proxy(w.pool);
-    }
-    if !w.map.is_null() {
-        wl::unmap_fd(w.map, w.alloc_total);
-    }
-    if w.fd >= 0 {
-        wl::close_fd(w.fd);
-    }
+    release_buffers(ctx.display, w);
+    // wl_shm.create_pool encodes its size as a signed 32-bit integer.
+    let Some(total) = total else { return };
+    let stride = bw * 4;
+    let slot = total / 2;
     let fd = wl::memfd("disc-canvas");
     if fd < 0 {
         return;
     }
-    wl::set_fd_size(fd, total as i64);
+    if wl::set_fd_size(fd, total as i64) != 0 {
+        wl::close_fd(fd);
+        return;
+    }
     let map = wl::map_fd(fd, total);
     if map.is_null() {
         wl::close_fd(fd);
@@ -1029,13 +1073,7 @@ fn alloc_buffers(w: &mut Win, ctx: ScaleCtx) {
     ];
     let buf1 = wl::marshal(pool, 0, buf_iface, 1, 0, b1.as_mut_ptr());
     if buf0.is_null() || buf1.is_null() {
-        if !buf0.is_null() {
-            wl::destroy_proxy(buf0);
-        }
-        if !buf1.is_null() {
-            wl::destroy_proxy(buf1);
-        }
-        wl::destroy_proxy(pool);
+        wl::destroy_objects(ctx.display, &[(buf0, 0), (buf1, 0), (pool, 1)]);
         wl::unmap_fd(map, total);
         wl::close_fd(fd);
         return;
@@ -1056,32 +1094,13 @@ fn alloc_buffers(w: &mut Win, ctx: ScaleCtx) {
     w.pool = pool;
     w.buffers = [buf0, buf1];
     w.slot_free = [true, true];
-    w.alloc_slot = slot;
+    w.alloc_width = w.buf_w;
 }
 
-fn destroy_win_assets(_s: &mut WState, w: &Win) {
-    for b in w.buffers.iter() {
-        if !b.is_null() {
-            wl::destroy_proxy(*b);
-        }
-    }
+fn release_buffers(display: wl::P, w: &mut Win) {
     if !w.pool.is_null() {
-        wl::destroy_proxy(w.pool);
-    }
-    if !w.viewport_obj.is_null() {
-        wl::destroy_proxy(w.viewport_obj);
-    }
-    if !w.frac_obj.is_null() {
-        wl::destroy_proxy(w.frac_obj);
-    }
-    if !w.toplevel.is_null() {
-        wl::destroy_proxy(w.toplevel);
-    }
-    if !w.xdg_surface.is_null() {
-        wl::destroy_proxy(w.xdg_surface);
-    }
-    if !w.surface.is_null() {
-        wl::destroy_proxy(w.surface);
+        // wl_shm_pool.destroy is opcode 1, wl_buffer.destroy is opcode 0.
+        wl::destroy_objects(display, &[(w.buffers[0], 0), (w.buffers[1], 0), (w.pool, 1)]);
     }
     if !w.map.is_null() {
         wl::unmap_fd(w.map, w.alloc_total);
@@ -1089,6 +1108,22 @@ fn destroy_win_assets(_s: &mut WState, w: &Win) {
     if w.fd >= 0 {
         wl::close_fd(w.fd);
     }
+    w.buffers = [null_mut(); 2];
+    w.pool = null_mut();
+    w.map = null_mut();
+    w.fd = -1;
+    w.alloc_total = 0;
+}
+
+fn destroy_win_assets(s: &mut WState, w: &mut Win) {
+    wl::destroy_objects(s.d, &[
+        (w.viewport_obj, 0),
+        (w.frac_obj, 0),
+        (w.toplevel, 0),
+        (w.xdg_surface, 0),
+        (w.surface, 0),
+    ]);
+    release_buffers(s.d, w);
 }
 
 /// Pack a buffer-pixel coordinate pair the way the X11 backend packs root
@@ -1295,7 +1330,10 @@ fn ensure_cursor_assets(s: &mut WState) {
     if fd < 0 {
         return;
     }
-    wl::set_fd_size(fd, total as i64);
+    if wl::set_fd_size(fd, total as i64) != 0 {
+        wl::close_fd(fd);
+        return;
+    }
     let map = wl::map_fd(fd, total);
     if map.is_null() {
         wl::close_fd(fd);
@@ -1319,7 +1357,7 @@ fn ensure_cursor_assets(s: &mut WState) {
     }
     let buf_iface = wl::core_interface("buffer").unwrap();
     let surf_iface = wl::core_interface("surface").unwrap();
-    let surf_ver = wl::interface_version(surf_iface);
+    let surf_ver = wl::proxy_version(s.compositor) as u32;
     let mut ba = [
         wl::WlArgument { n: 0 },
         wl::WlArgument { i: 0 },
@@ -1347,19 +1385,9 @@ fn ensure_cursor_assets(s: &mut WState) {
     let mut sb = [wl::WlArgument { n: 0 }];
     let hand_surf = wl::marshal(s.compositor, 0, surf_iface, surf_ver, 0, sb.as_mut_ptr());
     if arrow_surf.is_null() || hand_surf.is_null() || arrow_buf.is_null() || hand_buf.is_null() {
-        if !arrow_surf.is_null() {
-            wl::destroy_proxy(arrow_surf);
-        }
-        if !hand_surf.is_null() {
-            wl::destroy_proxy(hand_surf);
-        }
-        if !arrow_buf.is_null() {
-            wl::destroy_proxy(arrow_buf);
-        }
-        if !hand_buf.is_null() {
-            wl::destroy_proxy(hand_buf);
-        }
-        wl::destroy_proxy(pool);
+        wl::destroy_objects(s.d, &[
+            (arrow_surf, 0), (hand_surf, 0), (arrow_buf, 0), (hand_buf, 0), (pool, 1),
+        ]);
         wl::unmap_fd(map, total);
         wl::close_fd(fd);
         return;
@@ -1416,7 +1444,7 @@ fn apply_cursor(s: &mut WState) {
 }
 
 /// Connect to the compositor and bind every global this backend uses, then
-/// synchronize once so the globals and the first output geometry are live.
+/// synchronize both the globals and events from their bindings.
 fn ensure_connected() -> Result<(), String> {
     let have = state(|s| !s.d.is_null());
     if have {
@@ -1436,17 +1464,17 @@ fn ensure_connected() -> Result<(), String> {
         &REGISTRY_LISTENER as *const wl::WlRegistryListener as *const c_void,
         cell_ptr(),
     );
-    // The roundtrip dispatches every registry global and the first output's
-    // geometry; it runs with no outer state borrow so listeners can re-borrow.
-    wl::roundtrip(d);
+    // Output bindings are sent by the registry callbacks during the first sync.
+    if wl::roundtrip(d) < 0 || wl::roundtrip(d) < 0 {
+        state(|s| *s = WState::new());
+        wl::disconnect(d);
+        return Err("Wayland registry synchronization failed.".into());
+    }
     let ok = state(|s| {
         !s.compositor.is_null() && !s.shm.is_null() && !s.wm_base.is_null()
     });
     if !ok {
-        state(|s| {
-            s.d = null_mut();
-            s.registry = null_mut();
-        });
+        state(|s| *s = WState::new());
         wl::disconnect(d);
         return Err(
             "The Wayland compositor lacks wl_compositor, wl_shm, or xdg_wm_base.".into()
@@ -1466,15 +1494,18 @@ fn pump() {
             return;
         }
         wl::flush(d);
-        if wl::prepare_read(d) != 1 {
+        // A zero return claims the read side. Pair it with read or cancel
+        // before any later roundtrip, even when no events are ready.
+        if wl::prepare_read(d) != 0 {
             wl::dispatch_pending(d);
             return;
         }
         let fd = wl::display_fd(d);
         let readable = if fd >= 0 { wl::poll_fd(fd, 0) } else { 0 };
         if readable > 0 {
-            wl::read_events(d);
-            wl::dispatch_pending(d);
+            if wl::read_events(d) < 0 || wl::dispatch_pending(d) < 0 {
+                return;
+            }
         } else {
             wl::cancel_read(d);
             return;
@@ -1591,7 +1622,7 @@ pub(crate) fn create(
         // receiver: the surface proxy later indexes wl_surface's request
         // table by opcode unbounded, so wl_compositor here would overrun it.
         let surf_iface = wl::core_interface("surface").unwrap();
-        let surf_ver = wl::interface_version(surf_iface);
+        let surf_ver = wl::proxy_version(s.compositor) as u32;
         let mut sargs = [wl::WlArgument { n: 0 }];
         let surface =
             wl::marshal(s.compositor, 0, surf_iface, surf_ver, 0, sargs.as_mut_ptr());
@@ -1600,8 +1631,7 @@ pub(crate) fn create(
             &SURFACE_LISTENER as *const wl::WlSurfaceListener as *const c_void,
             cell_ptr(),
         );
-        let wm_iface = wl::xdg_wm_base_interface();
-        let wm_ver = wl::interface_version(wm_iface);
+        let wm_ver = wl::proxy_version(s.wm_base) as u32;
         let mut gargs = [wl::WlArgument { n: 0 }, wl::WlArgument { o: surface }];
         let xdg_surface = wl::marshal(s.wm_base, 2, wl::xdg_surface_interface(), wm_ver, 0, gargs.as_mut_ptr());
         wl::add_listener(
@@ -1609,7 +1639,7 @@ pub(crate) fn create(
             &XDG_SURFACE_LISTENER as *const wl::WlXdgSurfaceListener as *const c_void,
             cell_ptr(),
         );
-        let tl_ver = wl::interface_version(wl::xdg_toplevel_interface());
+        let tl_ver = wm_ver;
         let mut targs = [wl::WlArgument { n: 0 }];
         let toplevel = wl::marshal(xdg_surface, 1, wl::xdg_toplevel_interface(), tl_ver, 0, targs.as_mut_ptr());
         wl::add_listener(
@@ -1673,44 +1703,58 @@ pub(crate) fn create(
                 win.frac_obj = frac;
             }
         }
-        alloc_buffers(&mut win, scale_ctx(s));
-        if !hidden && !win.buffers[0].is_null() {
-            let mut at = [
-                wl::WlArgument { o: win.buffers[0] },
-                wl::WlArgument { i: 0 },
-                wl::WlArgument { i: 0 },
-            ];
-            wl::marshal(surface, 1, null_mut(), 1, 0, at.as_mut_ptr());
-            let mut dmg = [
-                wl::WlArgument { i: 0 },
-                wl::WlArgument { i: 0 },
-                wl::WlArgument { i: win.buf_w as i32 },
-                wl::WlArgument { i: win.buf_h as i32 },
-            ];
-            wl::marshal(surface, 9, null_mut(), 1, 0, dmg.as_mut_ptr());
-            wl::marshal(surface, 6, null_mut(), 1, 0, null_mut());
-        }
-        s.focused = true;
-        s.focused_hwnd = hwnd;
-        s.hidden = hidden;
         s.wins.push(win);
+        // xdg-shell requires an empty commit before the initial configure.
+        wl::marshal(surface, 6, null_mut(), 1, 0, null_mut());
         hwnd
     });
     let d = state(|s| s.d);
-    if !d.is_null() {
-        // Synchronize so the compositor's initial configure (and any
-        // preferred-scale announcement) is processed before the caller draws.
-        wl::roundtrip(d);
-        wl::flush(d);
+    let result = (|| {
+        if wl::roundtrip(d) < 0 {
+            return Err("Wayland initial roundtrip failed.");
+        }
+        // A sync callback can precede a compositor's deferred configure.
+        loop {
+            match state(|s| s.wins.iter().find(|w| w.hwnd == hwnd && !w.closed).map(|w| w.configured)) {
+                Some(true) => break,
+                Some(false) if wl::dispatch(d) >= 0 => continue,
+                _ => return Err("Wayland window closed before configure."),
+            }
+        }
+        state(|s| {
+            let ctx = scale_ctx(s);
+            let win = s.wins.iter_mut().find(|w| w.hwnd == hwnd).unwrap();
+            alloc_buffers(win, ctx);
+            if win.buffers[0].is_null() {
+                return Err("Wayland buffer allocation failed.");
+            }
+            if !hidden {
+                present(win, 0);
+            }
+            Ok(())
+        })?;
+        if wl::roundtrip(d) < 0 {
+            return Err("Wayland initial presentation failed.");
+        }
+        Ok(())
+    })();
+    if let Err(error) = result {
+        destroy_window(hwnd);
+        return Err(error.into());
     }
+    state(|s| {
+        s.focused = true;
+        s.focused_hwnd = hwnd;
+        s.hidden = hidden;
+    });
     Ok((hwnd, scale))
 }
 
 pub(crate) fn destroy_window(hwnd: H) {
     state(|s| {
         if let Some(pos) = s.wins.iter().position(|w| w.hwnd == hwnd) {
-            let w = s.wins.remove(pos);
-            destroy_win_assets(s, &w);
+            let mut w = s.wins.remove(pos);
+            destroy_win_assets(s, &mut w);
             if s.focused_hwnd == hwnd {
                 s.focused = false;
                 s.focused_hwnd = 0;
@@ -1840,19 +1884,36 @@ pub(crate) fn window_is_focused(win: H) -> bool {
     })
 }
 
-/// Wayland has no OS-level global hotkey grab without the (rarely deployed)
-/// xdg global-shortcuts protocol, so hotkeys fire only while the window holds
-/// keyboard focus. The stroke count is still reported so the hotkey engine and
-/// the settings UI behave exactly as on X11.
+/// Core Wayland delivers focused input only. No global grabs were installed.
 pub(crate) fn sync_global_hotkeys(
     _win: H,
-    strokes: &[disc_library::hotkey_macros::KeyStroke],
-    enabled: bool,
+    _strokes: &[disc_library::hotkey_macros::KeyStroke],
+    _enabled: bool,
 ) -> usize {
-    if !enabled {
-        return 0;
-    }
-    strokes.iter().filter(|s| !s.key().is_empty()).count()
+    0
+}
+
+fn present(win: &mut Win, slot: usize) {
+    if !win.configured { return; }
+    win.slot_free[slot] = false;
+    // wl_surface.attach (opcode 1) takes buffer, x, y.
+    let mut at = [
+        wl::WlArgument { o: win.buffers[slot] },
+        wl::WlArgument { i: 0 },
+        wl::WlArgument { i: 0 },
+    ];
+    wl::marshal(win.surface, 1, null_mut(), 1, 0, at.as_mut_ptr());
+    // wl_surface.damage_buffer (opcode 9) takes x, y, width, height.
+    let mut dmg = [
+        wl::WlArgument { i: 0 },
+        wl::WlArgument { i: 0 },
+        wl::WlArgument { i: win.buf_w as i32 },
+        wl::WlArgument { i: win.buf_h as i32 },
+    ];
+    let damage = if wl::proxy_version(win.surface) >= 4 { 9 } else { 2 };
+    wl::marshal(win.surface, damage, null_mut(), 1, 0, dmg.as_mut_ptr());
+    // wl_surface.commit (opcode 6) takes no arguments.
+    wl::marshal(win.surface, 6, null_mut(), 1, 0, null_mut());
 }
 
 /// Copy packed ARGB8888 canvas pixels into the next free shm slot and present
@@ -1881,24 +1942,7 @@ pub(crate) fn show_pixels(w: H, buf: &[u32], cw: i32, ch: i32) {
         // blit_canvas_to_shm bounds the copy by the smaller of the two
         // rectangles, so a partial canvas never smears stale pixels.
         wl::blit_canvas_to_shm(region, win.buf_w as i32, win.buf_h as i32, buf, cw, ch);
-        win.slot_free[slot] = false;
-        // wl_surface.attach (opcode 1) takes buffer, x, y.
-        let mut at = [
-            wl::WlArgument { o: win.buffers[slot] },
-            wl::WlArgument { i: 0 },
-            wl::WlArgument { i: 0 },
-        ];
-        wl::marshal(win.surface, 1, null_mut(), 1, 0, at.as_mut_ptr());
-        // wl_surface.damage_buffer (opcode 9) takes x, y, width, height.
-        let mut dmg = [
-            wl::WlArgument { i: 0 },
-            wl::WlArgument { i: 0 },
-            wl::WlArgument { i: win.buf_w as i32 },
-            wl::WlArgument { i: win.buf_h as i32 },
-        ];
-        wl::marshal(win.surface, 9, null_mut(), 1, 0, dmg.as_mut_ptr());
-        // wl_surface.commit (opcode 6) takes no arguments.
-        wl::marshal(win.surface, 6, null_mut(), 1, 0, null_mut());
+        present(win, slot);
         s.d
     });
     if !d.is_null() {
@@ -1977,4 +2021,130 @@ pub(crate) fn test_global_hotkey(
             lp: (wmods | ((wp & 0xffff) << 16)) as isize,
         })
     })
+}
+
+#[cfg(test)]
+mod wayland_tests {
+    use super::*;
+
+    #[test]
+    fn evdev_keys_use_xkb_positions() {
+        assert_eq!(xkb_keycode(30), Some(38)); // A
+        assert_eq!(xkb_keycode(28), Some(36)); // Return
+        assert_eq!(xkb_keycode(42), Some(50)); // Left Shift
+        assert_eq!(xkb_keycode(u32::MAX), None);
+    }
+
+    #[test]
+    fn evdev_a_generates_text_and_matching_key_up() {
+        let keymap = br#"xkb_keymap {
+            xkb_keycodes { minimum = 8; maximum = 255; <AC01> = 38; };
+            xkb_types { type "ONE_LEVEL" { modifiers = None; map[None] = Level1; }; };
+            xkb_compatibility {};
+            xkb_symbols { key <AC01> { [ a ] }; };
+        };"#;
+        state(|s| {
+            s.xctx = wl::safe_xkb_context_new(0);
+            assert!(!s.xctx.is_null());
+            s.xkm = wl::safe_xkb_keymap_new_from_buffer(s.xctx, keymap);
+            assert!(!s.xkm.is_null());
+            s.xst = wl::safe_xkb_state_new(s.xkm);
+            assert!(!s.xst.is_null());
+        });
+        // SAFETY: the callback ignores both pointers and uses the live state above.
+        unsafe {
+            on_key(null_mut(), null_mut(), 0, 0, 30, 1);
+            on_key(null_mut(), null_mut(), 0, 0, 30, 0);
+        }
+        state(|s| {
+            wl::safe_xkb_state_unref(s.xst);
+            wl::safe_xkb_keymap_unref(s.xkm);
+            wl::safe_xkb_context_unref(s.xctx);
+            let old = std::mem::replace(s, WState::new());
+            assert_eq!(old.text.unwrap().wp, 'a' as usize);
+            assert_eq!(old.pending.len(), 2);
+            assert_eq!(old.pending[0].wp, 'A' as usize);
+            assert_eq!(old.pending[1].wp, old.pending[0].wp);
+            assert_eq!(old.pending[1].id, 0x101);
+        });
+    }
+
+    #[test]
+    fn current_mode_sets_bounds_independently_of_geometry_and_event_order() {
+        let p = null_mut();
+        // SAFETY: these callbacks only use scalar arguments and thread-local state.
+        unsafe {
+            on_output_scale(p, p, 2);
+            on_output_mode(p, p, 3, 3840, 2160, 60000);
+            on_output_geometry(p, p, 0, 0, 600, 340, 0, p.cast(), p.cast(), 0);
+            on_output_mode(p, p, 2, 800, 600, 60000);
+            assert_eq!(state(|s| (s.screen_w, s.screen_h)), (1920, 1080));
+            on_output_geometry(p, p, 0, 0, 0, 0, 0, p.cast(), p.cast(), 1);
+            on_output_scale(p, p, 1);
+            assert_eq!(state(|s| (s.screen_w, s.screen_h)), (2160, 3840));
+        }
+    }
+
+    #[test]
+    fn no_background_grabs_are_claimed() {
+        let strokes = [disc_library::hotkey_macros::KeyStroke::new(&[], "f5")];
+        assert_eq!(sync_global_hotkeys(1, &strokes, true), 0);
+        assert_eq!(sync_global_hotkeys(1, &strokes, false), 0);
+    }
+
+    #[test]
+    fn unconfigured_window_cannot_present() {
+        let mut win = Win::new(1);
+        win.slot_free = [true; 2];
+        present(&mut win, 0);
+        assert!(win.slot_free[0]);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland compositor with xdg-shell"]
+    fn compositor_window_lifecycle() {
+        if std::env::var_os("DISC_WINDOW_TRACE").is_some() {
+            for _ in 0..2 {
+                let (hwnd, _) = create("Window lifecycle", false, false, None).unwrap();
+                let d = state(|s| {
+                    let win = s.wins.iter().find(|w| w.hwnd == hwnd).unwrap();
+                    assert!(win.configured && !win.buffers[0].is_null());
+                    s.d
+                });
+                pump();
+                destroy_window(hwnd);
+                assert!(wl::roundtrip(d) >= 0);
+                assert_eq!(wl::display_error(d), 0);
+            }
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--nocapture", "wayland_tests::compositor_window_lifecycle"])
+            .env("DISC_WINDOW_TRACE", "1")
+            .env("WAYLAND_DEBUG", "client")
+            .output().unwrap();
+        let trace = String::from_utf8_lossy(&output.stderr);
+        eprintln!("{trace}");
+        assert!(output.status.success());
+        let mut lines = trace.lines();
+        for _ in 0..2 {
+            for (interface, request) in [
+                ("xdg_wm_base", "get_xdg_surface"),
+                ("wl_surface", "commit"),
+                ("xdg_surface", "configure"),
+                ("xdg_surface", "ack_configure"),
+                ("wl_surface", "attach"),
+                ("wl_surface", "commit"),
+                ("xdg_toplevel", "destroy"),
+                ("xdg_surface", "destroy"),
+                ("wl_surface", "destroy"),
+                ("wl_buffer", "destroy"),
+                ("wl_buffer", "destroy"),
+                ("wl_shm_pool", "destroy"),
+            ] {
+                assert!(lines.any(|l| l.contains(interface) && l.contains(&format!(".{request}("))),
+                    "missing {interface}.{request}");
+            }
+        }
+    }
 }

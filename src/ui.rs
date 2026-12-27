@@ -474,7 +474,7 @@ impl App {
             }
         }
     }
-    fn sync_platform_hotkeys(&self) {
+    fn sync_platform_hotkeys(&mut self) {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
@@ -484,7 +484,10 @@ impl App {
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
-        let _ = sync_global_hotkeys(self.win, &strokes, should_grab_global);
+        let registered = sync_global_hotkeys(self.win, &strokes, should_grab_global);
+        if should_grab_global && !strokes.is_empty() && registered == 0 {
+            self.status = "Background hotkeys unavailable. No shortcuts registered.".into();
+        }
     }
     fn refresh_playbooks_state(&mut self) {
         let reg = crate::engine_cli::runtime_settings().unwrap_or_default();

@@ -106,12 +106,12 @@ api!(wayland,
 api!(xkbcommon,
  xkb_context_new(flags:u32)->P;
  xkb_context_unref(ctx:P)->();
- xkb_keymap_new_from_buffer(ctx:P,buffer:*const c_char,length:usize,format:i32)->P;
+ xkb_keymap_new_from_buffer(ctx:P,buffer:*const c_char,length:usize,format:i32,flags:u32)->P;
  xkb_keymap_unref(km:P)->();
  xkb_state_new(km:P)->P;
  xkb_state_unref(st:P)->();
  xkb_state_key_get_one_sym(st:P,key:u32)->u32;
- xkb_state_key_get_utf8(st:P,key:u32,buf:*mut c_char,size:usize)->isize;
+ xkb_state_key_get_utf8(st:P,key:u32,buf:*mut c_char,size:usize)->i32;
  xkb_state_update_key(st:P,key:u32,direction:i32)->i32;
  xkb_state_mod_name_is_active(st:P,name:*const c_char,mask:u32)->i32;
  xkb_state_update_mask(st:P,depressed:u32,latched:u32,locked:u32,depressed_layout:u32,latched_layout:u32,locked_layout:u32)->i32;
@@ -163,8 +163,8 @@ pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
 pub const XKB_KEYMAP_FORMAT_TEXT_V1: i32 = 1;
 pub const XKB_CONTEXT_NO_FLAGS: u32 = 0;
 /// wl_seat capability bits.
-pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1 << 1;
-pub const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 1 << 0;
+pub const WL_SEAT_CAPABILITY_POINTER: u32 = 1 << 0;
+pub const WL_SEAT_CAPABILITY_KEYBOARD: u32 = 1 << 1;
 /// wl_pointer axis indices and button states.
 pub const WL_POINTER_AXIS_VERTICAL_SCROLL: u32 = 0;
 pub const WL_POINTER_BUTTON_STATE_PRESSED: u32 = 1;
@@ -287,6 +287,22 @@ pub fn get_user_data(proxy: P) -> P {
 pub fn destroy_proxy(proxy: P) {
     // SAFETY: proxy is a live wl_proxy not yet destroyed.
     unsafe { wl_proxy_destroy(proxy) }
+}
+
+/// Queue each no-argument protocol destructor before releasing any local proxy.
+/// The caller owns all non-null proxies and supplies their interface opcodes.
+pub fn destroy_objects(display: P, objects: &[(P, u32)]) {
+    for &(proxy, opcode) in objects {
+        if !proxy.is_null() {
+            marshal(proxy, opcode, null(), proxy_version(proxy) as u32, 0, null_mut());
+        }
+    }
+    flush(display);
+    for &(proxy, _) in objects {
+        if !proxy.is_null() {
+            destroy_proxy(proxy);
+        }
+    }
 }
 
 /// Send a request to `proxy`. For constructor requests (those returning a new
@@ -771,7 +787,8 @@ pub fn set_fd_size(fd: i32, length: i64) -> i32 {
 pub fn map_fd(fd: i32, len: usize) -> P {
     // SAFETY: fd is open and at least len bytes; null address lets the kernel
     // choose; the mapping lives until munmap_fd.
-    unsafe { mmap(null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) }
+    let map = unsafe { mmap(null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
+    if map as isize == -1 { null_mut() } else { map }
 }
 
 /// Unmap a previous map_fd mapping.
@@ -862,7 +879,7 @@ pub fn safe_xkb_context_unref(ctx: P) {
 /// Build a keymap from a text keymap buffer.
 pub fn safe_xkb_keymap_new_from_buffer(ctx: P, buf: &[u8]) -> P {
     // SAFETY: ctx is live; buf is valid text for buf.len() bytes.
-    unsafe { xkb_keymap_new_from_buffer(ctx, buf.as_ptr() as *const c_char, buf.len(), XKB_KEYMAP_FORMAT_TEXT_V1) }
+    unsafe { xkb_keymap_new_from_buffer(ctx, buf.as_ptr() as *const c_char, buf.len(), XKB_KEYMAP_FORMAT_TEXT_V1, 0) }
 }
 /// Release a keymap.
 pub fn safe_xkb_keymap_unref(km: P) {
@@ -888,7 +905,7 @@ pub fn safe_xkb_state_key_get_one_sym(st: P, key: u32) -> u32 {
 /// byte count (excluding the NUL) or a negative error.
 pub fn safe_xkb_state_key_get_utf8(st: P, key: u32, buf: *mut c_char, size: usize) -> isize {
     // SAFETY: st is live; key is valid; buf has room for size bytes.
-    unsafe { xkb_state_key_get_utf8(st, key, buf, size) }
+    unsafe { xkb_state_key_get_utf8(st, key, buf, size) as isize }
 }
 /// Record a key press or release so later get_utf8/get_one_sym calls see the
 /// modifier state it implies. Returns 0 on success.
@@ -1033,8 +1050,9 @@ pub fn probe() -> WaylandProbe {
         &listener as *const WlRegistryListener as *const c_void,
         &mut state as *mut ProbeState as P,
     );
-    roundtrip(d);
+    let result = roundtrip(d);
     disconnect(d);
+    if result < 0 { return WaylandProbe::default(); }
     WaylandProbe {
         display: state.compositor,
         xdg: state.xdg,
@@ -1154,8 +1172,7 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
         &listener as *const WlRegistryListener as *const c_void,
         &mut state as *mut DpiState as P,
     );
-    roundtrip(d);
-    if !state.have_output {
+    if roundtrip(d) < 0 || !state.have_output {
         disconnect(d);
         return None;
     }
@@ -1213,12 +1230,12 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
                     // wp_fractional_scale_v1 bound to surface; args is a
                     // 2-element array valid for the call.
                     frac_obj = unsafe { marshal(mgr, 1, fs_iface, (*fs_iface).version as u32, 0, args.as_mut_ptr()) };
-                    let fs_listener = WlFractionalScaleListener {
+                    static FS_LISTENER: WlFractionalScaleListener = WlFractionalScaleListener {
                         preferred_scale: Some(dpi_preferred_scale),
                     };
                     add_listener(
                         frac_obj,
-                        &fs_listener as *const WlFractionalScaleListener as *const c_void,
+                        &FS_LISTENER as *const WlFractionalScaleListener as *const c_void,
                         &mut state as *mut DpiState as P,
                     );
                 }
@@ -1229,7 +1246,7 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
         // wl_surface.commit (opcode 6) takes no arguments.
         marshal(surface, 6, null(), 1, 0, null_mut());
     }
-    roundtrip(d);
+    let result = roundtrip(d);
     let factor = if state.have_preferred && state.preferred_scale > 0 {
         state.preferred_scale as f32 / 120.0
     } else if state.out_scale > 0 {
@@ -1237,21 +1254,13 @@ pub fn desktop_dpi_x1000() -> Option<u32> {
     } else {
         1.0
     };
-    if !frac_obj.is_null() {
-        destroy_proxy(frac_obj);
-    }
-    if !surface.is_null() {
-        destroy_proxy(surface);
-    }
+    destroy_objects(d, &[(frac_obj, 0), (surface, 0), (mgr, 0)]);
     destroy_proxy(output);
-    if !mgr.is_null() {
-        destroy_proxy(mgr);
-    }
     if !compositor.is_null() {
         destroy_proxy(compositor);
     }
     disconnect(d);
-    Some((96.0 * factor * 1000.0).round() as u32)
+    (result >= 0).then_some((96.0 * factor * 1000.0).round() as u32)
 }
 
 /// Read the whole content of an open file descriptor.
@@ -1272,6 +1281,37 @@ pub fn read_all(fd: i32, size: usize) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    api!(wayland,
+        wl_display_connect_to_fd(fd:i32)->P;
+        wl_proxy_get_id(proxy:P)->u32;
+    );
+
+    #[test]
+    fn protocol_destructors_are_flushed_in_order() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (client, mut peer) = UnixStream::pair().unwrap();
+        // SAFETY: libwayland takes ownership of the connected client endpoint.
+        let display = unsafe { wl_display_connect_to_fd(client.into_raw_fd()) };
+        assert!(!display.is_null());
+        let registry = display_get_registry(display);
+        // Only the outgoing wire format is under test. The peer need not
+        // implement a registry for libwayland to construct local proxies.
+        let buffer = bind_global(registry, 1, core_interface("buffer").unwrap(), 1);
+        let pool = bind_global(registry, 2, core_interface("shm_pool").unwrap(), 1);
+        // SAFETY: both proxies are live until destroy_objects below.
+        let ids = unsafe { [wl_proxy_get_id(buffer), wl_proxy_get_id(pool)] };
+        destroy_objects(display, &[(buffer, 0), (null_mut(), 0), (pool, 1)]);
+        disconnect(display);
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).unwrap();
+        let tail: Vec<_> = wire[wire.len() - 16..].chunks_exact(4)
+            .map(|word| u32::from_ne_bytes(word.try_into().unwrap())).collect();
+        assert_eq!(tail, [ids[0], 8 << 16, ids[1], (8 << 16) | 1]);
+    }
 
     fn methods(iface: &WlInterface) -> &[WlMessage] {
         unsafe { std::slice::from_raw_parts(iface.methods, iface.method_count as usize) }
