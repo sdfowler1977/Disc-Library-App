@@ -1,9 +1,11 @@
-//! Scene-cut, black-frame and freeze-frame detection with automatic chapter
-//! and EDL export.
+//! Scene-cut, black-frame and freeze-frame detection with chapter/EDL export
+//! and real media cutting.
 //!
-//! The detector reads a video source entirely inside this process. Every
-//! picture is reduced to its luma plane, and every pair of neighbouring
-//! pictures produces three whole-number measurements:
+//! The detector reads a video source entirely inside this process across all
+//! in-house decoders (H.264, HEVC, ProRes, MPEG-2, Motion JPEG, PNG, v210,
+//! P016/Y216/Y416, b64a, Matroska, and legacy formats). Every picture is
+//! reduced to its luma plane, and every pair of neighbouring pictures produces
+//! three whole-number measurements:
 //!
 //! * the distance between the two luma histograms, on a scale of one
 //!   thousandth,
@@ -12,13 +14,14 @@
 //! * the share of picture blocks whose mean luma moved by at least the
 //!   configured block delta, in whole percent.
 //!
-//! A cut is declared when the histogram distance and the luma change both
-//! rise past an adaptive threshold. The adaptive threshold is the mean of a
-//! rolling window of earlier pair measurements plus the window's standard
-//! deviation scaled by `cut_margin_percent`, so the threshold follows the
-//! dynamics of the material instead of a fixed number. A declared cut keeps
-//! its measurements out of the window, so one hard cut cannot mask the next,
-//! and `cut_gap_frames` keeps a single cut from being reported twice.
+//! A cut is declared only when all three signals corroborate a genuine global
+//! scene transition: the histogram distance, the mean absolute luma delta, and
+//! the spatial block-change percentage must all clear their rolling adaptive
+//! thresholds, and the spatial block-change percentage must also clear the
+//! configurable `block_change_percent` floor. A declared cut keeps its
+//! measurements out of the rolling windows so one hard cut cannot mask the
+//! next, and `cut_gap_frames` prevents duplicate declarations on a single
+//! transition.
 //!
 //! A picture is black when its mean luma sits at or under `black_threshold`
 //! and its luma deviation sits at or under `black_spread`; a run of at least
@@ -27,60 +30,78 @@
 //! `freeze_threshold`; a run of at least `freeze_min_frames` frozen pictures
 //! is reported.
 //!
-//! The accepted cuts split the source into chapters. The chapters, the cuts,
-//! the black runs and the freeze runs leave the product as a JSON report, a
-//! CSV report, an MP4 chapter list, an MKV chapter list and a CMX 3600 EDL.
+//! Three actions are provided:
+//! * `analyze` — scans the source and returns the structured JSON report.
+//! * `export` — writes `chapters.txt`, `chapters.xml`, `chapters.edl`,
+//!   `report.csv`, and `report.json` with atomic staged publication.
+//! * `cut` — splits the source into playable per-scene MP4 segments
+//!   (`cut_mode = "segments"`) or writes a chaptered cut MP4
+//!   (`cut_mode = "chaptered"`), using lossless stream-copy when cut
+//!   boundaries align on keyframes and frame-accurate re-encoding otherwise,
+//!   writing only playback-required metadata with zero watermarks, geodata, or
+//!   encoder tags.
 //!
-//! Decoding is streaming: pictures are decoded in decode order, emitted in
-//! display order, and their pair measurements run on a bounded pool of
-//! workers, so the resident memory stays proportional to the worker count
-//! and not to the length of the source. `workers` of zero asks for the
-//! machine's core count and `max_frames` of zero leaves the scan uncapped.
-//!
-//! The frame rate is read from the container as an exact rational number,
-//! and every timecode in every export is computed from that rational and
-//! the frame index with integer arithmetic, so the same source always
-//! produces the same timecodes.
+//! Decoding and pair measurement run in parallel across CPU cores on
+//! independent GOPs or frame chunks while streaming results into the detector
+//! in deterministic display order, keeping resident memory bounded and
+//! explicitly accounted for in the memory budget ledger (with YOLO uncapped).
 
+use crate::audio_mastering::Soundtrack;
 use crate::disc::R;
+use crate::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Track, Mp4Writer};
+use crate::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
 use crate::timeline_edl::{Edl, EdlEvent, Rational, Timebase, Timecode};
 use serde_json::{json, Map, Value};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 // ---------------------------------------------------------------------------
 // The operation surface
 // ---------------------------------------------------------------------------
 
 /// The actions the operation answers.
-pub const ACTIONS: [&str; 2] = ["analyze", "export"];
+pub const ACTIONS: [&str; 3] = ["analyze", "export", "cut"];
+
+/// The output modes the `cut` action answers.
+pub const CUT_MODES: [&str; 2] = ["segments", "chaptered"];
 
 /// The fields a request carries and a persisted default never does: the
 /// action, the source, the destination and the replace switch name one run
 /// and not the product's standing settings.
 const REQUEST_ONLY_FIELDS: [&str; 4] = ["action", "source", "output", "overwrite"];
 
+/// The smallest picture block edge the block grid accepts.
+pub const MIN_BLOCK_EDGE: u64 = 2;
 /// The largest picture block edge the block grid accepts.
-const MAX_BLOCK_EDGE: u64 = 128;
+pub const MAX_BLOCK_EDGE: u64 = 128;
 /// The largest luma histogram resolution: one bin per luma level.
-const MAX_HISTOGRAM_BINS: u64 = 256;
+pub const MAX_HISTOGRAM_BINS: u64 = 256;
 /// The smallest luma histogram resolution.
-const MIN_HISTOGRAM_BINS: u64 = 4;
+pub const MIN_HISTOGRAM_BINS: u64 = 4;
+/// The smallest rolling window of pair measurements.
+pub const MIN_ADAPTIVE_WINDOW: u64 = 2;
 /// The largest rolling window of pair measurements.
-const MAX_ADAPTIVE_WINDOW: u64 = 4096;
+pub const MAX_ADAPTIVE_WINDOW: u64 = 4096;
 /// The largest cut margin expressed as a percentage.
-const MAX_CUT_MARGIN_PERCENT: u64 = 10_000;
+pub const MAX_CUT_MARGIN_PERCENT: u64 = 10_000;
 /// The largest run length a duration gate may name.
-const MAX_RUN_FRAMES: u64 = 1_000_000;
-/// The largest worker count a request may name.
-const MAX_WORKERS: u64 = 4096;
+pub const MAX_RUN_FRAMES: u64 = 1_000_000;
+/// The largest worker count a non-YOLO request may name.
+pub const MAX_WORKERS: u64 = 4096;
+/// Minimum re-encode video bitrate in kbps for `cut`.
+pub const MIN_BITRATE_KBPS: u64 = 1;
+/// Maximum re-encode video bitrate in kbps for `cut`.
+pub const MAX_BITRATE_KBPS: u64 = u32::MAX as u64;
 /// The depth of the display reorder window: H.264 and HEVC both hold at
 /// most sixteen reordering pictures, so one window of that size always sees
 /// every earlier picture before a later one is emitted.
 const REORDER_WINDOW: usize = 16;
+/// Chunk size used when partitioning intra-only MP4 codecs and legacy clips
+/// across worker threads.
+const INTRA_CHUNK_FRAMES: usize = 24;
 
 /// The default luma histogram resolution.
 const DEFAULT_HISTOGRAM_BINS: u64 = 64;
@@ -88,9 +109,11 @@ const DEFAULT_HISTOGRAM_BINS: u64 = 64;
 const DEFAULT_BLOCK_SIZE: u64 = 16;
 /// The default block change delta in luma levels.
 const DEFAULT_BLOCK_DELTA: u64 = 8;
+/// The default minimum share of blocks that must change to declare a cut.
+const DEFAULT_BLOCK_CHANGE_PERCENT: u64 = 35;
 /// The default rolling window of pair measurements.
 const DEFAULT_ADAPTIVE_WINDOW: u64 = 96;
-/// The default cut margin: the threshold sits two standard deviations above
+/// The default cut margin: the threshold sits 2.5 standard deviations above
 /// the window mean.
 const DEFAULT_CUT_MARGIN_PERCENT: u64 = 250;
 /// The default refractory period between two declared cuts.
@@ -106,6 +129,12 @@ const DEFAULT_BLACK_MIN_FRAMES: u64 = 1;
 const DEFAULT_FREEZE_THRESHOLD: u64 = 1;
 /// The default minimum length of a freeze run.
 const DEFAULT_FREEZE_MIN_FRAMES: u64 = 2;
+/// The default cut output mode.
+const DEFAULT_CUT_MODE: &str = "segments";
+/// The default cut re-encode bitrate in kbps.
+const DEFAULT_BITRATE_KBPS: u64 = 4000;
+/// Whether `cut` prefers lossless stream-copy when cut points align on keyframes.
+const DEFAULT_STREAM_COPY: bool = true;
 
 // ---------------------------------------------------------------------------
 // The settings one request carries
@@ -119,11 +148,15 @@ struct Settings {
     source: PathBuf,
     output: Option<PathBuf>,
     overwrite: bool,
+    cut_mode: String,
+    bitrate_kbps: u64,
+    stream_copy: bool,
     workers: u64,
     max_frames: u64,
     histogram_bins: u64,
     block_size: u64,
     block_delta: u64,
+    block_change_percent: u64,
     adaptive_window: u64,
     cut_margin_percent: u64,
     cut_gap_frames: u64,
@@ -135,7 +168,7 @@ struct Settings {
 }
 
 /// The fields the `analyze` action reads.
-const ANALYZE_FIELDS: [&str; 15] = [
+const ANALYZE_FIELDS: [&str; 16] = [
     "action",
     "source",
     "workers",
@@ -143,6 +176,7 @@ const ANALYZE_FIELDS: [&str; 15] = [
     "histogram_bins",
     "block_size",
     "block_delta",
+    "block_change_percent",
     "adaptive_window",
     "cut_margin_percent",
     "cut_gap_frames",
@@ -155,7 +189,7 @@ const ANALYZE_FIELDS: [&str; 15] = [
 
 /// The fields the `export` action reads: everything `analyze` reads, plus
 /// the destination folder and the replace switch.
-const EXPORT_FIELDS: [&str; 17] = [
+const EXPORT_FIELDS: [&str; 18] = [
     "action",
     "source",
     "output",
@@ -165,6 +199,55 @@ const EXPORT_FIELDS: [&str; 17] = [
     "histogram_bins",
     "block_size",
     "block_delta",
+    "block_change_percent",
+    "adaptive_window",
+    "cut_margin_percent",
+    "cut_gap_frames",
+    "black_threshold",
+    "black_spread",
+    "black_min_frames",
+    "freeze_threshold",
+    "freeze_min_frames",
+];
+
+/// The fields the `cut` action reads: everything `export` reads, plus the
+/// media cutting options.
+const CUT_FIELDS: [&str; 21] = [
+    "action",
+    "source",
+    "output",
+    "overwrite",
+    "cut_mode",
+    "bitrate_kbps",
+    "stream_copy",
+    "workers",
+    "max_frames",
+    "histogram_bins",
+    "block_size",
+    "block_delta",
+    "block_change_percent",
+    "adaptive_window",
+    "cut_margin_percent",
+    "cut_gap_frames",
+    "black_threshold",
+    "black_spread",
+    "black_min_frames",
+    "freeze_threshold",
+    "freeze_min_frames",
+];
+
+/// Standing default fields permitted in persisted settings (everything except
+/// per-request `action`, `source`, `output`, `overwrite`).
+const STANDING_DEFAULT_FIELDS: [&str; 17] = [
+    "cut_mode",
+    "bitrate_kbps",
+    "stream_copy",
+    "workers",
+    "max_frames",
+    "histogram_bins",
+    "block_size",
+    "block_delta",
+    "block_change_percent",
     "adaptive_window",
     "cut_margin_percent",
     "cut_gap_frames",
@@ -180,6 +263,7 @@ pub fn allowed_fields_for_action(action: &str) -> R<&'static [&'static str]> {
     match action {
         "analyze" => Ok(&ANALYZE_FIELDS),
         "export" => Ok(&EXPORT_FIELDS),
+        "cut" => Ok(&CUT_FIELDS),
         other => Err(format!("Unknown scene_cut action {other}")),
     }
 }
@@ -200,7 +284,27 @@ fn normalize_action(value: Option<&Value>) -> R<String> {
     if !ACTIONS.contains(&raw.as_str()) {
         return Err(format!(
             "Unknown scene_cut action {raw}; the operation answers {}",
-            ACTIONS.join(" and ")
+            ACTIONS.join(", ")
+        ));
+    }
+    Ok(raw)
+}
+
+fn normalize_cut_mode(value: Option<&Value>) -> R<String> {
+    let raw = match value {
+        None | Some(Value::Null) => DEFAULT_CUT_MODE.to_owned(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => {
+            return Err(format!(
+                "The scene_cut field cut_mode must be text and carries {}",
+                type_name(other)
+            ))
+        }
+    };
+    if !CUT_MODES.contains(&raw.as_str()) {
+        return Err(format!(
+            "Unknown scene_cut cut_mode {raw}; valid modes are {}",
+            CUT_MODES.join(" and ")
         ));
     }
     Ok(raw)
@@ -274,15 +378,26 @@ fn field_path(fields: &Map<String, Value>, name: &str, required: bool) -> R<Opti
     }
 }
 
-/// Validates one field map against the action it names and reads every
-/// value into a [`Settings`].
-///
-/// A request carries the source, and the `export` action carries the
-/// destination; a persisted default carries neither, and `require_request`
-/// says which of the two this map is.
+/// Effective maximum worker count: uncapped in YOLO mode, `MAX_WORKERS` in
+/// Standard and Performance modes.
+fn effective_max_workers() -> u64 {
+    if crate::memory_budget::shared_config().mode.is_yolo() {
+        u64::MAX
+    } else {
+        MAX_WORKERS
+    }
+}
+
+/// Validates one field map against the action it names (or against the full
+/// standing-default set when `require_request` is false and no action is named)
+/// and reads every value into a [`Settings`].
 fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settings> {
     let action = normalize_action(fields.get("action"))?;
-    let allowed = allowed_fields_for_action(&action)?;
+    let allowed: &[&str] = if !require_request && !fields.contains_key("action") {
+        &STANDING_DEFAULT_FIELDS
+    } else {
+        allowed_fields_for_action(&action)?
+    };
     for key in fields.keys() {
         if !allowed.contains(&key.as_str()) {
             return Err(format!(
@@ -290,15 +405,13 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
             ));
         }
     }
-    // A persisted default names the standing thresholds and no picture, so
-    // the source and the destination are required of a request alone; an
-    // absent one validates as an empty path and is never read.
     let source = field_path(fields, "source", require_request)?;
     if source.is_none() && require_request {
         return Err("The scene_cut field source is required".to_owned());
     }
     let source = source.unwrap_or_default();
-    let output = if action == "export" {
+    let needs_output = matches!(action.as_str(), "export" | "cut");
+    let output = if needs_output {
         let output = field_path(fields, "output", require_request)?;
         if output.is_none() && require_request {
             return Err("The scene_cut field output is required".to_owned());
@@ -308,12 +421,24 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
         field_path(fields, "output", false)?
     };
     let overwrite = field_bool(fields, "overwrite", false)?;
+    let cut_mode = normalize_cut_mode(fields.get("cut_mode"))?;
+    let bitrate_kbps = field_u64(
+        fields,
+        "bitrate_kbps",
+        DEFAULT_BITRATE_KBPS,
+        MIN_BITRATE_KBPS,
+        MAX_BITRATE_KBPS,
+    )?;
+    let stream_copy = field_bool(fields, "stream_copy", DEFAULT_STREAM_COPY)?;
     Ok(Settings {
         action,
         source,
         output,
         overwrite,
-        workers: field_u64(fields, "workers", 0, 0, MAX_WORKERS)?,
+        cut_mode,
+        bitrate_kbps,
+        stream_copy,
+        workers: field_u64(fields, "workers", 0, 0, effective_max_workers())?,
         max_frames: field_u64(fields, "max_frames", 0, 0, i64::MAX as u64)?,
         histogram_bins: field_u64(
             fields,
@@ -326,15 +451,22 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
             fields,
             "block_size",
             DEFAULT_BLOCK_SIZE,
-            2,
+            MIN_BLOCK_EDGE,
             MAX_BLOCK_EDGE,
         )?,
         block_delta: field_u64(fields, "block_delta", DEFAULT_BLOCK_DELTA, 0, 255)?,
+        block_change_percent: field_u64(
+            fields,
+            "block_change_percent",
+            DEFAULT_BLOCK_CHANGE_PERCENT,
+            0,
+            100,
+        )?,
         adaptive_window: field_u64(
             fields,
             "adaptive_window",
             DEFAULT_ADAPTIVE_WINDOW,
-            2,
+            MIN_ADAPTIVE_WINDOW,
             MAX_ADAPTIVE_WINDOW,
         )?,
         cut_margin_percent: field_u64(
@@ -383,10 +515,8 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
     })
 }
 
-/// Validates one field map against the action it names: every field must
-/// belong to the action and sit inside its range. The request-only fields
-/// are validated when present but never required, so a persisted default
-/// passes this check.
+/// Validates one field map against the action it names (or standing defaults
+/// when no action is present).
 fn validate_fields(fields: &Map<String, Value>) -> R<()> {
     let _ = settings_from(fields, false)?;
     Ok(())
@@ -400,8 +530,8 @@ pub fn validate_request_fields(fields: &Map<String, Value>) -> R<()> {
 }
 
 /// Validates the persisted defaults of the operation: every field must
-/// belong to some action and sit inside its range, and the request-only
-/// fields never belong to a saved default.
+/// belong to the standing defaults and sit inside its range, and the
+/// request-only fields never belong to a saved default.
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     for key in values.keys() {
         if REQUEST_ONLY_FIELDS.contains(&key.as_str()) {
@@ -429,7 +559,7 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
 /// The luma measurements of one picture: its mean and its population
 /// standard deviation, both on a scale of one hundredth of a luma level.
 /// These are the two numbers the black-frame gate reads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct FrameStat {
     mean_hundredths: u64,
     spread_hundredths: u64,
@@ -440,42 +570,47 @@ struct FrameStat {
 /// thousandth, the mean absolute luma change between them on a scale of one
 /// hundredth, and the share of their picture blocks whose mean luma moved by
 /// at least the configured delta, in whole percent.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct PairMetric {
     histogram_distance: u64,
     luma_delta_hundredths: u64,
     block_change_percent: u64,
 }
 
-/// Reduces one luma plane to the measurements a picture carries: the mean
-/// and the population standard deviation on a scale of one hundredth, and
-/// the luma histogram at the configured resolution.
+/// Reduces one luma plane to the measurements a picture carries in a single
+/// linear pass over the plane via a 256-level histogram.
 ///
-/// The histogram bin of a level is `level * bins / 256`, so the bins tile
-/// the whole luma range at every resolution and the counts stay exact whole
-/// numbers. The deviation is computed from squared one-hundredth deviations
-/// in a wide integer, so the result is a deterministic whole number on every
-/// host.
+/// The mean, population standard deviation, and `bins`-bucket histogram are
+/// all derived from the 256 level counts, yielding bit-for-bit identical whole
+/// numbers to the per-pixel formulas while eliminating per-pixel `i128`
+/// arithmetic and multiple passes over the plane.
 fn frame_stat(luma: &[u8], bins: usize) -> (FrameStat, Vec<u64>) {
+    let mut counts = [0u64; 256];
+    for &level in luma {
+        counts[usize::from(level)] += 1;
+    }
     let count = luma.len().max(1) as u64;
-    let sum: u64 = luma.iter().map(|&level| u64::from(level)).sum();
+    let mut sum = 0u64;
+    for (level, &n) in counts.iter().enumerate() {
+        sum = sum.saturating_add(n.saturating_mul(level as u64));
+    }
     let mean = sum.saturating_mul(100) / count;
     let mean_wide = i128::from(mean);
-    let squares: u128 = luma
-        .iter()
-        .map(|&level| {
-            let deviation = i128::from(level) * 100 - mean_wide;
-            (deviation * deviation).max(0) as u128
-        })
-        .sum();
-    let spread = ((squares as f64) / (count as f64)).sqrt().round() as u64;
+    let mut squares = 0u128;
     let mut histogram = vec![0u64; bins];
-    for &level in luma {
-        let bin = usize::try_from(u64::from(level) * bins as u64 / 256)
+    for (level, &n) in counts.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        let deviation = i128::from(level as u64) * 100 - mean_wide;
+        let sq = (deviation * deviation).max(0) as u128;
+        squares = squares.saturating_add(sq.saturating_mul(u128::from(n)));
+        let bin = usize::try_from((level as u64) * (bins as u64) / 256)
             .unwrap_or(bins - 1)
             .min(bins - 1);
-        histogram[bin] += 1;
+        histogram[bin] += n;
     }
+    let spread = ((squares as f64) / (count as f64)).sqrt().round() as u64;
     (
         FrameStat {
             mean_hundredths: mean,
@@ -485,15 +620,12 @@ fn frame_stat(luma: &[u8], bins: usize) -> (FrameStat, Vec<u64>) {
     )
 }
 
-/// Measures one pair of neighbouring pictures: the histogram distance, the
-/// mean absolute luma change and the block change, all as whole numbers.
+/// Measures one pair of neighbouring pictures in a single cache-friendly
+/// row-strip pass: the histogram distance, the mean absolute luma change and
+/// the spatial block change, all as whole numbers.
 ///
-/// The two planes carry the same geometry, which the caller has already
-/// checked. The histogram distance is the L1 distance of the two histograms
-/// scaled to one thousandth of the picture; because both histograms count
-/// the same pixels it stays inside `0..=2000`. The block change counts the
-/// picture blocks whose mean luma moved by at least `block_delta`, in whole
-/// percent of the blocks the grid covers.
+/// Produces bit-for-bit identical measurements to the two-pass formula while
+/// halving memory reads over the luma planes.
 fn pair_metric(
     first: &[u8],
     second: &[u8],
@@ -504,7 +636,8 @@ fn pair_metric(
     block_size: usize,
     block_delta: u64,
 ) -> PairMetric {
-    let count = first.len().min(second.len()).max(1) as u64;
+    let limit = first.len().min(second.len());
+    let count = limit.max(1) as u64;
     let histogram_distance = first_histogram
         .iter()
         .zip(second_histogram.iter())
@@ -512,47 +645,95 @@ fn pair_metric(
         .sum::<u64>()
         .saturating_mul(1000)
         / count;
-    let luma_delta = first
-        .iter()
-        .zip(second.iter())
-        .map(|(a, b)| u64::from(a.abs_diff(*b)))
-        .sum::<u64>()
-        .saturating_mul(100)
-        / count;
+
     let blocks_x = width / block_size;
     let blocks_y = height / block_size;
-    let limit = first.len().min(second.len());
+    let covered_x = blocks_x * block_size;
+    let covered_y = blocks_y * block_size;
+    let block_delta_scaled = block_delta.saturating_mul(100);
+
+    let mut abs_sum = 0u64;
     let mut changed = 0u64;
     let mut total = 0u64;
-    for by in 0..blocks_y {
-        for bx in 0..blocks_x {
-            let row = by * block_size;
-            let col = bx * block_size;
-            let mut sum_a = 0u64;
-            let mut sum_b = 0u64;
-            let mut pixels = 0u64;
+
+    if blocks_x > 0 && blocks_y > 0 && width > 0 {
+        let mut sum_a = vec![0u64; blocks_x];
+        let mut sum_b = vec![0u64; blocks_x];
+        let mut pix_c = vec![0u64; blocks_x];
+        for by in 0..blocks_y {
+            sum_a.fill(0);
+            sum_b.fill(0);
+            pix_c.fill(0);
+            let row_start = by * block_size;
             for dy in 0..block_size {
-                let base = (row + dy) * width + col;
-                if base + block_size > limit {
+                let row_off = (row_start + dy) * width;
+                if row_off >= limit {
                     continue;
                 }
-                for dx in 0..block_size {
-                    sum_a += u64::from(first[base + dx]);
-                    sum_b += u64::from(second[base + dx]);
-                    pixels += 1;
+                let row_end = (row_off + width).min(limit);
+                let row_a = &first[row_off..row_end];
+                let row_b = &second[row_off..row_end];
+                let row_len = row_a.len();
+                for bx in 0..blocks_x {
+                    let c0 = bx * block_size;
+                    let c1 = c0 + block_size;
+                    if c1 <= row_len {
+                        let sa = &row_a[c0..c1];
+                        let sb = &row_b[c0..c1];
+                        let mut ba = 0u64;
+                        let mut bb = 0u64;
+                        let mut bd = 0u64;
+                        for (&pa, &pb) in sa.iter().zip(sb.iter()) {
+                            ba += u64::from(pa);
+                            bb += u64::from(pb);
+                            bd += u64::from(pa.abs_diff(pb));
+                        }
+                        sum_a[bx] += ba;
+                        sum_b[bx] += bb;
+                        pix_c[bx] += block_size as u64;
+                        abs_sum += bd;
+                    } else if c0 < row_len {
+                        for (&pa, &pb) in row_a[c0..row_len].iter().zip(row_b[c0..row_len].iter()) {
+                            abs_sum += u64::from(pa.abs_diff(pb));
+                        }
+                    }
+                }
+                if covered_x < row_len {
+                    for (&pa, &pb) in row_a[covered_x..row_len]
+                        .iter()
+                        .zip(row_b[covered_x..row_len].iter())
+                    {
+                        abs_sum += u64::from(pa.abs_diff(pb));
+                    }
                 }
             }
-            if pixels == 0 {
-                continue;
-            }
-            total += 1;
-            let mean_a = sum_a.saturating_mul(100) / pixels;
-            let mean_b = sum_b.saturating_mul(100) / pixels;
-            if mean_a.abs_diff(mean_b) >= block_delta.saturating_mul(100) {
-                changed += 1;
+            for bx in 0..blocks_x {
+                let pixels = pix_c[bx];
+                if pixels == 0 {
+                    continue;
+                }
+                total += 1;
+                let mean_a = sum_a[bx].saturating_mul(100) / pixels;
+                let mean_b = sum_b[bx].saturating_mul(100) / pixels;
+                if mean_a.abs_diff(mean_b) >= block_delta_scaled {
+                    changed += 1;
+                }
             }
         }
+        let tail_start = (covered_y * width).min(limit);
+        for (&pa, &pb) in first[tail_start..limit]
+            .iter()
+            .zip(second[tail_start..limit].iter())
+        {
+            abs_sum += u64::from(pa.abs_diff(pb));
+        }
+    } else {
+        for (&pa, &pb) in first[..limit].iter().zip(second[..limit].iter()) {
+            abs_sum += u64::from(pa.abs_diff(pb));
+        }
     }
+
+    let luma_delta = abs_sum.saturating_mul(100) / count;
     let block_change_percent = if total == 0 {
         0
     } else {
@@ -586,7 +767,7 @@ fn luma_plane(rgb: &[u8], width: usize, height: usize) -> R<Vec<u8>> {
 }
 
 // ---------------------------------------------------------------------------
-// The streaming decode
+// The streaming decode & multicore GOP / chunk execution
 // ---------------------------------------------------------------------------
 
 /// The picture geometry and the clock of one source.
@@ -601,8 +782,7 @@ struct SourceTiming {
 /// its luma plane, its mean and deviation, and its histogram.
 struct DecodedPicture {
     luma: Arc<[u8]>,
-    mean_hundredths: u64,
-    spread_hundredths: u64,
+    stat: FrameStat,
     histogram: Arc<[u64]>,
     width: usize,
     height: usize,
@@ -613,16 +793,14 @@ fn picture_of_luma(luma: Vec<u8>, width: usize, height: usize, bins: usize) -> D
     let (stat, histogram) = frame_stat(&luma, bins);
     DecodedPicture {
         luma: luma.into(),
-        mean_hundredths: stat.mean_hundredths,
-        spread_hundredths: stat.spread_hundredths,
+        stat,
         histogram: histogram.into(),
         width,
         height,
     }
 }
 
-/// The work one pair worker carries: one pair of neighbouring pictures in
-/// display order, and the histograms of both.
+/// The work one pair worker carries in the single-unit fallback path.
 struct PairTask {
     index: u64,
     first: Arc<[u8]>,
@@ -631,6 +809,8 @@ struct PairTask {
     second_histogram: Arc<[u64]>,
     width: usize,
     height: usize,
+    prev_stat: FrameStat,
+    curr_stat: FrameStat,
 }
 
 /// A bounded display reorder window.
@@ -699,11 +879,68 @@ fn check_dimensions(width: usize, height: usize, timing: &SourceTiming) -> R<()>
     Ok(())
 }
 
+/// True when the MP4/MOV visual sample entry fourcc has an in-house decoder.
+fn is_supported_mp4_video_codec(codec: &str) -> bool {
+    matches!(
+        codec,
+        "avc1"
+            | "avc3"
+            | "hvc1"
+            | "hev1"
+            | "v210"
+            | "V210"
+            | "b64a"
+            | "P016"
+            | "p016"
+            | "Y216"
+            | "y216"
+            | "Y416"
+            | "y416"
+            | "apcn"
+            | "apch"
+            | "apcs"
+            | "apco"
+            | "ap4h"
+            | "m2v1"
+            | "mp2v"
+            | "jpeg"
+            | "mjpa"
+            | "mjpg"
+            | "png "
+    )
+}
+
+/// True when every sample of the MP4 video track decodes independently of all
+/// other samples (intra-only), allowing arbitrary chunk parallelism.
+fn is_intra_only_mp4_codec(codec: &str) -> bool {
+    matches!(
+        codec,
+        "v210"
+            | "V210"
+            | "b64a"
+            | "P016"
+            | "p016"
+            | "Y216"
+            | "y216"
+            | "Y416"
+            | "y416"
+            | "apcn"
+            | "apch"
+            | "apcs"
+            | "apco"
+            | "ap4h"
+            | "jpeg"
+            | "mjpa"
+            | "mjpg"
+            | "png "
+    )
+}
+
 /// One source, measured before the scan reserves its memory: the video
 /// track or packet set the scan decodes, and the clock of the source.
 enum Probed {
     Mp4 {
-        tracks: Vec<crate::media_pipeline::mp4::Mp4Track>,
+        tracks: Vec<Mp4Track>,
         timing: SourceTiming,
     },
     Matroska {
@@ -726,6 +963,35 @@ impl Probed {
         }
     }
 
+    /// Total frames planned for this scan.
+    fn planned_frames(&self, max_frames: u64) -> u64 {
+        let total = match self {
+            Self::Mp4 { tracks, .. } => tracks
+                .iter()
+                .find(|t| t.is_video())
+                .map_or(0, |v| v.sizes.len()),
+            Self::Matroska { packets, .. } => packets.packets.len(),
+            Self::Legacy { clip, .. } => clip.frames.len(),
+        };
+        picture_limit(total, max_frames) as u64
+    }
+
+    /// Whether the source can hold up to `REORDER_WINDOW` pictures for display
+    /// reordering.
+    fn needs_reorder(&self) -> bool {
+        match self {
+            Self::Mp4 { tracks, .. } => tracks
+                .iter()
+                .find(|t| t.is_video())
+                .is_some_and(|v| {
+                    matches!(v.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1")
+                        && v.composition_offsets.iter().any(|&o| o != 0)
+                }),
+            Self::Matroska { .. } => true,
+            Self::Legacy { .. } => false,
+        }
+    }
+
     /// The bytes the source reader holds while the scan runs. An MP4 streams
     /// its samples from disk, so it holds none; a Matroska source holds its
     /// whole video track, and a legacy source holds its whole pictures.
@@ -736,8 +1002,12 @@ impl Probed {
                 packets.packets.iter().map(|packet| packet.len() as u64).sum()
             }
             Self::Legacy { clip, timing } => {
-                let plane = (timing.width as u64).saturating_mul(timing.height as u64).max(1);
-                (clip.frames.len() as u64).saturating_mul(plane).saturating_mul(3)
+                let plane = (timing.width as u64)
+                    .saturating_mul(timing.height as u64)
+                    .max(1);
+                (clip.frames.len() as u64)
+                    .saturating_mul(plane)
+                    .saturating_mul(3)
             }
         }
     }
@@ -750,30 +1020,37 @@ impl Probed {
 /// here, before any memory is reserved. Every other format decodes through
 /// the legacy picture reader.
 fn probe_source(path: &Path) -> R<Probed> {
+    let mp4_alias = path.extension().is_some_and(|ext| {
+        ["mov", "m4v", "3gp", "3g2"]
+            .iter()
+            .any(|alias| ext.eq_ignore_ascii_case(alias))
+    });
     let kind = crate::media_pipeline::source::detect(path)?;
-    match kind {
-        crate::media_pipeline::source::SourceKind::Mp4 => {
-            let tracks = crate::media_pipeline::mp4::read_tracks(path)?;
-            let video = tracks
-                .iter()
-                .find(|track| track.is_video())
-                .ok_or("The MP4 source has no video track")?;
-            if video.width == 0 || video.height == 0 {
-                return Err("The MP4 video track carries no picture geometry".to_owned());
-            }
-            if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
-                return Err(format!(
-                    "The MP4 video codec {} is not decodable by the scene-cut scan",
-                    video.codec
-                ));
-            }
-            let timing = SourceTiming {
-                width: video.width as usize,
-                height: video.height as usize,
-                fps: mp4_frame_rate(video)?,
-            };
-            Ok(Probed::Mp4 { tracks, timing })
+    if matches!(kind, crate::media_pipeline::source::SourceKind::Mp4)
+        || (mp4_alias && mp4::read_tracks(path).is_ok())
+    {
+        let tracks = mp4::read_tracks(path)?;
+        let video = tracks
+            .iter()
+            .find(|track| track.is_video())
+            .ok_or("The MP4 source has no video track")?;
+        if video.width == 0 || video.height == 0 {
+            return Err("The MP4 video track carries no picture geometry".to_owned());
         }
+        if !is_supported_mp4_video_codec(&video.codec) {
+            return Err(format!(
+                "The MP4 video codec {} is not decodable by the scene-cut scan",
+                video.codec
+            ));
+        }
+        let timing = SourceTiming {
+            width: video.width as usize,
+            height: video.height as usize,
+            fps: mp4_frame_rate(video)?,
+        };
+        return Ok(Probed::Mp4 { tracks, timing });
+    }
+    match kind {
         crate::media_pipeline::source::SourceKind::Matroska => {
             let packets = crate::legacy_footage::matroska_video_packets(path)?;
             if packets.width == 0 || packets.height == 0 {
@@ -805,14 +1082,6 @@ fn probe_source(path: &Path) -> R<Probed> {
     }
 }
 
-/// The measurements one scan produced: every picture's luma statistics and
-/// every neighbouring pair's change measurements, in display order.
-struct ScanOutput {
-    timing: SourceTiming,
-    stats: Vec<FrameStat>,
-    metrics: Vec<PairMetric>,
-}
-
 /// The sequential number of the next memory-budget lease, so two scans in
 /// one process never share a ledger name.
 static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -828,16 +1097,33 @@ impl Drop for BudgetLease {
     }
 }
 
-/// Reserves the resident memory one scan needs: the reorder window, the
-/// pair channel and the source reader's payload, all charged against the
-/// memory budget under one lease.
-fn reserve_scan_budget(plane_bytes: u64, workers: usize, resident_bytes: u64) -> R<BudgetLease> {
-    let planes = (REORDER_WINDOW as u64)
-        .saturating_add((workers as u64).saturating_mul(2))
-        .saturating_add(4);
+/// Reserves the resident memory one scan needs: working luma planes across
+/// active workers, source-reader payload, and in-flight/retained per-frame
+/// `FrameStat` + `PairMetric` result storage, all charged against the memory
+/// budget under one lease. In YOLO mode the budget policy lifts the software
+/// ceiling (`UNBOUNDED_CEILING`) so YOLO scans are never artificially refused.
+fn reserve_scan_budget(
+    plane_bytes: u64,
+    workers: usize,
+    needs_reorder: bool,
+    resident_bytes: u64,
+    in_flight_result_frames: u64,
+) -> R<BudgetLease> {
+    let per_worker_planes = if needs_reorder {
+        (REORDER_WINDOW as u64).saturating_add(4)
+    } else {
+        4u64
+    };
+    let planes = per_worker_planes
+        .saturating_mul(workers.max(1) as u64)
+        .saturating_add((workers.max(1) as u64).saturating_mul(2));
+    let per_frame_result_bytes =
+        (std::mem::size_of::<FrameStat>() + std::mem::size_of::<PairMetric>()) as u64;
+    let retained_result_bytes = in_flight_result_frames.saturating_mul(per_frame_result_bytes);
     let total = plane_bytes
         .saturating_mul(planes)
-        .saturating_add(resident_bytes);
+        .saturating_add(resident_bytes)
+        .saturating_add(retained_result_bytes);
     if total == 0 {
         return Ok(BudgetLease(String::new()));
     }
@@ -860,206 +1146,497 @@ fn reserve_scan_budget(plane_bytes: u64, workers: usize, resident_bytes: u64) ->
     Ok(BudgetLease(name))
 }
 
-/// The number of pair workers one scan runs: the count the request names,
-/// capped at the machine's core count, and never fewer than one.
+/// The number of parallel workers one scan runs: all logical CPU cores when
+/// `asked == 0`; when explicit, capped at the core count in Standard/Performance
+/// modes and uncapped in YOLO mode.
 fn worker_count(asked: u64) -> usize {
     let available = crate::memory_budget::host_cpu_cores();
     if asked == 0 {
         available
+    } else if crate::memory_budget::shared_config().mode.is_yolo() {
+        usize::try_from(asked).unwrap_or(available).max(1)
     } else {
         (asked as usize).min(available).max(1)
     }
 }
 
-/// Decodes one probed source in display order and measures every pair of
-/// neighbouring pictures on a bounded pool of workers.
-///
-/// The decode thread reduces every picture to its luma plane and hands each
-/// pair to the pool; the workers measure the pairs and return the results.
-/// The resident memory stays proportional to the worker count and not to the
-/// length of the source.
-fn run_scan(probed: Probed, settings: &Settings) -> R<ScanOutput> {
-    let timing = probed.timing();
-    let workers = worker_count(settings.workers);
-    let plane_bytes = (timing.width as u64)
-        .saturating_mul(timing.height as u64)
-        .max(1);
-    let _lease = reserve_scan_budget(plane_bytes, workers, probed.resident_bytes())?;
-    let capacity = workers.saturating_mul(2).max(1);
-    let (task_tx, task_rx) = mpsc::sync_channel::<PairTask>(capacity);
-    let results: Arc<Mutex<Vec<(u64, PairMetric)>>> = Arc::new(Mutex::new(Vec::new()));
-    let block_size = settings.block_size as usize;
-    let block_delta = settings.block_delta;
+// ---------------------------------------------------------------------------
+// NAL inspection for safe GOP-parallel splitting
+// ---------------------------------------------------------------------------
 
-    let mut stats: Vec<FrameStat> = Vec::new();
-    let mut previous: Option<DecodedPicture> = None;
-    let mut frames_seen = 0u64;
-
-    let outcome = std::thread::scope(|scope| {
-        let receiver = Arc::new(Mutex::new(task_rx));
-        for _ in 0..workers {
-            let receiver = Arc::clone(&receiver);
-            let results = Arc::clone(&results);
-            scope.spawn(move || loop {
-                let task = receiver
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .recv();
-                let Ok(task) = task else { break };
-                let metric = pair_metric(
-                    &task.first,
-                    &task.second,
-                    &task.first_histogram,
-                    &task.second_histogram,
-                    task.width,
-                    task.height,
-                    block_size,
-                    block_delta,
-                );
-                results
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .push((task.index, metric));
-            });
+/// Inspects an H.264 sample (AVCC length-prefixed or Annex-B) and returns
+/// `(has_idr_vcl, has_sps_and_pps)`.
+fn inspect_h264_sample(sample: &[u8], nal_length_size: usize) -> (bool, bool) {
+    let mut has_idr = false;
+    let mut has_sps = false;
+    let mut has_pps = false;
+    let mut valid_len = (1..=4).contains(&nal_length_size) && !sample.is_empty();
+    let mut pos = 0usize;
+    let mut found_any = false;
+    while valid_len && pos < sample.len() {
+        if pos + nal_length_size > sample.len() {
+            valid_len = false;
+            break;
         }
-        let outcome = {
-            let mut emit = |picture: DecodedPicture| -> R<()> {
-                let index = frames_seen;
-                frames_seen += 1;
-                stats.push(FrameStat {
-                    mean_hundredths: picture.mean_hundredths,
-                    spread_hundredths: picture.spread_hundredths,
-                });
-                if let Some(first) = previous.as_ref() {
-                    let task = PairTask {
-                        index: index - 1,
-                        first: Arc::clone(&first.luma),
-                        second: Arc::clone(&picture.luma),
-                        first_histogram: Arc::clone(&first.histogram),
-                        second_histogram: Arc::clone(&picture.histogram),
-                        width: picture.width,
-                        height: picture.height,
-                    };
-                    task_tx
-                        .send(task)
-                        .map_err(|_| "The pair workers stopped before the scan finished".to_owned())?;
-                }
-                previous = Some(picture);
-                Ok(())
-            };
-            decode_pass(&probed, settings, &mut emit)
+        let mut nlen = 0usize;
+        for k in 0..nal_length_size {
+            nlen = (nlen << 8) | usize::from(sample[pos + k]);
+        }
+        if nlen == 0 || pos + nal_length_size + nlen > sample.len() {
+            valid_len = false;
+            break;
+        }
+        let nt = sample[pos + nal_length_size] & 0x1F;
+        found_any = true;
+        match nt {
+            5 => has_idr = true,
+            7 => has_sps = true,
+            8 => has_pps = true,
+            _ => {}
+        }
+        pos += nal_length_size + nlen;
+    }
+    if valid_len && found_any {
+        return (has_idr, has_sps && has_pps);
+    }
+    // Fall back to Annex-B start codes.
+    has_idr = false;
+    has_sps = false;
+    has_pps = false;
+    let mut i = 0usize;
+    while i + 3 < sample.len() {
+        let start = if sample[i] == 0 && sample[i + 1] == 0 && sample[i + 2] == 1 {
+            Some(i + 3)
+        } else if i + 4 < sample.len()
+            && sample[i] == 0
+            && sample[i + 1] == 0
+            && sample[i + 2] == 0
+            && sample[i + 3] == 1
+        {
+            Some(i + 4)
+        } else {
+            None
         };
-        drop(task_tx);
-        outcome
-    });
-    outcome?;
-
-    if stats.is_empty() {
-        return Err("The source carries no pictures".to_owned());
-    }
-    let expected = stats.len() as u64 - 1;
-    let mut collected = {
-        let mut guard = results.lock().unwrap_or_else(|error| error.into_inner());
-        std::mem::take(&mut *guard)
-    };
-    collected.sort_by_key(|(index, _)| *index);
-    let complete = collected.len() as u64 == expected
-        && collected.first().is_some_and(|(index, _)| *index == 0)
-        && collected
-            .last()
-            .is_some_and(|(index, _)| *index == expected - 1);
-    if !complete {
-        return Err("The scan lost a pair measurement".to_owned());
-    }
-    Ok(ScanOutput {
-        timing,
-        stats,
-        metrics: collected.into_iter().map(|(_, metric)| metric).collect(),
-    })
-}
-
-/// Decodes one probed source and hands every picture it emits to `emit`, in
-/// display order.
-fn decode_pass(
-    probed: &Probed,
-    settings: &Settings,
-    emit: &mut dyn FnMut(DecodedPicture) -> R<()>,
-) -> R<()> {
-    let bins = settings.histogram_bins as usize;
-    match probed {
-        Probed::Mp4 { tracks, timing } => decode_mp4(&settings.source, tracks, timing, bins, settings, emit),
-        Probed::Matroska { packets, timing } => {
-            decode_matroska(packets, timing, bins, settings, emit)
-        }
-        Probed::Legacy { clip, timing } => decode_legacy(clip, timing, bins, settings, emit),
-    }
-}
-
-/// Decodes one MP4 source: its video track decodes picture by picture in
-/// display order. H.264 decodes through the in-process H.264 decoder and
-/// HEVC through the in-process HEVC decoder.
-fn decode_mp4(
-    path: &Path,
-    tracks: &[crate::media_pipeline::mp4::Mp4Track],
-    timing: &SourceTiming,
-    bins: usize,
-    settings: &Settings,
-    emit: &mut dyn FnMut(DecodedPicture) -> R<()>,
-) -> R<()> {
-    let video = tracks
-        .iter()
-        .find(|track| track.is_video())
-        .ok_or("The MP4 source has no video track")?;
-    match video.codec.as_str() {
-        "avc1" | "avc3" => {
-            let mut decoder =
-                crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?;
-            let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-            let mut window = ReorderWindow::new();
-            let mut decode_tick = 0i64;
-            let limit = picture_limit(video.sizes.len(), settings.max_frames);
-            for index in 0..limit {
-                let sample = crate::media_pipeline::mp4::read_sample(&mut file, video, index)?;
-                let frame = decoder.decode_avcc_sample(&sample)?;
-                check_dimensions(frame.width, frame.height, timing)?;
-                let display_tick = decode_tick
-                    + i64::from(
-                        video
-                            .composition_offsets
-                            .get(index)
-                            .copied()
-                            .unwrap_or(0),
-                    );
-                decode_tick += i64::from(
-                    video
-                        .sample_durations
-                        .get(index)
-                        .copied()
-                        .unwrap_or(video.sample_delta),
-                );
-                let picture = picture_of_luma(frame.y, frame.width, frame.height, bins);
-                for ready in window.push(display_tick, index as u64, picture) {
-                    emit(ready)?;
+        if let Some(off) = start {
+            if off < sample.len() {
+                let nt = sample[off] & 0x1F;
+                match nt {
+                    5 => has_idr = true,
+                    7 => has_sps = true,
+                    8 => has_pps = true,
+                    _ => {}
                 }
             }
-            for ready in window.drain() {
-                emit(ready)?;
+            i = off;
+        } else {
+            i += 1;
+        }
+    }
+    (has_idr, has_sps && has_pps)
+}
+
+/// True when an HVCC sample carries a closed-GOP IDR NAL unit (`IDR_W_RADL`
+/// type 19 or `IDR_N_LP` type 20). CRA (21) is excluded because open-GOP RASL
+/// leading pictures can depend on the preceding GOP.
+fn inspect_hevc_sample_idr(sample: &[u8], nal_length_size: usize) -> bool {
+    let ls = nal_length_size.clamp(1, 4);
+    let mut pos = 0usize;
+    while pos + ls <= sample.len() {
+        let mut nlen = 0usize;
+        for k in 0..ls {
+            nlen = (nlen << 8) | usize::from(sample[pos + k]);
+        }
+        if nlen == 0 || pos + ls + nlen > sample.len() {
+            return false;
+        }
+        let nal_type = (sample[pos + ls] >> 1) & 0x3F;
+        if nal_type == 19 || nal_type == 20 {
+            return true;
+        }
+        pos += ls + nlen;
+    }
+    false
+}
+
+/// Computes safe independent decode ranges `[start..end)` for an MP4 video track
+/// so multiple CPU cores can decode independent GOPs or intra chunks in
+/// parallel while guaranteeing bit-exact identical display ordering.
+fn plan_mp4_units(path: &Path, video: &Mp4Track, limit: usize) -> R<Vec<std::ops::Range<usize>>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if is_intra_only_mp4_codec(&video.codec) {
+        let mut units = Vec::new();
+        let mut start = 0usize;
+        while start < limit {
+            let end = (start + INTRA_CHUNK_FRAMES).min(limit);
+            units.push(start..end);
+            start = end;
+        }
+        return Ok(units);
+    }
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1") {
+        return Ok(vec![0..limit]);
+    }
+    if video.sync_samples.len() < 2 {
+        return Ok(vec![0..limit]);
+    }
+
+    // Precompute display timestamps to guarantee strict monotonic separation
+    // across every GOP boundary (`prefix_max[s - 1] < suffix_min[s]`).
+    let mut display_ticks = Vec::with_capacity(limit);
+    let mut decode_tick = 0i64;
+    for i in 0..limit {
+        let cto = i64::from(video.composition_offsets.get(i).copied().unwrap_or(0));
+        display_ticks.push(decode_tick + cto);
+        decode_tick += i64::from(
+            video
+                .sample_durations
+                .get(i)
+                .copied()
+                .unwrap_or(video.sample_delta),
+        );
+    }
+    let mut prefix_max = vec![i64::MIN; limit];
+    let mut cur_max = i64::MIN;
+    for i in 0..limit {
+        cur_max = cur_max.max(display_ticks[i]);
+        prefix_max[i] = cur_max;
+    }
+    let mut suffix_min = vec![i64::MAX; limit];
+    let mut cur_min = i64::MAX;
+    for i in (0..limit).rev() {
+        cur_min = cur_min.min(display_ticks[i]);
+        suffix_min[i] = cur_min;
+    }
+
+    let is_h264 = matches!(video.codec.as_str(), "avc1" | "avc3");
+    let nal_len_size = if is_h264 {
+        video
+            .avcc_record
+            .get(4)
+            .map(|b| usize::from(b & 0x03) + 1)
+            .unwrap_or(4)
+    } else {
+        video
+            .avcc_record
+            .get(21)
+            .map(|b| usize::from(b & 0x03) + 1)
+            .unwrap_or(4)
+    };
+    let has_config = !video.avcc_record.is_empty();
+
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut splits = vec![0usize];
+    let mut syncs: Vec<usize> = video
+        .sync_samples
+        .iter()
+        .filter_map(|&s| s.checked_sub(1).map(|v| v as usize))
+        .filter(|&idx| idx > 0 && idx < limit)
+        .collect();
+    syncs.sort_unstable();
+    syncs.dedup();
+
+    for idx in syncs {
+        if prefix_max[idx - 1] >= suffix_min[idx] {
+            continue;
+        }
+        let sample = mp4::read_sample(&mut file, video, idx)?;
+        let safe = if is_h264 {
+            let (idr, params) = inspect_h264_sample(&sample, nal_len_size);
+            idr && (has_config || params)
+        } else {
+            has_config && inspect_hevc_sample_idr(&sample, nal_len_size)
+        };
+        if safe {
+            splits.push(idx);
+        }
+    }
+
+    let mut units = Vec::with_capacity(splits.len());
+    for i in 0..splits.len() {
+        let start = splits[i];
+        let end = splits.get(i + 1).copied().unwrap_or(limit);
+        if start < end {
+            units.push(start..end);
+        }
+    }
+    Ok(units)
+}
+
+/// Computes safe independent GOP ranges for a Matroska H.264/HEVC video track.
+fn plan_matroska_units(
+    packets: &crate::legacy_footage::MatroskaVideoPackets,
+    limit: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let is_h264 = packets.codec == "V_MPEG4/ISO/AVC";
+    let is_hevc = packets.codec == "V_MPEGH/ISO/HEVC";
+    if (!is_h264 && !is_hevc) || packets.config.is_empty() || limit < 2 {
+        return vec![0..limit];
+    }
+
+    // Build display ordinals to enforce monotonic separation across GOP splits.
+    let mut display_of = vec![0usize; packets.packets.len()];
+    for (ordinal, &decode_index) in packets.display_to_decode.iter().enumerate() {
+        if decode_index < display_of.len() {
+            display_of[decode_index] = ordinal;
+        }
+    }
+    let mut prefix_max = vec![0usize; limit];
+    let mut cur_max = 0usize;
+    for i in 0..limit {
+        cur_max = cur_max.max(display_of[i]);
+        prefix_max[i] = cur_max;
+    }
+    let mut suffix_min = vec![usize::MAX; limit];
+    let mut cur_min = usize::MAX;
+    for i in (0..limit).rev() {
+        cur_min = cur_min.min(display_of[i]);
+        suffix_min[i] = cur_min;
+    }
+
+    let nal_len_size = if is_h264 {
+        packets
+            .config
+            .get(4)
+            .map(|b| usize::from(b & 0x03) + 1)
+            .unwrap_or(4)
+    } else {
+        packets
+            .config
+            .get(21)
+            .map(|b| usize::from(b & 0x03) + 1)
+            .unwrap_or(4)
+    };
+
+    let mut splits = vec![0usize];
+    for idx in 1..limit {
+        if prefix_max[idx - 1] >= suffix_min[idx] {
+            continue;
+        }
+        let pkt = &packets.packets[idx];
+        let safe = if is_h264 {
+            inspect_h264_sample(pkt, nal_len_size).0
+        } else {
+            inspect_hevc_sample_idr(pkt, nal_len_size)
+        };
+        if safe {
+            splits.push(idx);
+        }
+    }
+    let mut units = Vec::with_capacity(splits.len());
+    for i in 0..splits.len() {
+        let start = splits[i];
+        let end = splits.get(i + 1).copied().unwrap_or(limit);
+        if start < end {
+            units.push(start..end);
+        }
+    }
+    units
+}
+
+/// Completed measurement batch for one independent GOP or intra frame chunk.
+struct UnitResult {
+    stats: Vec<FrameStat>,
+    intra_metrics: Vec<PairMetric>,
+    first_luma: Arc<[u8]>,
+    first_hist: Arc<[u64]>,
+    last_luma: Arc<[u8]>,
+    last_hist: Arc<[u64]>,
+    width: usize,
+    height: usize,
+}
+
+/// Reduces a sequence of decoded pictures inside one unit into its `UnitResult`,
+/// computing intra-unit `PairMetric`s immediately and keeping only the first
+/// and last luma planes for boundary-pair measurement.
+fn measure_unit_pictures<F>(
+    settings: &Settings,
+    decode_into: F,
+) -> R<Option<UnitResult>>
+where
+    F: FnOnce(&mut dyn FnMut(DecodedPicture) -> R<()>) -> R<()>,
+{
+    let block_size = settings.block_size as usize;
+    let block_delta = settings.block_delta;
+    let mut stats: Vec<FrameStat> = Vec::new();
+    let mut intra_metrics: Vec<PairMetric> = Vec::new();
+    let mut first_pic: Option<(Arc<[u8]>, Arc<[u64]>, usize, usize)> = None;
+    let mut prev: Option<DecodedPicture> = None;
+
+    {
+        let mut emit = |pic: DecodedPicture| -> R<()> {
+            stats.push(pic.stat);
+            if first_pic.is_none() {
+                first_pic = Some((
+                    Arc::clone(&pic.luma),
+                    Arc::clone(&pic.histogram),
+                    pic.width,
+                    pic.height,
+                ));
+            }
+            if let Some(ref p) = prev {
+                intra_metrics.push(pair_metric(
+                    &p.luma,
+                    &pic.luma,
+                    &p.histogram,
+                    &pic.histogram,
+                    pic.width,
+                    pic.height,
+                    block_size,
+                    block_delta,
+                ));
+            }
+            prev = Some(pic);
+            Ok(())
+        };
+        decode_into(&mut emit)?;
+    }
+
+    let Some((first_luma, first_hist, width, height)) = first_pic else {
+        return Ok(None);
+    };
+    let last = prev.expect("non-empty unit has a last picture");
+    Ok(Some(UnitResult {
+        stats,
+        intra_metrics,
+        first_luma,
+        first_hist,
+        last_luma: last.luma,
+        last_hist: last.histogram,
+        width,
+        height,
+    }))
+}
+
+/// Decodes one single intra-only MP4 video sample directly to an 8-bit luma
+/// plane.
+fn decode_intra_mp4_sample_luma(
+    codec: &str,
+    sample: &[u8],
+    video: &Mp4Track,
+    path: &Path,
+) -> R<(Vec<u8>, usize, usize)> {
+    let width = video.width as usize;
+    let height = video.height as usize;
+    let color_meta = video
+        .color_nclx
+        .map(|(p, t, m, f)| disc_library::time_remap::ColorMetadata {
+            primaries: p,
+            transfer_characteristics: t,
+            matrix_coefficients: m,
+            full_range: f,
+        })
+        .unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
+    match codec {
+        "v210" | "V210" => {
+            let yuv = crate::footage::unpack_v210(sample, width, height, color_meta)?;
+            let luma: Vec<u8> = yuv.y().iter().map(|&v| ((v >> 2).min(255)) as u8).collect();
+            Ok((luma, width, height))
+        }
+        "P016" | "p016" | "Y216" | "y216" | "Y416" | "y416" => {
+            let chroma = crate::footage::yuv16_chroma_for_fourcc(codec.as_bytes())
+                .ok_or_else(|| format!("Unsupported 16-bit YUV fourcc {codec}"))?;
+            let yuv = crate::footage::unpack_yuv16(sample, width, height, chroma, color_meta)?;
+            let luma: Vec<u8> = yuv.y().iter().map(|&v| (v >> 8) as u8).collect();
+            Ok((luma, width, height))
+        }
+        "b64a" => {
+            let pic = crate::footage::unpack_b64a(sample, width, height)?;
+            let rgb = pic.to_rgb24();
+            let luma = luma_plane(&rgb, width, height)?;
+            Ok((luma, width, height))
+        }
+        "apcn" | "apch" | "apcs" | "apco" | "ap4h" => {
+            let decoded = crate::media_pipeline::prores::decode_prores_frame(sample)?;
+            let luma: Vec<u8> = decoded
+                .y10
+                .iter()
+                .map(|&v| ((v >> 2).min(255)) as u8)
+                .collect();
+            Ok((luma, decoded.width, decoded.height))
+        }
+        "jpeg" | "mjpa" | "mjpg" | "png " => {
+            crate::color_scopes::decode_still_luma8(path, sample)
+        }
+        other => Err(format!(
+            "The MP4 video codec {other} is not decodable by the scene-cut scan"
+        )),
+    }
+}
+
+/// Decodes one sample range `[range.start..range.end)` of an MP4 video track
+/// and hands every decoded picture in display order to `emit`.
+fn decode_mp4_range(
+    path: &Path,
+    video: &Mp4Track,
+    timing: &SourceTiming,
+    range: std::ops::Range<usize>,
+    bins: usize,
+    max_frames_cap: Option<u64>,
+    emit: &mut dyn FnMut(DecodedPicture) -> R<()>,
+) -> R<()> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    match video.codec.as_str() {
+        "avc1" | "avc3" => {
+            let mut decoder = if video.avcc_record.is_empty() {
+                let first = mp4::read_sample(&mut file, video, range.start)?;
+                crate::media_pipeline::h264::BaselineH264Decoder::from_annexb(&first)?
+            } else {
+                crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&video.avcc_record)?
+            };
+            let has_cto = video.composition_offsets.iter().any(|&o| o != 0);
+            let mut window = ReorderWindow::new();
+            let mut decode_tick = 0i64;
+            for index in range {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let (y, width, height) = decoder.decode_avcc_sample_luma(&sample)?;
+                check_dimensions(width, height, timing)?;
+                let picture = picture_of_luma(y, width, height, bins);
+                if !has_cto {
+                    emit(picture)?;
+                } else {
+                    let display_tick = decode_tick
+                        + i64::from(
+                            video
+                                .composition_offsets
+                                .get(index)
+                                .copied()
+                                .unwrap_or(0),
+                        );
+                    decode_tick += i64::from(
+                        video
+                            .sample_durations
+                            .get(index)
+                            .copied()
+                            .unwrap_or(video.sample_delta),
+                    );
+                    for ready in window.push(display_tick, index as u64, picture) {
+                        emit(ready)?;
+                    }
+                }
+            }
+            if has_cto {
+                for ready in window.drain() {
+                    emit(ready)?;
+                }
             }
             Ok(())
         }
         "hvc1" | "hev1" => {
             let mut decoder =
                 crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(&video.avcc_record)?;
-            let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-            let limit = picture_limit(video.sizes.len(), settings.max_frames);
             let mut emitted = 0u64;
-            for index in 0..limit {
-                if settings.max_frames != 0 && emitted >= settings.max_frames {
+            for index in range {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
                     break;
                 }
-                let sample = crate::media_pipeline::mp4::read_sample(&mut file, video, index)?;
+                let sample = mp4::read_sample(&mut file, video, index)?;
                 for frame in decoder.push_sample(&sample)? {
-                    if settings.max_frames != 0 && emitted >= settings.max_frames {
+                    if max_frames_cap.is_some_and(|cap| emitted >= cap) {
                         break;
                     }
                     check_dimensions(frame.width, frame.height, timing)?;
@@ -1068,12 +1645,61 @@ fn decode_mp4(
                 }
             }
             for frame in decoder.flush() {
-                if settings.max_frames != 0 && emitted >= settings.max_frames {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
                     break;
                 }
                 check_dimensions(frame.width, frame.height, timing)?;
                 emit(picture_of_luma(frame.y, frame.width, frame.height, bins))?;
                 emitted += 1;
+            }
+            Ok(())
+        }
+        "m2v1" | "mp2v" => {
+            let mut decoder = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
+            let mut emitted = 0u64;
+            for index in range {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
+                    break;
+                }
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                decoder.push(&sample);
+                for picture in decoder.next_pictures()? {
+                    if max_frames_cap.is_some_and(|cap| emitted >= cap) {
+                        break;
+                    }
+                    check_dimensions(picture.width, picture.height, timing)?;
+                    emit(picture_of_luma(
+                        picture.y,
+                        picture.width,
+                        picture.height,
+                        bins,
+                    ))?;
+                    emitted += 1;
+                }
+            }
+            decoder.finish();
+            for picture in decoder.next_pictures()? {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
+                    break;
+                }
+                check_dimensions(picture.width, picture.height, timing)?;
+                emit(picture_of_luma(
+                    picture.y,
+                    picture.width,
+                    picture.height,
+                    bins,
+                ))?;
+                emitted += 1;
+            }
+            Ok(())
+        }
+        codec if is_intra_only_mp4_codec(codec) => {
+            for index in range {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let (luma, width, height) =
+                    decode_intra_mp4_sample_luma(codec, &sample, video, path)?;
+                check_dimensions(width, height, timing)?;
+                emit(picture_of_luma(luma, width, height, bins))?;
             }
             Ok(())
         }
@@ -1083,29 +1709,27 @@ fn decode_mp4(
     }
 }
 
-/// Decodes one Matroska source: its video track decodes picture by picture
-/// in display order. HEVC decodes through the in-process HEVC decoder; H.264
-/// decodes through the in-process H.264 decoder and reorders through the
-/// container's own display mapping.
-fn decode_matroska(
+/// Decodes one sample range of a Matroska source and hands every decoded
+/// picture in display order to `emit`.
+fn decode_matroska_range(
     packets: &crate::legacy_footage::MatroskaVideoPackets,
     timing: &SourceTiming,
+    range: std::ops::Range<usize>,
     bins: usize,
-    settings: &Settings,
+    max_frames_cap: Option<u64>,
     emit: &mut dyn FnMut(DecodedPicture) -> R<()>,
 ) -> R<()> {
     match packets.codec.as_str() {
         "V_MPEGH/ISO/HEVC" => {
             let mut decoder =
                 crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(&packets.config)?;
-            let limit = picture_limit(packets.packets.len(), settings.max_frames);
             let mut emitted = 0u64;
-            for index in 0..limit {
-                if settings.max_frames != 0 && emitted >= settings.max_frames {
+            for index in range {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
                     break;
                 }
                 for frame in decoder.push_sample(&packets.packets[index])? {
-                    if settings.max_frames != 0 && emitted >= settings.max_frames {
+                    if max_frames_cap.is_some_and(|cap| emitted >= cap) {
                         break;
                     }
                     check_dimensions(frame.width, frame.height, timing)?;
@@ -1114,7 +1738,7 @@ fn decode_matroska(
                 }
             }
             for frame in decoder.flush() {
-                if settings.max_frames != 0 && emitted >= settings.max_frames {
+                if max_frames_cap.is_some_and(|cap| emitted >= cap) {
                     break;
                 }
                 check_dimensions(frame.width, frame.height, timing)?;
@@ -1124,25 +1748,22 @@ fn decode_matroska(
             Ok(())
         }
         "V_MPEG4/ISO/AVC" => {
-            // Map every decode index to its display ordinal, so the reorder
-            // window emits the pictures in display order.
             let mut display_of = vec![0usize; packets.packets.len()];
             for (ordinal, decode_index) in packets.display_to_decode.iter().enumerate() {
                 display_of[*decode_index] = ordinal;
             }
             let mut decoder = if packets.config.is_empty() {
                 crate::media_pipeline::h264::BaselineH264Decoder::from_annexb(
-                    &packets.packets[0],
+                    &packets.packets[range.start],
                 )?
             } else {
                 crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(&packets.config)?
             };
             let mut window = ReorderWindow::new();
-            let limit = picture_limit(packets.packets.len(), settings.max_frames);
-            for index in 0..limit {
-                let frame = decoder.decode_avcc_sample(&packets.packets[index])?;
-                check_dimensions(frame.width, frame.height, timing)?;
-                let picture = picture_of_luma(frame.y, frame.width, frame.height, bins);
+            for index in range {
+                let (y, width, height) = decoder.decode_avcc_sample_luma(&packets.packets[index])?;
+                check_dimensions(width, height, timing)?;
+                let picture = picture_of_luma(y, width, height, bins);
                 let key = i64::try_from(display_of[index]).unwrap_or(i64::MAX);
                 for ready in window.push(key, index as u64, picture) {
                     emit(ready)?;
@@ -1159,27 +1780,446 @@ fn decode_matroska(
     }
 }
 
-/// Decodes one legacy source: the whole clip decodes through the library's
-/// legacy picture reader, and every picture reduces to its luma plane.
-fn decode_legacy(
+/// Decodes one frame range of a legacy clip and hands every picture to `emit`.
+fn decode_legacy_range(
     clip: &crate::footage::Clip,
     timing: &SourceTiming,
+    range: std::ops::Range<usize>,
     bins: usize,
-    settings: &Settings,
     emit: &mut dyn FnMut(DecodedPicture) -> R<()>,
 ) -> R<()> {
-    let limit = picture_limit(clip.frames.len(), settings.max_frames);
-    for index in 0..limit {
+    for index in range {
         let luma = luma_plane(&clip.frames[index], timing.width, timing.height)?;
         emit(picture_of_luma(luma, timing.width, timing.height, bins))?;
     }
     Ok(())
 }
 
+/// Runs a bounded parallel unit scan across `workers` CPU cores, streaming each
+/// unit's `FrameStat` and `PairMetric` measurements into `detector` in strict
+/// deterministic unit order and dropping each unit's planes immediately upon
+/// commit so resident memory stays O(workers).
+fn run_parallel_units<F>(
+    unit_count: usize,
+    workers: usize,
+    settings: &Settings,
+    detector: &mut StreamingDetector,
+    decode_unit: F,
+) -> R<()>
+where
+    F: Fn(usize) -> R<Option<UnitResult>> + Sync,
+{
+    let active_workers = workers.min(unit_count).max(1);
+    let max_in_flight = active_workers.saturating_mul(2).max(2);
+    let block_size = settings.block_size as usize;
+    let block_delta = settings.block_delta;
+
+    struct SharedState {
+        next_dispatch: usize,
+        next_commit: usize,
+        completed: BTreeMap<usize, Option<UnitResult>>,
+        error: Option<String>,
+        finished: bool,
+    }
+
+    let state = Arc::new((
+        Mutex::new(SharedState {
+            next_dispatch: 0,
+            next_commit: 0,
+            completed: BTreeMap::new(),
+            error: None,
+            finished: false,
+        }),
+        Condvar::new(),
+    ));
+
+    let decode_ref = &decode_unit;
+
+    std::thread::scope(|scope| -> R<()> {
+        for _ in 0..active_workers {
+            let state = Arc::clone(&state);
+            scope.spawn(move || loop {
+                let unit_index = {
+                    let (lock, cv) = &*state;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if guard.error.is_some() || guard.finished {
+                            return;
+                        }
+                        if guard.next_dispatch >= unit_count {
+                            return;
+                        }
+                        if guard.next_dispatch < guard.next_commit + max_in_flight {
+                            let idx = guard.next_dispatch;
+                            guard.next_dispatch += 1;
+                            break idx;
+                        }
+                        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+
+                match decode_ref(unit_index) {
+                    Ok(unit) => {
+                        let (lock, cv) = &*state;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.completed.insert(unit_index, unit);
+                        cv.notify_all();
+                    }
+                    Err(err) => {
+                        let (lock, cv) = &*state;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.error.is_none() {
+                            guard.error = Some(err);
+                        }
+                        cv.notify_all();
+                        return;
+                    }
+                }
+            });
+        }
+
+        // Main thread commits completed units in exact sequential order,
+        // measuring boundary pairs and streaming directly into `detector`.
+        let mut prev_tail: Option<(Arc<[u8]>, Arc<[u64]>, FrameStat)> = None;
+        let max_frames_cap = (settings.max_frames != 0).then_some(settings.max_frames);
+
+        loop {
+            let maybe_unit = {
+                let (lock, cv) = &*state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(err) = guard.error.clone() {
+                        guard.finished = true;
+                        cv.notify_all();
+                        return Err(err);
+                    }
+                    if guard.next_commit >= unit_count {
+                        guard.finished = true;
+                        cv.notify_all();
+                        return Ok(());
+                    }
+                    let want = guard.next_commit;
+                    if let Some(unit) = guard.completed.remove(&want) {
+                        guard.next_commit += 1;
+                        cv.notify_all();
+                        break unit;
+                    }
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+
+            let Some(unit) = maybe_unit else {
+                continue;
+            };
+            if unit.stats.is_empty() {
+                continue;
+            }
+            if max_frames_cap.is_some_and(|cap| detector.frames >= cap) {
+                continue;
+            }
+
+            let remaining = max_frames_cap
+                .map(|cap| usize::try_from(cap - detector.frames).unwrap_or(usize::MAX))
+                .unwrap_or(unit.stats.len());
+            let take_count = unit.stats.len().min(remaining);
+            if take_count == 0 {
+                continue;
+            }
+
+            // Boundary pair between previous unit's last picture and this unit's first picture.
+            if let Some((prev_luma, prev_hist, prev_stat)) = prev_tail.take() {
+                let boundary = pair_metric(
+                    &prev_luma,
+                    &unit.first_luma,
+                    &prev_hist,
+                    &unit.first_hist,
+                    unit.width,
+                    unit.height,
+                    block_size,
+                    block_delta,
+                );
+                detector.push_frame(unit.stats[0]);
+                detector.push_pair(boundary, prev_stat, unit.stats[0]);
+            } else {
+                detector.push_frame(unit.stats[0]);
+            }
+
+            for i in 1..take_count {
+                let prev_stat = unit.stats[i - 1];
+                let curr_stat = unit.stats[i];
+                detector.push_frame(curr_stat);
+                detector.push_pair(unit.intra_metrics[i - 1], prev_stat, curr_stat);
+            }
+
+            if take_count == unit.stats.len() {
+                let last_stat = *unit.stats.last().expect("non-empty unit");
+                prev_tail = Some((unit.last_luma, unit.last_hist, last_stat));
+            }
+        }
+    })
+}
+
+/// Runs a single-unit streaming scan with a bounded pool of pair-measurement
+/// workers, committing completed pairs into `detector` in exact order so
+/// full-movie `Vec<FrameStat>` and `Vec<PairMetric>` are never retained.
+fn run_single_unit_streaming<F>(
+    workers: usize,
+    settings: &Settings,
+    detector: &mut StreamingDetector,
+    decode_all: F,
+) -> R<()>
+where
+    F: FnOnce(&mut dyn FnMut(DecodedPicture) -> R<()>) -> R<()>,
+{
+    let capacity = workers.saturating_mul(2).max(2);
+    let (task_tx, task_rx) = mpsc::sync_channel::<PairTask>(capacity);
+    let (done_tx, done_rx) = mpsc::sync_channel::<(u64, PairMetric, FrameStat, FrameStat)>(capacity);
+    let block_size = settings.block_size as usize;
+    let block_delta = settings.block_delta;
+
+    let outcome: R<(u64, Option<FrameStat>)> = std::thread::scope(|scope| {
+        let receiver = Arc::new(Mutex::new(task_rx));
+        for _ in 0..workers {
+            let receiver = Arc::clone(&receiver);
+            let done_tx = done_tx.clone();
+            scope.spawn(move || loop {
+                let task = receiver
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .recv();
+                let Ok(task) = task else { break };
+                let metric = pair_metric(
+                    &task.first,
+                    &task.second,
+                    &task.first_histogram,
+                    &task.second_histogram,
+                    task.width,
+                    task.height,
+                    block_size,
+                    block_delta,
+                );
+                if done_tx
+                    .send((task.index, metric, task.prev_stat, task.curr_stat))
+                    .is_err()
+                {
+                    break;
+                }
+            });
+        }
+        drop(done_tx);
+
+        // Collector thread drains pair metrics in strict sequential order into
+        // `detector`, keeping memory bounded to O(workers).
+        let det = &mut *detector;
+        let collector = scope.spawn(move || -> R<()> {
+            let mut pending: BTreeMap<u64, (PairMetric, FrameStat, FrameStat)> = BTreeMap::new();
+            let mut next_pair = 0u64;
+            while let Ok((idx, metric, prev_stat, curr_stat)) = done_rx.recv() {
+                pending.insert(idx, (metric, prev_stat, curr_stat));
+                while let Some((m, ps, cs)) = pending.remove(&next_pair) {
+                    if next_pair == 0 {
+                        det.push_frame(ps);
+                    }
+                    det.push_frame(cs);
+                    det.push_pair(m, ps, cs);
+                    next_pair += 1;
+                }
+            }
+            if !pending.is_empty() {
+                return Err("The scan lost a pair measurement".to_owned());
+            }
+            Ok(())
+        });
+
+        let mut previous: Option<DecodedPicture> = None;
+        let mut first_only: Option<FrameStat> = None;
+        let mut frames_seen = 0u64;
+        let decode_outcome = {
+            let mut emit = |picture: DecodedPicture| -> R<()> {
+                let index = frames_seen;
+                frames_seen += 1;
+                if index == 0 {
+                    first_only = Some(picture.stat);
+                }
+                if let Some(first) = previous.as_ref() {
+                    let task = PairTask {
+                        index: index - 1,
+                        first: Arc::clone(&first.luma),
+                        second: Arc::clone(&picture.luma),
+                        first_histogram: Arc::clone(&first.histogram),
+                        second_histogram: Arc::clone(&picture.histogram),
+                        width: picture.width,
+                        height: picture.height,
+                        prev_stat: first.stat,
+                        curr_stat: picture.stat,
+                    };
+                    task_tx
+                        .send(task)
+                        .map_err(|_| "The pair workers stopped before the scan finished".to_owned())?;
+                }
+                previous = Some(picture);
+                Ok(())
+            };
+            decode_all(&mut emit)
+        };
+        drop(task_tx);
+        let collect_outcome = collector
+            .join()
+            .unwrap_or_else(|_| Err("The scan collector thread panicked".to_owned()));
+        decode_outcome?;
+        collect_outcome?;
+        Ok((frames_seen, first_only))
+    });
+
+    let (frames_seen, first_only) = outcome?;
+    if frames_seen == 1 {
+        if let Some(stat) = first_only {
+            detector.push_frame(stat);
+        }
+    }
+    Ok(())
+}
+
+/// Decodes one probed source in display order across all usable CPU cores,
+/// streaming every picture and neighbouring pair directly into the detector.
+fn run_scan(probed: Probed, settings: &Settings) -> R<Scan> {
+    let timing = probed.timing();
+    let workers = worker_count(settings.workers);
+    let plane_bytes = (timing.width as u64)
+        .saturating_mul(timing.height as u64)
+        .max(1);
+    let bins = settings.histogram_bins as usize;
+    let planned_frames = probed.planned_frames(settings.max_frames);
+    let needs_reorder = probed.needs_reorder();
+
+    // Plan parallel units before reserving memory so the reservation accurately
+    // accounts for in-flight per-frame `FrameStat` + `PairMetric` batches.
+    enum Plan {
+        Mp4(Vec<std::ops::Range<usize>>),
+        Matroska(Vec<std::ops::Range<usize>>),
+        Legacy(Vec<std::ops::Range<usize>>),
+    }
+
+    let plan = match &probed {
+        Probed::Mp4 { tracks, .. } => {
+            let video = tracks
+                .iter()
+                .find(|t| t.is_video())
+                .ok_or("The MP4 source has no video track")?;
+            let limit = picture_limit(video.sizes.len(), settings.max_frames);
+            Plan::Mp4(plan_mp4_units(&settings.source, video, limit)?)
+        }
+        Probed::Matroska { packets, .. } => {
+            let limit = picture_limit(packets.packets.len(), settings.max_frames);
+            Plan::Matroska(plan_matroska_units(packets, limit))
+        }
+        Probed::Legacy { clip, .. } => {
+            let limit = picture_limit(clip.frames.len(), settings.max_frames);
+            let mut units = Vec::new();
+            let mut start = 0usize;
+            while start < limit {
+                let end = (start + INTRA_CHUNK_FRAMES).min(limit);
+                units.push(start..end);
+                start = end;
+            }
+            Plan::Legacy(units)
+        }
+    };
+
+    let (unit_count, max_unit_frames) = match &plan {
+        Plan::Mp4(u) | Plan::Matroska(u) | Plan::Legacy(u) => (
+            u.len(),
+            u.iter().map(|r| r.len() as u64).max().unwrap_or(0),
+        ),
+    };
+    let in_flight_result_frames = if unit_count > 1 && workers > 1 {
+        let max_units_live = (workers.min(unit_count) as u64).saturating_mul(2);
+        max_units_live
+            .saturating_mul(max_unit_frames)
+            .min(planned_frames)
+    } else {
+        (workers as u64).saturating_mul(2).min(planned_frames)
+    };
+
+    let _lease = reserve_scan_budget(
+        plane_bytes,
+        workers,
+        needs_reorder,
+        probed.resident_bytes(),
+        in_flight_result_frames,
+    )?;
+
+    let mut detector = StreamingDetector::new(timing, settings);
+    let max_cap = (settings.max_frames != 0).then_some(settings.max_frames);
+
+    match (&probed, plan) {
+        (Probed::Mp4 { tracks, .. }, Plan::Mp4(units)) => {
+            let video = tracks
+                .iter()
+                .find(|t| t.is_video())
+                .ok_or("The MP4 source has no video track")?;
+            if units.len() > 1 && workers > 1 {
+                run_parallel_units(units.len(), workers, settings, &mut detector, |idx| {
+                    let range = units[idx].clone();
+                    measure_unit_pictures(settings, |emit| {
+                        decode_mp4_range(&settings.source, video, &timing, range, bins, None, emit)
+                    })
+                })?;
+            } else if let Some(range) = units.into_iter().next() {
+                run_single_unit_streaming(workers, settings, &mut detector, |emit| {
+                    decode_mp4_range(
+                        &settings.source,
+                        video,
+                        &timing,
+                        range,
+                        bins,
+                        max_cap,
+                        emit,
+                    )
+                })?;
+            }
+        }
+        (Probed::Matroska { packets, .. }, Plan::Matroska(units)) => {
+            if units.len() > 1 && workers > 1 {
+                run_parallel_units(units.len(), workers, settings, &mut detector, |idx| {
+                    let range = units[idx].clone();
+                    measure_unit_pictures(settings, |emit| {
+                        decode_matroska_range(packets, &timing, range, bins, None, emit)
+                    })
+                })?;
+            } else if let Some(range) = units.into_iter().next() {
+                run_single_unit_streaming(workers, settings, &mut detector, |emit| {
+                    decode_matroska_range(packets, &timing, range, bins, max_cap, emit)
+                })?;
+            }
+        }
+        (Probed::Legacy { clip, .. }, Plan::Legacy(units)) => {
+            if units.len() > 1 && workers > 1 {
+                run_parallel_units(units.len(), workers, settings, &mut detector, |idx| {
+                    let range = units[idx].clone();
+                    measure_unit_pictures(settings, |emit| {
+                        decode_legacy_range(clip, &timing, range, bins, emit)
+                    })
+                })?;
+            } else if let Some(range) = units.into_iter().next() {
+                run_single_unit_streaming(workers, settings, &mut detector, |emit| {
+                    decode_legacy_range(clip, &timing, range, bins, emit)
+                })?;
+            }
+        }
+        _ => unreachable!("plan matches probed variant"),
+    }
+
+    if detector.frames == 0 {
+        return Err("The source carries no pictures".to_owned());
+    }
+    Ok(detector.finish())
+}
+
 /// The clock of an MP4 video track: its timescale over its sample duration,
 /// reduced. A track whose samples do not all last the same time is measured
 /// over its whole duration, the way the library's own reader measures it.
-fn mp4_frame_rate(track: &crate::media_pipeline::mp4::Mp4Track) -> R<Rational> {
+fn mp4_frame_rate(track: &Mp4Track) -> R<Rational> {
     if track.timescale == 0
         || track.sample_durations.len() != track.sizes.len()
         || track.sample_durations.iter().any(|duration| *duration == 0)
@@ -1247,32 +2287,38 @@ fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
 }
 
 // ---------------------------------------------------------------------------
-// The detection
+// Streaming detection (constant memory in movie length; uses spatial
+// block_change_percent alongside histogram distance and luma delta)
 // ---------------------------------------------------------------------------
 
-/// One declared cut: the first picture of the new scene and the measurements
-/// that declared it.
+/// One declared cut: the first picture of the new scene, the measurements
+/// that declared it, and the luma statistics of the preceding picture.
 #[derive(Clone, Copy, Debug)]
 struct Cut {
     frame: u64,
     histogram_distance: u64,
     luma_delta_hundredths: u64,
     block_change_percent: u64,
+    stat: FrameStat,
 }
 
-/// A run of pictures: the first picture of the run and how many it holds.
+/// A run of pictures: the first picture of the run, how many it holds, and
+/// the luma statistics of its first picture.
 #[derive(Clone, Copy, Debug)]
 struct Run {
     first: u64,
     frames: u64,
+    stat: FrameStat,
 }
 
-/// One chapter of the source: the first picture and the picture after it.
+/// One chapter of the source: the first picture, the exclusive end picture,
+/// and the luma statistics of its opening picture.
 #[derive(Clone, Copy, Debug)]
 struct Chapter {
     index: u32,
     start: u64,
     end: u64,
+    stat: FrameStat,
 }
 
 /// The number of pair measurements the rolling window must hold before it
@@ -1326,181 +2372,238 @@ fn push_window(window: &mut VecDeque<u64>, value: u64, size: usize) {
     window.push_back(value);
 }
 
-/// Declares the cuts of the scan: a pair of neighbouring pictures whose
-/// histogram distance and luma change both rise past the adaptive threshold
-/// of the rolling window that precedes them.
+/// Incremental scene-cut, black-frame and freeze-frame detector.
 ///
-/// The threshold of each signal is the window mean plus the window's
-/// population standard deviation scaled by `cut_margin_percent`, so the
-/// threshold follows the dynamics of the material instead of a fixed number.
-/// A candidate measurement never enters the window, so one hard cut cannot
-/// mask the next, and `cut_gap_frames` keeps one cut from being reported
-/// twice.
-fn detect_cuts(metrics: &[PairMetric], settings: &Settings) -> Vec<Cut> {
-    let margin = settings.cut_margin_percent;
-    let window_size = settings
-        .adaptive_window
-        .max(MIN_ADAPTIVE_HISTORY as u64) as usize;
-    let gap = settings.cut_gap_frames;
-    let mut histogram_window: VecDeque<u64> = VecDeque::with_capacity(window_size);
-    let mut delta_window: VecDeque<u64> = VecDeque::with_capacity(window_size);
-    let mut cuts = Vec::new();
-    let mut last_cut: Option<u64> = None;
-    for (index, metric) in metrics.iter().enumerate() {
-        let pair = index as u64;
-        let speaks = histogram_window.len() >= MIN_ADAPTIVE_HISTORY
-            && delta_window.len() >= MIN_ADAPTIVE_HISTORY;
-        let candidate = speaks
-            && {
-                let (hist_mean, hist_spread) = mean_and_spread(histogram_window.make_contiguous());
-                let (delta_mean, delta_spread) = mean_and_spread(delta_window.make_contiguous());
-                let hist_threshold = hist_mean
-                    .saturating_add(hist_spread.saturating_mul(margin) / 100);
-                let delta_threshold = delta_mean
-                    .saturating_add(delta_spread.saturating_mul(margin) / 100);
-                metric.histogram_distance > hist_threshold
-                    && metric.luma_delta_hundredths > delta_threshold
-            };
+/// Consumes frames and adjacent pairs strictly in display order without
+/// retaining full-movie `FrameStat` or `PairMetric` vectors.
+struct StreamingDetector {
+    timing: SourceTiming,
+    frames: u64,
+    pairs: u64,
+
+    // Cut detection parameters & rolling windows
+    margin: u64,
+    window_size: usize,
+    gap: u64,
+    block_change_floor: u64,
+    histogram_window: VecDeque<u64>,
+    delta_window: VecDeque<u64>,
+    block_window: VecDeque<u64>,
+    last_cut: Option<u64>,
+    cuts: Vec<Cut>,
+    chapters: Vec<Chapter>,
+    current_chapter_start: u64,
+    current_chapter_stat: FrameStat,
+
+    // Black run state
+    black_threshold_scaled: u64,
+    black_spread_scaled: u64,
+    black_min_frames: u64,
+    black_open: Option<(u64, FrameStat)>,
+    black_runs: Vec<Run>,
+
+    // Freeze run state
+    freeze_threshold_scaled: u64,
+    freeze_min_frames: u64,
+    freeze_open: Option<(u64, FrameStat)>,
+    freeze_runs: Vec<Run>,
+}
+
+impl StreamingDetector {
+    fn new(timing: SourceTiming, settings: &Settings) -> Self {
+        let window_size = settings
+            .adaptive_window
+            .max(MIN_ADAPTIVE_HISTORY as u64) as usize;
+        Self {
+            timing,
+            frames: 0,
+            pairs: 0,
+            margin: settings.cut_margin_percent,
+            window_size,
+            gap: settings.cut_gap_frames,
+            block_change_floor: settings.block_change_percent,
+            histogram_window: VecDeque::with_capacity(window_size),
+            delta_window: VecDeque::with_capacity(window_size),
+            block_window: VecDeque::with_capacity(window_size),
+            last_cut: None,
+            cuts: Vec::new(),
+            chapters: Vec::new(),
+            current_chapter_start: 0,
+            current_chapter_stat: FrameStat::default(),
+            black_threshold_scaled: settings.black_threshold.saturating_mul(100),
+            black_spread_scaled: settings.black_spread.saturating_mul(100),
+            black_min_frames: settings.black_min_frames,
+            black_open: None,
+            black_runs: Vec::new(),
+            freeze_threshold_scaled: settings.freeze_threshold.saturating_mul(100),
+            freeze_min_frames: settings.freeze_min_frames,
+            freeze_open: None,
+            freeze_runs: Vec::new(),
+        }
+    }
+
+    fn push_frame(&mut self, stat: FrameStat) {
+        let index = self.frames;
+        self.frames += 1;
+        if index == 0 {
+            self.current_chapter_stat = stat;
+        }
+        let black = stat.mean_hundredths <= self.black_threshold_scaled
+            && stat.spread_hundredths <= self.black_spread_scaled;
+        if black {
+            if self.black_open.is_none() {
+                self.black_open = Some((index, stat));
+            }
+        } else if let Some((first, first_stat)) = self.black_open.take() {
+            let count = index - first;
+            if count >= self.black_min_frames {
+                self.black_runs.push(Run {
+                    first,
+                    frames: count,
+                    stat: first_stat,
+                });
+            }
+        }
+    }
+
+    fn push_pair(&mut self, metric: PairMetric, prev_stat: FrameStat, curr_stat: FrameStat) {
+        let pair = self.pairs;
+        self.pairs += 1;
+
+        // Freeze-run accumulation.
+        let frozen = metric.luma_delta_hundredths <= self.freeze_threshold_scaled;
+        if frozen {
+            if self.freeze_open.is_none() {
+                self.freeze_open = Some((pair, prev_stat));
+            }
+        } else if let Some((first, first_stat)) = self.freeze_open.take() {
+            let count = (pair - first) + 1;
+            if count >= self.freeze_min_frames {
+                self.freeze_runs.push(Run {
+                    first,
+                    frames: count,
+                    stat: first_stat,
+                });
+            }
+        }
+
+        // Scene-cut decision using all three signals: histogram distance,
+        // mean absolute luma change, and spatial block-change percentage.
+        let speaks = self.histogram_window.len() >= MIN_ADAPTIVE_HISTORY
+            && self.delta_window.len() >= MIN_ADAPTIVE_HISTORY
+            && self.block_window.len() >= MIN_ADAPTIVE_HISTORY;
+        let candidate = speaks && {
+            let (hist_mean, hist_spread) =
+                mean_and_spread(self.histogram_window.make_contiguous());
+            let (delta_mean, delta_spread) =
+                mean_and_spread(self.delta_window.make_contiguous());
+            let (block_mean, block_spread) =
+                mean_and_spread(self.block_window.make_contiguous());
+            let hist_threshold = hist_mean
+                .saturating_add(hist_spread.saturating_mul(self.margin) / 100);
+            let delta_threshold = delta_mean
+                .saturating_add(delta_spread.saturating_mul(self.margin) / 100);
+            let block_threshold = block_mean
+                .saturating_add(block_spread.saturating_mul(self.margin) / 100)
+                .min(99);
+            metric.histogram_distance > hist_threshold
+                && metric.luma_delta_hundredths > delta_threshold
+                && metric.block_change_percent >= self.block_change_floor
+                && metric.block_change_percent > block_threshold
+        };
         if candidate {
-            let apart = last_cut.map_or(true, |last| pair >= last.saturating_add(gap));
+            let apart = self
+                .last_cut
+                .map_or(true, |last| pair >= last.saturating_add(self.gap));
             if apart {
-                cuts.push(Cut {
-                    frame: pair + 1,
+                let cut_frame = pair + 1;
+                self.cuts.push(Cut {
+                    frame: cut_frame,
                     histogram_distance: metric.histogram_distance,
                     luma_delta_hundredths: metric.luma_delta_hundredths,
                     block_change_percent: metric.block_change_percent,
+                    stat: prev_stat,
                 });
-                last_cut = Some(pair);
+                if cut_frame > self.current_chapter_start {
+                    self.chapters.push(Chapter {
+                        index: self.chapters.len() as u32,
+                        start: self.current_chapter_start,
+                        end: cut_frame,
+                        stat: self.current_chapter_stat,
+                    });
+                    self.current_chapter_start = cut_frame;
+                    self.current_chapter_stat = curr_stat;
+                }
+                self.last_cut = Some(pair);
             }
-            continue;
+            return;
         }
         push_window(
-            &mut histogram_window,
+            &mut self.histogram_window,
             metric.histogram_distance,
-            window_size,
+            self.window_size,
         );
-        push_window(&mut delta_window, metric.luma_delta_hundredths, window_size);
+        push_window(
+            &mut self.delta_window,
+            metric.luma_delta_hundredths,
+            self.window_size,
+        );
+        push_window(
+            &mut self.block_window,
+            metric.block_change_percent,
+            self.window_size,
+        );
     }
-    cuts
-}
 
-/// The runs of black pictures: a picture is black when its mean luma sits at
-/// or under `black_threshold` and its luma deviation sits at or under
-/// `black_spread`; a run is reported when it holds at least
-/// `black_min_frames` pictures.
-fn black_runs(stats: &[FrameStat], settings: &Settings) -> Vec<Run> {
-    let threshold = settings.black_threshold.saturating_mul(100);
-    let spread = settings.black_spread.saturating_mul(100);
-    let minimum = settings.black_min_frames;
-    let mut runs = Vec::new();
-    let mut start: Option<u64> = None;
-    for (index, stat) in stats.iter().enumerate() {
-        let black = stat.mean_hundredths <= threshold && stat.spread_hundredths <= spread;
-        if black {
-            if start.is_none() {
-                start = Some(index as u64);
+    fn finish(mut self) -> Scan {
+        if let Some((first, first_stat)) = self.black_open.take() {
+            let count = self.frames - first;
+            if count >= self.black_min_frames {
+                self.black_runs.push(Run {
+                    first,
+                    frames: count,
+                    stat: first_stat,
+                });
             }
-        } else if let Some(first) = start.take() {
-            push_run(&mut runs, first, index as u64 - first, minimum);
         }
-    }
-    if let Some(first) = start {
-        push_run(&mut runs, first, stats.len() as u64 - first, minimum);
-    }
-    runs
-}
-
-/// The runs of frozen pictures: a pair of neighbouring pictures is frozen
-/// when its mean absolute luma change sits at or under `freeze_threshold`
-/// luma levels; a run of consecutive frozen pairs holds one picture more
-/// than it does pairs, and is reported when it holds at least
-/// `freeze_min_frames` pictures.
-fn freeze_runs(metrics: &[PairMetric], settings: &Settings) -> Vec<Run> {
-    let threshold = settings.freeze_threshold.saturating_mul(100);
-    let minimum = settings.freeze_min_frames;
-    let mut runs = Vec::new();
-    let mut start: Option<u64> = None;
-    for (index, metric) in metrics.iter().enumerate() {
-        let frozen = metric.luma_delta_hundredths <= threshold;
-        if frozen {
-            if start.is_none() {
-                start = Some(index as u64);
+        if let Some((first, first_stat)) = self.freeze_open.take() {
+            let count = (self.pairs - first) + 1;
+            if count >= self.freeze_min_frames {
+                self.freeze_runs.push(Run {
+                    first,
+                    frames: count,
+                    stat: first_stat,
+                });
             }
-        } else if let Some(first) = start.take() {
-            push_freeze_run(&mut runs, first, index as u64 - first, minimum);
         }
-    }
-    if let Some(first) = start {
-        push_freeze_run(&mut runs, first, metrics.len() as u64 - first, minimum);
-    }
-    runs
-}
-
-/// Reports one run of pictures when it holds at least the minimum.
-fn push_run(runs: &mut Vec<Run>, first: u64, frames: u64, minimum: u64) {
-    if frames >= minimum {
-        runs.push(Run { first, frames });
-    }
-}
-
-/// Reports one run of frozen pictures. A run of `pairs` frozen pairs holds
-/// one picture more than it does pairs.
-fn push_freeze_run(runs: &mut Vec<Run>, first: u64, pairs: u64, minimum: u64) {
-    push_run(runs, first, pairs + 1, minimum);
-}
-
-/// Splits the source into chapters at the declared cuts: the first chapter
-/// starts at the first picture and every chapter that follows starts at the
-/// picture a cut declares.
-fn build_chapters(cuts: &[Cut], frames: u64) -> Vec<Chapter> {
-    let mut chapters = Vec::new();
-    let mut start = 0u64;
-    for (index, cut) in cuts.iter().enumerate() {
-        if cut.frame > start && cut.frame < frames {
-            chapters.push(Chapter {
-                index: index as u32,
-                start,
-                end: cut.frame,
+        if self.current_chapter_start < self.frames {
+            self.chapters.push(Chapter {
+                index: self.chapters.len() as u32,
+                start: self.current_chapter_start,
+                end: self.frames,
+                stat: self.current_chapter_stat,
             });
-            start = cut.frame;
+        }
+        Scan {
+            timing: self.timing,
+            frames: self.frames,
+            cuts: self.cuts,
+            chapters: self.chapters,
+            black: self.black_runs,
+            freeze: self.freeze_runs,
         }
     }
-    chapters.push(Chapter {
-        index: chapters.len() as u32,
-        start,
-        end: frames,
-    });
-    chapters
 }
 
-/// The complete result of one scan: the measurements, the detection and the
-/// clock every report reads.
+/// The complete result of one scan: the detected cuts, chapters, black runs,
+/// freeze runs, and the clock every report reads.
 struct Scan {
     timing: SourceTiming,
     frames: u64,
-    stats: Vec<FrameStat>,
     cuts: Vec<Cut>,
     chapters: Vec<Chapter>,
     black: Vec<Run>,
     freeze: Vec<Run>,
-}
-
-/// Runs the detection over one scan's measurements.
-fn build_scan(output: ScanOutput, settings: &Settings) -> Scan {
-    let frames = output.stats.len() as u64;
-    let cuts = detect_cuts(&output.metrics, settings);
-    let chapters = build_chapters(&cuts, frames);
-    let black = black_runs(&output.stats, settings);
-    let freeze = freeze_runs(&output.metrics, settings);
-    Scan {
-        timing: output.timing,
-        frames,
-        stats: output.stats,
-        cuts,
-        chapters,
-        black,
-        freeze,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1509,12 +2612,6 @@ fn build_scan(output: ScanOutput, settings: &Settings) -> Scan {
 
 /// The clock reading of one frame index, on the clock the source carries,
 /// and whether that clock is drop frame.
-///
-/// A source whose rate is a broadcast rate reads its timecode on that
-/// rate's clock, drop frame or not the way the rate carries it. A source of
-/// any other rate carries no clock of its own, and its reading falls back to
-/// the product's default clock, computed with integer arithmetic so the same
-/// source always produces the same reading.
 fn timecode_of(fps: Rational, index: u64) -> (Timecode, bool) {
     let timebase = Timebase::new(fps);
     match timebase.nominal_rate() {
@@ -1558,14 +2655,17 @@ fn timecode_text(fps: Rational, index: u64) -> String {
     reading.to_text(drop)
 }
 
-/// The Matroska chapter timecode of one frame index: `HH:MM:SS.mmm`.
-fn matroska_timecode(fps: Rational, index: u64) -> String {
+/// Frame index converted to whole milliseconds with exact integer arithmetic.
+fn frame_to_ms(fps: Rational, index: u64) -> u64 {
     let num = u128::try_from(fps.num()).unwrap_or(1).max(1);
     let den = u128::try_from(fps.den()).unwrap_or(1);
-    let milliseconds = u64::try_from(
-        u128::from(index).saturating_mul(1000).saturating_mul(den) / num,
-    )
-    .unwrap_or(u64::MAX);
+    u64::try_from(u128::from(index).saturating_mul(1000).saturating_mul(den) / num)
+        .unwrap_or(u64::MAX)
+}
+
+/// The Matroska chapter timecode of one frame index: `HH:MM:SS.mmm`.
+fn matroska_timecode(fps: Rational, index: u64) -> String {
+    let milliseconds = frame_to_ms(fps, index);
     format!(
         "{:02}:{:02}:{:02}.{:03}",
         milliseconds / 3_600_000,
@@ -1625,7 +2725,9 @@ fn escape_xml(text: &str) -> String {
 /// The chapter list as a Matroska chapter document: one chapter atom per
 /// chapter, carrying its start and end timecodes and its label.
 fn chapters_xml(chapters: &[Chapter], fps: Rational) -> String {
-    let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Chapters>\n  <EditionEntry>\n");
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Chapters>\n  <EditionEntry>\n",
+    );
     for chapter in chapters {
         let last = chapter.end.saturating_sub(1);
         out.push_str("    <ChapterAtom>\n");
@@ -1639,7 +2741,7 @@ fn chapters_xml(chapters: &[Chapter], fps: Rational) -> String {
         ));
         out.push_str("      <ChapterDisplay>\n");
         out.push_str(&format!(
-            "        <ChapterString>Scene {}</ChapterString>\n",
+            "        <ChapterString>{}</ChapterString>\n",
             escape_xml(&format!("Scene {}", chapter.index + 1))
         ));
         out.push_str("        <ChapterLanguage>en</ChapterLanguage>\n");
@@ -1698,15 +2800,8 @@ fn report_csv(scan: &Scan) -> String {
          histogram_distance,luma_delta_hundredths,block_change_percent,\
          mean_hundredths,spread_hundredths\n",
     );
-    let stat = |index: u64| -> (u64, u64) {
-        scan.stats
-            .get(index as usize)
-            .map(|stat| (stat.mean_hundredths, stat.spread_hundredths))
-            .unwrap_or((0, 0))
-    };
     for (index, chapter) in scan.chapters.iter().enumerate() {
         let last = chapter.end.saturating_sub(1);
-        let (mean, spread) = stat(chapter.start);
         out.push_str(&format!(
             "chapter,{},{},{},{},{},0,0,0,{},{}\n",
             index + 1,
@@ -1714,13 +2809,12 @@ fn report_csv(scan: &Scan) -> String {
             last,
             timecode_text(fps, chapter.start),
             timecode_text(fps, last),
-            mean,
-            spread,
+            chapter.stat.mean_hundredths,
+            chapter.stat.spread_hundredths,
         ));
     }
     for (index, cut) in scan.cuts.iter().enumerate() {
         let first = cut.frame.saturating_sub(1);
-        let (mean, spread) = stat(first);
         out.push_str(&format!(
             "cut,{},{},{},{},{},{},{},{},{},{}\n",
             index + 1,
@@ -1731,13 +2825,12 @@ fn report_csv(scan: &Scan) -> String {
             cut.histogram_distance,
             cut.luma_delta_hundredths,
             cut.block_change_percent,
-            mean,
-            spread,
+            cut.stat.mean_hundredths,
+            cut.stat.spread_hundredths,
         ));
     }
     for (index, run) in scan.black.iter().enumerate() {
         let last = run.first + run.frames - 1;
-        let (mean, spread) = stat(run.first);
         out.push_str(&format!(
             "black,{},{},{},{},{},0,0,0,{},{}\n",
             index + 1,
@@ -1745,13 +2838,12 @@ fn report_csv(scan: &Scan) -> String {
             last,
             timecode_text(fps, run.first),
             timecode_text(fps, last),
-            mean,
-            spread,
+            run.stat.mean_hundredths,
+            run.stat.spread_hundredths,
         ));
     }
     for (index, run) in scan.freeze.iter().enumerate() {
         let last = run.first + run.frames - 1;
-        let (mean, spread) = stat(run.first);
         out.push_str(&format!(
             "freeze,{},{},{},{},{},0,0,0,{},{}\n",
             index + 1,
@@ -1759,8 +2851,8 @@ fn report_csv(scan: &Scan) -> String {
             last,
             timecode_text(fps, run.first),
             timecode_text(fps, last),
-            mean,
-            spread,
+            run.stat.mean_hundredths,
+            run.stat.spread_hundredths,
         ));
     }
     out
@@ -1787,30 +2879,17 @@ struct PublishState {
     fresh: Vec<PathBuf>,
 }
 
-/// Writes the five export files into the destination folder by a staged
-/// publish: the collision check runs before any file is touched, every file
-/// is written beside its target first, and a failure part-way through rolls
-/// every published file back.
-///
-/// Returns the name and the byte count of every file written, in publication
-/// order.
-fn write_exports(
-    directory: &Path,
-    overwrite: bool,
-    files: &[(String, Vec<u8>)],
-) -> R<Vec<(String, u64)>> {
-    refuse_parent_traversal(directory, "output")?;
-    if !directory.is_dir() {
-        fs::create_dir_all(directory).map_err(|error| {
-            format!(
-                "The scene_cut output {} could not be created: {error}",
-                directory.display()
-            )
-        })?;
-    }
-    for (name, _) in files {
-        let target = directory.join(name);
-        match fs::symlink_metadata(&target) {
+/// Checks collision and symlink safety for a batch of targets before any
+/// staging file is written.
+fn check_targets_writable(targets: &[PathBuf], overwrite: bool) -> R<()> {
+    for target in targets {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "The scene_cut output {} is a symbolic link, which is refused",
+                    target.display()
+                ));
+            }
             Ok(_) if overwrite => {}
             Ok(_) => {
                 return Err(format!(
@@ -1827,6 +2906,29 @@ fn write_exports(
             }
         }
     }
+    Ok(())
+}
+
+/// Writes the five export files into the destination folder by a staged
+/// publish: the collision check runs before any file is touched, every file
+/// is written beside its target first, and a failure part-way through rolls
+/// every published file back.
+fn write_exports(
+    directory: &Path,
+    overwrite: bool,
+    files: &[(String, Vec<u8>)],
+) -> R<Vec<(String, u64)>> {
+    refuse_parent_traversal(directory, "output")?;
+    if !directory.is_dir() {
+        fs::create_dir_all(directory).map_err(|error| {
+            format!(
+                "The scene_cut output {} could not be created: {error}",
+                directory.display()
+            )
+        })?;
+    }
+    let targets: Vec<PathBuf> = files.iter().map(|(name, _)| directory.join(name)).collect();
+    check_targets_writable(&targets, overwrite)?;
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (name, bytes) in files {
         let target = directory.join(name);
@@ -1840,22 +2942,29 @@ fn write_exports(
         })?;
         staged.push((staging, target));
     }
+    commit_staged(&staged)?;
+    Ok(files
+        .iter()
+        .map(|(name, bytes)| (name.clone(), bytes.len() as u64))
+        .collect())
+}
+
+/// Atomically publishes staged files over their targets, rolling back cleanly
+/// on any error.
+fn commit_staged(staged: &[(PathBuf, PathBuf)]) -> R<()> {
     let mut state = PublishState {
         backups: Vec::new(),
         fresh: Vec::new(),
     };
-    let outcome = publish_staged(&staged, &mut state);
+    let outcome = publish_staged(staged, &mut state);
     if let Err(error) = outcome {
-        rollback(&staged, &state);
+        rollback(staged, &state);
         return Err(error);
     }
     for (backup, _) in &state.backups {
         let _ = fs::remove_file(backup);
     }
-    Ok(files
-        .iter()
-        .map(|(name, bytes)| (name.clone(), bytes.len() as u64))
-        .collect())
+    Ok(())
 }
 
 /// Publishes every staged file over its target, keeping a backup of every
@@ -1868,6 +2977,7 @@ fn publish_staged(staged: &[(PathBuf, PathBuf)], state: &mut PublishState) -> R<
                     .parent()
                     .unwrap_or(Path::new("."))
                     .join(format!(".{}-backup", target_display(target)));
+                let _ = fs::remove_file(&backup);
                 fs::rename(target, &backup).map_err(|error| {
                     format!(
                         "The scene_cut target {} could not be backed up: {error}",
@@ -1925,36 +3035,549 @@ fn rollback(staged: &[(PathBuf, PathBuf)], state: &PublishState) {
 }
 
 // ---------------------------------------------------------------------------
+// Real media cutting (`action = "cut"`)
+// ---------------------------------------------------------------------------
+
+/// One written media file produced by the `cut` action.
+struct CutSegmentOutput {
+    index: u32,
+    file: String,
+    path: PathBuf,
+    first_frame: u64,
+    last_frame: u64,
+    frames: u64,
+    bytes: u64,
+    method: &'static str,
+}
+
+/// Decodes a source clip into RGB24 frames + audio tracks for frame-accurate
+/// scene re-encoding, supporting every MP4 codec `scene_cut` accepts in
+/// addition to every format `footage::read` handles.
+fn read_clip_for_cut(path: &Path) -> R<crate::footage::Clip> {
+    if let Ok(clip) = crate::footage::read(path) {
+        return Ok(clip);
+    }
+    // Handle MP4/MOV codecs that `scene_cut` decodes in-house (ProRes, MPEG-2,
+    // MJPEG, PNG) when `footage::read` declines them.
+    let tracks = mp4::read_tracks(path)?;
+    let video = tracks
+        .iter()
+        .find(|t| t.is_video())
+        .ok_or("The MP4 source has no video track")?;
+    let width = video.width as usize;
+    let height = video.height as usize;
+    let fps_rat = mp4_frame_rate(video)?;
+    let fps = (
+        u32::try_from(fps_rat.num()).map_err(|_| "Picture rate overflows")?,
+        u32::try_from(fps_rat.den()).map_err(|_| "Picture rate overflows")?,
+    );
+    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut frames = Vec::with_capacity(video.sizes.len());
+    match video.codec.as_str() {
+        "apcn" | "apch" | "apcs" | "apco" | "ap4h" => {
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let decoded = crate::media_pipeline::prores::decode_prores_frame(&sample)?;
+                let (y, u, v) = decoded.to_yuv420p_8bit();
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                    &y,
+                    &u,
+                    &v,
+                    decoded.width,
+                    decoded.height,
+                )?);
+            }
+        }
+        "m2v1" | "mp2v" => {
+            let mut decoder = crate::media_pipeline::mpeg2::Mpeg2Reader::new();
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                decoder.push(&sample);
+                for picture in decoder.next_pictures()? {
+                    frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                        &picture.y,
+                        &picture.cb,
+                        &picture.cr,
+                        picture.width,
+                        picture.height,
+                    )?);
+                }
+            }
+            decoder.finish();
+            for picture in decoder.next_pictures()? {
+                frames.push(crate::media_pipeline::color::yuv420p_to_rgb24(
+                    &picture.y,
+                    &picture.cb,
+                    &picture.cr,
+                    picture.width,
+                    picture.height,
+                )?);
+            }
+        }
+        "jpeg" | "mjpa" | "mjpg" | "png " => {
+            for index in 0..video.sizes.len() {
+                let sample = mp4::read_sample(&mut file, video, index)?;
+                let (frame, _) = crate::color_scopes::decode_still_picture(path, &sample, false)?;
+                let (r, g, b) = frame.to_eight_bit();
+                let mut rgb = Vec::with_capacity(frame.width * frame.height * 3);
+                for idx in 0..frame.width * frame.height {
+                    rgb.push(r[idx]);
+                    rgb.push(g[idx]);
+                    rgb.push(b[idx]);
+                }
+                frames.push(rgb);
+            }
+        }
+        other => {
+            return Err(format!(
+                "The MP4 video codec {other} cannot be re-encoded for cutting"
+            ))
+        }
+    }
+    let audio = crate::footage::read_mp4_audio_only(path).unwrap_or_default();
+    Ok(crate::footage::Clip {
+        width,
+        height,
+        fps,
+        frames,
+        audio,
+    })
+}
+
+/// Slices a decoded `Soundtrack` to the exact frame span `[start_frame..end_frame)`.
+fn slice_soundtrack(
+    track: &Soundtrack,
+    start_frame: u64,
+    end_frame: u64,
+    fps: Rational,
+) -> Soundtrack {
+    let fps_num = u128::try_from(fps.num()).unwrap_or(1).max(1);
+    let fps_den = u128::try_from(fps.den()).unwrap_or(1);
+    let rate = u128::from(track.sample_rate);
+    let total_audio_frames = track.frames();
+    let start_sample = usize::try_from(
+        u128::from(start_frame)
+            .saturating_mul(fps_den)
+            .saturating_mul(rate)
+            / fps_num,
+    )
+    .unwrap_or(total_audio_frames)
+    .min(total_audio_frames);
+    let end_sample = usize::try_from(
+        u128::from(end_frame)
+            .saturating_mul(fps_den)
+            .saturating_mul(rate)
+            / fps_num,
+    )
+    .unwrap_or(total_audio_frames)
+    .min(total_audio_frames)
+    .max(start_sample);
+    let channels = track.channels.max(1);
+    let mut out = Soundtrack::new(
+        track.sample_rate,
+        channels,
+        track.samples[start_sample * channels..end_sample * channels].to_vec(),
+    );
+    out.language = track.language;
+    out.name = track.name.clone();
+    out.source_pcm_bits = track.source_pcm_bits;
+    out
+}
+
+/// Attempts a fast lossless stream-copy of sample range `[start..end)` from a
+/// clean MP4 source into `staging_path` with optional `chpl` chapters and zero
+/// non-playback metadata. Returns `Ok(true)` if stream-copied, `Ok(false)` if
+/// the caller should use the frame-accurate decoded re-encode path.
+fn try_stream_copy_mp4_range(
+    source: &Path,
+    staging_path: &Path,
+    start: usize,
+    end: usize,
+    chapters: &[MarkerSpan],
+) -> R<bool> {
+    let Ok(tracks) = mp4::read_tracks(source) else {
+        return Ok(false);
+    };
+    let Some(video) = tracks.iter().find(|t| t.is_video()) else {
+        return Ok(false);
+    };
+    if !matches!(video.codec.as_str(), "avc1" | "avc3" | "hvc1" | "hev1")
+        || video.avcc_record.is_empty()
+        || video.composition_offsets.iter().any(|&o| o != 0)
+        || video.timescale == 0
+        || video.sample_delta == 0
+        || video.sample_durations.iter().any(|&d| d != video.sample_delta)
+        || start >= end
+        || end > video.sizes.len()
+    {
+        return Ok(false);
+    }
+
+    // Every sample is a keyframe when `sync_samples` is empty; otherwise `start`
+    // must be a verified keyframe sample so the segment starts cleanly.
+    let is_key = |idx: usize| -> bool {
+        if video.sync_samples.is_empty() {
+            true
+        } else {
+            let one_based = (idx + 1) as u32;
+            video.sync_samples.binary_search(&one_based).is_ok()
+                || video.sync_samples.contains(&one_based)
+        }
+    };
+    if !is_key(start) {
+        return Ok(false);
+    }
+
+    // Verify all audio tracks are copyable and align cleanly on this span.
+    let mut audio_plans: Vec<(&Mp4Track, std::ops::Range<usize>)> = Vec::new();
+    for sound in tracks.iter().filter(|t| &t.handler == b"soun") {
+        if !matches!(sound.codec.as_str(), "mp4a" | "ac-3")
+            || (sound.codec == "mp4a"
+                && crate::media_pipeline::aac_lc::validate_aac_lc_config(sound.aac_config())
+                    .is_err())
+            || sound.sample_delta == 0
+            || sound.timescale == 0
+            || sound.sample_durations.iter().any(|&d| d != sound.sample_delta)
+        {
+            return Ok(false);
+        }
+        let boundary = |frame: usize| -> Option<usize> {
+            let ticks = (frame as u128) * (video.sample_delta as u128) * (sound.timescale as u128);
+            let period = (video.timescale as u128) * (sound.sample_delta as u128);
+            if period == 0 || ticks % period != 0 {
+                return None;
+            }
+            usize::try_from(ticks / period)
+                .ok()
+                .filter(|&i| i <= sound.sizes.len())
+        };
+        let (Some(lo), Some(hi)) = (boundary(start), boundary(end)) else {
+            return Ok(false);
+        };
+        audio_plans.push((sound, lo..hi));
+    }
+
+    let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
+    let fps = (video.timescale / video.sample_delta).max(1);
+    let _ = fs::remove_file(staging_path);
+    let mut writer = Mp4Writer::create(
+        staging_path,
+        video.width,
+        video.height,
+        fps,
+        &MediaTags::default(),
+        chapters,
+    )?;
+    writer.set_picture_rate(video.timescale, video.sample_delta)?;
+    let sample_fourcc: [u8; 4] = video
+        .codec
+        .as_bytes()
+        .try_into()
+        .unwrap_or(*b"avc1");
+    let config_fourcc = if matches!(video.codec.as_str(), "hvc1" | "hev1") {
+        *b"hvcC"
+    } else {
+        *b"avcC"
+    };
+    writer.set_video_codec(sample_fourcc, config_fourcc, video.avcc_record.clone());
+    if let Some((p, t, m, f)) = video.color_nclx {
+        writer.set_color_info(p, t, m, f);
+    }
+    for index in start..end {
+        let sample = mp4::read_sample(&mut input, video, index)?;
+        writer.write_video_sample(&sample, is_key(index))?;
+    }
+    for (track, range) in audio_plans {
+        let spec = if track.is_ac3 {
+            AudioTrackSpec::ac3(&track.name, track.language, track.sample_rate, track.channels)
+        } else {
+            AudioTrackSpec::aac(
+                &track.name,
+                track.language,
+                track.sample_rate,
+                track.channels,
+                track.audio_specific_config,
+            )
+        };
+        let id = writer.add_audio(spec);
+        writer.set_audio_frame_samples(id, track.sample_delta);
+        for index in range {
+            let sample = mp4::read_sample(&mut input, track, index)?;
+            writer.write_audio_sample(id, &sample)?;
+        }
+    }
+    writer.finish()?;
+    Ok(true)
+}
+
+/// Builds Nero `chpl` chapter spans for the detected scenes.
+fn mp4_chapter_markers(chapters: &[Chapter], fps: Rational) -> Vec<MarkerSpan> {
+    chapters
+        .iter()
+        .map(|chapter| MarkerSpan {
+            start_ms: frame_to_ms(fps, chapter.start),
+            end_ms: frame_to_ms(fps, chapter.end),
+            kind: MarkerKind::Chapter,
+            label: format!("Scene {}", chapter.index + 1),
+        })
+        .collect()
+}
+
+/// Runs the `cut` action: writes real playable media files split by detected
+/// scenes (`cut_mode = "segments"`) or a single chaptered cut MP4
+/// (`cut_mode = "chaptered"`), with atomic staged publishing and metadata
+/// hygiene.
+fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
+    let destination = settings
+        .output
+        .as_deref()
+        .ok_or("The scene_cut field output is required")?;
+    refuse_parent_traversal(destination, "output")?;
+    if destination == settings.source.as_path() {
+        return Err("The scene_cut output must not match the source".to_owned());
+    }
+    let bitrate = u32::try_from(settings.bitrate_kbps)
+        .map_err(|_| "The scene_cut field bitrate_kbps overflows".to_owned())?;
+    let fps = scan.timing.fps;
+
+    if settings.cut_mode == "chaptered" {
+        let target = if destination
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+        {
+            if let Some(parent) = destination.parent() {
+                if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("The scene_cut output folder could not be created: {e}")
+                    })?;
+                }
+            }
+            destination.to_path_buf()
+        } else {
+            if !destination.is_dir() {
+                fs::create_dir_all(destination).map_err(|e| {
+                    format!(
+                        "The scene_cut output {} could not be created: {e}",
+                        destination.display()
+                    )
+                })?;
+            }
+            let stem = settings
+                .source
+                .file_stem()
+                .map(|n| n.to_string_lossy().into_owned())
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| "source".to_owned());
+            destination.join(format!("{stem}_cut.mp4"))
+        };
+        if target == settings.source {
+            return Err("The scene_cut output must not match the source".to_owned());
+        }
+        check_targets_writable(&[target.clone()], settings.overwrite)?;
+        let parent = target.parent().unwrap_or(Path::new("."));
+        let file_name = target_display(&target);
+        let staging = parent.join(format!(".scene-cut-staging-{file_name}"));
+        let _ = fs::remove_file(&staging);
+        let markers = mp4_chapter_markers(&scan.chapters, fps);
+        let end_frame = usize::try_from(scan.frames).map_err(|_| "Frame count overflow")?;
+        let copied = if settings.stream_copy {
+            try_stream_copy_mp4_range(&settings.source, &staging, 0, end_frame, &markers)?
+        } else {
+            false
+        };
+        let method = if copied {
+            "stream_copy"
+        } else {
+            let mut clip = read_clip_for_cut(&settings.source)?;
+            if clip.frames.len() > end_frame {
+                clip.frames.truncate(end_frame);
+                clip.audio = clip
+                    .audio
+                    .iter()
+                    .map(|a| slice_soundtrack(a, 0, scan.frames, fps))
+                    .collect();
+            }
+            crate::footage::write_with_chapters(
+                &staging,
+                &clip,
+                bitrate,
+                &MediaTags::default(),
+                &markers,
+            )?;
+            "reencode"
+        };
+        let bytes = fs::metadata(&staging).map_err(|e| e.to_string())?.len();
+        commit_staged(&[(staging, target.clone())])?;
+        let segment = CutSegmentOutput {
+            index: 1,
+            file: file_name.clone(),
+            path: target,
+            first_frame: 0,
+            last_frame: scan.frames.saturating_sub(1),
+            frames: scan.frames,
+            bytes,
+            method,
+        };
+        return Ok(report_json(
+            scan,
+            settings,
+            &[(file_name, bytes)],
+            &[segment],
+        ));
+    }
+
+    // Default `cut_mode = "segments"`: split into one playable MP4 per scene.
+    if !destination.is_dir() {
+        fs::create_dir_all(destination).map_err(|error| {
+            format!(
+                "The scene_cut output {} could not be created: {error}",
+                destination.display()
+            )
+        })?;
+    }
+    let digits = if scan.chapters.len() >= 1000 { 4 } else { 3 };
+    let mut plan_entries: Vec<(&Chapter, String, PathBuf, PathBuf)> =
+        Vec::with_capacity(scan.chapters.len());
+    let mut targets = Vec::with_capacity(scan.chapters.len());
+    for chapter in &scan.chapters {
+        let name = format!("scene_{:0width$}.mp4", chapter.index + 1, width = digits);
+        let target = destination.join(&name);
+        if target == settings.source {
+            return Err("The scene_cut output must not match the source".to_owned());
+        }
+        let staging = destination.join(format!(".scene-cut-staging-{name}"));
+        targets.push(target.clone());
+        plan_entries.push((chapter, name, target, staging));
+    }
+    check_targets_writable(&targets, settings.overwrite)?;
+
+    let mut decoded_clip: Option<crate::footage::Clip> = None;
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(plan_entries.len());
+    let mut segments: Vec<CutSegmentOutput> = Vec::with_capacity(plan_entries.len());
+    let mut exports: Vec<(String, u64)> = Vec::with_capacity(plan_entries.len());
+
+    let write_outcome: R<()> = (|| {
+        for (chapter, name, target, staging) in &plan_entries {
+            let start = usize::try_from(chapter.start).map_err(|_| "Frame index overflow")?;
+            let end = usize::try_from(chapter.end).map_err(|_| "Frame index overflow")?;
+            if start >= end {
+                continue;
+            }
+            let _ = fs::remove_file(staging);
+            let copied = if settings.stream_copy {
+                try_stream_copy_mp4_range(&settings.source, staging, start, end, &[])?
+            } else {
+                false
+            };
+            let method = if copied {
+                "stream_copy"
+            } else {
+                if decoded_clip.is_none() {
+                    decoded_clip = Some(read_clip_for_cut(&settings.source)?);
+                }
+                let clip = decoded_clip.as_ref().expect("clip loaded");
+                if end > clip.frames.len() {
+                    return Err(format!(
+                        "Scene {} frame span {}..{} exceeds decoded clip length {}",
+                        chapter.index + 1,
+                        start,
+                        end,
+                        clip.frames.len()
+                    ));
+                }
+                let seg_clip = crate::footage::Clip {
+                    width: clip.width,
+                    height: clip.height,
+                    fps: clip.fps,
+                    frames: clip.frames[start..end].to_vec(),
+                    audio: clip
+                        .audio
+                        .iter()
+                        .map(|a| slice_soundtrack(a, chapter.start, chapter.end, fps))
+                        .collect(),
+                };
+                crate::footage::write_with_tags(staging, &seg_clip, bitrate, &MediaTags::default())?;
+                "reencode"
+            };
+            let bytes = fs::metadata(staging).map_err(|e| e.to_string())?.len();
+            staged.push((staging.clone(), target.clone()));
+            exports.push((name.clone(), bytes));
+            segments.push(CutSegmentOutput {
+                index: chapter.index + 1,
+                file: name.clone(),
+                path: target.clone(),
+                first_frame: chapter.start,
+                last_frame: chapter.end.saturating_sub(1),
+                frames: chapter.end.saturating_sub(chapter.start),
+                bytes,
+                method,
+            });
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = write_outcome {
+        for (_, _, _, staging) in &plan_entries {
+            let _ = fs::remove_file(staging);
+        }
+        return Err(err);
+    }
+
+    commit_staged(&staged)?;
+    Ok(report_json(scan, settings, &exports, &segments))
+}
+
+// ---------------------------------------------------------------------------
 // The report
 // ---------------------------------------------------------------------------
 
 /// The settings one scan ran with, as the JSON the report carries.
 fn settings_json(settings: &Settings) -> Value {
-    json!({
-        "action": settings.action,
-        "workers": settings.workers,
-        "max_frames": settings.max_frames,
-        "histogram_bins": settings.histogram_bins,
-        "block_size": settings.block_size,
-        "block_delta": settings.block_delta,
-        "adaptive_window": settings.adaptive_window,
-        "cut_margin_percent": settings.cut_margin_percent,
-        "cut_gap_frames": settings.cut_gap_frames,
-        "black_threshold": settings.black_threshold,
-        "black_spread": settings.black_spread,
-        "black_min_frames": settings.black_min_frames,
-        "freeze_threshold": settings.freeze_threshold,
-        "freeze_min_frames": settings.freeze_min_frames,
-    })
+    let mut map = Map::new();
+    map.insert("action".into(), json!(settings.action));
+    map.insert("workers".into(), json!(settings.workers));
+    map.insert("max_frames".into(), json!(settings.max_frames));
+    map.insert("histogram_bins".into(), json!(settings.histogram_bins));
+    map.insert("block_size".into(), json!(settings.block_size));
+    map.insert("block_delta".into(), json!(settings.block_delta));
+    map.insert(
+        "block_change_percent".into(),
+        json!(settings.block_change_percent),
+    );
+    map.insert("adaptive_window".into(), json!(settings.adaptive_window));
+    map.insert(
+        "cut_margin_percent".into(),
+        json!(settings.cut_margin_percent),
+    );
+    map.insert("cut_gap_frames".into(), json!(settings.cut_gap_frames));
+    map.insert("black_threshold".into(), json!(settings.black_threshold));
+    map.insert("black_spread".into(), json!(settings.black_spread));
+    map.insert("black_min_frames".into(), json!(settings.black_min_frames));
+    map.insert("freeze_threshold".into(), json!(settings.freeze_threshold));
+    map.insert(
+        "freeze_min_frames".into(),
+        json!(settings.freeze_min_frames),
+    );
+    if settings.action == "cut" {
+        map.insert("cut_mode".into(), json!(settings.cut_mode));
+        map.insert("bitrate_kbps".into(), json!(settings.bitrate_kbps));
+        map.insert("stream_copy".into(), json!(settings.stream_copy));
+    }
+    Value::Object(map)
 }
 
 /// The complete result of one scan as one JSON document: the source, its
 /// clock, the cuts, the chapters, the black runs and the freeze runs, the
-/// settings the scan ran with, and the files one export wrote.
-fn report_json(scan: &Scan, settings: &Settings, exports: &[(String, u64)]) -> Value {
+/// settings the scan ran with, the files exported, and any cut media segments.
+fn report_json(
+    scan: &Scan,
+    settings: &Settings,
+    exports: &[(String, u64)],
+    segments: &[CutSegmentOutput],
+) -> Value {
     let fps = scan.timing.fps;
     let timebase = Timebase::new(fps);
-    json!({
+    let mut out = json!({
         "operation": "scene_cut",
         "action": settings.action,
         "source": settings.source.display().to_string(),
@@ -2000,12 +3623,30 @@ fn report_json(scan: &Scan, settings: &Settings, exports: &[(String, u64)]) -> V
             "file": name,
             "bytes": bytes,
         })).collect::<Vec<_>>(),
-    })
+    });
+    if !segments.is_empty() || settings.action == "cut" {
+        out["segments"] = json!(segments
+            .iter()
+            .map(|seg| json!({
+                "index": seg.index,
+                "file": seg.file,
+                "path": seg.path.display().to_string(),
+                "first_frame": seg.first_frame,
+                "last_frame": seg.last_frame,
+                "frames": seg.frames,
+                "start_timecode": timecode_text(fps, seg.first_frame),
+                "end_timecode": timecode_text(fps, seg.last_frame),
+                "bytes": seg.bytes,
+                "method": seg.method,
+            }))
+            .collect::<Vec<_>>());
+    }
+    out
 }
 
 /// Runs the `analyze` action: the scan and its report, no files written.
 fn analyse(scan: &Scan, settings: &Settings) -> Value {
-    report_json(scan, settings, &[])
+    report_json(scan, settings, &[], &[])
 }
 
 /// Runs the `export` action: the scan, the five export files, and the report
@@ -2022,7 +3663,7 @@ fn export(scan: &Scan, settings: &Settings) -> R<Value> {
         .map(|name| name.to_string_lossy().into_owned())
         .filter(|name| !name.is_empty())
         .unwrap_or_else(|| "source".to_owned());
-    let report = report_json(scan, settings, &[]);
+    let report = report_json(scan, settings, &[], &[]);
     let files: Vec<(String, Vec<u8>)> = vec![
         (
             EXPORT_NAMES[0].to_owned(),
@@ -2044,7 +3685,7 @@ fn export(scan: &Scan, settings: &Settings) -> R<Value> {
         ),
     ];
     let written = write_exports(directory, settings.overwrite, &files)?;
-    Ok(report_json(scan, settings, &written))
+    Ok(report_json(scan, settings, &written, &[]))
 }
 
 // ---------------------------------------------------------------------------
@@ -2052,7 +3693,7 @@ fn export(scan: &Scan, settings: &Settings) -> R<Value> {
 // ---------------------------------------------------------------------------
 
 /// Runs the operation on one request: the scan, the detection, and the
-/// report or the export the action names.
+/// report, sidecar export, or real media cut the action names.
 pub fn operation(input: &Value) -> R<Value> {
     let fields = input
         .as_object()
@@ -2060,11 +3701,10 @@ pub fn operation(input: &Value) -> R<Value> {
     let settings = settings_from(fields, true)?;
     let probe = probe_source(&settings.source)?;
     let scan = run_scan(probe, &settings)?;
-    let scan = build_scan(scan, &settings);
     match settings.action.as_str() {
         "analyze" => Ok(analyse(&scan, &settings)),
         "export" => export(&scan, &settings),
+        "cut" => cut_media(&scan, &settings),
         other => Err(format!("Unknown scene_cut action {other}")),
     }
 }
-

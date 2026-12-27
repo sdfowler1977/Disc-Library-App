@@ -3451,8 +3451,9 @@ mod active_topology_tests {
 }
 #[path = "../src/detail.rs"]
 mod detail;
-#[path = "../src/memory_budget.rs"]
-mod memory_budget;
+// Share the production memory-mode singleton with the streaming backend.
+// Path-loading the file here creates a distinct ResourceMode type and policy.
+use disc_library::memory_budget;
 #[path = "../src/denoise_grain.rs"]
 mod denoise_grain;
 #[path = "../src/pgs_subtitles.rs"]
@@ -3590,11 +3591,12 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
+
+#[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
-#[cfg(windows)]
-#[path = "../src/streaming_backend.rs"]
-mod streaming_backend;
 #[cfg(windows)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
@@ -3622,15 +3624,35 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
-// The legacy footage decoder, loaded through a shim copy of the source
-// file: a bare child declaration inside a path-loaded module resolves one
-// directory up, so the copy names each child with an explicit path instead.
 #[cfg(windows)]
-#[path = "support/legacy_footage_shim.rs"]
-mod legacy_footage;
+#[path = "../src"]
+mod readers {
+    pub mod legacy_footage;
+}
+#[cfg(windows)]
+use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+mod per_app_audio {
+    #[path = "../../src/per_app_audio/source.rs"]
+    mod source;
+    pub(crate) use source::AppStream;
+    type R<T> = Result<T, String>;
+    fn text<'a>(input: &'a serde_json::Value, key: &str) -> R<Option<&'a str>> {
+        match input.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => {
+                Ok(Some(s.trim()))
+            }
+            Some(serde_json::Value::String(_)) => {
+                Err(format!("The {key} must not be blank or contain NUL."))
+            }
+            _ => Err(format!("The {key} must be text.")),
+        }
+    }
+}
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
@@ -5214,4 +5236,50 @@ fn multi_monitor_enumeration_reports_sane_geometry() {
     assert_eq!(scale_from_dpi(72), 75);
     assert_eq!(scale_from_dpi(0), 50);
     assert_eq!(scale_from_dpi(10_000), 500);
+}
+
+#[test]
+fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
+    disc_library::streaming_outputs::reset_live_vcam_ring();
+    // Invalid geometry and truncated BGRA payloads must truthfully fail, never silently succeed.
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(0, 0, 180, 30, 0, &[])
+            .is_err(),
+        "zero width must return an error"
+    );
+    assert!(
+        disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+            0,
+            64,
+            36,
+            30,
+            0,
+            &[0u8; 16],
+        )
+        .is_err(),
+        "truncated BGRA payload must return an error"
+    );
+
+    let bgra = vec![0x80u8; 64 * 36 * 4];
+    let r1 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        0, 64, 36, 30, 0, &bgra,
+    )
+    .expect("valid production virtual camera frame publishes");
+    assert!(r1.accepted);
+    assert_eq!(r1.frames_published, 1);
+    assert_eq!(r1.ring_depth, 1);
+    assert_eq!(r1.width, 64);
+    assert_eq!(r1.height, 36);
+
+    let r2 = disc_library::streaming_outputs::publish_live_recorder_vcam_frame(
+        1, 64, 36, 30, 33, &bgra,
+    )
+    .expect("second frame publishes to the same shared production ring");
+    assert_eq!(r2.frames_published, 2);
+    assert_eq!(r2.ring_depth, 2);
+    let last = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+        .expect("last receipt recorded");
+    assert_eq!(last.frames_published, 2);
+    assert_eq!(last.pts_ms, 33);
+    disc_library::streaming_outputs::reset_live_vcam_ring();
 }

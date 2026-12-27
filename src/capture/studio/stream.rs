@@ -1086,6 +1086,12 @@ pub struct RtmpConnection {
     stream_id: u32,
     headers: HashMap<u32, ChunkHeader>,
     wire_bytes_sent: u64,
+    packets_sent: u64,
+    /// Round-trip time measured only from real peer round-trips (handshake /
+    /// command reply), never blended with local `write_all` call duration.
+    rtt_ms: Option<f64>,
+    /// Local `write_all`/flush duration diagnostic (not RTT or buffer depth).
+    last_send_ms: Option<f64>,
 }
 
 impl RtmpConnection {
@@ -1134,10 +1140,12 @@ impl RtmpConnection {
         };
 
         let random = handshake_random();
+        let hs_start = Instant::now();
         transport
             .write_all(&rtmp_c0c1(0, &random))
             .map_err(|e| format!("The RTMP handshake failed: {e}"))?;
         let s0s1s2 = read_n(&mut transport, 1 + 1_536 + 1_536)?;
+        let handshake_rtt_ms = hs_start.elapsed().as_secs_f64() * 1_000.0;
         if s0s1s2[0] != 3 {
             return Err(format!("The server answered RTMP version {}", s0s1s2[0]));
         }
@@ -1152,6 +1160,9 @@ impl RtmpConnection {
             stream_id: 1,
             headers: HashMap::new(),
             wire_bytes_sent: 0,
+            packets_sent: 0,
+            rtt_ms: Some(handshake_rtt_ms),
+            last_send_ms: None,
         };
         // RTMP spec §5.4.1: SetChunkSize payload is 4-byte BIG-ENDIAN unsigned integer (MSB=0).
         connection.send_message(
@@ -1182,10 +1193,14 @@ impl RtmpConnection {
             self.out_chunk_size,
             payload,
         )?;
+        let write_start = Instant::now();
         self.stream
             .write_all(&chunked)
             .map_err(|e| format!("The RTMP connection broke: {e}"))?;
         let _ = self.stream.flush();
+        let write_ms = write_start.elapsed().as_secs_f64() * 1_000.0;
+        self.last_send_ms = Some(write_ms);
+        self.packets_sent = self.packets_sent.saturating_add(1);
         self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(chunked.len() as u64);
         Ok(())
     }
@@ -1193,6 +1208,22 @@ impl RtmpConnection {
     /// Cumulative RTMP chunk wire bytes written on this connection.
     pub fn wire_bytes_sent(&self) -> u64 {
         self.wire_bytes_sent
+    }
+
+    /// Peer round-trip time measured from RTMP handshake and command replies,
+    /// in milliseconds. Never derived from local `write_all` duration.
+    pub fn rtt_ms(&self) -> Option<f64> {
+        self.rtt_ms.filter(|v| v.is_finite() && *v >= 0.0)
+    }
+
+    /// Local socket write/flush duration diagnostic in milliseconds (not RTT
+    /// and not send-buffer occupancy).
+    pub fn last_send_ms(&self) -> Option<f64> {
+        self.last_send_ms
+    }
+
+    pub fn packets_sent(&self) -> u64 {
+        self.packets_sent
     }
 
     /// Send one AMF0 command on stream 0 and wait for the server's `_result` /
@@ -1212,8 +1243,17 @@ impl RtmpConnection {
         for arg in args {
             payload.extend_from_slice(arg);
         }
+        let rtt_start = Instant::now();
         self.send_message(RTMP_MSG_COMMAND, csid, 0, stream_id, &payload)?;
-        self.read_command_reply()
+        let reply = self.read_command_reply()?;
+        let cmd_rtt_ms = rtt_start.elapsed().as_secs_f64() * 1_000.0;
+        if cmd_rtt_ms.is_finite() && cmd_rtt_ms >= 0.0 {
+            self.rtt_ms = Some(match self.rtt_ms {
+                Some(prev) => 0.75 * prev + 0.25 * cmd_rtt_ms,
+                None => cmd_rtt_ms,
+            });
+        }
+        Ok(reply)
     }
 
     /// Read server messages until a command response (`_result`, `_error`, or
@@ -1296,7 +1336,7 @@ impl RtmpConnection {
         let mut connect_fields: Vec<(&str, Vec<u8>)> = vec![
             ("app", amf0_string(app)),
             ("type", amf0_string("nonprivate")),
-            ("flashVer", amf0_string("FMLE/3.0 (compatible; DiscLibraryStudio)")),
+            ("flashVer", amf0_string("FMLE/3.0")),
             ("tcUrl", amf0_string(&tc_url)),
             ("fpad", amf0_bool(false)),
             ("capabilities", amf0_number(15.0)),
@@ -1342,9 +1382,7 @@ impl RtmpConnection {
     /// Announce stream geometry, frame rate, and codec metadata via AMF0
     /// `@setDataFrame` / `onMetaData` (RTMP message type `0x12`).
     pub fn send_metadata(&mut self, tracks: StreamTracks, meta: RtmpStreamMetadata) -> R<()> {
-        let mut fields: Vec<(&str, Vec<u8>)> = vec![
-            ("encoder", amf0_string("Disc Library Studio")),
-        ];
+        let mut fields: Vec<(&str, Vec<u8>)> = Vec::new();
         if tracks.video {
             fields.push(("width", amf0_number(f64::from(meta.width))));
             fields.push(("height", amf0_number(f64::from(meta.height))));
@@ -1469,6 +1507,9 @@ impl RtmpStreamSink {
         audio_tracks: u32,
         timeout: Duration,
     ) -> R<Self> {
+        if audio_tracks > u32::from(u8::MAX) + 1 {
+            return Err("RTMP audio track IDs must fit in one byte".into());
+        }
         let mut connection = RtmpConnection::connect_endpoint(endpoint, timeout)?;
         connection.publish_with_capabilities(
             endpoint,
@@ -1482,7 +1523,7 @@ impl RtmpStreamSink {
         );
         let mut aux_audio_tracks = std::collections::BTreeMap::new();
         if tracks.audio && audio_tracks > 1 {
-            for track_idx in 1..audio_tracks.min(8) {
+            for track_idx in 1..audio_tracks {
                 let aux_aac = crate::media_pipeline::aac::AacPcmStream::new(
                     crate::media_pipeline::aac::AacEncoder::new(48_000, 2, aac_bitrate),
                 );
@@ -1528,6 +1569,59 @@ impl RtmpStreamSink {
                 .as_ref()
                 .map_or(0, RtmpConnection::wire_bytes_sent),
         )
+    }
+
+    /// Live measured RTMP/RTMPS wire telemetry for the stream health monitor.
+    ///
+    /// Preserves metrics that RTMP/TCP does not expose (`jitter_ms`,
+    /// `packet_loss_percent`, `send_buffer_percent`) as `None` instead of
+    /// substituting local write-time proxies, and marks local transmit rate and
+    /// drop/delivery counters as `LocalEstimate` while marking handshake/command
+    /// round-trip time as `ReceiverMeasured`.
+    pub fn telemetry_counters(
+        &self,
+        local_tx_bitrate_kbps: Option<f64>,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        use disc_library::stream_health::{MetricOrigin, MetricSources, ProtocolCounters};
+        let bitrate_kbps = local_tx_bitrate_kbps.filter(|v| v.is_finite() && *v >= 0.0);
+        if let Some(conn) = &self.connection {
+            let rtt_ms = conn.rtt_ms();
+            ProtocolCounters {
+                rtt_ms,
+                jitter_ms: None,
+                packet_loss_percent: None,
+                bitrate_kbps,
+                dropped_frames: Some(self.dropped_packets),
+                send_buffer_percent: None,
+                measurement_sources: MetricSources {
+                    rtt_ms: rtt_ms.map(|_| MetricOrigin::ReceiverMeasured),
+                    jitter_ms: None,
+                    packet_loss_percent: None,
+                    bitrate_kbps: bitrate_kbps.map(|_| MetricOrigin::LocalEstimate),
+                    dropped_frames: Some(MetricOrigin::LocalEstimate),
+                    send_buffer_percent: None,
+                    delivery: Some(MetricOrigin::LocalEstimate),
+                },
+            }
+        } else {
+            ProtocolCounters {
+                rtt_ms: None,
+                jitter_ms: None,
+                packet_loss_percent: None,
+                bitrate_kbps: None,
+                dropped_frames: Some(self.dropped_packets),
+                send_buffer_percent: None,
+                measurement_sources: MetricSources {
+                    rtt_ms: None,
+                    jitter_ms: None,
+                    packet_loss_percent: None,
+                    bitrate_kbps: None,
+                    dropped_frames: Some(MetricOrigin::LocalEstimate),
+                    send_buffer_percent: None,
+                    delivery: Some(MetricOrigin::LocalEstimate),
+                },
+            }
+        }
     }
 
     fn handle_send_error(&mut self, reason: String) -> String {
@@ -1785,6 +1879,10 @@ impl PacketSink for RtmpStreamSink {
             conn.shutdown();
         }
         Ok(())
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        Some(RtmpStreamSink::telemetry_counters(self, None))
     }
 }
 
@@ -2117,9 +2215,12 @@ impl SrtStreamSink {
         )
     }
 
-    /// Carry an auxiliary multi-track audio packet (`track_id` in `1..=7`) using
+    /// Carry an auxiliary multi-track audio packet (`track_id` in `1..=127`) using
     /// the product's canonical high-bit audio track kind (`0x80 | track_id`).
     pub fn send_aux_audio(&mut self, track_id: u8, pts_ms: u64, bytes: Vec<u8>) -> R<()> {
+        if track_id > 0x7f {
+            return Err("The live audio track ID must fit in seven bits".into());
+        }
         if !self.tracks.audio || track_id == 0 {
             return Ok(());
         }
@@ -2136,7 +2237,7 @@ impl SrtStreamSink {
         if self.needs_keyframe {
             return Ok(());
         }
-        self.send_live_kind(0x80 | track_id.min(7), pts_ms, bytes)
+        self.send_live_kind(0x80 | track_id, pts_ms, bytes)
     }
 
     fn send_live_kind(&mut self, kind: u8, pts_ms: u64, payload: Vec<u8>) -> R<()> {
@@ -2160,6 +2261,59 @@ impl SrtStreamSink {
 
     /// Cumulative SRT datagram wire bytes written by this sink.
     pub fn wire_bytes_sent(&self) -> u64 { self.wire_bytes_sent }
+
+    /// Live measured SRT wire telemetry for the stream health monitor.
+    ///
+    /// Preserves unavailable peer readings as `None` when disconnected or
+    /// before peer ACK/NAK feedback has arrived, distinguishes receiver-backed
+    /// RTT/jitter/loss from local send-window/rate/drop readings, and never
+    /// fabricates zero for missing values.
+    pub fn telemetry_counters(
+        &self,
+        local_tx_bitrate_kbps: Option<f64>,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        use disc_library::stream_health::{MetricOrigin, MetricSources, ProtocolCounters};
+        let bitrate_kbps = local_tx_bitrate_kbps.filter(|v| v.is_finite() && *v >= 0.0);
+        if let Some(link) = &self.link {
+            let (rtt_ms, jitter_ms, packet_loss_percent, send_buffer_percent) =
+                link.wire_telemetry();
+            ProtocolCounters {
+                rtt_ms,
+                jitter_ms,
+                packet_loss_percent,
+                bitrate_kbps,
+                dropped_frames: Some(self.dropped_packets),
+                send_buffer_percent: Some(send_buffer_percent),
+                measurement_sources: MetricSources {
+                    rtt_ms: rtt_ms.map(|_| MetricOrigin::ReceiverMeasured),
+                    jitter_ms: jitter_ms.map(|_| MetricOrigin::ReceiverMeasured),
+                    packet_loss_percent: packet_loss_percent.map(|_| MetricOrigin::ReceiverMeasured),
+                    bitrate_kbps: bitrate_kbps.map(|_| MetricOrigin::LocalEstimate),
+                    dropped_frames: Some(MetricOrigin::LocalEstimate),
+                    send_buffer_percent: Some(MetricOrigin::LocalEstimate),
+                    delivery: Some(MetricOrigin::LocalEstimate),
+                },
+            }
+        } else {
+            ProtocolCounters {
+                rtt_ms: None,
+                jitter_ms: None,
+                packet_loss_percent: None,
+                bitrate_kbps: None,
+                dropped_frames: Some(self.dropped_packets),
+                send_buffer_percent: None,
+                measurement_sources: MetricSources {
+                    rtt_ms: None,
+                    jitter_ms: None,
+                    packet_loss_percent: None,
+                    bitrate_kbps: None,
+                    dropped_frames: Some(MetricOrigin::LocalEstimate),
+                    send_buffer_percent: None,
+                    delivery: Some(MetricOrigin::LocalEstimate),
+                },
+            }
+        }
+    }
 
     fn poll_reconnect(&mut self) -> R<()> {
         use crate::streaming_outputs::ReconnectPoll;
@@ -2208,7 +2362,14 @@ impl PacketSink for SrtStreamSink {
     }
 
     fn finish(&mut self) -> R<()> {
+        if let Some(ref mut link) = self.link {
+            let _ = link.drain(Duration::from_millis(500));
+        }
         Ok(())
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        Some(SrtStreamSink::telemetry_counters(self, None))
     }
 }
 

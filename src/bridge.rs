@@ -198,17 +198,23 @@ struct EncodeProfile {
 struct RunningCapture {
     handle: capture_engine::CaptureHandle,
     name: String,
+    /// Last valid active audio source count for this running session so an
+    /// unreadable scene file mid-capture never undercounts final deliverables.
+    audio_source_count: usize,
 }
 
 /// The live state of the capture studio: scenes, the running capture, the
 /// audio mixer, the encode profile, the replay ring and the event log.
 struct StudioState {
     limits: crate::settings_registry::SettingsRegistry,
-    scenes: SceneSet,
+    // A broken scene collection must leave settings, recovery and live controls usable.
+    scenes: R<SceneSet>,
+    scene_stamp: Option<(std::time::SystemTime, u64)>,
     settings: EngineSettings,
     capture: Option<RunningCapture>,
     stream: Option<RunningCapture>,
     audio: std::collections::BTreeMap<u64, AudioTrackState>,
+    application_inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
     track_count: u64,
     profile: EncodeProfile,
     transition: String,
@@ -358,6 +364,70 @@ fn replay_mode_for(mode: &str) -> CaptureMode {
 }
 
 impl StudioState {
+    /// Keep channel numbers and labels fixed until the active file closes.
+    /// Refreshes of unrelated settings must not reset a live fader.
+    fn sync_application_inputs(&mut self, limits: &crate::settings_registry::SettingsRegistry) -> R<()> {
+        if self.capture.is_some() || self.stream.is_some() {
+            return Ok(());
+        }
+        let inputs = disc_library::studio_audio_mixer::application_inputs(
+            &limits.get_text("capture.app_audio_inputs").map_err(|e| e.to_string())?,
+        )?;
+        if inputs == self.application_inputs {
+            return Ok(());
+        }
+        let mut control = self.control.lock().map_err(|_| "Capture control lock failed")?;
+        // Scene faders also move when the number of applications changes.
+        let old_first = if self.application_inputs.is_empty() { 2 } else { 3 + self.application_inputs.len() as u64 };
+        let new_first = if inputs.is_empty() { 2 } else { 3 + inputs.len() as u64 };
+        let previous = self.audio.split_off(&old_first);
+        self.audio.retain(|&id, _| id < 3 && id < new_first);
+        for (i, input) in inputs.iter().enumerate() {
+            self.audio.insert(i as u64 + 3, AudioTrackState {
+                muted: input.mute, gain_db: input.gain_db, solo: input.solo,
+            });
+        }
+        for (id, state) in previous {
+            if let Some(new_id) = (id - old_first).checked_add(new_first) {
+                self.audio.insert(new_id, state);
+            }
+        }
+        control.tracks = self.audio.iter().map(|(&id, s)| (id, (s.muted, s.gain_db))).collect();
+        control.solo_tracks = self.audio.iter().filter_map(|(&id, s)| s.solo.then_some(id)).collect();
+        self.application_inputs = inputs;
+        Ok(())
+    }
+
+    fn mixer_sources(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if !self.application_inputs.is_empty() {
+            names.push("Microphone".to_owned());
+            names.extend(self.application_inputs.iter().map(|a| a.label.clone()));
+        }
+        if let Ok(scenes) = &self.scenes {
+            names.extend(crate::screen_capture::studio::recorder::audio_sources(scenes));
+        }
+        names
+    }
+
+    fn scene_stamp() -> Option<(std::time::SystemTime, u64)> {
+        let metadata = fs::metadata(SceneSet::path()).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    }
+
+    fn scene_set(&self) -> R<&SceneSet> {
+        self.scenes.as_ref().map_err(Clone::clone)
+    }
+
+    fn scene_set_mut(&mut self) -> R<&mut SceneSet> {
+        self.scenes.as_mut().map_err(|error| error.clone())
+    }
+
+    fn source_count(&self) -> usize {
+        self.scenes.as_ref().map_or(0, |set| {
+            crate::screen_capture::studio::recorder::audio_sources(set).len()
+        })
+    }
     fn replay_policy(&self) -> crate::memory_budget::BudgetPolicy {
         match self.replay_resource_mode {
             Some(mode) => crate::memory_budget::system_policy_for(mode),
@@ -378,16 +448,7 @@ impl StudioState {
                 self.replay_config.retention_ms(),
                 target_budget,
             ) {
-                let drained = self
-                    .replay
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .flush_all();
-                let mut ring = ReplayBuffer::new(config);
-                for packet in drained.packets {
-                    let _ = ring.push(packet);
-                }
-                *self.replay.lock().unwrap_or_else(|p| p.into_inner()) = ring;
+                self.replay.lock().unwrap_or_else(|p| p.into_inner()).reconfigure(config);
                 self.replay_config = config;
             }
         }
@@ -493,12 +554,14 @@ impl StudioState {
         };
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
         sync_auto_switcher(&control, hotkeys.as_ref(), auto_rules);
-        Ok(Self {
-            scenes: SceneSet::load().unwrap_or_else(|_| SceneSet::default_set()),
+        let mut state = Self {
+            scene_stamp: Self::scene_stamp(),
+            scenes: SceneSet::load_or_default(),
             settings,
             capture: None,
             stream: None,
             audio: Default::default(),
+            application_inputs: Vec::new(),
             track_count,
             limits,
             profile,
@@ -516,7 +579,12 @@ impl StudioState {
             hotkey_profile_path,
             events: std::collections::VecDeque::new(),
             next_seq: 1,
-        })
+        };
+        state.sync_application_inputs(&state.limits.clone())?;
+        if !state.application_inputs.is_empty() {
+            state.track_count = state.track_count.max(1 + state.mixer_sources().len() as u64);
+        }
+        Ok(state)
     }
 }
 
@@ -556,7 +624,7 @@ fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
 
 fn audio_track(st: &mut StudioState, track: u64) -> R<&mut AudioTrackState> {
     let configured = st.limits.get_int("studio.audio_tracks").map_err(|e| e.to_string())?;
-    if track == 0 || (configured > 0 && track > configured as u64) {
+    if track == 0 || (configured > 0 && track > st.track_count) {
         return Err(format!("The studio carries {} audio tracks numbered from 1", st.track_count));
     }
     if configured == 0 { st.track_count = st.track_count.max(track); }
@@ -602,6 +670,7 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
         .map(|c| c.track_levels.clone())
         .unwrap_or_default();
     let any_solo = st.audio.values().any(|s| s.solo);
+    let sources = st.mixer_sources();
     (offset..end)
         .map(|index| {
             let track = index + 1;
@@ -616,6 +685,9 @@ fn audio_json(st: &StudioState, offset: u64) -> Vec<V> {
             };
             json!({
                 "track": track,
+                "label": if track == 1 { Some("Program Mix") } else {
+                    sources.get((track - 2) as usize).map(String::as_str)
+                },
                 "muted": muted,
                 "solo": solo,
                 "gain_db": gain_db,
@@ -1476,6 +1548,21 @@ impl Studio {
             return Ok(());
         }
         let st = guard.as_mut().unwrap();
+        // Notice external repairs and edits without parsing the file on every UI frame.
+        let stamp = StudioState::scene_stamp();
+        if stamp != st.scene_stamp {
+            st.scene_stamp = stamp;
+            st.scenes = SceneSet::load_or_default();
+            if st.scenes.is_ok() {
+                let count = st.source_count();
+                if let Some(cap) = st.capture.as_mut() {
+                    cap.audio_source_count = count;
+                }
+                if let Some(stream) = st.stream.as_mut() {
+                    stream.audio_source_count = count;
+                }
+            }
+        }
         let new_mode = limits.mode().key().to_owned();
         let new_configured_retention = configured_replay_retention_ms(&limits)?;
         let new_configured_budget = configured_replay_budget_bytes(&limits)?;
@@ -1506,10 +1593,15 @@ impl Studio {
                 .reconfigure(next_replay);
             st.replay_config = next_replay;
         }
+        st.sync_application_inputs(&limits)?;
         st.track_count = if tracks == 0 {
-            let inputs = crate::screen_capture::studio::recorder::audio_sources(&st.scenes);
+            let inputs = st.mixer_sources();
             st.audio.keys().next_back().copied().unwrap_or(0).max(1 + inputs.len() as u64)
-        } else { tracks as u64 };
+        } else if st.application_inputs.is_empty() {
+            tracks as u64
+        } else {
+            (tracks as u64).max(1 + st.mixer_sources().len() as u64)
+        };
         let configured_profile = limits
             .get_text("hotkeys.profile_path")
             .ok()
@@ -1596,10 +1688,10 @@ impl Studio {
     /// Reload the studio scene set from its persisted file after a scene
     /// collection switch, import or rename wrote it.
     fn reload_scenes_from_disk(&self) -> R<()> {
-        let set = crate::screen_capture::studio::scene::SceneSet::load()?;
         let mut st = self.lock();
-        st.scenes = set;
-        Ok(())
+        st.scene_stamp = StudioState::scene_stamp();
+        st.scenes = SceneSet::load_or_default();
+        st.scene_set().map(|_| ())
     }
 
     /// Synchronize live studio capture/encoder settings from persisted
@@ -1658,9 +1750,19 @@ impl Studio {
                     "scene_rule_triggered",
                     &format!("rule={} scene={}", switch.rule_id, switch.scene),
                 );
-                let switched = find_scene(&st.scenes, &switch.scene).map(|idx| {
-                    st.scenes.active = idx;
-                    let _ = st.scenes.save();
+                let switched = st.scenes.as_mut().ok().and_then(|scenes| {
+                    let idx = find_scene(scenes, &switch.scene)?;
+                    scenes.active = idx;
+                    scenes.save().ok()?;
+                    Some(idx)
+                }).map(|idx| {
+                    let count = st.source_count();
+                    if let Some(cap) = st.capture.as_mut() {
+                        cap.audio_source_count = count;
+                    }
+                    if let Some(stream) = st.stream.as_mut() {
+                        stream.audio_source_count = count;
+                    }
                     self.log(
                         &mut st,
                         "scene_switched",
@@ -1678,10 +1780,6 @@ impl Studio {
 
     fn runtime_variables(&self, event: Option<&StudioEvent>) -> VariableTable {
         let st = self.lock();
-        let active_scene = st.scenes.active_scene();
-        let scene_name = active_scene.map(|s| s.name.clone()).unwrap_or_default();
-        let scene_width = active_scene.map(|s| s.width).unwrap_or(0);
-        let scene_height = active_scene.map(|s| s.height).unwrap_or(0);
         let (cap_running, cap_name, cap_frames, cap_elapsed_ms) = match &st.capture {
             Some(running) => (
                 true,
@@ -1709,14 +1807,15 @@ impl Studio {
             st.settings.basic.container.trim().to_ascii_lowercase()
         };
         let mut variables = VariableTable::new();
-        let _ = variables.insert("scene", PlaybookValue::Str(scene_name));
-        let _ = variables.insert("scene.active", PlaybookValue::Num(st.scenes.active as f64));
-        let _ = variables.insert(
-            "scene.count",
-            PlaybookValue::Num(st.scenes.scenes.len() as f64),
-        );
-        let _ = variables.insert("scene.width", PlaybookValue::Num(f64::from(scene_width)));
-        let _ = variables.insert("scene.height", PlaybookValue::Num(f64::from(scene_height)));
+        if let Ok(scenes) = &st.scenes {
+            if let Some(scene) = scenes.active_scene() {
+                let _ = variables.insert("scene", PlaybookValue::Str(scene.name.clone()));
+                let _ = variables.insert("scene.active", PlaybookValue::Num(scenes.active as f64));
+                let _ = variables.insert("scene.count", PlaybookValue::Num(scenes.scenes.len() as f64));
+                let _ = variables.insert("scene.width", PlaybookValue::Num(f64::from(scene.width)));
+                let _ = variables.insert("scene.height", PlaybookValue::Num(f64::from(scene.height)));
+            }
+        }
         let _ = variables.insert("capture.running", PlaybookValue::Bool(cap_running));
         let _ = variables.insert("capture.name", PlaybookValue::Str(cap_name));
         let _ = variables.insert("capture.frames", PlaybookValue::Num(cap_frames as f64));
@@ -1906,6 +2005,7 @@ impl Studio {
     fn status(&self, offset: u64) -> R<V> {
         self.sync_capture_switches();
         let st = self.lock();
+        let scenes = st.scene_set()?;
         let (capture, pause) = match &st.capture {
             Some(running) => {
                 let pause_status = running.handle.pause_status()?;
@@ -2002,14 +2102,14 @@ impl Studio {
             "capture": capture,
             "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
             "scene": {
-                "active": st.scenes.active,
-                "name": st.scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
-                "count": st.scenes.scenes.len(),
-                "scenes": scenes_json(&st.scenes),
+                "active": scenes.active,
+                "name": scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
+                "count": scenes.scenes.len(),
+                "scenes": scenes_json(scenes),
                 "transition": st.transition,
             },
             "audio_tracks": audio_json(&st, offset),
-            "source_tracks": crate::screen_capture::studio::recorder::audio_sources(&st.scenes)
+            "source_tracks": st.mixer_sources()
                 .into_iter().enumerate().map(|(i, id)| json!({"track":i+2,"source":id})).collect::<Vec<_>>(),
             "track_count": st.track_count,
             "track_offset": offset,
@@ -2024,7 +2124,7 @@ impl Studio {
                 "codec": st.settings.studio.video_codec,
                 "timing": st.settings.studio.timing,
                 "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
-                "multi_track_audio": st.settings.studio.audio_tracks.len() > 1,
+                "multi_track_audio": st.settings.studio.audio_tracks.len() > 1 || st.application_inputs.iter().any(|s| s.isolated),
                 "transition": st.transition,
             },
             "workspace": {
@@ -2081,7 +2181,12 @@ impl Studio {
             return Err("A capture is already running".into());
         }
         let handle = plan.start()?;
-        st.capture = Some(RunningCapture { handle, name: "Recording".into() });
+        let audio_source_count = st.source_count();
+        st.capture = Some(RunningCapture {
+            handle,
+            name: "Recording".into(),
+            audio_source_count,
+        });
         self.log(&mut st, "capture_started", "Guided recording requested");
         Ok(json!({"running":true,"state":"starting","output_directory":plan.directory}))
     }
@@ -2092,11 +2197,12 @@ impl Studio {
             if st.capture.is_some() {
                 return Err("A capture is already running".into());
             }
+            let scenes = st.scene_set_mut()?;
             if let Some(target) = scene {
-                let index = find_scene(&st.scenes, target)
+                let index = find_scene(scenes, target)
                     .ok_or_else(|| format!("The scene '{target}' does not exist"))?;
-                st.scenes.active = index;
-                st.scenes.save()?;
+                scenes.active = index;
+                scenes.save()?;
             }
             let name = match name {
                 Some(name) => sanitize_name(name)?,
@@ -2109,7 +2215,7 @@ impl Studio {
                 }
             };
             let scene_name = st
-                .scenes
+                .scene_set()?
                 .active_scene()
                 .map(|s| s.name.clone())
                 .unwrap_or_default();
@@ -2161,9 +2267,11 @@ impl Studio {
                 replay_handle,
                 Some(st.control.clone()),
             )?;
+            let audio_source_count = st.source_count();
             st.capture = Some(RunningCapture {
                 handle,
                 name: name.clone(),
+                audio_source_count,
             });
             let event = self.log(
                 &mut st,
@@ -2231,6 +2339,34 @@ impl Studio {
         self.capture_pause_control(crate::recording_pause::PauseAction::Toggle)
     }
 
+    fn stop_receipt(name: &str, summary: &capture_engine::CaptureSummary) -> (V, String) {
+        let mut detail = format!(
+            "name={name} frames={} duration_ms={} output={}",
+            summary.frames,
+            summary.duration_ms,
+            summary.output.display()
+        );
+        let mut receipt = json!({
+            "stopped": true,
+            "name": name,
+            "output": summary.output.display().to_string(),
+            "frames": summary.frames,
+            "duration_ms": summary.duration_ms,
+            "backend": summary.backend,
+        });
+        if let Some(sidecar) = &summary.chapters_sidecar {
+            detail.push_str(&format!(" chapters={}", sidecar.display()));
+            receipt["chapters_sidecar"] = json!(sidecar.display().to_string());
+        }
+        if !summary.warnings.is_empty() {
+            for warning in &summary.warnings {
+                detail.push_str(&format!("; {warning}"));
+            }
+            receipt["warnings"] = json!(summary.warnings);
+        }
+        (receipt, detail)
+    }
+
     fn capture_stop(&self) -> R<V> {
         self.sync_capture_switches();
         let outcome = {
@@ -2255,9 +2391,17 @@ impl Studio {
                         st.limits.get_int("studio.audio_tracks").unwrap_or(0).max(0),
                     )
                     .unwrap_or(0);
-                    let active_audio_sources = (1
-                        + crate::screen_capture::studio::recorder::audio_sources(&st.scenes).len())
-                    .max(configured_tracks);
+                    let recording_labels = st.control.lock().unwrap_or_else(|p| p.into_inner()).recording_labels.clone();
+                    let live_audio_sources = if st.scenes.is_ok() {
+                        st.source_count()
+                    } else {
+                        running.audio_source_count
+                    };
+                    let active_audio_sources = if recording_labels.is_empty() {
+                        (1 + live_audio_sources).max(configured_tracks)
+                    } else {
+                        recording_labels.len()
+                    };
                     let post = finalize_recording_deliverables(
                         &summary.output,
                         summary.frames,
@@ -2266,25 +2410,11 @@ impl Studio {
                         &session_events,
                         active_audio_sources.max(1),
                     );
-                    let event = self.log(
-                        &mut st,
-                        "capture_stopped",
-                        &format!(
-                            "name={} frames={} duration_ms={} output={}",
-                            running.name,
-                            summary.frames,
-                            summary.duration_ms,
-                            summary.output.display()
-                        ),
-                    );
-                    let mut receipt = json!({
-                        "stopped": true,
-                        "name": running.name,
-                        "output": summary.output.display().to_string(),
-                        "frames": summary.frames,
-                        "duration_ms": summary.duration_ms,
-                        "backend": summary.backend,
-                    });
+                    let (mut receipt, detail) = Self::stop_receipt(&running.name, &summary);
+                    if !recording_labels.is_empty() {
+                        receipt["recording_tracks"] = json!(recording_labels);
+                    }
+                    let event = self.log(&mut st, "capture_stopped", &detail);
                     if !post.interchange_files.is_empty() {
                         receipt["interchange_files"] = json!(post.interchange_files);
                     }
@@ -2293,6 +2423,9 @@ impl Studio {
                     }
                     if let Some(remux) = post.remuxed_mp4 {
                         receipt["remuxed_mp4"] = json!(remux);
+                    }
+                    if !post.split_tracks.is_empty() {
+                        receipt["split_tracks"] = json!(post.split_tracks);
                     }
                     Ok((receipt, event))
                 }
@@ -2350,6 +2483,7 @@ impl Studio {
             if st.stream.is_some() {
                 return Err("A stream is already running".into());
             }
+            st.scene_set()?;
             let mut settings = st.settings.clone();
             settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
             settings.basic.capture_region = None;
@@ -2382,9 +2516,11 @@ impl Studio {
                 None,
                 Some(st.control.clone()),
             )?;
+            let audio_source_count = st.source_count();
             st.stream = Some(RunningCapture {
                 handle,
                 name: name.clone(),
+                audio_source_count,
             });
             let auto_record = st
                 .limits
@@ -2413,22 +2549,10 @@ impl Studio {
                 .get_bool("studio.keep_recording_when_stream_stops")
                 .unwrap_or(true);
             let stop_rec = !keep_rec && st.capture.is_some();
-            let event = self.log(
-                &mut st,
-                "stream_stopped",
-                &format!("name={} frames={}", running.name, summary.frames),
-            );
-            (
-                json!({
-                    "running": false,
-                    "stopped": true,
-                    "name": running.name,
-                    "frames": summary.frames,
-                    "output": summary.output.display().to_string(),
-                }),
-                event,
-                stop_rec,
-            )
+            let (mut receipt, detail) = Self::stop_receipt(&running.name, &summary);
+            receipt["running"] = json!(false);
+            let event = self.log(&mut st, "stream_stopped", &detail);
+            (receipt, event, stop_rec)
         };
         self.evaluate_event_playbooks(&event);
         if stop_rec {
@@ -2460,12 +2584,14 @@ impl Studio {
     ) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
+            let scenes = st.scene_set()?;
+            let count = scenes.scenes.len();
             let index = match target.parse::<usize>() {
-                Ok(i) if i < st.scenes.scenes.len() => i,
+                Ok(i) if i < count => i,
                 Ok(_) => {
-                    return Err(format!("The scene set holds {} scenes", st.scenes.scenes.len()))
+                    return Err(format!("The scene set holds {count} scenes"))
                 }
-                Err(_) => find_scene(&st.scenes, target)
+                Err(_) => find_scene(scenes, target)
                     .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
             };
             let tr_kind = match transition_override {
@@ -2501,14 +2627,22 @@ impl Studio {
                     .unwrap_or(300)
                     .max(0) as u64
             });
-            st.scenes.active = index;
-            let name = st.scenes.scenes[index].name.clone();
+            let scenes = st.scene_set_mut()?;
+            scenes.active = index;
+            let name = scenes.scenes[index].name.clone();
+            scenes.save()?;
+            let switched_sources = st.source_count();
+            if let Some(cap) = st.capture.as_mut() {
+                cap.audio_source_count = switched_sources;
+            }
+            if let Some(stream) = st.stream.as_mut() {
+                stream.audio_source_count = switched_sources;
+            }
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 ctrl.scene = Some(name.clone());
                 ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
             }
-            st.scenes.save()?;
             crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
@@ -2519,7 +2653,7 @@ impl Studio {
                 json!({
                     "active": index,
                     "name": name,
-                    "count": st.scenes.scenes.len(),
+                    "count": count,
                     "transition": tr_kind,
                     "duration_ms": tr_dur,
                 }),
@@ -2533,6 +2667,7 @@ impl Studio {
     fn scene_new(&self, name: &str, width: Option<u64>, height: Option<u64>) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
+            let scenes = st.scene_set()?;
             let name = sanitize_name(name)?;
             let (width, height) = match (width, height) {
                 (Some(w), Some(h)) => (w, h),
@@ -2552,7 +2687,7 @@ impl Studio {
                         (cw.max(2) as u64, ch.max(2) as u64)
                     } else {
                         let scene =
-                            st.scenes.active_scene().ok_or("The scene set holds no active scene")?;
+                            scenes.active_scene().ok_or("The scene set holds no active scene")?;
                         (scene.width as u64, scene.height as u64)
                     }
                 }
@@ -2564,7 +2699,7 @@ impl Studio {
             if width % 2 != 0 || height % 2 != 0 {
                 return Err("The canvas extents must be even".into());
             }
-            if st.scenes.scenes.iter().any(|s| s.name == name) {
+            if scenes.scenes.iter().any(|s| s.name == name) {
                 return Err(format!("The scene '{name}' already exists"));
             }
             let mut scene = Scene::new(&name, width as u32, height as u32);
@@ -2578,9 +2713,11 @@ impl Studio {
                 height as u32,
             ));
             scene.validate()?;
-            st.scenes.scenes.push(scene);
-            st.scenes.active = st.scenes.scenes.len() - 1;
-            st.scenes.save()?;
+            let scenes = st.scene_set_mut()?;
+            let active = scenes.scenes.len();
+            scenes.scenes.push(scene);
+            scenes.active = active;
+            scenes.save()?;
             crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
@@ -2588,7 +2725,7 @@ impl Studio {
                 &format!("name={name} {width}x{height}"),
             );
             (
-                json!({"active": st.scenes.active, "name": name, "width": width, "height": height}),
+                json!({"active": active, "name": name, "width": width, "height": height}),
                 event,
             )
         };
@@ -2610,10 +2747,11 @@ impl Studio {
         })?;
         let (result, event) = {
             let mut st = self.lock();
+            let scenes = st.scene_set_mut()?;
             let index = match scene {
-                Some(target) => find_scene(&st.scenes, target)
+                Some(target) => find_scene(scenes, target)
                     .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-                None => st.scenes.active,
+                None => scenes.active,
             };
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
@@ -2632,9 +2770,9 @@ impl Studio {
                 Some(name) => sanitize_name(name)?,
                 None => kind.name().to_string(),
             };
-            let canvas = (st.scenes.scenes[index].width, st.scenes.scenes[index].height);
-            let scene_name = st.scenes.scenes[index].name.clone();
-            st.scenes.scenes[index].layers.push(Layer::full_canvas(
+            let canvas = (scenes.scenes[index].width, scenes.scenes[index].height);
+            let scene_name = scenes.scenes[index].name.clone();
+            scenes.scenes[index].layers.push(Layer::full_canvas(
                 &layer_name,
                 SourceSpec {
                     kind,
@@ -2643,9 +2781,9 @@ impl Studio {
                 canvas.0,
                 canvas.1,
             ));
-            st.scenes.save()?;
+            scenes.save()?;
             crate::output_projector::notify_live_refresh();
-            if index == st.scenes.active {
+            if index == scenes.active {
                 st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
             }
             let event = self.log(
@@ -2656,7 +2794,7 @@ impl Studio {
                     kind.name()
                 ),
             );
-            let layers: Vec<V> = st.scenes.scenes[index]
+            let layers: Vec<V> = st.scene_set()?.scenes[index]
                 .layers
                 .iter()
                 .map(|layer| {
@@ -2679,13 +2817,14 @@ impl Studio {
         height: Option<u32>,
     ) -> R<V> {
         let mut st = self.lock();
+        let scenes = st.scene_set()?;
         let index = match scene {
-            Some(target) => find_scene(&st.scenes, target)
+            Some(target) => find_scene(scenes, target)
                 .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-            None => st.scenes.active,
+            None => scenes.active,
         };
-        let canvas_w = st.scenes.scenes[index].width as i32;
-        let canvas_h = st.scenes.scenes[index].height as i32;
+        let canvas_w = scenes.scenes[index].width as i32;
+        let canvas_h = scenes.scenes[index].height as i32;
         let snapping = st
             .limits
             .get_bool("studio.snapping_enabled")
@@ -2695,7 +2834,8 @@ impl Studio {
             .get_int("studio.snap_distance_px")
             .unwrap_or(10)
             .max(0) as i32;
-        let layer = st.scenes.scenes[index]
+        let scenes = st.scene_set_mut()?;
+        let layer = scenes.scenes[index]
             .layers
             .iter_mut()
             .find(|l| l.name == layer_name)
@@ -2720,10 +2860,10 @@ impl Studio {
         layer.transform.y = sy;
         layer.transform.width = lw;
         layer.transform.height = lh;
-        st.scenes.scenes[index].validate()?;
-        let scene_name = st.scenes.scenes[index].name.clone();
-        st.scenes.save()?;
-        if index == st.scenes.active {
+        scenes.scenes[index].validate()?;
+        let scene_name = scenes.scenes[index].name.clone();
+        scenes.save()?;
+        if index == scenes.active {
             st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
         }
         Ok(json!({
@@ -2934,6 +3074,7 @@ impl Studio {
         if ring.is_empty() { return Err("The replay buffer contains no media packets".into()); }
         let end_ms = ring.newest_pts_ms();
         let clip = ring.flush(end_ms, window_ms).map_err(|e| e.to_string())?;
+        let recording_labels = std::mem::take(&mut ring.recording_labels);
         drop(ring);
         let clip = trim_clip_to_window(
             clip,
@@ -2976,15 +3117,25 @@ impl Studio {
         let mut picture_times = Vec::new();
         let audio_track_ids = clip.audio_track_indices();
         let has_audio = !audio_track_ids.is_empty();
-        let mut audio_tracks: std::collections::BTreeMap<u8, (usize, AacPcmStream)> =
+        let mut audio_tracks: std::collections::BTreeMap<usize, (usize, AacPcmStream)> =
             std::collections::BTreeMap::new();
+        let bitrate = if recording_labels.is_empty() {
+            st.settings.studio.audio_bitrate_kbps
+        } else {
+            u32::try_from(st.limits.get_int("output.audio_bitrate_kbps").map_err(|e| e.to_string())?.max(192))
+                .map_err(|_| "Invalid replay audio bitrate")?
+        };
+        let mut labels = Vec::new();
         for &tid in &audio_track_ids {
-            let encoder = AacEncoder::new(48_000, 2, st.settings.studio.audio_bitrate_kbps);
-            let label = if audio_track_ids.len() == 1 && tid == 0 {
+            let encoder = AacEncoder::new(48_000, 2, bitrate);
+            let label = if let Some(label) = recording_labels.get(tid) {
+                label.as_str()
+            } else if audio_track_ids.len() == 1 && tid == 0 {
                 "Sound"
             } else {
                 PacketKind::audio_track_label(tid)
             };
+            labels.push(label);
             let track = writer.add_audio(AudioTrackSpec::aac(
                 label,
                 *b"und",
@@ -3031,6 +3182,9 @@ impl Studio {
         writer.finish()?;
         let mut receipt = clip_receipt(&clip, duration_seconds, Some(measured), grown, None);
         if has_audio {
+            if !recording_labels.is_empty() {
+                receipt["audio_tracks"] = json!(labels);
+            }
             receipt["audio_encoding"] = json!("aac");
             receipt["audio_sample_rate"] = json!(48_000);
             receipt["audio_channels"] = json!(2);
@@ -3055,7 +3209,7 @@ impl Studio {
             let dir = playbook_dir_for(&st.limits);
             json!({
                 "format": "studio-export 1",
-                "scenes": scenes_json(&st.scenes),
+                "scenes": scenes_json(st.scene_set()?),
                 "audio_tracks": audio_json(&st, 0),
                 "track_count": st.track_count,
                 "track_defaults": {"muted":false,"gain_db":0.0},
@@ -3210,7 +3364,7 @@ impl Studio {
 
     fn run_atomic_sequence<T>(&self, run_steps: impl FnOnce(&mut Vec<PathBuf>) -> R<T>) -> R<T> {
         struct StudioSnapshot {
-            scenes: SceneSet,
+            scenes: R<SceneSet>,
             audio: std::collections::BTreeMap<u64, AudioTrackState>,
             profile: EncodeProfile,
             settings: EngineSettings,
@@ -3304,7 +3458,9 @@ impl Studio {
                 {
                     let mut st = self.lock();
                     st.scenes = snapshot.scenes;
-                    let _ = st.scenes.save();
+                    if let Ok(scenes) = &st.scenes {
+                        let _ = scenes.save();
+                    }
                     st.audio = snapshot.audio;
                     st.profile = snapshot.profile;
                     let _ = save_profile(&st.profile);
@@ -3631,9 +3787,11 @@ impl Studio {
                                 "stop_stream" => self.stream_stop()?,
                                 "save_replay" => self.replay_save(30, None, None, None, None, None)?,
                                 "studio_transition" => {
-                                    let active = self.lock().scenes.active;
-                                    let count = self.lock().scenes.scenes.len().max(1);
-                                    let next = (active + 1) % count;
+                                    let next = {
+                                        let st = self.lock();
+                                        let scenes = st.scene_set()?;
+                                        (scenes.active + 1) % scenes.scenes.len().max(1)
+                                    };
                                     self.scene_switch(&next.to_string())?
                                 }
                                 "mute_master" => self.audio_mute(1, None)?,
@@ -4079,7 +4237,7 @@ impl Studio {
             // widget sources (e.g. Screen -> Media -> Color) leaves only the
             // newly selected source active for the studio capture session.
             let mut st = self.lock();
-            if let Some(scene) = st.scenes.active_scene_mut() {
+            if let Some(scene) = st.scene_set_mut()?.active_scene_mut() {
                 for layer in &mut scene.layers {
                     layer.visible = false;
                 }
@@ -4531,11 +4689,12 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
             HotkeyAction::ToggleScene => {
                 let next_scene = {
                     let st = self.lock();
-                    if st.scenes.scenes.is_empty() {
+                    let scenes = st.scene_set()?;
+                    if scenes.scenes.is_empty() {
                         None
                     } else {
-                        let next_idx = (st.scenes.active + 1) % st.scenes.scenes.len();
-                        Some(st.scenes.scenes[next_idx].name.clone())
+                        let next_idx = (scenes.active + 1) % scenes.scenes.len();
+                        Some(scenes.scenes[next_idx].name.clone())
                     }
                 };
                 match next_scene {
@@ -4673,17 +4832,16 @@ impl State {
     }
     pub(crate) fn studio_scenes_snapshot(
         &self,
-    ) -> (Vec<(String, u32, u32, usize)>, usize, Vec<(String, String, bool)>) {
-        let _ = self.shared.studio.refresh_settings();
+    ) -> R<(Vec<(String, u32, u32, usize)>, usize, Vec<(String, String, bool)>)> {
+        self.shared.studio.refresh_settings()?;
         let st = self.shared.studio.lock();
-        let scenes = st
-            .scenes
+        let set = st.scene_set()?;
+        let scenes = set
             .scenes
             .iter()
             .map(|s| (s.name.clone(), s.width, s.height, s.layers.len()))
             .collect();
-        let layers = st
-            .scenes
+        let layers = set
             .active_scene()
             .map(|s| {
                 s.layers
@@ -4692,7 +4850,7 @@ impl State {
                     .collect()
             })
             .unwrap_or_default();
-        (scenes, st.scenes.active, layers)
+        Ok((scenes, set.active, layers))
     }
     pub(crate) fn studio_reload_scenes(&self) -> R<()> {
         self.shared.studio.refresh_settings()?;
@@ -4726,8 +4884,8 @@ impl State {
     pub(crate) fn studio_toggle_layer_visible(&self, layer_index: usize) -> R<bool> {
         self.shared.studio.refresh_settings()?;
         let mut st = self.shared.studio.lock();
-        let scene = st
-            .scenes
+        let scenes = st.scene_set_mut()?;
+        let scene = scenes
             .active_scene_mut()
             .ok_or("No active scene")?;
         let layer = scene
@@ -4736,11 +4894,13 @@ impl State {
             .ok_or("Layer index out of range")?;
         layer.visible = !layer.visible;
         let now = layer.visible;
-        st.scenes.save()?;
+        scenes.save()?;
         Ok(now)
     }
     pub(crate) fn studio_audio_snapshot(&self) -> (u64, Vec<(u64, bool, f64)>) {
-        let _ = self.shared.studio.refresh_settings();
+        if self.shared.studio.refresh_settings().is_err() {
+            return Default::default();
+        }
         let st = self.shared.studio.lock();
         let count = st.track_count.max(4);
         let visible = count;
@@ -4755,12 +4915,23 @@ impl State {
         }
         (count, tracks)
     }
+    pub(crate) fn studio_audio_labels(&self) -> Vec<String> {
+        let st = self.shared.studio.lock();
+        if st.application_inputs.is_empty() {
+            return Vec::new();
+        }
+        let mut labels = vec!["Program Mix".to_owned()];
+        labels.extend(st.mixer_sources());
+        labels
+    }
     pub(crate) fn studio_audio_solo(&self, track: u64, solo: Option<bool>) -> R<V> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.audio_solo(track, solo)
     }
     pub(crate) fn studio_solo_tracks_snapshot(&self) -> std::collections::BTreeSet<u64> {
-        let _ = self.shared.studio.refresh_settings();
+        if self.shared.studio.refresh_settings().is_err() {
+            return Default::default();
+        }
         let st = self.shared.studio.lock();
         st.audio
             .iter()
@@ -4777,7 +4948,9 @@ impl State {
         Option<crate::screen_capture::frame::Frame>,
         String,
     ) {
-        let _ = self.shared.studio.refresh_settings();
+        if self.shared.studio.refresh_settings().is_err() {
+            return Default::default();
+        }
         let st = self.shared.studio.lock();
         let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
         let (sl, sc, sa) = ctrl
@@ -4878,6 +5051,8 @@ impl State {
     /// Start the headless server on the given port (None keeps 18767) and return its state and job channel.
     /// Uses the same setup as --serve; dropping the returned state stops the server.
     pub fn start_headless(port: Option<u16>) -> R<(State, mpsc::Receiver<Job>)> {
+        // Individual widget operations own their input validation. Server
+        // readiness depends on the configured endpoints and their listeners.
         let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
         let c = Config::load();
         if !(c.mcp || c.extra.serve_acp || c.extra.serve_a2a) {
@@ -4891,8 +5066,22 @@ impl State {
         if !address.starts_with("http") {
             return Err(address);
         }
+        let poll_ms = configured_broadcast_schedule_poll_ms();
+        let mode = crate::engine_cli::effective_memory_budget_policy()
+            .map(|p| p.mode)
+            .unwrap_or(crate::memory_budget::ResourceMode::Standard);
+        let _ = disc_library::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
         Ok((s, rx))
     }
+}
+
+pub(crate) fn configured_broadcast_schedule_poll_ms() -> u64 {
+    crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|reg| reg.get_int("broadcast_capture.poll_interval_ms").ok())
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v >= 50)
+        .unwrap_or(1_000)
 }
 
 /// Neutral server pairing key filename under the application data folder.
@@ -5322,7 +5511,7 @@ impl Desktop {
         Ok(result)
     }
 
-    fn build_tools(&self, include_discovered_devices: bool) -> Vec<V> {
+    fn build_tools(&self, include_discovered_devices: bool, method: Option<&str>) -> Vec<V> {
         let discovered = include_discovered_devices.then(device_ids);
         let fallback_cpu = || vec![json!("cpu")];
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
@@ -5347,6 +5536,10 @@ impl Desktop {
  tool("guided_start","Save a DVD or tape, or arm a local screen recording. Use capture_stop to finish live inputs.","workflow:digitize|record source? directory?"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
+ tool("radio_capture","Capture dozens or 100+ internet radio streams simultaneously with automatic ICY/acoustic song segmentation, wanted-song wishlist matching, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n max_parallel_stations?:n write_tags?:b write_track_sheet?:b wishlist_only?:b wishlist_path?"),
+ tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, Icecast XML, JSON), and favorite stations in the 100k+ radio station directory.","action?:search|add|import|favorite query? genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b limit?:n offset?:n file? url? text? id? name? bitrate_kbps?:n favorite?:b catalog_path?"),
+ tool("radio_wishlist","List, add, or remove wanted-song radio wishlist rules with cross-station deduplication.","action?:list|add|remove id? artist? title? genre? query? match_mode?:contains|exact|prefix max_captures?:n wishlist_path?"),
+ tool("podcast_subscriptions","Subscribe to RSS/Atom podcast feeds, refresh new episodes, download and tag episodes, and search across subscribed shows.","action?:list|subscribe|unsubscribe|refresh|download|search url? id? feed? output_dir? query? show? max_episodes?:n write_tags?:b auto_download?:b limit?:n store_path?"),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
  tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
  tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
@@ -5453,6 +5646,14 @@ impl Desktop {
             }
         }
         for &(name, description, defaults) in crate::settings_registry::OPERATIONS {
+            if method.is_some_and(|k| k != name && k != "get_capabilities") { continue; }
+            tools.push(crate::operation_contract::tool(name, description, defaults));
+        }
+        tools
+    }
+}
+
+pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
             if name == "network_delivery" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -5513,6 +5714,30 @@ impl Desktop {
                     "receipt_offset": {"type": "integer"},
                     "job_id": {"type": "integer"},
                     "tile_height": {"type": "integer"}
+                });
+            } else if name == "per_app_audio" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["list_sessions", "start", "stop", "status"]},
+                    "pid": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
+                    "window": {"type": "string", "minLength": 1},
+                    "executable": {"type": "string", "minLength": 1},
+                    "label": {"type": "string", "minLength": 1},
+                    "match_priority": {"type": "string", "enum": ["class", "executable", "title"]},
+                    "mode": {"type": "string", "enum": ["single_pid", "include_tree", "exclude_from_system_mix", "exclude_tree"]},
+                    "audio_source": {"type": "string", "enum": ["system_loopback", "per_application"]},
+                    "format": {"type": "string", "enum": ["wav", "flac", "aac"]},
+                    "output": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "sample_rate": {"type": "integer", "minimum": 1, "maximum": 4294967295u64},
+                    "channels": {"type": "integer", "minimum": 1, "maximum": 64},
+                    "channel_layout": {"type": "string", "enum": ["source", "mono", "stereo", "surround_2_1", "surround_3_0", "surround_4_0", "surround_5_0", "surround_5_1", "surround_7_1"]},
+                    "channel_map": {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1, "maxItems": 64},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 4608},
+                    "bit_depth": {"type": "integer", "enum": [16, 24, 32]},
+                    "mute_speakers": {"type": "boolean"},
+                    "duration_ms": {"type": "integer", "minimum": 1}
                 });
             } else if name == "output_projector" {
                 // The bounds a projector request carries are the bounds the
@@ -5890,26 +6115,67 @@ impl Desktop {
                 });
             } else if name == "scene_cut" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut workers = json!({"type": "integer", "minimum": 0});
+                if !crate::memory_budget::shared_config().mode.is_yolo() {
+                    workers["maximum"] = json!(crate::scene_cut::MAX_WORKERS);
+                }
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
-                    "action": {"type": "string", "enum": ["analyze", "export"]},
+                    "action": {"type": "string", "enum": ["analyze", "export", "cut"]},
                     "source": {"type": "string", "minLength": 1},
                     "output": {"type": "string", "minLength": 1},
                     "overwrite": {"type": "boolean"},
-                    "workers": {"type": "integer", "minimum": 0},
-                    "max_frames": {"type": "integer", "minimum": 0},
-                    "histogram_bins": {"type": "integer", "minimum": 4, "maximum": 256},
-                    "block_size": {"type": "integer", "minimum": 0},
+                    "cut_mode": {"type": "string", "enum": ["segments", "chaptered"]},
+                    "bitrate_kbps": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_BITRATE_KBPS,
+                        "maximum": crate::scene_cut::MAX_BITRATE_KBPS
+                    },
+                    "stream_copy": {"type": "boolean"},
+                    "workers": workers,
+                    "max_frames": {"type": "integer", "minimum": 0, "maximum": i64::MAX},
+                    "histogram_bins": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_HISTOGRAM_BINS,
+                        "maximum": crate::scene_cut::MAX_HISTOGRAM_BINS
+                    },
+                    "block_size": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_BLOCK_EDGE,
+                        "maximum": crate::scene_cut::MAX_BLOCK_EDGE
+                    },
                     "block_delta": {"type": "integer", "minimum": 0, "maximum": 255},
-                    "adaptive_window": {"type": "integer", "minimum": 0},
-                    "cut_margin_percent": {"type": "integer", "minimum": 0},
-                    "cut_gap_frames": {"type": "integer", "minimum": 0},
+                    "block_change_percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "adaptive_window": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_ADAPTIVE_WINDOW,
+                        "maximum": crate::scene_cut::MAX_ADAPTIVE_WINDOW
+                    },
+                    "cut_margin_percent": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::scene_cut::MAX_CUT_MARGIN_PERCENT
+                    },
+                    "cut_gap_frames": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::scene_cut::MAX_RUN_FRAMES
+                    },
                     "black_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
                     "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
-                    "black_min_frames": {"type": "integer", "minimum": 0},
+                    "black_min_frames": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::scene_cut::MAX_RUN_FRAMES
+                    },
                     "freeze_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
-                    "freeze_min_frames": {"type": "integer", "minimum": 0}
+                    "freeze_min_frames": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": crate::scene_cut::MAX_RUN_FRAMES
+                    }
                 });
+                entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore" | "legacy_intake"
@@ -6022,7 +6288,7 @@ impl Desktop {
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
                         "type": "string",
@@ -6037,18 +6303,46 @@ impl Desktop {
                     "data_dir": {"type": "string"},
                     "id": {"type": "string"},
                     "station_id": {"type": "string"},
+                    "station_name": {"type": "string"},
+                    "stations": {"type": "array", "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {
+                            "station_id": {"type": "string"},
+                            "station_name": {"type": "string"},
+                            "stream_url": {"type": "string"},
+                            "genre": {"type": "string", "minLength": 0}
+                        }
+                    }},
                     "name": {"type": "string"},
                     "stream_url": {"type": "string"},
-                    "genre": {"type": "string"},
-                    "country": {"type": "string"},
-                    "query": {"type": "string"},
+                    "genre": {"type": "string", "minLength": 0},
+                    "country": {"type": "string", "minLength": 0},
+                    "language": {"type": "string", "minLength": 0},
+                    "codec": {"type": "string"},
+                    "query": {"type": "string", "minLength": 0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "min_bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "favorite": {"type": "boolean"},
+                    "favorites_only": {"type": "boolean"},
                     "output_dir": {"type": "string"},
                     "output_format": {"type": "string", "enum": crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS},
+                    "max_bytes": {"type": "integer", "minimum": 0},
+                    "min_track_bytes": {"type": "integer", "minimum": 0},
+                    "duration_seconds": {"type": "integer", "minimum": 0},
+                    "ad_keywords": {"type": "array", "items": {"type": "string"}},
+                    "artist": {"type": "string", "minLength": 0},
+                    "title": {"type": "string", "minLength": 0},
+                    "wishlist_dir": {"type": "string"},
+                    "max_matches": {"type": "integer", "minimum": 0},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "recurrence": {"type": "string", "enum": ["once", "daily", "weekly"]},
+                    "enabled": {"type": "boolean"},
                     "split_songs": {"type": "boolean"},
                     "skip_ads": {"type": "boolean"}
                 });
             } else if name == "podcast_hub" {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
                         "type": "string",
@@ -6065,22 +6359,36 @@ impl Desktop {
                     "output_dir": {"type": "string"},
                     "output_format": {"type": "string", "enum": crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS},
                     "auto_download": {"type": "boolean"},
+                    "refresh_interval_minutes": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "force": {"type": "boolean"},
                     "keep_latest": {"type": "integer", "minimum": 1}
                 });
             } else if name == "audiobook_hub" {
-                entry["inputSchema"]["additionalProperties"] = json!(true);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
                         "type": "string",
                         "enum": ["status", "analyze_chapters", "split", "package_m4b"]
                     },
+                    "data_dir": {"type": "string"},
                     "source": {"type": "string"},
                     "output": {"type": "string"},
                     "output_dir": {"type": "string"},
                     "output_format": {"type": "string"},
                     "book_title": {"type": "string"},
+                    "album": {"type": "string"},
                     "author": {"type": "string"},
+                    "artist": {"type": "string"},
                     "narrator": {"type": "string"},
+                    "chapters": {"type": "array", "items": {
+                        "type": "object", "additionalProperties": false,
+                        "properties": {
+                            "title": {"type": "string", "minLength": 0},
+                            "start_ms": {"type": "integer", "minimum": 0},
+                            "end_ms": {"type": ["integer", "null"], "minimum": 0}
+                        }
+                    }},
                     "silence_threshold_db": {"type": "number"},
                     "min_silence_seconds": {"type": "number"}
                 });
@@ -6420,14 +6728,145 @@ impl Desktop {
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "broadcast_capture" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut bc_props = serde_json::Map::new();
+                for (k, v) in [
+                    ("input", json!({"type": ["object", "string"]})),
+                    ("action", json!({"type": "string", "enum": disc_library::broadcast_capture::ACTIONS})),
+                    ("id", json!({"type": "string", "minLength": 1})),
+                    ("name", json!({"type": "string", "minLength": 1})),
+                    ("url", json!({"type": "string", "minLength": 1})),
+                    ("stream_url", json!({"type": "string", "minLength": 1})),
+                    ("directory_url", json!({"type": "string", "minLength": 1})),
+                    ("feed_url", json!({"type": "string", "minLength": 1})),
+                    ("enclosure_url", json!({"type": "string", "minLength": 1})),
+                    ("station_id", json!({"type": "string", "minLength": 1})),
+                    ("station_ids", json!({"type": "array", "items": {"type": "string", "minLength": 1}})),
+                    ("stations", json!({"type": "array", "items": {"type": "object"}})),
+                    ("podcast_id", json!({"type": "string", "minLength": 1})),
+                    ("episode_guid", json!({"type": "string", "minLength": 1})),
+                    ("episode_index", json!({"type": "integer", "minimum": 0})),
+                    ("query", json!({"type": "string"})),
+                    ("artist", json!({"type": "string"})),
+                    ("title", json!({"type": "string"})),
+                    ("genre", json!({"type": "string"})),
+                    ("country", json!({"type": "string"})),
+                    ("language", json!({"type": "string"})),
+                    ("codec", json!({"type": "string"})),
+                    ("min_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+                    ("limit", json!({"type": "integer", "minimum": 1})),
+                    ("max_episodes", json!({"type": "integer", "minimum": 1})),
+                    ("save_results", json!({"type": "boolean"})),
+                    ("output_dir", json!({"type": "string", "minLength": 1})),
+                    ("output_format", json!({"type": "string", "enum": ["source", "wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"]})),
+                    ("duration_seconds", json!({"type": "integer", "minimum": 1})),
+                    ("max_bytes", json!({"type": "integer", "minimum": 1})),
+                    ("auto_split", json!({"type": "boolean"})),
+                    ("acoustic_split", json!({"type": "boolean"})),
+                    ("write_tags", json!({"type": "boolean"})),
+                    ("track_sheet", json!({"type": "boolean"})),
+                    ("apply_wishlist", json!({"type": "boolean"})),
+                    ("deduplicate", json!({"type": "boolean"})),
+                    ("enabled", json!({"type": "boolean"})),
+                    ("schedule_kind", json!({"type": "string", "enum": ["once", "one_time", "weekly"]})),
+                    ("start_utc", json!({"type": "string", "minLength": 1})),
+                    ("start_epoch_sec", json!({"type": "integer", "minimum": 0})),
+                    ("weekdays", json!({"type": "array", "items": {"type": "string", "minLength": 1}})),
+                    ("time_of_day", json!({"type": "string", "minLength": 1})),
+                    ("now_epoch_sec", json!({"type": "integer", "minimum": 0})),
+                    ("poll_interval_ms", json!({"type": "integer", "minimum": 50, "maximum": 60000})),
+                    ("timeout_ms", json!({"type": "integer", "minimum": 1})),
+                    ("data_dir", json!({"type": "string", "minLength": 1})),
+                ] {
+                    bc_props.insert(k.to_owned(), v);
+                }
+                entry["inputSchema"]["properties"] = V::Object(bc_props);
+            } else if name == "stream_health" {
+                // The stream health tool is strict on the wire: the engine
+                // refuses a field or an action this schema does not declare,
+                // and every level the adaptive bitrate ladder moves against
+                // is a number an operator sets, not a cap this tool hides.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::stream_health::ACTIONS
+                            .iter()
+                            .map(|action| json!(action.to_string()))
+                            .collect::<Vec<_>>()
+                    },
+                    "destination": {"type": "string", "minLength": 1},
+                    "protocol": {"type": "string", "enum": ["rtmp", "rtmps", "srt", "whip"]},
+                    "url": {"type": "string"},
+                    "rungs": {
+                        "oneOf": [
+                            {"type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1},
+                            {"type": "string", "minLength": 1}
+                        ]
+                    },
+                    "rungs_per_step": {"type": "integer", "minimum": 1},
+                    "ring_capacity": {"type": "integer", "minimum": 0},
+                    "decision_capacity": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "window": {"type": "integer", "minimum": 0},
+                    "thresholds": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "rtt_step_down_ms": {"type": "number", "minimum": 0},
+                            "rtt_step_up_ms": {"type": "number", "minimum": 0},
+                            "jitter_step_down_ms": {"type": "number", "minimum": 0},
+                            "jitter_step_up_ms": {"type": "number", "minimum": 0},
+                            "packet_loss_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "packet_loss_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "dropped_frames_step_down": {"type": "integer", "minimum": 0},
+                            "dropped_frames_step_up": {"type": "integer", "minimum": 0},
+                            "send_buffer_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                            "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
+                        }
+                    },
+                    "rtt_ms": {"type": "number", "minimum": 0},
+                    "jitter_ms": {"type": "number", "minimum": 0},
+                    "packet_loss_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "bitrate_kbps": {"type": "number", "minimum": 0},
+                    "dropped_frames": {"type": "integer", "minimum": 0},
+                    "send_buffer_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "frames_sent": {"type": "integer", "minimum": 0},
+                    "bytes_sent": {"type": "integer", "minimum": 0},
+                    "measurement_sources": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "rtt_ms": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "jitter_ms": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "packet_loss_percent": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "bitrate_kbps": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "dropped_frames": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "send_buffer_percent": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]},
+                            "delivery": {"type": ["string", "null"], "enum": ["receiver_measured", "local_estimate", null]}
+                        }
+                    },
+                    "recorded_at_ms": {"type": "integer", "minimum": 0},
+                    "rtt_step_down_ms": {"type": "number", "minimum": 0},
+                    "rtt_step_up_ms": {"type": "number", "minimum": 0},
+                    "jitter_step_down_ms": {"type": "number", "minimum": 0},
+                    "jitter_step_up_ms": {"type": "number", "minimum": 0},
+                    "packet_loss_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "packet_loss_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "dropped_frames_step_down": {"type": "integer", "minimum": 0},
+                    "dropped_frames_step_up": {"type": "integer", "minimum": 0},
+                    "send_buffer_step_down_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "send_buffer_step_up_percent": {"type": "number", "minimum": 0, "maximum": 100},
+                    "stable_samples_before_step_up": {"type": "integer", "minimum": 0}
+                });
             } else {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             }
-            tools.push(entry);
-        }
-        tools
-    }
+            entry
 }
 impl App for Desktop {
     fn name(&self) -> &str {
@@ -6470,7 +6909,7 @@ impl App for Desktop {
         crate::ai_providers::answer_cancellable(&registry, Some(&path), goal, context, image, cancel)
     }
     fn tools(&self) -> Vec<V> {
-        self.build_tools(true)
+        self.build_tools(true, None)
     }
     fn tools_for_command(&self, method: &str, args: &V) -> Vec<V> {
         let needs_devices = match method {
@@ -6484,7 +6923,7 @@ impl App for Desktop {
                 .is_some_and(|s| s != "cpu"),
             _ => false,
         };
-        self.build_tools(needs_devices)
+        self.build_tools(needs_devices, Some(method))
     }
     fn output(&self, id: &str) -> R<PathBuf> {
         let (id,index)=if let Some((parent,k))=id.rsplit_once("-p"){
@@ -6512,126 +6951,69 @@ impl App for Desktop {
         }
         Ok(p)
     }
+    fn operation_error(&self, name: &str, request: &V, error: String) -> String {
+        crate::engine_cli::operation_error(name, request, error)
+    }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
-        if k == "hotkey_macros" {
-            self.studio.refresh_settings()?;
-            let parsed = match x.get("input") {
-                Some(V::String(text)) => Some(serde_json::from_str::<V>(text).map_err(|e| format!("Hotkey input: {e}"))?),
-                _ => None,
-            };
-            let x = parsed.as_ref().or_else(|| x.get("input").filter(|value| value.is_object())).unwrap_or(x);
-            if x.get("source_path").is_some() || x.get("source").is_some() {
-                let input = x.to_string();
-                return crate::engine_cli::operation(k, &input);
-            }
-            if x.get("bindings").is_none()
-                && x.get("profile").is_none()
-                && x.get("shortcut").is_none()
-            {
-                let has_loaded_profile = self.studio.lock().hotkeys.is_some();
-                if has_loaded_profile {
-                    let stroke = crate::hotkey_macros::KeyStroke::parse(
-                        x["stroke"].as_str().ok_or("Provide a stroke")?,
-                    )?;
-                    let pressed = x["pressed"].as_bool().unwrap_or(true);
-                    return self.studio.dispatch_key_event(
-                        &crate::hotkey_macros::KeyEvent { pressed, stroke },
-                        x,
-                    );
-                }
-            }
-            if let Some(focused) = x.get("focused").and_then(V::as_bool) {
-                let focus_policy = self
-                    .studio
-                    .lock()
-                    .limits
-                    .get_text("hotkeys.focus_policy")
-                    .unwrap_or_else(|_| "always".to_owned());
-                let allowed = match focus_policy.as_str() {
-                    "focused" => focused,
-                    "unfocused" => !focused,
-                    _ => true,
-                };
-                if !allowed {
-                    return Ok(json!({
-                        "matched": false,
-                        "focus_blocked": true,
-                        "blocked_by_focus_policy": true,
-                        "focus_policy": focus_policy,
-                        "actions_run": 0,
-                        "results": [],
-                    }));
-                }
-            }
-            let actions = self.studio.run_atomic_sequence(|created_files| {
-                crate::dispatch_shortcut(x, |operation| {
-                    let result = self.studio.execute_expanded_action(operation, x)?;
-                    if let Some(saved) = result.get("saved").and_then(V::as_str) {
-                        created_files.push(PathBuf::from(saved));
-                    }
-                    Ok(result)
-                })
-            })?;
-            return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
-        }
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
-            if k == "audio_track_splitter" {
-                if let Some(obj) = x.as_object() {
-                    if let Some(val) = obj.get("input") {
-                        let is_envelope = val.is_object()
-                            || val
-                                .as_str()
-                                .is_some_and(|text| text.trim_start().starts_with('{'));
-                        if is_envelope && obj.len() != 1 {
-                            return Err("Use either input or direct operation arguments".into());
-                        }
-                    }
-                }
-            } else if let Some(obj) = x.as_object() {
-                if obj.contains_key("input") && obj.len() != 1 {
-                    return Err("Use either input or direct operation arguments".into());
-                }
-            }
-            let input = match x.get("input") {
-                // The audio track splitter's request carries its own `input`
-                // field - the audio file - so a flat call is the request
-                // itself; only JSON text nested under `input` is the
-                // envelope. Every other operation has no `input` field of
-                // its own, so a string there is always the envelope.
-                Some(V::String(text)) if k == "audio_track_splitter" => {
-                    if text.trim_start().starts_with('{') {
-                        text.clone()
-                    } else {
-                        x.to_string()
-                    }
-                }
-                Some(V::String(text)) => text.clone(),
-                Some(V::Object(_)) => x["input"].to_string(),
-                Some(V::Null)
-                    if matches!(
-                        k,
-                        "network_delivery"
-                            | "memory_budget"
-                            | "layout_scaling"
-                            | "output_projector"
-                            | "photo_slideshow"
-                            | "captions"
-                            | "restore_presets"
-                            | "live_chapter_markers"
-                            | "scene_collections"
-                            | "scene_cut"
-                            | "whep_studio"
-                            | "color_scopes"
-                    ) =>
+            // The network layer has removed the envelope. Resolve and validate
+            // the same typed fields as the CLI before touching live state.
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            if k == "hotkey_macros" && x.get("source_path").is_none() && x.get("source").is_none() {
+                let x = &merged;
+                self.studio.refresh_settings()?;
+                if x.get("bindings").is_none()
+                    && x.get("profile").is_none()
+                    && x.get("shortcut").is_none()
                 {
-                    return Err("Operation input must be a JSON object or JSON text".into());
+                    let has_loaded_profile = self.studio.lock().hotkeys.is_some();
+                    if has_loaded_profile {
+                        let stroke = crate::hotkey_macros::KeyStroke::parse(
+                            x["stroke"].as_str().ok_or("Provide a stroke")?,
+                        )?;
+                        let pressed = x["pressed"].as_bool().unwrap_or(true);
+                        return self.studio.dispatch_key_event(
+                            &crate::hotkey_macros::KeyEvent { pressed, stroke },
+                            x,
+                        );
+                    }
                 }
-                Some(V::Null) | None => x.to_string(),
-                _ => return Err("Operation input must be a JSON object or JSON text".into()),
-            };
+                if let Some(focused) = x.get("focused").and_then(V::as_bool) {
+                    let focus_policy = self
+                        .studio
+                        .lock()
+                        .limits
+                        .get_text("hotkeys.focus_policy")
+                        .unwrap_or_else(|_| "always".to_owned());
+                    let allowed = match focus_policy.as_str() {
+                        "focused" => focused,
+                        "unfocused" => !focused,
+                        _ => true,
+                    };
+                    if !allowed {
+                        return Ok(json!({
+                            "matched": false,
+                            "focus_blocked": true,
+                            "blocked_by_focus_policy": true,
+                            "focus_policy": focus_policy,
+                            "actions_run": 0,
+                            "results": [],
+                        }));
+                    }
+                }
+                let actions = self.studio.run_atomic_sequence(|created_files| {
+                    crate::dispatch_shortcut(x, |operation| {
+                        let result = self.studio.execute_expanded_action(operation, x)?;
+                        if let Some(saved) = result.get("saved").and_then(V::as_str) {
+                            created_files.push(PathBuf::from(saved));
+                        }
+                        Ok(result)
+                    })
+                })?;
+                return Ok(json!({"matched":!actions.is_empty(),"actions_run":actions.len(),"results":actions}));
+            }
             if k == "capture_studio_widgets" {
                 self.studio.refresh_settings()?;
-                let merged = crate::engine_cli::operation_input(k, &input, false)?;
                 let live = self.studio.live_runtime_state();
                 let playbooks = self.studio.playbook_stems();
                 let mut result = crate::capture_studio_widgets::operation_with_live(
@@ -6675,9 +7057,8 @@ impl App for Desktop {
             }
             if k == "streaming_outputs" {
                 self.studio.refresh_settings()?;
-                let parsed = crate::engine_cli::operation_input(k, &input, false)?;
                 let result = crate::engine_cli::streaming_outputs_operation_with_studio(
-                    &parsed,
+                    &merged,
                     Some(&self.studio),
                 )?;
                 self.studio.refresh_settings()?;
@@ -6685,7 +7066,7 @@ impl App for Desktop {
             }
             if k == "scene_collections" {
                 self.studio.refresh_settings()?;
-                let result = crate::engine_cli::operation(k, &input)?;
+                let result = crate::engine_cli::run_operation(k, merged, x, None)?;
                 if matches!(
                     result["action"].as_str().unwrap_or_default(),
                     "switch"
@@ -6700,18 +7081,16 @@ impl App for Desktop {
                 ) {
                     self.studio.refresh_settings()?;
                     self.studio.sync_studio_settings()?;
-                    let _ = self.studio.reload_scenes_from_disk();
+                    if result["action"] == "switch" {
+                        self.studio.reload_scenes_from_disk()?;
+                    }
                 }
                 return Ok(result);
             }
-            let out = crate::engine_cli::operation(k, &input)?;
+            let out = crate::engine_cli::run_operation(k, merged, x, None)?;
             if k == "memory_budget" {
-                if let Ok(req) = serde_json::from_str::<V>(&input) {
-                    if req.get("action").and_then(V::as_str) == Some("configure")
-                        && req.get("mode").is_some()
-                    {
-                        self.studio.clear_replay_mode_override();
-                    }
+                if x.get("action").and_then(V::as_str) == Some("configure") && x.get("mode").is_some() {
+                    self.studio.clear_replay_mode_override();
                 }
                 self.studio.refresh_settings()?;
             }
@@ -7230,6 +7609,16 @@ impl App for Desktop {
                 }
                 Ok(result)
             },
+            "radio_capture" => {
+                let reg = crate::engine_cli::runtime_settings()?;
+                crate::stream_ingest::radio_capture_operation_with_settings(x, &reg)
+            }
+            "radio_catalog" => crate::stream_ingest::radio_catalog_operation(x),
+            "radio_wishlist" => crate::stream_ingest::radio_wishlist_operation(x),
+            "podcast_subscriptions" => {
+                let reg = crate::engine_cli::runtime_settings()?;
+                crate::stream_ingest::podcast_subscriptions_operation_with_settings(x, &reg)
+            }
             "scene_switch" | "studio_transition" => self.studio.scene_switch_with_transition(
                 field(x, "scene")?,
                 x["transition"].as_str().filter(|v| !v.is_empty()),
@@ -7657,10 +8046,27 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+    let _stream_scheduler = if reg.get_bool("stream.scheduler_enabled").unwrap_or(true) {
+        let poll_secs = reg.get_int("stream.scheduler_poll_secs").unwrap_or(15).max(1) as u64;
+        Some(disc_library::stream_ingest::StreamSchedulerWorker::start(
+            crate::queue::home(),
+            Duration::from_secs(poll_secs),
+        ))
+    } else {
+        None
+    };
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
     let mut queue = crate::queue::history();
-    for url in s.addresses() {
-        println!("{url}");
+    {
+        use std::io::Write as _;
+        let mut out = std::io::stdout().lock();
+        for url in s.addresses() {
+            if writeln!(out, "{url}").is_err() {
+                break;
+            }
+        }
+        let _ = out.flush();
     }
     let mut sync=Instant::now();
     while !disc_os_ffi::fs::shutdown_requested() {
@@ -7677,6 +8083,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
             s.update(&queue)
         }
     }
+    disc_library::broadcast_capture::stop_all_schedule_runners();
     Ok(())
 }
 
@@ -7722,6 +8129,7 @@ struct RecordingDeliverables {
     interchange_files: Vec<String>,
     proxy_output: Option<String>,
     remuxed_mp4: Option<String>,
+    split_tracks: Vec<String>,
 }
 
 fn finalize_recording_deliverables(
@@ -7997,6 +8405,32 @@ fn finalize_recording_deliverables(
                         if sink.finish().is_ok() {
                             out.remuxed_mp4 = Some(remux_path.display().to_string());
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Automatic song segmentation & playback track tagging (`capture.auto_split_tracks`).
+    if reg.get_bool("capture.auto_split_tracks").unwrap_or(false) {
+        let tracks_dir = parent.join(format!("{stem}_tracks"));
+        let _ = fs::create_dir_all(&tracks_dir);
+        let split_req = json!({
+            "action": "split",
+            "input": output.display().to_string(),
+            "output_dir": tracks_dir.display().to_string(),
+            "output_format": "flac",
+            "write_tags": true,
+            "track_sheet": true,
+            "tags": {
+                "album": stem,
+            }
+        });
+        if let Ok(resp) = crate::audio_track_splitter::operation(&split_req) {
+            if let Some(arr) = resp.get("tracks").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(p) = item.get("output").and_then(|v| v.as_str()) {
+                        out.split_tracks.push(p.to_owned());
                     }
                 }
             }
@@ -8625,6 +9059,68 @@ mod tests {
     }
 
     #[test]
+    fn chapter_sidecar_results_reach_recording_and_stream_stop_events() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("chapter-stop");
+        for (name, stream, obstruct) in [
+            ("recording", false, true),
+            ("stream", true, true),
+            ("published", true, false),
+        ] {
+            let studio = Studio::default();
+            studio.refresh_settings().unwrap();
+            studio.scene_new(name, Some(160), Some(90)).unwrap();
+            studio.capture_start(Some(name), Some(name)).unwrap();
+            let control = studio.lock().control.clone();
+            // Cue the saved scene without rewriting it while the worker starts up.
+            control.lock().unwrap().scene = Some(name.to_owned());
+            let start = std::time::Instant::now();
+            while control.lock().unwrap().chapter_markers.is_empty() {
+                if start.elapsed() > std::time::Duration::from_secs(30) {
+                    panic!("No scene marker was recorded: {:?}", studio.capture_stop());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let output = crate::live_chapter_markers::current().unwrap()
+                .lock().unwrap().output().unwrap().to_owned();
+            let sidecar = output.with_extension("chapters.json");
+            if obstruct {
+                // A directory at the exact target fails writes even with elevated permissions.
+                fs::create_dir(&sidecar).unwrap();
+            }
+            let (receipt, kind) = if stream {
+                // Both slots hold a real Studio capture. Exercise the stream stop
+                // path without requiring a network destination.
+                {
+                    let mut st = studio.lock();
+                    st.stream = st.capture.take();
+                }
+                (studio.stream_stop().unwrap(), "stream_stopped")
+            } else {
+                (studio.capture_stop().unwrap(), "capture_stopped")
+            };
+            assert_eq!(receipt["stopped"], true);
+            assert_eq!(receipt["output"], output.display().to_string());
+            assert!(fs::metadata(&output).unwrap().len() > 0);
+            let events = studio.events();
+            let event = events["events"].as_array().unwrap().iter()
+                .find(|event| event["kind"] == kind).unwrap();
+            let detail = event["detail"].as_str().unwrap();
+            if obstruct {
+                let warning = receipt["warnings"][0].as_str().unwrap();
+                assert!(warning.contains("chapter sidecar") && warning.contains("was not written"));
+                assert!(detail.contains(warning));
+                assert!(receipt.get("chapters_sidecar").is_none());
+            } else {
+                assert!(sidecar.is_file());
+                assert_eq!(receipt["chapters_sidecar"], sidecar.display().to_string());
+                assert!(detail.contains(&format!("chapters={}", sidecar.display())));
+                assert!(receipt.get("warnings").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn capture_pause_toggle_logs_paused_and_resumed_event_kinds_and_fires_playbooks() {
         let _env_lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("pause-toggle-events");
@@ -8821,5 +9317,108 @@ audio_mute track=1 mute=false
             journal_text.contains("\"source\":\"hotkey\""),
             "journal must record source=hotkey: {journal_text}"
         );
+    }
+
+    #[test]
+    fn unreadable_scene_file_mid_capture_preserves_all_discrete_audio_topology() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("mid-capture-scene-corrupt");
+        for setting in [
+            "nle.interchange_format=fcpxml",
+            "nle.audio_track_layout=all_discrete",
+            "studio.audio_tracks=0",
+            "output.container=mkv",
+        ] {
+            crate::engine_cli::settings_command(&[
+                "--settings-set".to_owned(),
+                setting.to_owned(),
+            ])
+            .unwrap();
+        }
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        studio.scene_new("Topology", Some(160), Some(90)).unwrap();
+        studio
+            .source_switch("color", Some("backdrop_color"), Some("Backdrop"), Some("Topology"))
+            .unwrap();
+        let base_mp4 = data.path.join("audio_feed_base.mp4");
+        let soundtrack = crate::audio_mastering::Soundtrack::new(
+            48_000,
+            2,
+            vec![0.125_f32; 4_800 * 2],
+        );
+        write_wave_movie(
+            &base_mp4,
+            &soundtrack,
+            Some((32, 32)),
+            128,
+            &crate::memory_budget::shared_policy(),
+        )
+        .unwrap();
+        let decoded_clip = crate::footage::read(&base_mp4).expect("base mp4 decodes");
+        assert!(!decoded_clip.frames.is_empty(), "base mp4 must have video frames");
+        for idx in 1..=4u32 {
+            let clip = data.path.join(format!("audio_feed_{idx}.mp4"));
+            fs::copy(&base_mp4, &clip).unwrap();
+            studio
+                .source_switch(
+                    "media",
+                    Some(&clip.to_string_lossy()),
+                    Some(&format!("AudioFeed{idx}")),
+                    Some("Topology"),
+                )
+                .unwrap();
+        }
+        assert_eq!(studio.lock().source_count(), 4);
+
+        studio
+            .capture_start(Some("mid-corrupt"), Some("Topology"))
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.frames() < 2)
+        {
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for active capture frames: {:?}",
+                    studio.capture_stop()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+
+        // Corrupt `capture-scenes` while capture is active and force a reload.
+        fs::write(data.path.join("capture-scenes"), "{ unreadable scene json").unwrap();
+        studio.refresh_settings().unwrap();
+        assert!(
+            studio.lock().scenes.is_err(),
+            "corrupted scene file must surface as scoped scene error"
+        );
+        assert_eq!(
+            studio.lock().source_count(),
+            0,
+            "broken scene result itself reports zero sources"
+        );
+
+        let receipt = studio.capture_stop().unwrap();
+        let interchange = receipt["interchange_files"]
+            .as_array()
+            .expect("fcpxml deliverable must be generated on stop");
+        let fcpxml_path = interchange
+            .iter()
+            .filter_map(V::as_str)
+            .find(|p| p.ends_with(".fcpxml"))
+            .expect("fcpxml path in interchange_files");
+        let xml = fs::read_to_string(fcpxml_path).unwrap();
+        // 1 master + 4 active scene audio sources = 5 discrete tracks (A1..A5).
+        for track in ["A1", "A2", "A3", "A4", "A5"] {
+            assert!(
+                xml.contains(&format!("name=\"{track}\"")) || xml.contains(track),
+                "mid-capture corrupted scene must preserve {track} in all_discrete deliverable: {xml}"
+            );
+        }
     }
 }

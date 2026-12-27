@@ -177,7 +177,13 @@ impl App {
         self.btn(c, right_btns_x + 180, bar_y + 3, 72, 24, "reset", "Reset", 0);
 
         // Live snapshots from the real Studio engine.
-        let (scenes, active_scene_idx, layers) = self.mcp.studio_scenes_snapshot();
+        let (scenes, active_scene_idx, layers) =
+            self.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
+                self.status = error;
+                self.pro_scene_frame_cache.clear();
+                self.pro_gui_transition = None;
+                Default::default()
+            });
         let (track_count, audio_tracks) = self.mcp.studio_audio_snapshot();
         self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
         let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
@@ -188,7 +194,7 @@ impl App {
         let program_scene = scenes
             .get(active_scene_idx)
             .cloned()
-            .unwrap_or_else(|| ("Main Scene".into(), 1920, 1080, 1));
+            .unwrap_or_else(|| ("Scene unavailable".into(), 1920, 1080, 0));
         let preview_scene = scenes
             .get(self.pro_preview_scene)
             .cloned()
@@ -997,6 +1003,7 @@ impl App {
         };
         let any_solo = !self.pro_solo_tracks.is_empty();
         let any_input_solo = self.pro_solo_tracks.iter().any(|&t| t >= 2);
+        let labels = self.mcp.studio_audio_labels();
 
         for (slot, &(track_id, muted, gain_db)) in tracks
             .iter()
@@ -1015,13 +1022,13 @@ impl App {
                     true
                 };
             let eff_muted = muted || solo_gated;
-            let track_name = match track_id {
+            let track_name = labels.get((track_id - 1) as usize).map(String::as_str).unwrap_or(match track_id {
                 1 => "Master / Desktop",
                 2 => "Mic / Aux 1",
                 3 => "Media / Capture",
                 4 => "Monitoring Bus",
                 _ => "Aux Channel",
-            };
+            });
             let db_label = format!("{:+.1} dB", gain_db);
             c.txt(ix, ry + 1, iw - 146, &format!("T{track_id} {track_name}"), 11, true, if eff_muted { MUTED } else { WHITE });
             c.text(ix + iw - 144, ry + 1, 56, 15, &db_label, 11, false, if gain_db > 0.0 { AMBER } else { SOFT }, 2);
@@ -1615,7 +1622,10 @@ impl App {
                 Some(self.apply_studio_json_setting("studio.studio_mode", if next { "true" } else { "false" }))
             }
             "pro:transition_exec" => {
-                let (_, prev_active, _) = self.mcp.studio_scenes_snapshot();
+                let (_, prev_active, _) = match self.mcp.studio_scenes_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some(Err(error)),
+                };
                 let target_idx = self.pro_preview_scene;
                 let target = target_idx.to_string();
                 let tr = self.capture_studio.transition().label();
@@ -1647,7 +1657,10 @@ impl App {
                 )
             }
             "pro:scene_add" => {
-                let (scenes, _, _) = self.mcp.studio_scenes_snapshot();
+                let (scenes, _, _) = match self.mcp.studio_scenes_snapshot() {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => return Some(Err(error)),
+                };
                 let name = format!("Scene_{}", scenes.len() + 1);
                 self.pro_scene_frame_cache.clear();
                 Some(self.mcp.studio_scene_new(&name, None, None).map(|_| {
@@ -1689,9 +1702,14 @@ impl App {
                 );
                 match result {
                     Ok(_) => {
-                        let _ = self.mcp.studio_reload_scenes();
+                        if let Err(error) = self.mcp.studio_reload_scenes() {
+                            return Some(Err(error));
+                        }
                         let _ = self.reload_studio_settings_from_disk();
-                        let (scenes, active_scene, _) = self.mcp.studio_scenes_snapshot();
+                        let (scenes, active_scene, _) = match self.mcp.studio_scenes_snapshot() {
+                            Ok(snapshot) => snapshot,
+                            Err(error) => return Some(Err(error)),
+                        };
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
                         self.pro_scene_page = 0;
                         self.pro_scene_frame_cache.clear();

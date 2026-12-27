@@ -5,11 +5,13 @@
 //! files, and the served MCP surface. Every claim is measured from the
 //! shipped binary; no media asset is read from the repository.
 
+use disc_library::media_pipeline::aac::AacEncoder;
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{
-    H264EncoderConfig, RateControlMode, RealH264Encoder,
+    BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
 };
-use disc_library::media_pipeline::mp4::Mp4Writer;
+use disc_library::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Writer};
+use disc_library::media_pipeline::prores::{ProResEncoder, ProResProfile};
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 use serde_json::{json, Value};
 use std::fs;
@@ -130,21 +132,25 @@ fn three_field_fixture(root: &Path) -> PathBuf {
 // ---------------------------------------------------------------------------
 
 /// The environment names that can seed this operation's fields.
-fn operation_envs() -> [&'static str; 14] {
+fn operation_envs() -> [&'static str; 18] {
     [
         "DISC_LIBRARY_SCENE_CUT",
         "DISC_LIBRARY_SCENE_CUT_ADAPTIVE_WINDOW",
+        "DISC_LIBRARY_SCENE_CUT_BITRATE_KBPS",
         "DISC_LIBRARY_SCENE_CUT_BLACK_MIN_FRAMES",
         "DISC_LIBRARY_SCENE_CUT_BLACK_SPREAD",
         "DISC_LIBRARY_SCENE_CUT_BLACK_THRESHOLD",
+        "DISC_LIBRARY_SCENE_CUT_BLOCK_CHANGE_PERCENT",
         "DISC_LIBRARY_SCENE_CUT_BLOCK_DELTA",
         "DISC_LIBRARY_SCENE_CUT_BLOCK_SIZE",
         "DISC_LIBRARY_SCENE_CUT_CUT_GAP_FRAMES",
         "DISC_LIBRARY_SCENE_CUT_CUT_MARGIN_PERCENT",
+        "DISC_LIBRARY_SCENE_CUT_CUT_MODE",
         "DISC_LIBRARY_SCENE_CUT_FREEZE_MIN_FRAMES",
         "DISC_LIBRARY_SCENE_CUT_FREEZE_THRESHOLD",
         "DISC_LIBRARY_SCENE_CUT_HISTOGRAM_BINS",
         "DISC_LIBRARY_SCENE_CUT_MAX_FRAMES",
+        "DISC_LIBRARY_SCENE_CUT_STREAM_COPY",
         "DISC_LIBRARY_SCENE_CUT_WORKERS",
     ]
 }
@@ -776,17 +782,21 @@ fn the_settings_surface_lists_and_validates_the_operation() {
     // value the detector ships with.
     for (key, value) in [
         ("scene_cut.adaptive_window", json!(96)),
+        ("scene_cut.bitrate_kbps", json!(4000)),
         ("scene_cut.black_min_frames", json!(1)),
         ("scene_cut.black_spread", json!(8)),
         ("scene_cut.black_threshold", json!(16)),
+        ("scene_cut.block_change_percent", json!(35)),
         ("scene_cut.block_delta", json!(8)),
         ("scene_cut.block_size", json!(16)),
         ("scene_cut.cut_gap_frames", json!(12)),
         ("scene_cut.cut_margin_percent", json!(250)),
+        ("scene_cut.cut_mode", json!("segments")),
         ("scene_cut.freeze_min_frames", json!(2)),
         ("scene_cut.freeze_threshold", json!(1)),
         ("scene_cut.histogram_bins", json!(64)),
         ("scene_cut.max_frames", json!(0)),
+        ("scene_cut.stream_copy", json!(true)),
         ("scene_cut.workers", json!(0)),
     ] {
         assert_eq!(row(key)["value"], value, "{key} carries its shipped default");
@@ -797,12 +807,32 @@ fn the_settings_surface_lists_and_validates_the_operation() {
         settings_get(&root, "scene_cut.histogram_bins")["value"],
         json!(8)
     );
+    settings_set(&root, "scene_cut.block_change_percent=42");
+    assert_eq!(
+        settings_get(&root, "scene_cut.block_change_percent")["value"],
+        json!(42)
+    );
+    settings_set(&root, "scene_cut.cut_mode=chaptered");
+    assert_eq!(
+        settings_get(&root, "scene_cut.cut_mode")["value"],
+        json!("chaptered")
+    );
     let refused = cli_fails(&root, &["--settings-set", "scene_cut.workers=-1"], &[]);
     assert!(refused.contains("workers"), "the refusal names the field: {refused}");
     let refused = cli_fails(&root, &["--settings-set", "scene_cut.histogram_bins=999"], &[]);
     assert!(
         refused.contains("histogram_bins"),
         "the refusal names the field: {refused}"
+    );
+    let refused = cli_fails(&root, &["--settings-set", "scene_cut.block_size=1"], &[]);
+    assert!(
+        refused.contains("block_size"),
+        "block_size=1 is refused by settings registry: {refused}"
+    );
+    let refused = cli_fails(&root, &["--settings-set", "scene_cut.adaptive_window=1"], &[]);
+    assert!(
+        refused.contains("adaptive_window"),
+        "adaptive_window=1 is refused by settings registry: {refused}"
     );
 
     // The whole document is a setting too, and it validates on the write.
@@ -837,11 +867,15 @@ fn the_served_surface_advertises_and_runs_the_operation() {
         "source",
         "output",
         "overwrite",
+        "cut_mode",
+        "bitrate_kbps",
+        "stream_copy",
         "workers",
         "max_frames",
         "histogram_bins",
         "block_size",
         "block_delta",
+        "block_change_percent",
         "adaptive_window",
         "cut_margin_percent",
         "cut_gap_frames",
@@ -856,6 +890,18 @@ fn the_served_surface_advertises_and_runs_the_operation() {
             "the closed schema names {expected}"
         );
     }
+    // SC-04: MCP schema bounds match the core validation ranges exactly.
+    assert_eq!(properties["action"]["enum"], json!(["analyze", "export", "cut"]));
+    assert_eq!(properties["block_size"]["minimum"], json!(2));
+    assert_eq!(properties["block_size"]["maximum"], json!(128));
+    assert_eq!(properties["adaptive_window"]["minimum"], json!(2));
+    assert_eq!(properties["adaptive_window"]["maximum"], json!(4096));
+    assert_eq!(properties["block_change_percent"]["minimum"], json!(0));
+    assert_eq!(properties["block_change_percent"]["maximum"], json!(100));
+    assert!(
+        schema["allOf"].is_array(),
+        "action-specific schema constraints are advertised: {schema}"
+    );
 
     let answer = server.call("scene_cut", json!({ "input": { "action": "analyze", "source": source } }));
     let report = call_answer(&answer);
@@ -865,6 +911,35 @@ fn the_served_surface_advertises_and_runs_the_operation() {
     assert_eq!(array_of(&report, "chapters").len(), 3);
     assert_eq!(array_of(&report, "black_runs").len(), 1);
     assert_eq!(array_of(&report, "freeze_runs").len(), 3);
+
+    // SC-04: out-of-range block_size / adaptive_window and output on analyze are refused at the wire contract.
+    for invalid in [
+        json!({ "action": "analyze", "source": source, "block_size": 1 }),
+        json!({ "action": "analyze", "source": source, "adaptive_window": 1 }),
+        json!({ "action": "analyze", "source": source, "output": scratch.path().join("nope") }),
+        json!({ "action": "analyze", "source": source, "overwrite": true }),
+        json!({ "action": "export", "source": source, "output": scratch.path().join("nope"), "cut_mode": "segments" }),
+    ] {
+        let refused = server.call("scene_cut", invalid.clone());
+        assert_eq!(
+            refused["isError"],
+            json!(true),
+            "schema must reject invalid MCP request {invalid}: {refused}"
+        );
+    }
+
+    // SC-01 over MCP: cut real segments via tools/call.
+    let mcp_cut_dir = scratch.path().join("mcp-segments");
+    let cut_reply = server.call(
+        "scene_cut",
+        json!({ "action": "cut", "source": source, "output": mcp_cut_dir, "cut_mode": "segments" }),
+    );
+    assert_eq!(cut_reply["isError"], json!(false), "MCP cut succeeds: {cut_reply}");
+    let cut_report = call_answer(&cut_reply);
+    assert_eq!(array_of(&cut_report, "segments").len(), 3);
+    assert!(mcp_cut_dir.join("scene_001.mp4").is_file());
+    assert!(mcp_cut_dir.join("scene_002.mp4").is_file());
+    assert!(mcp_cut_dir.join("scene_003.mp4").is_file());
 
     // The same operation over the wire with an unknown field is refused.
     let refused = server.call(
@@ -876,4 +951,608 @@ fn the_served_surface_advertises_and_runs_the_operation() {
         text.contains("colour") || text.contains("Unknown"),
         "the served refusal names the field: {text}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// SC-01: Real media cutting (segments + chaptered, stream-copy + re-encode,
+// audio preservation, and playback-only metadata hygiene).
+// ---------------------------------------------------------------------------
+
+/// Builds an H.264 + AAC MP4 fixture with 3 scenes and a continuous tone audio
+/// track so cutting verifies both video splitting and audio preservation.
+fn three_field_av_fixture(root: &Path, keyframe_interval: u32) -> PathBuf {
+    let path = root.join(format!("three_field_av_gop{keyframe_interval}.mp4"));
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, FPS, 2_000);
+    config.rate_control = RateControlMode::Cqp { qp: 4 };
+    config.keyframe_interval = keyframe_interval;
+    config.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(config);
+    let frame_us = 1_000_000 / u64::from(FPS);
+    let mut writer =
+        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, FPS, &MediaTags::default(), &[])
+            .expect("the av fixture is created");
+    writer.set_video_config(encoder.avcc_record());
+    let aac = AacEncoder::new(48_000, 2, 128);
+    let audio_id = writer.add_audio(AudioTrackSpec::aac(
+        "Main",
+        *b"eng",
+        aac.sample_rate,
+        aac.channels,
+        aac.audio_specific_config(),
+    ));
+    let chroma = vec![128u8; (WIDTH / 2) * (HEIGHT / 2)];
+    for index in 0..FRAMES {
+        let level: u8 = if index < FIRST_FIELD {
+            220
+        } else if index < SECOND_FIELD {
+            128
+        } else {
+            16
+        };
+        let luma = vec![level; WIDTH * HEIGHT];
+        let force_key = (index as u32) % keyframe_interval == 0;
+        let mut batch = encoder.encode_picture(
+            &topology,
+            &luma,
+            &chroma,
+            &chroma,
+            (index as u64) * frame_us,
+            force_key,
+        );
+        batch.append(&mut encoder.flush_pictures(&topology));
+        for (coded, _) in &batch {
+            writer
+                .write_video_sample_at(&coded.avcc_sample, coded.keyframe, 0)
+                .expect("video sample written");
+        }
+    }
+    // 48 frames at 25 fps = 1.92 seconds -> 92160 stereo samples (90 AAC frames of 1024).
+    let total_audio_frames = ((FRAMES * 48_000) / FPS as usize).div_ceil(1024) * 1024;
+    let mut pcm = Vec::with_capacity(total_audio_frames * 2);
+    for n in 0..total_audio_frames {
+        let s = ((2.0 * std::f32::consts::PI * 440.0 * (n as f32) / 48_000.0).sin() * 8192.0) as i16;
+        pcm.push(s);
+        pcm.push(s);
+    }
+    for encoded in aac.encode_pcm(&pcm, 0) {
+        writer
+            .write_audio_sample(audio_id, &encoded.data)
+            .expect("audio sample written");
+    }
+    writer.finish().expect("av fixture finished");
+    path
+}
+
+fn assert_clean_mp4_metadata(path: &Path) {
+    let bytes = fs::read(path).expect("output mp4 reads");
+    assert!(bytes.len() > 64, "output mp4 is non-empty");
+    assert_eq!(&bytes[4..8], b"ftyp", "output starts with ftyp box");
+    for forbidden in [
+        b"Lavf".as_slice(),
+        b"Lavc".as_slice(),
+        b"x264".as_slice(),
+        b"ffmpeg".as_slice(),
+        b"disc-library".as_slice(),
+        b"\xa9too".as_slice(),
+        b"\xa9xyz".as_slice(),
+        b"c2pa".as_slice(),
+    ] {
+        assert!(
+            !bytes.windows(forbidden.len()).any(|w| w == forbidden),
+            "output {} must not contain metadata/watermark token {:?}",
+            path.display(),
+            String::from_utf8_lossy(forbidden)
+        );
+    }
+}
+
+#[test]
+fn the_cut_action_splits_real_segments_and_strips_non_playback_metadata() {
+    let scratch = Scratch::new("cut-segments");
+    let root = scratch.path();
+    let data = scratch.data();
+    // 1. Keyframe-aligned source -> fast lossless stream_copy segments.
+    let aligned_source = three_field_fixture(root);
+    let copy_dir = root.join("segments_copy");
+    let answer = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": aligned_source,
+            "output": copy_dir,
+            "cut_mode": "segments",
+            "stream_copy": true,
+        }),
+    );
+    assert_eq!(answer["action"], json!("cut"));
+    let segments = array_of(&answer, "segments");
+    assert_eq!(segments.len(), 3, "three cut segments: {segments:?}");
+    let expected_luma = [235u8, 128u8, 0u8];
+    for (idx, seg) in segments.iter().enumerate() {
+        assert_eq!(seg["method"], json!("stream_copy"));
+        assert_eq!(seg["frames"], json!(16));
+        let seg_path = PathBuf::from(seg["path"].as_str().expect("segment path"));
+        assert!(seg_path.is_file(), "segment exists: {}", seg_path.display());
+        assert_clean_mp4_metadata(&seg_path);
+        let tracks = mp4::read_tracks(&seg_path).expect("segment MP4 parses");
+        let video = tracks.iter().find(|t| t.is_video()).expect("segment has video");
+        assert_eq!(video.sizes.len(), 16, "segment {idx} holds exact 16 frames");
+        let mut f = fs::File::open(&seg_path).unwrap();
+        let mut dec = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+        let sample = mp4::read_sample(&mut f, video, 0).unwrap();
+        let frame = dec.decode_avcc_sample(&sample).unwrap();
+        let mean = frame.y.iter().map(|&p| u64::from(p)).sum::<u64>() / frame.y.len() as u64;
+        assert!(
+            mean.abs_diff(u64::from(expected_luma[idx])) <= 4,
+            "segment {idx} mean luma {mean} matches scene level {}",
+            expected_luma[idx]
+        );
+    }
+
+    // Overwrite refusal on cut.
+    let refused = cli_fails(
+        &data,
+        &[
+            "--scene-cut",
+            json!({ "action": "cut", "source": aligned_source, "output": copy_dir })
+                .to_string()
+                .as_str(),
+        ],
+        &[],
+    );
+    assert!(refused.contains("already exists") && refused.contains("overwrite"));
+
+    // Parent traversal refusal on cut.
+    let escaping = root.join("sub").join("..").join("escape_cut");
+    let refused = cli_fails(
+        &data,
+        &[
+            "--scene-cut",
+            json!({ "action": "cut", "source": aligned_source, "output": escaping })
+                .to_string()
+                .as_str(),
+        ],
+        &[],
+    );
+    assert!(refused.contains("traversal"));
+
+    // 2. Non-keyframe cuts + audio track -> frame-accurate re-encode with audio preserved.
+    let av_source = three_field_av_fixture(root, 24);
+    let reencode_dir = root.join("segments_reencode");
+    let re_answer = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": av_source,
+            "output": reencode_dir,
+            "cut_mode": "segments",
+            "stream_copy": false,
+            "bitrate_kbps": 1500,
+        }),
+    );
+    let re_segments = array_of(&re_answer, "segments");
+    assert_eq!(re_segments.len(), 3, "three re-encoded segments: {re_segments:?}");
+    for (idx, seg) in re_segments.iter().enumerate() {
+        assert_eq!(seg["method"], json!("reencode"));
+        assert_eq!(seg["frames"], json!(16));
+        let seg_path = PathBuf::from(seg["path"].as_str().expect("segment path"));
+        assert_clean_mp4_metadata(&seg_path);
+        let tracks = mp4::read_tracks(&seg_path).expect("re-encoded segment MP4 parses");
+        let video = tracks.iter().find(|t| t.is_video()).expect("segment has video");
+        let audio = tracks.iter().find(|t| &t.handler == b"soun").expect("segment preserves audio");
+        assert_eq!(video.sizes.len(), 16, "re-encoded segment {idx} holds exact 16 frames");
+        assert!(!audio.sizes.is_empty(), "re-encoded segment {idx} carries audio samples");
+    }
+}
+
+#[test]
+fn the_cut_action_writes_chaptered_mp4_with_chpl_markers() {
+    let scratch = Scratch::new("cut-chaptered");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = three_field_fixture(root);
+    let out_file = root.join("scenes_chaptered.mp4");
+
+    let answer = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": source,
+            "output": out_file,
+            "cut_mode": "chaptered",
+            "stream_copy": true,
+        }),
+    );
+    let segments = array_of(&answer, "segments");
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0]["frames"], json!(FRAMES));
+    assert!(out_file.is_file());
+    assert_clean_mp4_metadata(&out_file);
+    let bytes = fs::read(&out_file).unwrap();
+    assert!(
+        bytes.windows(4).any(|w| w == b"chpl"),
+        "chaptered MP4 embeds a Nero chpl chapter box"
+    );
+    assert!(
+        bytes.windows(7).any(|w| w == b"Scene 1")
+            && bytes.windows(7).any(|w| w == b"Scene 2")
+            && bytes.windows(7).any(|w| w == b"Scene 3"),
+        "chaptered MP4 carries all three scene labels"
+    );
+    let tracks = mp4::read_tracks(&out_file).expect("chaptered MP4 parses");
+    let video = tracks.iter().find(|t| t.is_video()).expect("chaptered MP4 has video");
+    assert_eq!(video.sizes.len(), FRAMES);
+}
+
+// ---------------------------------------------------------------------------
+// SC-05: Spatial block_change_percent rejects localized motion / flicker
+// false positives while detecting genuine scene cuts.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn spatial_block_change_rejects_local_motion_and_detects_real_cuts() {
+    let scratch = Scratch::new("spatial-motion");
+    let root = scratch.path();
+    let data = scratch.data();
+    let w = 160usize;
+    let h = 128usize;
+    let total_frames = 90usize;
+    let path = root.join("local_motion_two_cuts.mp4");
+
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(w, h, FPS, 3_000);
+    config.rate_control = RateControlMode::Cqp { qp: 4 };
+    config.keyframe_interval = 15;
+    config.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(config);
+    let frame_us = 1_000_000 / u64::from(FPS);
+    let mut writer =
+        Mp4Writer::create(&path, w as u32, h as u32, FPS, &MediaTags::default(), &[])
+            .expect("motion fixture created");
+    writer.set_video_config(encoder.avcc_record());
+    let chroma = vec![128u8; (w / 2) * (h / 2)];
+
+    for idx in 0..total_frames {
+        let mut luma = vec![0u8; w * h];
+        if idx < 30 {
+            // Scene 1: calm gradient background with a bright 16x16 moving object
+            // that suddenly pops in and moves on frame 15 (~1-3% of blocks changed,
+            // never a scene cut!).
+            for y in 0..h {
+                for x in 0..w {
+                    luma[y * w + x] = (40 + (x / 4) as u8).min(100);
+                }
+            }
+            if idx >= 15 {
+                let bx = ((idx - 15) * 8) % (w - 16);
+                let by = 48;
+                for y in by..by + 16 {
+                    for x in bx..bx + 16 {
+                        luma[y * w + x] = 235;
+                    }
+                }
+            }
+        } else if idx < 60 {
+            // Scene 2: completely different bright vertical stripe texture with a
+            // small moving dark square (~2% of blocks changed).
+            for y in 0..h {
+                for x in 0..w {
+                    luma[y * w + x] = if (x / 16) % 2 == 0 { 205 } else { 170 };
+                }
+            }
+            if idx >= 45 {
+                let bx = ((idx - 45) * 6) % (w - 16);
+                for y in 16..32 {
+                    for x in bx..bx + 16 {
+                        luma[y * w + x] = 20;
+                    }
+                }
+            }
+        } else {
+            // Scene 3: dark checkerboard pattern.
+            for y in 0..h {
+                for x in 0..w {
+                    luma[y * w + x] = if ((x / 16) + (y / 16)) % 2 == 0 { 32 } else { 88 };
+                }
+            }
+        }
+        let force_key = idx % 15 == 0;
+        let mut batch = encoder.encode_picture(
+            &topology,
+            &luma,
+            &chroma,
+            &chroma,
+            (idx as u64) * frame_us,
+            force_key,
+        );
+        batch.append(&mut encoder.flush_pictures(&topology));
+        for (coded, _) in &batch {
+            writer
+                .write_video_sample_at(&coded.avcc_sample, coded.keyframe, 0)
+                .expect("sample written");
+        }
+    }
+    writer.finish().expect("motion fixture finished");
+
+    let answer = analyze(&data, &path);
+    let cuts = array_of(&answer, "cuts");
+    let cut_frames: Vec<u64> = cuts
+        .iter()
+        .map(|c| c["frame"].as_u64().unwrap())
+        .collect();
+    assert_eq!(
+        cut_frames,
+        vec![30, 60],
+        "localized moving object must produce 0 false cuts and both real cuts must fire: {cuts:?}"
+    );
+    for cut in &cuts {
+        assert!(
+            cut["block_change_percent"].as_u64().unwrap_or(0) >= 35,
+            "every declared cut carries >= 35% spatial block change: {cut:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SC-02: Multicore GOP-parallel decoding produces bit-for-bit identical
+// results to single-worker decoding.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn multicore_gop_parallel_matches_single_worker_exactly() {
+    let scratch = Scratch::new("gop-parallel");
+    let root = scratch.path();
+    let data = scratch.data();
+    // Multi-GOP H.264 stream (6 GOPs of 16 frames = 96 frames) with 3 real cuts.
+    let path = root.join("multi_gop.mp4");
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, FPS, 2_000);
+    config.rate_control = RateControlMode::Cqp { qp: 6 };
+    config.keyframe_interval = 16;
+    config.b_frames = 0;
+    let mut encoder = RealH264Encoder::with_config(config);
+    let frame_us = 1_000_000 / u64::from(FPS);
+    let mut writer =
+        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, FPS, &MediaTags::default(), &[])
+            .unwrap();
+    writer.set_video_config(encoder.avcc_record());
+    let chroma = vec![128u8; (WIDTH / 2) * (HEIGHT / 2)];
+    for idx in 0..96usize {
+        let level: u8 = match idx / 24 {
+            0 => 220,
+            1 => 140,
+            2 => 64,
+            _ => 200,
+        };
+        let luma = vec![level; WIDTH * HEIGHT];
+        let mut batch = encoder.encode_picture(
+            &topology,
+            &luma,
+            &chroma,
+            &chroma,
+            (idx as u64) * frame_us,
+            idx % 16 == 0,
+        );
+        batch.append(&mut encoder.flush_pictures(&topology));
+        for (coded, _) in &batch {
+            writer
+                .write_video_sample_at(&coded.avcc_sample, coded.keyframe, 0)
+                .unwrap();
+        }
+    }
+    writer.finish().unwrap();
+
+    let single = scan(
+        &data,
+        &json!({ "action": "analyze", "source": path, "workers": 1 }),
+    );
+    let parallel = scan(
+        &data,
+        &json!({ "action": "analyze", "source": path, "workers": 0 }),
+    );
+    assert_eq!(single["frames"], json!(96));
+    assert_eq!(single["cuts"], parallel["cuts"]);
+    assert_eq!(single["chapters"], parallel["chapters"]);
+    assert_eq!(single["black_runs"], parallel["black_runs"]);
+    assert_eq!(single["freeze_runs"], parallel["freeze_runs"]);
+    assert_eq!(array_of(&parallel, "cuts").len(), 3);
+}
+
+// ---------------------------------------------------------------------------
+// SC-03: Memory budget accounts for scan reservations and keeps YOLO uncapped.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scan_memory_budget_enforces_standard_ceiling_and_keeps_yolo_uncapped() {
+    let scratch = Scratch::new("budget-yolo");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = three_field_fixture(root);
+
+    // Configure an intentionally tiny ceiling (1024 bytes) in Standard mode.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "memory_budget.ceiling_bytes=1024");
+    let refused = cli_fails(
+        &data,
+        &[
+            "--scene-cut",
+            json!({ "action": "analyze", "source": source }).to_string().as_str(),
+        ],
+        &[],
+    );
+    assert!(
+        refused.contains("memory budget") || refused.contains("resident memory"),
+        "Standard mode truthfully refuses when scan reservation exceeds ceiling: {refused}"
+    );
+
+    // Switch to YOLO mode with the exact same tiny ceiling: YOLO must stay uncapped.
+    settings_set(&data, "memory_budget.mode=yolo");
+    let ok = analyze(&data, &source);
+    assert_eq!(ok["frames"], json!(FRAMES));
+    assert_eq!(array_of(&ok, "cuts").len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// SC-07: Non-H.264 MP4 video codecs (ProRes, v210, P016, b64a) decode and cut.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn scene_cut_decodes_and_cuts_prores_v210_p016_and_b64a_mp4_sources() {
+    let scratch = Scratch::new("mp4-codecs");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let levels: Vec<u8> = (0..FRAMES)
+        .map(|i| if i < FIRST_FIELD { 220 } else if i < SECOND_FIELD { 120 } else { 20 })
+        .collect();
+
+    // 1. Apple ProRes 422 HQ (`apch`) in MOV/MP4.
+    let prores_path = root.join("prores_scenes.mov");
+    {
+        let mut enc = ProResEncoder::new(WIDTH, HEIGHT, ProResProfile::Hq).with_fps((FPS, 1));
+        let mut writer = Mp4Writer::create(
+            &prores_path,
+            WIDTH as u32,
+            HEIGHT as u32,
+            FPS,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_codec(*b"apch", [0; 4], Vec::new());
+        let chroma = vec![128u8; (WIDTH / 2) * (HEIGHT / 2)];
+        for &lv in &levels {
+            let y = vec![lv; WIDTH * HEIGHT];
+            let frame = enc.encode_yuv420p(&y, &chroma, &chroma);
+            writer.write_video_sample(&frame, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let prores_report = analyze(&data, &prores_path);
+    assert_eq!(prores_report["frames"], json!(FRAMES));
+    let prores_cuts: Vec<u64> = array_of(&prores_report, "cuts")
+        .iter()
+        .map(|c| c["frame"].as_u64().unwrap())
+        .collect();
+    assert_eq!(prores_cuts, vec![FIRST_FIELD as u64, SECOND_FIELD as u64]);
+
+    // Also cut real playable MP4 segments directly from the ProRes source!
+    let prores_cut_dir = root.join("prores_cut_out");
+    let prores_cut = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": prores_path,
+            "output": prores_cut_dir,
+            "cut_mode": "segments",
+        }),
+    );
+    assert_eq!(array_of(&prores_cut, "segments").len(), 3);
+    assert!(prores_cut_dir.join("scene_001.mp4").is_file());
+    assert!(prores_cut_dir.join("scene_003.mp4").is_file());
+
+    // 2. Uncompressed 16-bit planar YUV 4:2:0 (`P016`) in MP4.
+    let p016_path = root.join("p016_scenes.mp4");
+    {
+        let mut writer = Mp4Writer::create(
+            &p016_path,
+            WIDTH as u32,
+            HEIGHT as u32,
+            FPS,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_codec(*b"P016", [0; 4], Vec::new());
+        let cw = WIDTH / 2;
+        let ch = HEIGHT / 2;
+        for &lv in &levels {
+            let y16 = u16::from(lv) << 8;
+            let mut sample = Vec::with_capacity((WIDTH * HEIGHT + 2 * cw * ch) * 2);
+            for _ in 0..(WIDTH * HEIGHT) {
+                sample.extend_from_slice(&y16.to_le_bytes());
+            }
+            for _ in 0..(2 * cw * ch) {
+                sample.extend_from_slice(&32768u16.to_le_bytes());
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let p016_report = analyze(&data, &p016_path);
+    assert_eq!(p016_report["frames"], json!(FRAMES));
+    assert_eq!(array_of(&p016_report, "cuts").len(), 2);
+
+    // 3. Uncompressed 16-bit ARGB (`b64a`) in MOV/MP4.
+    let b64a_path = root.join("b64a_scenes.mov");
+    {
+        let mut writer = Mp4Writer::create(
+            &b64a_path,
+            WIDTH as u32,
+            HEIGHT as u32,
+            FPS,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+        for &lv in &levels {
+            let c16 = u16::from(lv) << 8;
+            let mut sample = Vec::with_capacity(WIDTH * HEIGHT * 8);
+            for _ in 0..(WIDTH * HEIGHT) {
+                sample.extend_from_slice(&65535u16.to_be_bytes());
+                sample.extend_from_slice(&c16.to_be_bytes());
+                sample.extend_from_slice(&c16.to_be_bytes());
+                sample.extend_from_slice(&c16.to_be_bytes());
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let b64a_report = analyze(&data, &b64a_path);
+    assert_eq!(b64a_report["frames"], json!(FRAMES));
+    assert_eq!(array_of(&b64a_report, "cuts").len(), 2);
+
+    // 4. QuickTime 10-bit 4:2:2 (`v210`) in MOV/MP4.
+    let v210_path = root.join("v210_scenes.mov");
+    {
+        let mut writer = Mp4Writer::create(
+            &v210_path,
+            WIDTH as u32,
+            HEIGHT as u32,
+            FPS,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_codec(*b"v210", [0; 4], Vec::new());
+        let row_bytes = WIDTH.div_ceil(48) * 128;
+        let groups = WIDTH.div_ceil(6);
+        for &lv in &levels {
+            let y10 = u32::from(lv) << 2;
+            let cb10 = 512u32;
+            let cr10 = 512u32;
+            let mut sample = vec![0u8; row_bytes * HEIGHT];
+            let w0 = cb10 | (y10 << 10) | (cr10 << 20);
+            let w1 = y10 | (cb10 << 10) | (y10 << 20);
+            let w2 = cr10 | (y10 << 10) | (cb10 << 20);
+            let w3 = y10 | (cr10 << 10) | (y10 << 20);
+            for row in 0..HEIGHT {
+                let dst = &mut sample[row * row_bytes..(row + 1) * row_bytes];
+                for g in 0..groups {
+                    let off = g * 16;
+                    dst[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+                    dst[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+                    dst[off + 8..off + 12].copy_from_slice(&w2.to_le_bytes());
+                    dst[off + 12..off + 16].copy_from_slice(&w3.to_le_bytes());
+                }
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let v210_report = analyze(&data, &v210_path);
+    assert_eq!(v210_report["frames"], json!(FRAMES));
+    assert_eq!(array_of(&v210_report, "cuts").len(), 2);
 }
