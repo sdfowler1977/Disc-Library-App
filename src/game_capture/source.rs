@@ -194,4 +194,26 @@ mod tests {
         let past = Instant::now().checked_sub(FIRST_READ_WARMUP);
         assert!(past.is_some());
     }
+
+    #[test]
+    fn a_studio_layer_identity_becomes_the_preferences_the_source_follows() {
+        // A bare identity takes the window the settings name, and the engine
+        // picks the largest window it can see.
+        let bare = super::super::Preferences::from_spec("game_capture");
+        assert_eq!(bare.target, "");
+        assert!(bare.poll_ms >= 1);
+
+        // A layer that names a window follows that window, and the switches
+        // the studio has always accepted for a game layer are honoured.
+        let named = super::super::Preferences::from_spec(
+            "game_capture:mode=specific|window=Strata Monitor|cursor=1|fps=25",
+        );
+        assert_eq!(named.target, "Strata Monitor");
+        assert!(named.cursor, "the identity asked for the pointer");
+        assert_eq!(named.poll_ms, 40, "25 frames a second is 40 ms apart");
+
+        // A plain window name is an identity too.
+        let plain = super::super::Preferences::from_spec("Strata Monitor");
+        assert_eq!(plain.target, "Strata Monitor");
+    }
 }

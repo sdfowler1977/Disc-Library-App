@@ -134,6 +134,23 @@ impl Preferences {
         Ok(())
     }
 
+    /// The preferences a studio layer identity carries. A game layer names the
+    /// window to follow in its own identity, and the identity may carry the
+    /// capture switches the studio has always accepted for one; the rest of
+    /// the preferences are the ones the settings registry holds.
+    pub fn from_spec(spec: &str) -> Self {
+        let config = crate::screen_capture::studio::scene_sources::GameCaptureConfig::parse_spec(
+            spec,
+        );
+        let mut preferences = Self::default();
+        preferences.target = config.target.clone();
+        preferences.cursor = config.capture_cursor;
+        if config.target_fps > 0 {
+            preferences.poll_ms = (1000 / u64::from(config.target_fps.max(1))).max(1);
+        }
+        preferences
+    }
+
     /// The preferences as JSON, for a status report.
     pub fn to_json(&self) -> Value {
         json!({

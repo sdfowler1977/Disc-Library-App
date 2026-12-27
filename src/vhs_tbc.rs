@@ -45,7 +45,7 @@
 //! call beyond the thread count, no third-party runtime. A banded run writes
 //! the same bytes as a single-threaded one.
 
-use crate::disc::R;
+type R<T> = Result<T, String>;
 use crate::vhs_restore::Clip;
 use std::thread;
 
