@@ -1194,10 +1194,23 @@ impl App {
             cs_mode_full,
             if cs_mode == crate::capture_studio_widgets::ProductMode::Professional { 2 } else { 0 },
         );
+        // The control surface drives the studio the transport drives, so it
+        // opens from the capture studio beside the source picker.
+        let midi_x = mode_x - 8 - 118;
+        self.btn(
+            c,
+            midi_x,
+            cs_body + 6,
+            118,
+            24,
+            "cap_midi_open",
+            "MIDI Control",
+            if self.midi_bindings.is_empty() { 0 } else { 2 },
+        );
         c.txt(
             cs_ix + 136,
             cs_body + 10,
-            (mode_x - (cs_ix + 142)).max(60),
+            (midi_x - (cs_ix + 142)).max(40),
             &format!("{cs_sel_name} · {cs_count} sources"),
             12,
             false,
@@ -2471,6 +2484,201 @@ impl App {
         c.txt(x + 168, bottom - 42, span - 168, &note, 13, false, AMBER);
     }
 
+    /// The control-surface panel. The widget declaration names the panel and
+    /// the buttons, so the window and the design agree on what the panel
+    /// offers.
+    fn draw_midi_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        self.hits.clear();
+        for p in c.data() {
+            *p = mix(*p, 0x050a12, 0.72);
+        }
+        let sw = (w - 48).min(880);
+        let sh = (h - 48).min(620);
+        let l = (w - sw) / 2;
+        let t = (h - sh) / 2;
+        let x = l + 24;
+        let span = sw - 48;
+        let right = x + span;
+        let bottom = t + sh;
+        let decl = crate::catalog_widgets::midi_control_widget();
+        c.panel(l, t, sw, sh, 18, PANEL, 0x3c536a);
+        c.txt(
+            x,
+            t + 16,
+            span - 220,
+            decl.root_title("MIDI Control"),
+            22,
+            true,
+            WHITE,
+        );
+        self.btn(c, right - 92, t + 14, 92, 32, "midi:close", "Close", 0);
+        self.btn(c, right - 204, t + 14, 104, 32, "midi:reload", "Reload", 0);
+
+        let half = (span - 16) / 2;
+        c.txt(x, t + 56, half, "Trigger", 12, true, WHITE);
+        let trigger = self.midi_trigger_buf.clone();
+        self.studio_field(
+            c,
+            x,
+            t + 72,
+            half,
+            28,
+            "midi:edit:trigger",
+            self.midi_editing == "trigger",
+            &trigger,
+            "note:36",
+        );
+        c.txt(x + half + 16, t + 56, half, "Target action", 12, true, WHITE);
+        let target = self.midi_target_buf.clone();
+        self.studio_field(
+            c,
+            x + half + 16,
+            t + 72,
+            half,
+            28,
+            "midi:edit:target",
+            self.midi_editing == "target",
+            &target,
+            "toggle_recording",
+        );
+
+        let button_y = t + 112;
+        let mut bx = x;
+        for (command, fallback, kind) in [
+            ("midi_bind", "Bind", 1),
+            ("midi_learn", "Learn", 2),
+            ("midi_unbind", "Unbind", 0),
+            ("midi_profile_save", "Save profile", 0),
+            ("midi_profile_activate", "Activate profile", 0),
+        ] {
+            let label = decl.action_label(command, fallback).to_owned();
+            self.btn(c, bx, button_y, 126, 30, &format!("midi:action:{command}"), &label, kind);
+            bx += 134;
+        }
+        let feedback_label = if self.midi_feedback {
+            "Feedback on"
+        } else {
+            "Feedback off"
+        };
+        self.toggle(
+            c,
+            x,
+            button_y + 38,
+            span,
+            "midi:action:midi_feedback_toggle",
+            feedback_label,
+            self.midi_feedback,
+        );
+
+        let profile_y = t + 190;
+        c.txt(x, profile_y, 96, "Profile", 12, true, WHITE);
+        let profile_name = self
+            .midi_profiles
+            .get(self.midi_profile_idx)
+            .cloned()
+            .unwrap_or_else(|| self.midi_active.clone());
+        let profile_label = if profile_name.is_empty() {
+            "No profile".to_owned()
+        } else {
+            profile_name.clone()
+        };
+        self.btn(c, x + 96, profile_y - 6, 26, 26, "midi:profile_prev", "<", 0);
+        self.btn(c, x + 128, profile_y - 6, 190, 26, "midi:profile_field", &profile_label, 0);
+        self.btn(c, x + 324, profile_y - 6, 26, 26, "midi:profile_next", ">", 0);
+        let profile_buf = self.midi_profile_buf.clone();
+        self.studio_field(
+            c,
+            x + 358,
+            profile_y - 6,
+            half - 342,
+            26,
+            "midi:edit:profile",
+            self.midi_editing == "profile",
+            &profile_buf,
+            "Profile name",
+        );
+
+        let list_top = t + 232;
+        let row_step = 30;
+        let visible = ((bottom - 92 - list_top).max(row_step) / row_step).max(1) as usize;
+        let bindings = self.midi_bindings.clone();
+        let max_scroll = bindings.len().saturating_sub(visible);
+        self.midi_scroll = self.midi_scroll.min(max_scroll);
+        if bindings.len() > visible {
+            self.btn(
+                c,
+                right - 62,
+                profile_y - 6,
+                28,
+                26,
+                if self.midi_scroll > 0 {
+                    "midi:scroll_prev"
+                } else {
+                    ""
+                },
+                "<",
+                0,
+            );
+            self.btn(
+                c,
+                right - 28,
+                profile_y - 6,
+                28,
+                26,
+                if self.midi_scroll + visible < bindings.len() {
+                    "midi:scroll_next"
+                } else {
+                    ""
+                },
+                ">",
+                0,
+            );
+        }
+        c.txt(
+            x,
+            list_top - 20,
+            span,
+            &format!(
+                "Bindings ({})   /   Profiles ({})   /   Active: {}",
+                bindings.len(),
+                self.midi_profiles.len(),
+                if self.midi_active.is_empty() {
+                    "none"
+                } else {
+                    &self.midi_active
+                }
+            ),
+            12,
+            true,
+            CYAN,
+        );
+        if bindings.is_empty() {
+            c.txt(
+                x,
+                list_top + 6,
+                span,
+                "No bindings yet. Bind a trigger to a target action.",
+                13,
+                false,
+                MUTED,
+            );
+        } else {
+            for (row, (trigger, action)) in bindings
+                .iter()
+                .skip(self.midi_scroll)
+                .take(visible)
+                .enumerate()
+            {
+                let y = list_top + row as i32 * row_step;
+                c.panel(x, y, span, row_step - 4, 8, FIELD, 0x22354a);
+                c.txt(x + 10, y + 4, 240, trigger, 13, true, CYAN);
+                c.txt(x + 260, y + 4, span - 270, action, 13, false, WHITE);
+            }
+        }
+        let note = self.midi_note.clone();
+        c.txt(x, bottom - 44, span, &note, 13, false, AMBER);
+    }
+
     fn format_hotkey_operation(op: &crate::hotkey_macros::Operation) -> String {
         use crate::hotkey_macros::Operation;
         match op {
@@ -3268,5 +3476,142 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    /// The profile the panel works on: the name the user typed, else the
+    /// profile the list selects, else the profile that is active.
+    fn midi_profile_name(&self) -> String {
+        let typed = self.midi_profile_buf.trim();
+        if !typed.is_empty() {
+            return typed.to_owned();
+        }
+        if let Some(name) = self.midi_profiles.get(self.midi_profile_idx) {
+            return name.clone();
+        }
+        self.midi_active.clone()
+    }
+
+    /// Runs one control-surface operation and reads the answer back into
+    /// the panel.
+    fn run_midi(&mut self, request: serde_json::Value, done: &str) -> R<()> {
+        match self.mcp.run_midi_control(&request) {
+            Ok(_) => {
+                self.refresh_midi_state();
+                self.midi_note = done.to_owned();
+                Ok(())
+            }
+            Err(error) => {
+                self.midi_note = error.clone();
+                Err(error)
+            }
+        }
+    }
+
+    /// The control-surface panel's own actions. Each one runs the same
+    /// operation the command line and the served surface run, so a pad the
+    /// user binds in the window is the pad the surface sends.
+    fn midi_action(&mut self, action: &str) -> R<()> {
+        match action {
+            "close" => {
+                self.midi_open = false;
+                self.midi_editing.clear();
+            }
+            "reload" => {
+                self.refresh_midi_state();
+                self.midi_note = "Reloaded the saved control-surface mapping.".into();
+            }
+            "scroll_prev" => self.midi_scroll = self.midi_scroll.saturating_sub(1),
+            "scroll_next" => self.midi_scroll = self.midi_scroll.saturating_add(1),
+            "profile_prev" => {
+                if !self.midi_profiles.is_empty() {
+                    self.midi_profile_idx = self
+                        .midi_profile_idx
+                        .checked_sub(1)
+                        .unwrap_or(self.midi_profiles.len() - 1);
+                    self.midi_profile_buf = self.midi_profiles[self.midi_profile_idx].clone();
+                }
+            }
+            "profile_next" => {
+                if !self.midi_profiles.is_empty() {
+                    self.midi_profile_idx = (self.midi_profile_idx + 1) % self.midi_profiles.len();
+                    self.midi_profile_buf = self.midi_profiles[self.midi_profile_idx].clone();
+                }
+            }
+            _ if action.starts_with("action:") => {
+                let command = &action["action:".len()..];
+                let Some(request) = midi_request_for(
+                    command,
+                    &self.midi_profile_name(),
+                    self.midi_trigger_buf.trim(),
+                    self.midi_target_buf.trim(),
+                    self.midi_feedback,
+                ) else {
+                    return Ok(());
+                };
+                self.run_midi(request, midi_command_note(command))?;
+            }
+            _ if action.starts_with("edit:") => {
+                self.midi_editing = action["edit:".len()..].into();
+                self.all = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// The request one declared panel command sends. The panel and the widget
+/// declaration name the same commands, so a command the declaration carries
+/// always has a request behind it.
+pub(crate) fn midi_request_for(
+    command: &str,
+    profile: &str,
+    trigger: &str,
+    target: &str,
+    feedback: bool,
+) -> Option<serde_json::Value> {
+    match command {
+        "midi_bind" => Some(serde_json::json!({
+            "action": "bind",
+            "profile": profile,
+            "trigger": trigger,
+            "target": target,
+        })),
+        "midi_learn" => Some(serde_json::json!({
+            "action": "learn_start",
+            "profile": profile,
+            "target": target,
+        })),
+        "midi_unbind" => Some(serde_json::json!({
+            "action": "unbind",
+            "profile": profile,
+            "trigger": trigger,
+        })),
+        "midi_profile_save" => Some(serde_json::json!({
+            "action": "profile_save",
+            "name": profile,
+        })),
+        "midi_profile_activate" => Some(serde_json::json!({
+            "action": "profile_activate",
+            "name": profile,
+        })),
+        "midi_feedback_toggle" => Some(serde_json::json!({
+            "action": "feedback",
+            "enabled": !feedback,
+        })),
+        _ => None,
+    }
+}
+
+/// The line the panel prints when a command ran.
+pub(crate) fn midi_command_note(command: &str) -> &'static str {
+    match command {
+        "midi_bind" => "Bound the trigger to the target action.",
+        "midi_learn" => "Learning armed: the next message the surface sends is bound.",
+        "midi_unbind" => "Removed the binding.",
+        "midi_profile_save" => "Saved the profile.",
+        "midi_profile_activate" => "Activated the profile.",
+        "midi_feedback_toggle" => "Switched the feedback switch.",
+        _ => "",
     }
 }

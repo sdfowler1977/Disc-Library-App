@@ -194,6 +194,19 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    /// MIDI control surface panel state.
+    midi_open: bool,
+    midi_scroll: usize,
+    midi_profile_idx: usize,
+    midi_profiles: Vec<String>,
+    midi_active: String,
+    midi_bindings: Vec<(String, String)>,
+    midi_trigger_buf: String,
+    midi_target_buf: String,
+    midi_profile_buf: String,
+    midi_editing: String,
+    midi_feedback: bool,
+    midi_note: String,
     audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
@@ -416,6 +429,18 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            midi_open: false,
+            midi_scroll: 0,
+            midi_profile_idx: 0,
+            midi_profiles: Vec::new(),
+            midi_active: String::new(),
+            midi_bindings: Vec::new(),
+            midi_trigger_buf: "note:36".into(),
+            midi_target_buf: String::new(),
+            midi_profile_buf: String::new(),
+            midi_editing: String::new(),
+            midi_feedback: true,
+            midi_note: String::new(),
             audio_mastering,
             am_source_buf: String::new(),
             am_target_buf: String::new(),
@@ -450,6 +475,7 @@ impl App {
         a.connect();
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        a.refresh_midi_state();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -483,6 +509,7 @@ impl App {
             || (self.page == Page::Details && self.index().is_some_and(|i| !self.jobs[i].active() && self.jobs[i].phase != "Saved"))
             || (self.pb_open && !self.pb_editing.is_empty())
             || (self.hk_open && !self.hk_editing.is_empty())
+            || (self.midi_open && !self.midi_editing.is_empty())
     }
     #[cfg(test)]
     fn dispatch_platform_hotkey(&mut self, event: &crate::hotkey_macros::KeyEvent) -> bool {
@@ -575,6 +602,38 @@ impl App {
             self.hk_macro_idx = 0;
         }
         self.sync_platform_hotkeys();
+    }
+    /// Reads the saved control-surface mapping so the panel shows the
+    /// profiles, the bindings and the feedback switch the product holds.
+    fn refresh_midi_state(&mut self) {
+        let path = home().join(disc_library::midi_control::STATE_FILE);
+        let saved = disc_library::midi_control::MidiControl::load(&path).unwrap_or_default();
+        self.midi_profiles = saved
+            .profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect();
+        self.midi_active = saved.active.clone();
+        self.midi_feedback = saved.feedback.enabled;
+        let active = saved
+            .profiles
+            .iter()
+            .find(|profile| profile.name == saved.active)
+            .or_else(|| saved.profiles.first());
+        self.midi_bindings = active
+            .map(|profile| {
+                profile
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        (binding.trigger.text(), binding.action.name().to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.midi_profile_idx >= self.midi_profiles.len() {
+            self.midi_profile_idx = 0;
+        }
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -1960,6 +2019,8 @@ impl App {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
+        } else if self.midi_open {
+            self.draw_midi_panel(c, w, h)
         }
         if self.adv_open {
             self.draw_advanced(c, w, h)

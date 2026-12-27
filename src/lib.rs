@@ -28,6 +28,8 @@ pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
 pub mod live_chapter_markers;
+pub mod midi_control;
+pub mod midi_file;
 pub mod media_organizer;
 pub mod media_hub;
 pub mod motion_graphics;

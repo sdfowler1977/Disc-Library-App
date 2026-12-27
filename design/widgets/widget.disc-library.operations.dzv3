@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:62981a758d6836f85045b5e0226f494f0c804a78bbd6cb4f57145d0bd9cb1105",
+  "content_digest": "sha256:bd92d38ffed2d3175b4e6cdcd6f7e71282ceb57777bf6cd01c35f75cee99f9de",
   "controls": {
     "timeline_edl": {"label":"Timeline cuts","fields":["source:path","output:path","text_file:path","fps:uint","denominator:uint","sources:list:reel.text|path.path"]},
     "video_filters": {"label":"Video filters","fields":["source:path","output:path","effect:choice:sharpen|chroma_key|luma_key|color_key|color_correction|crop_pad|image_mask|scroll","amount:float","radius:uint","threshold:float","key_color:text","similarity:float","smoothness:float","spill:float","low:float","high:float","tolerance:float","softness:float","gamma:float","contrast:float","brightness:float","saturation:float","hue:float","opacity:float","crop_x:uint","crop_y:uint","crop_width:uint","crop_height:uint","pad_left:uint","pad_top:uint","pad_right:uint","pad_bottom:uint","fill_color:text","mask_source:path","mask_mode:choice:mask|blend","offset_x:int","offset_y:int","wrap:bool","floor:float","ceiling:float","inverted:bool","blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference"]},
@@ -146,6 +146,11 @@
       "label": "Audiobooks",
       "actions": ["status", "analyze_chapters", "split", "package_m4b"],
       "fields": ["source:path", "output:path", "output_dir:path", "output_format:choice:m4b|m4a|flac|wav|mp3|ogg|alac|aiff", "book_title:text", "author:text", "narrator:text", "silence_threshold_db:float", "min_silence_seconds:float"]
+    },
+    "midi_control": {
+      "label": "MIDI control surface",
+      "actions": ["devices", "state", "profiles", "profile_save", "profile_delete", "profile_activate", "profile_export", "profile_import", "bind", "unbind", "learn_start", "learn_cancel", "feedback", "run", "listen"],
+      "fields": ["input_device:text", "output_device:text", "feedback_enabled:bool", "active_profile:text", "profile:text", "trigger:text", "target:text", "name:text", "path:path", "duration_ms:uint", "enabled:bool", "lights:bool", "bytes:text"]
     }
   }
 }

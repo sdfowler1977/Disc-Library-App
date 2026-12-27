@@ -1,0 +1,567 @@
+//! End-to-end ownership of the MIDI control surface: the shipped binary is
+//! driven through the command line and the served local RPC surface, a
+//! recorded standard MIDI session is replayed against the mapping, and the
+//! registry, widget and digest contracts that carry the operation are held
+//! to the same mapping.
+
+use disc_library::settings_registry::{self, Origin, SettingsRegistry};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+/// The recorded session the test replays: a standard MIDI file carrying a
+/// pad, a knob and a program change on the first channel and a second pad
+/// on the second channel.
+fn recording() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/midi/control-surface-session.mid")
+}
+
+struct Workspace(PathBuf);
+
+impl std::ops::Deref for Workspace {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn workspace(name: &str) -> Workspace {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("the system clock runs")
+        .as_micros();
+    let root = std::env::temp_dir().join(format!(
+        "midi-control-{name}-{}-{stamp}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&root).expect("the workspace is created");
+    Workspace(root)
+}
+
+fn binary() -> &'static str {
+    env!("CARGO_BIN_EXE_disc-library")
+}
+
+fn run_cli(data: &Path, args: &[String]) -> std::process::Output {
+    fs::create_dir_all(data).expect("the command data directory");
+    Command::new(binary())
+        .current_dir(data)
+        .args(args)
+        .env("DISC_LIBRARY_DATA", data)
+        .output()
+        .expect("the product binary runs")
+}
+
+/// Runs one control-surface action and reads the answer.
+fn control(data: &Path, action: &str, body: Value) -> Value {
+    let mut args = vec!["--midi-control".to_owned(), action.to_owned()];
+    if !body.as_object().expect("the body is an object").is_empty() {
+        args.push(body.to_string());
+    }
+    let output = run_cli(data, &args);
+    assert!(
+        output.status.success(),
+        "command {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("the answer is JSON")
+}
+
+/// Runs one control-surface action that must be refused.
+fn control_error(data: &Path, action: &str, body: Value) -> String {
+    let mut args = vec!["--midi-control".to_owned(), action.to_owned()];
+    if !body.as_object().expect("the body is an object").is_empty() {
+        args.push(body.to_string());
+    }
+    let output = run_cli(data, &args);
+    assert!(
+        !output.status.success(),
+        "command {args:?} must refuse: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+/// The served product surface: one HTTP request per connection, bearer key
+/// from the data directory, Host header naming the port.
+struct Serve {
+    child: Child,
+    port: u16,
+    key: String,
+    stderr_log: PathBuf,
+}
+
+impl Serve {
+    fn start(data: &Path) -> Self {
+        fs::create_dir_all(data).expect("the data directory is created");
+        fs::write(
+            data.join("settings"),
+            "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n\nadv.serve_acp=true\nadv.serve_a2a=true\n",
+        )
+        .expect("the settings enable MCP");
+        let stderr_log = data.join("serve.stderr.log");
+        let stderr_file = fs::File::create(&stderr_log).expect("stderr log file");
+        let child = Command::new(binary())
+            .current_dir(data)
+            .arg("--serve")
+            .arg("0")
+            .env("DISC_LIBRARY_DATA", data)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(stderr_file))
+            .spawn()
+            .expect("the RPC server starts");
+        let mut server = Self {
+            child,
+            port: 0,
+            key: String::new(),
+            stderr_log,
+        };
+        let mut address = String::new();
+        BufReader::new(server.child.stdout.take().expect("the server prints its address"))
+            .read_line(&mut address)
+            .expect("the address line is read");
+        assert!(
+            address.starts_with("http://127.0.0.1:"),
+            "the server printed {address:?}"
+        );
+        server.port = address
+            .trim()
+            .strip_prefix("http://127.0.0.1:")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|port| port.parse::<u16>().ok())
+            .expect("the printed server address carries a valid port");
+        server.key = fs::read_to_string(data.join("server.key")).expect("the server key exists");
+        server
+    }
+
+    fn rpc(&self, route: &str, method: &str, params: Value) -> Value {
+        let request = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+            .to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(120)))
+            .expect("the read timeout is set");
+        write!(
+            stream,
+            "POST /{route} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key.trim(),
+            request.len(),
+            request
+        )
+        .expect("the request is written");
+        let mut response = Vec::new();
+        if let Err(err) = stream.read_to_end(&mut response) {
+            let log = fs::read_to_string(&self.stderr_log).unwrap_or_default();
+            panic!(
+                "the reply is read: {err:?} (partial={} bytes: {:?}; server stderr: {log:?})",
+                response.len(),
+                String::from_utf8_lossy(&response)
+            );
+        }
+        let split = response
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("the reply has headers");
+        serde_json::from_slice(&response[split + 4..]).expect("the JSON-RPC reply")
+    }
+
+    fn request(&self, method: &str, params: Value) -> Value {
+        let reply = self.rpc("mcp", method, params);
+        assert!(reply.get("error").is_none(), "RPC failed: {reply}");
+        reply["result"].clone()
+    }
+
+    fn call(&self, name: &str, arguments: Value) -> Value {
+        self.request("tools/call", json!({"name": name, "arguments": arguments}))
+    }
+}
+
+impl Drop for Serve {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn a_bound_trigger_fires_its_action_when_the_recorded_session_is_replayed() {
+    let space = workspace("replay");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    let bound = control(
+        &data,
+        "bind",
+        json!({
+            "profile": "Live",
+            "trigger": "note:36",
+            "target": "toggle_recording",
+        }),
+    );
+    // The answer names the profile the binding landed in and the binding
+    // itself.
+    assert_eq!(bound["profile"], "Live", "{bound}");
+    assert_eq!(bound["binding"]["trigger"], "note:36", "{bound}");
+    assert_eq!(bound["binding"]["action"]["kind"], "toggle_recording", "{bound}");
+
+    let replay = control(
+        &data,
+        "run",
+        json!({"path": recording().display().to_string()}),
+    );
+    let fired = replay["fired"].as_array().expect("the fired actions");
+    assert_eq!(fired.len(), 1, "{replay}");
+    assert_eq!(fired[0]["action"]["kind"], "toggle_recording", "{replay}");
+    assert_eq!(fired[0]["trigger"], "note:36", "{replay}");
+    assert_eq!(fired[0]["profile"], "Live", "{replay}");
+    // The recording carries six channel messages; the mapping answers the
+    // one that matches the binding.
+    assert_eq!(replay["messages"], 6, "{replay}");
+}
+
+#[test]
+fn a_pad_can_drive_a_library_action() {
+    let space = workspace("library");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    // The recording's second pad sits on the second channel, so the binding
+    // names that channel and the first channel's pad stays its own.
+    let bound = control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:40@2", "target": "library_report"}),
+    );
+    assert_eq!(bound["binding"]["action"]["kind"], "library_report", "{bound}");
+
+    let replay = control(
+        &data,
+        "run",
+        json!({"path": recording().display().to_string()}),
+    );
+    let fired = replay["fired"].as_array().expect("the fired actions");
+    assert_eq!(fired.len(), 1, "{replay}");
+    assert_eq!(fired[0]["action"]["kind"], "library_report", "{replay}");
+    assert_eq!(fired[0]["trigger"], "note:40@2", "{replay}");
+    // The library answered the pad.
+    assert!(fired[0]["result"].is_object(), "{replay}");
+}
+
+#[test]
+fn the_knob_and_the_program_change_fire_their_own_bindings() {
+    let space = workspace("knob");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "cc:74", "target": "toggle_streaming"}),
+    );
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "prog:5", "target": "flush_replay_buffer"}),
+    );
+
+    let replay = control(
+        &data,
+        "run",
+        json!({"path": recording().display().to_string()}),
+    );
+    let fired = replay["fired"].as_array().expect("the fired actions");
+    let kinds: Vec<&str> = fired
+        .iter()
+        .filter_map(|entry| entry["action"]["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"toggle_streaming"), "{replay}");
+    assert!(kinds.contains(&"flush_replay_buffer"), "{replay}");
+}
+
+#[test]
+fn learn_binds_the_next_message_the_surface_sends() {
+    let space = workspace("learn");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "learn_start",
+        json!({"profile": "Live", "target": "toggle_source_mute"}),
+    );
+    let learned = control(&data, "run", json!({"bytes": "144,74,120"}));
+    let bindings = learned["learned"].as_array().expect("the learned bindings");
+    assert_eq!(bindings.len(), 1, "{learned}");
+    // The learned trigger carries the channel the surface sent the note on,
+    // so a pad on another channel stays its own binding.
+    assert_eq!(bindings[0]["trigger"], "note:74@1", "{learned}");
+    assert_eq!(bindings[0]["action"]["kind"], "toggle_source_mute", "{learned}");
+
+    // The learned binding now fires the action it was learned for.
+    let replay = control(&data, "run", json!({"bytes": "144,74,120"}));
+    let fired = replay["fired"].as_array().expect("the fired actions");
+    assert_eq!(fired.len(), 1, "{replay}");
+    assert_eq!(fired[0]["action"]["kind"], "toggle_source_mute", "{replay}");
+}
+
+#[test]
+fn a_binding_can_be_removed_and_a_learn_can_be_cancelled() {
+    let space = workspace("unbind");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    control(&data, "unbind", json!({"profile": "Live", "trigger": "note:36"}));
+    let replay = control(&data, "run", json!({"bytes": "144,36,100"}));
+    assert!(
+        replay["fired"].as_array().expect("the fired actions").is_empty(),
+        "{replay}"
+    );
+
+    control(
+        &data,
+        "learn_start",
+        json!({"profile": "Live", "target": "toggle_recording"}),
+    );
+    let cancelled = control(&data, "learn_cancel", json!({}));
+    assert_eq!(cancelled["cancelled"], true, "{cancelled}");
+    let after = control(&data, "run", json!({"bytes": "144,36,100"}));
+    assert!(
+        after["learned"].as_array().expect("the learned bindings").is_empty(),
+        "{after}"
+    );
+}
+
+#[test]
+fn a_profile_survives_an_export_and_an_import() {
+    let space = workspace("export");
+    let data = space.join("data");
+    let exported = space.join("live.json");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    control(
+        &data,
+        "profile_export",
+        json!({"name": "Live", "path": exported.display().to_string()}),
+    );
+    assert!(exported.is_file(), "the profile was exported");
+
+    control(&data, "profile_delete", json!({"name": "Live"}));
+    let profiles = control(&data, "profiles", json!({}));
+    assert!(
+        !profiles["profiles"]
+            .as_array()
+            .expect("the profile list")
+            .iter()
+            .any(|profile| profile["name"] == "Live"),
+        "{profiles}"
+    );
+
+    control(
+        &data,
+        "profile_import",
+        json!({"path": exported.display().to_string()}),
+    );
+    let replay = control(&data, "run", json!({"bytes": "144,36,100"}));
+    let fired = replay["fired"].as_array().expect("the fired actions");
+    assert_eq!(fired.len(), 1, "{replay}");
+    assert_eq!(fired[0]["action"]["kind"], "toggle_recording", "{replay}");
+}
+
+#[test]
+fn the_feedback_switch_reaches_the_surface() {
+    let space = workspace("feedback");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    control(&data, "feedback", json!({"enabled": true, "lights": true}));
+    let lit = control(&data, "run", json!({"bytes": "144,36,100"}));
+    let feedback = lit["feedback"].as_array().expect("the feedback bytes");
+    assert!(!feedback.is_empty(), "{lit}");
+
+    control(&data, "feedback", json!({"enabled": false}));
+    let dark = control(&data, "run", json!({"bytes": "144,36,100"}));
+    assert!(
+        dark["feedback"].as_array().expect("the feedback bytes").is_empty(),
+        "{dark}"
+    );
+}
+
+#[test]
+fn the_mapping_reports_its_ports_its_profiles_and_its_state() {
+    let space = workspace("state");
+    let data = space.join("data");
+
+    let devices = control(&data, "devices", json!({}));
+    assert!(devices["inputs"].is_array(), "{devices}");
+    assert!(devices["outputs"].is_array(), "{devices}");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    let profiles = control(&data, "profiles", json!({}));
+    let names: Vec<&str> = profiles["profiles"]
+        .as_array()
+        .expect("the profile list")
+        .iter()
+        .filter_map(|profile| profile["name"].as_str())
+        .collect();
+    assert!(names.contains(&"Live"), "{profiles}");
+
+    let state = control(&data, "state", json!({}));
+    assert_eq!(state["active"], "Live", "{state}");
+}
+
+#[test]
+fn the_mapping_refuses_a_binding_it_cannot_honour() {
+    let space = workspace("refuse");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    let error = control_error(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "fly_a_kite"}),
+    );
+    assert!(error.contains("fly_a_kite"), "{error}");
+
+    let missing = control_error(
+        &data,
+        "profile_activate",
+        json!({"name": "Nowhere"}),
+    );
+    assert!(missing.contains("Nowhere"), "{missing}");
+}
+
+#[test]
+fn the_served_surface_carries_the_operation() {
+    let space = workspace("rpc");
+    let data = space.join("data");
+    let server = Serve::start(&data);
+
+    let tools = server.request("tools/list", json!({}));
+    let names: Vec<&str> = tools["tools"]
+        .as_array()
+        .expect("the tool list")
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    assert!(names.contains(&"midi_control"), "{tools:?}");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    let answer = server.call(
+        "midi_control",
+        json!({"action": "profiles"}),
+    );
+    assert_eq!(answer["isError"], false, "{answer}");
+    let structured = &answer["structuredContent"];
+    let listed: Vec<&str> = structured["profiles"]
+        .as_array()
+        .expect("the profile list")
+        .iter()
+        .filter_map(|profile| profile["name"].as_str())
+        .collect();
+    assert!(listed.contains(&"Live"), "{answer}");
+}
+
+#[test]
+fn the_registry_carries_the_operation_and_its_settings() {
+    let names: Vec<&str> = settings_registry::OPERATIONS
+        .iter()
+        .map(|operation| operation.0)
+        .collect();
+    assert!(names.contains(&"midi_control"), "{names:?}");
+
+    let registry = SettingsRegistry::new();
+    let descriptors = registry.descriptors();
+    for (key, kind) in [
+        ("midi.input_device", settings_registry::ValueType::Text),
+        ("midi.output_device", settings_registry::ValueType::Text),
+        ("midi.feedback_enabled", settings_registry::ValueType::Bool),
+        ("midi.active_profile", settings_registry::ValueType::Text),
+    ] {
+        let descriptor = descriptors
+            .iter()
+            .find(|descriptor| descriptor.key == key)
+            .unwrap_or_else(|| panic!("the registry carries {key}"));
+        assert_eq!(descriptor.kind, kind, "{key}");
+        // The settings carry no ceiling the program invented.
+        assert_eq!(
+            descriptor.upper_bound,
+            settings_registry::UpperBound::Unbounded,
+            "{key}"
+        );
+    }
+    let feedback = descriptors
+        .iter()
+        .find(|descriptor| descriptor.key == "midi.feedback_enabled")
+        .expect("the feedback switch is registered");
+    assert_eq!(feedback.kind, settings_registry::ValueType::Bool);
+    assert_eq!(feedback.rule, settings_registry::Rule::Boolean);
+    assert_eq!(feedback.default, settings_registry::SettingValue::Bool(true));
+}
+
+#[test]
+fn the_saved_mapping_is_a_named_document_the_product_owns() {
+    let space = workspace("document");
+    let data = space.join("data");
+
+    control(&data, "profile_save", json!({"name": "Live"}));
+    control(
+        &data,
+        "bind",
+        json!({"profile": "Live", "trigger": "note:36", "target": "toggle_recording"}),
+    );
+    let saved: Value = serde_json::from_slice(
+        &fs::read(data.join("midi-control.json")).expect("the mapping was saved"),
+    )
+    .expect("the mapping is a document");
+    assert_eq!(saved["format"], "midi-control", "{saved}");
+    assert_eq!(saved["active"], "Live", "{saved}");
+    let profiles = saved["profiles"].as_array().expect("the profile list");
+    assert_eq!(profiles.len(), 1, "{saved}");
+    assert_eq!(
+        profiles[0]["bindings"].as_array().expect("the bindings").len(),
+        1
+    );
+    // The port the surface sends from is a setting the host owns, so a
+    // saved mapping and the settings registry agree on what they mean.
+    let mut registry = SettingsRegistry::new();
+    registry
+        .set(
+            "midi.input_device",
+            settings_registry::SettingValue::Text(String::new()),
+            Origin::UserOverride,
+        )
+        .expect("the port setting takes a text value");
+    let (_, origin) = registry
+        .get_with_origin("midi.input_device")
+        .expect("the port setting is known");
+    assert_eq!(origin, Origin::UserOverride);
+}

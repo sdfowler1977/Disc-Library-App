@@ -1225,6 +1225,37 @@ fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "midi_control" => {
+            // The list below is the mapping module's own per-action field
+            // set: a field the operation reads but this list refuses would be
+            // unreachable from the command line, and one listed here but not
+            // read would pass the gate and then be refused deeper in.
+            let action = match fields.get("action") {
+                None => "state",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The MIDI control action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "devices" | "state" | "profiles" | "learn_cancel" => &["action"],
+                "profile_save" => &["action", "name", "profile", "bindings"],
+                "profile_delete" | "profile_activate" => &["action", "name"],
+                "profile_export" => &["action", "name", "path"],
+                "profile_import" => &["action", "path"],
+                "bind" => &["action", "profile", "trigger", "target"],
+                "unbind" => &["action", "profile", "trigger"],
+                "learn_start" => &["action", "profile", "target"],
+                "feedback" => &["action", "enabled", "lights", "colors"],
+                "run" => &["action", "bytes", "message", "path"],
+                "listen" => &["action", "duration_ms"],
+                other => return Err(format!("Unknown midi_control action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown midi_control field {key:?}"));
+                }
+            }
+        }
         "memory_budget" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -4986,6 +5017,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "midi_control"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -5710,6 +5742,7 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "midi_control"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -5884,6 +5917,10 @@ pub(crate) fn operation_input(name: &str, input: &str, gui: bool) -> R<Value> {
         "captions" => Some("captions."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
+        // The control-surface settings carry the ports the surface sends
+        // from and receives on, the feedback switch and the profile the
+        // surface starts on.
+        "midi_control" => Some("midi."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
@@ -6429,6 +6466,7 @@ fn execute_operation(name: &str, input: &str, gui: bool, movie: Option<&crate::p
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
+        "midi_control" => midi_control_operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {
@@ -7019,6 +7057,26 @@ pub(crate) fn library_catalog_config() -> crate::library_catalog::Config {
 /// plaintext stream keys never enter `studio.json`.
 fn streaming_outputs_operation(input: &Value) -> R<Value> {
     streaming_outputs_operation_with_studio(input, None)
+}
+
+/// Run one control-surface action.
+///
+/// The mapping lives in the library crate; the host's settings reach it
+/// here. No studio is running in this path, so a studio action is reported
+/// rather than carried out.
+pub(crate) fn midi_control_operation(input: &Value) -> R<Value> {
+    crate::midi_control_operation::operation(input)
+}
+
+/// Run one control-surface action against the live studio.
+///
+/// A pad that fires a studio action reaches the same scene switch, mute and
+/// recording controls a keystroke reaches.
+pub(crate) fn midi_control_operation_with_studio(
+    input: &Value,
+    live_studio: Option<&dyn disc_library::midi_control::StudioActions>,
+) -> R<Value> {
+    crate::midi_control_operation::operation_with_studio(input, live_studio)
 }
 
 pub(crate) fn streaming_outputs_operation_with_studio(

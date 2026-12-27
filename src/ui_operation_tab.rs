@@ -4988,6 +4988,24 @@ impl OperationPanel {
                     _ => true,
                 }
             });
+        } else if self.kind == "midi_control" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "devices" | "state" | "profiles" | "learn_cancel" => false,
+                    "profile_save" => key == "name",
+                    "profile_delete" | "profile_activate" => key == "name",
+                    "profile_export" => matches!(key, "name" | "path"),
+                    "profile_import" => key == "path",
+                    "bind" => matches!(key, "profile" | "trigger" | "target"),
+                    "unbind" => matches!(key, "profile" | "trigger"),
+                    "learn_start" => matches!(key, "profile" | "target"),
+                    "feedback" => matches!(key, "enabled" | "lights"),
+                    "run" => matches!(key, "bytes" | "path"),
+                    "listen" => key == "duration_ms",
+                    _ => false,
+                }
+            });
         }
         if self.kind == "color_scopes" {
             if let Ok(allowed) = crate::color_scopes::allowed_fields_for_action(self.action) {
@@ -5082,6 +5100,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "midi_control"
         ) || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
             values.insert("action".into(), self.action.into());
@@ -5901,12 +5920,21 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "midi_control" {
+                "devices"
             } else {
                 "render"
             };
             self.operation.fields.clear();
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "midi_control" {
+                // The feedback switch belongs to the mapping. The panel
+                // shows it as on so an untouched request never switches the
+                // feedback off.
+                self.operation.bool_defaults.insert("enabled".into(), true);
+                self.operation.bool_defaults.insert("lights".into(), true);
+            }
             if value == "disc_mastering" {
                 let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
                 let verify = settings.get_bool("burn.verify_after_burn").unwrap_or(true);

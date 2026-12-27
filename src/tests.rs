@@ -366,3 +366,72 @@ fn valid_and_incomplete_handoff() {
     }
     fs::remove_dir_all(root).unwrap()
 }
+
+// The control-surface panel runs the commands the widget declaration
+// carries, so the panel and the design never drift apart.
+#[test]
+fn the_control_surface_panel_runs_every_declared_command() {
+    let declared = crate::catalog_widgets::midi_control_actions();
+    assert!(!declared.is_empty(), "the widget declares its commands");
+    for command in declared {
+        let request = crate::ui::midi_request_for(
+            command,
+            "Live",
+            "note:36",
+            "toggle_recording",
+            true,
+        )
+        .unwrap_or_else(|| panic!("the panel has no request for {command}"));
+        let action = request["action"]
+            .as_str()
+            .unwrap_or_else(|| panic!("the request for {command} names no action"));
+        assert!(!action.is_empty(), "{command} names an empty action");
+        assert!(
+            !crate::ui::midi_command_note(command).is_empty(),
+            "{command} prints no line"
+        );
+    }
+    // A command the declaration does not carry runs nothing.
+    assert!(crate::ui::midi_request_for(
+        "midi_not_declared",
+        "Live",
+        "note:36",
+        "toggle_recording",
+        true
+    )
+    .is_none());
+}
+
+// The window's requests reach the operation through the same argument merge
+// the served surface uses, so a pad bound in the window is a pad the
+// surface sends.
+#[test]
+fn the_window_request_reaches_the_control_surface_operation() {
+    let _env_lock = crate::overrides::test_env_lock();
+    let data = crate::overrides::TestDataDir::new("midi-window-request");
+    // The host names the port the surface sends from.
+    std::fs::write(
+        data.path.join("studio.json"),
+        r#"{"mode":"basic","overrides":{"midi.input_device":"/dev/snd/midiC0D0"},"profile":{},"proposals":{}}"#,
+    )
+    .expect("the host settings are written");
+    let request = crate::engine_cli::operation_input(
+        "midi_control",
+        r#"{"action":"bind","profile":"Live","trigger":"note:36","target":"toggle_recording"}"#,
+        true,
+    )
+    .expect("the window request is accepted");
+    assert_eq!(request["action"], "bind");
+    assert_eq!(request["profile"], "Live");
+    assert_eq!(request["trigger"], "note:36");
+    assert_eq!(request["target"], "toggle_recording");
+    // The host's own settings ride along with the request.
+    assert_eq!(request["input_device"], "/dev/snd/midiC0D0");
+    // A field the operation does not take is refused.
+    let refused = crate::engine_cli::operation_input(
+        "midi_control",
+        r#"{"action":"bind","profile":"Live","trigger":"note:36","target":"toggle_recording","colour":"red"}"#,
+        true,
+    );
+    assert!(refused.is_err(), "an unknown field is refused");
+}
