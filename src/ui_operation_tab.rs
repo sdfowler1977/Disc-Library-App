@@ -5789,6 +5789,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "rolling_shutter"
                 | "captions"
                 | "streaming_outputs"
                 | "stream_health"

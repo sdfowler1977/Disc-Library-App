@@ -5702,6 +5702,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "rolling_shutter" {
+        crate::rolling_shutter::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
@@ -6844,6 +6847,10 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "rolling_shutter" => {
+            sync_memory_budget_settings()?;
+            crate::rolling_shutter::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
         // The live actions reach the recording running in this process; the
