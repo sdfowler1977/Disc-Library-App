@@ -76,7 +76,24 @@ pub fn random() -> String {
     getrandom::fill(&mut v).expect("OS randomness");
     v.iter().map(|x| format!("{x:02x}")).collect()
 }
+/// Renamed product state files: a bounded map from each current neutral name
+/// to the legacy name kept only so existing user state migrates on first use.
+const RENAMED_STATE_FILES: &[(&str, &str)] = &[("harness.key", "harness-v2.key")];
+/// Migrate a renamed state file once: when `p` does not exist but a legacy
+/// name in the same directory does, rename the legacy file onto `p`.
+fn migrate_state_file(p: &Path) {
+    for &(name, legacy) in RENAMED_STATE_FILES {
+        if p.file_name().and_then(|n| n.to_str()) != Some(name) || p.exists() {
+            continue;
+        }
+        let legacy_path = p.with_file_name(legacy);
+        if legacy_path.exists() {
+            let _ = fs::rename(&legacy_path, p);
+        }
+    }
+}
 pub fn secret(p: &Path) -> R<String> {
+    migrate_state_file(p);
     if !p.exists() {
         let mut o = File::options();
         o.create_new(true).write(true);
@@ -239,6 +256,7 @@ fn catalog_with(app_tools: Vec<V>) -> Vec<V> {
                 | "layout_scaling"
                 | "restore_presets"
                 | "recording_pause"
+                | "color_scopes"
                 | "streaming_outputs"
                 | "live_chapter_markers"
                 | "scene_collections"
@@ -3246,6 +3264,22 @@ impl Client {
 #[cfg(test)]
 mod checks {
     use super::*;
+    #[test]
+    fn secret_migrates_a_legacy_renamed_state_file_once() {
+        let root = std::env::temp_dir().join(format!("net-migrate-{}", random()));
+        fs::create_dir(&root).unwrap();
+        let legacy = root.join("harness-v2.key");
+        let current = root.join("harness.key");
+        let key = random();
+        fs::write(&legacy, &key).unwrap();
+        assert_eq!(secret(&current).unwrap(), key);
+        assert!(current.exists());
+        assert!(!legacy.exists());
+        // Second use keeps the migrated file and never recreates the legacy name.
+        assert_eq!(secret(&current).unwrap(), key);
+        assert!(!legacy.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn paired_devices_resolve_against_peer_inventory() {
         let peer = json!({"devices":[

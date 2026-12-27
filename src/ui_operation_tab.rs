@@ -58,6 +58,51 @@ struct MenuFrame {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
+    _preview_lease: Option<crate::color_scopes::BudgetLease>,
+}
+fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
+    let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
+    let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
+    let lease = crate::color_scopes::reserve_budget(bytes as u64)?;
+    let _conversion = crate::color_scopes::reserve_budget((count as u64).saturating_mul(11))?;
+    let (red, green, blue) = frame.display_rgb();
+    if red.len() != count || green.len() != count || blue.len() != count
+        || frame.alpha.as_ref().is_some_and(|plane| plane.len() != count)
+    {
+        return Err("Preview plane geometry mismatch".into());
+    }
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(bytes).map_err(|_| "Insufficient memory for preview")?;
+    for i in 0..count {
+        let alpha = frame.alpha.as_ref().map_or(255, |plane| ((u32::from(plane[i]) + 128) / 257) as u8);
+        rgba.extend_from_slice(&[red[i], green[i], blue[i], alpha]);
+    }
+    Ok(MenuFrame { width: frame.width, height: frame.height, rgba, _preview_lease: Some(lease) })
+}
+fn draw_color_frame(c: &mut Canvas, frame: &MenuFrame, x: i32, y: i32, w: i32, h: i32) {
+    if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
+    let scale = (c.px(w) as f64 / frame.width as f64)
+        .min(c.px(h) as f64 / frame.height as f64);
+    let dw = (frame.width as f64 * scale).max(1.0) as usize;
+    let dh = (frame.height as f64 * scale).max(1.0) as usize;
+    let stride = c.w as usize;
+    let left = c.px(x).max(0) as usize + (c.px(w).max(0) as usize).saturating_sub(dw) / 2;
+    let top = c.px(y).max(0) as usize + (c.px(h).max(0) as usize).saturating_sub(dh) / 2;
+    let pixels = c.data();
+    for row in 0..dh {
+        let sy = row * frame.height / dh;
+        for col in 0..dw {
+            let src = (sy * frame.width + col * frame.width / dw) * 4;
+            if left + col >= stride { break; }
+            let Some(rgba) = frame.rgba.get(src..src + 4) else { continue; };
+            if let Some(pixel) = pixels.get_mut((top + row).saturating_mul(stride).saturating_add(left + col)) {
+                let background = if (row / 12 + col / 12) % 2 == 0 { 84 } else { 126 };
+                let alpha = u32::from(rgba[3]);
+                let blend = |sample: u8| ((u32::from(sample) * alpha + background * (255 - alpha) + 127) / 255) as u8;
+                *pixel = u32::from_be_bytes([0, blend(rgba[0]), blend(rgba[1]), blend(rgba[2])]);
+            }
+        }
+    }
 }
 fn list_columns(kind: &str, key: &str) -> Vec<(&'static str, &'static str)> {
     widget_list(kind, "fields")
@@ -2617,6 +2662,181 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("measure");
+    let workers = response["workers"].as_u64().unwrap_or(1);
+    match action {
+        "measure" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(1);
+            let frame_idx = response["frame"].as_u64().unwrap_or(0);
+            let ts_ms = response["timestamp_ms"].as_u64().unwrap_or(0);
+            let frame_summary = if frames > 1 {
+                format!("{frames} frames, selected #{frame_idx} @ {ts_ms} ms")
+            } else {
+                format!("{frames} frame")
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Colour scopes  ·  Action: measure  ·  Picture: {width}x{height} ({frame_summary})  ·  Workers: {workers}"
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                let sw = response["scope_width"].as_u64().unwrap_or(0);
+                let sh = response["scope_height"].as_u64().unwrap_or(0);
+                let sfmt = response["scope_format"].as_str().unwrap_or("png").to_ascii_uppercase();
+                push_wrapped(
+                    &mut lines,
+                    format!("Scope image ({sw}x{sh} {sfmt}): {output}"),
+                );
+            }
+            if let Some(scopes) = response.get("scopes").and_then(OperationValue::as_object) {
+                if let Some(parade) = scopes.get("parade").and_then(OperationValue::as_object) {
+                    let mut parts = Vec::new();
+                    for (label, key) in [("Red", "red"), ("Green", "green"), ("Blue", "blue")] {
+                        if let Some(stats) = parade
+                            .get(key)
+                            .and_then(|c| c.get("statistics"))
+                            .and_then(OperationValue::as_object)
+                        {
+                            let low = stats.get("low").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let high = stats.get("high").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let mean = stats.get("mean").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                            let below = stats.get("below").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let above = stats.get("above").and_then(OperationValue::as_u64).unwrap_or(0);
+                            parts.push(format!(
+                                "{label} {low}..{high} (mean {mean:.1}, out {below}/{above})"
+                            ));
+                        }
+                    }
+                    if !parts.is_empty() {
+                        push_wrapped(&mut lines, format!("Parade: {}", parts.join("  ·  ")));
+                    }
+                }
+                if let Some(waveform) = scopes.get("waveform").and_then(OperationValue::as_object) {
+                    if let Some(stats) = waveform
+                        .get("statistics")
+                        .and_then(OperationValue::as_object)
+                    {
+                        let low = stats.get("low").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let high = stats.get("high").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let mean = stats.get("mean").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                        let median = stats.get("median").and_then(OperationValue::as_f64).unwrap_or(0.0);
+                        let below = stats.get("below").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let above = stats.get("above").and_then(OperationValue::as_u64).unwrap_or(0);
+                        let cols = waveform
+                            .get("traces")
+                            .and_then(OperationValue::as_array)
+                            .map_or(0, Vec::len);
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Waveform luma: {low}..{high}  ·  mean {mean:.1}  ·  median {median:.0}  ·  excursions {below} low / {above} high  ·  {cols} columns"
+                            ),
+                        );
+                    }
+                }
+                if let Some(vec_scope) = scopes.get("vectorscope").and_then(OperationValue::as_object) {
+                    let cells = vec_scope.get("cells").and_then(OperationValue::as_u64).unwrap_or(0);
+                    let stats = vec_scope.get("statistics");
+                    let count = stats.and_then(|s| s["count"].as_u64()).unwrap_or(0);
+                    let hue = stats.and_then(|s| s["hue"].as_f64()).unwrap_or(0.0);
+                    let chroma = stats.and_then(|s| s["chroma"].as_f64()).unwrap_or(0.0);
+                    let peak = stats.and_then(|s| s["peak"].as_f64()).unwrap_or(0.0);
+                    let outside = stats.and_then(|s| s["outside"].as_u64()).unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Vectorscope ({cells}x{cells}): {count} samples  ·  hue {hue:.1} deg  ·  chroma {chroma:.3}  ·  peak {peak:.3}  ·  outside {outside}"
+                        ),
+                    );
+                }
+                if let Some(hist) = scopes.get("histogram").and_then(OperationValue::as_object) {
+                    let bins = hist.get("bins").and_then(OperationValue::as_u64).unwrap_or(0);
+                    let samples: u64 = hist
+                        .get("luma")
+                        .and_then(OperationValue::as_array)
+                        .map(|arr| arr.iter().filter_map(OperationValue::as_u64).sum())
+                        .unwrap_or(0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Histogram: {bins} bins across red, green, blue, and luma  ·  {samples} samples per channel"
+                        ),
+                    );
+                }
+            }
+        }
+        "grade" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(1);
+            let frame_idx = response["frame"].as_u64().unwrap_or(0);
+            let ts_ms = response["timestamp_ms"].as_u64().unwrap_or(0);
+            let frame_summary = if response["output_format"] == "mov" {
+                format!("{frames} frames exported")
+            } else if frames > 1 {
+                format!("{frames} frames, selected #{frame_idx} @ {ts_ms} ms")
+            } else {
+                format!("{frames} frame")
+            };
+            let intensity = response["lut_intensity"].as_f64().unwrap_or(1.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Colour grading  ·  Action: grade  ·  Picture: {width}x{height} ({frame_summary})  ·  Workers: {workers}"
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            if let Some(lut) = response["lut"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(
+                    &mut lines,
+                    format!("Cube LUT: {lut}  ·  Strength: {intensity:.2}"),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!("Cube LUT: none  ·  Strength: {intensity:.2}"),
+                );
+            }
+        }
+        "export_lut" => {
+            let edge = response["lut_edge"].as_u64().unwrap_or(0);
+            let samples = response["samples"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Cube LUT export  ·  Action: export_lut  ·  Grid: {edge}x{edge}x{edge} ({samples} samples)  ·  Workers: {workers}"
+                ),
+            );
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        other => {
+            push_wrapped(
+                &mut lines,
+                format!("Colour grading  ·  Action: {other}  ·  Workers: {workers}"),
+            );
+        }
+    }
+    if let Some(error) = response["report_error"].as_str() {
+        push_wrapped(&mut lines, format!("Report could not be saved. {error}"));
+    }
+    lines
+}
+
 /// One destination as a labeled line. The stream key never appears: the
 /// operation redacts it and the line says only whether a key is held.
 fn streaming_target_line(target: &OperationValue) -> String {
@@ -4083,6 +4303,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "color_scopes" {
+            let lines = format_color_scopes_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Scopes"));
+            }
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -4167,6 +4393,7 @@ fn operation_result_lines(
                 | "vhs_restore"
                 | "legacy_intake"
                 | "restore_presets"
+                | "color_scopes"
                 | "streaming_outputs"
                 | "recording_pause"
                 | "scene_collections"
@@ -4308,6 +4535,12 @@ struct OperationPanel {
     menu_result: Option<Receiver<MenuFrame>>,
     menu_frame: Option<MenuFrame>,
     menu_open: bool,
+    color_frames: Option<(MenuFrame, MenuFrame)>,
+    color_view: bool,
+    color_preview_rx: Option<Receiver<Result<(MenuFrame, MenuFrame), String>>>,
+    color_preview_key: String,
+    color_preview_pending: String,
+    color_preview_error: String,
     previewing: bool,
     receiver: Option<Receiver<Result<OperationValue, String>>>,
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
@@ -4354,6 +4587,12 @@ impl Default for OperationPanel {
             menu_result: None,
             menu_frame: None,
             menu_open: false,
+            color_frames: None,
+            color_view: false,
+            color_preview_rx: None,
+            color_preview_key: String::new(),
+            color_preview_pending: String::new(),
+            color_preview_error: String::new(),
             previewing: false,
             receiver: None,
             progress_rx: None,
@@ -4635,6 +4874,14 @@ impl OperationPanel {
                 }
             });
         }
+        if self.kind == "color_scopes" {
+            if let Ok(allowed) = crate::color_scopes::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -4712,6 +4959,7 @@ impl OperationPanel {
                 | "podcast_hub"
                 | "audiobook_hub"
                 | "recording_pause"
+                | "color_scopes"
                 | "captions"
                 | "streaming_outputs"
                 | "live_chapter_markers"
@@ -4752,6 +5000,9 @@ impl OperationPanel {
                 continue;
             }
             let value = match kind {
+                "choice" if self.kind == "color_scopes" && key == "output_depth" => OperationValue::from(
+                    raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
+                ),
                 "int" => OperationValue::from(
                     raw.parse::<i64>()
                         .map_err(|_| format!("{key} must be an integer"))?,
@@ -4989,6 +5240,12 @@ impl OperationPanel {
         }
         for (key, rows) in &self.rows {
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
+            if self.kind == "color_scopes"
+                && !crate::color_scopes::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
             if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
                 let keep_rows = match self.action {
@@ -5209,6 +5466,10 @@ impl App {
         }
         if key == "op:menu-close" || key == "op:menu-view" {
             self.operation.menu_open = key == "op:menu-view" && self.operation.menu_frame.is_some();
+            return Ok(());
+        }
+        if key == "op:color-close" || key == "op:color-view" {
+            self.operation.color_view = key == "op:color-view" && self.operation.color_frames.is_some();
             return Ok(());
         }
         if key == "op:action:watch_stop" && self.operation.refreshing {
@@ -5449,6 +5710,8 @@ impl App {
                 || value == "live_chapter_markers"
             {
                 "status"
+            } else if value == "color_scopes" {
+                "measure"
             } else if value == "captions" {
                 "report"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
@@ -5831,6 +6094,9 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "measure" => "measure",
+                "grade" => "grade",
+                "export_lut" => "export_lut",
                 "targets" => "targets",
                 "open" => "open",
                 "render_frame" => "render_frame",
@@ -5925,15 +6191,22 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
+            let color_report = self.operation.kind == "color_scopes" && field == "report";
             let movie = self.operation.kind == "photo_slideshow" && field == "output";
-            let folder = movie || matches!(
+            let folder = color_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
                 || (self.operation.kind == "media_organizer" && field == "output" && !self.operation.field("source_folder").is_empty());
-            let title = if movie { "Choose the movie folder".into() } else { format!("Choose {field}") };
+            let title = if movie {
+                "Choose the movie folder".into()
+            } else if color_report {
+                "Choose the report folder".into()
+            } else {
+                format!("Choose {field}")
+            };
             if let Some(mut path) = pick(self.win, folder, &title) {
                 if movie {
                     let mov = self.operation.field("container") == "mov"
@@ -5941,7 +6214,17 @@ impl App {
                     path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
                 }
                 if let Some(target) = self.operation.field_mut(field) {
-                    *target = path.to_string_lossy().into_owned();
+                    if color_report {
+                        let mut candidate = path.join("color-report.json");
+                        let mut index = 1usize;
+                        while std::fs::symlink_metadata(&candidate).is_ok() {
+                            candidate = path.join(format!("color-report-{index}.json"));
+                            index += 1;
+                        }
+                        *target = candidate.to_string_lossy().into_owned();
+                    } else {
+                        *target = path.to_string_lossy().into_owned();
+                    }
                 }
             }
             return Ok(());
@@ -5997,7 +6280,7 @@ impl App {
                     let result = crate::engine_cli::operation_input(&name, &payload, true)
                         .and_then(|input| crate::dvd_nav::menu_preview(&input))
                         .map(|(receipt, width, height, rgba)| {
-                            let _ = frame_tx.send(MenuFrame { width, height, rgba });
+                            let _ = frame_tx.send(MenuFrame { width, height, rgba, _preview_lease: None });
                             receipt
                         });
                     let _ = tx.send(result);
@@ -6063,6 +6346,63 @@ impl App {
         }
     }
     fn draw_operations_tab(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        if let Some(rx) = &self.operation.color_preview_rx {
+            let completed = match rx.try_recv() {
+                Ok(value) => Some(value),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Preview stopped unexpectedly".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = completed {
+                self.operation.color_preview_rx = None;
+                if self.operation.color_preview_key == self.operation.color_preview_pending {
+                    match result {
+                        Ok(frames) => { self.operation.color_frames = Some(frames); self.operation.color_preview_error.clear(); }
+                        Err(error) => { self.operation.color_frames = None; self.operation.color_preview_error = error; }
+                    }
+                } else {
+                    self.operation.color_preview_key.clear();
+                }
+            }
+        }
+        // At most one decode is active. Discard obsolete replies and coalesce
+        // edits into the latest valid request, including changes of source.
+        let request = (self.operation.kind == "color_scopes" && self.operation.action == "grade")
+            .then(|| self.operation.payload().ok())
+            .flatten()
+            .and_then(|payload| serde_json::from_str::<OperationValue>(&payload).ok())
+            .filter(|value| value["source"].as_str().is_some_and(|s| !s.is_empty()));
+        if let Some(mut value) = request {
+            if let Some(object) = value.as_object_mut() {
+                object.remove("output");
+                object.remove("report");
+            }
+            let key = value.to_string();
+            if key != self.operation.color_preview_pending {
+                self.operation.color_frames = None;
+                self.operation.color_view = false;
+                self.operation.color_preview_error.clear();
+                self.operation.color_preview_pending = key.clone();
+            }
+            if self.operation.color_preview_rx.is_none() && key != self.operation.color_preview_key {
+                self.operation.color_preview_key = key;
+                let (tx, rx) = mpsc::channel();
+                match thread::Builder::new().spawn(move || {
+                    let result = crate::engine_cli::color_preview(&value).and_then(|(graded, scopes)| {
+                        Ok((color_frame_for_canvas(graded)?, color_frame_for_canvas(scopes)?))
+                    });
+                    let _ = tx.send(result);
+                }) {
+                    Ok(_) => self.operation.color_preview_rx = Some(rx),
+                    Err(e) => self.operation.color_preview_error = e.to_string(),
+                }
+            }
+        } else {
+            self.operation.color_preview_pending.clear();
+            self.operation.color_preview_key.clear();
+            self.operation.color_preview_error.clear();
+            self.operation.color_frames = None;
+            self.operation.color_view = false;
+        }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
         }
@@ -6216,6 +6556,18 @@ impl App {
         let x = 24;
         let width = w - 48;
         c.panel(x, 64, width, h - 100, 6, PANEL, LINE);
+        if self.operation.color_view && self.operation.kind == "color_scopes" {
+            if let Some((graded, scopes)) = &self.operation.color_frames {
+                c.txt(x + 24, 107, width - 200, "Graded picture · post-grade scopes", 22, true, WHITE);
+                let half = (width - 72) / 2;
+                c.txt(x + 24, 150, half, "Graded frame", 14, true, SOFT);
+                c.txt(x + 48 + half, 150, half, "Scopes", 14, true, SOFT);
+                draw_color_frame(c, graded, x + 24, 174, half, h - 236);
+                draw_color_frame(c, scopes, x + 48 + half, 174, half, h - 236);
+                self.btn(c, x + width - 140, 102, 116, 38, "op:color-close", "Back", 0);
+                return;
+            }
+        }
         if self.operation.menu_open {
             if let Some(frame) = &self.operation.menu_frame {
                 let scale = (c.px(width - 48) as f64 / frame.width as f64)
@@ -6502,6 +6854,9 @@ impl App {
                 (_, "resume") => "Resume",
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
+                ("color_scopes", "measure") => "Measure",
+                ("color_scopes", "grade") => "Grade",
+                ("color_scopes", "export_lut") => "Export LUT",
                 ("captions", "report") => "Report",
                 ("captions", "convert") => "Convert",
                 ("captions", "conform") => "Conform",
@@ -6858,6 +7213,12 @@ impl App {
         );
         if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
+        } else if self.operation.kind == "color_scopes" && self.operation.action == "grade" {
+            let label = if self.operation.color_preview_rx.is_some() { "Updating preview…" }
+                else if self.operation.color_frames.is_some() { "View grade + scopes" }
+                else { "Preview unavailable" };
+            self.btn(c, x + 198, submit_y, 160, 40,
+                if self.operation.color_frames.is_some() { "op:color-view" } else { "" }, label, 0);
         } else if self.operation.menu_frame.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", "View menu", 0);
         } else if self.operation.preview.is_some() {
@@ -6898,6 +7259,22 @@ impl App {
             h - 64
         };
         if result_y < result_bottom {
+            if self.operation.kind == "color_scopes" && !self.operation.color_preview_error.is_empty() {
+                c.txt(x + 108, result_y, width - 320, &format!("Preview: {}", self.operation.color_preview_error), 13, false, AMBER);
+            }
+            if self.operation.kind == "color_scopes" && self.operation.action == "grade"
+                && self.operation.last_response.is_none() && self.operation.result.is_empty()
+            {
+                if let Some((graded, scopes)) = &self.operation.color_frames {
+                    let half = (width - 72) / 2;
+                    let available = result_bottom - result_y - 22;
+                    c.txt(x + 24, result_y, half, "Graded picture", 14, true, WHITE);
+                    c.txt(x + 48 + half, result_y, half, "Post-grade scopes", 14, true, WHITE);
+                    draw_color_frame(c, graded, x + 24, result_y + 22, half, available);
+                    draw_color_frame(c, scopes, x + 48 + half, result_y + 22, half, available);
+                    return;
+                }
+            }
             c.txt(x + 24, result_y, width - 48, "Result", 14, true, WHITE);
             if matches!(self.operation.kind, "network_delivery" | "memory_budget" | "scene_collections") {
                     let start_y = result_y + 24;
@@ -7118,6 +7495,7 @@ impl App {
                                     | "vhs_restore"
                                     | "legacy_intake"
                                     | "restore_presets"
+                                    | "color_scopes"
                                     | "streaming_outputs"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
@@ -11369,6 +11747,7 @@ mod operation_tests {
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
     }
+
     #[test]
     fn streaming_outputs_operations_tab_formats_labeled_lines_filters_rows_and_validates_inputs() {
         let _lock = crate::overrides::test_env_lock();
@@ -12648,6 +13027,298 @@ mod operation_tests {
         )
         .expect("formatted error lines");
         assert_eq!(err_lines, vec!["Error: target_lufs must be a number".to_owned()]);
+    }
+
+    #[test]
+    fn color_scopes_preview_displays_transparency_over_the_grid() {
+        let _lock = crate::overrides::test_env_lock();
+        let mut picture = crate::color_scopes::Frame::solid(3, 1, 65535).unwrap();
+        picture.alpha = Some(vec![0, 32768, 65535]);
+        let image = color_frame_for_canvas(picture).unwrap();
+        assert_eq!([image.rgba[3], image.rgba[7], image.rgba[11]], [0, 128, 255]);
+        let mut canvas = Canvas::new(1200, 750);
+        draw_color_frame(&mut canvas, &image, 0, 0, 3, 1);
+        let pixels = canvas.data();
+        assert_eq!(&pixels[..3], &[0x545454, 0xaaaaaa, 0xffffff]);
+    }
+
+    #[test]
+    fn color_scopes_ui_controls_and_readable_results() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("color-scopes-ui");
+        let src = data.path.join("bars.ppm");
+        let graded_out = data.path.join("graded.ppm");
+        let lut_out = data.path.join("baked.cube");
+        let mut ppm = b"P6\n4 2\n255\n".to_vec();
+        for (r, g, b) in [
+            (255u8, 0u8, 0u8),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 255),
+            (0, 0, 0),
+            (10, 20, 30),
+            (200, 100, 50),
+            (250, 250, 250),
+        ] {
+            ppm.extend_from_slice(&[r, g, b]);
+        }
+        fs::write(&src, ppm).unwrap();
+
+        // Persist saved defaults in studio.json to verify live GUI selections override them.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"color_scopes":"{\"vectorscope_cells\":4,\"histogram_bins\":8}"}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:color_scopes").unwrap();
+        app.draw(&mut canvas);
+
+        assert_eq!(app.operation.action, "measure");
+        for action in ["op:action:measure", "op:action:grade", "op:action:export_lut"] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "missing action button {action}"
+            );
+        }
+
+        // Measure honors live GUI selections (scopes=vectorscope, vectorscope_cells=16)
+        // overriding saved vectorscope_cells=4 from studio.json, and renders a genuine scope PNG when output is set.
+        let scope_png = data.path.join("gui-vectorscope.png");
+        app.action("op:field:source").unwrap();
+        app.input(src.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(scope_png.to_str().unwrap());
+        app.action("op:choice:scopes:vectorscope").unwrap();
+        app.action("op:field:vectorscope_cells").unwrap();
+        app.input("16");
+        let measure_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(measure_payload["action"], "measure");
+        assert_eq!(measure_payload["scopes"], "vectorscope");
+        assert_eq!(measure_payload["vectorscope_cells"], 16);
+        assert_eq!(measure_payload["output"], scope_png.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let scope_bytes = fs::read(&scope_png).expect("GUI measure writes scope PNG");
+        assert!(scope_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (measure_lines, label) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("measure formats readable lines");
+        assert_eq!(label, "Scopes");
+        assert!(measure_lines[0].starts_with("Colour scopes"), "{measure_lines:?}");
+        assert!(
+            measure_lines
+                .iter()
+                .any(|l| l.starts_with("Scope image (512x512 PNG):")),
+            "GUI measure must report rendered scope image: {measure_lines:?}"
+        );
+        assert!(
+            measure_lines.iter().any(|l| l.contains("Vectorscope (16x16)")),
+            "live GUI vectorscope_cells=16 must override saved 4: {measure_lines:?}"
+        );
+        assert!(
+            measure_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "must never render raw JSON: {measure_lines:?}"
+        );
+
+        // Switching to grade strips measure-only fields (scopes, vectorscope_cells)
+        // from the payload and writes the real graded picture.
+        app.action("op:action:grade").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(graded_out.to_str().unwrap());
+        app.action("op:field:shadow_red").unwrap();
+        app.input("0.25");
+        let grade_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(grade_payload["action"], "grade");
+        assert!(grade_payload.get("scopes").is_none());
+        assert!(grade_payload.get("vectorscope_cells").is_none());
+        assert_eq!(grade_payload["shadow_red"], 0.25);
+        execute(&mut app, &mut canvas);
+        assert!(graded_out.is_file(), "graded output written to disk");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.operation.color_preview_rx.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            app.draw(&mut canvas);
+        }
+        let (image, scopes) = app.operation.color_frames.as_ref()
+            .unwrap_or_else(|| panic!("Preview failed: {}", app.operation.color_preview_error));
+        let delivered = fs::read(&graded_out).unwrap();
+        let pixels = delivered.strip_prefix(b"P6\n4 2\n255\n").unwrap();
+        for (preview, written) in image.rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+        assert!(image.rgba[16] > 0, "the black patch must show the red lift");
+        assert_eq!((scopes.width, scopes.height), (1024, 640));
+        app.action("op:color-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:color-close"));
+        app.action("op:color-close").unwrap();
+
+        let (grade_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("grade formats readable lines");
+        assert!(grade_lines[0].starts_with("Colour grading"), "{grade_lines:?}");
+        assert!(grade_lines[0].contains("(1 frame)"), "{grade_lines:?}");
+        assert!(grade_lines.iter().any(|l| l.starts_with("Output:")), "{grade_lines:?}");
+        assert!(
+            grade_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{grade_lines:?}"
+        );
+        // Multi-frame grade responses pluralize frames and include selected frame + timestamp.
+        let multi_grade_lines = format_color_scopes_lines(&serde_json::json!({
+            "action": "grade",
+            "width": 1280,
+            "height": 720,
+            "frames": 5,
+            "frame": 2,
+            "timestamp_ms": 80,
+            "workers": 4,
+            "lut_intensity": 1.0,
+        }));
+        assert!(
+            multi_grade_lines[0].contains("(5 frames, selected #2 @ 80 ms)"),
+            "{multi_grade_lines:?}"
+        );
+
+        // Switching to export_lut strips source/lut/scopes and bakes a real .cube table.
+        app.action("op:action:export_lut").unwrap();
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(lut_out.to_str().unwrap());
+        app.action("op:field:lut_edge").unwrap();
+        app.input("3");
+        let export_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(export_payload["action"], "export_lut");
+        assert!(export_payload.get("source").is_none());
+        assert!(export_payload.get("scopes").is_none());
+        assert_eq!(export_payload["lut_edge"], 3);
+        execute(&mut app, &mut canvas);
+        assert!(lut_out.is_file(), "exported .cube written to disk");
+
+        let (export_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("export_lut formats readable lines");
+        assert!(export_lines[0].starts_with("Cube LUT export"), "{export_lines:?}");
+        assert!(export_lines[0].contains("3x3x3 (27 samples)"), "{export_lines:?}");
+        assert!(
+            export_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{export_lines:?}"
+        );
+
+        // Error formatting renders wrapped human-readable error lines with zero raw JSON.
+        let (err_lines, _) = operation_result_lines(
+            "color_scopes",
+            None,
+            "Error: The request carries bogus, which the colour grading operation does not read.",
+        )
+        .expect("color_scopes error formats wrapped lines");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(
+            err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{err_lines:?}"
+        );
+    }
+
+    #[test]
+    fn color_scopes_execute_payload_parse_error_and_traversal_clear_stale_success() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("color-scopes-ui-stale-clear");
+        let src = data.path.join("bars.ppm");
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        fs::write(&src, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:color_scopes").unwrap();
+        app.draw(&mut canvas);
+
+        // 1. Run a valid measure first so last_response holds a real success receipt.
+        app.action("op:field:source").unwrap();
+        app.input(src.to_str().unwrap());
+        app.action("op:field:vectorscope_cells").unwrap();
+        app.input("16");
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_some());
+        app.operation.preview = Some(data.path.join("prior.mp4"));
+        let (ok_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("initial measure succeeds");
+        assert!(ok_lines[0].starts_with("Colour scopes"), "{ok_lines:?}");
+
+        // 2. Enter non-numeric "abc" into vectorscope_cells and click Run:
+        //    prior last_response and preview MUST be cleared before payload() returns early.
+        app.operation.fields.insert("vectorscope_cells".into(), String::new());
+        app.action("op:field:vectorscope_cells").unwrap();
+        app.input("abc");
+        app.action("op:execute").unwrap();
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.last_response.is_none(),
+            "last_response must clear on payload parse failure"
+        );
+        assert!(
+            app.operation.preview.is_none(),
+            "preview must clear on payload parse failure"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("vectorscope_cells"),
+            "expected parse error in result, got {:?}",
+            app.operation.result
+        );
+        let (err_lines, _) = operation_result_lines(
+            "color_scopes",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("parse error formats clean Error lines");
+        assert!(
+            err_lines[0].starts_with("Error:") && err_lines[0].contains("vectorscope_cells"),
+            "stale success text was not cleared: {err_lines:?}"
+        );
+        assert!(
+            err_lines.iter().all(|l| !l.starts_with("Colour scopes")),
+            "stale Colour scopes header remained visible: {err_lines:?}"
+        );
+
+        // 3. GUI export_lut also refuses parent-directory traversal paths before writing.
+        app.action("op:action:export_lut").unwrap();
+        for bad_out in ["../../evil.cube", "/tmp/foo/../../evil2.cube"] {
+            app.operation.output.clear();
+            app.action("op:field:output").unwrap();
+            app.input(bad_out);
+            execute(&mut app, &mut canvas);
+            assert!(app.operation.last_response.is_none());
+            assert!(
+                app.operation.result.starts_with("Error:")
+                    && app.operation.result.contains(".."),
+                "GUI must refuse {bad_out}: {}",
+                app.operation.result
+            );
+            assert!(!std::path::Path::new(bad_out).exists());
+        }
     }
 
     #[test]

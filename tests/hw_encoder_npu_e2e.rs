@@ -277,16 +277,7 @@ fn workload_scheduler_schedules_and_reports_status_over_the_cli() {
     // the product's own engines.
     let selected = out["selected"].as_str().expect("the selected engine");
     assert!(
-        [
-            "Hexagon NPU",
-            "DirectML",
-            "Vulkan",
-            "CPU",
-            "NPU",
-            "GPU",
-            "GPU compute"
-        ]
-        .contains(&selected),
+        ["NPU", "GPU", "GPU compute", "Vulkan", "CPU"].contains(&selected),
         "unknown selected engine {selected:?}"
     );
 
