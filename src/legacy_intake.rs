@@ -3874,7 +3874,9 @@ fn demux_mp4_file(path: &Path) -> R<Vec<FramePacket>> {
                 pts_ticks: has_timing.then_some(pts_ticks),
                 dts_ticks: has_timing.then_some(dts_ticks),
                 timescale: has_timing.then_some(t.timescale),
-                composition_offset: has_ctts.then_some(ctts_off),
+                composition_offset: has_ctts.then_some(
+                    ctts_off.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+                ),
             });
         }
         if is_audio {
