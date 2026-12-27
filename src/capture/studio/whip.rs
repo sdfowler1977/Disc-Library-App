@@ -1156,6 +1156,9 @@ pub(crate) struct RtcpFeedbackEvents {
     pub(crate) keyframe_requested: bool,
     pub(crate) remb_bps: Option<u64>,
     pub(crate) rr_fraction_lost: Option<u8>,
+    pub(crate) rr_jitter_ticks: Option<u32>,
+    pub(crate) rr_lsr: Option<u32>,
+    pub(crate) rr_dlsr: Option<u32>,
     pub(crate) twcc_received: u32,
     pub(crate) twcc_total: u32,
 }
@@ -1211,7 +1214,10 @@ pub(crate) fn parse_rtcp_compound(compound: &[u8]) -> RtcpFeedbackEvents {
 
         match pt {
             RTCP_PT_RR => {
-                // Header (8 bytes) + RC report blocks (24 bytes each).
+                // Header (8 bytes) + RC report blocks (24 bytes each):
+                // [8..12] SSRC_1 | [12] fraction_lost | [13..16] cum_lost
+                // [16..20] ext_high_seq | [20..24] interarrival_jitter
+                // [24..28] LSR | [28..32] DLSR
                 if rc_or_fmt >= 1 && pkt.len() >= 32 {
                     let frac = pkt[12];
                     events.rr_fraction_lost = Some(
@@ -1219,6 +1225,18 @@ pub(crate) fn parse_rtcp_compound(compound: &[u8]) -> RtcpFeedbackEvents {
                             .rr_fraction_lost
                             .map_or(frac, |prev| prev.max(frac)),
                     );
+                    let jitter = u32::from_be_bytes([pkt[20], pkt[21], pkt[22], pkt[23]]);
+                    events.rr_jitter_ticks = Some(
+                        events
+                            .rr_jitter_ticks
+                            .map_or(jitter, |prev| prev.max(jitter)),
+                    );
+                    let lsr = u32::from_be_bytes([pkt[24], pkt[25], pkt[26], pkt[27]]);
+                    let dlsr = u32::from_be_bytes([pkt[28], pkt[29], pkt[30], pkt[31]]);
+                    if lsr != 0 {
+                        events.rr_lsr = Some(lsr);
+                        events.rr_dlsr = Some(dlsr);
+                    }
                 }
             }
             RTCP_PT_RTPFB => {
@@ -1789,6 +1807,11 @@ pub struct WhipStreamSink {
     video_rtx_ring: VecDeque<(u16, Vec<u8>)>,
     congestion: WhipCongestionController,
     feedback: Arc<Mutex<WhipEncoderFeedback>>,
+    // Live measured wire telemetry (ICE/STUN + RTCP RR/TWCC + send pacing).
+    rtt_ms: f64,
+    jitter_ms: f64,
+    last_send_ms: Option<f64>,
+    dropped_packets: u64,
     // RFC 9725 teardown info (`DELETE <Location>` on `finish()`).
     delete_target: Option<(bool, String, u16, String)>,
     bearer_token: Option<String>,
@@ -2104,6 +2127,7 @@ impl WhipStreamSink {
         );
         let stun_deadline = Instant::now() + timeout.min(Duration::from_secs(6));
         let mut ice_connected = false;
+        let mut ice_rtt_ms = 0.0f64;
         let mut rx = [0u8; 2048];
         let mut last_send = Instant::now() - Duration::from_secs(1);
         while !ice_connected {
@@ -2122,6 +2146,7 @@ impl WhipStreamSink {
                 if is_stun_packet(pkt) {
                     let msg_type = u16::from_be_bytes([pkt[0], pkt[1]]);
                     if msg_type == STUN_BINDING_RESPONSE && &pkt[8..20] == tx_id.as_slice() {
+                        ice_rtt_ms = last_send.elapsed().as_secs_f64() * 1_000.0;
                         ice_connected = true;
                     } else if msg_type == STUN_BINDING_REQUEST {
                         let mut peer_tx = [0u8; 12];
@@ -2204,6 +2229,10 @@ impl WhipStreamSink {
             video_rtx_ring: VecDeque::with_capacity(512),
             congestion: WhipCongestionController::new(initial_video_bitrate_kbps),
             feedback,
+            rtt_ms: ice_rtt_ms,
+            jitter_ms: 0.0,
+            last_send_ms: None,
+            dropped_packets: 0,
             delete_target,
             bearer_token: token,
             negotiation,
@@ -2275,6 +2304,35 @@ impl WhipStreamSink {
         self.wire_bytes_sent
     }
 
+    /// Live measured WHIP/WebRTC wire telemetry for the stream health monitor.
+    pub fn telemetry_counters(
+        &self,
+        bitrate_kbps: f64,
+    ) -> crate::stream_health::ProtocolCounters {
+        let loss_pct = (f64::from(self.congestion.last_loss_ratio) * 100.0).clamp(0.0, 100.0);
+        let send_pressure = ((self.last_send_ms.unwrap_or(0.0) / 33.3) * 100.0).clamp(0.0, 100.0);
+        crate::stream_health::ProtocolCounters {
+            rtt_ms: if self.rtt_ms.is_finite() && self.rtt_ms >= 0.0 {
+                self.rtt_ms
+            } else {
+                0.0
+            },
+            jitter_ms: if self.jitter_ms.is_finite() && self.jitter_ms >= 0.0 {
+                self.jitter_ms
+            } else {
+                0.0
+            },
+            packet_loss_percent: loss_pct,
+            bitrate_kbps: if bitrate_kbps.is_finite() && bitrate_kbps >= 0.0 {
+                bitrate_kbps
+            } else {
+                0.0
+            },
+            dropped_frames: self.dropped_packets,
+            send_buffer_percent: send_pressure,
+        }
+    }
+
     /// Video codec actually negotiated with the WHIP server in the SDP answer.
     pub(crate) fn negotiated_video_codec(&self) -> LiveVideoCodec {
         self.video_codec.to_live_codec()
@@ -2290,9 +2348,17 @@ impl WhipStreamSink {
     fn send_video_rtp(&mut self, rtp: &[u8]) -> R<()> {
         let seq = u16::from_be_bytes([rtp[2], rtp[3]]);
         let protected = self.srtp_tx.protect_rtp(rtp)?;
-        self.socket
-            .send_to(&protected, self.remote)
-            .map_err(|e| format!("WHIP SRTP video send failed: {e}"))?;
+        let send_start = Instant::now();
+        if let Err(e) = self.socket.send_to(&protected, self.remote) {
+            self.dropped_packets = self.dropped_packets.saturating_add(1);
+            return Err(format!("WHIP SRTP video send failed: {e}"));
+        }
+        let send_ms = send_start.elapsed().as_secs_f64() * 1_000.0;
+        if let Some(prev) = self.last_send_ms {
+            let delta = (send_ms - prev).abs();
+            self.jitter_ms += (delta - self.jitter_ms) / 16.0;
+        }
+        self.last_send_ms = Some(send_ms);
         self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(protected.len() as u64);
         self.video_pkts_sent = self.video_pkts_sent.wrapping_add(1);
         self.video_octets_sent = self
@@ -2347,6 +2413,29 @@ impl WhipStreamSink {
                             }
                         }
                         let new_br = self.congestion.apply_feedback(&events);
+                        if let Some(jitter_ticks) = events.rr_jitter_ticks {
+                            // 90 kHz RTP video clock -> milliseconds.
+                            self.jitter_ms = f64::from(jitter_ticks) / 90.0;
+                        }
+                        if let (Some(lsr), Some(dlsr)) = (events.rr_lsr, events.rr_dlsr) {
+                            let now = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default();
+                            let ntp_sec = now.as_secs().wrapping_add(2_208_988_800) as u32;
+                            let ntp_frac =
+                                (((u64::from(now.subsec_nanos())) << 32) / 1_000_000_000) as u32;
+                            let now_compact = (ntp_sec << 16) | (ntp_frac >> 16);
+                            let rtt_compact = now_compact.wrapping_sub(lsr).wrapping_sub(dlsr);
+                            // Compact NTP units are 1/65536 s; ignore implausible wraparound (> 60 s).
+                            if rtt_compact < 60 * 65_536 {
+                                let rr_rtt_ms = (f64::from(rtt_compact) / 65_536.0) * 1_000.0;
+                                self.rtt_ms = if self.rtt_ms > 0.0 {
+                                    0.75 * self.rtt_ms + 0.25 * rr_rtt_ms
+                                } else {
+                                    rr_rtt_ms
+                                };
+                            }
+                        }
                         if let Ok(mut fb) = self.feedback.lock() {
                             if events.keyframe_requested {
                                 fb.keyframe_requested = true;

@@ -7045,27 +7045,35 @@ pub(crate) fn streaming_outputs_operation_with_studio(
         .and_then(Value::as_str);
 
     if action == Some("fanout") {
-        // 1. Snapshot selected targets + hydrated secrets under studio.lock.
+        // 1. Snapshot selected targets + hydrated secrets + stream_health monitors
+        //    under studio.lock.
         let plan = {
             let _lock = lock_studio_settings()?;
             let mut state = load_streaming_outputs_state_unlocked()?;
             let secrets = load_streaming_outputs_secrets()?;
             state.hydrate_secrets(&secrets);
-            crate::streaming_outputs::prepare_fanout(input, &state)?
+            let mut health = load_stream_health_state_unlocked()?;
+            apply_stream_health_settings(&mut health)?;
+            crate::streaming_outputs::prepare_fanout_with_health(input, &state, &health)?
         };
         // 2. Execute parallel network connects + parallel multicore encode/send
-        //    without holding studio.lock so concurrent adds/removes never stall.
+        //    with live transport telemetry -> ABR ladder -> live encoder bitrate
+        //    adaptation without holding studio.lock.
         let runtime =
             crate::streaming_backend::ProductStreamingRuntime::new(live_studio, plan.targets.len());
         let execution = crate::streaming_outputs::execute_fanout(&plan, &runtime)?;
-        // 3. Re-acquire studio.lock, reload latest studio.json, merge deltas,
-        //    and persist without clobbering concurrent mutations.
+        // 3. Re-acquire studio.lock, reload latest studio.json, merge streaming
+        //    outputs AND stream_health telemetry/ABR deltas atomically.
         let _lock = lock_studio_settings()?;
         let mut latest = load_streaming_outputs_state_unlocked()?;
         let secrets = load_streaming_outputs_secrets()?;
         latest.hydrate_secrets(&secrets);
+        let mut latest_health = load_stream_health_state_unlocked()?;
+        apply_stream_health_settings(&mut latest_health)?;
+        crate::streaming_outputs::merge_fanout_health(&mut latest_health, &execution);
         let response = crate::streaming_outputs::commit_fanout(&mut latest, &execution);
         persist_streaming_outputs_state_unlocked(&latest, false)?;
+        persist_stream_health_state_unlocked(&latest_health)?;
         return Ok(response);
     }
 
@@ -7189,9 +7197,17 @@ fn stream_health_operation(input: &Value) -> R<Value> {
     let _lock = lock_studio_settings()?;
     let mut state = load_stream_health_state_unlocked()?;
     apply_stream_health_settings(&mut state)?;
+    let action = input
+        .as_object()
+        .and_then(|o| o.get("action"))
+        .and_then(Value::as_str);
     let output = crate::stream_health::operation_with_state(input, &mut state)
         .map_err(|e| e.to_string())?;
-    persist_stream_health_state_unlocked(&output.state)?;
+    // Read-only queries (status, evaluate, window, protocol) never mutate
+    // persisted state.
+    if !matches!(action, Some("status" | "evaluate" | "window" | "protocol")) {
+        persist_stream_health_state_unlocked(&output.state)?;
+    }
     Ok(output.response)
 }
 
@@ -7271,6 +7287,37 @@ fn apply_stream_health_settings(state: &mut crate::stream_health::StreamHealthSt
     if let Some(capacity) = read("stream_health.ring_capacity")? {
         if capacity.is_finite() && capacity >= 0.0 {
             state.ring_capacity = capacity as usize;
+        }
+    }
+    if let Some(capacity) = read("stream_health.decision_capacity")? {
+        if capacity.is_finite() && capacity >= 0.0 {
+            state.decision_capacity = capacity as usize;
+        }
+    }
+    if let Some(step) = read("stream_health.rungs_per_step")? {
+        if !step.is_finite() || step < 1.0 {
+            return Err("stream_health.rungs_per_step must be at least 1".into());
+        }
+        state.rungs_per_step = step as u32;
+    }
+    let (rungs_value, _) = settings
+        .get_with_origin("stream_health.ladder_rungs")
+        .map_err(|e| e.to_string())?;
+    if let Some(text) = rungs_value.as_text() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            let parsed: R<Vec<u32>> = trimmed
+                .split([',', ';', ' '])
+                .filter(|part| !part.trim().is_empty())
+                .map(|part| {
+                    part.trim()
+                        .parse::<u32>()
+                        .map_err(|_| format!("stream_health.ladder_rungs carries invalid rung '{part}'"))
+                })
+                .collect();
+            let rungs = parsed?;
+            let ladder = crate::streaming_outputs::BitrateLadder::new(rungs)?;
+            state.default_rungs = ladder.rungs().to_vec();
         }
     }
     let thresholds = crate::stream_health::AbrThresholds::new(

@@ -1086,6 +1086,10 @@ pub struct RtmpConnection {
     stream_id: u32,
     headers: HashMap<u32, ChunkHeader>,
     wire_bytes_sent: u64,
+    packets_sent: u64,
+    rtt_ms: f64,
+    last_send_ms: Option<f64>,
+    jitter_ms: f64,
 }
 
 impl RtmpConnection {
@@ -1134,10 +1138,12 @@ impl RtmpConnection {
         };
 
         let random = handshake_random();
+        let hs_start = Instant::now();
         transport
             .write_all(&rtmp_c0c1(0, &random))
             .map_err(|e| format!("The RTMP handshake failed: {e}"))?;
         let s0s1s2 = read_n(&mut transport, 1 + 1_536 + 1_536)?;
+        let handshake_rtt_ms = hs_start.elapsed().as_secs_f64() * 1_000.0;
         if s0s1s2[0] != 3 {
             return Err(format!("The server answered RTMP version {}", s0s1s2[0]));
         }
@@ -1152,6 +1158,10 @@ impl RtmpConnection {
             stream_id: 1,
             headers: HashMap::new(),
             wire_bytes_sent: 0,
+            packets_sent: 0,
+            rtt_ms: handshake_rtt_ms,
+            last_send_ms: None,
+            jitter_ms: 0.0,
         };
         // RTMP spec §5.4.1: SetChunkSize payload is 4-byte BIG-ENDIAN unsigned integer (MSB=0).
         connection.send_message(
@@ -1182,10 +1192,19 @@ impl RtmpConnection {
             self.out_chunk_size,
             payload,
         )?;
+        let write_start = Instant::now();
         self.stream
             .write_all(&chunked)
             .map_err(|e| format!("The RTMP connection broke: {e}"))?;
         let _ = self.stream.flush();
+        let write_ms = write_start.elapsed().as_secs_f64() * 1_000.0;
+        if let Some(prev) = self.last_send_ms {
+            let delta = (write_ms - prev).abs();
+            self.jitter_ms += (delta - self.jitter_ms) / 16.0;
+        }
+        self.last_send_ms = Some(write_ms);
+        self.rtt_ms = 0.875 * self.rtt_ms + 0.125 * write_ms.max(self.rtt_ms * 0.25);
+        self.packets_sent = self.packets_sent.saturating_add(1);
         self.wire_bytes_sent = self.wire_bytes_sent.saturating_add(chunked.len() as u64);
         Ok(())
     }
@@ -1193,6 +1212,22 @@ impl RtmpConnection {
     /// Cumulative RTMP chunk wire bytes written on this connection.
     pub fn wire_bytes_sent(&self) -> u64 {
         self.wire_bytes_sent
+    }
+
+    pub fn rtt_ms(&self) -> f64 {
+        self.rtt_ms
+    }
+
+    pub fn jitter_ms(&self) -> f64 {
+        self.jitter_ms
+    }
+
+    pub fn last_send_ms(&self) -> f64 {
+        self.last_send_ms.unwrap_or(0.0)
+    }
+
+    pub fn packets_sent(&self) -> u64 {
+        self.packets_sent
     }
 
     /// Send one AMF0 command on stream 0 and wait for the server's `_result` /
@@ -1526,6 +1561,46 @@ impl RtmpStreamSink {
                 .as_ref()
                 .map_or(0, RtmpConnection::wire_bytes_sent),
         )
+    }
+
+    /// Live measured RTMP/RTMPS wire telemetry for the stream health monitor.
+    pub fn telemetry_counters(
+        &self,
+        bitrate_kbps: f64,
+        frame_budget_ms: f64,
+    ) -> crate::stream_health::ProtocolCounters {
+        let budget = frame_budget_ms.max(1.0);
+        if let Some(conn) = &self.connection {
+            let sent = conn.packets_sent();
+            let total = sent.saturating_add(self.dropped_packets);
+            let loss_pct = if total == 0 {
+                0.0
+            } else {
+                ((self.dropped_packets as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            };
+            let send_buf_pct = ((conn.last_send_ms() / budget) * 100.0).clamp(0.0, 100.0);
+            crate::stream_health::ProtocolCounters {
+                rtt_ms: conn.rtt_ms().max(0.0),
+                jitter_ms: conn.jitter_ms().max(0.0),
+                packet_loss_percent: loss_pct,
+                bitrate_kbps: if bitrate_kbps.is_finite() && bitrate_kbps >= 0.0 {
+                    bitrate_kbps
+                } else {
+                    0.0
+                },
+                dropped_frames: self.dropped_packets,
+                send_buffer_percent: send_buf_pct,
+            }
+        } else {
+            crate::stream_health::ProtocolCounters {
+                rtt_ms: 0.0,
+                jitter_ms: 0.0,
+                packet_loss_percent: if self.dropped_packets > 0 { 100.0 } else { 0.0 },
+                bitrate_kbps: 0.0,
+                dropped_frames: self.dropped_packets,
+                send_buffer_percent: 100.0,
+            }
+        }
     }
 
     fn handle_send_error(&mut self, reason: String) -> String {
@@ -2158,6 +2233,38 @@ impl SrtStreamSink {
 
     /// Cumulative SRT datagram wire bytes written by this sink.
     pub fn wire_bytes_sent(&self) -> u64 { self.wire_bytes_sent }
+
+    /// Live measured SRT wire telemetry for the stream health monitor.
+    pub fn telemetry_counters(
+        &self,
+        bitrate_kbps: f64,
+    ) -> crate::stream_health::ProtocolCounters {
+        if let Some(link) = &self.link {
+            let (rtt_ms, jitter_ms, packet_loss_percent, send_buffer_percent) =
+                link.wire_telemetry();
+            crate::stream_health::ProtocolCounters {
+                rtt_ms,
+                jitter_ms,
+                packet_loss_percent,
+                bitrate_kbps: if bitrate_kbps.is_finite() && bitrate_kbps >= 0.0 {
+                    bitrate_kbps
+                } else {
+                    0.0
+                },
+                dropped_frames: self.dropped_packets,
+                send_buffer_percent,
+            }
+        } else {
+            crate::stream_health::ProtocolCounters {
+                rtt_ms: 0.0,
+                jitter_ms: 0.0,
+                packet_loss_percent: if self.dropped_packets > 0 { 100.0 } else { 0.0 },
+                bitrate_kbps: 0.0,
+                dropped_frames: self.dropped_packets,
+                send_buffer_percent: 100.0,
+            }
+        }
+    }
 
     fn poll_reconnect(&mut self) -> R<()> {
         use crate::streaming_outputs::ReconnectPoll;

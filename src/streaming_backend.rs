@@ -415,6 +415,18 @@ impl ProductTransport {
         }
     }
 
+    fn telemetry_counters(
+        &self,
+        bitrate_kbps: f64,
+        frame_budget_ms: f64,
+    ) -> disc_library::stream_health::ProtocolCounters {
+        match self {
+            Self::Rtmp(rtmp) => rtmp.telemetry_counters(bitrate_kbps, frame_budget_ms),
+            Self::Srt { sink, .. } => sink.telemetry_counters(bitrate_kbps),
+            Self::Whip(whip) => whip.telemetry_counters(bitrate_kbps),
+        }
+    }
+
     fn finish(&mut self) {
         match self {
             Self::Rtmp(rtmp) => {
@@ -440,6 +452,10 @@ enum HwEncoderMsg {
         pts_ms: u64,
         force_key: bool,
         reply: std::sync::mpsc::SyncSender<R<Vec<EncodedVideoFrame>>>,
+    },
+    SetBitrate {
+        bitrate_kbps: u32,
+        reply: std::sync::mpsc::SyncSender<bool>,
     },
     Flush {
         reply: std::sync::mpsc::SyncSender<Vec<EncodedVideoFrame>>,
@@ -555,6 +571,12 @@ impl SendLiveEncoder {
                                         force_key,
                                     );
                                     let _ = reply.send(res);
+                                }
+                                HwEncoderMsg::SetBitrate {
+                                    bitrate_kbps,
+                                    reply,
+                                } => {
+                                    let _ = reply.send(hw.set_hardware_bitrate_kbps(bitrate_kbps));
                                 }
                                 HwEncoderMsg::Flush { reply } => {
                                     let _ = reply.send(hw.flush_frames());
@@ -699,6 +721,45 @@ impl SendLiveEncoder {
         sw.mv_track_threads = cpu_mv_threads.max(1);
         *self = Self::Software(Box::new(sw));
     }
+
+    fn set_bitrate_kbps(
+        &mut self,
+        bitrate_kbps: u32,
+        width: usize,
+        height: usize,
+        fps: u32,
+        gop: u32,
+        cpu_mv_threads: usize,
+    ) -> R<()> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        match self {
+            Self::Software(_) => {
+                self.fallback_to_software_h264(
+                    width,
+                    height,
+                    fps,
+                    safe_bitrate,
+                    gop,
+                    cpu_mv_threads,
+                );
+                Ok(())
+            }
+            Self::Hardware { tx, .. } => {
+                let sender = tx
+                    .as_ref()
+                    .ok_or_else(|| "hardware live encoder worker stopped".to_string())?;
+                let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+                sender
+                    .send(HwEncoderMsg::SetBitrate {
+                        bitrate_kbps: safe_bitrate,
+                        reply: reply_tx,
+                    })
+                    .map_err(|_| "hardware live encoder channel closed".to_string())?;
+                let _ = reply_rx.recv();
+                Ok(())
+            }
+        }
+    }
 }
 
 impl Drop for SendLiveEncoder {
@@ -728,6 +789,8 @@ struct ProductDestinationSink {
     audio_source: String,
     cached_config_record: Option<Vec<u8>>,
     config_sent: bool,
+    force_next_keyframe: bool,
+    frames_submitted: u64,
     last_pts_ms: u64,
     last_wire_bytes: usize,
 }
@@ -899,6 +962,8 @@ impl ProductDestinationSink {
             audio_source: initial_audio_source,
             cached_config_record: None,
             config_sent: false,
+            force_next_keyframe: false,
+            frames_submitted: 0,
             last_pts_ms: 0,
             last_wire_bytes: 0,
         })
@@ -1155,7 +1220,8 @@ impl FrameSink for ProductDestinationSink {
 
         let pts_ms = frame.sequence.saturating_mul(1_000) / u64::from(self.fps.max(1));
         self.last_pts_ms = pts_ms;
-        let force_key = frame.sequence == 0;
+        let force_key = frame.sequence == 0 || self.force_next_keyframe;
+        self.force_next_keyframe = false;
         let active_codec = self.encoder.codec();
         let encoded_frames = match self.encoder.encode_i420(
             &self.topo,
@@ -1256,8 +1322,12 @@ impl FrameSink for ProductDestinationSink {
             }
         }
 
+        if let ProductTransport::Whip(whip) = &mut self.transport {
+            whip.poll_rtcp_feedback();
+        }
         let after_wire = self.transport.wire_bytes_total();
         self.last_wire_bytes = after_wire.saturating_sub(before_wire) as usize;
+        self.frames_submitted = self.frames_submitted.saturating_add(1);
         Ok(())
     }
 
@@ -1281,6 +1351,44 @@ impl FrameSink for ProductDestinationSink {
             audio_tracks_configured: self.audio_tracks,
             audio_tracks_transmitted: self.transport.audio_tracks_transmitted(self.audio_tracks),
         })
+    }
+
+    fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
+        let fps = f64::from(self.fps.max(1));
+        let frame_budget_ms = 1_000.0 / fps;
+        let delivered_kbps = if self.frames_submitted > 0 {
+            let total_wire = self.transport.wire_bytes_total() as f64;
+            let media_secs = self.frames_submitted as f64 / fps;
+            (total_wire * 8.0) / (media_secs * 1_000.0)
+        } else {
+            0.0
+        };
+        Some(
+            self.transport
+                .telemetry_counters(delivered_kbps, frame_budget_ms),
+        )
+    }
+
+    fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> Result<(), String> {
+        let safe_bitrate = bitrate_kbps.max(1);
+        if safe_bitrate == self.bitrate_kbps {
+            return Ok(());
+        }
+        self.encoder.set_bitrate_kbps(
+            safe_bitrate,
+            self.target_width as usize,
+            self.target_height as usize,
+            self.fps,
+            self.gop,
+            self.cpu_mv_threads,
+        )?;
+        self.bitrate_kbps = safe_bitrate;
+        self.force_next_keyframe = true;
+        if !self.encoder.is_hardware() {
+            self.config_sent = false;
+            self.cached_config_record = None;
+        }
+        Ok(())
     }
 }
 

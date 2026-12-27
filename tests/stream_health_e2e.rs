@@ -1,21 +1,25 @@
-//! End-to-end coverage of live network stream health: the telemetry ring
-//! that retains round-trip time, jitter, packet loss, delivered bitrate and
-//! dropped-frame readings per destination; the SRT, RTMP, RTMPS and WHIP
-//! health readings each transport produces; the adaptive bitrate ladder that
-//! steps the rate down on a breached level and up only after a clean run;
-//! and the four surfaces an operator reaches - the command line, the served
-//! MCP/RPC tool, the settings registry and the operations panel.
-//!
-//! Every reading is supplied by the test, so the whole suite is
-//! reproducible: nothing here waits on a clock or a network.
+//! End-to-end coverage of live network stream health: real loopback SRT and
+//! WHIP transport telemetry and live adaptive bitrate adaptation through the
+//! streaming outputs pipeline; the telemetry ring and configurable decision
+//! history retention (with YOLO uncapped); the SRT, RTMP, RTMPS and WHIP
+//! health readings each transport produces; truthful handling of missing
+//! telemetry and physical percentage bounds; secret-free URL redaction across
+//! path, userinfo, and query forms; side-effect-free window evaluation; and
+//! the four operator surfaces (CLI, `--serve` MCP/RPC with scoped failure
+//! isolation, settings registry, and operations panel declaration).
+
+#[path = "support/whip_loopback.rs"]
+mod whip_loopback;
 
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 struct Scratch(PathBuf);
 
@@ -462,10 +466,10 @@ fn each_transport_reports_the_health_its_own_recovery_covers() {
         }
     }
 
-    // A clean leg reports healthy.
+    // A clean leg with all required protocol readings reports healthy.
     sample(&data, "rtmp-leg", json!({"rtt_ms": 20.0, "jitter_ms": 5.0,
-                                     "packet_loss_percent": 0.0, "dropped_frames": 0,
-                                     "send_buffer_percent": 10.0}));
+                                     "packet_loss_percent": 0.0, "bitrate_kbps": 3000.0,
+                                     "dropped_frames": 0, "send_buffer_percent": 10.0}));
     let clean = status(&data, "rtmp-leg");
     assert_eq!(clean["destinations"][0]["healthy"], true);
 }
@@ -531,30 +535,60 @@ fn the_operation_refuses_a_field_and_an_action_it_does_not_declare() {
 fn a_stream_key_never_reaches_a_report_or_the_record() {
     let scratch = Scratch::new("secret");
     let data = scratch.data();
-    watch(
+    let watch_rtmp = watch(
         &data,
         "primary",
         "rtmp",
-        "rtmp://ingest.example/live/live_key_abc123secret",
+        "rtmp://user:rawpass99@ingest.example/live/live_key_abc123secret?stream_key=q_secret_sk_42",
+        None,
+    );
+    let watch_whip = watch(
+        &data,
+        "whip-q",
+        "whip",
+        "https://ingest.example/whip?access_token=tok_secret_888&auth_token=at_secret_777&mode=live",
+        None,
+    );
+    let watch_srt = watch(
+        &data,
+        "srt-q",
+        "srt",
+        "srt://ingest.example:9000?passphrase=srt_pass_555&latency=120&pbkeylen=16",
         None,
     );
     sample(&data, "primary", json!({"rtt_ms": 30.0}));
 
     let record = status(&data, "primary");
-    let printed = record.to_string();
-    assert!(
-        !printed.contains("abc123secret"),
-        "the stream key reached a report: {printed}"
-    );
-    assert!(
-        printed.contains("ingest.example"),
-        "the host is still reported: {printed}"
-    );
-
+    let all_status = cli_ok(&data, json!({"action": "status"}));
     let document = fs::read_to_string(data.join("studio.json")).expect("the record is written");
+    let combined = format!(
+        "{} | {} | {} | {} | {} | {}",
+        watch_rtmp, watch_whip, watch_srt, record, all_status, document
+    );
+    for secret in [
+        "abc123secret",
+        "rawpass99",
+        "q_secret_sk_42",
+        "tok_secret_888",
+        "at_secret_777",
+        "srt_pass_555",
+    ] {
+        assert!(
+            !combined.contains(secret),
+            "secret '{secret}' leaked into response or persisted record: {combined}"
+        );
+    }
     assert!(
-        !document.contains("abc123secret"),
-        "the stream key reached the persisted record: {document}"
+        record.to_string().contains("ingest.example"),
+        "the host is still reported: {record}"
+    );
+    // Non-secret transport query parameters survive redaction.
+    assert!(
+        watch_srt["url"].as_str().unwrap().contains("latency=120")
+            && watch_srt["url"].as_str().unwrap().contains("pbkeylen=16")
+            && watch_srt["url"].as_str().unwrap().contains("passphrase=[redacted]"),
+        "SRT URL redaction must keep non-secret params and redact passphrase: {}",
+        watch_srt["url"]
     );
 
     // An error message carries no key either.
@@ -795,25 +829,42 @@ fn the_served_tool_carries_a_closed_schema_and_answers_a_live_status() {
             "the served schema declares {expected}: {actions:?}"
         );
     }
-    // Every level the ladder moves against is a number the tool declares,
-    // and none of them carries a maximum the program invented.
+    // Unbounded levels carry no invented maximum; percentage levels enforce
+    // the physical [0, 100] range.
     for level in [
         "rtt_step_down_ms",
         "rtt_step_up_ms",
         "jitter_step_down_ms",
         "jitter_step_up_ms",
-        "packet_loss_step_down_percent",
-        "packet_loss_step_up_percent",
         "dropped_frames_step_down",
         "dropped_frames_step_up",
+        "stable_samples_before_step_up",
+        "rungs_per_step",
+        "ring_capacity",
+        "decision_capacity",
+    ] {
+        let prop = &schema["properties"][level];
+        assert!(prop.is_object(), "the served schema must declare {level}");
+        assert!(
+            prop.get("maximum").is_none(),
+            "the served schema puts no artificial ceiling on {level}"
+        );
+    }
+    for pct in [
+        "packet_loss_percent",
+        "send_buffer_percent",
+        "packet_loss_step_down_percent",
+        "packet_loss_step_up_percent",
         "send_buffer_step_down_percent",
         "send_buffer_step_up_percent",
-        "stable_samples_before_step_up",
     ] {
-        let declared = schema["properties"][level.clone()]
-            .get("maximum")
-            .is_none();
-        assert!(declared, "the served schema puts no ceiling on {level}");
+        let prop = &schema["properties"][pct];
+        assert!(prop.is_object(), "the served schema must declare {pct}");
+        assert_eq!(
+            prop.get("maximum"),
+            Some(&json!(100)),
+            "percentage field {pct} must enforce physical 100% bound"
+        );
     }
 
     // The tool answers a live status over the wire.
@@ -843,5 +894,569 @@ fn the_served_tool_carries_a_closed_schema_and_answers_a_live_status() {
     assert!(
         !printed.contains("live_key_abc123secret"),
         "the served reply carries no stream key: {printed}"
+    );
+
+    // Scoped failure isolation on the same live server: a malformed call
+    // returns isError=true locally without affecting subsequent valid
+    // stream_health calls or unrelated operations.
+    let malformed = post(
+        server.port,
+        &server.key,
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "stream_health", "arguments": {"action": "sample", "destination": "primary", "packet_loss_percent": 150.0}}
+        }),
+    );
+    assert_eq!(
+        malformed["result"]["isError"], json!(true),
+        "impossible percentage must be refused locally on the served RPC: {malformed}"
+    );
+
+    let after_err = post(
+        server.port,
+        &server.key,
+        json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "stream_health", "arguments": {"action": "status", "destination": "primary"}}
+        }),
+    );
+    assert_eq!(
+        after_err["result"]["isError"], json!(false),
+        "stream_health must stay healthy after a scoped failure: {after_err}"
+    );
+
+    let unrelated = post(
+        server.port,
+        &server.key,
+        json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "streaming_outputs", "arguments": {"action": "list"}}
+        }),
+    );
+    assert_eq!(
+        unrelated["result"]["isError"], json!(false),
+        "unrelated operations must remain unaffected after a scoped stream_health failure: {unrelated}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Audit regression coverage: missing telemetry, evaluate purity,
+// rungs_per_step, decision history retention + YOLO, percentage bounds,
+// and real loopback live streaming telemetry + live ABR bitrate adaptation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn missing_telemetry_is_never_fabricated_as_zero_and_cannot_step_up_or_report_healthy() {
+    let scratch = Scratch::new("missing-telemetry");
+    let data = scratch.data();
+    watch(&data, "primary", "srt", "srt://ingest.example:9000", None);
+
+    // Completely empty sample (no measured metrics) is refused.
+    let empty_err = cli_err(&data, json!({"action": "sample", "destination": "primary"}));
+    assert!(
+        empty_err.contains("at least one measured metric"),
+        "empty sample must be refused: {empty_err}"
+    );
+
+    // Step down with a complete measured bad sample.
+    let bad = sample(
+        &data,
+        "primary",
+        json!({
+            "rtt_ms": 300.0,
+            "jitter_ms": 10.0,
+            "packet_loss_percent": 0.0,
+            "bitrate_kbps": 3000.0,
+            "dropped_frames": 0,
+            "send_buffer_percent": 10.0
+        }),
+    );
+    assert_eq!(bad["decision"]["action"], "stepped_down");
+    assert_eq!(bad["kbps"], 3000);
+
+    // Send 8 partial samples with ONLY rtt_ms=10.0 (omitting jitter, loss, dropped, buffer).
+    // Missing metrics must remain null (never fabricated as 0), must NOT step up,
+    // and status must NOT report healthy: true.
+    for _ in 0..8 {
+        let partial = sample(&data, "primary", json!({"rtt_ms": 10.0}));
+        assert_eq!(partial["sample"]["jitter_ms"], Value::Null);
+        assert_eq!(partial["sample"]["packet_loss_percent"], Value::Null);
+        assert_eq!(partial["sample"]["dropped_frames"], Value::Null);
+        assert_eq!(partial["sample"]["send_buffer_percent"], Value::Null);
+        assert_eq!(partial["decision"]["action"], "unchanged");
+        assert_eq!(partial["kbps"], 3000);
+    }
+
+    let st = status(&data, "primary");
+    assert_eq!(st["destinations"][0]["kbps"], 3000, "partial samples must never step up");
+    assert_eq!(
+        st["destinations"][0]["healthy"], false,
+        "unmeasured SRT metrics must never report healthy: {st}"
+    );
+}
+
+#[test]
+fn evaluate_is_side_effect_free_and_repeatable() {
+    let scratch = Scratch::new("evaluate-pure");
+    let data = scratch.data();
+    watch(&data, "primary", "rtmp", "rtmp://ingest.example/live", None);
+    sample(
+        &data,
+        "primary",
+        json!({
+            "rtt_ms": 400.0,
+            "jitter_ms": 10.0,
+            "packet_loss_percent": 0.0,
+            "bitrate_kbps": 3000.0,
+            "dropped_frames": 0,
+            "send_buffer_percent": 10.0
+        }),
+    );
+    let before = status(&data, "primary");
+    let studio_before = fs::read_to_string(data.join("studio.json")).expect("studio.json");
+
+    let eval1 = cli_ok(&data, json!({"action": "evaluate", "destination": "primary", "window": 0}));
+    let eval2 = cli_ok(&data, json!({"action": "evaluate", "destination": "primary", "window": 0}));
+    let eval3 = cli_ok(&data, json!({"action": "evaluate", "destination": "primary", "window": 0}));
+    assert_eq!(eval1, eval2);
+    assert_eq!(eval2, eval3);
+
+    let after = status(&data, "primary");
+    let studio_after = fs::read_to_string(data.join("studio.json")).expect("studio.json");
+    assert_eq!(before, after, "evaluate must not mutate live monitor state");
+    assert_eq!(studio_before, studio_after, "evaluate must not alter persisted state");
+}
+
+#[test]
+fn rungs_per_step_moves_multiple_rungs_and_flat_thresholds_and_dzv3_match() {
+    let scratch = Scratch::new("rungs-per-step");
+    let data = scratch.data();
+    watch(&data, "primary", "srt", "srt://ingest.example:9000", None);
+
+    // Zero rungs_per_step is refused.
+    let zero_err = cli_err(
+        &data,
+        json!({"action": "ladder", "destination": "primary", "rungs_per_step": 0}),
+    );
+    assert!(zero_err.contains("rungs_per_step"), "{zero_err}");
+
+    // Set rungs_per_step=2 without needing to re-send rungs.
+    let lad = cli_ok(
+        &data,
+        json!({"action": "ladder", "destination": "primary", "rungs_per_step": 2}),
+    );
+    assert_eq!(lad["rungs_per_step"], 2);
+    assert_eq!(lad["kbps"], 6000);
+
+    // Flat threshold fields on the thresholds action update levels directly.
+    let thr = cli_ok(
+        &data,
+        json!({
+            "action": "thresholds",
+            "destination": "primary",
+            "rtt_step_down_ms": 100.0,
+            "rtt_step_up_ms": 50.0,
+            "jitter_step_down_ms": 0.0,
+            "jitter_step_up_ms": 0.0,
+            "packet_loss_step_down_percent": 0.0,
+            "packet_loss_step_up_percent": 0.0,
+            "dropped_frames_step_down": 0,
+            "dropped_frames_step_up": 0,
+            "send_buffer_step_down_percent": 0.0,
+            "send_buffer_step_up_percent": 0.0,
+            "stable_samples_before_step_up": 2
+        }),
+    );
+    assert_eq!(thr["thresholds"]["rtt_step_down_ms"], 100.0);
+    assert_eq!(thr["thresholds"]["stable_samples_before_step_up"], 2);
+
+    // One breached sample jumps 2 rungs down: index 4 (6000) -> index 2 (1500).
+    let down = sample(&data, "primary", json!({"rtt_ms": 150.0}));
+    assert_eq!(down["decision"]["action"], "stepped_down");
+    assert_eq!(down["decision"]["rung_before"], 4);
+    assert_eq!(down["decision"]["rung_after"], 2);
+    assert_eq!(down["kbps"], 1500);
+
+    // Two clean samples jump 2 rungs back up: index 2 (1500) -> index 4 (6000).
+    assert_eq!(sample(&data, "primary", json!({"rtt_ms": 20.0}))["decision"]["action"], "unchanged");
+    let up = sample(&data, "primary", json!({"rtt_ms": 20.0}));
+    assert_eq!(up["decision"]["action"], "stepped_up");
+    assert_eq!(up["decision"]["rung_before"], 2);
+    assert_eq!(up["decision"]["rung_after"], 4);
+    assert_eq!(up["kbps"], 6000);
+
+    // Verify operations .dzv3 exposes rungs_per_step & decision_capacity with valid digest.
+    let raw = include_str!("../design/widgets/widget.disc-library.operations.dzv3");
+    let mut doc: Value = serde_json::from_str(raw).expect("operations.dzv3 parses");
+    let fields: Vec<String> = doc["controls"]["stream_health"]["fields"]
+        .as_array()
+        .expect("stream_health fields")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    assert!(fields.iter().any(|f| f == "rungs_per_step:uint"), "dzv3 must expose rungs_per_step");
+    assert!(fields.iter().any(|f| f == "decision_capacity:uint"), "dzv3 must expose decision_capacity");
+
+    use sha2::{Digest, Sha256};
+    let declared = doc["content_digest"].as_str().expect("content_digest").to_owned();
+    doc.as_object_mut().unwrap().remove("content_digest");
+    let canonical = serde_json::to_string(&doc).unwrap();
+    let computed = format!(
+        "sha256:{}",
+        Sha256::digest(canonical.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(declared, computed, "operations.dzv3 content_digest must stay valid");
+}
+
+#[test]
+fn decision_history_is_bounded_by_configurable_retention_and_uncapped_in_yolo() {
+    let scratch = Scratch::new("decision-retention");
+    let data = scratch.data();
+
+    cli_ok(
+        &data,
+        json!({
+            "action": "watch",
+            "destination": "bounded",
+            "protocol": "srt",
+            "url": "srt://ingest.example:9000",
+            "ring_capacity": 4,
+            "decision_capacity": 3
+        }),
+    );
+    for seq in 1..=10_u64 {
+        sample(
+            &data,
+            "bounded",
+            json!({
+                "rtt_ms": 20.0 + seq as f64,
+                "jitter_ms": 2.0,
+                "packet_loss_percent": 0.0,
+                "bitrate_kbps": 3000.0,
+                "dropped_frames": 0,
+                "send_buffer_percent": 10.0,
+                "recorded_at_ms": seq
+            }),
+        );
+    }
+    let st = status(&data, "bounded");
+    assert_eq!(st["destinations"][0]["decision_capacity"], 3);
+    assert_eq!(st["destinations"][0]["decisions_held"], 3);
+    assert_eq!(st["destinations"][0]["decisions_recorded"], 10);
+    assert_eq!(st["destinations"][0]["decisions_uncapped"], false);
+
+    // Persisted studio.json holds only the bounded 3 decisions for "bounded".
+    let studio: Value =
+        serde_json::from_str(&fs::read_to_string(data.join("studio.json")).unwrap()).unwrap();
+    let sh_state: Value =
+        serde_json::from_str(studio["overrides"]["stream_health"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sh_state["destinations"]["bounded"]["decisions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    // YOLO keeps both sample ring AND decision history uncapped.
+    let yolo_watch = cli_ok(
+        &data,
+        json!({
+            "action": "watch",
+            "destination": "yolo-leg",
+            "protocol": "whip",
+            "url": "https://ingest.example/whip",
+            "yolo": true
+        }),
+    );
+    assert_eq!(yolo_watch["ring_capacity"], 0);
+    assert_eq!(yolo_watch["decision_capacity"], 0);
+    assert_eq!(yolo_watch["decisions_uncapped"], true);
+    for seq in 1..=10_u64 {
+        sample(
+            &data,
+            "yolo-leg",
+            json!({
+                "rtt_ms": 15.0,
+                "jitter_ms": 1.0,
+                "packet_loss_percent": 0.0,
+                "bitrate_kbps": 3000.0,
+                "dropped_frames": 0,
+                "send_buffer_percent": 5.0,
+                "recorded_at_ms": seq
+            }),
+        );
+    }
+    let yst = status(&data, "yolo-leg");
+    assert_eq!(yst["destinations"][0]["uncapped"], true);
+    assert_eq!(yst["destinations"][0]["decisions_uncapped"], true);
+    assert_eq!(yst["destinations"][0]["samples"], 10);
+    assert_eq!(yst["destinations"][0]["decisions_held"], 10);
+    assert_eq!(yst["destinations"][0]["decisions_recorded"], 10);
+}
+
+#[test]
+fn percentage_fields_reject_values_above_100() {
+    let scratch = Scratch::new("pct-bounds");
+    let data = scratch.data();
+    watch(&data, "primary", "srt", "srt://ingest.example:9000", None);
+
+    let err1 = cli_err(
+        &data,
+        json!({"action": "sample", "destination": "primary", "packet_loss_percent": 100.1}),
+    );
+    assert!(err1.contains("0 and 100"), "{err1}");
+
+    let err2 = cli_err(
+        &data,
+        json!({"action": "sample", "destination": "primary", "send_buffer_percent": 150.0}),
+    );
+    assert!(err2.contains("0 and 100"), "{err2}");
+
+    let err3 = cli_err(
+        &data,
+        json!({
+            "action": "thresholds",
+            "destination": "primary",
+            "packet_loss_step_down_percent": 120.0
+        }),
+    );
+    assert!(err3.contains("0 and 100"), "{err3}");
+
+    let err4 = cli_err(
+        &data,
+        json!({
+            "action": "thresholds",
+            "destination": "primary",
+            "send_buffer_step_down_percent": 101.0
+        }),
+    );
+    assert!(err4.contains("0 and 100"), "{err4}");
+}
+
+fn spawn_srt_listener(data: &Path, passphrase: &str, packet_count: usize) -> (u16, Child) {
+    let sock = UdpSocket::bind("127.0.0.1:0").expect("reserve UDP port");
+    let port = sock.local_addr().unwrap().port();
+    drop(sock);
+    let req = json!({
+        "action": "live-receive",
+        "role": "listener",
+        "bind": format!("127.0.0.1:{port}"),
+        "passphrase": passphrase,
+        "count": packet_count,
+        "timeout_ms": 120000
+    });
+    let child = command(data)
+        .args(["--transport-srt", &req.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn disc-library --transport-srt listener");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+        assert!(
+            Instant::now() < deadline,
+            "SRT listener did not bind UDP port {port}"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    (port, child)
+}
+
+#[test]
+fn live_stream_fanout_collects_real_transport_telemetry_and_adapts_live_bitrate() {
+    let scratch = Scratch::new("live-abr-loopback");
+    let data = scratch.data();
+    let srt_passphrase = "srt_live_abr_secret_987654";
+    let whip_bearer = "whip_live_abr_secret_123456";
+
+    // Start real loopback SRT (UDP) and WHIP (HTTP SDP + ICE/STUN + DTLS + SRTP) listeners.
+    // Video-only (audio_tracks=0): Frame 0 emits Config + IDR (2 packets); after live ABR
+    // step-downs on Frames 0 and 1, the software encoder reconfigures and emits fresh
+    // Config + IDR on Frames 1 and 2 (2 + 2 + 2 = 6 packets total).
+    let (srt_port, srt_child) = spawn_srt_listener(&data, srt_passphrase, 6);
+    let (whip_port, whip_server) = whip_loopback::spawn_loopback_whip_server(3);
+
+    // 1. Configure live SRT and WHIP destinations in streaming_outputs.
+    let add_srt = command(&data)
+        .args([
+            "--streaming-outputs",
+            &json!({
+                "action": "add",
+                "id": "srt-live",
+                "name": "srt-live",
+                "url": format!("srt://127.0.0.1:{srt_port}"),
+                "stream_key": srt_passphrase,
+                "width": 160,
+                "height": 120,
+                "bitrate_kbps": 6000,
+                "frame_rate": 30,
+                "audio_tracks": 0
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("add srt destination");
+    assert!(
+        add_srt.status.success(),
+        "add srt failed: {}",
+        String::from_utf8_lossy(&add_srt.stderr)
+    );
+
+    let add_whip = command(&data)
+        .args([
+            "--streaming-outputs",
+            &json!({
+                "action": "add",
+                "id": "whip-live",
+                "name": "whip-live",
+                "url": format!("whip://127.0.0.1:{whip_port}/ingest"),
+                "stream_key": whip_bearer,
+                "width": 160,
+                "height": 120,
+                "bitrate_kbps": 6000,
+                "frame_rate": 30,
+                "audio_tracks": 0
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("add whip destination");
+    assert!(
+        add_whip.status.success(),
+        "add whip failed: {}",
+        String::from_utf8_lossy(&add_whip.stderr)
+    );
+
+    // 2. Watch srt-live in stream_health with rungs_per_step=2 and a tight RTT
+    //    step-down threshold (0.0001 ms) so real measured loopback SRT RTT triggers
+    //    real live mid-stream ABR step-down on the live encoder.
+    cli_ok(
+        &data,
+        json!({
+            "action": "watch",
+            "destination": "srt-live",
+            "protocol": "srt",
+            "url": format!("srt://127.0.0.1:{srt_port}?passphrase={srt_passphrase}"),
+            "rungs": [400, 800, 1500, 3000, 6000],
+            "rungs_per_step": 2,
+            "decision_capacity": 16
+        }),
+    );
+    cli_ok(
+        &data,
+        json!({
+            "action": "thresholds",
+            "destination": "srt-live",
+            "rtt_step_down_ms": 0.0001,
+            "rtt_step_up_ms": 0.0,
+            "jitter_step_down_ms": 0.0,
+            "jitter_step_up_ms": 0.0,
+            "packet_loss_step_down_percent": 0.0,
+            "packet_loss_step_up_percent": 0.0,
+            "dropped_frames_step_down": 0,
+            "dropped_frames_step_up": 0,
+            "send_buffer_step_down_percent": 0.0,
+            "send_buffer_step_up_percent": 0.0,
+            "stable_samples_before_step_up": 3
+        }),
+    );
+
+    // 3. Publish 3 live encoded frames to both real loopback destinations.
+    let fanout_out = command(&data)
+        .args([
+            "--streaming-outputs",
+            &json!({
+                "action": "fanout",
+                "targets": ["srt-live", "whip-live"],
+                "frames": 3
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("live fanout executes");
+    assert!(
+        fanout_out.status.success(),
+        "live fanout failed: {}",
+        String::from_utf8_lossy(&fanout_out.stderr)
+    );
+    let fanout: Value = serde_json::from_slice(&fanout_out.stdout).expect("fanout JSON parses");
+    assert_eq!(fanout["published"], 6, "both live destinations took all 3 frames: {fanout}");
+
+    // Wait for both real network listeners to finish receiving real wire packets.
+    let srt_output = srt_child.wait_with_output().expect("wait srt listener");
+    assert!(
+        srt_output.status.success(),
+        "SRT listener failed: {}",
+        String::from_utf8_lossy(&srt_output.stderr)
+    );
+    let whip_capture = whip_server.join().expect("WHIP loopback capture");
+    assert!(
+        !whip_capture.video_rtp_packets.is_empty(),
+        "WHIP server must receive real encrypted SRTP video packets"
+    );
+    assert!(whip_capture.deleted, "WHIP session must execute RFC 9725 DELETE teardown");
+
+    // 4. Verify live ABR adapted srt-live's encoder bitrate mid-stream
+    //    (6000 -> 1500 -> 400 with rungs_per_step=2) and persisted the real
+    //    transport telemetry for BOTH srt-live and whip-live into stream_health.
+    let srt_target = &fanout["targets"][0];
+    assert_eq!(srt_target["id"], "srt-live");
+    assert_eq!(srt_target["bitrate_adapted"], true, "SRT target must adapt bitrate live: {srt_target}");
+    assert_eq!(
+        srt_target["applied_bitrate_kbps"], 400,
+        "2-rung steps over 3 breached frames move 6000 -> 1500 -> 400: {srt_target}"
+    );
+    assert_eq!(srt_target["stream_health"]["samples_recorded"], 3);
+    assert!(
+        srt_target["stream_health"]["step_downs"].as_u64().unwrap() >= 2,
+        "real SRT telemetry drove ABR step-downs: {srt_target}"
+    );
+
+    let srt_status = status(&data, "srt-live");
+    let srt_dest = &srt_status["destinations"][0];
+    assert_eq!(srt_dest["samples_recorded"], 3);
+    assert_eq!(srt_dest["kbps"], 400);
+    assert!(srt_dest["latest"]["rtt_ms"].as_f64().is_some_and(|v| v > 0.0));
+    assert!(srt_dest["latest"]["bitrate_kbps"].as_f64().is_some_and(|v| v > 0.0));
+    assert_eq!(srt_dest["latest"]["frames_sent"], 3);
+    assert!(srt_dest["latest"]["bytes_sent"].as_u64().is_some_and(|v| v > 0));
+
+    let whip_status = status(&data, "whip-live");
+    let whip_dest = &whip_status["destinations"][0];
+    assert_eq!(whip_dest["samples_recorded"], 3);
+    assert!(whip_dest["latest"]["rtt_ms"].as_f64().is_some_and(|v| v >= 0.0));
+    assert!(whip_dest["latest"]["bitrate_kbps"].as_f64().is_some_and(|v| v > 0.0));
+    assert_eq!(whip_dest["latest"]["frames_sent"], 3);
+    assert!(whip_dest["latest"]["bytes_sent"].as_u64().is_some_and(|v| v > 0));
+    assert_eq!(whip_dest["healthy"], true, "healthy loopback WHIP leg reports healthy: {whip_dest}");
+
+    // streaming_outputs persisted target bitrate reflects the live ABR adaptation.
+    let list_out = command(&data)
+        .args(["--streaming-outputs", r#"{"action":"list"}"#])
+        .output()
+        .expect("list targets");
+    assert!(list_out.status.success());
+    let listed: Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    let srt_listed = listed["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "srt-live")
+        .expect("srt-live listed");
+    assert_eq!(
+        srt_listed["bitrate_kbps"], 400,
+        "streaming_outputs persisted target bitrate must match live ABR result"
+    );
+
+    // Zero stream keys/passphrases leaked into any response or studio.json.
+    let studio = fs::read_to_string(data.join("studio.json")).expect("studio.json");
+    assert!(
+        !studio.contains(srt_passphrase) && !studio.contains(whip_bearer),
+        "live fanout + stream_health persistence leaked secrets into studio.json!"
     );
 }

@@ -1122,25 +1122,33 @@ fn health_rung_line(rungs: &OperationValue) -> String {
 }
 
 fn health_reading_line(sample: &OperationValue) -> String {
-    let read = |key: &str| sample[key].as_f64().unwrap_or(0.0);
-    let count = |key: &str| sample[key].as_u64().unwrap_or(0);
+    let fmt_f = |key: &str, prec: usize, suffix: &str| match sample[key].as_f64() {
+        Some(v) => format!("{v:.prec$}{suffix}"),
+        None => "n/a".to_owned(),
+    };
+    let fmt_u = |key: &str, suffix: &str| match sample[key].as_u64() {
+        Some(v) => format!("{v}{suffix}"),
+        None => "n/a".to_owned(),
+    };
     format!(
-        "RTT {:.1} ms  ·  jitter {:.1} ms  ·  loss {:.2}%  ·  {:.0} kbps  ·  {} dropped frames  ·  buffer {:.0}%",
-        read("rtt_ms"),
-        read("jitter_ms"),
-        read("packet_loss_percent"),
-        read("bitrate_kbps"),
-        count("dropped_frames"),
-        read("send_buffer_percent")
+        "RTT {}  ·  jitter {}  ·  loss {}  ·  {}  ·  {} dropped frames  ·  buffer {}",
+        fmt_f("rtt_ms", 1, " ms"),
+        fmt_f("jitter_ms", 1, " ms"),
+        fmt_f("packet_loss_percent", 2, "%"),
+        fmt_f("bitrate_kbps", 0, " kbps"),
+        fmt_u("dropped_frames", ""),
+        fmt_f("send_buffer_percent", 0, "%")
     )
 }
 
 fn health_ladder_line(destination: &OperationValue) -> String {
+    let step = destination["rungs_per_step"].as_u64().unwrap_or(1);
     format!(
-        "Ladder: rung {} of {}  ·  {} kbps  ·  {} step-downs, {} step-ups",
+        "Ladder: rung {} of {}  ·  {} kbps  ·  step {}  ·  {} step-downs, {} step-ups",
         destination["rung"].as_u64().unwrap_or(0) + 1,
         destination["rungs"].as_array().map_or(0, |rungs| rungs.len() as u64),
         destination["kbps"].as_u64().unwrap_or(0),
+        step,
         destination["step_downs"].as_u64().unwrap_or(0),
         destination["step_ups"].as_u64().unwrap_or(0)
     )
@@ -5250,7 +5258,16 @@ impl OperationPanel {
                 match self.action {
                     "status" | "protocol" => matches!(key, "destination"),
                     "unwatch" => matches!(key, "destination"),
-                    "watch" => matches!(key, "destination" | "protocol" | "url" | "rungs" | "ring_capacity"),
+                    "watch" => matches!(
+                        key,
+                        "destination"
+                            | "protocol"
+                            | "url"
+                            | "rungs"
+                            | "rungs_per_step"
+                            | "ring_capacity"
+                            | "decision_capacity"
+                    ),
                     "sample" => matches!(
                         key,
                         "destination"
@@ -5264,7 +5281,10 @@ impl OperationPanel {
                             | "bytes_sent"
                             | "recorded_at_ms"
                     ),
-                    "ladder" => matches!(key, "destination" | "rungs" | "rungs_per_step"),
+                    "ladder" => matches!(
+                        key,
+                        "destination" | "rungs" | "rungs_per_step" | "decision_capacity"
+                    ),
                     "thresholds" => matches!(
                         key,
                         "destination"
@@ -7088,6 +7108,8 @@ impl App {
                             format_captions_lines(&v).join("\n")
                         } else if self.operation.kind == "streaming_outputs" {
                             format_streaming_outputs_lines(&v).join("\n")
+                        } else if self.operation.kind == "stream_health" {
+                            format_stream_health_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -12894,7 +12916,15 @@ mod operation_tests {
         expect_fields(
             &app,
             "watch",
-            &["destination", "protocol", "url", "rungs", "ring_capacity"],
+            &[
+                "destination",
+                "protocol",
+                "url",
+                "rungs",
+                "rungs_per_step",
+                "ring_capacity",
+                "decision_capacity",
+            ],
         );
         app.action("op:field:destination").unwrap();
         app.input("stage");
@@ -12910,6 +12940,27 @@ mod operation_tests {
                 "destination": "stage",
                 "protocol": "srt",
                 "url": "srt://127.0.0.1:9000"
+            })
+        );
+        app.action("op:action:ladder").unwrap();
+        expect_fields(
+            &app,
+            "ladder",
+            &["destination", "rungs", "rungs_per_step", "decision_capacity"],
+        );
+        app.action("op:field:rungs_per_step").unwrap();
+        app.input("2");
+        app.action("op:field:decision_capacity").unwrap();
+        app.input("120");
+        let ladder_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            ladder_payload,
+            serde_json::json!({
+                "action": "ladder",
+                "destination": "stage",
+                "rungs_per_step": 2,
+                "decision_capacity": 120
             })
         );
         app.action("op:action:sample").unwrap();
