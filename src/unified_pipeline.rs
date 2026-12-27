@@ -381,6 +381,7 @@ pub fn run(request: &Request, follower: &mut dyn Follower) -> R<Report> {
 
     report(follower, Stage::Budget, 0, 0, "Fitting the run into the budget");
     crate::engine_cli::sync_memory_budget_settings()?;
+    crate::engine_cli::sync_hardware_decode_settings()?;
     let policy = memory_budget::policy_for(request.resources);
     let ceiling = policy.system_ceiling();
     let mut ledger = ResidencyLedger::new(policy);
@@ -741,12 +742,12 @@ impl Delivery {
                     .iter()
                     .find(|t| t.is_video())
                     .ok_or("The source has no picture track")?;
-                if !matches!(video.codec.as_str(), "avc1" | "avc3") {
-                    return Err("The source does not hold H.264 pictures".into());
+                if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
+                    return Err("The source does not hold H.264 or AV1 pictures".into());
                 }
                 let mut file = std::fs::File::open(&source)
                     .map_err(|e| format!("Cannot read the source: {e}"))?;
-                analysis::stream_ordered_avc_frames(&mut file, video, |_, frame| {
+                analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
                     let picture = Picture {
                         width: frame.width,
                         height: frame.height,
@@ -1195,13 +1196,13 @@ fn source_pictures(source: &Path, kind: SourceKind, limit: usize) -> Option<Vec<
             else {
                 return None;
             };
-            if !matches!(video.codec.as_str(), "avc1" | "avc3") {
+            if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
                 return None;
             }
             let Ok(mut file) = std::fs::File::open(source) else {
                 return None;
             };
-            let _ = analysis::stream_ordered_avc_frames(&mut file, video, |_, frame| {
+            let _ = analysis::stream_ordered_video_frames(&mut file, video, |_, frame| {
                 pictures.push(Picture {
                     width: frame.width,
                     height: frame.height,

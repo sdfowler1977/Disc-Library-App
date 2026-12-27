@@ -2585,3 +2585,218 @@ fn invalid_journal_shape_is_preserved_across_cli_mcp_and_new_recordings() {
     assert_eq!(fs::read_to_string(&journal_path).unwrap(), preserved_shape);
     assert_eq!(fs::read(&clip).unwrap(), packets);
 }
+
+#[test]
+fn audio_only_mkv_recovery_streams_real_multi_mb_pcm_and_aac_under_tight_budget_via_cli_and_mcp() {
+    use disc_library::audio_track_splitter::mkv_audio;
+    use disc_library::media_pipeline::aac_lc;
+    use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+
+    let dir = scratch("audio-only-mkv-streaming-e2e");
+    let state_dir = dir.join("recording-recovery");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    // 1. Real multi-megabyte (> 2.5 MiB) unfinalized audio-only PCM MKV across multiple clusters.
+    let pcm_mkv = dir.join("interrupted_pcm_audio.mkv");
+    let sample_rate = 48_000u32;
+    let channels = 2usize;
+    let block_frames = 4_800usize;
+    let block_count = 135usize; // 13.5 s => ~2.6 MiB
+    let expected_pcm_frames = (block_frames * block_count) as u64;
+    {
+        let spec = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "A_PCM/INT/LIT".to_owned(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "PCM Audio".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate,
+                channels: channels as u16,
+            },
+        };
+        let mut writer = MkvWriter::create(&pcm_mkv, "", &[spec]).unwrap();
+        let mut raw = vec![0u8; block_frames * channels * 2];
+        for b in 0..block_count {
+            for f in 0..block_frames {
+                let t = (b * block_frames + f) as f64 / f64::from(sample_rate);
+                let l = (15_000.0 * (2.0 * std::f64::consts::PI * 330.0 * t).sin()) as i16;
+                let r = (11_000.0 * (2.0 * std::f64::consts::PI * 495.0 * t).sin()) as i16;
+                let off = f * 4;
+                raw[off..off + 2].copy_from_slice(&l.to_le_bytes());
+                raw[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+            }
+            writer
+                .write_block(1, (b as u64) * 100, true, &raw)
+                .unwrap();
+        }
+    }
+    assert!(fs::metadata(&pcm_mkv).unwrap().len() > 2 * 1024 * 1024);
+
+    // 2. Real unfinalized audio-only AAC-LC MKV across multiple clusters.
+    let aac_mkv = dir.join("interrupted_aac_audio.mkv");
+    let aac_packets = 140usize;
+    {
+        let spec = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "A_AAC".to_owned(),
+            codec_private: vec![0x11, 0x90],
+            language: *b"eng",
+            name: "AAC Audio".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        };
+        let mut writer = MkvWriter::create(&aac_mkv, "", &[spec]).unwrap();
+        let mut history = vec![[0.0f64; 1024]; 2];
+        let mut pcm_frame = vec![0i16; 1024 * 2];
+        for p in 0..aac_packets {
+            for n in 0..1024 {
+                let t = (p * 1024 + n) as f64 / 48_000.0;
+                let s = (9_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
+                pcm_frame[n * 2] = s;
+                pcm_frame[n * 2 + 1] = s;
+            }
+            let pkt = aac_lc::encode_aac_lc_frame(&pcm_frame, &mut history, 2, 48_000, 128);
+            let pts_ms = ((p as u64) * 1024 * 1_000) / 48_000;
+            writer.write_block(1, pts_ms, true, &pkt).unwrap();
+        }
+    }
+
+    // 3. Corrupt audio-only MKV: valid EBML + unknown-size Segment + A_AAC track + invalid payload.
+    let corrupt_audio = dir.join("corrupt_audio_only.mkv");
+    {
+        let spec = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "A_AAC".to_owned(),
+            codec_private: vec![0x11, 0x90],
+            language: *b"eng",
+            name: "Corrupt Audio".to_owned(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 48_000,
+                channels: 2,
+            },
+        };
+        let mut writer = MkvWriter::create(&corrupt_audio, "", &[spec]).unwrap();
+        writer
+            .write_block(1, 0, true, &[0xde, 0xad, 0xbe, 0xef])
+            .unwrap();
+        writer
+            .write_block(1, 3_000, true, &[0xca, 0xfe, 0xba, 0xbe])
+            .unwrap();
+    }
+    let corrupt_before = fs::read(&corrupt_audio).unwrap();
+
+    let journal_path = state_dir.join("journal.json");
+    fs::write(
+        &journal_path,
+        json!({
+            "entries": [
+                {
+                    "session": "a0d100000000000000000001",
+                    "path": pcm_mkv.to_str().unwrap(),
+                    "container": "mkv",
+                    "started_unix_ms": 1_700_000_001_001u64
+                },
+                {
+                    "session": "a0d100000000000000000002",
+                    "path": aac_mkv.to_str().unwrap(),
+                    "container": "mkv",
+                    "started_unix_ms": 1_700_000_001_002u64
+                },
+                {
+                    "session": "a0d100000000000000000003",
+                    "path": corrupt_audio.to_str().unwrap(),
+                    "container": "mkv",
+                    "started_unix_ms": 1_700_000_001_003u64
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Configure a persisted 512 KiB R16 Standard memory ceiling (smaller than the > 2.5 MiB PCM MKV)
+    // through the served MCP memory_budget operation, then exercise both MCP and CLI recovery.
+    let server = Serve::start(&dir);
+    let configured = server.structured(
+        "memory_budget",
+        json!({"action": "configure", "mode": "standard", "ceiling_bytes": 524_288u64}),
+    );
+    assert_eq!(configured["mode"], "Standard", "{configured}");
+    assert_eq!(configured["ceiling_system"], 524_288u64, "{configured}");
+
+    // Corrupt audio-only MKV must be refused without mutating the file or clearing its journal entry.
+    let cli_corrupt = cli(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            "recover",
+            &json!({"path": corrupt_audio}).to_string(),
+        ],
+    );
+    assert_eq!(cli_corrupt["recovered"], false, "{cli_corrupt}");
+    assert_eq!(cli_corrupt["verified"], false, "{cli_corrupt}");
+    assert_eq!(cli_corrupt["journal_cleared"], false, "{cli_corrupt}");
+    assert_eq!(fs::read(&corrupt_audio).unwrap(), corrupt_before);
+
+    // > 2.5 MiB real audio-only PCM MKV must stream and recover via CLI under the 512 KiB budget.
+    let cli_pcm = cli(
+        &dir,
+        &[
+            "--recording-recovery-prompt",
+            "recover",
+            &json!({"path": pcm_mkv}).to_string(),
+        ],
+    );
+    assert_eq!(cli_pcm["recovered"], true, "{cli_pcm}");
+    assert_eq!(cli_pcm["verified"], true, "{cli_pcm}");
+    assert_eq!(cli_pcm["journal_cleared"], true, "{cli_pcm}");
+    assert_eq!(cli_pcm["state"], "finalized", "{cli_pcm}");
+    assert_eq!(cli_pcm["video_track"], false, "{cli_pcm}");
+    assert_eq!(cli_pcm["audio_tracks"], 1, "{cli_pcm}");
+    let cli_pcm_samples = cli_pcm["tracks"][0]["samples"].as_u64().unwrap_or(0);
+    assert!(
+        cli_pcm_samples >= 100 * (block_frames as u64) && cli_pcm_samples <= expected_pcm_frames,
+        "{cli_pcm}"
+    );
+
+    // Real audio-only AAC-LC MKV must stream and recover via MCP under the same 512 KiB budget.
+    let mcp_aac = server.structured(
+        "recording_recovery_prompt",
+        json!({"action": "recover", "path": aac_mkv}),
+    );
+    assert_eq!(mcp_aac["recovered"], true, "{mcp_aac}");
+    assert_eq!(mcp_aac["verified"], true, "{mcp_aac}");
+    assert_eq!(mcp_aac["journal_cleared"], true, "{mcp_aac}");
+    assert_eq!(mcp_aac["state"], "finalized", "{mcp_aac}");
+    assert_eq!(mcp_aac["audio_tracks"], 1, "{mcp_aac}");
+    let mcp_aac_samples = mcp_aac["tracks"][0]["samples"].as_u64().unwrap_or(0);
+    assert!(
+        mcp_aac_samples >= 80 * 1024 && mcp_aac_samples <= (aac_packets as u64) * 1024,
+        "{mcp_aac}"
+    );
+    drop(server);
+
+    // Only the unplayable corrupt entry remains in the journal.
+    let remaining = read_json(&journal_path)["entries"].as_array().unwrap().clone();
+    assert_eq!(remaining.len(), 1, "{remaining:?}");
+    assert_eq!(remaining[0]["path"].as_str(), corrupt_audio.to_str());
+
+    // Independently decode both recovered audio-only MKV files to confirm real playable media.
+    let pcm_decoded = mkv_audio::read_mkv_audio(&fs::read(&pcm_mkv).unwrap())
+        .expect("recovered PCM MKV must decode cleanly");
+    assert_eq!(pcm_decoded.track.sample_rate, sample_rate);
+    assert_eq!(pcm_decoded.track.channels, channels);
+    assert_eq!(pcm_decoded.track.frames() as u64, cli_pcm_samples);
+
+    let aac_decoded = mkv_audio::read_mkv_audio(&fs::read(&aac_mkv).unwrap())
+        .expect("recovered AAC MKV must decode cleanly");
+    assert_eq!(aac_decoded.track.sample_rate, 48_000);
+    assert_eq!(aac_decoded.track.channels, 2);
+    assert_eq!(aac_decoded.track.frames() as u64, mcp_aac_samples);
+}

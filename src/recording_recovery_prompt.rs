@@ -17,7 +17,7 @@
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -752,6 +752,7 @@ fn inspect_iso(path: &Path) -> Result<FileState, String> {
 /// Decode one EBML variable-size integer at `pos`. Returns the value, the
 /// number of bytes the integer occupies, and whether the value is the "unknown
 /// length" marker with every data bit set.
+#[cfg_attr(not(test), allow(dead_code))]
 fn ebml_vint(buf: &[u8], pos: usize, keep_marker: bool) -> Option<(u64, usize, bool)> {
     let first = *buf.get(pos)?;
     let mut width = 1usize;
@@ -775,173 +776,36 @@ fn ebml_vint(buf: &[u8], pos: usize, keep_marker: bool) -> Option<(u64, usize, b
     Some((value, width, unknown))
 }
 
-/// The track list of a Matroska file: the TrackEntry elements of the Tracks
-/// element, which the writer places before the first cluster.
-fn mkv_tracks(buf: &[u8]) -> Vec<TrackListing> {
-    let mut tracks = Vec::new();
-    let mut pos = 0usize;
-    // Walk whole elements, including both the ID and size of the EBML header.
-    loop {
-        let Some((id, width, _)) = ebml_vint(buf, pos, true) else {
-            break;
-        };
-        let Some((size, size_width, unknown)) = ebml_vint(buf, pos + width, false) else {
-            break;
-        };
-        let data = pos + width + size_width;
-        if id == 0x1853_8067 {
-            // The Segment: walk its children until the Tracks element is
-            // read or a cluster ends the header region.
-            let mut inner = data;
-            loop {
-                let Some((child_id, child_width, _)) = ebml_vint(buf, inner, true) else {
-                    break;
-                };
-                let Some((child_size, child_size_width, child_unknown)) =
-                    ebml_vint(buf, inner + child_width, false)
-                else {
-                    break;
-                };
-                let child_data = inner + child_width + child_size_width;
-                if child_id == 0x1654_AE6B {
-                    // Tracks: read every TrackEntry inside it.
-                    let mut entry_pos = child_data;
-                    let entry_end = if child_unknown {
-                        buf.len()
-                    } else {
-                        (child_data + child_size as usize).min(buf.len())
-                    };
-                    while entry_pos < entry_end {
-                        let Some((entry_id, entry_width, _)) = ebml_vint(buf, entry_pos, true)
-                        else {
-                            break;
-                        };
-                        let Some((entry_size, entry_size_width, _)) =
-                            ebml_vint(buf, entry_pos + entry_width, false)
-                        else {
-                            break;
-                        };
-                        let entry_data = entry_pos + entry_width + entry_size_width;
-                        if entry_id == 0xAE {
-                            let mut track = TrackListing {
-                                kind: "other".to_owned(),
-                                codec: "unknown".to_owned(),
-                                language: String::new(),
-                                samples: 0,
-                                duration_ms: 0,
-                            };
-                            let mut field_pos = entry_data;
-                            let field_end = (entry_data + entry_size as usize).min(buf.len());
-                            while field_pos < field_end {
-                                let Some((field_id, field_width, _)) =
-                                    ebml_vint(buf, field_pos, true)
-                                else {
-                                    break;
-                                };
-                                let Some((field_size, field_size_width, _)) =
-                                    ebml_vint(buf, field_pos + field_width, false)
-                                else {
-                                    break;
-                                };
-                                let field_data = field_pos + field_width + field_size_width;
-                                let field_end_data =
-                                    (field_data + field_size as usize).min(buf.len());
-                                match field_id {
-                                    0x83 => {
-                                        // TrackType: 1 video, 2 audio, 0x10/0x11 complex.
-                                        if field_end_data > field_data {
-                                            let value = buf[field_data] as u32;
-                                            track.kind = if value == 1 {
-                                                "video".to_owned()
-                                            } else if value == 2 {
-                                                "audio".to_owned()
-                                            } else {
-                                                "other".to_owned()
-                                            };
-                                        }
-                                    }
-                                    0x86 => {
-                                        // CodecID.
-                                        if field_end_data > field_data {
-                                            track.codec = String::from_utf8_lossy(
-                                                &buf[field_data..field_end_data],
-                                            )
-                                            .into_owned();
-                                        }
-                                    }
-                                    0x22B5_9C => {
-                                        track.language = String::from_utf8_lossy(
-                                            &buf[field_data..field_end_data],
-                                        )
-                                        .trim_end_matches('\0')
-                                        .to_owned();
-                                    }
-                                    _ => {}
-                                }
-                                field_pos = field_end_data;
-                            }
-                            tracks.push(track);
-                        }
-                        entry_pos = entry_data + entry_size as usize;
-                    }
-                    break;
-                }
-                if child_id == 0x1F43_B675 {
-                    // A cluster: the track region is over.
-                    break;
-                }
-                inner = if child_unknown {
-                    buf.len()
-                } else {
-                    child_data + child_size as usize
-                };
-            }
-            break;
-        }
-        pos = if unknown {
-            buf.len()
-        } else {
-            data + size as usize
-        };
-    }
-    tracks
-}
-
-/// Read the tracks and the completion state of a Matroska file. The writer
-/// leaves the segment length unknown until a clean stop patches it, so an
-/// unknown length names an interrupted recording.
-fn inspect_mkv(path: &Path) -> Result<FileState, String> {
-    let head = read_head(path, 8 * 1024 * 1024)?;
-    let file_length = fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
-    let tracks = mkv_tracks(&head);
-    let mut finalized = false;
-    let mut pos = 0usize;
-    loop {
-        let Some((id, width, _)) = ebml_vint(&head, pos, true) else {
-            break;
-        };
-        let Some((size, size_width, unknown)) = ebml_vint(&head, pos + width, false) else {
-            break;
-        };
-        if id == 0x1853_8067 {
-            let segment_data = (pos + width + size_width) as u64;
-            finalized = !unknown && size > 0 && segment_data.saturating_add(size) <= file_length;
-            break;
-        }
-        pos = if unknown {
-            head.len()
-        } else {
-            (pos + width + size_width + size as usize).max(pos + 1)
-        };
-    }
+/// Read the tracks and the completion state of a Matroska file by streaming
+/// EBML headers directly from disk through the active R16 memory budget.
+/// The writer leaves the segment length unknown until a clean stop patches it,
+/// so an unknown length names an interrupted recording.
+fn inspect_mkv_with_cancel(path: &Path, cancel: &AtomicBool) -> Result<FileState, String> {
+    let summary =
+        disc_library::audio_track_splitter::mkv_audio::inspect_mkv_container_streaming(
+            path, cancel,
+        )?;
+    let tracks = summary
+        .tracks
+        .into_iter()
+        .map(|track| TrackListing {
+            kind: track.kind,
+            codec: track.codec,
+            language: track.language,
+            samples: 0,
+            duration_ms: 0,
+        })
+        .collect();
     Ok(FileState {
         container: "mkv".to_owned(),
-        finalized,
+        finalized: summary.finalized,
         duration_ms: 0,
         tracks,
     })
+}
+
+fn inspect_mkv(path: &Path) -> Result<FileState, String> {
+    inspect_mkv_with_cancel(path, &AtomicBool::new(false))
 }
 
 /// Return the first complete PSI section for this PID. The adaptation field,
@@ -1345,11 +1209,18 @@ struct MkvPlayability {
 /// the product's own pure-Rust decoders:
 /// - If a video track is declared, at least one video frame must demux and
 ///   decode to a non-empty picture.
-/// - Otherwise, if an audio track is declared, at least one audio frame must
-///   demux and decode to non-empty PCM samples.
+/// - Otherwise, if an audio track is declared, audio packets stream through the
+///   active R16 memory budget with fallible allocations and cooperative
+///   cancellation, proving real decodable PCM samples without whole-file reads.
 /// - Container headers, tracks without samples, unknown codecs, or corrupt
 ///   bitstreams are refused.
-fn verify_mkv_playable(path: &Path) -> Result<MkvPlayability, String> {
+fn verify_mkv_playable_with_cancel(
+    path: &Path,
+    cancel: &AtomicBool,
+) -> Result<MkvPlayability, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(format!("{}: Matroska playability check cancelled", path.display()));
+    }
     let head = read_head(path, 64)?;
     if head.len() < 4 || head[..4] != [0x1a, 0x45, 0xdf, 0xa3] {
         return Err(format!(
@@ -1357,7 +1228,7 @@ fn verify_mkv_playable(path: &Path) -> Result<MkvPlayability, String> {
             path.display()
         ));
     }
-    let state = inspect_mkv(path)?;
+    let state = inspect_mkv_with_cancel(path, cancel)?;
     let has_video = state.tracks.iter().any(|t| t.kind == "video");
     let has_audio = state.tracks.iter().any(|t| t.kind == "audio");
     if !has_video && !has_audio {
@@ -1398,7 +1269,7 @@ fn verify_mkv_playable(path: &Path) -> Result<MkvPlayability, String> {
                     if policy.mode == disc_library::memory_budget::ResourceMode::Yolo {
                         None
                     } else {
-                        Some(policy.system_ceiling().max(64 * 1024 * 1024))
+                        Some(policy.system_ceiling())
                     }
                 };
                 if let Ok(Some(track)) =
@@ -1460,35 +1331,27 @@ fn verify_mkv_playable(path: &Path) -> Result<MkvPlayability, String> {
         }
     }
 
-    // Audio-only Matroska: decode real audio samples in process.
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let decoded = disc_library::audio_track_splitter::stream::decode_input(
-        disc_library::audio_track_splitter::stream::InputFormat::Mkv,
-        &bytes,
-        path,
-    )
-    .map_err(|e| format!("{}: the Matroska audio track is not playable: {e}", path.display()))?;
-    let frames = decoded.frames() as u64;
-    if frames == 0 || decoded.sample_rate == 0 || decoded.channels == 0 {
-        return Err(format!(
-            "{}: the Matroska audio track decoded to zero playable samples",
-            path.display()
-        ));
-    }
-    let duration_ms = frames
-        .saturating_mul(1_000)
-        .checked_div(u64::from(decoded.sample_rate))
-        .unwrap_or(0);
+    // Audio-only Matroska: stream packets directly from disk through the active
+    // R16 memory budget with fallible allocations and cancellation.
+    let audio =
+        disc_library::audio_track_splitter::mkv_audio::verify_mkv_audio_playable_streaming(
+            path, cancel,
+        )
+        .map_err(|e| format!("{}: the Matroska audio track is not playable: {e}", path.display()))?;
     Ok(MkvPlayability {
-        duration_ms,
+        duration_ms: audio.duration_ms,
         video_frames: 0,
-        audio_frames: frames,
+        audio_frames: audio.audio_frames,
     })
 }
 
 /// Verify that a recovered file carries the magic bytes of its container and
 /// parses as genuinely playable media.
-fn verify_recovered(path: &Path, container: &str) -> Result<(), String> {
+fn verify_recovered_with_cancel(
+    path: &Path,
+    container: &str,
+    cancel: &AtomicBool,
+) -> Result<Option<MkvPlayability>, String> {
     // The head must be long enough to hold the whole first box: an ISO base
     // media file opens with an ftyp box that runs to two dozen bytes or more,
     // and a head cut to sixteen bytes leaves its size field reading as a box
@@ -1518,16 +1381,21 @@ fn verify_recovered(path: &Path, container: &str) -> Result<(), String> {
         }
     }
     if container == "mkv" {
-        let state = inspect_mkv(path)?;
+        let state = inspect_mkv_with_cancel(path, cancel)?;
         if !state.finalized {
             return Err(format!(
                 "{}: the recovered Matroska file does not have a valid finalized segment size",
                 path.display()
             ));
         }
-        verify_mkv_playable(path)?;
+        let play = verify_mkv_playable_with_cancel(path, cancel)?;
+        return Ok(Some(play));
     }
-    Ok(())
+    Ok(None)
+}
+
+fn verify_recovered(path: &Path, container: &str) -> Result<(), String> {
+    verify_recovered_with_cancel(path, container, &AtomicBool::new(false)).map(|_| ())
 }
 
 fn restore_mkv_segment_size(path: &Path, size_pos: u64, original: &[u8]) {
@@ -1541,34 +1409,98 @@ fn restore_mkv_segment_size(path: &Path, size_pos: u64, original: &[u8]) {
     }
 }
 
-/// Patch the unknown-length Segment size of an interrupted Matroska file and
-/// return the original bytes and offset so the caller can roll back if
+fn read_vint_at_file(
+    file: &mut fs::File,
+    pos: u64,
+    file_length: u64,
+    keep_marker: bool,
+) -> Result<Option<(u64, usize, bool, [u8; 8])>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    if pos >= file_length {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::Start(pos))
+        .map_err(|e| format!("Seek Matroska header at {pos}: {e}"))?;
+    let mut buf = [0u8; 8];
+    if file
+        .read(&mut buf[..1])
+        .map_err(|e| format!("Read Matroska header at {pos}: {e}"))?
+        == 0
+    {
+        return Ok(None);
+    }
+    let first = buf[0];
+    if first == 0 {
+        return Ok(None);
+    }
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 {
+        return Ok(None);
+    }
+    let end = pos
+        .checked_add(width as u64)
+        .ok_or_else(|| "Matroska header offset overflow".to_owned())?;
+    if end > file_length {
+        return Ok(None);
+    }
+    if width > 1 {
+        file.read_exact(&mut buf[1..width])
+            .map_err(|e| format!("Read Matroska VINT at {pos}: {e}"))?;
+    }
+    let marker = 0x80u8 >> (width - 1);
+    let mut value = if keep_marker {
+        u64::from(first)
+    } else {
+        u64::from(first & !marker)
+    };
+    for &b in &buf[1..width] {
+        value = (value << 8) | u64::from(b);
+    }
+    let unknown = value == (1u64 << (7 * width)) - 1;
+    Ok(Some((value, width, unknown, buf)))
+}
+
+/// Patch the unknown-length Segment size of an interrupted Matroska file by
+/// streaming top-level EBML headers directly from disk with checked arithmetic,
+/// returning the original bytes and offset so the caller can roll back if
 /// post-finalization playability verification fails.
 fn finalize_mkv_with_backup(path: &Path) -> Result<Option<(u64, Vec<u8>)>, String> {
-    let head = read_head(path, 64 * 1024)?;
-    let mut pos = 0usize;
+    use std::io::Seek;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_length = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    let mut pos = 0u64;
     loop {
-        let Some((id, width, _)) = ebml_vint(&head, pos, true) else {
+        let Some((id, width, _, _)) = read_vint_at_file(&mut file, pos, file_length, true)? else {
             return Err(format!(
                 "{}: the Matroska header does not reach a segment",
                 path.display()
             ));
         };
-        let Some((size, size_width, unknown)) = ebml_vint(&head, pos + width, false) else {
+        let size_pos = pos
+            .checked_add(width as u64)
+            .ok_or_else(|| "Matroska header offset overflow".to_owned())?;
+        let Some((size, size_width, unknown, size_raw)) =
+            read_vint_at_file(&mut file, size_pos, file_length, false)?
+        else {
             return Err(format!(
                 "{}: the segment size is not readable",
                 path.display()
             ));
         };
+        let segment_data = size_pos
+            .checked_add(size_width as u64)
+            .ok_or_else(|| "Matroska segment data offset overflow".to_owned())?;
         if id == 0x1853_8067 {
             if !unknown {
                 return Ok(None);
             }
-            let file_length = fs::metadata(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?
-                .len();
-            let size_pos = pos + width;
-            let segment_data = (size_pos + size_width) as u64;
             if file_length < segment_data {
                 return Err(format!(
                     "{}: the file is shorter than its own segment header",
@@ -1582,26 +1514,25 @@ fn finalize_mkv_with_backup(path: &Path) -> Result<Option<(u64, Vec<u8>)>, Strin
                     "The segment length cannot be represented in the existing header".into(),
                 );
             }
-            let original = head[size_pos..size_pos + size_width].to_vec();
+            let original = size_raw[..size_width].to_vec();
             let bytes = (marker | length).to_be_bytes();
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
-            use std::io::Seek;
-            file.seek(std::io::SeekFrom::Start(size_pos as u64))
+            file.seek(std::io::SeekFrom::Start(size_pos))
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             file.write_all(&bytes[8 - size_width..])
                 .map_err(|e| format!("{}: {e}", path.display()))?;
             file.sync_all()
                 .map_err(|e| format!("{}: {e}", path.display()))?;
-            return Ok(Some((size_pos as u64, original)));
+            return Ok(Some((size_pos, original)));
         }
-        pos = if unknown {
-            head.len()
-        } else {
-            (pos + width + size_width + size as usize).max(pos + 1)
-        };
+        if unknown {
+            return Err(format!(
+                "{}: the Matroska header does not reach a segment",
+                path.display()
+            ));
+        }
+        pos = segment_data
+            .checked_add(size)
+            .ok_or_else(|| "Matroska top-level element size overflow".to_owned())?;
     }
 }
 
@@ -1698,6 +1629,13 @@ fn flv_duration_field(tag: &[u8]) -> Option<(usize, f64)> {
 /// Finalize one interrupted recording into a genuinely playable file of its
 /// own container, preserving every audio track.
 fn recover(path_str: &str) -> Result<Value, String> {
+    recover_with_cancel(path_str, &AtomicBool::new(false))
+}
+
+fn recover_with_cancel(path_str: &str, cancel: &AtomicBool) -> Result<Value, String> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(format!("recording_recovery_prompt: recovery cancelled for {path_str}"));
+    }
     let path = Path::new(path_str);
     let metadata = fs::metadata(path)
         .map_err(|e| format!("recording_recovery_prompt: no recording at {path_str}: {e}"))?;
@@ -1744,8 +1682,11 @@ fn recover(path_str: &str) -> Result<Value, String> {
             // A real MKV keeps its own real format: only patch the unknown
             // segment length when the container holds genuinely playable,
             // decodable media, and roll back if post-patch verification fails.
-            match verify_mkv_playable(path) {
+            match verify_mkv_playable_with_cancel(path, cancel) {
                 Err(reason) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(reason);
+                    }
                     let after = inspect_mkv(path)?;
                     json!({
                         "action": "recover",
@@ -1764,27 +1705,41 @@ fn recover(path_str: &str) -> Result<Value, String> {
                     })
                 }
                 Ok(pre_play) => {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(format!(
+                            "recording_recovery_prompt: recovery cancelled for {path_str}"
+                        ));
+                    }
                     let backup = finalize_mkv_with_backup(path)?;
                     let (recovered, verified, duration_ms, note) = match backup {
-                        Some((size_pos, original_bytes)) => match verify_recovered(path, "mkv") {
-                            Ok(()) => {
-                                let verified_play = verify_mkv_playable(path).ok();
-                                let dur = verified_play
-                                    .as_ref()
-                                    .map_or(pre_play.duration_ms, |p| p.duration_ms);
-                                (true, true, dur, "mkv keeps its own real format".to_owned())
+                        Some((size_pos, original_bytes)) => {
+                            match verify_recovered_with_cancel(path, "mkv", cancel) {
+                                Ok(verified_play) => {
+                                    let dur = verified_play
+                                        .as_ref()
+                                        .map_or(pre_play.duration_ms, |p| p.duration_ms);
+                                    (true, true, dur, "mkv keeps its own real format".to_owned())
+                                }
+                                Err(reason) => {
+                                    restore_mkv_segment_size(path, size_pos, &original_bytes);
+                                    if cancel.load(Ordering::Acquire) {
+                                        return Err(reason);
+                                    }
+                                    (
+                                        false,
+                                        false,
+                                        0,
+                                        format!("mkv verification failed: {reason}"),
+                                    )
+                                }
                             }
-                            Err(reason) => {
-                                restore_mkv_segment_size(path, size_pos, &original_bytes);
-                                (
-                                    false,
-                                    false,
-                                    0,
-                                    format!("mkv verification failed: {reason}"),
-                                )
-                            }
-                        },
-                        None => (false, false, pre_play.duration_ms, "mkv keeps its own real format".to_owned()),
+                        }
+                        None => (
+                            false,
+                            false,
+                            pre_play.duration_ms,
+                            "mkv keeps its own real format".to_owned(),
+                        ),
                     };
                     let after = inspect_mkv(path)?;
                     let verified = recovered && verified && after.finalized;
@@ -2652,5 +2607,240 @@ mod tests {
         assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
         assert!(operation(&json!({"action": "restore", "path": clip})).is_err());
         assert_eq!(fs::read_to_string(&moves_path).unwrap(), "[]");
+    }
+
+    #[test]
+    fn audio_only_mkv_recovery_streams_under_tight_budget_honors_yolo_and_cancellation() {
+        use disc_library::audio_track_splitter::mkv_audio;
+        use disc_library::media_pipeline::aac_lc;
+        use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+        use disc_library::memory_budget::{
+            apply_shared_config, shared_config, shared_ledger, BudgetConfig, Ceiling, ResourceMode,
+        };
+
+        struct BudgetRestore(BudgetConfig);
+        impl Drop for BudgetRestore {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = BudgetRestore(shared_config());
+        let data = crate::overrides::TestDataDir::new("audio-only-mkv-streaming-budget");
+
+        // 1. Real multi-megabyte (> 2.4 MiB) audio-only PCM MKV written by MkvWriter and left
+        //    unfinalized (unknown Segment size), spanning multiple clusters.
+        let pcm_mkv = data.path.join("long_pcm_audio.mkv");
+        let sample_rate = 48_000u32;
+        let channels = 2usize;
+        let block_frames = 4_800usize; // 100 ms per block = 19,200 bytes
+        let block_count = 130usize; // 13.0 seconds = ~2.5 MiB raw PCM
+        let expected_pcm_frames = (block_frames * block_count) as u64;
+        {
+            let spec = MkvTrackSpec {
+                track_number: 1,
+                codec_id: "A_PCM/INT/LIT".to_owned(),
+                codec_private: Vec::new(),
+                language: *b"eng",
+                name: "PCM Audio".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Audio {
+                    sample_rate,
+                    channels: channels as u16,
+                },
+            };
+            let mut writer = MkvWriter::create(&pcm_mkv, "", &[spec]).unwrap();
+            let mut raw = vec![0u8; block_frames * channels * 2];
+            for b in 0..block_count {
+                for f in 0..block_frames {
+                    let t = (b * block_frames + f) as f64 / f64::from(sample_rate);
+                    let l = (14_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).sin()) as i16;
+                    let r = (12_000.0 * (2.0 * std::f64::consts::PI * 660.0 * t).sin()) as i16;
+                    let off = f * 4;
+                    raw[off..off + 2].copy_from_slice(&l.to_le_bytes());
+                    raw[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+                }
+                writer
+                    .write_block(1, (b as u64) * 100, true, &raw)
+                    .unwrap();
+            }
+            // Drop without finish() so the Segment length remains unknown.
+        }
+        let pcm_size = fs::metadata(&pcm_mkv).unwrap().len();
+        assert!(
+            pcm_size > 2 * 1024 * 1024,
+            "PCM MKV fixture should exceed 2 MiB (got {pcm_size} bytes)"
+        );
+        assert!(!inspect_mkv(&pcm_mkv).unwrap().finalized);
+
+        // Enforce a tight 512 KiB R16 Standard memory ceiling — far smaller than the > 2.4 MiB file.
+        let tight_ceiling = 512 * 1024u64;
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(tight_ceiling),
+            reserve: Some(0),
+        });
+
+        let pcm_res = recover(pcm_mkv.to_str().unwrap()).unwrap();
+        assert_eq!(pcm_res["recovered"], true, "{pcm_res}");
+        assert_eq!(pcm_res["verified"], true, "{pcm_res}");
+        assert_eq!(pcm_res["state"], "finalized", "{pcm_res}");
+        assert_eq!(pcm_res["video_track"], false, "{pcm_res}");
+        assert_eq!(pcm_res["audio_tracks"], 1, "{pcm_res}");
+        assert!(inspect_mkv(&pcm_mkv).unwrap().finalized);
+        let pcm_samples = pcm_res["tracks"][0]["samples"].as_u64().unwrap_or(0);
+        assert!(
+            pcm_samples >= 100 * (block_frames as u64) && pcm_samples <= expected_pcm_frames,
+            "streaming PCM recovery must report surviving flushed frames: {pcm_res}"
+        );
+        let resident_after_pcm = shared_ledger().lock().unwrap().resident_system();
+        assert_eq!(
+            resident_after_pcm, 0,
+            "streaming PCM recovery must release every BudgetLease before returning"
+        );
+        // Independently decode the recovered PCM MKV and verify exact frame count agreement.
+        let _ = apply_shared_config(BudgetConfig::default());
+        let decoded_pcm = mkv_audio::read_mkv_audio(&fs::read(&pcm_mkv).unwrap())
+            .expect("recovered PCM MKV must decode cleanly");
+        assert_eq!(decoded_pcm.track.sample_rate, sample_rate);
+        assert_eq!(decoded_pcm.track.channels, channels);
+        assert_eq!(decoded_pcm.track.frames() as u64, pcm_samples);
+
+        // Re-apply tight 512 KiB Standard budget for AAC streaming + cancellation test.
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(tight_ceiling),
+            reserve: Some(0),
+        });
+
+        // 2. Real encoded audio-only AAC-LC MKV written by MkvWriter and left unfinalized.
+        let aac_mkv = data.path.join("real_aac_audio.mkv");
+        let aac_packets = 140usize; // ~3.0 s across multiple clusters
+        {
+            let asc = vec![0x11, 0x90]; // AAC-LC 48 kHz stereo AudioSpecificConfig
+            let spec = MkvTrackSpec {
+                track_number: 1,
+                codec_id: "A_AAC".to_owned(),
+                codec_private: asc,
+                language: *b"eng",
+                name: "AAC Audio".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Audio {
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+            };
+            let mut writer = MkvWriter::create(&aac_mkv, "", &[spec]).unwrap();
+            let mut history = vec![[0.0f64; 1024]; 2];
+            let mut pcm_frame = vec![0i16; 1024 * 2];
+            for p in 0..aac_packets {
+                for n in 0..1024 {
+                    let t = (p * 1024 + n) as f64 / 48_000.0;
+                    let s = (10_000.0 * (2.0 * std::f64::consts::PI * 523.25 * t).sin()) as i16;
+                    pcm_frame[n * 2] = s;
+                    pcm_frame[n * 2 + 1] = s;
+                }
+                let pkt = aac_lc::encode_aac_lc_frame(&pcm_frame, &mut history, 2, 48_000, 128);
+                let pts_ms = ((p as u64) * 1024 * 1_000) / 48_000;
+                writer.write_block(1, pts_ms, true, &pkt).unwrap();
+            }
+        }
+        let aac_before = fs::read(&aac_mkv).unwrap();
+
+        // Cooperative cancellation must stop promptly, leave the file byte-for-byte untouched,
+        // and leak zero memory leases.
+        let cancel_now = AtomicBool::new(true);
+        let cancelled = recover_with_cancel(aac_mkv.to_str().unwrap(), &cancel_now);
+        assert!(
+            cancelled.is_err(),
+            "cancelled audio-only MKV recovery must return Err"
+        );
+        assert_eq!(
+            fs::read(&aac_mkv).unwrap(),
+            aac_before,
+            "cancelled recovery must not modify the MKV on disk"
+        );
+        assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
+
+        // Uncancelled recovery under the same tight 512 KiB Standard budget succeeds.
+        let aac_res = recover(aac_mkv.to_str().unwrap()).unwrap();
+        assert_eq!(aac_res["recovered"], true, "{aac_res}");
+        assert_eq!(aac_res["verified"], true, "{aac_res}");
+        assert_eq!(aac_res["audio_tracks"], 1, "{aac_res}");
+        let aac_samples = aac_res["tracks"][0]["samples"].as_u64().unwrap_or(0);
+        assert!(
+            aac_samples >= 80 * 1024 && aac_samples <= (aac_packets as u64) * 1024,
+            "{aac_res}"
+        );
+        assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
+
+        // 3. Budget refusal in Standard mode vs uncapped recovery in YOLO mode (R16):
+        //    Create a real audio-only AAC MKV whose single Tracks/CodecPrivate header (~96 KiB via
+        //    padding or a real FLAC/PCM track with a > 64 KiB element) exceeds an ultra-tight
+        //    48 KiB Standard ceiling, then verify Standard refuses cleanly and YOLO succeeds!
+        let large_header_mkv = data.path.join("budget_gated_audio.mkv");
+        {
+            let mut padded_asc = vec![0x11, 0x90];
+            padded_asc.resize(96 * 1024, 0);
+            let spec = MkvTrackSpec {
+                track_number: 1,
+                codec_id: "A_AAC".to_owned(),
+                codec_private: padded_asc,
+                language: *b"eng",
+                name: "AAC Audio".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Audio {
+                    sample_rate: 48_000,
+                    channels: 2,
+                },
+            };
+            let mut writer = MkvWriter::create(&large_header_mkv, "", &[spec]).unwrap();
+            let mut history = vec![[0.0f64; 1024]; 2];
+            let pcm_frame = vec![4_000i16; 1024 * 2];
+            for p in 0..8usize {
+                let pkt = aac_lc::encode_aac_lc_frame(&pcm_frame, &mut history, 2, 48_000, 128);
+                writer.write_block(1, (p as u64) * 400, true, &pkt).unwrap();
+            }
+        }
+        let gated_before = fs::read(&large_header_mkv).unwrap();
+
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(48 * 1024),
+            reserve: Some(0),
+        });
+        let budget_refused = recover(large_header_mkv.to_str().unwrap());
+        assert!(
+            budget_refused.is_err()
+                || budget_refused
+                    .as_ref()
+                    .is_ok_and(|v| v["recovered"] == false && v["verified"] == false),
+            "Standard mode with 48 KiB ceiling must refuse a 96 KiB Tracks allocation: {budget_refused:?}"
+        );
+        assert_eq!(
+            fs::read(&large_header_mkv).unwrap(),
+            gated_before,
+            "budget refusal must leave the MKV file untouched"
+        );
+        assert_eq!(shared_ledger().lock().unwrap().resident_system(), 0);
+
+        // Switching to YOLO mode lifts software ceilings with no hard caps.
+        let _ = apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(48 * 1024),
+            reserve: Some(0),
+        });
+        let yolo_res = recover(large_header_mkv.to_str().unwrap()).unwrap();
+        assert_eq!(yolo_res["recovered"], true, "{yolo_res}");
+        assert_eq!(yolo_res["verified"], true, "{yolo_res}");
+        assert!(inspect_mkv(&large_header_mkv).unwrap().finalized);
+
+        // Independently decode the recovered AAC MKV to confirm genuine playable audio.
+        let decoded_aac = mkv_audio::read_mkv_audio(&fs::read(&aac_mkv).unwrap())
+            .expect("recovered AAC MKV must decode cleanly");
+        assert_eq!(decoded_aac.track.sample_rate, 48_000);
+        assert_eq!(decoded_aac.track.channels, 2);
+        assert_eq!(decoded_aac.track.frames() as u64, aac_samples);
     }
 }
