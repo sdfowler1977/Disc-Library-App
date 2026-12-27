@@ -1410,6 +1410,18 @@ fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "bmp_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The bitmap sequence action must be text")?,
+            };
+            let allowed = crate::bmp_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown bmp_sequence field {key:?}"));
+                }
+            }
+        }
         "memory_budget" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -6409,6 +6421,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_mastering"
             | "audio_route"
             | "premiere_ingest"
+            | "bmp_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -6477,7 +6490,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     // the request map before the settings merge: for an operation whose
     // saved settings are defaults rather than redirects, a field the panel
     // names itself must survive the merge.
-    let named_request_keys: Vec<String> = if gui && matches!(name, "restore_presets" | "premiere_ingest")
+    let named_request_keys: Vec<String> = if gui
+        && matches!(name, "restore_presets" | "premiere_ingest")
     {
         explicit.keys().cloned().collect()
     } else {
@@ -6519,7 +6533,10 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections" || name == "audio_track_splitter" {
+        } else if name == "scene_collections"
+            || name == "audio_track_splitter"
+            || name == "bmp_sequence"
+        {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -6645,6 +6662,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "bmp_sequence" => Some("bmp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
@@ -7242,6 +7260,7 @@ pub(crate) fn run_operation(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
