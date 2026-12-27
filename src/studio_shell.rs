@@ -36,7 +36,7 @@ pub const STUDIO_HEADER_CHROME_SOURCE: &str =
 
 /// Live GUI action commands bound by the unified header chrome widget.
 pub const STUDIO_HEADER_CHROME_COMMANDS: [&str; 6] = [
-    "capmode:basic",
+    "capmode:standard",
     "capmode:professional",
     "nav_home",
     "capture_page",
@@ -55,7 +55,7 @@ pub const PRO_STUDIO_WORKSPACE_SOURCE: &str =
 
 /// Live GUI action commands bound by the Professional Mode studio workspace widget.
 pub const PRO_STUDIO_WORKSPACE_COMMANDS: [&str; 12] = [
-    "capmode:basic",
+    "capmode:standard",
     "capmode:professional",
     "pro:transition_exec",
     "pro:studio_mode",
@@ -80,7 +80,7 @@ pub const SETTINGS_STUDIO_JSON_SOURCE: &str =
 
 /// GUI action commands bound by the Studio Settings widget.
 pub const SETTINGS_STUDIO_JSON_COMMANDS: [&str; 9] = [
-    "capmode:basic",
+    "capmode:standard",
     "capmode:professional",
     "cfg:validate",
     "cfg:reload",

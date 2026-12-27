@@ -731,7 +731,7 @@ impl BasicRecorder {
             ));
             writer.set_video_config(encoder.avcc_record());
             self.clip = Some(InstantClip::new(
-                CaptureMode::Basic,
+                CaptureMode::Standard,
                 self.width,
                 self.height,
                 fps,

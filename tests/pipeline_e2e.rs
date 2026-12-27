@@ -3523,6 +3523,36 @@ mod mp4_mux;
 #[cfg(windows)]
 #[path = "../src/replay_buffer.rs"]
 mod replay_buffer;
+#[cfg(windows)]
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
+
+#[cfg(windows)]
+#[test]
+fn legacy_hevc_intake_rejects_incomplete_parameter_sets() {
+    let incomplete = [0, 0, 0, 1, 0x40, 1];
+    assert!(legacy_footage::hevc::decode_annexb_timed(&incomplete).is_err());
+    assert!(legacy_footage::hevc::decode_hvcc_samples(&[1, 1], &[]).is_err());
+}
+
+static LIVE_VCAM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+#[test]
+fn recorder_frames_reach_the_streaming_camera_ring() {
+    let _guard = LIVE_VCAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    streaming_outputs::reset_live_vcam_ring();
+    let bgra = [11, 22, 33, 255].repeat(64 * 48);
+    let receipt = streaming_backend::publish_live_recorder_vcam_frame(1, 64, 48, 25, 40, &bgra)
+        .expect("recorder frame publishes through shared streaming camera ring");
+    assert!(receipt.accepted);
+    assert_eq!(receipt.frames_published, 1);
+    assert_eq!(receipt.width, 64);
+    assert_eq!(receipt.height, 48);
+    assert_eq!(receipt.pts_ms, 40);
+    streaming_outputs::reset_live_vcam_ring();
+}
+
 // The planner's full tree reaches the queue, playback and provider stack,
 // which this standalone harness does not carry. The weights lookup the
 // quality module needs is copied verbatim from the source file.
@@ -3591,10 +3621,6 @@ pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 pub use disc_library::{monitor_picker, streaming_outputs, transport_srt};
 
 #[cfg(windows)]
-#[path = "../src/streaming_backend/camera.rs"]
-mod streaming_backend;
-
-#[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
 #[cfg(windows)]
@@ -3634,6 +3660,25 @@ use readers::legacy_footage;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
+#[cfg(windows)]
+mod per_app_audio {
+    #[path = "../../src/per_app_audio/source.rs"]
+    mod source;
+    pub(crate) use source::AppStream;
+    type R<T> = Result<T, String>;
+    fn text<'a>(input: &'a serde_json::Value, key: &str) -> R<Option<&'a str>> {
+        match input.get(key) {
+            None => Ok(None),
+            Some(serde_json::Value::String(s)) if !s.trim().is_empty() && !s.contains('\0') => {
+                Ok(Some(s.trim()))
+            }
+            Some(serde_json::Value::String(_)) => {
+                Err(format!("The {key} must not be blank or contain NUL."))
+            }
+            _ => Err(format!("The {key} must be text.")),
+        }
+    }
+}
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
@@ -5221,6 +5266,7 @@ fn multi_monitor_enumeration_reports_sane_geometry() {
 
 #[test]
 fn production_virtual_camera_wiring_validates_inputs_and_returns_receipts() {
+    let _guard = LIVE_VCAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     disc_library::streaming_outputs::reset_live_vcam_ring();
     // Invalid geometry and truncated BGRA payloads must truthfully fail, never silently succeed.
     assert!(

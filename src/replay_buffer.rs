@@ -49,62 +49,63 @@ pub enum PacketKind {
     /// Primary Program Mix audio block (Track 0). Audio keeps its own timeline
     /// and interleaves with the picture packets.
     Audio,
-    /// Isolated auxiliary audio track block (`1..=5`, e.g. Track 1 = Microphone,
-    /// Track 2 = VOD Clean, Track 3 = Desktop Audio) carried alongside Track 0
-    /// for OBS-grade multi-track instant replay clips.
-    AudioAux(u8),
+    /// Isolated auxiliary audio block, indexed in the active recording layout.
+    AudioAux(usize),
 }
 
 impl PacketKind {
-    /// Maximum simultaneous audio tracks retained in one replay ring.
-    pub const MAX_AUDIO_TRACKS: u8 = 6;
+    /// Original clip format used single-byte codes for these six slots.
+    pub const INLINE_AUDIO_TRACKS: usize = 6;
+    pub const EXTENDED_AUDIO_CODE: u8 = 0x80;
 
     /// Whether this packet carries audio samples (primary or auxiliary track).
     pub fn is_audio(self) -> bool {
         matches!(self, PacketKind::Audio | PacketKind::AudioAux(_))
     }
 
-    /// Zero-based audio track index (`0` = Program Mix, `1` = Microphone,
-    /// `2` = VOD Clean, `3` = Desktop Audio, `4..=5` = Aux), or `None` for video/config.
-    pub fn audio_track_index(self) -> Option<u8> {
+    /// Zero-based audio track index, or `None` for video/config.
+    pub fn audio_track_index(self) -> Option<usize> {
         match self {
             PacketKind::Audio => Some(0),
-            PacketKind::AudioAux(track) => Some(track.clamp(1, Self::MAX_AUDIO_TRACKS - 1)),
+            PacketKind::AudioAux(track) => Some(track),
             _ => None,
         }
     }
 
     /// Construct the packet kind for a zero-based audio track index.
-    pub fn audio_for_track(track_index: u8) -> PacketKind {
+    pub fn audio_for_track(track_index: usize) -> PacketKind {
         if track_index == 0 {
             PacketKind::Audio
         } else {
-            PacketKind::AudioAux(track_index.min(Self::MAX_AUDIO_TRACKS - 1))
+            PacketKind::AudioAux(track_index)
         }
     }
 
     /// Human-readable MP4 track label for a zero-based audio track index.
-    pub fn audio_track_label(track_index: u8) -> &'static str {
+    pub fn audio_track_label(track_index: usize) -> &'static str {
         match track_index {
             0 => "Program Mix",
             1 => "Microphone",
             2 => "VOD Clean",
             3 => "Desktop Audio",
             4 => "Aux Track 5",
-            _ => "Aux Track 6",
+            5 => "Aux Track 6",
+            _ => "Auxiliary Audio",
         }
     }
 
     /// The wire byte for this kind.
     /// Primary stream packets use `0..=3`; auxiliary multi-track audio packets
-    /// use the high-bit namespace `0x81..=0x85` (`0x80 | track_index`).
+    /// use `0x81..=0x85` or `0x80` followed by the full index in the clip.
     pub fn code(self) -> u8 {
         match self {
             PacketKind::Config => 0,
             PacketKind::KeyFrame => 1,
             PacketKind::DeltaFrame => 2,
             PacketKind::Audio => 3,
-            PacketKind::AudioAux(track) => 0x80 | track.clamp(1, Self::MAX_AUDIO_TRACKS - 1),
+            PacketKind::AudioAux(track) if (1..Self::INLINE_AUDIO_TRACKS).contains(&track) =>
+                0x80 | track as u8,
+            PacketKind::AudioAux(_) => Self::EXTENDED_AUDIO_CODE,
         }
     }
 
@@ -115,7 +116,7 @@ impl PacketKind {
             1 => PacketKind::KeyFrame,
             2 => PacketKind::DeltaFrame,
             3 => PacketKind::Audio,
-            0x81..=0x85 => PacketKind::AudioAux(code & 0x7F),
+            0x81..=0x85 => PacketKind::AudioAux(usize::from(code & 0x7F)),
             _ => return None,
         })
     }
@@ -141,18 +142,18 @@ pub struct ReplayPacket {
 /// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureMode {
-    /// The Basic mode: hands-free recording of what plays.
-    Basic,
+    /// The Standard mode: automated, professional-grade recording of what plays.
+    Standard,
     /// The Professional mode: the scene compositor and its outputs.
     Professional,
 }
 
 impl CaptureMode {
     /// The label the product shows for the mode. The Capture tab offers a
-    /// Basic and a Professional button, and the label names the button.
+    /// Standard and a Professional button, and the label names the button.
     pub fn label(self) -> &'static str {
         match self {
-            CaptureMode::Basic => "Basic Mode",
+            CaptureMode::Standard => "Standard Mode",
             CaptureMode::Professional => "Professional Mode",
         }
     }
@@ -160,19 +161,19 @@ impl CaptureMode {
     /// The value a saved configuration carries for the mode.
     pub fn saved_value(self) -> &'static str {
         match self {
-            CaptureMode::Basic => "basic",
+            CaptureMode::Standard => "standard",
             CaptureMode::Professional => "professional",
         }
     }
 
     /// The mode a saved configuration value selects, or None for a value
-    /// outside the set. A configuration saved before the mode was renamed
-    /// carries `advanced`; that value migrates to Professional seamlessly
-    /// and the product writes `professional` from that point on. The
-    /// migration map is the only place the retired token remains.
+    /// outside the set. Configurations saved before the mode names were
+    /// standardized may carry `basic` (migrating to Standard) or `advanced`
+    /// (migrating to Professional); the product writes `standard` or
+    /// `professional` from that point on.
     pub fn from_saved_value(value: &str) -> Option<CaptureMode> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "basic" => Some(CaptureMode::Basic),
+            "standard" | "basic" => Some(CaptureMode::Standard),
             "professional" | "advanced" => Some(CaptureMode::Professional),
             _ => None,
         }
@@ -180,7 +181,7 @@ impl CaptureMode {
 
     /// Every mode, in the order the product offers them.
     pub fn all() -> [CaptureMode; 2] {
-        [CaptureMode::Basic, CaptureMode::Professional]
+        [CaptureMode::Standard, CaptureMode::Professional]
     }
 }
 
@@ -256,7 +257,7 @@ impl ReplayConfig {
 impl Default for ReplayConfig {
     /// The default settings for the Basic mode.
     fn default() -> Self {
-        ReplayConfig::default_for(CaptureMode::Basic)
+        ReplayConfig::default_for(CaptureMode::Standard)
     }
 }
 
@@ -309,6 +310,9 @@ impl std::error::Error for ReplayError {}
 /// byte budget. It holds no thread, no file and no unsafe code.
 #[derive(Clone, Debug)]
 pub struct ReplayBuffer {
+    /// Recording-only layout. Isolated application stems can contain material
+    /// deliberately excluded from streaming and must stay off the network.
+    pub recording_labels: Vec<String>,
     config: ReplayConfig,
     retained: Vec<ReplayPacket>,
     resident: u64,
@@ -327,6 +331,7 @@ impl ReplayBuffer {
     /// Build an empty ring for a configuration.
     pub fn new(config: ReplayConfig) -> ReplayBuffer {
         ReplayBuffer {
+            recording_labels: Vec::new(),
             config,
             retained: Vec::new(),
             resident: 0,
@@ -422,11 +427,11 @@ impl ReplayBuffer {
     /// Non-destructive read of up to `max_packets` most recent retained audio
     /// packets as `(track_index, pts_ms, pcm_bytes)`.
     #[allow(dead_code)]
-    pub fn retained_audio_packets(&self, max_packets: usize) -> Vec<(u8, u64, Vec<u8>)> {
+    pub fn retained_audio_packets(&self, max_packets: usize) -> Vec<(usize, u64, Vec<u8>)> {
         if max_packets == 0 {
             return Vec::new();
         }
-        let mut out: Vec<(u8, u64, Vec<u8>)> = self
+        let mut out: Vec<(usize, u64, Vec<u8>)> = self
             .retained
             .iter()
             .rev()
@@ -871,8 +876,8 @@ pub struct FlushedClip {
 
 impl FlushedClip {
     /// Sorted unique zero-based audio track indices present in this clip.
-    pub fn audio_track_indices(&self) -> Vec<u8> {
-        let mut tracks: Vec<u8> = self
+    pub fn audio_track_indices(&self) -> Vec<usize> {
+        let mut tracks: Vec<usize> = self
             .packets
             .iter()
             .filter_map(|p| p.kind.audio_track_index())
@@ -951,7 +956,7 @@ mod tests {
     #[test]
     fn a_zero_retention_window_is_refused() {
         assert_eq!(
-            ReplayConfig::new(CaptureMode::Basic, 0, 1024).unwrap_err(),
+            ReplayConfig::new(CaptureMode::Standard, 0, 1024).unwrap_err(),
             ReplayError::ZeroRetention
         );
         assert!(ReplayConfig::new(CaptureMode::Professional, 0, 1024).is_err());
@@ -959,14 +964,14 @@ mod tests {
 
     #[test]
     fn a_zero_byte_budget_is_refused() {
-        assert!(ReplayConfig::new(CaptureMode::Basic, 1000, 0).is_err());
+        assert!(ReplayConfig::new(CaptureMode::Standard, 1000, 0).is_err());
         assert!(ReplayConfig::new(CaptureMode::Professional, 1000, 0).is_err());
     }
 
     #[test]
     fn the_default_settings_carry_a_window_and_a_budget() {
         let config = ReplayConfig::default();
-        assert_eq!(config.mode(), CaptureMode::Basic);
+        assert_eq!(config.mode(), CaptureMode::Standard);
         assert!(config.retention_ms() > 0);
         assert!(config.budget_bytes() > 0);
         let professional = ReplayConfig::default_for(CaptureMode::Professional);
@@ -977,15 +982,15 @@ mod tests {
 
     #[test]
     fn the_modes_carry_their_labels() {
-        assert_eq!(CaptureMode::Basic.label(), "Basic Mode");
+        assert_eq!(CaptureMode::Standard.label(), "Standard Mode");
         assert_eq!(CaptureMode::Professional.label(), "Professional Mode");
-        assert_eq!(CaptureMode::all(), [CaptureMode::Basic, CaptureMode::Professional]);
+        assert_eq!(CaptureMode::all(), [CaptureMode::Standard, CaptureMode::Professional]);
     }
 
     #[test]
     fn a_saved_value_migrates_seamlessly() {
         // The value a saved configuration carries for each mode.
-        assert_eq!(CaptureMode::Basic.saved_value(), "basic");
+        assert_eq!(CaptureMode::Standard.saved_value(), "standard");
         assert_eq!(CaptureMode::Professional.saved_value(), "professional");
         // Every mode resolves from the value it writes.
         for mode in CaptureMode::all() {
@@ -994,8 +999,15 @@ mod tests {
                 Some(mode)
             );
         }
-        // The retired value migrates to Professional, whatever its case or
-        // the whitespace around it.
+        // Retired values migrate cleanly to Standard / Professional.
+        assert_eq!(
+            CaptureMode::from_saved_value("basic"),
+            Some(CaptureMode::Standard)
+        );
+        assert_eq!(
+            CaptureMode::from_saved_value("  Basic  "),
+            Some(CaptureMode::Standard)
+        );
         assert_eq!(
             CaptureMode::from_saved_value("advanced"),
             Some(CaptureMode::Professional)
@@ -1025,7 +1037,7 @@ mod tests {
 
     #[test]
     fn a_packet_larger_than_the_budget_is_refused_and_nothing_changes() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 100);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 100);
         assert!(ring
             .push(packet(PacketKind::KeyFrame, 0, 101))
             .is_err());
@@ -1039,7 +1051,7 @@ mod tests {
 
     #[test]
     fn a_configuration_packet_waits_for_the_key_frame_it_configures() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1024);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1024);
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         assert!(ring.is_empty());
         assert!(ring.inspect().pending_configuration);
@@ -1057,7 +1069,7 @@ mod tests {
 
     #[test]
     fn the_window_drops_what_is_older_than_its_span() {
-        let mut ring = buffer(CaptureMode::Basic, 1_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 1_000, 1 << 20);
         for (pts, size) in [(0, 10), (100, 10), (5_000, 10), (5_100, 10)] {
             ring.push(packet(PacketKind::DeltaFrame, pts, size))
                 .unwrap();
@@ -1073,7 +1085,7 @@ mod tests {
 
     #[test]
     fn the_window_keeps_the_key_frame_that_governs_a_live_difference() {
-        let mut ring = buffer(CaptureMode::Basic, 1_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 1_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 100, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 1_200, 10)).unwrap();
@@ -1089,7 +1101,7 @@ mod tests {
 
     #[test]
     fn a_packet_exactly_one_window_old_is_kept() {
-        let mut ring = buffer(CaptureMode::Basic, 1_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 1_000, 1 << 20);
         // Two headless differences: the first is exactly one window old when
         // the second arrives, and the inclusive window keeps it.
         ring.push(packet(PacketKind::DeltaFrame, 0, 10)).unwrap();
@@ -1100,7 +1112,7 @@ mod tests {
 
     #[test]
     fn the_window_is_anchored_on_the_newest_timestamp_seen() {
-        let mut ring = buffer(CaptureMode::Basic, 2_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 2_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 5_000, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 5_033, 10)).unwrap();
         // A late audio block from before the window: the anchor stays at
@@ -1114,7 +1126,7 @@ mod tests {
 
     #[test]
     fn the_byte_budget_keeps_the_newest_group_that_fits() {
-        let mut ring = buffer(CaptureMode::Basic, 1_000_000, 250);
+        let mut ring = buffer(CaptureMode::Standard, 1_000_000, 250);
         ring.push(packet(PacketKind::KeyFrame, 0, 100)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 33, 100)).unwrap();
         assert_eq!(ring.resident_bytes(), 200);
@@ -1134,7 +1146,7 @@ mod tests {
 
     #[test]
     fn the_byte_budget_drops_a_group_it_cannot_hold() {
-        let mut ring = buffer(CaptureMode::Basic, 1_000_000, 150);
+        let mut ring = buffer(CaptureMode::Standard, 1_000_000, 150);
         ring.push(packet(PacketKind::KeyFrame, 0, 100)).unwrap();
         // The difference pushes the ring to 200 bytes against a 150 budget.
         // No group-aligned suffix fits, so the ring drops from the front and
@@ -1152,7 +1164,7 @@ mod tests {
         // ring over the budget. The configuration fits together with the
         // newest key frame, so the trim keeps that suffix and drops only the
         // old group: the configuration is not orphaned.
-        let mut ring = buffer(CaptureMode::Basic, 1_000_000, 70);
+        let mut ring = buffer(CaptureMode::Standard, 1_000_000, 70);
         ring.push(packet(PacketKind::KeyFrame, 0, 30)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 33, 30)).unwrap();
         assert_eq!(ring.resident_bytes(), 60);
@@ -1169,7 +1181,7 @@ mod tests {
 
     #[test]
     fn a_flush_ending_before_every_packet_hands_over_nothing() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 5_000, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 5_033, 10)).unwrap();
         // The flush ends at 1_000, before every packet, and no key frame
@@ -1184,7 +1196,7 @@ mod tests {
 
     #[test]
     fn a_full_flush_leaves_the_pending_configuration() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 0, 16)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 33, 16)).unwrap();
@@ -1200,7 +1212,7 @@ mod tests {
 
     #[test]
     fn an_audio_only_buffer_flushes_as_audio() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::Audio, 0, 64)).unwrap();
         ring.push(packet(PacketKind::Audio, 33, 64)).unwrap();
         let clip = ring.flush(33, 1_000).unwrap();
@@ -1214,7 +1226,7 @@ mod tests {
 
     #[test]
     fn a_clip_covers_at_least_the_requested_window() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 100, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 2_000, 10)).unwrap();
@@ -1236,7 +1248,7 @@ mod tests {
 
     #[test]
     fn a_flush_with_no_key_frame_at_the_window_start_trims_its_front() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::DeltaFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 1_000, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 1_100, 10)).unwrap();
@@ -1256,7 +1268,7 @@ mod tests {
 
     #[test]
     fn the_configuration_packet_travels_with_its_key_frame_into_the_clip() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 0, 16)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 100, 16)).unwrap();
@@ -1271,7 +1283,7 @@ mod tests {
 
     #[test]
     fn audio_older_than_the_clip_video_start_is_left_out() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 1_000, 10)).unwrap();
         ring.push(packet(PacketKind::Audio, 950, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 1_033, 10)).unwrap();
@@ -1297,7 +1309,7 @@ mod tests {
 
     #[test]
     fn packets_newer_than_the_flush_end_stay_in_the_ring() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 100, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 1_000, 10)).unwrap();
@@ -1312,7 +1324,7 @@ mod tests {
 
     #[test]
     fn a_full_flush_hands_over_everything() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 33, 10)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 66, 10)).unwrap();
@@ -1333,7 +1345,7 @@ mod tests {
 
     #[test]
     fn flushing_an_empty_buffer_hands_over_nothing() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         let clip = ring.flush(1_000, 500).unwrap();
         assert_eq!(clip.packet_count, 0);
         assert_eq!(clip.duration_ms, 0);
@@ -1346,7 +1358,7 @@ mod tests {
 
     #[test]
     fn a_clip_from_a_group_that_started_before_the_buffer_began_reports_it() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         // The feed begins mid-group: two differences, then a key frame.
         ring.push(packet(PacketKind::DeltaFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 33, 10)).unwrap();
@@ -1387,7 +1399,7 @@ mod tests {
         assert_eq!(clips[0].end_ms, clips[1].end_ms);
         assert_eq!(clips[0].duration_ms, clips[1].duration_ms);
         assert_eq!(clips[0].byte_count, clips[1].byte_count);
-        assert_eq!(clips[0].mode, CaptureMode::Basic);
+        assert_eq!(clips[0].mode, CaptureMode::Standard);
         assert_eq!(clips[1].mode, CaptureMode::Professional);
     }
 
@@ -1424,7 +1436,7 @@ mod tests {
 
     #[test]
     fn clearing_a_buffer_empties_it() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 0, 16)).unwrap();
         ring.clear();
@@ -1439,13 +1451,13 @@ mod tests {
 
     #[test]
     fn a_zero_millisecond_flush_window_is_refused() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         assert_eq!(ring.flush(1_000, 0).unwrap_err(), ReplayError::ZeroWindow);
     }
 
     #[test]
     fn the_receipt_reports_the_requested_and_the_actual_windows() {
-        let mut ring = buffer(CaptureMode::Basic, 60_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 60_000, 1 << 20);
         ring.push(packet(PacketKind::KeyFrame, 0, 10)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 500, 10)).unwrap();
         let clip = ring.flush(500, 1_000).unwrap();
@@ -1460,7 +1472,7 @@ mod tests {
 
     #[test]
     fn reconfigure_preserves_packets_and_enforces_shrunk_window_and_budget() {
-        let mut ring = buffer(CaptureMode::Basic, 10_000, 1024);
+        let mut ring = buffer(CaptureMode::Standard, 10_000, 1024);
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 0, 100)).unwrap();
         ring.push(packet(PacketKind::DeltaFrame, 500, 100)).unwrap();
@@ -1470,16 +1482,16 @@ mod tests {
         ring.push(packet(PacketKind::Config, 9_000, 8)).unwrap();
 
         // Growing retention keeps mode, budget, packets, and pending config.
-        let grown = ReplayConfig::new(CaptureMode::Basic, 30_000, 1024).unwrap();
+        let grown = ReplayConfig::new(CaptureMode::Standard, 30_000, 1024).unwrap();
         ring.reconfigure(grown);
         let w = ring.inspect();
-        assert_eq!(w.mode, CaptureMode::Basic);
+        assert_eq!(w.mode, CaptureMode::Standard);
         assert_eq!(w.budget_bytes, 1024);
         assert_eq!(w.packet_count, 6);
         assert!(w.pending_configuration);
 
         // Shrinking retention immediately drops expired groups.
-        let shrunk = ReplayConfig::new(CaptureMode::Basic, 4_000, 1024).unwrap();
+        let shrunk = ReplayConfig::new(CaptureMode::Standard, 4_000, 1024).unwrap();
         ring.reconfigure(shrunk);
         let w = ring.inspect();
         assert_eq!(w.oldest_pts_ms, Some(4_000));
@@ -1487,7 +1499,7 @@ mod tests {
         assert!(w.starts_at_keyframe);
 
         // Shrinking budget immediately enforces resident_bytes <= budget_bytes.
-        let tight = ReplayConfig::new(CaptureMode::Basic, 4_000, 120).unwrap();
+        let tight = ReplayConfig::new(CaptureMode::Standard, 4_000, 120).unwrap();
         ring.reconfigure(tight);
         let w = ring.inspect();
         assert!(w.resident_bytes <= 120);
@@ -1496,7 +1508,7 @@ mod tests {
 
     #[test]
     fn audio_interleaved_window_trim_preserves_governing_keyframe() {
-        let mut ring = buffer(CaptureMode::Basic, 2_000, 1 << 20);
+        let mut ring = buffer(CaptureMode::Standard, 2_000, 1 << 20);
         ring.push(packet(PacketKind::Config, 0, 8)).unwrap();
         ring.push(packet(PacketKind::KeyFrame, 0, 16)).unwrap();
         ring.push(packet(PacketKind::Audio, 1_500, 16)).unwrap();
@@ -1511,7 +1523,7 @@ mod tests {
 
     #[test]
     fn multitrack_audio_roundtrips_wire_codes_and_flushes_all_tracks_aligned() {
-        for idx in 0..PacketKind::MAX_AUDIO_TRACKS {
+        for idx in 0..PacketKind::INLINE_AUDIO_TRACKS {
             let kind = PacketKind::audio_for_track(idx);
             assert!(kind.is_audio());
             assert_eq!(kind.audio_track_index(), Some(idx));
