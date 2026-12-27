@@ -141,7 +141,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:77a70171af8d38af01f94b0ffc0c1fb03693b92b9b237ddcbd7e05314dc9f4ac",
+  "content_digest": "sha256:74d4eeadab6c42771a7347ecca57e766ad581552ad720bb4fb7c088c50f772ba",
   "data_contracts": [
     "capture.studio",
     "capture.studio.status",
@@ -160,14 +160,16 @@
     ],
     "validator_role": "diagnostic_only"
   },
-  "format": "widget.declaration",
+  "format": "dazzle.source.v3",
   "host_contract": {
     "caller_owned": true,
-    "format": "widget.host",
-    "host_id": "host.widget",
+    "format": "dazzle.universal-host.v1",
+    "host_id": "host.dazzle.universal",
+    "host_version": "1.0.0",
     "slot_catalog": {
       "catalog": "slot_catalog.widget",
       "ownership": "widget_owned",
+      "schema_version": 2,
       "slots": [
         "content",
         "decoration",
@@ -212,9 +214,10 @@
     "provider_world_authority": false
   },
   "migration": {
-    "migration_policy": "preserve_stable_ids",
+    "migration_policy": "native_v3_preserve_stable_ids",
     "replacement": "none",
-    "source_format": "widget.declaration"
+    "source_format": "dazzle.source.v3",
+    "source_schema": 3
   },
   "object_tree": {
     "children": [
@@ -251,7 +254,7 @@
         },
         "slot": "decoration",
         "stable_id": "0e087418-dfc6-514c-b880-6f95bb4c594a",
-        "type": "component.layout.group",
+        "type": "component.v3.layout.group",
         "widget_class": "group"
       },
       {
@@ -292,7 +295,7 @@
                 },
                 "slot": "content",
                 "stable_id": "25c97585-c6cb-51d0-bf21-87adc6b8331b",
-                "type": "component.control.toggle",
+                "type": "component.v3.control.toggle",
                 "widget_class": "toggle"
               },
               {
@@ -329,7 +332,7 @@
                 },
                 "slot": "content",
                 "stable_id": "9ef9b118-2245-5a37-9eb3-13a6a300b811",
-                "type": "component.control.toggle",
+                "type": "component.v3.control.toggle",
                 "widget_class": "toggle"
               }
             ],
@@ -370,7 +373,7 @@
             },
             "slot": "content",
             "stable_id": "2c2ecc56-50ff-55e7-9b73-dd64c20180c9",
-            "type": "component.layout.group",
+            "type": "component.v3.layout.group",
             "widget_class": "group"
           },
           {
@@ -409,7 +412,7 @@
             },
             "slot": "content",
             "stable_id": "6f61e08f-0163-568c-9c99-1f781b256384",
-            "type": "component.control.choice_list",
+            "type": "component.v3.control.choice_list",
             "widget_class": "choice_list"
           },
           {
@@ -449,7 +452,7 @@
             },
             "slot": "content",
             "stable_id": "3d96eee0-03d0-5c39-bad0-17c2f3a880a3",
-            "type": "component.control.text_field",
+            "type": "component.v3.control.text_field",
             "widget_class": "text_field"
           },
           {
@@ -489,7 +492,7 @@
             },
             "slot": "content",
             "stable_id": "3aa7c617-ba86-5690-97a0-5f2ceb0ba907",
-            "type": "component.control.text_field",
+            "type": "component.v3.control.text_field",
             "widget_class": "text_field"
           },
           {
@@ -528,7 +531,7 @@
             },
             "slot": "content",
             "stable_id": "c6e2edb8-f418-59de-ba21-baba534fbf58",
-            "type": "component.control.choice_list",
+            "type": "component.v3.control.choice_list",
             "widget_class": "choice_list"
           },
           {
@@ -566,7 +569,7 @@
             },
             "slot": "content",
             "stable_id": "1e95da22-ee99-5f25-994a-91b296b0211a",
-            "type": "component.control.switch",
+            "type": "component.v3.control.switch",
             "widget_class": "switch"
           },
           {
@@ -604,7 +607,7 @@
             },
             "slot": "content",
             "stable_id": "09e0b769-8d2e-528c-9168-0e31184e97fa",
-            "type": "component.control.switch",
+            "type": "component.v3.control.switch",
             "widget_class": "switch"
           },
           {
@@ -643,7 +646,7 @@
             },
             "slot": "content",
             "stable_id": "2627fdf4-60b0-5942-af7c-5d0904da9a13",
-            "type": "component.control.choice_list",
+            "type": "component.v3.control.choice_list",
             "widget_class": "choice_list"
           }
         ],
@@ -676,7 +679,7 @@
         },
         "slot": "content",
         "stable_id": "1aea9998-ef62-57c2-a92e-97007cd62d25",
-        "type": "component.layout.group",
+        "type": "component.v3.layout.group",
         "widget_class": "group"
       },
       {
@@ -721,7 +724,7 @@
         },
         "slot": "status",
         "stable_id": "243e3ce2-8298-5f06-893b-23a357a657e7",
-        "type": "component.feedback.state_surface",
+        "type": "component.v3.feedback.state_surface",
         "widget_class": "state_surface"
       },
       {
@@ -756,7 +759,7 @@
         },
         "slot": "actions",
         "stable_id": "327ee025-6a6c-5e9f-a57e-fb1fce3b4ab5",
-        "type": "component.control.button",
+        "type": "component.v3.control.button",
         "widget_class": "button"
       },
       {
@@ -791,7 +794,7 @@
         },
         "slot": "actions",
         "stable_id": "3ca4e3b1-2044-5161-b04d-36d2ae511a47",
-        "type": "component.control.button",
+        "type": "component.v3.control.button",
         "widget_class": "button"
       },
       {
@@ -826,7 +829,7 @@
         },
         "slot": "actions",
         "stable_id": "b4d846d0-c20b-5dd0-99e7-a15e5f9dce6b",
-        "type": "component.control.button",
+        "type": "component.v3.control.button",
         "widget_class": "button"
       }
     ],
@@ -859,7 +862,7 @@
     },
     "slot": "root",
     "stable_id": "0aa33812-d2fb-5cda-9c7c-0f8f1c698666",
-    "type": "component.layout.group",
+    "type": "component.v3.layout.group",
     "widget_class": "widget"
   },
   "observability_contract": {
