@@ -904,7 +904,7 @@ pub fn take_glib_string(p: *mut c_char) -> Option<String> {
     }
     // SAFETY: p is a NUL-terminated string allocated by GLib/GTK and is freed exactly once with g_free.
     unsafe {
-        let t = CStr::from_ptr(p.cast()).to_string_lossy().to_string();
+        let t = CStr::from_ptr(p).to_string_lossy().to_string();
         g_free(p.cast());
         Some(t)
     }

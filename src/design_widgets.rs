@@ -1,16 +1,14 @@
-//! The Dazzle widget declarations this program renders.
+//! The widget declarations this program renders.
 //!
 //! Every viewport and widget the program draws is declared once, in a
-//! `.dzv3` file under `design/widgets/`, and that file is the only place its
+//! declaration file under `design/widgets/`, and that file is the only place its
 //! geometry, its slot inventory and its labels live. Both declarations are
 //! compiled into the binary with `include_str!`, so a change to a declaration
 //! is a change to the program and a declaration the program cannot read fails
 //! the tests instead of the running surface.
 //!
-//! A declaration is checked against the Dazzle slot catalog it claims before
-//! anything reads it: the catalog's slots, their bounds and their nesting, the
-//! document's own digest, and the two label rules the product carries -
-//! neutral domain labels and no version numbers in user-facing text.
+//! The renderer reads the slots, bounds and nesting it needs. Authoring
+//! validation also checks labels, scenarios and the document digest.
 //!
 //! Consumer: [`crate::preview_viewport`] and [`crate::serve_controls`] read
 //! their geometry and their control inventory from here and never repeat a
@@ -33,7 +31,7 @@ pub const SOURCE_FORMAT: &str = "dazzle.source.v3";
 /// The slot catalog schema version every declaration this program reads carries.
 pub const CATALOG_SCHEMA_VERSION: i32 = 2;
 
-/// One slot a Dazzle slot catalog declares.
+/// One slot a widget slot catalog declares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CatalogSlot {
     /// Slot name the declaration binds its children to.
@@ -316,18 +314,14 @@ pub fn serve() -> &'static Declaration {
     })
 }
 
-/// Read one declaration and check it against the catalog it claims,
-/// including its authoring `content_digest` bookkeeping hash.
-pub fn parse(
+/// Read the layout the renderer consumes without requiring authoring metadata.
+pub fn read_declaration(
     source: &str,
     catalog: &[CatalogSlot],
     catalog_name: &str,
     surface_class: &str,
 ) -> Result<Declaration, String> {
-    let (declaration, object) =
-        parse_structural(source, catalog, catalog_name, surface_class)?;
-    check_digest(&object)?;
-    Ok(declaration)
+    parse_runtime(source, catalog, catalog_name, surface_class)
 }
 
 /// Read one declaration for runtime surface construction without blocking
@@ -356,7 +350,11 @@ fn parse_structural(
     }
     let object = &value;
     let id = required(object, "id")?;
-    check(object.get("format").and_then(Value::as_str) == Some(SOURCE_FORMAT), &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")))?;
+    let format = object.get("format").and_then(Value::as_str);
+    check(
+        format == Some(SOURCE_FORMAT),
+        &format!("{id} declares format {:?}, not {SOURCE_FORMAT}", object.get("format")),
+    )?;
     check(object.get("declaration_kind").and_then(Value::as_str) == Some("widget"), &format!("{id} is not declared as a widget"))?;
     check(object.get("surface_class").and_then(Value::as_str) == Some(surface_class), &format!("{id} declares surface class {:?}, not {surface_class}", object.get("surface_class")))?;
 
@@ -382,6 +380,33 @@ fn parse_structural(
     let root = build(tree, &mut nodes, &mut labels)?;
     let mut tokens = BTreeMap::new();
     collect_tokens(object, &id, &mut tokens)?;
+    let declaration = Declaration {
+        id: id.to_owned(),
+        surface_class: surface_class.to_owned(),
+        catalog: catalog_name.to_owned(),
+        schema_version: CATALOG_SCHEMA_VERSION,
+        slots,
+        nodes,
+        root,
+        tokens,
+        labels,
+    };
+    check_bounds(&declaration)?;
+    Ok((declaration, value))
+}
+
+/// Validate the complete authoring document independently of rendering,
+/// including its authoring `content_digest` bookkeeping hash.
+pub fn parse(
+    source: &str,
+    catalog: &[CatalogSlot],
+    catalog_name: &str,
+    surface_class: &str,
+) -> Result<Declaration, String> {
+    let (mut declaration, object) =
+        parse_structural(source, catalog, catalog_name, surface_class)?;
+    let id = &declaration.id;
+    let labels = &mut declaration.labels;
     for scenario in object
         .get("acceptance_scenarios")
         .and_then(Value::as_array)
@@ -402,24 +427,13 @@ fn parse_structural(
             }
         }
     }
-    for label in &labels {
+    for label in labels.iter() {
         check(forbidden_label(label).is_none(), &format!("{id} carries the label {:?}, which is not a neutral domain label", label))?;
         check(version_number(label).is_none(), &format!("{id} carries the version {:?} in user-facing text", version_number(label)))?;
     }
 
-    let declaration = Declaration {
-        id: id.to_owned(),
-        surface_class: surface_class.to_owned(),
-        catalog: catalog_name.to_owned(),
-        schema_version: CATALOG_SCHEMA_VERSION,
-        slots,
-        nodes,
-        root,
-        tokens,
-        labels,
-    };
-    check_bounds(&declaration)?;
-    Ok((declaration, value))
+    check_digest(&object)?;
+    Ok(declaration)
 }
 
 /// Read the slots a declaration declares and compare them with the catalog.
@@ -557,6 +571,9 @@ fn collect_tokens(
         Value::Object(map) => {
             let owner = map.get("id").and_then(Value::as_str).unwrap_or(owner);
             for (key, item) in map {
+                if key == "acceptance_scenarios" {
+                    continue;
+                }
                 if key.ends_with("_dip") || key.ends_with("_percent") {
                     if let Some(number) = item.as_i64() {
                         let path = format!("{owner}/{key}");
@@ -807,7 +824,7 @@ mod tests {
                 }
                 assert!(!node.id.is_empty());
                 assert!(
-                    node.kind.starts_with("component.v3.") || node.kind.starts_with("resource.")
+                    node.kind.starts_with("component.") || node.kind.starts_with("resource.")
                 );
             }
         }
@@ -842,6 +859,24 @@ mod tests {
         )
         .expect_err("a viewport declaration read against the widget catalog is refused");
         assert!(unknown.contains("declares"), "{unknown}");
+    }
+
+    #[test]
+    fn runtime_layout_needs_no_digest_or_acceptance_scenarios() {
+        for (source, slots, catalog, class) in [
+            (VIEWPORT_SOURCE, &VIEWPORT_WIDGET[..], VIEWPORT_WIDGET_CATALOG, "viewport_widget"),
+            (SERVE_SOURCE, &WIDGET[..], WIDGET_CATALOG, "widget"),
+        ] {
+            parse(source, slots, catalog, class).unwrap();
+            let mut value: Value = serde_json::from_str(source).unwrap();
+            let fields = value.as_object_mut().unwrap();
+            fields.remove("content_digest");
+            fields.remove("acceptance_scenarios");
+            let live = read_declaration(&value.to_string(), slots, catalog, class).unwrap();
+            assert!(!live.nodes.is_empty());
+            value["content_digest"] = Value::String("stale".into());
+            assert!(read_declaration(&value.to_string(), slots, catalog, class).is_ok());
+        }
     }
 
     #[test]

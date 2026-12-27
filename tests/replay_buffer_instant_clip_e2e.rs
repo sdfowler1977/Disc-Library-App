@@ -1602,3 +1602,161 @@ fn ordinary_public_live_capture_and_replay_save_preserves_more_than_six_audio_tr
 
     drop(server);
 }
+
+#[test]
+fn public_mkv_replay_save_preserves_existing_clip_and_leaves_no_staging_artifacts_e2e() {
+    use disc_library::media_pipeline::mkv::read_mkv_media;
+    let root = scratch_root("replay-mkv-atomic-no-replace-e2e");
+    let mut rows = [""; 11];
+    rows[9] = "true";
+    fs::write(root.join("settings"), rows.join("\n")).unwrap();
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &root)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("/mcp"), "server MCP door: {line}");
+    let key = fs::read_to_string(root.join("server.key")).unwrap();
+
+    let call = |name: &str, arguments: Value| -> Value {
+        let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":name,"arguments":arguments}})
+        .to_string();
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        write!(
+            socket,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{}",
+            key.trim(),
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        let reply: Value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1)
+            .unwrap_or_else(|error| panic!("RPC response: {error}: {response}"));
+        reply["result"].clone()
+    };
+
+    let out_dir = root.join("mkv-clips");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. Live capture MKV replay save when `protected-live.mkv` already exists.
+    let existing_live = out_dir.join("protected-live.mkv");
+    let live_sentinel = b"EXISTING-LIVE-MKV-CLIP-PROTECTED";
+    fs::write(&existing_live, live_sentinel).unwrap();
+
+    let scene = call("scene_new", json!({"name":"Atomic_MKV","width":64,"height":64}));
+    assert_eq!(scene["isError"], false, "{scene}");
+    let source = call(
+        "source_switch",
+        json!({"kind":"color","id":"color","layer":"Foreground"}),
+    );
+    assert_eq!(source["isError"], false, "{source}");
+    let started = call("capture_start", json!({"name":"atomic-mkv-capture"}));
+    assert_eq!(started["isError"], false, "{started}");
+
+    let mut ready = false;
+    for _ in 0..200 {
+        thread::sleep(Duration::from_millis(50));
+        let ring = call("studio_status", json!({}))["structuredContent"]["replay"].clone();
+        if ring["packet_count"].as_u64().unwrap_or(0) >= 4 {
+            ready = true;
+            break;
+        }
+    }
+    let stopped = call("capture_stop", json!({}));
+    assert_eq!(stopped["isError"], false, "{stopped}");
+    assert!(ready, "live capture must feed replay packets");
+
+    let live_saved = call(
+        "replay_save",
+        json!({
+            "duration_seconds": 5,
+            "name": "protected-live",
+            "container": "mkv",
+            "output_dir": out_dir.display().to_string()
+        }),
+    );
+    assert_eq!(live_saved["isError"], false, "{live_saved}");
+    let live_path = PathBuf::from(
+        live_saved["structuredContent"]["saved"]
+            .as_str()
+            .expect("live saved path"),
+    );
+    assert_ne!(live_path, existing_live);
+    assert_eq!(
+        fs::read(&existing_live).unwrap(),
+        live_sentinel,
+        "pre-existing live MKV must never be replaced"
+    );
+    let live_mkv = read_mkv_media(&live_path).expect("demux published live MKV");
+    assert!(live_mkv.tracks.iter().any(|t| t.track_type == 1));
+
+    // 2. source_wav MKV replay save when `protected-wav.mkv` already exists.
+    let wav_source = root.join("tone.wav");
+    write_short_stereo_wav(&wav_source, 4_800, 48_000);
+    let existing_wav = out_dir.join("protected-wav.mkv");
+    let wav_sentinel = b"EXISTING-WAV-MKV-CLIP-PROTECTED";
+    fs::write(&existing_wav, wav_sentinel).unwrap();
+
+    let wav_saved = call(
+        "replay_save",
+        json!({
+            "duration_seconds": 1,
+            "width": 64,
+            "height": 64,
+            "name": "protected-wav",
+            "source_wav": wav_source.display().to_string(),
+            "container": "mkv",
+            "output_dir": out_dir.display().to_string()
+        }),
+    );
+    assert_eq!(wav_saved["isError"], false, "{wav_saved}");
+    let wav_path = PathBuf::from(
+        wav_saved["structuredContent"]["saved"]
+            .as_str()
+            .expect("wav saved path"),
+    );
+    assert_ne!(wav_path, existing_wav);
+    assert_eq!(
+        fs::read(&existing_wav).unwrap(),
+        wav_sentinel,
+        "pre-existing source_wav MKV must never be replaced"
+    );
+    let wav_mkv = read_mkv_media(&wav_path).expect("demux published source_wav MKV");
+    assert!(wav_mkv.tracks.iter().any(|t| t.track_type == 1));
+    assert!(wav_mkv.tracks.iter().any(|t| t.track_type == 2));
+
+    // 3. No staging files left in output directory.
+    let leftovers: Vec<_> = fs::read_dir(&out_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.contains(".staging.") || n.ends_with(".tmp")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "no staging artifacts may remain in output_dir: {leftovers:?}"
+    );
+
+    drop(server);
+}

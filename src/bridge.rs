@@ -1,3 +1,4 @@
+pub(crate) mod transition;
 use crate::queue::{home, Job};
 use std::{
     fs,
@@ -151,6 +152,7 @@ use crate::screen_capture::{
     engine::{self as capture_engine, EngineMode},
     studio::{
         scene::{Layer, Scene, SceneSet, SourceSpec},
+        blend_transition_frames,
         sources::SourceKind,
     },
 };
@@ -281,7 +283,8 @@ fn sync_auto_switcher(
         None
     };
     if let Ok(mut ctrl) = control.lock() {
-        ctrl.auto_switcher = switcher;
+        ctrl.automatic_job = Default::default();
+        ctrl.auto_switcher = switcher.map(|rules| (rules, transition::automatic as _));
     }
 }
 
@@ -366,6 +369,13 @@ fn replay_mode_for(mode: &str) -> CaptureMode {
 }
 
 impl StudioState {
+    fn transition_settings(&self) -> R<crate::settings_registry::SettingsRegistry> {
+        let mut settings = self.limits.clone();
+        settings.set_session("video.transition_kind", crate::settings_registry::SettingValue::Text(self.transition.clone()))
+            .map_err(|e| e.to_string())?;
+        Ok(settings)
+    }
+
     /// Keep channel numbers and labels fixed until the active file closes.
     /// Refreshes of unrelated settings must not reset a live fader.
     fn sync_application_inputs(&mut self, limits: &crate::settings_registry::SettingsRegistry) -> R<()> {
@@ -498,7 +508,7 @@ impl StudioState {
         let mut profile = load_profile();
         let mut transition = limits
             .get_text("video.transition_kind")
-            .unwrap_or_else(|_| "cut".to_owned());
+            .unwrap_or_else(|_| "fade".to_owned());
         let mut selected_playbook = None;
         let mut pad_grid = (3usize, 5usize);
         let mut replay_config = config;
@@ -541,7 +551,9 @@ impl StudioState {
                 settings.studio.audio_tracks = two.clone();
                 settings.basic.audio_tracks = two;
             }
-            transition = studio_widget.transition().label().to_owned();
+            if limits.get_with_origin("video.transition_kind").is_ok_and(|(_, o)| o == crate::settings_registry::Origin::BuiltInDefault) {
+                transition = studio_widget.transition().label().to_owned();
+            }
             // Keep `limits.mode()` (`capture.mode` in `studio.json`) authoritative
             // over any older cached widget snapshot.
             mode = limits.mode().key().to_owned();
@@ -586,6 +598,7 @@ impl StudioState {
             &configured_dir,
             &home().join("replay-clips"),
         ));
+        control.lock().unwrap_or_else(|p| p.into_inner()).selected_transition = transition.clone();
         let mut state = Self {
             scene_stamp: Self::scene_stamp(),
             scenes: SceneSet::load_or_default(),
@@ -747,32 +760,204 @@ fn format_replay_clip_name(
     Ok(safe)
 }
 
-/// Choose the first free file name for one replay clip: the plain name while
-/// it is free, then a non-sequential collision tag so a repeated save never
-/// replaces or refuses an existing clip and never appends sequence numbers.
-fn unique_replay_output(dir: &Path, stem: &str, extension: &str) -> R<PathBuf> {
-    let candidate = dir.join(format!("{stem}.{extension}"));
-    if !candidate.try_exists().s()? {
-        return Ok(candidate);
-    }
+/// Generate a six-letter lowercase collision disambiguator containing only
+/// safe letters (no digits, no `a`/`A`, no `v`/`V`) so staging and same-name
+/// saves are unique without sequence numbers or prohibited patterns.
+fn non_sequential_replay_tag(salt: u64) -> String {
     const ALPHABET: &[u8] = b"bcdfghjkmnpqrstwxyz";
     static MIX: std::sync::atomic::AtomicU64 =
         std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-    for attempt in 0..128u64 {
-        let prev = MIX.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
-        let mut state = now_ms()
-            ^ prev.rotate_left(19)
-            ^ u64::from(std::process::id()).wrapping_mul(0x94D0_49BB_1331_11EB)
-            ^ attempt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
-        let mut tag = String::with_capacity(6);
-        for _ in 0..6 {
-            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-            let mut z = state;
-            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-            z ^= z >> 31;
-            tag.push(ALPHABET[(z as usize) % ALPHABET.len()] as char);
+    let prev = MIX.fetch_add(0xBF58_476D_1CE4_E5B9, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_else(|_| now_ms());
+    let mut state = nanos
+        ^ prev.rotate_left(19)
+        ^ u64::from(std::process::id()).wrapping_mul(0x94D0_49BB_1331_11EB)
+        ^ salt.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+    let mut tag = String::with_capacity(6);
+    for _ in 0..6 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        tag.push(ALPHABET[(z as usize) % ALPHABET.len()] as char);
+    }
+    tag
+}
+
+/// RAII cleanup guard for a sibling replay staging file. Removes the staging
+/// file on drop unless explicitly disarmed after atomic publication; never
+/// touches any final destination path.
+struct ReplayStagingGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl ReplayStagingGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ReplayStagingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
         }
+    }
+}
+
+fn replay_parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Create a unique sibling staging file in `parent` using `create_new(true)`,
+/// preserving `.{extension}` so container writers that inspect the extension
+/// (such as QuickTime `.mov` branding) keep identical container metadata.
+fn create_replay_staging_file(
+    parent: &Path,
+    label: &str,
+    extension: &str,
+) -> std::io::Result<(fs::File, ReplayStagingGuard)> {
+    static STAGING_SALT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let clean_label: String = label
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(48)
+        .collect();
+    let prefix = if clean_label.is_empty() {
+        "replay"
+    } else {
+        clean_label.as_str()
+    };
+    for attempt in 0..32u64 {
+        let salt = STAGING_SALT
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_mul(31)
+            .wrapping_add(attempt);
+        let nonce = non_sequential_replay_tag(salt);
+        let candidate = parent.join(format!(".{prefix}.{nonce}.staging.{extension}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, ReplayStagingGuard::new(candidate))),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!(
+            "Could not allocate a unique replay staging file in {}",
+            parent.display()
+        ),
+    ))
+}
+
+fn sync_staged_replay_file(path: &Path) -> std::io::Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.sync_data()
+}
+
+fn refuse_existing_replay_target(path: &Path) -> R<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Err(format!(
+            "Cannot save replay clip: target {} is a directory",
+            path.display()
+        )),
+        Ok(_) => Err(format!(
+            "Cannot save replay clip: target {} already exists",
+            path.display()
+        )),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!(
+            "Cannot inspect replay target {}: {err}",
+            path.display()
+        )),
+    }
+}
+
+/// Publish a completed sibling staging file to `destination` atomically
+/// without replacing an existing file and without ever writing directly into
+/// `destination`.
+///
+/// Uses the platform's atomic no-replace move (`renameat2(RENAME_NOREPLACE)` on
+/// Linux, `MoveFileW` on Windows, `renamex_np(RENAME_EXCL)` on macOS), falling
+/// back to atomic `hard_link` plus staging unlink only when the kernel or
+/// filesystem reports `ErrorKind::Unsupported`.
+fn publish_replay_staged_with<M, L>(
+    staging: &mut ReplayStagingGuard,
+    destination: &Path,
+    try_atomic_move: M,
+    try_hard_link: L,
+) -> std::io::Result<()>
+where
+    M: FnOnce(&Path, &Path) -> std::io::Result<()>,
+    L: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    match try_atomic_move(staging.path(), destination) {
+        Ok(()) => {
+            staging.disarm();
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(err),
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            try_hard_link(staging.path(), destination)?;
+            let _ = fs::remove_file(staging.path());
+            staging.disarm();
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn publish_replay_staged(
+    staging: &mut ReplayStagingGuard,
+    destination: &Path,
+) -> std::io::Result<()> {
+    publish_replay_staged_with(
+        staging,
+        destination,
+        disc_os_ffi::fs::atomic_move_no_replace,
+        |src, dst| fs::hard_link(src, dst),
+    )
+}
+
+/// Choose a free file name for one replay clip: the plain name while it is
+/// free on attempt 0, then a non-sequential collision tag so a repeated or
+/// concurrent save never replaces an existing clip and never appends sequence
+/// numbers.
+fn unique_replay_output_attempt(
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+    attempt: u64,
+) -> R<PathBuf> {
+    if attempt == 0 {
+        let candidate = dir.join(format!("{stem}.{extension}"));
+        if !candidate.try_exists().s()? {
+            return Ok(candidate);
+        }
+    }
+    for retry in 0..128u64 {
+        let tag = non_sequential_replay_tag(attempt.wrapping_mul(257).wrapping_add(retry + 1));
         let next = dir.join(format!("{stem}-{tag}.{extension}"));
         if !next.try_exists().s()? {
             return Ok(next);
@@ -781,6 +966,61 @@ fn unique_replay_output(dir: &Path, stem: &str, extension: &str) -> R<PathBuf> {
     Err(format!(
         "Could not allocate a unique replay clip path for '{stem}.{extension}'"
     ))
+}
+
+/// Atomically publish a completed sibling staging file to the first free
+/// destination under `dir`, retrying with a fresh non-sequential tag if a
+/// concurrent writer claims a candidate name first.
+fn publish_unique_replay_with<M, L>(
+    staging: &mut ReplayStagingGuard,
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+    mut try_atomic_move: M,
+    mut try_hard_link: L,
+) -> R<PathBuf>
+where
+    M: FnMut(&Path, &Path) -> std::io::Result<()>,
+    L: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    for attempt in 0..64u64 {
+        let candidate = unique_replay_output_attempt(dir, stem, extension, attempt)?;
+        match publish_replay_staged_with(
+            staging,
+            &candidate,
+            |src, dst| try_atomic_move(src, dst),
+            |src, dst| try_hard_link(src, dst),
+        ) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!(
+                    "Cannot publish replay clip to {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Could not publish a unique replay clip for '{stem}.{extension}' in {}",
+        dir.display()
+    ))
+}
+
+fn publish_unique_replay(
+    staging: &mut ReplayStagingGuard,
+    dir: &Path,
+    stem: &str,
+    extension: &str,
+) -> R<PathBuf> {
+    publish_unique_replay_with(
+        staging,
+        dir,
+        stem,
+        extension,
+        disc_os_ffi::fs::atomic_move_no_replace,
+        |src, dst| fs::hard_link(src, dst),
+    )
 }
 
 /// One encoded replay video sample with its capture timestamp.
@@ -828,14 +1068,10 @@ fn replay_origin_ms(
     }
 }
 
-/// Package one collected replay flush as an MKV. Every track is rebased to
-/// epoch origin 0 by subtracting the earliest presentation timestamp across
-/// all selected video and audio tracks (preserving A/V sync offset), and every
-/// packet receives an accurate per-frame duration derived from consecutive
-/// presentation timestamps. Takes ownership of sample vectors to avoid
-/// duplicating encoded payload buffers during save.
-fn write_replay_mkv(
-    path: &Path,
+/// Encode one collected replay flush as verified playback-only Matroska bytes
+/// and write/sync them into an already-created private sibling staging file.
+fn write_replay_mkv_to_file(
+    mut file: fs::File,
     width: u32,
     height: u32,
     fps: u32,
@@ -844,7 +1080,8 @@ fn write_replay_mkv(
     video: Vec<ReplayVideoSample>,
     audio: std::collections::BTreeMap<u32, ReplayAudioTrack>,
 ) -> R<()> {
-    use crate::media_pipeline::mkv::{MkvAudioTrack, MkvPacket, MkvVideoTrack, write_mkv};
+    use crate::media_pipeline::mkv::{MkvAudioTrack, MkvPacket, MkvVideoTrack, encode_mkv_bytes};
+    use std::io::Write;
     let video_fallback_pts = video.first().map(|s| s.pts_ms).unwrap_or(0);
     let origin_ms = replay_origin_ms(&video, &audio);
     let tail_video_dur = nominal_frame_ms.max(1);
@@ -917,19 +1154,60 @@ fn write_replay_mkv(
             }
         })
         .collect();
-    write_mkv(path, Some(&video_track), &audio_tracks)
-        .map_err(|error| format!("Cannot write the replay MKV: {error}"))
+    let file_bytes = encode_mkv_bytes(Some(&video_track), &audio_tracks)
+        .map_err(|error| format!("Cannot write the replay MKV: {error}"))?;
+    file.write_all(&file_bytes)
+        .and_then(|_| file.flush())
+        .and_then(|_| file.sync_data())
+        .map_err(|error| format!("Cannot write the replay MKV staging file: {error}"))
 }
 
-/// Package one collected replay flush as an MP4 or MOV (QuickTime brand is
-/// selected automatically by `Mp4Writer` for `.mov` targets). Every track is
-/// rebased to epoch origin 0 by subtracting the earliest presentation
-/// timestamp across video and all audio tracks: tracks that start later than
-/// the common origin receive exact ISO BMFF presentation offsets via
-/// `set_video_delay_ms` / `set_audio_lead_ms`, preserving relative A/V timing
-/// whether video or audio starts first.
-fn write_replay_mp4(
+/// Package one collected replay flush as an MKV via sibling staging and atomic
+/// no-replace publication. Every track is rebased to epoch origin 0 by
+/// subtracting the earliest presentation timestamp across all selected video
+/// and audio tracks (preserving A/V sync offset), and every packet receives an
+/// accurate per-frame duration derived from consecutive presentation
+/// timestamps. Never writes directly into `path` and never replaces an
+/// existing file.
+#[allow(dead_code)]
+fn write_replay_mkv(
     path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    nominal_frame_ms: u64,
+    video_config: &[u8],
+    video: Vec<ReplayVideoSample>,
+    audio: std::collections::BTreeMap<u32, ReplayAudioTrack>,
+) -> R<()> {
+    refuse_existing_replay_target(path)?;
+    let parent = replay_parent_dir(path);
+    let label = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "replay".to_owned());
+    let (file, mut staging) = create_replay_staging_file(parent, &label, "mkv")
+        .map_err(|e| format!("Cannot create replay MKV staging file: {e}"))?;
+    write_replay_mkv_to_file(
+        file,
+        width,
+        height,
+        fps,
+        nominal_frame_ms,
+        video_config,
+        video,
+        audio,
+    )?;
+    publish_replay_staged(&mut staging, path)
+        .map_err(|e| format!("Cannot publish replay MKV to {}: {e}", path.display()))
+}
+
+/// Write one collected replay flush as an MP4 or MOV into an already-created
+/// private sibling staging file (QuickTime brand is selected automatically by
+/// `Mp4Writer` when `staging_path` carries a `.mov` extension).
+fn write_replay_mp4_to_file(
+    staging_path: &Path,
+    file: fs::File,
     width: u32,
     height: u32,
     fps: u32,
@@ -937,6 +1215,7 @@ fn write_replay_mp4(
     video_config: &[u8],
     video: &[ReplayVideoSample],
     audio: &std::collections::BTreeMap<u32, ReplayAudioTrack>,
+    yolo: bool,
 ) -> R<()> {
     use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer};
     let origin_ms = replay_origin_ms(video, audio);
@@ -945,7 +1224,9 @@ fn write_replay_mp4(
         .first()
         .map_or(0, |s| s.pts_ms.saturating_sub(origin_ms));
 
-    let mut writer = Mp4Writer::create(path, width, height, fps, &Default::default(), &[])?;
+    let mut writer =
+        Mp4Writer::create_with_file(staging_path, file, width, height, fps, &Default::default(), &[])?;
+    writer.set_yolo(yolo)?;
     writer.set_video_config(video_config.to_vec());
     writer.set_picture_rate(1000, nominal_ms)?;
     if video_delay_ms > 0 {
@@ -991,7 +1272,55 @@ fn write_replay_mp4(
     durations.push(nominal_ms);
     writer.set_video_durations(&durations)?;
     writer.finish()?;
-    Ok(())
+    sync_staged_replay_file(staging_path)
+        .map_err(|e| format!("Cannot sync replay staging file {}: {e}", staging_path.display()))
+}
+
+/// Package one collected replay flush as an MP4 or MOV via sibling staging and
+/// atomic no-replace publication. Never writes directly into `path` and never
+/// replaces an existing file.
+#[allow(dead_code)]
+fn write_replay_mp4(
+    path: &Path,
+    width: u32,
+    height: u32,
+    fps: u32,
+    nominal_ms: u32,
+    video_config: &[u8],
+    video: &[ReplayVideoSample],
+    audio: &std::collections::BTreeMap<u32, ReplayAudioTrack>,
+) -> R<()> {
+    refuse_existing_replay_target(path)?;
+    let parent = replay_parent_dir(path);
+    let label = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "replay".to_owned());
+    let extension = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+    {
+        "mov"
+    } else {
+        "mp4"
+    };
+    let (file, mut staging) = create_replay_staging_file(parent, &label, extension)
+        .map_err(|e| format!("Cannot create replay staging file: {e}"))?;
+    write_replay_mp4_to_file(
+        staging.path(),
+        file,
+        width,
+        height,
+        fps,
+        nominal_ms,
+        video_config,
+        video,
+        audio,
+        crate::memory_budget::shared_policy().mode.is_yolo(),
+    )?;
+    publish_replay_staged(&mut staging, path)
+        .map_err(|e| format!("Cannot publish replay clip to {}: {e}", path.display()))
 }
 
 fn find_scene(scenes: &SceneSet, target: &str) -> Option<usize> {
@@ -1022,6 +1351,7 @@ fn scenes_json(scenes: &SceneSet) -> Vec<V> {
                 "width": scene.width,
                 "height": scene.height,
                 "active": index == scenes.active,
+                "transition_override": scene.transition_override,
                 "layers": scene.layers.iter().map(|layer| json!({
                     "name": layer.name,
                     "source": layer.source.id,
@@ -1336,7 +1666,7 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
             check_allowed_keys(&["transition"])?;
             let tr = require_non_empty("transition")?;
             if !has_template_placeholder(tr)
-                && !matches!(tr, "cut" | "fade" | "swipe" | "luma_wipe")
+                && crate::capture_studio_widgets::SceneTransition::parse(tr).is_none()
             {
                 return Err(format!(
                     "line {}: unknown transition '{tr}'",
@@ -1847,8 +2177,9 @@ fn clip_receipt(
     })
 }
 
-fn write_wave_movie(
+fn write_wave_movie_to_file(
     path: &Path,
+    output_file: fs::File,
     track: &crate::audio_mastering::Soundtrack,
     canvas: Option<(u64, u64)>,
     bitrate: u32,
@@ -1915,7 +2246,8 @@ fn write_wave_movie(
         false,
     );
     let mut video=RealH264Encoder::new(w,h,1,500);
-    let mut movie=Mp4Writer::create(path,width as u32,height as u32,1,&Default::default(),&[])?;
+    let mut movie=Mp4Writer::create_with_file(path,output_file,width as u32,height as u32,1,&Default::default(),&[])?;
+    movie.set_yolo(policy.mode.is_yolo())?;
     movie.set_video_config(video.avcc_record());
     let (frame,_)=video.encode_yuv420p(&topology,&y,&uv,&uv,0,true);
     movie.write_video_sample(&frame.avcc_sample,true)?;
@@ -1945,6 +2277,39 @@ fn write_wave_movie(
     for coded in stream.finish() { movie.set_audio_frame_samples(audio,coded.samples_per_channel as u32); movie.write_audio_sample(audio,&coded.data)?; packets+=1; encoded_bytes+=coded.data.len(); }
     movie.finish()?;
     Ok((packets,encoded_bytes))
+}
+
+#[cfg(test)]
+fn write_wave_movie(
+    path: &Path,
+    track: &crate::audio_mastering::Soundtrack,
+    canvas: Option<(u64, u64)>,
+    bitrate: u32,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<(usize, usize)> {
+    refuse_existing_replay_target(path)?;
+    let parent = replay_parent_dir(path);
+    let label = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "wave".to_owned());
+    let ext = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mov"))
+    {
+        "mov"
+    } else {
+        "mp4"
+    };
+    let (file, mut staging) = create_replay_staging_file(parent, &label, ext)
+        .map_err(|e| format!("Cannot create wave movie staging file: {e}"))?;
+    let produced = write_wave_movie_to_file(staging.path(), file, track, canvas, bitrate, policy)?;
+    sync_staged_replay_file(staging.path())
+        .map_err(|e| format!("Cannot sync wave movie staging file: {e}"))?;
+    publish_replay_staged(&mut staging, path)
+        .map_err(|e| format!("Cannot publish wave movie to {}: {e}", path.display()))?;
+    Ok(produced)
 }
 
 
@@ -2082,7 +2447,10 @@ impl Studio {
             }
         }
         let auto_rules = limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true);
-        sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
+        // Status polling must not reset a rule's hold timer or re-arm a fired rule.
+        if should_reload || st.limits.get_bool("hotkeys.auto_scene_rules").unwrap_or(true) != auto_rules {
+            sync_auto_switcher(&st.control, st.hotkeys.as_ref(), auto_rules);
+        }
         // A recording that is already running picks up the marker settings the
         // operator just changed, so a persisted choice takes effect without
         // stopping the recording.
@@ -2092,6 +2460,10 @@ impl Studio {
                     &limits,
                 ));
             }
+        }
+        if limits.get_with_origin("video.transition_kind").ok() != st.limits.get_with_origin("video.transition_kind").ok() {
+            st.transition = limits.get_text("video.transition_kind").map_err(|e| e.to_string())?;
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).selected_transition = st.transition.clone();
         }
         st.limits = limits;
         st.sync_replay_budget();
@@ -2551,7 +2923,7 @@ impl Studio {
             "macros": 0,
             "rules": 0,
         }));
-        let (latest_metrics, fg_title, fg_process, vcam_frames, vcam_status) = {
+        let (latest_metrics, fg_title, fg_process, vcam_frames, vcam_status, transition_error) = {
             let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
             (
                 ctrl.latest_metrics.clone(),
@@ -2559,6 +2931,7 @@ impl Studio {
                 ctrl.window_process.clone(),
                 ctrl.virtual_camera_frames,
                 ctrl.virtual_camera_status.clone(),
+                ctrl.transition_error.clone(),
             )
         };
         let vcam_enabled = st
@@ -2596,6 +2969,8 @@ impl Studio {
                 "count": scenes.scenes.len(),
                 "scenes": scenes_json(scenes),
                 "transition": st.transition,
+                "duration_ms": st.limits.get_int("video.transition_duration_ms").map_err(|e| e.to_string())?,
+                "transition_error": transition_error,
             },
             "audio_tracks": audio_json(&st, offset),
             "source_tracks": st.mixer_sources()
@@ -2736,8 +3111,7 @@ impl Studio {
             // Scene changes made before start are already in the saved scene set.
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.scene = None;
-                ctrl.pending_transition = None;
+                ctrl.transition_error = None;
                 ctrl.solo_tracks = st
                     .audio
                     .iter()
@@ -3097,64 +3471,42 @@ impl Studio {
     }
 
     fn scene_switch(&self, target: &str) -> R<V> {
-        self.scene_switch_with_transition(target, None, None)
+        self.take_scene(target, &json!({})).map(|(value, _)| value)
     }
 
-    fn scene_switch_with_transition(
-        &self,
-        target: &str,
-        transition_override: Option<&str>,
-        duration_override: Option<u64>,
-    ) -> R<V> {
+    fn scene_index(scenes: &SceneSet, target: &str) -> R<usize> {
+        match target.parse::<usize>() {
+            Ok(i) if i < scenes.scenes.len() => Ok(i),
+            Ok(_) => Err(format!("The scene set holds {} scenes", scenes.scenes.len())),
+            Err(_) => find_scene(scenes, target)
+                .ok_or_else(|| format!("The scene '{target}' does not exist")),
+        }
+    }
+
+    fn take_scene(&self, target: &str, options: &V) -> R<(V, transition::Prepared)> {
+        // Decode before publishing. An invalid point or unreadable clip leaves
+        // the active scene, running outputs and global selection unchanged.
+        let (index, scene, settings) = {
+            let st = self.lock();
+            let scenes = st.scene_set()?;
+            let index = Self::scene_index(scenes, target)?;
+            (index, scenes.scenes[index].clone(), st.transition_settings()?)
+        };
+        let effect = transition::prepare(&settings, &scene, options)?;
+        let tr_kind = transition::label(&effect);
+        let tr_dur = effect.duration_of();
+        let name = scene.name.clone();
         let (result, event) = {
             let mut st = self.lock();
             let scenes = st.scene_set()?;
-            let count = scenes.scenes.len();
-            let index = match target.parse::<usize>() {
-                Ok(i) if i < count => i,
-                Ok(_) => {
-                    return Err(format!("The scene set holds {count} scenes"))
-                }
-                Err(_) => find_scene(scenes, target)
-                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-            };
-            let tr_kind = match transition_override {
-                Some(tr) => {
-                    let lower = tr.to_ascii_lowercase();
-                    if !matches!(lower.as_str(), "cut" | "fade" | "swipe" | "luma_wipe") {
-                        return Err(format!(
-                            "The transition '{tr}' is not one of cut, fade, swipe or luma_wipe"
-                        ));
-                    }
-                    st.transition = lower.clone();
-                    lower
-                }
-                None => {
-                    use crate::settings_registry::Origin;
-                    if let Ok((val, origin)) = st.limits.get_with_origin("video.transition_kind") {
-                        if matches!(
-                            origin,
-                            Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession
-                        ) {
-                            val.as_text().unwrap_or(&st.transition).to_owned()
-                        } else {
-                            st.transition.clone()
-                        }
-                    } else {
-                        st.transition.clone()
-                    }
-                }
-            };
-            let tr_dur = duration_override.unwrap_or_else(|| {
-                st.limits
-                    .get_int("video.transition_duration_ms")
-                    .unwrap_or(300)
-                    .max(0) as u64
-            });
-            let scenes = st.scene_set_mut()?;
-            scenes.active = index;
-            let name = scenes.scenes[index].name.clone();
-            scenes.save()?;
+            if scenes.scenes.get(index) != Some(&scene) {
+                return Err("The destination scene changed while its media was loading".into());
+            }
+            let mut next = scenes.clone();
+            next.active = index;
+            let count = next.scenes.len();
+            next.save()?;
+            st.scenes = Ok(next);
             let switched_sources = st.source_count();
             if let Some(cap) = st.capture.as_mut() {
                 cap.audio_source_count = switched_sources;
@@ -3164,8 +3516,10 @@ impl Studio {
             }
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.scene = Some(name.clone());
-                ctrl.pending_transition = Some((tr_kind.clone(), tr_dur));
+                if let Ok(scenes) = &st.scenes {
+                    ctrl.publish_scenes(scenes, Some(effect.clone()));
+                }
+                ctrl.transition_error = None;
             }
             crate::output_projector::notify_live_refresh();
             let event = self.log(
@@ -3185,7 +3539,52 @@ impl Studio {
             )
         };
         self.evaluate_event_playbooks(&event);
-        Ok(result)
+        Ok((result, effect))
+    }
+
+    fn transition_override(&self, target: &str, options: Option<V>) -> R<V> {
+        let mut st = self.lock();
+        let index = Self::scene_index(st.scene_set()?, target)?;
+        if let Some(values) = &options {
+            if values.as_object().is_some_and(|obj| obj.is_empty()) {
+                return Err("Supply transition parameters or clear the override".into());
+            }
+            transition::apply(&mut st.limits.clone(), values)?;
+        }
+        let mut next = st.scene_set()?.clone();
+        next.scenes[index].transition_override = options;
+        next.save()?;
+        let scene_name = next.scenes[index].name.clone();
+        let override_val = next.scenes[index].transition_override.clone();
+        st.scenes = Ok(next);
+        Ok(json!({"scene":scene_name, "transition_override":override_val}))
+    }
+
+    fn transition_frame(&self, request: &V) -> R<V> {
+        use base64::Engine;
+        let elapsed = request["elapsed_ms"].as_u64().ok_or("Provide elapsed_ms")?;
+        let (scenes, settings) = {
+            let st = self.lock();
+            (st.scene_set()?.clone(), st.transition_settings()?)
+        };
+        let source = match request.get("from") {
+            Some(value) => Self::scene_index(&scenes, value.as_str().ok_or("Expected a source scene")?)?,
+            None => scenes.active,
+        };
+        let target = Self::scene_index(&scenes, field(request, "scene")?)?;
+        let effect = transition::prepare(&settings, &scenes.scenes[target], &transition::parameters(request)?)?;
+        let from = format!("scene:{}", scenes.scenes[source].name);
+        let to = format!("scene:{}", scenes.scenes[target].name);
+        let mut feed = crate::projector_feed::ProjectorFeed::from_scenes(scenes, None);
+        let mut frame = blend_transition_frames(&feed.frame_for(&from)?, &feed.frame_for(&to)?, &effect, elapsed)?;
+        for pixel in frame.bgra.chunks_exact_mut(4) { pixel.swap(0,2); }
+        let gains = effect.scene_audio().gains(elapsed, effect.duration_of());
+        Ok(json!({
+            "width":frame.width, "height":frame.height, "elapsed_ms":elapsed,
+            "transition":transition::label(&effect), "duration_ms":effect.duration_of(),
+            "rgba_base64":base64::engine::general_purpose::STANDARD.encode(&frame.bgra),
+            "audio_gains":gains,
+        }))
     }
 
     fn scene_new(&self, name: &str, width: Option<u64>, height: Option<u64>) -> R<V> {
@@ -3308,7 +3707,8 @@ impl Studio {
             scenes.save()?;
             crate::output_projector::notify_live_refresh();
             if index == scenes.active {
-                st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+                let published = scenes.clone();
+                st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
             }
             let event = self.log(
                 &mut st,
@@ -3388,7 +3788,8 @@ impl Studio {
         let scene_name = scenes.scenes[index].name.clone();
         scenes.save()?;
         if index == scenes.active {
-            st.control.lock().unwrap_or_else(|p| p.into_inner()).scene = Some(scene_name.clone());
+            let published = scenes.clone();
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
         }
         Ok(json!({
             "scene": scene_name,
@@ -3609,30 +4010,57 @@ impl Studio {
             None => "{prefix}-{timestamp}".to_owned(),
         };
         let stem = format_replay_clip_name(&pattern, name, &replay_prefix, now)?;
-        let path = unique_replay_output(&dir, &stem, &extension)?;
         if let Some(source) = source_wav {
             let mut track = crate::audio_mastering::read_wave(Path::new(source))?;
             if track.frames() == 0 { return Err("The wave source contains no audio frames".into()); }
             let retain_frames=(u128::from(duration_seconds)*u128::from(track.sample_rate)).min(track.frames() as u128) as usize;
             let discard=track.frames()-retain_frames;
             if discard>0 { track.samples.drain(..discard*track.channels); }
-            let (audio_packets,encoded_bytes)=if extension == "mkv" {
-                // The wave movie is produced as ISO BMFF first and then
-                // remuxed into the requested Matroska container.
-                let staging = dir.join(format!("{stem}-{now}.staging.mp4"));
-                let produced = write_wave_movie(&staging,&track,canvas,st.settings.studio.audio_bitrate_kbps,&policy)?;
-                let remuxed = crate::media_pipeline::mkv::remux_mp4_to_mkv(
-                    &staging,
-                    &path,
+            let (path, (audio_packets, encoded_bytes)) = if extension == "mkv" {
+                // Stage the wave movie into a private sibling MP4, remux into
+                // a private sibling MKV, sync, and publish atomically with no
+                // replace so the final destination is never written directly.
+                let (mp4_file, mp4_staging) = create_replay_staging_file(&dir, &stem, "mp4")
+                    .map_err(|e| format!("Cannot create replay staging file: {e}"))?;
+                let produced = write_wave_movie_to_file(
+                    mp4_staging.path(),
+                    mp4_file,
+                    &track,
+                    canvas,
+                    st.settings.studio.audio_bitrate_kbps,
+                    &policy,
+                )?;
+                let (mkv_file, mut mkv_staging) = create_replay_staging_file(&dir, &stem, "mkv")
+                    .map_err(|e| format!("Cannot create replay MKV staging file: {e}"))?;
+                drop(mkv_file);
+                crate::media_pipeline::mkv::remux_mp4_to_mkv(
+                    mp4_staging.path(),
+                    mkv_staging.path(),
                     "Replay clip",
                     &crate::media_pipeline::profile::Colour::default(),
                     &mut |_| Ok(()),
-                );
-                let _ = fs::remove_file(&staging);
-                remuxed?;
-                produced
+                )?;
+                sync_staged_replay_file(mkv_staging.path())
+                    .map_err(|e| format!("Cannot sync replay MKV staging file: {e}"))?;
+                drop(mp4_staging);
+                let published = publish_unique_replay(&mut mkv_staging, &dir, &stem, &extension)?;
+                (published, produced)
             } else {
-                write_wave_movie(&path,&track,canvas,st.settings.studio.audio_bitrate_kbps,&policy)?
+                let (out_file, mut out_staging) =
+                    create_replay_staging_file(&dir, &stem, &extension)
+                        .map_err(|e| format!("Cannot create replay staging file: {e}"))?;
+                let produced = write_wave_movie_to_file(
+                    out_staging.path(),
+                    out_file,
+                    &track,
+                    canvas,
+                    st.settings.studio.audio_bitrate_kbps,
+                    &policy,
+                )?;
+                sync_staged_replay_file(out_staging.path())
+                    .map_err(|e| format!("Cannot sync replay staging file: {e}"))?;
+                let published = publish_unique_replay(&mut out_staging, &dir, &stem, &extension)?;
+                (published, produced)
             };
             let measured_canvas=canvas.unwrap_or((64,64));
             let receipt=json!({"format":extension.as_str(),"mode":st.replay_config.mode().label(),"saved":path.display().to_string(),"output_directory":dir.display().to_string(),"requested_duration_seconds":duration_seconds,"canvas_width":measured_canvas.0,"canvas_height":measured_canvas.1,"retention_grown":grown,"audio_encoding":"aac","audio_sample_rate":48_000,"audio_channels":track.channels,"duration_ms":(track.frames() as u128 * 1000 / track.sample_rate as u128) as u64,"packet_count":audio_packets+1,"byte_count":encoded_bytes,"video_packet_count":1,"audio_packet_count":audio_packets});
@@ -3862,9 +4290,11 @@ impl Studio {
                 }
             }
         }
-        if extension == "mkv" {
-            write_replay_mkv(
-                &path,
+        let path = if extension == "mkv" {
+            let (mkv_file, mut mkv_staging) = create_replay_staging_file(&dir, &stem, "mkv")
+                .map_err(|e| format!("Cannot create replay MKV staging file: {e}"))?;
+            write_replay_mkv_to_file(
+                mkv_file,
                 measured.0 as u32,
                 measured.1 as u32,
                 st.settings.studio.fps,
@@ -3873,9 +4303,14 @@ impl Studio {
                 video_samples,
                 audio_tracks,
             )?;
+            publish_unique_replay(&mut mkv_staging, &dir, &stem, &extension)?
         } else {
-            write_replay_mp4(
-                &path,
+            let (out_file, mut out_staging) =
+                create_replay_staging_file(&dir, &stem, &extension)
+                    .map_err(|e| format!("Cannot create replay staging file: {e}"))?;
+            write_replay_mp4_to_file(
+                out_staging.path(),
+                out_file,
                 measured.0 as u32,
                 measured.1 as u32,
                 st.settings.studio.fps,
@@ -3883,8 +4318,10 @@ impl Studio {
                 &config_bytes,
                 &video_samples,
                 &audio_tracks,
+                policy.mode.is_yolo(),
             )?;
-        }
+            publish_unique_replay(&mut out_staging, &dir, &stem, &extension)?
+        };
         if has_audio {
             if !recording_labels.is_empty() {
                 receipt["audio_tracks"] = json!(labels);
@@ -4176,7 +4613,6 @@ impl Studio {
             next_seq: u64,
             was_capturing: bool,
             was_streaming: bool,
-            ctrl_scene: Option<String>,
             ctrl_tracks: std::collections::BTreeMap<u64, (bool, f64)>,
         }
         struct MacroDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
@@ -4203,7 +4639,6 @@ impl Studio {
                 next_seq: st.next_seq,
                 was_capturing: st.capture.is_some(),
                 was_streaming: st.stream.is_some(),
-                ctrl_scene: ctrl.scene.clone(),
                 ctrl_tracks: ctrl.tracks.clone(),
             }
         };
@@ -4272,7 +4707,10 @@ impl Studio {
                     st.events.truncate(snapshot.events_len);
                     st.next_seq = snapshot.next_seq;
                     let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                    ctrl.scene = snapshot.ctrl_scene;
+                    if let Ok(scenes) = &st.scenes {
+                        ctrl.publish_scenes(scenes, None);
+                    }
+                    ctrl.selected_transition = st.transition.clone();
                     ctrl.tracks = snapshot.ctrl_tracks;
                 }
                 Err(error)
@@ -5008,13 +5446,11 @@ impl Studio {
     }
 
     fn select_transition(&self, transition: &str) -> R<V> {
-        if !matches!(transition, "cut" | "fade" | "swipe" | "luma_wipe") {
-            return Err(format!(
-                "The transition '{transition}' is not one of cut, fade, swipe or luma_wipe"
-            ));
-        }
+        let transition = crate::capture_studio_widgets::SceneTransition::parse(transition)
+            .ok_or_else(|| format!("Unknown transition {transition:?}"))?.label();
         let mut st = self.lock();
         st.transition = transition.to_owned();
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).selected_transition = transition.to_owned();
         self.log(
             &mut st,
             "transition_selected",
@@ -5339,11 +5775,14 @@ impl Studio {
             "stream_start" => self.stream_start(find("endpoint")),
             "stream_stop" => self.stream_stop(),
             "stream_toggle" => self.stream_toggle(find("endpoint")),
-            "scene_switch" => self.scene_switch_with_transition(
-                required("scene")?,
-                find("transition"),
-                find("duration_ms").and_then(|v| v.parse::<u64>().ok()),
-            ),
+            "scene_switch" => {
+                let mut options = json!({});
+                if let Some(kind) = find("transition") { options["kind"] = json!(kind); }
+                if let Some(ms) = find("duration_ms") {
+                    options["duration_ms"] = json!(ms.parse::<u64>().map_err(|_| "Invalid duration_ms")?);
+                }
+                self.take_scene(required("scene")?, &options).map(|(value, _)| value)
+            }
             "scene_new" => self.scene_new(
                 required("name")?,
                 find("width").and_then(|v| v.parse().ok()),
@@ -5700,20 +6139,23 @@ impl State {
         self.shared.studio.sync_studio_settings()?;
         self.shared.studio.reload_scenes_from_disk()
     }
-    pub(crate) fn studio_scene_switch(&self, target: &str) -> R<V> {
+    pub(crate) fn studio_scene_transition(&self, target: &str) -> R<(V, transition::Prepared)> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.scene_switch(target)
+        self.shared.studio.take_scene(target, &json!({}))
     }
-    pub(crate) fn studio_scene_transition(
-        &self,
-        target: &str,
-        transition: Option<&str>,
-        duration_ms: Option<u64>,
-    ) -> R<V> {
+    pub(crate) fn studio_transition_options(&self, target: &str) -> R<Option<V>> {
         self.shared.studio.refresh_settings()?;
-        self.shared
-            .studio
-            .scene_switch_with_transition(target, transition, duration_ms)
+        let st = self.shared.studio.lock();
+        let scenes = st.scene_set()?;
+        let index = Studio::scene_index(scenes, target)?;
+        Ok(scenes.scenes[index].transition_override.clone())
+    }
+    pub(crate) fn studio_transition_override(&self, target: &str, options: Option<V>) -> R<V> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.transition_override(target, options)
+    }
+    pub(crate) fn transition_command(&self, method: &str, request: &V) -> R<V> {
+        self.shared.dispatch(method, request)
     }
     pub(crate) fn studio_scene_new(
         &self,
@@ -6357,6 +6799,7 @@ impl Desktop {
     fn build_tools(&self, include_discovered_devices: bool, method: Option<&str>) -> Vec<V> {
         let discovered = include_discovered_devices.then(device_ids);
         let fallback_cpu = || vec![json!("cpu")];
+        let transition_fields = "scene transition?:cut|fade|cross_fade|fade_to_color|swipe|slide|luma_wipe|stinger duration_ms?:n direction?:right|left|down|up color? softness_px?:n luma_path? invert?:b stinger_path? matte?:embedded|side_by_side|top_bottom point_ms?:n media_fade_in_ms?:n media_fade_out_ms?:n audio?:none|fade_out_in|crossfade audio_shape?:linear|equal_power|smooth audio_fade_out_ms?:n audio_fade_in_ms?:n";
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
@@ -6385,8 +6828,10 @@ impl Desktop {
  tool("podcast_subscriptions","Subscribe to RSS/Atom podcast feeds, refresh new episodes, download and tag episodes, and search across subscribed shows.","action?:list|subscribe|unsubscribe|refresh|download|search url? id? feed? output_dir? query? show? max_episodes?:n write_tags?:b auto_download?:b limit?:n store_path?"),
  tool("capture_pause","Pause the running studio recording without stopping capture, preview, streaming, virtual camera or replay.",""),
  tool("capture_resume","Resume a paused studio recording into the same file with contiguous timestamps.",""),
- tool("scene_switch","Make a scene live by name or by 0-based index, optionally running a transition over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
- tool("studio_transition","Execute a live transition (cut, fade, swipe, or luma_wipe) to the target scene over duration_ms.","scene transition?:cut|fade|swipe|luma_wipe duration_ms?:n"),
+ tool("scene_switch","Take a scene by name or index using its transition or one-shot parameters.",transition_fields),
+ tool("studio_transition","Run a scene transition on Program.",transition_fields),
+ tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
+ tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
  tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|camera|microphone|media|srt|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
@@ -7249,6 +7694,13 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 // widget injects its typed field properties into this schema
                 // and the engine refuses fields and actions it does not
                 // declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "timecode_slate" {
+                // The timecode tool is strict on the wire the same way: the
+                // shipped DZV3 widget injects its typed field properties into
+                // this schema and the engine refuses fields and actions it
+                // does not declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else if name == "streaming_outputs" {
@@ -8401,11 +8853,18 @@ impl App for Desktop {
                 let reg = crate::engine_cli::runtime_settings()?;
                 crate::stream_ingest::podcast_subscriptions_operation_with_settings(x, &reg)
             }
-            "scene_switch" | "studio_transition" => self.studio.scene_switch_with_transition(
-                field(x, "scene")?,
-                x["transition"].as_str().filter(|v| !v.is_empty()),
-                x["duration_ms"].as_u64(),
-            ),
+            "scene_switch" | "studio_transition" => self.studio.take_scene(
+                field(x, "scene")?, &transition::parameters(x)?,
+            ).map(|(value, _)| value),
+            "studio_transition_frame" => self.studio.transition_frame(x),
+            "studio_transition_override" => {
+                let options = transition::parameters(x)?;
+                let clear = x.get("clear").map(|v| v.as_bool().ok_or("clear must be boolean")).transpose()?.unwrap_or(false);
+                if clear && options != json!({}) {
+                    return Err("Cannot clear and set an override together".into());
+                }
+                self.studio.transition_override(field(x, "scene")?, (!clear).then_some(options))
+            }
             "scene_new" => self.studio.scene_new(
                 field(x, "name")?,
                 x["width"].as_u64(),
@@ -8837,6 +9296,7 @@ pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
     crate::output_projector::restore_saved_layouts();
+    let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
     let _stream_scheduler = if reg.get_bool("stream.scheduler_enabled").unwrap_or(true) {
         let poll_secs = reg.get_int("stream.scheduler_poll_secs").unwrap_or(15).max(1) as u64;
@@ -10058,6 +10518,255 @@ mod tests {
     }
 
     #[test]
+    fn write_replay_mkv_uses_sibling_staging_and_refuses_existing_destination() {
+        use crate::media_pipeline::{
+            aac::{AacEncoder, AacPcmStream},
+            compute::ComputeTopology,
+            h264::{BaselineH264Decoder, RealH264Encoder},
+            types::MemoryPolicy,
+        };
+        let out = replay_test_dir("mkv-no-replace-staging");
+        let existing = out.join("existing-clip.mkv");
+        let sentinel = b"EXISTING-MKV-CLIP-MUST-SURVIVE-UNMODIFIED";
+        fs::write(&existing, sentinel).unwrap();
+
+        let (w, h, fps, br) = (64usize, 64usize, 30u32, 500u32);
+        let mut enc = RealH264Encoder::new(w, h, fps, br);
+        let avcc = enc.avcc_record();
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let uv = vec![128u8; (w / 2) * (h / 2)];
+        let build_samples = |enc: &mut RealH264Encoder| -> (Vec<ReplayVideoSample>, std::collections::BTreeMap<u32, ReplayAudioTrack>) {
+            let mut video = Vec::new();
+            for i in 0..3u64 {
+                let pts_ms = i * 33;
+                let y = vec![(50 + i * 30) as u8; w * h];
+                let (frame, _) = enc.encode_yuv420p(&topo, &y, &uv, &uv, pts_ms * 1000, i == 0);
+                video.push(ReplayVideoSample {
+                    pts_ms,
+                    keyframe: frame.keyframe,
+                    bytes: frame.avcc_sample,
+                });
+            }
+            let aac = AacEncoder::new(48_000, 2, 128);
+            let asc = aac.audio_specific_config();
+            let mut stream = AacPcmStream::new(aac);
+            let mut frames: Vec<(u64, Vec<u8>)> = stream
+                .push(&vec![1000i16; 1024 * 2])
+                .into_iter()
+                .map(|f| (f.pts_us, f.data))
+                .collect();
+            for f in stream.finish() {
+                frames.push((f.pts_us, f.data));
+            }
+            let mut audio = std::collections::BTreeMap::new();
+            audio.insert(
+                0u32,
+                ReplayAudioTrack {
+                    label: "Sound".to_owned(),
+                    language: *b"und",
+                    sample_rate: 48_000,
+                    channels: 2,
+                    configuration: asc,
+                    first_pts_ms: Some(0),
+                    frames,
+                },
+            );
+            (video, audio)
+        };
+
+        let (v1, a1) = build_samples(&mut enc);
+        let err = write_replay_mkv(&existing, w as u32, h as u32, fps, 33, &avcc, v1, a1)
+            .expect_err("write_replay_mkv must refuse to overwrite an existing file");
+        assert!(err.contains("already exists"), "unexpected error: {err}");
+        assert_eq!(
+            fs::read(&existing).unwrap(),
+            sentinel,
+            "existing destination must remain byte-for-byte intact"
+        );
+        let staging_leftovers: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
+            .collect();
+        assert!(staging_leftovers.is_empty(), "no staging files may remain");
+
+        let fresh = out.join("fresh-clip.mkv");
+        let (v2, a2) = build_samples(&mut enc);
+        write_replay_mkv(&fresh, w as u32, h as u32, fps, 33, &avcc, v2, a2)
+            .expect("write_replay_mkv publishes to free destination");
+        let demuxed = crate::media_pipeline::mkv::read_mkv_media(&fresh).expect("demux fresh MKV");
+        let vtrack = demuxed.tracks.iter().find(|t| t.track_type == 1).expect("video");
+        let vblock = demuxed
+            .blocks
+            .iter()
+            .find(|b| b.track_number == vtrack.track_number)
+            .expect("video block");
+        let mut dec = BaselineH264Decoder::from_avcc(&vtrack.codec_private).unwrap();
+        let pic = dec.decode_avcc_sample(&vblock.data).unwrap();
+        assert_eq!((pic.width, pic.height), (64, 64));
+        let staging_leftovers: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
+            .collect();
+        assert!(staging_leftovers.is_empty(), "no staging files may remain after publish");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn publish_unique_replay_retries_on_atomic_race_and_supports_hard_link_fallback() {
+        use std::io::Write;
+        let out = replay_test_dir("mkv-race-and-fallback");
+        let (mut file, mut staging) =
+            create_replay_staging_file(&out, "Highlight", "mkv").unwrap();
+        let payload = b"REAL-STAGED-MKV-PAYLOAD";
+        file.write_all(payload).unwrap();
+        file.flush().unwrap();
+        file.sync_data().unwrap();
+        drop(file);
+
+        // Simulate a TOCTOU race where another writer creates `Highlight.mkv`
+        // right before the atomic move executes on attempt 0.
+        let racing_sentinel = b"RACED-CLIP-MUST-NOT-BE-REPLACED";
+        let mut raced = false;
+        let published = publish_unique_replay_with(
+            &mut staging,
+            &out,
+            "Highlight",
+            "mkv",
+            |src, dst| {
+                if !raced {
+                    raced = true;
+                    fs::write(dst, racing_sentinel)?;
+                }
+                disc_os_ffi::fs::atomic_move_no_replace(src, dst)
+            },
+            |src, dst| fs::hard_link(src, dst),
+        )
+        .expect("race retries onto a unique non-colliding path");
+        let raced_path = out.join("Highlight.mkv");
+        assert_ne!(published, raced_path);
+        assert_eq!(fs::read(&raced_path).unwrap(), racing_sentinel);
+        assert_eq!(fs::read(&published).unwrap(), payload);
+
+        // Verify Unsupported -> hard_link fallback publishes cleanly and
+        // unlinks the sibling staging file without replacing existing files.
+        let (mut file2, mut staging2) =
+            create_replay_staging_file(&out, "Fallback", "mkv").unwrap();
+        let payload2 = b"HARD-LINK-FALLBACK-PAYLOAD";
+        file2.write_all(payload2).unwrap();
+        file2.flush().unwrap();
+        file2.sync_data().unwrap();
+        drop(file2);
+        let fallback_dst = out.join("Fallback.mkv");
+        publish_replay_staged_with(
+            &mut staging2,
+            &fallback_dst,
+            |_src, _dst| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no renameat2")),
+            |src, dst| fs::hard_link(src, dst),
+        )
+        .expect("hard_link fallback publishes cleanly");
+        assert_eq!(fs::read(&fallback_dst).unwrap(), payload2);
+        let leftovers: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
+            .collect();
+        assert!(leftovers.is_empty(), "all staging siblings cleaned up");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn replay_save_mkv_stages_and_publishes_without_replacing_existing_clip() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("replay-save-mkv-no-replace");
+        let out = replay_test_dir("mkv-public-no-replace");
+        let studio = filled_replay_studio();
+
+        // 1. Live ring MKV replay save when `Protected.mkv` already exists.
+        let existing_ring = out.join("Protected.mkv");
+        let sentinel_ring = b"EXISTING-RING-MKV-SENTINEL";
+        fs::write(&existing_ring, sentinel_ring).unwrap();
+        let receipt = studio
+            .replay_save(
+                5,
+                None,
+                None,
+                Some("Protected"),
+                None,
+                None,
+                Some("mkv"),
+                Some(out.to_str().unwrap()),
+                None,
+            )
+            .expect("ring MKV replay save succeeds without replacing existing clip");
+        let saved_ring = PathBuf::from(receipt["saved"].as_str().expect("saved path"));
+        assert_ne!(saved_ring, existing_ring);
+        assert_eq!(fs::read(&existing_ring).unwrap(), sentinel_ring);
+        let demux_ring = crate::media_pipeline::mkv::read_mkv_media(&saved_ring)
+            .expect("demux newly published ring MKV");
+        assert!(demux_ring.tracks.iter().any(|t| t.track_type == 1));
+        assert!(demux_ring.tracks.iter().any(|t| t.track_type == 2));
+
+        // 2. source_wav MKV replay save when `ProtectedWav.mkv` already exists.
+        let wav_path = out.join("source-tone.wav");
+        let mut wav = Vec::new();
+        let sr: u32 = 48_000;
+        let frames: u32 = 4_800;
+        let data_bytes = frames * 4;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&sr.to_le_bytes());
+        wav.extend_from_slice(&(sr * 4).to_le_bytes());
+        wav.extend_from_slice(&4u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let s = ((2.0 * std::f64::consts::PI * 440.0 * i as f64 / f64::from(sr)).sin()
+                * 10_000.0) as i16;
+            wav.extend_from_slice(&s.to_le_bytes());
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        fs::write(&wav_path, wav).unwrap();
+        let existing_wav = out.join("ProtectedWav.mkv");
+        let sentinel_wav = b"EXISTING-WAV-MKV-SENTINEL";
+        fs::write(&existing_wav, sentinel_wav).unwrap();
+        let wav_receipt = studio
+            .replay_save(
+                1,
+                Some(64),
+                Some(64),
+                Some("ProtectedWav"),
+                Some(wav_path.to_str().unwrap()),
+                None,
+                Some("mkv"),
+                Some(out.to_str().unwrap()),
+                None,
+            )
+            .expect("source_wav MKV replay save succeeds without replacing existing clip");
+        let saved_wav = PathBuf::from(wav_receipt["saved"].as_str().expect("saved wav path"));
+        assert_ne!(saved_wav, existing_wav);
+        assert_eq!(fs::read(&existing_wav).unwrap(), sentinel_wav);
+        let demux_wav = crate::media_pipeline::mkv::read_mkv_media(&saved_wav)
+            .expect("demux newly published source_wav MKV");
+        assert!(demux_wav.tracks.iter().any(|t| t.track_type == 1));
+        assert!(demux_wav.tracks.iter().any(|t| t.track_type == 2));
+
+        let leftovers: Vec<_> = fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".staging."))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging siblings left behind in {out:?}");
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
     fn replay_save_preserves_av_offsets_in_mp4_and_mov_when_video_leads() {
         use crate::media_pipeline::{
             compute::ComputeTopology,
@@ -11069,9 +11778,10 @@ mod tests {
             studio.refresh_settings().unwrap();
             studio.scene_new(name, Some(160), Some(90)).unwrap();
             studio.capture_start(Some(name), Some(name)).unwrap();
+            let scenes = studio.lock().scene_set().unwrap().clone();
             let control = studio.lock().control.clone();
             // Cue the saved scene without rewriting it while the worker starts up.
-            control.lock().unwrap().scene = Some(name.to_owned());
+            control.lock().unwrap().publish_scenes(&scenes, None);
             let start = std::time::Instant::now();
             while control.lock().unwrap().chapter_markers.is_empty() {
                 if start.elapsed() > std::time::Duration::from_secs(30) {

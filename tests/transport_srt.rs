@@ -352,6 +352,38 @@ fn a_packet_that_arrives_twice_is_taken_in_once() {
 }
 
 #[test]
+fn live_transition_frames_behind_two_lost_messages_survive_in_order() {
+    let matrix = FecMatrix::new(2, 2).unwrap();
+    let settings = TransportConfig::new(120, 10_000, 1_400, 0, matrix, 256).unwrap();
+    let mut sender = Link::new(settings.clone(), None, 0).unwrap();
+    let mut receiver = Link::new(settings.clone(), None, 0).unwrap();
+    for number in 0u8..5 {
+        let encoded = sender.send_message(&[number], 1_000).unwrap();
+        if number != 0 && number != 2 {
+            receiver.on_datagram(&encoded[0], 1_000).unwrap();
+        }
+    }
+    assert!(receiver.drain_live(120_999).is_empty());
+    let pictures = receiver.drain_live(121_000);
+    assert_eq!(pictures.iter().map(|p| p.payload[0]).collect::<Vec<_>>(), [1, 3, 4]);
+    assert_eq!(receiver.receiver().base_sequence(), 5);
+    assert_eq!(receiver.receiver().dropped_packets(), 2);
+    assert!(receiver.drain_live(122_000).is_empty());
+
+    let mut reliable = settings;
+    reliable.late_drop = false;
+    let mut receiver = Link::new(reliable.clone(), None, 0).unwrap();
+    let mut sender = Link::new(reliable, None, 0).unwrap();
+    let first = sender.send_message(&[0], 0).unwrap();
+    let next = sender.send_message(&[1], 0).unwrap();
+    receiver.on_datagram(&next[0], 1).unwrap();
+    assert!(receiver.drain_live(1_000_000).is_empty());
+    receiver.on_datagram(&first[0], 1_000_001).unwrap();
+    assert_eq!(receiver.receiver().base_sequence(), 2);
+    assert_eq!(receiver.receiver().dropped_packets(), 0);
+}
+
+#[test]
 fn a_late_packet_is_dropped_and_the_feed_moves_on() {
     let mut buffer = ReceiveBuffer::new(64).expect("the buffer");
     // The first piece of a message never arrives.
@@ -1070,6 +1102,29 @@ fn take_body(socket: &mut SocketLink, length: usize, wait: Duration) -> Vec<u8> 
 }
 
 #[test]
+fn a_completed_message_survives_the_sender_closing_before_its_ack() {
+    let config = socket_settings();
+    let options = SocketOptions::new(PeerRole::Listener, loopback(), 22, 0xBBBB);
+    let mut listener = SocketLink::bind(options, config.clone()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let options = SocketOptions::new(PeerRole::Caller, loopback(), 11, 0xAAAA).with_peer(address);
+    let mut caller = SocketLink::connect(options, config).unwrap();
+    let handshake = thread::spawn(move || {
+        listener.handshake(Duration::from_secs(5)).unwrap();
+        listener
+    });
+    caller.handshake(Duration::from_secs(5)).unwrap();
+    let mut listener = handshake.join().unwrap();
+    let payload = body(256);
+    caller.send_message(&payload).unwrap();
+    drop(caller);
+    // Reading now forces the transport acknowledgement to a closed port.
+    let messages = listener.receive(Duration::from_millis(250)).unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].payload, payload);
+}
+
+#[test]
 fn the_socket_path_opens_a_link_and_carries_a_payload() {
     let config = socket_settings();
     let payload = body(9_000);
@@ -1317,4 +1372,128 @@ fn the_socket_path_meets_in_the_middle_as_a_rendezvous() {
     assert_eq!(peer.socket_id, 2, "the other end states the number of its socket");
     assert_eq!(other.socket_id, 1, "the other end states the number of its socket");
     assert_eq!(received, payload, "the payload arrives whole");
+}
+
+#[test]
+fn live_drain_recovers_past_incomplete_head_without_dropping_following_complete_frame() {
+    let matrix = FecMatrix::new(2, 2).unwrap();
+    let settings = TransportConfig::new(120, 10_000, 80, 0, matrix, 64).unwrap();
+    let mut sender = Link::new(settings.clone(), None, 0).unwrap();
+    let mut receiver = Link::new(settings, None, 0).unwrap();
+
+    // Message 0 spans 3 packets (seq 0, 1, 2); drop seq 0 and seq 2 so only an
+    // incomplete middle fragment (seq 1) sits behind seq 0.
+    let big = vec![0xAA; 160];
+    let msg0 = sender.send_message(&big, 1_000).unwrap();
+    assert!(msg0.len() >= 3);
+    // Message 1: single-packet complete frame.
+    let msg1 = sender.send_message(&[11], 1_000).unwrap();
+    // Message 2: single-packet frame that is lost entirely.
+    let _msg2 = sender.send_message(&[22], 1_000).unwrap();
+    // Message 3: single-packet complete frame behind the second gap.
+    let msg3 = sender.send_message(&[33], 1_000).unwrap();
+
+    // Deliver only middle of msg0, all of msg1, and all of msg3.
+    receiver.on_datagram(&msg0[1], 1_000).unwrap();
+    receiver.on_datagram(&msg1[0], 1_000).unwrap();
+    receiver.on_datagram(&msg3[0], 1_000).unwrap();
+
+    let delivered = receiver.drain_live(121_000);
+    let payloads: Vec<Vec<u8>> = delivered.into_iter().map(|m| m.payload).collect();
+    assert_eq!(payloads, vec![vec![11], vec![33]]);
+    assert!(!receiver.receiver().has_gap());
+    assert!(receiver.drain_live(122_000).is_empty());
+}
+
+#[test]
+fn send_message_window_full_is_atomic_without_partial_corruption() {
+    let matrix = FecMatrix::new(2, 2).unwrap();
+    let settings = TransportConfig::new(120, 10_000, 80, 0, matrix, 3).unwrap();
+    let mut sender = Link::new(settings.clone(), None, 0).unwrap();
+    let mut receiver = Link::new(settings, None, 0).unwrap();
+
+    let first = sender.send_message(&[1], 0).unwrap();
+    assert_eq!(first.len(), 1);
+    assert_eq!(sender.sender().len(), 1);
+    assert_eq!(sender.sender().room(), 2);
+
+    // 160 bytes needs 3 packets, which exceeds the 2 remaining slots.
+    let multi = vec![0x55; 160];
+    let err = sender.send_message(&multi, 10).unwrap_err();
+    assert!(err.contains("send window is full"), "got: {err}");
+    assert_eq!(sender.sender().len(), 1, "failed push must not leave partial packets");
+    assert_eq!(sender.sender().next_sequence(), 1, "failed push must not advance sequence");
+
+    // Once seq 0 is acknowledged, all 3 slots are open and the message sends cleanly.
+    receiver.on_datagram(&first[0], 10).unwrap();
+    for ctrl in receiver.poll(20) {
+        sender.on_datagram(&ctrl, 20).unwrap();
+    }
+    assert_eq!(sender.sender().room(), 3);
+    let encoded = sender.send_message(&multi, 30).unwrap();
+    assert_eq!(encoded.len(), 3);
+    let mut got = Vec::new();
+    for d in encoded {
+        if let LinkEvent::Data(msgs) = receiver.on_datagram(&d, 40).unwrap() {
+            got.extend(msgs);
+        }
+    }
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].payload, multi);
+}
+
+#[test]
+fn passphrase_negotiation_delivers_immediate_encrypted_burst_under_window_pressure() {
+    let matrix = FecMatrix::new(2, 2).unwrap();
+    let config = TransportConfig::new(120, 10_000, 1_400, 0, matrix, 8).unwrap();
+
+    let listener_options = SocketOptions::new(PeerRole::Listener, loopback(), 41, 0x4141);
+    let mut listener = SocketLink::bind(listener_options, config.clone()).unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let caller_options = SocketOptions::new(PeerRole::Caller, loopback(), 42, 0x4242).with_peer(addr);
+    let mut caller = SocketLink::connect(caller_options, config).unwrap();
+
+    let phrase = "studio transition live passphrase";
+    let total_messages = 24usize;
+    let listener_thread = thread::spawn(move || {
+        listener.handshake(Duration::from_secs(10)).unwrap();
+        listener
+            .negotiate_passphrase(phrase, Duration::from_secs(10))
+            .unwrap();
+        let mut received = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while received.len() < total_messages {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener timed out with {}/{total_messages} messages",
+                received.len()
+            );
+            for msg in listener.receive_live(Duration::from_millis(20)).unwrap() {
+                received.push(msg.payload);
+            }
+        }
+        received
+    });
+
+    caller.handshake(Duration::from_secs(10)).unwrap();
+    caller
+        .negotiate_passphrase(phrase, Duration::from_secs(10))
+        .unwrap();
+    for index in 0..total_messages {
+        let payload = vec![index as u8; 128];
+        caller.pump().unwrap();
+        let needed = caller.link().packets_needed(payload.len()).unwrap();
+        caller
+            .wait_for_send_room(needed, Duration::from_secs(5))
+            .unwrap();
+        caller.send_message(&payload).unwrap();
+        caller.pump().unwrap();
+    }
+
+    let received = listener_thread.join().unwrap();
+    assert_eq!(received.len(), total_messages);
+    for (index, payload) in received.iter().enumerate() {
+        assert_eq!(payload, &vec![index as u8; 128]);
+    }
 }

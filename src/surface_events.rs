@@ -293,7 +293,6 @@ struct Input {
     manager: P,
     p: P,
     state: disc_library::text_input::TextInputState,
-    #[cfg(test)]
     sent_ops: Vec<disc_library::text_input::TextInputOp>,
 }
 impl Input {
@@ -324,8 +323,9 @@ fn apply_ime_sync(s: &mut WState, sync: disc_library::text_input::TextInputSync)
     }
     let sent_any = !sync.ops.is_empty();
     for op in sync.ops {
-        #[cfg(test)]
-        s.ime.sent_ops.push(op.clone());
+        if s.d.is_null() {
+            s.ime.sent_ops.push(op.clone());
+        }
         match op {
             TextInputOp::Enable => request(s.ime.p, 1, &mut []),
             TextInputOp::Disable => request(s.ime.p, 2, &mut []),
@@ -413,7 +413,7 @@ extern "C" fn input_done(_: P, _: P, _: u32) {
         });
     });
 }
-pub(crate) fn take_commit(hwnd: H) -> Option<String> {
+pub fn take_commit(hwnd: H) -> Option<String> {
     state(|s| s.ime.state.take_commit(hwnd))
 }
 static INPUT: InputListener = InputListener(
@@ -424,7 +424,7 @@ static INPUT: InputListener = InputListener(
     delete_text,
     input_done,
 );
-pub(crate) fn editing(
+pub fn editing(
     hwnd: H,
     field: Option<&str>,
     surrounding: Option<disc_library::text_input::SurroundingText>,
@@ -439,7 +439,7 @@ pub(crate) fn editing(
     }
     preedit_changed
 }
-pub(crate) fn set_cursor_rectangle(hwnd: H, px_rect: Option<[i32; 4]>) {
+pub fn set_cursor_rectangle(hwnd: H, px_rect: Option<[i32; 4]>) {
     let (d, sent_any) = state(|s| {
         let surf_rect = px_rect.and_then(|rect| {
             let win = s.wins.iter().find(|w| w.hwnd == hwnd && !w.closed)?;
@@ -457,12 +457,12 @@ pub(crate) fn set_cursor_rectangle(hwnd: H, px_rect: Option<[i32; 4]>) {
         wl::flush(d);
     }
 }
-pub(crate) fn preedit(hwnd: H) -> String {
+pub fn preedit(hwnd: H) -> String {
     state(|s| s.ime.state.preedit_for(hwnd))
 }
 
-#[cfg(test)]
-pub(crate) fn test_text_input_batch(hwnd: H, before: u32, after: u32, commit: &str) -> Option<Msg> {
+#[doc(hidden)]
+pub fn test_text_input_batch(hwnd: H, before: u32, after: u32, commit: &str) -> Option<Msg> {
     let c_commit = std::ffi::CString::new(commit).expect("commit text without NUL");
     let p = null_mut();
     state(|s| {
@@ -477,8 +477,8 @@ pub(crate) fn test_text_input_batch(hwnd: H, before: u32, after: u32, commit: &s
     state(|s| s.pending.pop_front())
 }
 
-#[cfg(test)]
-pub(crate) fn test_prepare_text_input_window(hwnd: H) {
+#[doc(hidden)]
+pub fn test_prepare_text_input_window(hwnd: H) {
     let p = null_mut();
     let surf = std::ptr::dangling_mut::<u8>().cast();
     state(|s| {
@@ -496,8 +496,8 @@ pub(crate) fn test_prepare_text_input_window(hwnd: H) {
     input_enter(p, p, surf);
 }
 
-#[cfg(test)]
-pub(crate) fn test_dispatch_active_text_input_batch(
+#[doc(hidden)]
+pub fn test_dispatch_active_text_input_batch(
     before: u32,
     after: u32,
     commit: &str,
@@ -510,13 +510,13 @@ pub(crate) fn test_dispatch_active_text_input_batch(
     state(|s| s.pending.pop_front())
 }
 
-#[cfg(test)]
-pub(crate) fn test_take_sent_ops() -> Vec<disc_library::text_input::TextInputOp> {
+#[doc(hidden)]
+pub fn test_take_sent_ops() -> Vec<disc_library::text_input::TextInputOp> {
     state(|s| std::mem::take(&mut s.ime.sent_ops))
 }
 
-#[cfg(test)]
-pub(crate) fn test_reset_text_input_window() {
+#[doc(hidden)]
+pub fn test_reset_text_input_window() {
     state(|s| {
         s.wins.clear();
         s.pending.clear();
