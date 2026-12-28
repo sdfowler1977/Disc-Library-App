@@ -120,6 +120,7 @@ mod captions_operation;
 mod midi_control_operation;
 mod edit;
 mod sound;
+mod spectral_audio_editor;
 mod picture;
 mod render;
 mod playback;

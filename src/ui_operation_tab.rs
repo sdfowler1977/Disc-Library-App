@@ -3305,6 +3305,271 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn spectral_selection_text(selection: &OperationValue) -> String {
+    let start = selection["start_ms"].as_f64().unwrap_or(0.0);
+    let end = selection["end_ms"].as_f64().unwrap_or(0.0);
+    let low = selection["low_hz"].as_f64().unwrap_or(0.0);
+    let high = match selection["high_hz"].as_f64() {
+        Some(high) => format!("{high:.1} Hz"),
+        None => "Nyquist".to_owned(),
+    };
+    let channel = match selection["channel"].as_u64() {
+        Some(channel) => format!(" · channel {channel}"),
+        None => String::new(),
+    };
+    format!("{start:.1}–{end:.1} ms · {low:.1}–{high}{channel}")
+}
+
+fn spectral_edit_text(edit: &OperationValue) -> String {
+    let selection = spectral_selection_text(&edit["selection"]);
+    match edit["kind"].as_str().unwrap_or("edit") {
+        "attenuate" => {
+            let gain = edit["gain_db"].as_f64().unwrap_or(0.0);
+            format!("attenuate {gain:.1} dB over {selection}")
+        }
+        "remove" => format!("remove over {selection}"),
+        "heal" => format!("heal over {selection}"),
+        other => format!("{other} over {selection}"),
+    }
+}
+
+fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = response["source"].as_str().unwrap_or("");
+    match response["action"].as_str().unwrap_or("") {
+        "analyze" => {
+            push_wrapped(&mut lines, format!("Analyzed: {source}"));
+            let duration = response["duration_seconds"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} ch  ·  {duration:.2}s",
+                    response["sample_rate"].as_u64().unwrap_or(0),
+                    response["channels"].as_u64().unwrap_or(0),
+                ),
+            );
+            let spectrogram = &response["spectrogram"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Spectrogram: {}-point FFT  ·  {} hop  ·  {:.1} Hz/bin  ·  {} frames",
+                    spectrogram["fft_size"].as_u64().unwrap_or(0),
+                    spectrogram["hop_size"].as_u64().unwrap_or(0),
+                    spectrogram["bin_resolution_hz"].as_f64().unwrap_or(0.0),
+                    spectrogram["frame_count"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(reports) = response["channel_reports"].as_array() {
+                for (index, report) in reports.iter().enumerate() {
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Channel {}: peak {:.0} Hz  ·  {:.1} dBFS peak  ·  {:.1} dBFS RMS",
+                            report["channel"].as_u64().unwrap_or(index as u64),
+                            report["peak_frequency_hz"].as_f64().unwrap_or(0.0),
+                            report["peak_dbfs"].as_f64().unwrap_or(0.0),
+                            report["rms_dbfs"].as_f64().unwrap_or(0.0),
+                        ),
+                    );
+                }
+            }
+            if let Some(lufs) = response["integrated_lufs"].as_f64() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Integrated: {lufs:.1} LUFS  ·  true peak {:.1} dBFS",
+                        response["true_peak_dbfs"].as_f64().unwrap_or(0.0),
+                    ),
+                );
+            }
+            if let Some(regions) = response["silence_regions"].as_array() {
+                if !regions.is_empty() {
+                    let summary = regions
+                        .iter()
+                        .map(|region| {
+                            format!(
+                                "{:.1}–{:.1} ms",
+                                region["start_ms"].as_f64().unwrap_or(0.0),
+                                region["end_ms"].as_f64().unwrap_or(0.0),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    push_wrapped(&mut lines, format!("Silence regions: {summary}"));
+                }
+            }
+            let edits = response["edits"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Edits on record: {edits}"));
+            if response["selection"].is_object() {
+                push_wrapped(
+                    &mut lines,
+                    format!("Current selection: {}", spectral_selection_text(&response["selection"])),
+                );
+            }
+        }
+        "select" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Selected on {source}: {}",
+                    spectral_selection_text(&response["selection"])
+                ),
+            );
+        }
+        "attenuate" | "remove" | "heal" => {
+            let action = response["action"].as_str().unwrap_or("edit");
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{action} applied to {source}: {}",
+                    spectral_edit_text(&response["edit"])
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Edits on record: {}", response["edits"].as_u64().unwrap_or(0)),
+            );
+        }
+        "undo" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Undid the last edit on {source}: {}",
+                    spectral_edit_text(&response["undone"])
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Edits: {}  ·  redo stack: {}",
+                    response["edits"].as_u64().unwrap_or(0),
+                    response["redo"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "redo" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Redid the last edit on {source}: {}",
+                    spectral_edit_text(&response["redone"])
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Edits: {}  ·  redo stack: {}",
+                    response["edits"].as_u64().unwrap_or(0),
+                    response["redo"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "preview" => {
+            let backend = response["backend"].as_str().unwrap_or("audio");
+            let hardware = if response["hardware_active"].as_bool().unwrap_or(false) {
+                "hardware"
+            } else {
+                "headless monitor"
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Previewed {source} through {backend} ({hardware})"),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{:.2}s  ·  peak {:.1} dBFS  ·  {} samples written",
+                    response["duration_seconds"].as_f64().unwrap_or(0.0),
+                    response["peak_dbfs"].as_f64().unwrap_or(0.0),
+                    response["samples_written"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+        "export" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Exported {source} to {}",
+                    response["output"].as_str().unwrap_or("the output file")
+                ),
+            );
+            let streaming = if response["streaming"].as_bool().unwrap_or(false) {
+                "streaming writer"
+            } else {
+                "media writer"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}  ·  {} ch  ·  {} Hz  ·  {}",
+                    response["format"].as_str().unwrap_or("audio"),
+                    format_byte_count(response["bytes_written"].as_u64().unwrap_or(0)),
+                    response["channels"].as_u64().unwrap_or(0),
+                    response["sample_rate"].as_u64().unwrap_or(0),
+                    streaming,
+                ),
+            );
+        }
+        "status" => {
+            let session = &response["session"];
+            if session.is_null() {
+                push_wrapped(&mut lines, format!("No spectral session for {source} yet."));
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {} ch  ·  {} frames",
+                        response["sample_rate"].as_u64().unwrap_or(0),
+                        response["channels"].as_u64().unwrap_or(0),
+                        response["frames"].as_u64().unwrap_or(0),
+                    ),
+                );
+            } else {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Spectral session for {source}: {} ch  ·  {} frames",
+                        session["channels"].as_u64().unwrap_or(0),
+                        session["frames"].as_u64().unwrap_or(0),
+                    ),
+                );
+                if let Some(edits) = session["edits"].as_array() {
+                    for edit in edits {
+                        push_wrapped(&mut lines, format!("Edit: {}", spectral_edit_text(edit)));
+                    }
+                }
+                if let Some(redo) = session["redo"].as_array() {
+                    for edit in redo {
+                        push_wrapped(&mut lines, format!("Redo: {}", spectral_edit_text(edit)));
+                    }
+                }
+                if session["selection"].is_object() {
+                    push_wrapped(
+                        &mut lines,
+                        format!("Current selection: {}", spectral_selection_text(&session["selection"])),
+                    );
+                }
+                if let Some(file) = response["session_file"].as_str() {
+                    push_wrapped(&mut lines, format!("Session: {file}"));
+                }
+            }
+        }
+        "reset" => {
+            let cleared = response["cleared"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Cleared the spectral session for {source} ({cleared} edit(s) removed)"),
+            );
+        }
+        _ => {
+            lines.push(format!(
+                "Spectral audio editor response  ·  action: {}",
+                response["action"].as_str().unwrap_or("none")
+            ));
+        }
+    }
+    lines
+}
+
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -7121,6 +7386,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "spectral_audio_editor" {
+            let lines = format_spectral_audio_editor_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "cd_rip" {
             let lines = format_cd_rip_lines(resp);
             if !lines.is_empty() {
@@ -7398,6 +7669,7 @@ fn operation_result_lines(
                 | "audio_mastering"
                 | "audio_route"
                 | "live_voice_chain"
+                | "spectral_audio_editor"
                 | "disc_mastering"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
@@ -7601,6 +7873,9 @@ struct OperationPanel {
     color_preview_key: String,
     color_preview_pending: String,
     color_preview_error: String,
+    spectral_view: Option<crate::spectral_audio_editor::SpectrogramSurface>,
+    spectral_open: bool,
+    spectral_rx: Option<Receiver<Option<crate::spectral_audio_editor::SpectrogramSurface>>>,
     previewing: bool,
     receiver: Option<Receiver<Result<OperationValue, String>>>,
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
@@ -7686,6 +7961,9 @@ impl Default for OperationPanel {
             color_preview_key: String::new(),
             color_preview_pending: String::new(),
             color_preview_error: String::new(),
+            spectral_view: None,
+            spectral_open: false,
+            spectral_rx: None,
             previewing: false,
             receiver: None,
             progress_rx: None,
@@ -8006,6 +8284,29 @@ impl OperationPanel {
                             | "genre"
                             | "comment"
                     ),
+                    _ => false,
+                }
+            });
+        } else if self.kind == "spectral_audio_editor" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                if matches!(
+                    key,
+                    "source" | "track" | "fft_size" | "hop_size" | "fade_ms" | "history_limit"
+                ) {
+                    return true;
+                }
+                match self.action {
+                    "select" | "remove" | "heal" => matches!(
+                        key,
+                        "start_ms" | "end_ms" | "low_hz" | "high_hz" | "channel"
+                    ),
+                    "attenuate" => matches!(
+                        key,
+                        "start_ms" | "end_ms" | "low_hz" | "high_hz" | "channel" | "gain_db"
+                    ),
+                    "preview" => key == "hardware",
+                    "export" => matches!(key, "output" | "format" | "bitrate_kbps"),
                     _ => false,
                 }
             });
@@ -8514,6 +8815,7 @@ impl OperationPanel {
                 | "per_app_audio"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "spectral_audio_editor"
                 | "cd_rip"
                 | "recording_recovery_prompt"
                 | "radio_recorder"
@@ -9557,6 +9859,72 @@ impl App {
             self.operation.color_view = key == "op:color-view" && self.operation.color_frames.is_some();
             return Ok(());
         }
+        if key == "op:spectral-close" || key == "op:spectral-view" {
+            self.operation.spectral_open =
+                key == "op:spectral-view" && self.operation.spectral_view.is_some();
+            return Ok(());
+        }
+        if key == "op:spectral-scale" {
+            if let Some(view) = self.operation.spectral_view.as_mut() {
+                view.log_frequency = !view.log_frequency;
+            }
+            return Ok(());
+        }
+        if key == "op:spectral-ch:all" {
+            if let Some(view) = self.operation.spectral_view.as_mut() {
+                view.display_channel = None;
+                if let Some(sel) = view.selection.as_mut() {
+                    sel.channel = None;
+                }
+            }
+            self.operation.fields.remove("channel");
+            return Ok(());
+        }
+        if let Some(ch_text) = key.strip_prefix("op:spectral-ch:") {
+            let ch = ch_text.parse::<usize>().map_err(|_| "Invalid spectrogram channel")?;
+            if let Some(view) = self.operation.spectral_view.as_mut() {
+                if ch < view.channels {
+                    view.display_channel = Some(ch);
+                    if let Some(sel) = view.selection.as_mut() {
+                        sel.channel = Some(ch);
+                    }
+                    self.operation.fields.insert("channel".into(), ch.to_string());
+                }
+            }
+            return Ok(());
+        }
+        if key == "op:spectral-clear-sel" {
+            if let Some(view) = self.operation.spectral_view.as_mut() {
+                view.selection = None;
+            }
+            for field_key in ["start_ms", "end_ms", "low_hz", "high_hz"] {
+                self.operation.fields.remove(field_key);
+            }
+            return Ok(());
+        }
+        if let Some(act) = key.strip_prefix("op:spectral-apply:") {
+            if self.operation.kind == "spectral_audio_editor"
+                && crate::spectral_audio_editor::ACTIONS.contains(&act)
+            {
+                let action_static = crate::spectral_audio_editor::ACTIONS
+                    .iter()
+                    .copied()
+                    .find(|&candidate| candidate == act)
+                    .unwrap_or("analyze");
+                self.operation.action = action_static;
+                self.operation.action_explicit = true;
+                if action_static == "attenuate"
+                    && self.operation.field("gain_db").trim().is_empty()
+                {
+                    self.operation.fields.insert("gain_db".into(), "-12".into());
+                }
+                return self.operation_action_inner("op:execute");
+            }
+            return Ok(());
+        }
+        if key == "sp:canvas" {
+            return Ok(());
+        }
         if key == "op:action:watch_stop" && self.operation.refreshing {
             self.operation.receiver = None;
             self.operation.queue_updates = None;
@@ -9861,6 +10229,10 @@ impl App {
             self.operation.preview_base_frames = (0, 0);
             self.operation.preview_frame_counts = (0, 0);
             self.operation.preview_bundle_rx = None;
+            self.operation.spectral_view = None;
+            self.operation.spectral_open = false;
+            self.operation.spectral_rx = None;
+            self.spectral_dragging = false;
             let operations = operation_names();
             let (index, selected) = operations
                 .into_iter()
@@ -9915,6 +10287,8 @@ impl App {
                 "status"
             } else if value == "library_export" {
                 "scan"
+            } else if value == "spectral_audio_editor" {
+                "analyze"
             } else if value == "recording_recovery_prompt" {
                 "list"
             } else if value == "preview_viewport" || value == "dvd_remote" {
@@ -10151,6 +10525,30 @@ impl App {
                                 .insert("delivery_profile".into(), profile.to_owned());
                         }
                     }
+                }
+            }
+            if value == "spectral_audio_editor" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["hardware"] {
+                    let mut effective = configured[key].as_bool().unwrap_or(true);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("spectral_audio_editor.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
             if value == "cd_rip" {
@@ -10921,6 +11319,7 @@ impl App {
             self.operation.preview_base_frames = (0, 0);
             self.operation.preview_frame_counts = (0, 0);
             self.operation.preview_bundle_rx = None;
+            self.operation.spectral_rx = None;
             let payload = match self.operation.payload() {
                 Ok(payload) => payload,
                 Err(e) => {
@@ -11097,6 +11496,20 @@ impl App {
                                     meta_line,
                                 });
                             }
+                            Ok(receipt)
+                        });
+                    let _ = tx.send(result);
+                });
+            } else if name == "spectral_audio_editor" {
+                let (spec_tx, spec_rx) = mpsc::channel();
+                self.operation.spectral_rx = Some(spec_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::operation_input(&name, &payload, true)
+                        .and_then(|input| {
+                            crate::engine_cli::sync_memory_budget_settings()?;
+                            let (receipt, surface) =
+                                crate::spectral_audio_editor::operation_with_spectrogram(&input)?;
+                            let _ = spec_tx.send(surface);
                             Ok(receipt)
                         });
                     let _ = tx.send(result);
@@ -11531,6 +11944,25 @@ impl App {
                     self.pro_collections_synced = None;
                 }
                 self.operation.progress_rx = None;
+                if let Some(rx_spec) = self.operation.spectral_rx.take() {
+                    if let Ok(Some(mut surface)) = rx_spec.try_recv() {
+                        if let Some(prev) = &self.operation.spectral_view {
+                            surface.log_frequency = prev.log_frequency;
+                            if let Some(ch) = prev.display_channel {
+                                if ch < surface.channels {
+                                    surface.display_channel = Some(ch);
+                                }
+                            }
+                            if surface.selection.is_none() && prev.source == surface.source {
+                                surface.selection = prev.selection;
+                            }
+                        }
+                        if let Some(sel) = surface.selection {
+                            self.sync_spectral_selection_fields(sel);
+                        }
+                        self.operation.spectral_view = Some(surface);
+                    }
+                }
                 if let Some(bundles) = self.operation.preview_bundle_rx.take() {
                     if let Ok(bundle) = bundles.try_recv() {
                         self.operation.picture_frame = Some(bundle.frame);
@@ -11657,6 +12089,115 @@ impl App {
         let x = 24;
         let width = w - 48;
         c.panel(x, 64, width, h - 100, 6, PANEL, LINE);
+        if self.operation.spectral_open && self.operation.kind == "spectral_audio_editor" {
+            if let Some(mut surface) = self.operation.spectral_view.take() {
+                c.txt(
+                    x + 24,
+                    96,
+                    width - 520,
+                    "Spectral audio editor · interactive spectrogram",
+                    20,
+                    true,
+                    WHITE,
+                );
+                let subtitle = format!(
+                    "{} Hz · {} ch · trk {} · {:.2}s · {}-pt FFT / {} hop ({}) · {:.0}..{:.1} dB · {} edits — drag to select",
+                    surface.sample_rate,
+                    surface.channels,
+                    surface.track,
+                    surface.duration_ms / 1000.0,
+                    surface.fft_size,
+                    surface.hop_size,
+                    surface.window,
+                    surface.min_db,
+                    surface.max_db,
+                    surface.edits,
+                );
+                c.txt(x + 24, 124, width - 200, &subtitle, 12, false, SOFT);
+
+                let mut ctrl_x = x + width - 140;
+                self.btn(c, ctrl_x, 96, 116, 36, "op:spectral-close", "Back", 0);
+                ctrl_x -= 96;
+                self.btn(
+                    c,
+                    ctrl_x,
+                    96,
+                    88,
+                    36,
+                    "op:spectral-scale",
+                    if surface.log_frequency { "Log Hz" } else { "Linear" },
+                    2,
+                );
+                let ch_count = surface.channels.min(6);
+                for ch in (0..ch_count).rev() {
+                    ctrl_x -= 64;
+                    let active = surface.display_channel == Some(ch);
+                    self.btn(
+                        c,
+                        ctrl_x,
+                        96,
+                        58,
+                        36,
+                        &format!("op:spectral-ch:{ch}"),
+                        &format!("Ch {ch}"),
+                        if active { 2 } else { 0 },
+                    );
+                }
+                ctrl_x -= 64;
+                self.btn(
+                    c,
+                    ctrl_x,
+                    96,
+                    58,
+                    36,
+                    "op:spectral-ch:all",
+                    "All",
+                    if surface.display_channel.is_none() { 2 } else { 0 },
+                );
+
+                let plot_h = (h - 270).max(160);
+                surface.draw(c, x + 24, 148, width - 48, plot_h);
+                let (px, py, pw, ph) = surface.plot_rect;
+                if pw > 0 && ph > 0 {
+                    self.hit(c, px, py, pw, ph, "sp:canvas");
+                }
+
+                let foot_y = 148 + plot_h + 14;
+                let has_sel = surface.selection.is_some();
+                let sel_text = match surface.selection {
+                    Some(sel) => format!(
+                        "Selection: {:.1}–{:.1} ms · {:.0}–{:.0} Hz{}",
+                        sel.start_ms,
+                        sel.end_ms,
+                        sel.low_hz,
+                        sel.high_hz.unwrap_or(surface.nyquist_hz),
+                        sel.channel.map_or_else(String::new, |ch| format!(" · ch {ch}")),
+                    ),
+                    None => "Drag across the spectrogram to select a time–frequency region.".to_owned(),
+                };
+                c.txt(x + 24, foot_y, width - 48, &sel_text, 13, true, if has_sel { CYAN } else { SOFT });
+
+                let btn_y = foot_y + 24;
+                let disabled = self.operation.running;
+                let sel_act = if !disabled && has_sel { "op:spectral-apply:select" } else { "" };
+                let att_act = if !disabled && has_sel { "op:spectral-apply:attenuate" } else { "" };
+                let rem_act = if !disabled && has_sel { "op:spectral-apply:remove" } else { "" };
+                let heal_act = if !disabled && has_sel { "op:spectral-apply:heal" } else { "" };
+                let undo_act = if !disabled { "op:spectral-apply:undo" } else { "" };
+                let redo_act = if !disabled { "op:spectral-apply:redo" } else { "" };
+                let clr_act = if has_sel { "op:spectral-clear-sel" } else { "" };
+                self.btn(c, x + 24, btn_y, 96, 36, sel_act, "Select", 0);
+                self.btn(c, x + 128, btn_y, 136, 36, att_act, "Attenuate", 1);
+                self.btn(c, x + 272, btn_y, 108, 36, rem_act, "Remove", 0);
+                self.btn(c, x + 388, btn_y, 96, 36, heal_act, "Heal", 0);
+                self.btn(c, x + 492, btn_y, 88, 36, undo_act, "Undo", 0);
+                self.btn(c, x + 588, btn_y, 88, 36, redo_act, "Redo", 0);
+                self.btn(c, x + 684, btn_y, 108, 36, clr_act, "Clear sel", 0);
+
+                self.operation.spectral_view = Some(surface);
+                return;
+            }
+        }
         if self.operation.color_view && self.operation.kind == "color_scopes" {
             if let Some((graded, scopes)) = &self.operation.color_frames {
                 c.txt(x + 24, 107, width - 200, "Graded picture · post-grade scopes", 22, true, WHITE);
@@ -12982,6 +13523,19 @@ impl App {
                 else { "Preview unavailable" };
             self.btn(c, x + 198, submit_y, 160, 40,
                 if self.operation.color_frames.is_some() { "op:color-view" } else { "" }, label, 0);
+        } else if self.operation.kind == "spectral_audio_editor"
+            && self.operation.spectral_view.is_some()
+        {
+            self.btn(
+                c,
+                x + 198,
+                submit_y,
+                160,
+                40,
+                "op:spectral-view",
+                "View spectrogram",
+                0,
+            );
         } else if self.operation.picture_frame.is_some() {
             let label = if self.operation.kind == "preview_viewport" { "View preview" } else { "View menu" };
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", label, 0);
@@ -13070,6 +13624,141 @@ impl App {
             h - 64
         };
         if result_y < result_bottom {
+            if self.operation.kind == "spectral_audio_editor" {
+                let avail_h = result_bottom - result_y;
+                if avail_h >= 72 {
+                    let inner_w = width - 48;
+                    let spec_w = (inner_w * 64 / 100).max(320);
+                    let info_x = x + 24 + spec_w + 16;
+                    let info_w = (x + width - 24 - info_x).max(160);
+
+                    c.txt(
+                        x + 24,
+                        result_y,
+                        280,
+                        "Spectrogram (drag to select)",
+                        14,
+                        true,
+                        WHITE,
+                    );
+                    if let Some(mut surface) = self.operation.spectral_view.take() {
+                        let mut cx = x + 24 + spec_w - 72;
+                        self.btn(
+                            c,
+                            cx,
+                            result_y - 4,
+                            72,
+                            24,
+                            "op:spectral-scale",
+                            if surface.log_frequency { "Log Hz" } else { "Linear" },
+                            2,
+                        );
+                        let ch_count = surface.channels.min(4);
+                        for ch in (0..ch_count).rev() {
+                            cx -= 48;
+                            self.btn(
+                                c,
+                                cx,
+                                result_y - 4,
+                                44,
+                                24,
+                                &format!("op:spectral-ch:{ch}"),
+                                &format!("Ch{ch}"),
+                                if surface.display_channel == Some(ch) { 2 } else { 0 },
+                            );
+                        }
+                        cx -= 44;
+                        self.btn(
+                            c,
+                            cx,
+                            result_y - 4,
+                            40,
+                            24,
+                            "op:spectral-ch:all",
+                            "All",
+                            if surface.display_channel.is_none() { 2 } else { 0 },
+                        );
+                        let spec_y = result_y + 24;
+                        let spec_h = (result_bottom - spec_y).max(60);
+                        surface.draw(c, x + 24, spec_y, spec_w, spec_h);
+                        let (px, py, pw, ph) = surface.plot_rect;
+                        if pw > 0 && ph > 0 {
+                            self.hit(c, px, py, pw, ph, "sp:canvas");
+                        }
+                        self.operation.spectral_view = Some(surface);
+                    } else {
+                        let spec_y = result_y + 24;
+                        let spec_h = (result_bottom - spec_y).max(60);
+                        c.panel(x + 24, spec_y, spec_w, spec_h, 4, FIELD, LINE);
+                        c.txt(
+                            x + 40,
+                            spec_y + (spec_h / 2 - 8).max(8),
+                            spec_w - 32,
+                            "Run Analyze on an audio file to display the spectrogram and drag-select regions.",
+                            13,
+                            false,
+                            MUTED,
+                        );
+                    }
+
+                    c.txt(info_x, result_y, info_w, "Details", 14, true, WHITE);
+                    let mut lines = Vec::new();
+                    if let Some(resp) = self.operation.last_response.as_ref() {
+                        lines = format_spectral_audio_editor_lines(resp);
+                    } else if !self.operation.result.is_empty() {
+                        lines.extend(self.operation.result.lines().map(str::to_owned));
+                    }
+                    if let Some(sel) = self
+                        .operation
+                        .spectral_view
+                        .as_ref()
+                        .and_then(|v| v.selection)
+                    {
+                        let nyq = self
+                            .operation
+                            .spectral_view
+                            .as_ref()
+                            .map_or(24_000.0, |v| v.nyquist_hz);
+                        let sel_line = format!(
+                            "Pointer selection: {:.1}–{:.1} ms · {:.0}–{:.0} Hz",
+                            sel.start_ms,
+                            sel.end_ms,
+                            sel.low_hz,
+                            sel.high_hz.unwrap_or(nyq),
+                        );
+                        if !lines.iter().any(|l| l.starts_with("Pointer selection:")) {
+                            lines.push(sel_line);
+                        }
+                    }
+                    let line_color = if self.operation.result.starts_with("Error:") {
+                        AMBER
+                    } else if self.operation.running {
+                        CYAN
+                    } else {
+                        SOFT
+                    };
+                    let max_lines = ((result_bottom - (result_y + 24)) / 19).max(1) as usize;
+                    for (idx, line) in lines.iter().take(max_lines).enumerate() {
+                        let color = if line.starts_with("Pointer selection:") {
+                            CYAN
+                        } else if idx == 0 && self.operation.last_response.is_some() {
+                            WHITE
+                        } else {
+                            line_color
+                        };
+                        c.txt(
+                            info_x,
+                            result_y + 24 + idx as i32 * 19,
+                            info_w,
+                            line,
+                            12,
+                            idx == 0 || line.starts_with("Pointer selection:"),
+                            color,
+                        );
+                    }
+                    return;
+                }
+            }
             if self.operation.kind == "per_app_audio"
                 && self.operation.action == "list_sessions"
                 && self.operation.last_response.as_ref().is_some_and(|v| v["sessions"].is_array())
@@ -24582,5 +25271,145 @@ mod operation_tests {
         let picture = disc_library::preview_stills::decode_webp_bytes(&bytes, 0).unwrap();
         assert!(!picture.has_alpha);
         assert!(picture.rgba16.chunks_exact(4).all(|px| px[3] == u16::MAX));
+    }
+
+    #[test]
+    fn spectral_audio_editor_gui_renders_spectrogram_and_pointer_selects_and_edits() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("spectral-editor-gui");
+        let source = data.path.join("stereo-tones.wav");
+        let rate = 44_100u32;
+        let frames = 44_100usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(rate);
+            samples.push(((std::f64::consts::TAU * 440.0 * t).sin() * 0.5) as f32);
+            samples.push(((std::f64::consts::TAU * 1000.0 * t).sin() * 0.3) as f32);
+        }
+        crate::audio_mastering::write_wave(
+            &source,
+            &crate::audio_mastering::Soundtrack::new(rate, 2, samples),
+            crate::audio_mastering::WaveFormat::Pcm16,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:spectral_audio_editor").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+
+        assert!(
+            app.operation.spectral_view.is_some(),
+            "analyze must populate the interactive spectrogram surface"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "sp:canvas"),
+            "inline spectrogram canvas hit target must be registered"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:spectral-view"),
+            "View spectrogram button must be exposed after analysis"
+        );
+        // Verify silence_regions is empty on continuous tones in the GUI response too.
+        let resp = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(resp["silence_regions"].as_array().unwrap().len(), 0);
+        assert_eq!(resp["spectrogram"]["channels"].as_array().unwrap().len(), 2);
+
+        // Pointer drag directly on the inline spectrogram around the 1000 Hz tone (200..800 ms, 800..1200 Hz).
+        let (x0, y0, x1, y1) = {
+            let view = app.operation.spectral_view.as_ref().unwrap();
+            (
+                view.ms_to_x(200.0),
+                view.hz_to_y(1200.0),
+                view.ms_to_x(800.0),
+                view.hz_to_y(800.0),
+            )
+        };
+        assert!(app.spectral_pointer_press(&canvas, x0, y0));
+        assert!(app.spectral_pointer_drag(&canvas, x1, y1));
+        assert!(app.spectral_pointer_release());
+        app.draw(&mut canvas);
+
+        let start_ms: f64 = app.operation.field("start_ms").parse().unwrap();
+        let end_ms: f64 = app.operation.field("end_ms").parse().unwrap();
+        let low_hz: f64 = app.operation.field("low_hz").parse().unwrap();
+        let high_hz: f64 = app.operation.field("high_hz").parse().unwrap();
+        assert!((start_ms - 200.0).abs() < 20.0, "start_ms={start_ms}");
+        assert!((end_ms - 800.0).abs() < 20.0, "end_ms={end_ms}");
+        assert!((low_hz - 800.0).abs() < 100.0, "low_hz={low_hz}");
+        assert!((high_hz - 1200.0).abs() < 150.0, "high_hz={high_hz}");
+
+        if let Some(dir) = std::env::var_os("DISC_SPECTRAL_GUI_SNAPSHOTS") {
+            let dir = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            canvas.save_snapshot(
+                dir.join("spectral-inline-selected.png").to_str().unwrap(),
+                "spectral-inline-selected",
+            );
+        }
+
+        // Open expanded full-panel spectrogram view, isolate channel 1, and apply Remove via toolbar.
+        app.action("op:spectral-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.operation.spectral_open);
+        assert!(app.hits.iter().any(|h| h.action == "op:spectral-ch:1"));
+        assert!(app.hits.iter().any(|h| h.action == "op:spectral-scale"));
+        assert!(app.hits.iter().any(|h| h.action == "op:spectral-apply:remove"));
+
+        app.action("op:spectral-ch:1").unwrap();
+        app.draw(&mut canvas);
+        let pre_remove_db = {
+            let view = app.operation.spectral_view.as_ref().unwrap();
+            let g = &view.channel_grids[1];
+            let mid_col = g.columns / 2;
+            let row_1khz = ((1000.0 / view.nyquist_hz) * (g.rows - 1) as f64).round() as usize;
+            g.magnitudes_db[mid_col][row_1khz.saturating_sub(2)..=(row_1khz + 2).min(g.rows - 1)]
+                .iter()
+                .copied()
+                .fold(-120.0f32, f32::max)
+        };
+        assert!(pre_remove_db > -20.0, "pre_remove_db={pre_remove_db}");
+
+        if let Some(dir) = std::env::var_os("DISC_SPECTRAL_GUI_SNAPSHOTS") {
+            let dir = PathBuf::from(dir);
+            canvas.save_snapshot(
+                dir.join("spectral-expanded-selected.png").to_str().unwrap(),
+                "spectral-expanded-selected",
+            );
+        }
+
+        app.action("op:spectral-apply:remove").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        let post_remove_db = {
+            let view = app.operation.spectral_view.as_ref().unwrap();
+            assert_eq!(view.edits, 1, "remove edit must be recorded on the spectrogram");
+            let g = &view.channel_grids[1];
+            let mid_col = g.columns / 2;
+            let row_1khz = ((1000.0 / view.nyquist_hz) * (g.rows - 1) as f64).round() as usize;
+            g.magnitudes_db[mid_col][row_1khz.saturating_sub(2)..=(row_1khz + 2).min(g.rows - 1)]
+                .iter()
+                .copied()
+                .fold(-120.0f32, f32::max)
+        };
+        assert!(
+            post_remove_db < pre_remove_db - 25.0,
+            "removed 1000 Hz band must visibly darken on the spectrogram: before={pre_remove_db} after={post_remove_db}"
+        );
+
+        if let Some(dir) = std::env::var_os("DISC_SPECTRAL_GUI_SNAPSHOTS") {
+            let dir = PathBuf::from(dir);
+            canvas.save_snapshot(
+                dir.join("spectral-expanded-after-remove.png").to_str().unwrap(),
+                "spectral-expanded-after-remove",
+            );
+        }
+
+        app.action("op:spectral-close").unwrap();
+        assert!(!app.operation.spectral_open);
     }
 }

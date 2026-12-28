@@ -638,6 +638,10 @@ impl App {
             self.hk_editing.clear();
             return;
         }
+        if self.page == Page::Operations && self.operation.spectral_open {
+            self.operation.spectral_open = false;
+            return;
+        }
         if self.midi_open {
             self.stop_midi_listener();
             self.midi_open = false;

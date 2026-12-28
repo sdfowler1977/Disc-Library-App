@@ -2500,6 +2500,44 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "spectral_audio_editor" => {
+            let action = match fields.get("action") {
+                None => "analyze",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The spectral audio editor action must be text")?,
+            };
+            let mut allowed: Vec<&str> = vec![
+                "action",
+                "source",
+                "track",
+                "fft_size",
+                "hop_size",
+                "fade_ms",
+                "history_limit",
+            ];
+            match action {
+                "analyze" => allowed.extend_from_slice(&["spectrogram_columns", "spectrogram_rows"]),
+                "undo" | "redo" | "status" | "reset" | "preview" | "export" => {}
+                "select" | "attenuate" | "remove" | "heal" => allowed
+                    .extend_from_slice(&["start_ms", "end_ms", "low_hz", "high_hz", "channel"]),
+                other => return Err(format!("Unknown spectral audio editor action {other}")),
+            }
+            if action == "attenuate" {
+                allowed.push("gain_db");
+            }
+            if action == "preview" {
+                allowed.push("hardware");
+            }
+            if action == "export" {
+                allowed.extend_from_slice(&["output", "format", "bitrate_kbps"]);
+            }
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown spectral_audio_editor field {key:?}"));
+                }
+            }
+        }
         "radio_recorder" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -6291,6 +6329,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "per_app_audio"
             | "broadcast_capture"
             | "watch_folder_auto_convert"
+            | "spectral_audio_editor"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -6763,6 +6802,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "spectral_audio_editor" {
+        crate::spectral_audio_editor::validate_defaults(&values)?;
+    }
     if name == "cd_rip" {
         crate::cd_rip::validate_defaults(&values)?;
     }
@@ -6920,6 +6962,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("spectral_audio_editor.") {
+        disc_library::spectral_editor_defaults::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
@@ -7168,6 +7213,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             _ => Ok(()),
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
+        "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
@@ -7351,6 +7397,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_route"
             | "video_stabilizer"
             | "live_voice_chain"
+            | "spectral_audio_editor"
             | "midi_control"
             | "premiere_ingest"
     ) {
@@ -7554,6 +7601,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "spectral_audio_editor"
                 | "cd_rip"
         ) {
             let allowed_saved: &[&str] = match name {
@@ -7573,6 +7621,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 _ => &["directory"],
@@ -7584,6 +7633,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "spectral_audio_editor" {
+                crate::spectral_audio_editor::validate_defaults(&saved_map)?;
             }
             if name == "cd_rip" {
                 crate::cd_rip::validate_defaults(&saved_map)?;
@@ -7658,6 +7710,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "webp_sequence" => Some("webp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
+        "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
         "layout_scaling" => Some("layout."),
         "ab_compare" => Some("ab_compare."),
@@ -8375,6 +8428,10 @@ pub(crate) fn run_operation(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "spectral_audio_editor" => {
+            sync_memory_budget_settings()?;
+            crate::spectral_audio_editor::operation(&x)
         }
         "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {

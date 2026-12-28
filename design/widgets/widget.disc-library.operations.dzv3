@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d850fcc557a6e4ed6555161dc12d576c488bd075c15ee055be750f6bcd4ca3ae",
+  "content_digest": "sha256:c9fdf7a53c143cb3a2786ed8df78aaf06967c47cfc57c4b225eacd7c5cc5ef0d",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1908,6 +1908,42 @@
         "backoff_growth:float",
         "duration_ms:uint",
         "id:uint"
+      ]
+    },
+    "spectral_audio_editor": {
+      "label": "Spectral Audio Editor",
+      "actions": [
+        "analyze",
+        "select",
+        "attenuate",
+        "remove",
+        "heal",
+        "undo",
+        "redo",
+        "preview",
+        "export",
+        "status",
+        "reset"
+      ],
+      "fields": [
+        "source:path",
+        "track:uint",
+        "start_ms:float",
+        "end_ms:float",
+        "low_hz:float",
+        "high_hz:float",
+        "channel:uint",
+        "gain_db:float",
+        "fft_size:uint",
+        "hop_size:uint",
+        "fade_ms:float",
+        "history_limit:uint",
+        "spectrogram_columns:uint",
+        "spectrogram_rows:uint",
+        "hardware:bool",
+        "output:path",
+        "format:text",
+        "bitrate_kbps:uint"
       ]
     },
     "midi_control": {

@@ -235,11 +235,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
-                    if msg.id == 0x200 && a.preview_pointer_drag(&c, a.hover.0, a.hover.1) {
+                    if msg.id == 0x200
+                        && (a.preview_pointer_drag(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_drag(&c, a.hover.0, a.hover.1))
+                    {
                         dirty = true;
                     }
                     if msg.id == 0x201 {
-                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1) {
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_press(&c, a.hover.0, a.hover.1)
+                        {
                             down = None;
                             dirty = true;
                         } else {
@@ -255,7 +260,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         }
                     }
                     if msg.id == 0x202 {
-                        if a.preview_pointer_release() {
+                        if a.preview_pointer_release() || a.spectral_pointer_release() {
                             dirty = true;
                         } else if down.as_deref() == Some("op:ab:split") {
                             if let Some(view) = a.operation.ab_view.as_mut() {
