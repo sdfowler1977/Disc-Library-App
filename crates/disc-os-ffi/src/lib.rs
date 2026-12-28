@@ -26,6 +26,7 @@ pub mod umask;
 pub mod platform_win;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
+pub mod x11_wire;
 #[cfg(target_os = "linux")]
 pub mod wayland_client;
 

@@ -188,9 +188,9 @@ pub fn cli(a: &[String]) -> R<String> {
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
-            | "preview_viewport"
+            | "preview_viewport" | "autopilot"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
-            | "legacy_intake" | "restore_presets" | "color_scopes" | "timecode_slate"
+            | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "timecode_slate"
             | "streaming_outputs" | "disc_mastering" | "broadcast_capture") {
             return Err("Unknown studio action".into());
         }

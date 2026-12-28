@@ -1201,7 +1201,9 @@ impl App {
                 _ => MUTED,
             };
             let label_w = (iw - 340).max(150);
-            c.txt(ix + 8, ry + 3, label_w, view.label, 12, true, if view.visible { WHITE } else { MUTED });
+            let peer_setting = view.key == "autopilot" && !is_json_tab;
+            let label = if peer_setting { "Autopilot peer access" } else { view.label };
+            c.txt(ix + 8, ry + 3, label_w, label, 12, true, if view.visible { WHITE } else { MUTED });
             c.txt(
                 ix + 8,
                 ry + 17,
@@ -1240,6 +1242,15 @@ impl App {
                     .map(|d| d.rule)
                     .unwrap_or(crate::settings_registry::Rule::Text);
                 match rule {
+                    crate::settings_registry::Rule::Text if peer_setting => {
+                        let saved = view.value.as_text()
+                            .and_then(|raw| crate::engine_cli::operation_defaults("autopilot", raw).ok())
+                            .map(|fields| fields.get("peer_access").and_then(serde_json::Value::as_bool).unwrap_or(true));
+                        self.seg_row(c, ctrl_x, ry + 3, 250, 26, &[
+                            (r#"cfg:set:autopilot:{"peer_access":false}"#, "Off", saved == Some(false)),
+                            (r#"cfg:set:autopilot:{"peer_access":true}"#, "On", saved == Some(true)),
+                        ]);
+                    }
                     crate::settings_registry::Rule::Boolean => {
                         let on = view.value.as_bool().unwrap_or(false);
                         self.btn(

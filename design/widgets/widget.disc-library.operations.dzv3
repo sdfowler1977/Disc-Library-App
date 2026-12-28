@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8ac1fb787148b21c9c8d38dddfee26f73d77c2637cc20da614a0f1e50f03264e",
+  "content_digest": "sha256:11f5474004caa543a5459e2cbcc43c56f9ca1f8c4110a051db88307197d5764f",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -495,7 +495,9 @@
         "focus:choice:always|focused|unfocused",
         "trigger:bool",
         "focused:bool",
-        "pressed:bool"
+        "pressed:bool",
+        "source:path",
+        "test_pattern:bool"
       ]
     },
     "stream_health": {
@@ -1717,7 +1719,18 @@
         "schedule_run",
         "scheduler_start",
         "scheduler_stop",
-        "scheduler_status"
+        "scheduler_status",
+        "station_list",
+        "station_search",
+        "station_add",
+        "station_remove",
+        "playlist_import",
+        "record_station",
+        "schedule_due",
+        "podcast_subscribe",
+        "podcast_unsubscribe",
+        "podcast_list",
+        "podcast_refresh"
       ],
       "fields": [
         "query:text",
@@ -1745,7 +1758,28 @@
         "kind:choice:radio|podcast",
         "start_epoch_secs:uint",
         "interval_minutes:uint",
-        "enabled:bool"
+        "enabled:bool",
+        "podcast_id:text",
+        "episode_guid:text",
+        "name:text",
+        "show:text",
+        "enclosure_url:text",
+        "source:path",
+        "playlist_text:text",
+        "bitrate_kbps:uint",
+        "homepage:text",
+        "limit:uint",
+        "output_format:choice:source|mp3|flac|wav|m4a|ac3",
+        "loudness_lufs:float",
+        "max_seconds:uint",
+        "split_on_silence:bool",
+        "start_unix:uint",
+        "duration_seconds:uint",
+        "recurrence:choice:once|daily|weekly",
+        "now_unix:uint",
+        "execute:bool",
+        "auto_save:bool",
+        "max_episodes_per_refresh:uint"
       ],
       "label": "Radio and podcasts"
     },
@@ -1941,6 +1975,46 @@
         "artist:text",
         "genre:text",
         "year:text"
+      ]
+    },
+    "autopilot": {
+      "label": "Autopilot",
+      "description": "Measure a source, review and accept a workflow plan, and execute hardware-accelerated media conversion.",
+      "actions": [
+        "status",
+        "propose",
+        "accept",
+        "execute",
+        "plan",
+        "undo"
+      ],
+      "fields": [
+        "source:path",
+        "peer_access:bool",
+        "proposal_id:text",
+        "subject:text",
+        "output:path",
+        "output_format:choice:auto|mp4|mkv|mov|flac|wav|m4a|ac3",
+        "source_class:choice:tape|broadcast|home-recording|modern|unknown",
+        "tier:choice:faithful|archival",
+        "target:choice:keep|480p|720p|1080p|2160p",
+        "chaptering:choice:none|scene|fixed",
+        "chapter_interval_minutes:uint",
+        "encoder:choice:software|hardware",
+        "video_codec:choice:h264|h264_intra|hevc|av1",
+        "rate_control:choice:vbr_1pass|vbr_2pass|cbr|cqp|crf",
+        "target_bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "passes:uint",
+        "crf:float",
+        "cqp:uint",
+        "constant_frame_rate:bool",
+        "frame_rate:text",
+        "audio_resync_ms:int",
+        "audio_speed_ratio:float",
+        "audio_sync_reference:path",
+        "label:text",
+        "execute:bool"
       ]
     }
   }

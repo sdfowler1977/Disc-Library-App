@@ -1768,6 +1768,7 @@ pub struct PrecisionVideoReader {
     max_cached_frames: usize,
     bytes_read: u64,
     cache_bytes: u64,
+    frames_decoded: usize,
 }
 
 impl PrecisionVideoReader {
@@ -1813,6 +1814,7 @@ impl PrecisionVideoReader {
                 max_cached_frames: cap,
                 bytes_read: 0,
                 cache_bytes: 0,
+                frames_decoded: 0,
             });
         }
         if let Ok(SourceKind::Matroska) = source::detect(path) {
@@ -1854,6 +1856,7 @@ impl PrecisionVideoReader {
                 max_cached_frames: cap,
                 bytes_read: 0,
                 cache_bytes: 0,
+                frames_decoded: 0,
             });
         }
         if let Ok(SourceKind::Avi) = source::detect(path) {
@@ -1896,6 +1899,7 @@ impl PrecisionVideoReader {
                     max_cached_frames: cap,
                     bytes_read: 0,
                     cache_bytes: 0,
+                    frames_decoded: 0,
                 });
             }
         }
@@ -1930,6 +1934,7 @@ impl PrecisionVideoReader {
             supports_streaming: false,
             presentation_ns: None,
         };
+        let loaded_frame_count = clip.frames.len();
         Ok(Self {
             header,
             backend: PrecisionReaderBackend::Loaded {
@@ -1941,6 +1946,7 @@ impl PrecisionVideoReader {
             max_cached_frames: cap,
             bytes_read: file_len,
             cache_bytes: loaded_video_bytes,
+            frames_decoded: loaded_frame_count,
         })
     }
 
@@ -2010,6 +2016,10 @@ impl PrecisionVideoReader {
         self
     }
 
+    pub fn frames_decoded(&self) -> usize {
+        self.frames_decoded
+    }
+
     pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.lru.clear();
@@ -2072,7 +2082,13 @@ impl PrecisionVideoReader {
             }
             PrecisionReaderBackend::Loaded { .. } => 0,
         };
+        let before_decoded = self.frames_decoded;
         let decoded = self.decode_frame_uncached(display_index)?;
+        if self.frames_decoded == before_decoded
+            && !matches!(self.backend, PrecisionReaderBackend::Loaded { .. })
+        {
+            self.frames_decoded = self.frames_decoded.saturating_add(1);
+        }
         self.bytes_read = self.bytes_read.saturating_add(est_read);
         self.cache_put(display_index, decoded.clone());
         Ok(decoded)
@@ -2186,18 +2202,34 @@ impl PrecisionVideoReader {
                         .map_err(|e| e.to_string())?,
                     ));
                 }
-                // H.264/AVC: advance sequentially from current decoder state or seek to nearest prior IDR.
+                // H.264/AVC: seek directly to the nearest prior IDR when a newer
+                // keyframe lies ahead of `last_dec`, otherwise advance sequentially.
+                let nearest_idr = video
+                    .sync_samples
+                    .iter()
+                    .copied()
+                    .map(|s| s.saturating_sub(1) as usize)
+                    .filter(|&s| s <= dec_idx)
+                    .max()
+                    .or_else(|| {
+                        if video.sync_samples.is_empty() {
+                            mp4::read_sample(file, video, dec_idx)
+                                .ok()
+                                .filter(|s| avcc_has_idr(s, &video.avcc_record))
+                                .map(|_| dec_idx)
+                        } else {
+                            None
+                        }
+                    });
                 let start_from = match avc_state.as_ref() {
-                    Some((last_dec, _)) if *last_dec < dec_idx => *last_dec + 1,
+                    Some((last_dec, _))
+                        if *last_dec < dec_idx
+                            && nearest_idr.is_none_or(|gs| gs <= *last_dec + 1) =>
+                    {
+                        *last_dec + 1
+                    }
                     _ => {
-                        let gop_start = video
-                            .sync_samples
-                            .iter()
-                            .copied()
-                            .map(|s| s.saturating_sub(1) as usize)
-                            .filter(|&s| s <= dec_idx)
-                            .max()
-                            .unwrap_or(0);
+                        let gop_start = nearest_idr.unwrap_or(0);
                         let dec = crate::media_pipeline::h264::BaselineH264Decoder::from_avcc(
                             &video.avcc_record,
                         )?;
@@ -2208,9 +2240,11 @@ impl PrecisionVideoReader {
                 let (last_dec, dec) = avc_state.as_mut().unwrap();
                 let mut result = None;
                 let mut extra_cached = Vec::new();
+                let mut decoded_here = 0usize;
                 for i in start_from..=dec_idx {
                     let sample = mp4::read_sample(file, video, i)?;
                     let frame = dec.decode_avcc_sample(&sample)?;
+                    decoded_here += 1;
                     *last_dec = i;
                     let pf = PrecisionFrame::Yuv(
                         disc_library::time_remap::YuvPicture::from_yuv420p8(
@@ -2229,6 +2263,7 @@ impl PrecisionVideoReader {
                         extra_cached.push((decode_to_display[i], pf));
                     }
                 }
+                self.frames_decoded = self.frames_decoded.saturating_add(decoded_here);
                 for (disp_i, pf) in extra_cached {
                     self.cache_put(disp_i, pf);
                 }
@@ -2736,6 +2771,513 @@ fn read_adts(path: &Path) -> Result<Clip, String> {
         frames: Vec::new(),
         audio: vec![decode_adts(&data)?],
     })
+}
+
+/// Stream at most `max_frames` PCM frames from an ADTS AAC file (with optional
+/// leading ID3v2 tag) without reading the entire file into memory.
+fn read_adts_prefix(path: &Path, max_frames: usize) -> Result<(Soundtrack, u64), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if max_frames == 0 {
+        return Err("Bounded ADTS read requires max_frames > 0".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes_read = 0u64;
+    let mut probe = [0u8; 10];
+    let n = file.read(&mut probe).map_err(|e| e.to_string())?;
+    bytes_read += n as u64;
+    let start_offset = if n >= 10
+        && &probe[..3] == b"ID3"
+        && probe[6] < 0x80
+        && probe[7] < 0x80
+        && probe[8] < 0x80
+        && probe[9] < 0x80
+    {
+        ((u64::from(probe[6]) << 21)
+            | (u64::from(probe[7]) << 14)
+            | (u64::from(probe[8]) << 7)
+            | u64::from(probe[9]))
+            + 10
+            + if probe[5] & 0x10 != 0 { 10 } else { 0 }
+    } else {
+        0
+    };
+    file.seek(SeekFrom::Start(start_offset))
+        .map_err(|e| e.to_string())?;
+
+    let mut decoder: Option<(u32, usize, crate::media_pipeline::aac_lc::AacLcStreamDecoder)> = None;
+    let mut pcm: Vec<f32> = Vec::new();
+    let mut frame_pcm: Vec<f32> = Vec::new();
+    let mut decoded_frames = 0usize;
+
+    while decoded_frames < max_frames {
+        let mut header = [0u8; 7];
+        match file.read_exact(&mut header) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(e.to_string()),
+        }
+        bytes_read += 7;
+        if header.iter().all(|&b| b == 0) || &header[..3] == b"TAG" {
+            break;
+        }
+        if header[0] != 0xff || header[1] & 0xf0 != 0xf0 || header[1] & 0x06 != 0 {
+            return Err("Invalid AAC frame sync".into());
+        }
+        let profile = (header[2] >> 6) & 0x03;
+        if profile != 1 {
+            return Err("Only AAC-LC audio is decodable".into());
+        }
+        let rate = match (header[2] >> 2) & 0x0f {
+            0 => 96_000,
+            1 => 88_200,
+            2 => 64_000,
+            3 => 48_000,
+            4 => 44_100,
+            5 => 32_000,
+            6 => 24_000,
+            7 => 22_050,
+            8 => 16_000,
+            9 => 12_000,
+            10 => 11_025,
+            11 => 8_000,
+            12 => 7_350,
+            _ => return Err("Unsupported AAC sample rate".into()),
+        };
+        let raw_ch = ((header[2] & 1) << 2) | (header[3] >> 6);
+        let channels = match raw_ch {
+            0 => 2usize,
+            n @ 1..=6 => usize::from(n),
+            7 => 8usize,
+            _ => return Err("Unsupported AAC channel layout".into()),
+        };
+        let raw_blocks = usize::from(header[6] & 0x03) + 1;
+        let length = (usize::from(header[3] & 0x03) << 11)
+            | (usize::from(header[4]) << 3)
+            | usize::from(header[5] >> 5);
+        let no_crc = header[1] & 1 != 0;
+        let header_len = if no_crc {
+            7
+        } else if raw_blocks == 1 {
+            9
+        } else {
+            7 + 2 * raw_blocks
+        };
+        if length < header_len {
+            return Err("Invalid AAC frame length".into());
+        }
+        let mut rest = vec![0u8; length - 7];
+        file.read_exact(&mut rest)
+            .map_err(|_| "Truncated AAC frame".to_owned())?;
+        bytes_read += rest.len() as u64;
+
+        let (_, ch, dec) = match decoder.as_mut() {
+            Some(existing) => {
+                if existing.0 != rate || existing.1 != channels {
+                    return Err("AAC format changes within the file".into());
+                }
+                existing
+            }
+            None => {
+                let d = crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(channels, rate)?;
+                decoder.insert((rate, channels, d))
+            }
+        };
+        let payload = &rest[(header_len - 7)..];
+        if raw_blocks == 1 {
+            frame_pcm.clear();
+            dec.decode_frame(payload, &mut frame_pcm)?;
+            let avail = frame_pcm.len() / *ch;
+            let take = avail.min(max_frames - decoded_frames);
+            pcm.extend_from_slice(&frame_pcm[..take * *ch]);
+            decoded_frames += take;
+        } else if !no_crc && header_len <= length {
+            let mut starts = vec![0usize];
+            for blk in 0..(raw_blocks - 1) {
+                let pos_off = blk * 2;
+                let rel = usize::from(u16::from_be_bytes([rest[pos_off], rest[pos_off + 1]]));
+                starts.push(rel.saturating_sub(header_len).min(payload.len()));
+            }
+            starts.push(payload.len().saturating_sub(2));
+            for w in starts.windows(2) {
+                if w[1] > w[0] && decoded_frames < max_frames {
+                    frame_pcm.clear();
+                    dec.decode_frame(&payload[w[0]..w[1]], &mut frame_pcm)?;
+                    let avail = frame_pcm.len() / *ch;
+                    let take = avail.min(max_frames - decoded_frames);
+                    pcm.extend_from_slice(&frame_pcm[..take * *ch]);
+                    decoded_frames += take;
+                }
+            }
+        } else {
+            frame_pcm.clear();
+            dec.decode_frame(payload, &mut frame_pcm)?;
+            let avail = frame_pcm.len() / *ch;
+            let take = avail.min(max_frames - decoded_frames);
+            pcm.extend_from_slice(&frame_pcm[..take * *ch]);
+            decoded_frames += take;
+        }
+    }
+    let (rate, channels, _) = decoder.ok_or("The AAC file has no frames")?;
+    if pcm.is_empty() {
+        return Err("The AAC file decoded zero frames".into());
+    }
+    Ok((Soundtrack::new(rate, channels, pcm), bytes_read))
+}
+
+/// Stream at most `max_frames` PCM frames from a bare AC-3 elementary file by
+/// decoding one syncframe at a time without reading the entire file into memory.
+fn read_ac3_prefix(path: &Path, max_frames: usize) -> Result<(Soundtrack, u64), String> {
+    use std::io::Read;
+
+    if max_frames == 0 {
+        return Err("Bounded AC-3 read requires max_frames > 0".into());
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes_read = 0u64;
+    let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut chunk = [0u8; 32 * 1024];
+    let mut eof = false;
+    let mut format: Option<(u32, usize)> = None;
+    let mut pcm: Vec<f32> = Vec::new();
+    let mut decoded_frames = 0usize;
+
+    while decoded_frames < max_frames {
+        while buf.len() < 4096 && !eof {
+            let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                eof = true;
+            } else {
+                bytes_read += n as u64;
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        if buf.len() < 7 {
+            break;
+        }
+        let Some(sync_pos) = buf.windows(2).position(|w| w == [0x0b, 0x77]) else {
+            if eof {
+                break;
+            }
+            let keep = usize::from(buf.last() == Some(&0x0b));
+            let drop_n = buf.len() - keep;
+            buf.drain(..drop_n);
+            continue;
+        };
+        if sync_pos > 0 {
+            buf.drain(..sync_pos);
+        }
+        if buf.len() < 7 {
+            if eof {
+                break;
+            }
+            continue;
+        }
+        let Some(info) = crate::media_pipeline::ac3::parse_frame_header(&buf) else {
+            buf.drain(..2);
+            continue;
+        };
+        let frame_len = info.frame_bytes;
+        if frame_len == 0 || frame_len > 65_536 {
+            buf.drain(..2);
+            continue;
+        }
+        while buf.len() < frame_len && !eof {
+            let n = file.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                eof = true;
+            } else {
+                bytes_read += n as u64;
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        }
+        if buf.len() < frame_len {
+            break;
+        }
+        let decoded = pcm_from_ac3(&buf[..frame_len])?;
+        buf.drain(..frame_len);
+        let ch = decoded.channels.max(1);
+        let rate = decoded.sample_rate;
+        if let Some((prev_r, prev_c)) = format {
+            if prev_r != rate || prev_c != ch {
+                break;
+            }
+        } else {
+            format = Some((rate, ch));
+        }
+        let avail = decoded.samples.len() / ch;
+        let take = avail.min(max_frames - decoded_frames);
+        pcm.extend_from_slice(&decoded.samples[..take * ch]);
+        decoded_frames += take;
+    }
+
+    let (rate, channels) = format.ok_or("The AC-3 file contains no decodable syncframes")?;
+    if pcm.is_empty() {
+        return Err("The AC-3 file decoded zero frames".into());
+    }
+    Ok((Soundtrack::new(rate, channels, pcm), bytes_read))
+}
+
+/// Stream at most `max_frames` PCM frames from the first decodable audio track
+/// of an ISO BMFF (`.m4a`, `.mp4`, `.mov`) file without reading or decoding the
+/// full track.
+fn read_mp4_audio_prefix(
+    path: &Path,
+    max_frames: usize,
+) -> Result<Option<(Soundtrack, u64)>, String> {
+    if max_frames == 0 {
+        return Err("Bounded MP4 audio read requires max_frames > 0".into());
+    }
+    let tracks = mp4::read_tracks(path)?;
+    let mut sound_tracks: Vec<_> = tracks.iter().filter(|t| &t.handler == b"soun").collect();
+    sound_tracks.sort_by_key(|track| {
+        let english = track.language.eq_ignore_ascii_case(b"eng");
+        match (english, track.enabled) {
+            (true, true) => 0,
+            (true, false) => 1,
+            (false, true) => 2,
+            (false, false) => 3,
+        }
+    });
+    let Some(track) = sound_tracks.first().copied() else {
+        return Ok(None);
+    };
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes_read = 0u64;
+
+    let sound = if track.codec == "mp4a" {
+        let (rate, channels) =
+            crate::media_pipeline::aac_lc::validate_aac_lc_config(track.aac_config())?;
+        if track.sizes.is_empty() {
+            return Ok(None);
+        }
+        let ch = usize::from(channels);
+        let mut decoder = crate::media_pipeline::aac_lc::AacLcStreamDecoder::new(ch, rate)?;
+        let mut pcm = Vec::with_capacity(max_frames.saturating_mul(ch));
+        let mut frame_pcm = Vec::new();
+        let mut decoded_frames = 0usize;
+        for index in 0..track.sizes.len() {
+            if decoded_frames >= max_frames {
+                break;
+            }
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            frame_pcm.clear();
+            decoder.decode_frame(&s, &mut frame_pcm)?;
+            let avail = frame_pcm.len() / ch;
+            let take = avail.min(max_frames - decoded_frames);
+            pcm.extend_from_slice(&frame_pcm[..take * ch]);
+            decoded_frames += take;
+        }
+        if pcm.is_empty() {
+            return Ok(None);
+        }
+        Soundtrack::new(rate, ch, pcm)
+    } else if track.codec == "alac" {
+        let decoder = disc_library::audio_codecs::alac::AlacStreamDecoder::new(&track.alac_cookie)?;
+        let ch = decoder.channels().max(1);
+        let mut pcm = Vec::with_capacity(max_frames.saturating_mul(ch));
+        let mut frame_pcm = Vec::new();
+        let mut decoded_frames = 0usize;
+        for index in 0..track.sizes.len() {
+            if decoded_frames >= max_frames {
+                break;
+            }
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            frame_pcm.clear();
+            decoder.decode_packet(&s, &mut frame_pcm)?;
+            let avail = frame_pcm.len() / ch;
+            let take = avail.min(max_frames - decoded_frames);
+            pcm.extend_from_slice(&frame_pcm[..take * ch]);
+            decoded_frames += take;
+        }
+        if pcm.is_empty() {
+            return Ok(None);
+        }
+        Soundtrack::new(decoder.sample_rate(), ch, pcm)
+    } else if track.is_ac3 {
+        let mut pcm = Vec::new();
+        let mut format: Option<(u32, usize)> = None;
+        let mut decoded_frames = 0usize;
+        for index in 0..track.sizes.len() {
+            if decoded_frames >= max_frames {
+                break;
+            }
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            let decoded = pcm_from_ac3(&s)?;
+            let ch = decoded.channels.max(1);
+            let rate = decoded.sample_rate;
+            if let Some((pr, pc)) = format {
+                if pr != rate || pc != ch {
+                    break;
+                }
+            } else {
+                format = Some((rate, ch));
+            }
+            let avail = decoded.samples.len() / ch;
+            let take = avail.min(max_frames - decoded_frames);
+            pcm.extend_from_slice(&decoded.samples[..take * ch]);
+            decoded_frames += take;
+        }
+        let Some((rate, ch)) = format else {
+            return Ok(None);
+        };
+        if pcm.is_empty() {
+            return Ok(None);
+        }
+        Soundtrack::new(rate, ch, pcm)
+    } else if matches!(
+        track.codec.as_str(),
+        "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+    ) {
+        let ch = usize::from(track.channels.max(1));
+        let rate = track.sample_rate.max(1);
+        let sample_width = match track.codec.as_str() {
+            "sowt" | "twos" | "lpcm" => 2usize,
+            "in24" => 3usize,
+            _ => 4usize,
+        };
+        let frame_bytes = sample_width * ch;
+        let need_samples = max_frames.saturating_mul(ch);
+        let mut pcm = Vec::with_capacity(need_samples);
+        let codec_name = track.codec.as_str();
+        for index in 0..track.sizes.len() {
+            if pcm.len() >= need_samples {
+                break;
+            }
+            let s = mp4::read_sample(&mut file, track, index)?;
+            bytes_read = bytes_read.saturating_add(s.len() as u64);
+            let rem_frames = (need_samples - pcm.len()) / ch;
+            let usable_bytes = (s.len() / frame_bytes).min(rem_frames) * frame_bytes;
+            let raw = &s[..usable_bytes];
+            match codec_name {
+                "sowt" => {
+                    for c in raw.chunks_exact(2) {
+                        pcm.push(f32::from(i16::from_le_bytes([c[0], c[1]])) / 32768.0);
+                    }
+                }
+                "twos" | "lpcm" => {
+                    for c in raw.chunks_exact(2) {
+                        pcm.push(f32::from(i16::from_be_bytes([c[0], c[1]])) / 32768.0);
+                    }
+                }
+                "in24" => {
+                    for c in raw.chunks_exact(3) {
+                        let v = ((i32::from(c[0]) << 24)
+                            | (i32::from(c[1]) << 16)
+                            | (i32::from(c[2]) << 8))
+                            >> 8;
+                        pcm.push((f64::from(v) / 8_388_608.0) as f32);
+                    }
+                }
+                "in32" => {
+                    for c in raw.chunks_exact(4) {
+                        pcm.push(
+                            i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0,
+                        );
+                    }
+                }
+                _ => {
+                    for c in raw.chunks_exact(4) {
+                        pcm.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                    }
+                }
+            }
+        }
+        if pcm.is_empty() {
+            return Ok(None);
+        }
+        Soundtrack::new(rate, ch, pcm)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some((sound, bytes_read)))
+}
+
+/// Stream and decode at most `max_frames` PCM frames from an audio file using
+/// incremental/bounded decoders only. Returns `Ok(None)` when the format does
+/// not have a bounded incremental decoder (never materializing the whole clip).
+pub(crate) fn read_bounded_audio_prefix(
+    path: &Path,
+    max_frames: usize,
+) -> Result<Option<(Soundtrack, u64)>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    if max_frames == 0 {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut header = [0u8; 12];
+    let length = file.read(&mut header).map_err(|e| e.to_string())?;
+    if length >= 12 && &header[..4] == b"RIFF" && &header[8..12] == b"WAVE" {
+        return crate::audio_mastering::read_wave_bounded(path, max_frames).map(Some);
+    }
+    if length >= 12
+        && &header[..4] == b"FORM"
+        && (&header[8..12] == b"AIFF" || &header[8..12] == b"AIFC")
+    {
+        let (tr, bytes_read) =
+            disc_library::audio_codecs::aiff::decode_aiff_prefix_from_file(path, max_frames)?;
+        let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+        s.language = tr.language;
+        s.name = tr.name;
+        return Ok(Some((s, bytes_read)));
+    }
+    if length >= 4 && &header[..4] == b"fLaC" {
+        let (tr, bytes_read) =
+            disc_library::audio_codecs::flac::decode_flac_prefix_from_file(path, max_frames)?;
+        let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+        s.language = tr.language;
+        s.name = tr.name;
+        return Ok(Some((s, bytes_read)));
+    }
+    if length >= 4 && &header[..4] == b"OggS" {
+        let (tr, bytes_read) =
+            disc_library::audio_codecs::ogg::decode_ogg_prefix_from_file(path, max_frames)?;
+        let mut s = Soundtrack::new(tr.sample_rate, tr.channels, tr.samples);
+        s.language = tr.language;
+        s.name = tr.name;
+        return Ok(Some((s, bytes_read)));
+    }
+    if length >= 7 && header[0] == 0xff && header[1] & 0xf0 == 0xf0 && header[1] & 0x06 == 0 {
+        return read_adts_prefix(path, max_frames).map(Some);
+    }
+    if length >= 10
+        && &header[..3] == b"ID3"
+        && header[6] < 0x80
+        && header[7] < 0x80
+        && header[8] < 0x80
+        && header[9] < 0x80
+    {
+        let id3_end = ((u64::from(header[6]) << 21)
+            | (u64::from(header[7]) << 14)
+            | (u64::from(header[8]) << 7)
+            | u64::from(header[9]))
+            + 10
+            + if header[5] & 0x10 != 0 { 10 } else { 0 };
+        if file.seek(SeekFrom::Start(id3_end)).is_ok() {
+            let mut post = [0u8; 7];
+            if file.read_exact(&mut post).is_ok()
+                && post[0] == 0xff
+                && post[1] & 0xf0 == 0xf0
+                && post[1] & 0x06 == 0
+            {
+                return read_adts_prefix(path, max_frames).map(Some);
+            }
+        }
+        return Ok(None);
+    }
+    if length >= 7 && header[0] == 0x0b && header[1] == 0x77 {
+        return read_ac3_prefix(path, max_frames).map(Some);
+    }
+    if (length >= 8 && &header[4..8] == b"ftyp") || is_mp4_like_extension(path) {
+        if let Ok(found) = read_mp4_audio_prefix(path, max_frames) {
+            return Ok(found);
+        }
+    }
+    Ok(None)
 }
 
 fn read_transport(path: &Path) -> Result<Clip, String> {

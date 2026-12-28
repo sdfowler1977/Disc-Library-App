@@ -97,6 +97,7 @@ mod net;
 mod network_delivery;
 mod output_projector;
 mod photo_slideshow;
+mod radio_subscriptions;
 mod projector_feed;
 mod projector_window;
 #[allow(dead_code)] mod npu_scheduler;
@@ -349,8 +350,12 @@ fn main() {
         println!("{text}");
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--autopilot") {
-        println!("{}", autopilot::cli(&a).unwrap_or_default());
+    if let Some(answer) = autopilot::cli(&a) {
+        println!("{answer}");
+        if answer.get("error").is_some() {
+            eprintln!("{}", answer["error"].as_str().unwrap_or_default());
+            std::process::exit(1);
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--scene-qc") {

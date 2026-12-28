@@ -619,26 +619,28 @@ fn a_proposal_is_refused_while_the_assistant_is_off() {
 fn a_setting_of_the_other_mode_is_refused() {
     let mut registry = SettingsRegistry::new();
     assert_eq!(registry.mode(), Mode::Standard);
+    assert_eq!(registry.mode().label(), "Standard Mode");
 
-    // The professional settings are not shown while the basic mode runs.
-    let refused = registry.set_user("cap.pro.video_kbps", SettingValue::Int(24000));
-    let reason = refused.unwrap_err().to_string();
-    assert!(
-        reason.contains("Professional"),
-        "the refusal must name the mode that owns the setting: {reason}"
-    );
-
-    // In the professional mode they are.
-    registry.set_mode(Mode::Professional);
+    // Both Standard Mode and Professional Mode expose full capture, studio,
+    // rate-control, and automation controls while keeping automated defaults
+    // in Standard Mode and manual defaults in Professional Mode.
     registry
         .set_user("cap.pro.video_kbps", SettingValue::Int(24000))
         .unwrap();
     assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 24000);
+    registry
+        .set_user("enc.rate_control", SettingValue::Text("vbr_2pass".into()))
+        .unwrap();
+    assert_eq!(registry.get_text("enc.rate_control").unwrap(), "vbr_2pass");
 
-    // The basic settings are then the ones that are refused.
-    assert!(registry
+    registry.set_mode(Mode::Professional);
+    assert_eq!(registry.mode().label(), "Professional Mode");
+    assert_eq!(registry.get_int("cap.pro.video_kbps").unwrap(), 24000);
+
+    registry
         .set_user("cap.basic.motion_threshold", SettingValue::Int(20))
-        .is_err());
+        .unwrap();
+    assert_eq!(registry.get_int("cap.basic.motion_threshold").unwrap(), 20);
 }
 
 #[test]

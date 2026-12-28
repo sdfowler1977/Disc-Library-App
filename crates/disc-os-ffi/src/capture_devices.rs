@@ -1149,315 +1149,73 @@ mod platform {
 mod platform {
     #![allow(non_snake_case)]
     use super::{CaptureRect, MonitorInfo, SdiDevice, WindowInfo};
-    use std::ffi::c_void;
-    use std::sync::OnceLock;
+    use crate::platform_linux as x11;
+    use std::ptr::null_mut;
 
-    type P = *mut c_void;
-
-    /// The XImage layout up to the pixel-metadata fields the engine reads.
-    #[repr(C)]
-    #[derive(Default)]
-    struct XImage {
-        width: i32,
-        height: i32,
-        xoffset: i32,
-        format: i32,
-        data: *mut std::ffi::c_char,
-        byte_order: i32,
-        bitmap_unit: i32,
-        bitmap_bit_order: i32,
-        bitmap_pad: i32,
-        depth: i32,
-        bytes_per_line: i32,
-        bits_per_pixel: i32,
-        red_mask: u64,
-        green_mask: u64,
-        blue_mask: u64,
-    }
-
-    /// The XRandr monitor record: one output's geometry in root window
-    /// coordinates. The coordinates are physical pixels and may be negative
-    /// for a monitor that sits left of or above the primary one.
-    #[repr(C)]
-    struct XRRMonitorInfo {
-        name: u64,
-        primary: i32,
-        automatic: i32,
-        noutput: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        mwidth: i32,
-        mheight: i32,
-        outputs: *mut c_void,
-    }
-
-    /// The X window attributes record; only the fields up to `map_state` and
-    /// the trailing pointers matter, and the whole record is declared so the
-    /// library writes into a buffer of exactly its own size. The declaration
-    /// must match Xlib.h field for field — the record begins with the window
-    /// origin, not an identifier, and a single missing field shifts every
-    /// value that follows.
-    #[repr(C)]
-    #[derive(Default)]
-    struct XWindowAttributes {
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        border_width: i32,
-        depth: i32,
-        visual: *mut c_void,
-        root: u64,
-        class: i32,
-        bit_gravity: i32,
-        win_gravity: i32,
-        backing_store: i32,
-        backing_planes: u64,
-        backing_pixel: u64,
-        save_under: i32,
-        colormap: u64,
-        map_installed: i32,
-        map_state: i32,
-        all_event_masks: i64,
-        your_event_mask: i64,
-        do_not_propagate_mask: i64,
-        override_redirect: i32,
-        screen: *mut c_void,
-    }
-
-    /// The XRandr library entry points the enumeration needs.
-    struct XRandrLib {
-        get_monitors: unsafe extern "C" fn(P, u64, i32, *mut i32) -> *mut XRRMonitorInfo,
-        free_monitors: unsafe extern "C" fn(*mut XRRMonitorInfo),
-    }
-
-    struct XLib {
-        open_display: unsafe extern "C" fn(P) -> P,
-        close_display: unsafe extern "C" fn(P) -> i32,
-        default_screen: unsafe extern "C" fn(P) -> i32,
-        display_width: unsafe extern "C" fn(P, i32) -> i32,
-        display_height: unsafe extern "C" fn(P, i32) -> i32,
-        root_window: unsafe extern "C" fn(P, i32) -> usize,
-        get_image: unsafe extern "C" fn(P, usize, i32, i32, u32, u32, u64, i32) -> *mut XImage,
-        destroy_image: unsafe extern "C" fn(*mut XImage) -> i32,
-        set_error_handler: unsafe extern "C" fn(Option<unsafe extern "C" fn(P, P) -> i32>) -> P,
-        get_default: unsafe extern "C" fn(P, *const std::ffi::c_char, *const std::ffi::c_char) -> *const std::ffi::c_char,
-        get_atom_name: unsafe extern "C" fn(P, u64) -> *const std::ffi::c_char,
-        intern_atom: unsafe extern "C" fn(P, *const std::ffi::c_char, i32) -> u64,
-        get_window_property: unsafe extern "C" fn(
-            P,
-            u64,
-            u64,
-            i64,
-            i64,
-            i32,
-            u64,
-            *mut u64,
-            *mut i32,
-            *mut u64,
-            *mut u64,
-            *mut *mut u8,
-        ) -> i32,
-        get_input_focus: unsafe extern "C" fn(P, *mut usize, *mut i32) -> i32,
-        free: unsafe extern "C" fn(*mut c_void),
-        translate_coordinates: unsafe extern "C" fn(P, u64, u64, i32, i32, *mut i32, *mut i32, *mut u64) -> i32,
-        get_window_attributes: unsafe extern "C" fn(P, u64, *mut XWindowAttributes) -> i32,
-        query_tree: unsafe extern "C" fn(P, u64, *mut u64, *mut u64, *mut *mut u64, *mut u32) -> i32,
-    }
-
-    extern "C" fn ignore_x_error(_display: P, _event: P) -> i32 {
-        0
-    }
-
-    fn symbol<T>(handle: P, name: &str) -> Option<T> {
-        // CString::new appends the terminator itself; an explicit NUL in the
-        // input would make every lookup fail.
-        let cname = std::ffi::CString::new(name).ok()?;
-        // SAFETY: handle is a live dlopen result and cname is NUL-terminated;
-        // dlsym returns either null or a procedure pointer of the expected shape.
-        let proc = unsafe { crate::platform_linux::symbol(handle, cname.as_ptr() as *const u8) };
-        if proc.is_null() {
-            None
-        } else {
-            // SAFETY: proc is a procedure pointer of exactly the shape T names;
-            // both are thin pointers of identical size.
-            Some(unsafe { std::mem::transmute_copy::<P, T>(&proc) })
-        }
-    }
-
-    /// Resolve libX11 once; `None` when the library or any needed symbol is
-    /// missing, which keeps headless and minimal systems working.
-    fn xlib() -> Option<&'static XLib> {
-        static LIB: OnceLock<Option<XLib>> = OnceLock::new();
-        LIB.get_or_init(|| {
-            // SAFETY: the library name is a NUL-terminated C string; RTLD_NOW is
-            // a valid dlopen flag and a null result is handled by the caller.
-            let handle = unsafe { crate::platform_linux::library("libX11.so.6") };
-            if handle.is_null() {
-                return None;
-            }
-            Some(XLib {
-                open_display: symbol(handle, "XOpenDisplay")?,
-                close_display: symbol(handle, "XCloseDisplay")?,
-                default_screen: symbol(handle, "XDefaultScreen")?,
-                display_width: symbol(handle, "XDisplayWidth")?,
-                display_height: symbol(handle, "XDisplayHeight")?,
-                root_window: symbol(handle, "XRootWindow")?,
-                get_image: symbol(handle, "XGetImage")?,
-                destroy_image: symbol(handle, "XDestroyImage")?,
-                set_error_handler: symbol(handle, "XSetErrorHandler")?,
-                get_default: symbol(handle, "XGetDefault")?,
-                get_atom_name: symbol(handle, "XGetAtomName")?,
-                intern_atom: symbol(handle, "XInternAtom")?,
-                get_window_property: symbol(handle, "XGetWindowProperty")?,
-                get_input_focus: symbol(handle, "XGetInputFocus")?,
-                free: symbol(handle, "XFree")?,
-                translate_coordinates: symbol(handle, "XTranslateCoordinates")?,
-                get_window_attributes: symbol(handle, "XGetWindowAttributes")?,
-                query_tree: symbol(handle, "XQueryTree")?,
-            })
-        })
-        .as_ref()
-    }
-
-    unsafe fn x11_cardinal_prop(x: &XLib, display: P, win: u64, atom: u64) -> Option<usize> {
+    fn x11_cardinal_prop(display: x11::P, win: u64, atom: x11::H) -> Option<usize> {
         if atom == 0 || win <= 1 {
             return None;
         }
-        let mut actual_type = 0u64;
-        let mut actual_format = 0i32;
-        let mut nitems = 0u64;
-        let mut bytes_after = 0u64;
-        let mut prop: *mut u8 = std::ptr::null_mut();
-        // SAFETY: display is open, out pointers are stack locals, and prop is freed via XFree.
-        let rc = unsafe {
-            (x.get_window_property)(
-                display,
-                win,
-                atom,
-                0,
-                1,
-                0,
-                0,
-                &mut actual_type,
-                &mut actual_format,
-                &mut nitems,
-                &mut bytes_after,
-                &mut prop,
-            )
-        };
-        if rc != 0 || prop.is_null() {
-            if !prop.is_null() {
-                // SAFETY: prop was allocated by XGetWindowProperty.
-                unsafe { (x.free)(prop as *mut c_void) };
-            }
-            return None;
-        }
-        let val = if actual_format == 32 && nitems >= 1 {
-            // SAFETY: Xlib format 32 stores `unsigned long` (`usize`) elements.
-            Some(unsafe { *(prop as *const usize) })
+        let raw = x11::safe_XGetWindowPropertyRaw(display, win as x11::H, atom, 0, 1, false, 0)?;
+        if raw.format == 32 && raw.data.len() >= 4 {
+            Some(u32::from_le_bytes([raw.data[0], raw.data[1], raw.data[2], raw.data[3]]) as usize)
         } else {
             None
-        };
-        // SAFETY: prop was allocated by XGetWindowProperty.
-        unsafe { (x.free)(prop as *mut c_void) };
-        val
+        }
     }
 
-    unsafe fn x11_text_prop(x: &XLib, display: P, win: u64, atom: u64) -> Option<String> {
+    fn x11_text_prop(display: x11::P, win: u64, atom: x11::H) -> Option<String> {
         if atom == 0 || win <= 1 {
             return None;
         }
-        let mut actual_type = 0u64;
-        let mut actual_format = 0i32;
-        let mut nitems = 0u64;
-        let mut bytes_after = 0u64;
-        let mut prop: *mut u8 = std::ptr::null_mut();
-        // SAFETY: display is open, out pointers are stack locals, and prop is freed via XFree.
-        let rc = unsafe {
-            (x.get_window_property)(
-                display,
-                win,
-                atom,
-                0,
-                1024,
-                0,
-                0,
-                &mut actual_type,
-                &mut actual_format,
-                &mut nitems,
-                &mut bytes_after,
-                &mut prop,
-            )
-        };
-        if rc != 0 || prop.is_null() {
-            if !prop.is_null() {
-                // SAFETY: prop was allocated by XGetWindowProperty.
-                unsafe { (x.free)(prop as *mut c_void) };
-            }
-            return None;
-        }
-        let text = if actual_format == 8 && nitems > 0 {
-            // SAFETY: format 8 means prop points to nitems single bytes.
-            let slice = unsafe { std::slice::from_raw_parts(prop, nitems as usize) };
-            let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-            let s = String::from_utf8_lossy(&slice[..end]).trim().to_owned();
+        let raw = x11::safe_XGetWindowPropertyRaw(display, win as x11::H, atom, 0, 1024, false, 0)?;
+        if raw.format == 8 && !raw.data.is_empty() {
+            let end = raw.data.iter().position(|&b| b == 0).unwrap_or(raw.data.len());
+            let s = String::from_utf8_lossy(&raw.data[..end]).trim().to_owned();
             (!s.is_empty()).then_some(s)
         } else {
             None
-        };
-        // SAFETY: prop was allocated by XGetWindowProperty.
-        unsafe { (x.free)(prop as *mut c_void) };
-        text
+        }
     }
 
     /// Read the real X11 foreground window title (`_NET_WM_NAME` / `WM_NAME`)
     /// and owning process name (`_NET_WM_PID` -> `/proc/<pid>/comm`).
     pub fn active_window_info() -> Option<(String, String)> {
-        let x = xlib()?;
-        // SAFETY: XOpenDisplay connects to $DISPLAY (null when headless), installs
-        // the non-fatal error handler, reads EWMH/ICCCM properties, and closes display.
-        unsafe {
-            let display = (x.open_display)(std::ptr::null_mut());
-            if display.is_null() {
-                return None;
+        let display = x11::safe_XOpenDisplay(null_mut());
+        if display.is_null() {
+            return None;
+        }
+        let root = x11::safe_XDefaultRootWindow(display) as u64;
+        let atom_active = x11::safe_XInternAtom(display, c"_NET_ACTIVE_WINDOW".as_ptr(), 1);
+        let mut active = x11_cardinal_prop(display, root, atom_active).unwrap_or(0) as u64;
+        if active <= 1 {
+            let mut focus_win: x11::H = 0;
+            let mut revert = 0i32;
+            x11::safe_XGetInputFocus(display, &mut focus_win, &mut revert);
+            if focus_win > 1 {
+                active = focus_win as u64;
             }
-            (x.set_error_handler)(Some(ignore_x_error));
-            let screen = (x.default_screen)(display);
-            let root = (x.root_window)(display, screen) as u64;
-            let atom_active = (x.intern_atom)(display, c"_NET_ACTIVE_WINDOW".as_ptr(), 1);
-            let mut active = x11_cardinal_prop(x, display, root, atom_active).unwrap_or(0) as u64;
-            if active <= 1 {
-                let mut focus_win = 0usize;
-                let mut revert = 0i32;
-                (x.get_input_focus)(display, &mut focus_win, &mut revert);
-                if focus_win > 1 {
-                    active = focus_win as u64;
-                }
-            }
-            if active <= 1 {
-                (x.close_display)(display);
-                return None;
-            }
-            let atom_net_name = (x.intern_atom)(display, c"_NET_WM_NAME".as_ptr(), 1);
-            let atom_wm_name = (x.intern_atom)(display, c"WM_NAME".as_ptr(), 0);
-            let title = x11_text_prop(x, display, active, atom_net_name)
-                .or_else(|| x11_text_prop(x, display, active, atom_wm_name))
-                .unwrap_or_default();
-            let atom_pid = (x.intern_atom)(display, c"_NET_WM_PID".as_ptr(), 1);
-            let process = x11_cardinal_prop(x, display, active, atom_pid)
-                .filter(|&pid| pid > 0)
-                .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_default();
-            (x.close_display)(display);
-            if title.is_empty() && process.is_empty() {
-                None
-            } else {
-                Some((title, process))
-            }
+        }
+        if active <= 1 {
+            x11::safe_XCloseDisplay(display);
+            return None;
+        }
+        let atom_net_name = x11::safe_XInternAtom(display, c"_NET_WM_NAME".as_ptr(), 1);
+        let atom_wm_name = x11::safe_XInternAtom(display, c"WM_NAME".as_ptr(), 0);
+        let title = x11_text_prop(display, active, atom_net_name)
+            .or_else(|| x11_text_prop(display, active, atom_wm_name))
+            .unwrap_or_default();
+        let atom_pid = x11::safe_XInternAtom(display, c"_NET_WM_PID".as_ptr(), 1);
+        let process = x11_cardinal_prop(display, active, atom_pid)
+            .filter(|&pid| pid > 0)
+            .and_then(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).ok())
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+        x11::safe_XCloseDisplay(display);
+        if title.is_empty() && process.is_empty() {
+            None
+        } else {
+            Some((title, process))
         }
     }
 
@@ -1477,20 +1235,17 @@ mod platform {
             || std::path::Path::new(&format!("/tmp/.X{num}-lock")).exists()
     }
 
-    /// Open `$DISPLAY`, retrying briefly when a local X server (such as Xvfb
-    /// without `-noreset`) is mid-generation-reset after a prior client closed.
-    unsafe fn open_display_resilient(x: &XLib) -> P {
-        crate::platform_linux::init_threads();
-        let first = unsafe { (x.open_display)(std::ptr::null_mut()) };
+    fn open_display_resilient() -> x11::P {
+        let first = x11::safe_XOpenDisplay(null_mut());
         if !first.is_null() {
             return first;
         }
         if !local_display_socket_exists() {
-            return std::ptr::null_mut();
+            return null_mut();
         }
         for _ in 0..40 {
             std::thread::sleep(std::time::Duration::from_millis(15));
-            let retry = unsafe { (x.open_display)(std::ptr::null_mut()) };
+            let retry = x11::safe_XOpenDisplay(null_mut());
             if !retry.is_null() {
                 return retry;
             }
@@ -1498,95 +1253,66 @@ mod platform {
                 break;
             }
         }
-        std::ptr::null_mut()
+        null_mut()
     }
 
-    /// Query the live root window origin and pixel dimensions, plus the virtual
-    /// coordinates covered by the root framebuffer across output-backed monitors.
-    unsafe fn query_root_framebuffer_bounds(display: P, x: &XLib, root: usize) -> CaptureRect {
-        let screen = unsafe { (x.default_screen)(display) };
-        let mut root_attr = XWindowAttributes::default();
-        let (rx, ry, rw, rh) = if unsafe {
-            (x.get_window_attributes)(display, root as u64, &mut root_attr)
-        } != 0
-            && root_attr.width > 0
-            && root_attr.height > 0
-        {
-            (
-                root_attr.x,
-                root_attr.y,
-                root_attr.width as u32,
-                root_attr.height as u32,
-            )
-        } else {
-            (
+    fn query_root_framebuffer_bounds(display: x11::P, root: x11::H) -> CaptureRect {
+        let screen = x11::safe_XDefaultScreen(display);
+        let (rx, ry, rw, rh) = match x11::safe_XGetWindowAttributes(display, root) {
+            Some(attr) if attr.width > 0 && attr.height > 0 => {
+                (attr.x, attr.y, attr.width as u32, attr.height as u32)
+            }
+            _ => (
                 0,
                 0,
-                unsafe { (x.display_width)(display, screen) }.max(2) as u32,
-                unsafe { (x.display_height)(display, screen) }.max(2) as u32,
-            )
+                x11::safe_XDisplayWidth(display, screen).max(2) as u32,
+                x11::safe_XDisplayHeight(display, screen).max(2) as u32,
+            ),
         };
-        let mut backed = Vec::new();
-        if let Some(rr) = xrandr() {
-            let mut count = 0i32;
-            let monitors = unsafe { (rr.get_monitors)(display, root as u64, 1, &mut count) };
-            if !monitors.is_null() && count > 0 {
-                let records = unsafe { std::slice::from_raw_parts(monitors, count as usize) };
-                for rec in records {
-                    if rec.noutput > 0 && rec.width > 0 && rec.height > 0 {
-                        backed.push(CaptureRect::new(
-                            rec.x,
-                            rec.y,
-                            rec.width as u32,
-                            rec.height as u32,
-                        ));
-                    }
-                }
-            }
-            if !monitors.is_null() {
-                unsafe { (rr.free_monitors)(monitors) };
-            }
-        }
+        let records = x11::safe_XRRGetMonitors(display, root, true);
+        let backed: Vec<CaptureRect> = records
+            .iter()
+            .filter(|r| r.noutput > 0 && r.width > 0 && r.height > 0)
+            .map(|r| {
+                CaptureRect::new(
+                    i32::from(r.x),
+                    i32::from(r.y),
+                    u32::from(r.width),
+                    u32::from(r.height),
+                )
+            })
+            .collect();
         super::x11_root_framebuffer_bounds(&backed, (rx, ry), rw, rh)
     }
 
-    /// Persistent X11 screen capture session that holds one `Display*` open
-    /// across frames so single-client X servers (like Xvfb) do not reset on
-    /// every captured frame.
+    /// Persistent pure-Rust X11 screen capture session that holds one socket
+    /// connection open across frames.
     pub struct X11CaptureSession {
-        x: &'static XLib,
-        display: P,
-        root: usize,
+        display: x11::P,
+        root: x11::H,
         bounds: CaptureRect,
     }
 
-    // SAFETY: Each `X11CaptureSession` exclusively owns its `Display*` and is
-    // only accessed through `&mut self`, never shared concurrently across threads.
+    // SAFETY: Each `X11CaptureSession` exclusively owns its pure-Rust X11
+    // connection handle and accesses it only through `&mut self`.
     unsafe impl Send for X11CaptureSession {}
 
     impl X11CaptureSession {
         pub fn open() -> super::R<Self> {
-            let x = xlib().ok_or_else(|| "X11 library not available".to_string())?;
-            // SAFETY: open_display_resilient connects to $DISPLAY and null-checks the handle.
-            unsafe {
-                let display = open_display_resilient(x);
-                if display.is_null() {
-                    return Err(
-                        "No X11 display is available for screen capture on Linux (set DISPLAY or run under Xvfb)"
-                            .to_string(),
-                    );
-                }
-                (x.set_error_handler)(Some(ignore_x_error));
-                let screen = (x.default_screen)(display);
-                let root = (x.root_window)(display, screen);
-                let bounds = query_root_framebuffer_bounds(display, x, root);
-                Ok(Self {
-                    x,
-                    display,
-                    root,
-                    bounds,
-                })
+            let display = open_display_resilient();
+            if display.is_null() {
+                return Err(
+                    "No X11 display is available for screen capture on Linux (set DISPLAY or run under Xvfb)"
+                        .to_string(),
+                );
             }
+            let root = x11::safe_XDefaultRootWindow(display);
+            let bounds = query_root_framebuffer_bounds(display, root);
+            Ok(Self {
+                display,
+                root,
+                bounds,
+            })
         }
 
         pub fn bounds(&self) -> CaptureRect {
@@ -1594,119 +1320,38 @@ mod platform {
         }
 
         pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
-            // SAFETY: self.display and self.root are live and exclusively owned by `&mut self`.
-            unsafe { capture_region_on_display(self.x, self.display, self.root, rect) }
+            capture_region_on_display(self.display, self.root, rect)
         }
     }
 
     impl Drop for X11CaptureSession {
         fn drop(&mut self) {
             if !self.display.is_null() {
-                // SAFETY: self.display was opened by XOpenDisplay and is closed once here.
-                unsafe { (self.x.close_display)(self.display) };
-                self.display = std::ptr::null_mut();
+                x11::safe_XCloseDisplay(self.display);
+                self.display = null_mut();
             }
         }
     }
 
-    /// Resolve libXrandr once. A server or library without it simply reports
-    /// no per-output topology, and the screen path answers instead.
-    fn xrandr() -> Option<&'static XRandrLib> {
-        static LIB: OnceLock<Option<XRandrLib>> = OnceLock::new();
-        LIB.get_or_init(|| {
-            // SAFETY: the library name is a NUL-terminated C string; RTLD_NOW is
-            // a valid dlopen flag and a null result is handled by the caller.
-            let handle = unsafe { crate::platform_linux::library("libXrandr.so.2") };
-            if handle.is_null() {
-                return None;
-            }
-            Some(XRandrLib {
-                get_monitors: symbol(handle, "XRRGetMonitors")?,
-                free_monitors: symbol(handle, "XRRFreeMonitors")?,
-            })
-        })
-        .as_ref()
-    }
-
-    /// The scale X11 geometry carries. X11 coordinates are device pixels and
-    /// the server does not scale them, so a capture of a reported rectangle is
-    /// the rectangle itself at any `Xft.dpi`; the density is reported beside
-    /// the scale, never folded into it.
     const X11_SCALE_PERCENT: u32 = 100;
 
-    /// The desktop's nominal density from the `Xft.dpi` resource, in thousandths
-    /// of a dot per inch; 96000 when the resource is absent or unreadable. X11
-    /// geometry is device pixels, so this reports the density, never a scale
-    /// the geometry would be multiplied by.
-    fn desktop_dpi_x1000(display: P, x: &XLib) -> u32 {
-        // SAFETY: display is a live X11 connection; reading RESOURCE_MANAGER on
-        // the root window observes live xrdb updates directly without relying on
-        // XGetDefault's connection-lifetime cache.
-        unsafe {
-            let screen = (x.default_screen)(display);
-            let root = (x.root_window)(display, screen) as u64;
-            let atom = (x.intern_atom)(display, c"RESOURCE_MANAGER".as_ptr(), 1);
-            if atom != 0 && root > 1 {
-                let mut actual_type = 0u64;
-                let mut actual_format = 0i32;
-                let mut nitems = 0u64;
-                let mut bytes_after = 0u64;
-                let mut prop: *mut u8 = std::ptr::null_mut();
-                let rc = (x.get_window_property)(
-                    display,
-                    root,
-                    atom,
-                    0,
-                    16384,
-                    0,
-                    0,
-                    &mut actual_type,
-                    &mut actual_format,
-                    &mut nitems,
-                    &mut bytes_after,
-                    &mut prop,
-                );
-                if rc == 0 && !prop.is_null() {
-                    let parsed = if actual_format == 8 && nitems > 0 {
-                        let slice = std::slice::from_raw_parts(prop, nitems as usize);
-                        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-                        let text = String::from_utf8_lossy(&slice[..end]);
-                        super::parse_xft_dpi_from_resources(&text)
-                    } else {
-                        None
-                    };
-                    (x.free)(prop as P);
-                    if let Some(dpi_x1000) = parsed {
+    fn desktop_dpi_x1000(display: x11::P) -> u32 {
+        let root = x11::safe_XDefaultRootWindow(display);
+        let atom = x11::safe_XInternAtom(display, c"RESOURCE_MANAGER".as_ptr(), 1);
+        if atom != 0 && root > 1 {
+            if let Some(raw) =
+                x11::safe_XGetWindowPropertyRaw(display, root, atom, 0, 16384, false, 0)
+            {
+                if raw.format == 8 && !raw.data.is_empty() {
+                    let end = raw.data.iter().position(|&b| b == 0).unwrap_or(raw.data.len());
+                    let text = String::from_utf8_lossy(&raw.data[..end]);
+                    if let Some(dpi_x1000) = super::parse_xft_dpi_from_resources(&text) {
                         return dpi_x1000;
                     }
-                } else if !prop.is_null() {
-                    (x.free)(prop as P);
                 }
             }
         }
-        let program = std::ffi::CString::new("Xft").expect("the program name has no NUL");
-        let setting = std::ffi::CString::new("dpi").expect("the setting name has no NUL");
-        // SAFETY: display is a live connection and both names are NUL-terminated;
-        // XGetDefault returns a pointer into a static buffer the caller copies.
-        let text = unsafe { (x.get_default)(display, program.as_ptr(), setting.as_ptr()) };
-        if text.is_null() {
-            return 96_000;
-        }
-        // SAFETY: text points at a NUL-terminated C string.
-        let raw = unsafe { std::ffi::CStr::from_ptr(text) }.to_string_lossy();
-        let trimmed = raw.trim();
-        let numeric: String = trimmed
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        let parsed = numeric
-            .parse::<f64>()
-            .ok()
-            .filter(|dpi| dpi.is_finite() && *dpi > 0.0);
-        match parsed {
-            Some(dpi) => (dpi * 1000.0).round() as u32,
-            None => 96_000,
-        }
+        96_000
     }
 
     static X11_PROBE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1715,112 +1360,60 @@ mod platform {
     /// when no X11 display is reachable.
     pub fn current_desktop_dpi_x1000() -> Option<u32> {
         let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let x = xlib()?;
-        // SAFETY: open_display_resilient connects to $DISPLAY and closes it once read.
-        unsafe {
-            let display = open_display_resilient(x);
-            if display.is_null() {
-                return None;
-            }
-            (x.set_error_handler)(Some(ignore_x_error));
-            let dpi = desktop_dpi_x1000(display, x);
-            (x.close_display)(display);
-            Some(dpi)
+        let display = open_display_resilient();
+        if display.is_null() {
+            return None;
         }
+        let dpi = desktop_dpi_x1000(display);
+        x11::safe_XCloseDisplay(display);
+        Some(dpi)
     }
 
-    /// Enumerate displays through X11. XRandr reports every connected output
-    /// with its own geometry in physical pixels - negative coordinates for a
-    /// monitor that sits left of or above the primary one - and the desktop's
-    /// `Xft.dpi` resource reports the density. A server without XRandr falls
-    /// back to its primary screen as one entry.
+    /// Enumerate displays through pure-Rust X11/RandR wire queries.
     pub fn enumerate_monitors() -> Vec<MonitorInfo> {
         let _guard = X11_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(x) = xlib() else {
+        let display = open_display_resilient();
+        if display.is_null() {
             return Vec::new();
-        };
-        // SAFETY: open_display_resilient connects to $DISPLAY; a null display means
-        // no X server is reachable and the empty result is honest.
-        unsafe {
-            let display = open_display_resilient(x);
-            if display.is_null() {
-                return Vec::new();
-            }
-            (x.set_error_handler)(Some(ignore_x_error));
-            let dpi_x1000 = desktop_dpi_x1000(display, x);
-            let found =
-                enumerate_monitors_xrandr(display, x, dpi_x1000, X11_SCALE_PERCENT);
-            if !found.is_empty() {
-                (x.close_display)(display);
-                return found;
-            }
-            let screen = (x.default_screen)(display);
-            let width = (x.display_width)(display, screen).max(2) as u32;
-            let height = (x.display_height)(display, screen).max(2) as u32;
-            (x.close_display)(display);
-            vec![MonitorInfo {
-                id: format!("monitor:x11-screen-{screen}"),
-                index: 0,
-                name: format!("X11 display ({width}x{height})"),
-                bounds: CaptureRect::new(0, 0, width, height),
-                primary: true,
-                scale_percent: 100,
-                dpi_x1000,
-            }]
         }
+        let found = enumerate_monitors_open(display);
+        x11::safe_XCloseDisplay(display);
+        found
     }
 
-    /// The XRandr monitor enumeration: every active output as one entry, with
-    /// its name read from its atom. An empty result means the server has no
-    /// XRandr or no active output, and the caller falls back to the screen.
-    unsafe fn enumerate_monitors_xrandr(
-        display: P,
-        x: &XLib,
+    fn enumerate_monitors_xrandr(
+        display: x11::P,
         dpi_x1000: u32,
         scale_percent: u32,
     ) -> Vec<MonitorInfo> {
-        let Some(rr) = xrandr() else {
-            return Vec::new();
-        };
-        let screen = (x.default_screen)(display);
-        let root_usize = (x.root_window)(display, screen);
-        let root = root_usize as u64;
-        let mut root_attr = XWindowAttributes::default();
-        let (rx, ry, rw, rh) =
-            if (x.get_window_attributes)(display, root, &mut root_attr) != 0
-                && root_attr.width > 0
-                && root_attr.height > 0
-            {
-                (
-                    root_attr.x,
-                    root_attr.y,
-                    root_attr.width as u32,
-                    root_attr.height as u32,
-                )
-            } else {
-                (
-                    0,
-                    0,
-                    (x.display_width)(display, screen).max(2) as u32,
-                    (x.display_height)(display, screen).max(2) as u32,
-                )
-            };
-        let mut count = 0i32;
-        // SAFETY: display and root are live; the call writes the monitor count
-        // into count and returns an array of `count` records or null.
-        let monitors = (rr.get_monitors)(display, root, 1, &mut count);
-        if monitors.is_null() || count <= 0 {
-            if !monitors.is_null() {
-                (rr.free_monitors)(monitors);
+        let root = x11::safe_XDefaultRootWindow(display);
+        let screen = x11::safe_XDefaultScreen(display);
+        let (rx, ry, rw, rh) = match x11::safe_XGetWindowAttributes(display, root) {
+            Some(attr) if attr.width > 0 && attr.height > 0 => {
+                (attr.x, attr.y, attr.width as u32, attr.height as u32)
             }
+            _ => (
+                0,
+                0,
+                x11::safe_XDisplayWidth(display, screen).max(2) as u32,
+                x11::safe_XDisplayHeight(display, screen).max(2) as u32,
+            ),
+        };
+        let records = x11::safe_XRRGetMonitors(display, root, true);
+        if records.is_empty() {
             return Vec::new();
         }
-        // SAFETY: monitors points at `count` initialized XRRMonitorInfo records.
-        let records = std::slice::from_raw_parts(monitors, count as usize);
         let backed_rects: Vec<CaptureRect> = records
             .iter()
             .filter(|r| r.noutput > 0 && r.width > 0 && r.height > 0)
-            .map(|r| CaptureRect::new(r.x, r.y, r.width as u32, r.height as u32))
+            .map(|r| {
+                CaptureRect::new(
+                    i32::from(r.x),
+                    i32::from(r.y),
+                    u32::from(r.width),
+                    u32::from(r.height),
+                )
+            })
             .collect();
         let root_bounds = super::x11_root_framebuffer_bounds(&backed_rects, (rx, ry), rw, rh);
 
@@ -1830,39 +1423,15 @@ mod platform {
             bounds: CaptureRect,
             primary: bool,
         }
-        let mut entries = Vec::with_capacity(count as usize);
-        for record in records {
-            let width = record.width.max(2) as u32;
-            let height = record.height.max(2) as u32;
-            let raw_name = if record.name != 0 {
-                // SAFETY: the atom belongs to this display; XGetAtomName returns
-                // a pointer into display-owned storage the caller copies and frees.
-                let text = (x.get_atom_name)(display, record.name);
-                if text.is_null() {
-                    String::new()
-                } else {
-                    let mut end = 0usize;
-                    while *text.add(end) != 0 {
-                        end += 1;
-                    }
-                    let s = String::from_utf8_lossy(std::slice::from_raw_parts(
-                        text as *const u8,
-                        end,
-                    ))
-                    .into_owned();
-                    (x.free)(text as *mut c_void);
-                    s
-                }
-            } else {
-                String::new()
-            };
-            let bounds = CaptureRect::new(record.x, record.y, width, height);
+        let mut entries = Vec::with_capacity(records.len());
+        for record in &records {
+            let width = u32::from(record.width).max(2);
+            let height = u32::from(record.height).max(2);
+            let raw_name = x11::safe_XGetAtomName(display, record.name_atom).unwrap_or_default();
+            let bounds = CaptureRect::new(i32::from(record.x), i32::from(record.y), width, height);
             let on_root = bounds.intersection(&root_bounds).is_some();
             let has_output = record.noutput > 0;
-            let primary = record.primary != 0;
-            // Order output-backed and framebuffer-backed monitors ahead of unbacked
-            // `xrandr --setmonitor ... none` virtual monitors outside the root
-            // framebuffer, with the primary backed monitor at index 0.
+            let primary = record.primary;
             let tier = if primary && (has_output || on_root) {
                 0
             } else if has_output && on_root {
@@ -1881,7 +1450,6 @@ mod platform {
                 primary,
             });
         }
-        (rr.free_monitors)(monitors);
 
         entries.sort_by_key(|e| e.tier);
         let mut found = Vec::with_capacity(entries.len());
@@ -1911,66 +1479,42 @@ mod platform {
         found
     }
 
-    /// Enumerate the managed top-level windows through the `_NET_CLIENT_LIST`
-    /// property, each with its title, process, geometry and owning display.
-    /// A window server without the property reports no windows, which keeps
-    /// headless runs honest instead of empty.
     pub fn enumerate_windows() -> Vec<WindowInfo> {
-        let Some(x) = xlib() else {
+        let display = open_display_resilient();
+        if display.is_null() {
             return Vec::new();
-        };
-        // SAFETY: XOpenDisplay(null) connects to $DISPLAY; a null display means
-        // no X server is reachable and the empty result is honest.
-        unsafe {
-            let display = open_display_resilient(x);
-            if display.is_null() {
-                return Vec::new();
-            }
-            (x.set_error_handler)(Some(ignore_x_error));
-            let screen = (x.default_screen)(display);
-            let root = (x.root_window)(display, screen) as u64;
-            let monitors = enumerate_monitors_open(display, x);
-            let clients_atom = atom(display, x, "_NET_CLIENT_LIST");
-            let clients = read_property(display, x, root, clients_atom, 33);
-            let mut found = Vec::new();
-            if let Some((clients_type, clients_format, clients_items)) = clients {
-                // The client list is a WINDOW-typed property of 32-bit window
-                // identifiers; anything else is not a client list this engine
-                // can read. Xlib stores each 32-bit item as a long, so every
-                // client occupies an eight-byte slot carrying the identifier
-                // in its low four bytes.
-                if clients_type == 33 && clients_format == 32 && !clients_items.is_empty() {
-                    let count = clients_items.len() / 8;
-                    for index in 0..count {
-                        let window = u64::from(u32::from_le_bytes(
-                            clients_items[index * 8..index * 8 + 4]
-                                .try_into()
-                                .expect("four client bytes"),
-                        ));
-                        if let Some(window_info) =
-                            read_window(display, x, root, window, &monitors)
-                        {
-                            found.push(window_info);
-                        }
+        }
+        let root = x11::safe_XDefaultRootWindow(display);
+        let monitors = enumerate_monitors_open(display);
+        let clients_atom = atom(display, "_NET_CLIENT_LIST");
+        let mut found = Vec::new();
+        if let Some(raw) =
+            x11::safe_XGetWindowPropertyRaw(display, root, clients_atom, 0, 4096, false, 33)
+        {
+            if raw.kind == 33 && raw.format == 32 {
+                for chunk in raw.data.chunks_exact(4) {
+                    let window = u64::from(u32::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    ]));
+                    if let Some(window_info) = read_window(display, root, window, &monitors) {
+                        found.push(window_info);
                     }
                 }
             }
-            (x.close_display)(display);
-            found
         }
+        x11::safe_XCloseDisplay(display);
+        found
     }
 
-    /// Enumerate the monitors on an already open display, without opening or
-    /// closing a second connection.
-    unsafe fn enumerate_monitors_open(display: P, x: &XLib) -> Vec<MonitorInfo> {
-        let dpi_x1000 = desktop_dpi_x1000(display, x);
-        let found = enumerate_monitors_xrandr(display, x, dpi_x1000, X11_SCALE_PERCENT);
+    fn enumerate_monitors_open(display: x11::P) -> Vec<MonitorInfo> {
+        let dpi_x1000 = desktop_dpi_x1000(display);
+        let found = enumerate_monitors_xrandr(display, dpi_x1000, X11_SCALE_PERCENT);
         if !found.is_empty() {
             return found;
         }
-        let screen = (x.default_screen)(display);
-        let width = (x.display_width)(display, screen).max(2) as u32;
-        let height = (x.display_height)(display, screen).max(2) as u32;
+        let screen = x11::safe_XDefaultScreen(display);
+        let width = x11::safe_XDisplayWidth(display, screen).max(2) as u32;
+        let height = x11::safe_XDisplayHeight(display, screen).max(2) as u32;
         vec![MonitorInfo {
             id: format!("monitor:x11-screen-{screen}"),
             index: 0,
@@ -1982,135 +1526,82 @@ mod platform {
         }]
     }
 
-    /// Intern one atom name; `None` when the server refuses the name.
-    unsafe fn atom(display: P, x: &XLib, name: &str) -> u64 {
-        let cname = match std::ffi::CString::new(name) {
-            Ok(cname) => cname,
-            Err(_) => return 0,
+    fn atom(display: x11::P, name: &str) -> x11::H {
+        let Ok(cname) = std::ffi::CString::new(name) else {
+            return 0;
         };
-        // SAFETY: display is live and cname is NUL-terminated; XInternAtom
-        // returns the atom identifier or zero.
-        (x.intern_atom)(display, cname.as_ptr(), 0)
+        x11::safe_XInternAtom(display, cname.as_ptr(), 0)
     }
 
-    /// Read one window property as its raw bytes. The result carries the
-    /// property's atom type, its 32-bit format and the item bytes; a property
-    /// the window does not carry reads as `None`.
-    unsafe fn read_property(
-        display: P,
-        x: &XLib,
-        window: u64,
-        property: u64,
-        any_type: u64,
-    ) -> Option<(u64, i32, Vec<u8>)> {
-        let mut actual_type = 0u64;
-        let mut actual_format = 0i32;
-        let mut nitems = 0u64;
-        let mut bytes_after = 0u64;
-        let mut data: *mut u8 = std::ptr::null_mut();
-        // SAFETY: display and window are live, the atom belongs to this
-        // display, and the call writes the property out through the pointers.
-        let status = (x.get_window_property)(
-            display,
-            window,
-            property,
-            0,
-            i64::MAX,
-            0,
-            any_type,
-            &mut actual_type,
-            &mut actual_format,
-            &mut nitems,
-            &mut bytes_after,
-            &mut data,
-        );
-        // Xlib's Status convention is inverted from the common one: Success
-        // is 0, and any non-zero value is a failure. A property the window
-        // does not carry arrives as Success with a null data pointer.
-        if status != 0 || data.is_null() {
-            return None;
-        }
-        // Xlib widens every returned item to the C type that matches its
-        // format: chars for 8-bit, shorts for 16-bit and longs for 32-bit,
-        // so a format-32 property occupies one long per item in the buffer,
-        // not four bytes.
-        let item_bytes = match actual_format {
-            8 => 1,
-            16 => 2,
-            32 => std::mem::size_of::<std::os::raw::c_long>(),
-            _ => 1,
-        };
-        let length = nitems as usize * item_bytes;
-        // SAFETY: data points at `nitems` items of `actual_format` bits.
-        let bytes = std::slice::from_raw_parts(data, length).to_vec();
-        (x.free)(data as *mut c_void);
-        Some((actual_type, actual_format, bytes))
-    }
-
-    /// Read one managed window: its title, process, geometry and owning
-    /// display. A window that is gone, unmapped or unreadable reads as `None`.
-    unsafe fn read_window(
-        display: P,
-        x: &XLib,
-        root: u64,
+    fn read_window(
+        display: x11::P,
+        root: x11::H,
         window: u64,
         monitors: &[MonitorInfo],
     ) -> Option<WindowInfo> {
-        let mut attributes = XWindowAttributes::default();
-        // SAFETY: window is a client identifier the window manager reported;
-        // the call writes the attributes record into owned stack memory.
-        // Unlike XGetWindowProperty, this call returns nonzero on success.
-        if (x.get_window_attributes)(display, window, &mut attributes) == 0 {
-            return None;
-        }
-        // IsViewable is the only map state a capture can see.
+        let attributes = x11::safe_XGetWindowAttributes(display, window as x11::H)?;
         if attributes.map_state != 2 {
             return None;
         }
-        let title_atom = atom(display, x, "_NET_WM_NAME");
-        let utf8_atom = atom(display, x, "UTF8_STRING");
-        let named = read_property(display, x, window, title_atom, utf8_atom)
-            .and_then(|(_, _, bytes)| String::from_utf8(bytes).ok())
-            .filter(|title| !title.is_empty());
-        // Windows that never set the EWMH name carry the legacy WM_NAME
-        // STRING property instead; that is the fallback every X tool uses.
-        let title = named.or_else(|| {
-            let wm_name_atom = atom(display, x, "WM_NAME");
-            read_property(display, x, window, wm_name_atom, 31)
-                .and_then(|(_, _, bytes)| String::from_utf8(bytes).ok())
-                .filter(|title| !title.is_empty())
-        });
-        let title = title.unwrap_or_else(|| format!("Window {window}"));
-        let pid_atom = atom(display, x, "_NET_WM_PID");
-        let cardinal_atom = 6u64;
-        let pid = read_property(display, x, window, pid_atom, cardinal_atom)
-            .and_then(|(_, _, bytes)| {
-                bytes
-                    .get(..4)
-                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let title_atom = atom(display, "_NET_WM_NAME");
+        let utf8_atom = atom(display, "UTF8_STRING");
+        let named = x11::safe_XGetWindowPropertyRaw(
+            display,
+            window as x11::H,
+            title_atom,
+            0,
+            1024,
+            false,
+            utf8_atom,
+        )
+        .and_then(|r| String::from_utf8(r.data).ok())
+        .filter(|t| !t.is_empty());
+        let title = named
+            .or_else(|| {
+                let wm_name_atom = atom(display, "WM_NAME");
+                x11::safe_XGetWindowPropertyRaw(
+                    display,
+                    window as x11::H,
+                    wm_name_atom,
+                    0,
+                    1024,
+                    false,
+                    31,
+                )
+                .and_then(|r| String::from_utf8(r.data).ok())
+                .filter(|t| !t.is_empty())
             })
-            .unwrap_or(0);
-        // The window's position relative to the root window.
-        let mut origin_x = 0i32;
-        let mut origin_y = 0i32;
-        let mut child = 0u64;
-        // SAFETY: window and root are live; the call writes the translated
-        // origin and the child it crossed.
-        if (x.translate_coordinates)(display, window, root, 0, 0, &mut origin_x, &mut origin_y, &mut child) == 0 {
-            return None;
-        }
+            .unwrap_or_else(|| format!("Window {window}"));
+        let pid_atom = atom(display, "_NET_WM_PID");
+        let pid = x11::safe_XGetWindowPropertyRaw(
+            display,
+            window as x11::H,
+            pid_atom,
+            0,
+            1,
+            false,
+            6, // XA_CARDINAL
+        )
+        .and_then(|r| {
+            r.data
+                .get(..4)
+                .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        })
+        .unwrap_or(0);
+        let (origin_x, origin_y, _) =
+            x11::safe_XTranslateCoordinates(display, window as x11::H, root, 0, 0)?;
         let raw_bounds = CaptureRect::new(
             origin_x,
             origin_y,
             attributes.width.max(0) as u32,
             attributes.height.max(0) as u32,
         );
-        let screen = (x.default_screen)(display);
+        let screen = x11::safe_XDefaultScreen(display);
         let fallback_rect = CaptureRect::new(
             0,
             0,
-            (x.display_width)(display, screen).max(0) as u32,
-            (x.display_height)(display, screen).max(0) as u32,
+            x11::safe_XDisplayWidth(display, screen).max(0) as u32,
+            x11::safe_XDisplayHeight(display, screen).max(0) as u32,
         );
         let desktop_rect = super::virtual_desktop_bounds(monitors, fallback_rect);
         let bounds = raw_bounds.intersection(&desktop_rect)?.even();
@@ -2127,74 +1618,43 @@ mod platform {
         })
     }
 
-    /// Grab one virtual-desktop region on an already-open X11 connection as
-    /// top-down opaque BGRA, mapping negative-origin output-backed multi-monitor
-    /// desktops onto the root framebuffer (and compositing mapped client windows
-    /// on rootless Xwayland) while refusing unbacked off-framebuffer virtual
-    /// monitors honestly.
-    unsafe fn capture_region_on_display(
-        x: &XLib,
-        display: P,
-        root: usize,
+    fn capture_region_on_display(
+        display: x11::P,
+        root: x11::H,
         rect: CaptureRect,
     ) -> super::R<(usize, usize, Vec<u8>)> {
-        let root_bounds = unsafe { query_root_framebuffer_bounds(display, x, root) };
+        let root_bounds = query_root_framebuffer_bounds(display, root);
         if let Some((clamped, draw_x, draw_y)) =
             super::x11_root_capture_rect_in_bounds(rect, root_bounds)
         {
             let width = clamped.width as usize;
             let height = clamped.height as usize;
-            let mut out = vec![0u8; width * height * 4];
-            let image = unsafe {
-                (x.get_image)(
-                    display,
-                    root,
-                    draw_x,
-                    draw_y,
-                    clamped.width,
-                    clamped.height,
-                    !0u64,
-                    2, // ZPixmap
-                )
-            };
-            if image.is_null() {
-                for px in out.chunks_exact_mut(4) {
-                    px[3] = 0xFF;
-                }
-                let blitted = unsafe {
-                    composite_xwayland_tree(
-                        display,
-                        x,
-                        root as u64,
-                        root as u64,
-                        clamped,
-                        &mut out,
-                        0,
-                    )
-                };
-                if blitted == 0 {
-                    return Err("XGetImage returned null".to_string());
-                }
-                return Ok((width, height, out));
+            if let Some(bgra) = x11::safe_read_drawable_bgra(
+                display,
+                root,
+                draw_x,
+                draw_y,
+                clamped.width,
+                clamped.height,
+            ) {
+                return Ok((width, height, bgra));
             }
-            let copyable = unsafe { copy_ximage_into(image, width, height, 0, 0, width, &mut out) };
-            unsafe { (x.destroy_image)(image) };
-            if !copyable {
-                return Err("XGetImage returned an unsupported pixel layout".to_string());
+            let mut out = vec![0u8; width * height * 4];
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 0xFF;
+            }
+            let blitted =
+                composite_xwayland_tree(display, root, root as u64, clamped, &mut out, 0);
+            if blitted == 0 {
+                return Err("X11 GetImage returned no readable pixels".to_string());
             }
             return Ok((width, height, out));
         }
 
-        // Request lies outside `root_bounds`: check whether the server is rootless
-        // Xwayland (where `XGetImage(root)` is null and client windows on negative-origin
-        // Wayland outputs carry their own backing pixmaps).
         let probe_w = root_bounds.width.clamp(1, 2);
         let probe_h = root_bounds.height.clamp(1, 2);
-        let probe = unsafe { (x.get_image)(display, root, 0, 0, probe_w, probe_h, !0u64, 2) };
-        if !probe.is_null() {
-            unsafe { (x.destroy_image)(probe) };
-        } else {
-            let monitors = unsafe { enumerate_monitors_open(display, x) };
+        if x11::safe_read_drawable_bgra(display, root, 0, 0, probe_w, probe_h).is_none() {
+            let monitors = enumerate_monitors_open(display);
             let virtual_bounds = super::virtual_desktop_bounds(&monitors, root_bounds);
             if let Some(clamped) = super::clamp_rect_to_screen(rect, virtual_bounds) {
                 let width = clamped.width as usize;
@@ -2203,17 +1663,8 @@ mod platform {
                 for px in out.chunks_exact_mut(4) {
                     px[3] = 0xFF;
                 }
-                let blitted = unsafe {
-                    composite_xwayland_tree(
-                        display,
-                        x,
-                        root as u64,
-                        root as u64,
-                        clamped,
-                        &mut out,
-                        0,
-                    )
-                };
+                let blitted =
+                    composite_xwayland_tree(display, root, root as u64, clamped, &mut out, 0);
                 if blitted > 0 {
                     return Ok((width, height, out));
                 }
@@ -2232,66 +1683,14 @@ mod platform {
         ))
     }
 
-    /// Grab one root-framebuffer region as top-down opaque BGRA through XGetImage.
     pub fn capture_region_bgra(rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
         let mut session = X11CaptureSession::open()?;
         session.capture_region_bgra(rect)
     }
 
-    /// Copy an `XImage` (32-bpp BGRX or 24-bpp BGR) into `dst` at `(dst_x, dst_y)`
-    /// inside a buffer of `dst_stride_px` pixels wide, forcing opaque alpha (`0xFF`).
-    unsafe fn copy_ximage_into(
-        image: *mut XImage,
-        w: usize,
-        h: usize,
-        dst_x: usize,
-        dst_y: usize,
-        dst_stride_px: usize,
-        dst: &mut [u8],
-    ) -> bool {
-        if image.is_null() || (*image).data.is_null() {
-            return false;
-        }
-        let stride = (*image).bytes_per_line.max(0) as usize;
-        let bpp = (*image).bits_per_pixel;
-        if bpp == 32 && stride >= w * 4 {
-            for row in 0..h {
-                let source =
-                    std::slice::from_raw_parts(((*image).data as *const u8).add(row * stride), w * 4);
-                let dst_off = ((dst_y + row) * dst_stride_px + dst_x) * 4;
-                let dst_row = &mut dst[dst_off..dst_off + w * 4];
-                dst_row.copy_from_slice(source);
-                for px in dst_row.chunks_exact_mut(4) {
-                    px[3] = 0xFF;
-                }
-            }
-            true
-        } else if bpp == 24 && stride >= w * 3 {
-            for row in 0..h {
-                let source =
-                    std::slice::from_raw_parts(((*image).data as *const u8).add(row * stride), w * 3);
-                let dst_off = ((dst_y + row) * dst_stride_px + dst_x) * 4;
-                let dst_row = &mut dst[dst_off..dst_off + w * 4];
-                for (src_px, dst_px) in source.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
-                    dst_px[0] = src_px[0];
-                    dst_px[1] = src_px[1];
-                    dst_px[2] = src_px[2];
-                    dst_px[3] = 0xFF;
-                }
-            }
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Walk `parent` in bottom-to-top X11 stacking order and composite every
-    /// viewable `InputOutput` window (including reparented client windows inside
-    /// window-manager decoration frames) intersecting `target` into `out`.
-    unsafe fn composite_xwayland_tree(
-        display: P,
-        x: &XLib,
-        root: u64,
+    fn composite_xwayland_tree(
+        display: x11::P,
+        root: x11::H,
         parent: u64,
         target: CaptureRect,
         out: &mut [u8],
@@ -2300,83 +1699,50 @@ mod platform {
         if depth > 2 {
             return 0;
         }
-        let mut q_root = 0u64;
-        let mut q_parent = 0u64;
-        let mut children_ptr: *mut u64 = std::ptr::null_mut();
-        let mut n_children = 0u32;
-        if (x.query_tree)(
-            display,
-            parent,
-            &mut q_root,
-            &mut q_parent,
-            &mut children_ptr,
-            &mut n_children,
-        ) == 0
-        {
+        let Some(children) = x11::safe_XQueryTree(display, parent as x11::H) else {
             return 0;
-        }
-        if children_ptr.is_null() || n_children == 0 {
-            if !children_ptr.is_null() {
-                (x.free)(children_ptr as *mut c_void);
-            }
-            return 0;
-        }
-        let children = std::slice::from_raw_parts(children_ptr, n_children as usize).to_vec();
-        (x.free)(children_ptr as *mut c_void);
-
+        };
         let target_w = target.width as usize;
         let mut count = 0usize;
         for win in children {
-            let mut attr = XWindowAttributes::default();
-            if (x.get_window_attributes)(display, win, &mut attr) == 0 {
+            let Some(attr) = x11::safe_XGetWindowAttributes(display, win as x11::H) else {
                 continue;
-            }
-            // Only mapped viewable InputOutput windows >= 2x2 carry pixels.
+            };
             if attr.map_state != 2 || attr.class != 1 || attr.width < 2 || attr.height < 2 {
                 continue;
             }
-            let mut wx = 0i32;
-            let mut wy = 0i32;
-            let mut child = 0u64;
-            if (x.translate_coordinates)(display, win, root, 0, 0, &mut wx, &mut wy, &mut child)
-                != 0
+            if let Some((wx, wy, _)) =
+                x11::safe_XTranslateCoordinates(display, win as x11::H, root, 0, 0)
             {
                 let win_rect = CaptureRect::new(wx, wy, attr.width as u32, attr.height as u32);
                 if let Some(inter) = win_rect.intersection(&target) {
                     if inter.width >= 1 && inter.height >= 1 {
                         let sub_x = inter.x - wx;
                         let sub_y = inter.y - wy;
-                        let img = (x.get_image)(
+                        if let Some(bgra) = x11::safe_read_drawable_bgra(
                             display,
-                            win as usize,
+                            win as x11::H,
                             sub_x,
                             sub_y,
                             inter.width,
                             inter.height,
-                            !0u64,
-                            2,
-                        );
-                        if !img.is_null() {
+                        ) {
                             let dst_x = (inter.x - target.x) as usize;
                             let dst_y = (inter.y - target.y) as usize;
-                            if copy_ximage_into(
-                                img,
-                                inter.width as usize,
-                                inter.height as usize,
-                                dst_x,
-                                dst_y,
-                                target_w,
-                                out,
-                            ) {
-                                count += 1;
+                            let w = inter.width as usize;
+                            let h = inter.height as usize;
+                            for row in 0..h {
+                                let src_off = row * w * 4;
+                                let dst_off = ((dst_y + row) * target_w + dst_x) * 4;
+                                out[dst_off..dst_off + w * 4]
+                                    .copy_from_slice(&bgra[src_off..src_off + w * 4]);
                             }
-                            (x.destroy_image)(img);
+                            count += 1;
                         }
                     }
                 }
             }
-            count +=
-                composite_xwayland_tree(display, x, root, win, target, out, depth + 1);
+            count += composite_xwayland_tree(display, root, win, target, out, depth + 1);
         }
         count
     }
@@ -2478,9 +1844,10 @@ pub use platform::open_capture_device;
 #[cfg(target_os = "linux")]
 pub use platform::X11CaptureSession;
 
-/// Unified Linux persistent display capture session: prefers native Wayland
-/// PipeWire ScreenCast (`xdg-desktop-portal` + `libpipewire-0.3.so.0`) when
-/// running under Wayland, and falls back seamlessly to `X11CaptureSession`.
+/// Unified Linux persistent display capture session: prefers pure-Rust Wayland
+/// capture (`zwlr_screencopy_manager_v1` / `xdg-desktop-portal` + PipeWire
+/// socket wire protocol) when running under Wayland, and falls back seamlessly
+/// to `X11CaptureSession`.
 #[cfg(target_os = "linux")]
 pub enum LinuxDisplaySession {
     WaylandPipeWire(crate::wayland_pipewire::WaylandPipeWireSession),

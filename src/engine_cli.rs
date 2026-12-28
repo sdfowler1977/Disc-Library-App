@@ -2206,6 +2206,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
             };
             reject_unknown_fields(&Value::Object(fields.clone()), "captions", allowed)?;
         }
+        "radio_podcast" => {
+            crate::radio_subscriptions::validate_operation(fields)?;
+        }
         "streaming_outputs" => {
             let action = fields
                 .get("action")
@@ -5848,6 +5851,8 @@ pub fn help() -> String {
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE preview_viewport JSON    Preview framing and comparison\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
+         --studio CONNECTION_FILE autopilot JSON       Automatic workflow operation\n\
+         --autopilot [status | propose JSON | accept JSON | execute JSON | plan JSON | undo | FILE | --disc NAME | --capture NAME | --undo]\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
@@ -5975,6 +5980,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "autopilot"
             | "transport_rist"
             | "render_queue"
             | "dvd_remote"
@@ -6404,6 +6410,10 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "autopilot" {
+        crate::autopilot::validate_fields(&values, true)?;
+        return Ok(values);
+    }
     if name == "streaming_outputs" {
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
         return Ok(values);
@@ -6879,6 +6889,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
         .map_err(|e| e.to_string())?;
     let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    if name == "autopilot" {
+        autopilot::validate_fields(&explicit, false)?;
+    }
     // Report unknown keys even when an action-specific validator would
     // otherwise stop at a missing discriminator.
     if matches!(name, "library_catalog" | "streaming_outputs" | "per_app_audio")
@@ -6964,6 +6977,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
+            | "radio_podcast"
             | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
@@ -7093,6 +7107,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "recording_recovery_prompt"
                 | "time_remap"
                 | "interchange_atoms"
+                | "autopilot"
         )
     {
         if name == "capture_studio_widgets" {
@@ -7482,6 +7497,16 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 }
             }
             fields.insert(field.into(), value);
+        }
+    }
+    if name == "autopilot" && !explicit.contains_key("peer_access") {
+        if let Some((variable, raw)) = overrides::studio_environment("autopilot.peer_access")? {
+            let enabled = match raw.trim() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(format!("{variable}: expected true or false")),
+            };
+            fields.insert("peer_access".into(), enabled.into());
         }
     }
     // A constant in the request replaces a saved curve/segment list. A curve
@@ -7893,6 +7918,7 @@ pub(crate) fn run_operation(
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
+        "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
@@ -7939,6 +7965,7 @@ pub(crate) fn run_operation(
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "radio_podcast" => crate::radio_subscriptions::dispatch(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;
             let mode = effective_memory_budget_policy()?.mode;
@@ -7975,7 +8002,6 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
-        "radio_podcast" => crate::radio_podcast::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;

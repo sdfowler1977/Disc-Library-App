@@ -7078,7 +7078,10 @@ impl Desktop {
 
 pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
-            if name == "network_delivery" {
+            if name == "autopilot" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::autopilot::input_properties();
+            } else if name == "network_delivery" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -7252,6 +7255,19 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 if let (Some(dst), Some(src)) = (props.as_object_mut(), extra_props.as_object()) {
                     for (k, v) in src {
                         dst.insert(k.clone(), v.clone());
+                    }
+                }
+                let extra = crate::radio_subscriptions::mcp_input_properties();
+                for (key, schema) in extra.as_object().unwrap() {
+                    if key == "action" {
+                        let actions = props[key]["enum"].as_array_mut().unwrap();
+                        for action in schema["enum"].as_array().unwrap() {
+                            if !actions.contains(action) {
+                                actions.push(action.clone());
+                            }
+                        }
+                    } else if props.get(key).is_none() {
+                        props[key] = schema.clone();
                     }
                 }
                 entry["inputSchema"]["properties"] = props;
@@ -8169,6 +8185,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "frames",
                         json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FANOUT_FRAMES}),
                     ),
+                    ("source", json!({"type": "string", "minLength": 1})),
+                    ("test_pattern", json!({"type": "boolean"})),
                     ("rung", json!({"type": "integer", "minimum": 0})),
                     ("rtt_ms", json!({"type": "integer", "minimum": 0})),
                     (
