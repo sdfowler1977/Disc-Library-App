@@ -2,7 +2,10 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_track_splitter;
+pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
+pub use disc_library::radio_podcast;
+pub use disc_library::premiere_ingest;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -820,6 +823,35 @@ fn the_request_surface_describes_gets_and_sets() {
 }
 
 #[test]
+fn radio_and_podcast_formats_and_fragment_limits_round_trip_via_settings_rpc() {
+    let mut registry = SettingsRegistry::new();
+    for key in ["radio.output_format", "podcast.output_format"] {
+        for name in radio_podcast::AUDIO_OUTPUT_FORMATS {
+            audio_track_splitter::stream::OutputFormat::from_option(name).unwrap();
+            registry.set_user(key, SettingValue::Text(name.into())).unwrap();
+        }
+    }
+    for (key, value, invalid) in [
+        ("radio.output_format", json!("m4b"), json!("mkv")),
+        ("podcast.output_format", json!("m4b"), json!("mkv")),
+        ("output.fragment_frames", json!(3), json!(0)),
+        ("output.fragment_bytes", json!(4096), json!(-1)),
+    ] {
+        for (candidate, ok) in [(&value, true), (&invalid, false)] {
+            let request = json!({"method": "settings.set", "key": key, "value": candidate});
+            let response = rpc_dispatch(&mut registry, &request.to_string());
+            let result: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(result["ok"], ok, "{request}: {result}");
+        }
+        let request = json!({"method": "settings.get", "key": key});
+        let response = rpc_dispatch(&mut registry, &request.to_string());
+        let result: Value = serde_json::from_str(&response).unwrap();
+        assert_eq!(result["result"]["value"], value, "{key}: {result}");
+    }
+    assert!(registry.audit().is_empty());
+}
+
+#[test]
 fn encode_device_is_uncapped_and_validated_against_dynamic_discovery() {
     let descriptor = SettingsRegistry::new()
         .descriptor("enc.device")
@@ -1273,7 +1305,7 @@ fn audio_track_splitter_dotted_settings_enforce_validate_defaults_and_format_cho
     }
 
     // Every unsupported container in audio_codecs::FORMAT_CHOICES is refused everywhere.
-    for bad_fmt in ["wave", "m4b", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
+    for bad_fmt in ["wave", "ac3", "aif", "m4v", "mkv", "mka", "mov"] {
         assert!(
             audio_track_splitter::stream::OutputFormat::from_option(bad_fmt).is_err(),
             "{bad_fmt} is unsupported by OutputFormat::from_option"
@@ -1721,4 +1753,108 @@ fn audio_json_whip_tracks_and_track_languages_reject_malformed_inputs() {
         settings_registry::resolve_audio_track_language(Some(&registry), 3, *b"und"),
         *b"fra"
     );
+}
+
+#[test]
+fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
+    let mut reg = SettingsRegistry::new();
+    // Registry audit passes cleanly with zero findings on premiere_ingest.*.
+    let findings = reg.audit();
+    assert!(
+        findings.iter().all(|f| !f.key.starts_with("premiere_ingest.")),
+        "unexpected audit findings for premiere_ingest settings: {findings:?}"
+    );
+
+    // target_bitrate and max_bitrate require 1..=u32::MAX.
+    for key in ["premiere_ingest.target_bitrate", "premiere_ingest.max_bitrate"] {
+        assert!(reg.set_user(key, SettingValue::Int(0)).is_err(), "{key} must refuse 0");
+        assert!(reg.set_user(key, SettingValue::Int(-1)).is_err(), "{key} must refuse -1");
+        assert!(
+            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX) + 1)).is_err(),
+            "{key} must refuse u32::MAX + 1"
+        );
+        assert!(reg.set_user(key, SettingValue::Int(1)).is_ok(), "{key} must accept 1");
+        assert!(
+            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX))).is_ok(),
+            "{key} must accept u32::MAX"
+        );
+    }
+
+    // crf requires 0..=51.
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(-1)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(52)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(255)).is_err());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(0)).is_ok());
+    assert!(reg.set_user("premiere_ingest.crf", SettingValue::Int(51)).is_ok());
+
+    // frame_rate accepts named preset choices and arbitrary valid positive
+    // finite rational/decimal rates, rejecting only invalid rates.
+    for valid_rate in ["23.976", "24", "12.5", "24000/1001", "0.5", "144", "1000"] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.frame_rate",
+                SettingValue::Text(valid_rate.into())
+            )
+            .is_ok(),
+            "premiere_ingest.frame_rate must accept {valid_rate:?}"
+        );
+    }
+    for bad_rate in [
+        "",
+        "   ",
+        "0",
+        "0.0",
+        "-12.5",
+        "-24",
+        "nan",
+        "inf",
+        "-inf",
+        "24/0",
+        "0/1",
+        "-24/1",
+        "4294967296",
+        "1/4294967296",
+        "1e20",
+        "1e-20",
+        "twelve",
+    ] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.frame_rate",
+                SettingValue::Text(bad_rate.into())
+            )
+            .is_err(),
+            "premiere_ingest.frame_rate must refuse {bad_rate:?}"
+        );
+    }
+
+    // workers accepts 0 (auto) and any positive u32 (runtime configurable, uncapped).
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(-1)).is_err());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(0)).is_ok());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(16)).is_ok());
+    assert!(reg.set_user("premiere_ingest.workers", SettingValue::Int(64)).is_ok());
+
+    // mkv_metadata_limit_bytes defaults to 64 MiB, accepts 0 (uncapped) and any
+    // non-negative byte count without an artificial ceiling, and refuses negatives.
+    assert_eq!(
+        reg.get_int("premiere_ingest.mkv_metadata_limit_bytes").unwrap(),
+        crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64
+    );
+    assert!(
+        reg.set_user(
+            "premiere_ingest.mkv_metadata_limit_bytes",
+            SettingValue::Int(-1)
+        )
+        .is_err()
+    );
+    for valid_bytes in [0i64, 1024, 128 * 1024 * 1024, i64::MAX] {
+        assert!(
+            reg.set_user(
+                "premiere_ingest.mkv_metadata_limit_bytes",
+                SettingValue::Int(valid_bytes)
+            )
+            .is_ok(),
+            "premiere_ingest.mkv_metadata_limit_bytes must accept {valid_bytes}"
+        );
+    }
 }

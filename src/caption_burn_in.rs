@@ -1955,22 +1955,29 @@ fn presentation_timestamps_ms(path: &Path) -> R<Vec<u64>> {
     if video.sample_durations.is_empty() {
         return Ok(Vec::new());
     }
-    let timescale = f64::from(video.timescale.max(1));
-    let mut tick = 0f64;
-    let mut order: Vec<(f64, usize)> = video
+    let timescale = i128::from(video.timescale.max(1));
+    let mut tick: i128 = 0;
+    let mut order: Vec<(i128, usize)> = video
         .sample_durations
         .iter()
         .enumerate()
         .map(|(index, &duration)| {
-            let pts = tick + f64::from(video.composition_offsets.get(index).copied().unwrap_or(0));
-            tick += f64::from(duration);
+            let pts = tick + i128::from(video.composition_offsets.get(index).copied().unwrap_or(0));
+            tick += i128::from(duration);
             (pts, index)
         })
         .collect();
-    order.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal));
+    order.sort_by_key(|&(pts, _)| pts);
     Ok(order
         .iter()
-        .map(|(pts, _)| (pts * 1000.0 / timescale).round().max(0.0) as u64)
+        .map(|&(pts, _)| {
+            if pts <= 0 {
+                0u64
+            } else {
+                let ms = (pts * 1000 + timescale / 2) / timescale;
+                u64::try_from(ms).unwrap_or(u64::MAX)
+            }
+        })
         .collect())
 }
 
@@ -2098,20 +2105,20 @@ fn burn_mp4(
     let bt709 = video_track
         .color_description
         .is_some_and(|(_, _, matrix, _)| matrix == 1);
-    let timescale = f64::from(video_track.timescale.max(1));
-    let mut tick = 0f64;
-    let mut order: Vec<(f64, usize)> = video_track
+    let timescale = i128::from(video_track.timescale.max(1));
+    let mut tick: i128 = 0;
+    let mut order: Vec<(i128, usize)> = video_track
         .sample_durations
         .iter()
         .enumerate()
         .map(|(index, &duration)| {
             let pts =
-                tick + f64::from(video_track.composition_offsets.get(index).copied().unwrap_or(0));
-            tick += f64::from(duration);
+                tick + i128::from(video_track.composition_offsets.get(index).copied().unwrap_or(0));
+            tick += i128::from(duration);
             (pts, index)
         })
         .collect();
-    order.sort_by(|left, right| left.0.partial_cmp(&right.0).unwrap_or(Ordering::Equal));
+    order.sort_by_key(|&(pts, _)| pts);
 
     let topology = crate::media_pipeline::active_topology(yolo);
     let mut encoder = RealH264Encoder::with_config(enc_cfg);
@@ -2138,7 +2145,12 @@ fn burn_mp4(
     let gop = usize::try_from(fps.max(1)).unwrap_or(30);
 
     for (display_idx, (pts_ticks, target)) in order.into_iter().enumerate() {
-        let timestamp_ms = (pts_ticks * 1000.0 / timescale).round().max(0.0) as u64;
+        let timestamp_ms = if pts_ticks <= 0 {
+            0u64
+        } else {
+            let ms = (pts_ticks * 1000 + timescale / 2) / timescale;
+            u64::try_from(ms).unwrap_or(u64::MAX)
+        };
         let mut canvas = if let Some(decoder) = &mut avc {
             while next <= target {
                 let sample = mp4::read_sample(&mut input_file, video_track, next)?;

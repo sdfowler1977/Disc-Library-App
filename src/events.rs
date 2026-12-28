@@ -161,8 +161,26 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    if let Err(error) = a.offer_recording_recovery() {
+        a.status = format!("Recording recovery: {error}");
+    }
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "native_ui",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
+    if a.studio_settings
+        .get_bool("output.tray_replay_enabled")
+        .unwrap_or(true)
+    {
+        let _ = a
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .show_tray();
+    }
     let _radio_podcast_scheduler = crate::radio_podcast::SchedulerGuard::start(
         crate::queue::home(),
         crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
@@ -504,6 +522,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    if a.capture.is_some() {
+        a.stop_real_capture();
+    }
+    a.tray_replay
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .hide_tray();
     crate::broadcast_capture::stop_all_schedule_runners();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
