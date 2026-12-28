@@ -7813,6 +7813,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             {
                 continue;
             }
+            if name == "cineon_sequence_export" {
+                let is_probe = explicit
+                    .get("action")
+                    .or_else(|| fields.get("action"))
+                    .and_then(Value::as_str)
+                    == Some("probe");
+                let has_source = explicit.contains_key("source")
+                    || named_request_keys.iter().any(|named| named == "source");
+                let has_text = explicit.contains_key("text")
+                    || named_request_keys.iter().any(|named| named == "text");
+                if is_probe && matches!(field, "text_file" | "sources") {
+                    continue;
+                }
+                if field == "text_file" && (has_source || has_text) {
+                    continue;
+                }
+                if field == "sources" && has_source {
+                    continue;
+                }
+            }
             if name == "midi_control"
                 && midi_control_action == "feedback"
                 && field == "note_hold_ms"
@@ -7962,6 +7982,23 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     .as_i64()
                     .is_some_and(|n| (16..=2304).contains(&n));
                 if !any_lossy && globally_valid {
+                    continue;
+                }
+            }
+            if name == "cineon_sequence_export" && field == "text_file" {
+                if value.as_str().map(str::trim).unwrap_or("").is_empty() {
+                    continue;
+                }
+            }
+            if name == "cineon_sequence_export" && field == "sources" {
+                if let Some(raw) = value.as_str() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let parsed: Value = serde_json::from_str(trimmed)
+                        .map_err(|e| format!("cineon_sequence_export.sources: {e}"))?;
+                    fields.insert(field.into(), parsed);
                     continue;
                 }
             }

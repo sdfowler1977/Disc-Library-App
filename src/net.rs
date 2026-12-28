@@ -507,6 +507,11 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
             }
+            "cineon_sequence_export" => {
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+                props["text_file"] = json!({"type":"string"});
+            }
             "video_filters" => {
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});

@@ -1160,8 +1160,8 @@ fn timeline_export_with_reel_sources_and_text_file_works_across_cli_rpc_and_sett
     let edl_text = "\
 TITLE: CINEON REELS
 FCM: NON-DROP FRAME
-001  REELA    V     C        00:00:00:00 00:00:00:01 00:00:00:00 00:00:00:01
-002  REELB    V     C        00:00:00:00 00:00:00:01 00:00:00:01 00:00:00:02
+001  REELA    V     C        01:00:00:00 01:00:00:01 00:00:00:00 00:00:00:01
+002  REELB    V     C        01:00:00:00 01:00:00:01 00:00:00:01 00:00:00:02
 ";
     let edl_path = root.join("edit.edl");
     fs::write(&edl_path, edl_text).unwrap();
@@ -1363,6 +1363,26 @@ fn out_of_range_first_frame_is_refused_and_memory_budget_governs_streaming() {
     // 3. YOLO mode lifts the software ceiling so the same export succeeds.
     let yolo_res = cli_ok(&data, &["--yolo", "--cineon-sequence-export", &req]);
     assert_eq!(yolo_res["frames"], json!(FRAMES));
+    // Restore automatic ceiling before probing in Standard mode.
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=0"]);
     let probed = probe(&data, Path::new(yolo_res["files"][0].as_str().unwrap()));
     assert_samples(&probed, &expected_samples(0, 16), "yolo export");
+
+    // 4. A tight Standard ceiling that fits the reader and one slot still
+    // streams the full sequence cleanly with workers == 1.
+    cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=360448"]);
+    let tight_out = root.join("tight-budget");
+    let tight_res = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": tight_out.to_string_lossy(),
+            "bit_depth": "16",
+            "encoding": "linear",
+        }),
+    );
+    assert_eq!(tight_res["frames"], json!(FRAMES));
+    assert_eq!(tight_res["workers"], json!(1));
+    let probed_tight = probe(&data, Path::new(tight_res["files"][2].as_str().unwrap()));
+    assert_samples(&probed_tight, &expected_samples(2, 16), "tight budget frame 2");
 }

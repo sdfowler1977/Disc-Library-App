@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:825ceb412612de4b5d3bd3ce8857f8e0de431779ae924a2decdb7038c0cdf868",
+  "content_digest": "sha256:61f7032254834f47983e828800af56967ea814f039547eb41d866a9f1cb1fbac",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -251,7 +251,7 @@
         "source:path",
         "output_dir:path",
         "bit_depth:choice:8|10|12|16",
-        "orientation:choice:left_to_right_top_to_bottom|right_to_left_top_to_bottom|left_to_right_bottom_to_top|right_to_left_bottom_to_top|top_to_bottom_left_to_right|top_to_bottom_right_to_left|bottom_to_top_left_to_right|bottom_to_top_right_to_left",
+        "orientation:choice:left_to_right_top_to_bottom|left_to_right_bottom_to_top|right_to_left_top_to_bottom|right_to_left_bottom_to_top|top_to_bottom_left_to_right|top_to_bottom_right_to_left|bottom_to_top_left_to_right|bottom_to_top_right_to_left",
         "encoding:choice:log|linear",
         "name_pattern:text",
         "frame_digits:uint",
@@ -265,7 +265,8 @@
         "fps:uint",
         "denominator:uint",
         "text:text",
-        "text_file:path"
+        "text_file:path",
+        "sources:list:reel.text|path.path"
       ]
     },
     "webp_sequence": {
