@@ -475,7 +475,7 @@ pub fn stream_ordered_hevc_frames_from(
 fn hevc_frame_to_decoded_yuv(
     frame: crate::hevc_root::hevc::dec::DecodedHevcFrame,
 ) -> DecodedYuvFrame {
-    if frame.bit_depth >= 10 {
+    if frame.bit_depth_luma >= 10 {
         if let (Some(y16), Some(u16), Some(v16)) = (frame.y16, frame.u16, frame.v16) {
             return DecodedYuvFrame::from_ten_bit(
                 frame.width,

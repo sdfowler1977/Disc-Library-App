@@ -551,13 +551,12 @@ fn parse_vui_frame_rate(
 }
 
 pub(super) fn parse_sps(rbsp: &[u8]) -> R<HevcSps> {
-    let sps = parse_sps_with_max_depth(rbsp, 8)?;
-    Ok(sps)
+    parse_sps_with_max_depth(rbsp, 12)
 }
 
-/// Parse an HEVC SPS supporting 8-bit Main and 10-bit Main 10 4:2:0 profiles.
+/// Parse an HEVC SPS supporting 8-bit Main, 10-bit Main 10, and 12-bit 4:2:0 profiles.
 pub(crate) fn parse_sps_any_depth(rbsp: &[u8]) -> R<HevcSps> {
-    parse_sps_with_max_depth(rbsp, 10)
+    parse_sps_with_max_depth(rbsp, 12)
 }
 
 fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
@@ -599,7 +598,7 @@ fn parse_sps_with_max_depth(rbsp: &[u8], max_bit_depth: u8) -> R<HevcSps> {
     let bit_depth_chroma_minus8 = r.ue()?;
     let luma_bits = bit_depth_luma_minus8 + 8;
     let chroma_bits = bit_depth_chroma_minus8 + 8;
-    if bit_depth_luma_minus8 > 2
+    if bit_depth_luma_minus8 > 4
         || bit_depth_chroma_minus8 != bit_depth_luma_minus8
         || luma_bits > u32::from(max_bit_depth)
     {

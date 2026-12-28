@@ -419,6 +419,12 @@ impl Viewport {
 /// the display scale is sampled at the display resolution instead of being
 /// stretched out of a fixed size buffer. Pixels a frame is short of are black.
 pub fn blit(canvas: &mut Canvas, frame: &[u32], size: Size, placement: &Placement) {
+    blit_pair(canvas, frame, None, size, placement);
+}
+
+// Sample both source surfaces directly. A moving wipe does not allocate
+// another full-resolution picture on every pointer event.
+fn blit_pair(canvas:&mut Canvas, frame:&[u32], other:Option<(&[u32],usize)>,size:Size, placement:&Placement) {
     let width = canvas.w;
     let height = canvas.h;
     let sw = size.width.max(1) as u64;
@@ -442,7 +448,11 @@ pub fn blit(canvas: &mut Canvas, frame: &[u32], size: Size, placement: &Placemen
                 continue;
             }
             let source = source_row * sw + column * sw / dw;
-            data[base + x as usize] = frame.get(source as usize).copied().unwrap_or(0);
+            let pixels=match other {
+                Some((second,split)) if (column * sw / dw) as usize >= split=>second,
+                _=>frame,
+            };
+            data[base + x as usize] = pixels.get(source as usize).copied().unwrap_or(0);
         }
     }
 }
@@ -936,6 +946,10 @@ impl PreviewView {
         before: Option<&[u32]>,
         after: Option<&[u32]>,
     ) -> Vec<(Control, Rect)> {
+        self.draw_labeled(canvas,before,after,None)
+    }
+
+    pub fn draw_labeled(&mut self, canvas:&mut Canvas,before:Option<&[u32]>,after:Option<&[u32]>,labels:Option<(&str,&str)>)->Vec<(Control,Rect)>{
         let placement = self.viewport.place(canvas);
         let row = TransportRow::below(placement.rect);
         self.transport.bar = row.bar;
@@ -949,13 +963,12 @@ impl PreviewView {
             BACKDROP,
             BACKDROP,
         );
-        let frames = match (before, after, self.comparison.enabled) {
-            (Some(b), Some(a), true) => composite(b, a, self.viewport.size, self.comparison.divider),
-            (Some(b), _, _) => b.to_vec(),
-            (_, Some(a), _) => a.to_vec(),
-            _ => Vec::new(),
-        };
-        if frames.is_empty() {
+        if let Some(frame)=before.or(after).filter(|f|!f.is_empty()) {
+            let edge=geometry().split_edge;
+            let split=(self.comparison.divider.clamp(edge,1.-edge)*self.viewport.size.width as f64).round() as usize;
+            let other=after.filter(|_|self.comparison.enabled && before.is_some()).map(|pixels|(pixels,split));
+            blit_pair(canvas,frame,other,self.viewport.size,&placement);
+        } else {
             canvas.center(
                 placement.rect.x,
                 placement.rect.y + placement.rect.h / 2 - 22,
@@ -966,12 +979,10 @@ impl PreviewView {
                 false,
                 SOFT,
             );
-        } else {
-            blit(canvas, &frames, self.viewport.size, &placement);
         }
         if self.comparison.enabled {
             let (left, right) = self.comparison.sides(placement.rect);
-            let labels = self.comparison_labels();
+            let labels = labels.unwrap_or_else(||self.comparison_labels());
             canvas.line(left.right() - 1, left.y, left.right() - 1, left.bottom(), 2., WHITE);
             canvas.txt(left.x + 6, left.y + 6, 96, labels.0, 12, true, WHITE);
             canvas.txt(right.x + 6, right.y + 6, 96, labels.1, 12, true, WHITE);

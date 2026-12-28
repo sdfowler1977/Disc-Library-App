@@ -28,21 +28,24 @@ use crate::hevc_av1::{
 
 type R<T> = Result<T, String>;
 
-/// Decoded 8-bit or 10-bit 4:2:0 HEVC picture after conformance cropping.
-/// Higher-depth sources are rounded in `y`/`u`/`v` and preserved at full
-/// precision in `y16`/`u16`/`v16`.
+/// Delivery picture after conformance cropping, preserving high-bit-depth planes
+/// and VUI colour metadata alongside an eight-bit view.
 #[derive(Clone)]
 pub struct DecodedHevcFrame {
     pub width: usize,
     pub height: usize,
-    pub bit_depth: u8,
     pub y: Vec<u8>,
     pub u: Vec<u8>,
     pub v: Vec<u8>,
-    /// Exact 10-bit (`0..=1023`) planar samples when the HEVC stream is Main 10.
+    pub bit_depth_luma: u8,
+    pub bit_depth_chroma: u8,
     pub y16: Option<Vec<u16>>,
     pub u16: Option<Vec<u16>>,
     pub v16: Option<Vec<u16>>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +650,31 @@ pub(super) struct HevcMainDecoder {
 }
 
 impl HevcMainDecoder {
+    pub(super) fn picture_bytes(&self) -> u64 {
+        // Full coded rectangles, including any conformance crop. Reference
+        // pictures have their own u16 luma/chroma, motion and reorder storage.
+        let mut bytes = 0u64;
+        for p in &self.dpb {
+            bytes += ((p.y.capacity() + p.u.capacity() + p.v.capacity()) * 2
+                + p.mv_16.capacity() * std::mem::size_of::<MvField>()) as u64;
+            if p.output_needed {
+                let high = p.depth > 8;
+                bytes += (p.width * p.height * if high { 9 } else { 3 } / 2) as u64;
+            }
+        }
+        let pixels = self
+            .sps_map
+            .iter()
+            .flatten()
+            .chain(self.active.iter().map(|a| &a.sps))
+            .map(|s| (s.width * s.height) as u64)
+            .max()
+            .unwrap_or(0);
+        // Active and incoming picture maps, slice scratch, filtering planes,
+        // cropped copies and the packed display frame can coexist at IDR.
+        bytes.saturating_add(pixels.saturating_mul(36))
+    }
+
     pub(super) fn new() -> Self {
         Self {
             sps_map: vec![None; 16],
@@ -3628,7 +3656,7 @@ impl HvccStreamDecoder {
     }
 }
 
-fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
+pub(super) fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
     let shift = frame.depth.saturating_sub(8);
     let to_byte = |v: u16| -> u8 {
         if shift == 0 {
@@ -3638,10 +3666,10 @@ fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
             ((u32::from(v) + round) >> shift).min(255) as u8
         }
     };
-    let y = frame.y.iter().copied().map(to_byte).collect();
-    let u = frame.u.iter().copied().map(to_byte).collect();
-    let v = frame.v.iter().copied().map(to_byte).collect();
-    let (y16, u16, v16) = if frame.depth > 8 {
+    let y8: Vec<u8> = frame.y.iter().copied().map(to_byte).collect();
+    let u8p: Vec<u8> = frame.u.iter().copied().map(to_byte).collect();
+    let v8p: Vec<u8> = frame.v.iter().copied().map(to_byte).collect();
+    let (y16, u16p, v16p) = if frame.depth > 8 {
         (Some(frame.y), Some(frame.u), Some(frame.v))
     } else {
         (None, None, None)
@@ -3649,13 +3677,18 @@ fn signal_to_legacy(frame: SignalPicture) -> DecodedHevcFrame {
     DecodedHevcFrame {
         width: frame.width,
         height: frame.height,
-        bit_depth: frame.depth,
-        y,
-        u,
-        v,
+        y: y8,
+        u: u8p,
+        v: v8p,
+        bit_depth_luma: frame.depth,
+        bit_depth_chroma: frame.depth,
         y16,
-        u16,
-        v16,
+        u16: u16p,
+        v16: v16p,
+        color_primaries: frame.color.0.and_then(|v| u8::try_from(v).ok()),
+        transfer_characteristics: frame.color.1.and_then(|v| u8::try_from(v).ok()),
+        matrix_coefficients: frame.color.2.and_then(|v| u8::try_from(v).ok()),
+        full_range: frame.color.3.unwrap_or(false),
     }
 }
 

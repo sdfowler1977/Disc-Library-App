@@ -12,8 +12,9 @@
 //!
 //! The module tree underneath is the white-room rebuild:
 //!
-//! - `sources`    what a layer can read: screen, window, camera, microphone,
-//!                media, SDI or colour - plus the mock and registry seams;
+//! - `sources`    what a layer can read: screen, window, a game window,
+//!                camera, microphone, media, SDI or colour - plus the mock
+//!                and registry seams;
 //! - `filters`    chroma key, colour correction and fit/fill geometry;
 //! - `scene`      scenes, layers and their persisted collection;
 //! - `compositor` the bottom-to-top layer renderer;
@@ -339,7 +340,7 @@ impl StudioSession {
             let Some(source) = sources.get_mut(&spec.id) else {
                 return Ok(None);
             };
-            let frame = match source.read_frame() {
+            let frame = match source.read_frame_at(pts_ms) {
                 Ok(frame) => {
                     failures.remove(&spec.id);
                     frame
