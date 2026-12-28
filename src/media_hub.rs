@@ -34,7 +34,9 @@ pub type R<T> = Result<T, String>;
 /// Supported audio output formats across radio, podcast, and audiobook exports.
 pub const MEDIA_HUB_OUTPUT_FORMATS: &[&str] = &["source", "mp3", "flac", "wav", "m4a", "m4b", "ogg"];
 
-fn default_data_dir() -> PathBuf {
+/// The folder the media hub keeps its state in when no other folder is
+/// named.
+pub fn default_data_dir() -> PathBuf {
     if let Ok(custom) = std::env::var("DISC_LIBRARY_DATA") {
         if !custom.trim().is_empty() {
             return PathBuf::from(custom);

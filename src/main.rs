@@ -2,6 +2,7 @@
 mod comparison;
 mod output_audit;
 mod accelerator;
+mod animated_gif;
 mod frame_bench;
 mod restore_presets;
 mod upscale_rust;
@@ -11,14 +12,18 @@ mod guided;
 mod audio_io;
 #[allow(dead_code)]
 mod audio_mastering;
+mod auto_reframe;
+mod speech_boost;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
 mod bridge;
 mod capture;
 mod capture_select;
+mod universal_auto_capture;
 mod audio_sub_widgets;
 #[allow(dead_code)] mod capture_widgets;
 mod capture_studio_widgets;
+mod caption_burn_in;
 // The capture engine tree is reached from the product, but several of its
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
@@ -30,10 +35,11 @@ mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
+mod motion_tracking_masks;
 mod loudness_normalizer;
 mod clip_color_match;
 mod command;
-mod content_match;
+pub use disc_library::content_match;
 mod crash_safe_mp4;
 mod container_recording;
 mod conversion_profiles;
@@ -83,6 +89,8 @@ mod detail_reconstruct;
 mod engine_cli;
 mod operation_contract;
 mod streaming_backend;
+mod studio_remote;
+use screen_capture::studio::program_camera;
 mod disc;
 mod bdmv_reader;
 mod disc_identity;
@@ -114,16 +122,22 @@ mod projector_window;
 mod quality;
 mod recipe_history;
 mod restoration;
+mod video_capture_device;
 mod vhs_calibration;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
 mod alpha_channel;
+mod tiff_sequence;
 mod cineon_sequence;
 mod webp;
 mod webp_sequence;
+mod jpeg_sequence;
 mod qoi_sequence;
 mod bmp_sequence;
+mod pcx_sequence;
+mod png_sequence;
+mod tga_sequence;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;
@@ -146,8 +160,9 @@ mod serve_controls;
 mod watch_folder_convert_live;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
+use disc_library::jpeg;
 use disc_library::{simulcast_failover, streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert};
+use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, audio_ducking, audials_autotag, radio_recorder, broadcast_capture, music_video_rip, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert, web_page};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
@@ -162,6 +177,10 @@ fn main() {
     desktop_audio_loopback::hydrate_studio_source_from_dir(&queue::home());
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
+    a = match engine_cli::configure_and_strip_streaming_limits_cli(&a) {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
@@ -184,6 +203,13 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
+    if a.get(1).is_some_and(|s| s == "--studio-remote") {
+        if let Err(error) = bridge::studio_remote(&a[2..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--serve") {
         let cli_port = a.get(2).and_then(|s| s.parse::<u16>().ok());
         if let Some(p) = cli_port {
@@ -244,9 +270,26 @@ fn main() {
             "provider_clsid": disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR,
             "registered_source_clsid": caps.registered_source_clsid,
             "registered_provider_dll": caps.registered_provider_dll,
+            "service_registration": caps.shared_mapping_name == disc_os_ffi::vcam_win::VCAM_SERVICE_MAPPING,
             "shared_mapping_name": caps.shared_mapping_name,
         });
         println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        return;
+    }
+    #[cfg(windows)]
+    if a.get(1).is_some_and(|s| s == "--vcam-register-machine" || s == "--vcam-unregister-machine") {
+        let result = if a[1] == "--vcam-register-machine" {
+            std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+                disc_os_ffi::vcam_com::register_camera_service(&exe.with_file_name("disc_vcam_source.dll"))
+            })
+        } else {
+            disc_os_ffi::vcam_com::unregister_camera_service()
+        };
+        if let Err(e) = result {
+            eprintln!("Camera service registration unavailable. {e}");
+            std::process::exit(1)
+        }
+        println!("Camera provider registration updated.");
         return;
     }
     if a.get(1).is_some_and(|s| s == "--vcam-register") {

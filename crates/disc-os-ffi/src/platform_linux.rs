@@ -263,6 +263,18 @@ pub struct XWindowAttributesInfo {
     pub override_redirect: bool,
 }
 
+/// Cursor image returned by pure-Rust XFIXES `GetCursorImage`.
+#[derive(Clone, Debug)]
+pub struct XCursorImage {
+    pub x: i16,
+    pub y: i16,
+    pub width: u16,
+    pub height: u16,
+    pub xhot: u16,
+    pub yhot: u16,
+    pub pixels: Vec<u32>,
+}
+
 /// Re-exported RandR monitor record for pure-Rust monitor enumeration.
 pub type XMonitorRecord = WireMonitorRecord;
 
@@ -281,6 +293,8 @@ struct X11Connection {
     atoms: HashMap<String, u32>,
     keymap: KeyboardMap,
     randr_opcode: Option<u8>,
+    xfixes_opcode: Option<u8>,
+    composite_opcode: Option<u8>,
     events: VecDeque<[u8; 32]>,
     clipboard_owner: Option<u32>,
     clipboard_text: String,
@@ -405,6 +419,8 @@ impl X11Connection {
             atoms: HashMap::new(),
             keymap: KeyboardMap::default(),
             randr_opcode: None,
+            xfixes_opcode: None,
+            composite_opcode: None,
             events: VecDeque::new(),
             clipboard_owner: None,
             clipboard_text: String::new(),
@@ -423,6 +439,28 @@ impl X11Connection {
         conn.default_gcs = default_gcs;
         conn.load_keyboard_mapping();
         conn.randr_opcode = conn.query_extension("RANDR");
+        if let Some(op) = conn.query_extension("XFIXES") {
+            let mut qv = [0u8; 12];
+            qv[0] = op;
+            qv[1] = 0; // XFixesQueryVersion
+            qv[2..4].copy_from_slice(&3u16.to_le_bytes());
+            qv[4..8].copy_from_slice(&4u32.to_le_bytes());
+            qv[8..12].copy_from_slice(&0u32.to_le_bytes());
+            if conn.round_trip(&qv).is_ok() {
+                conn.xfixes_opcode = Some(op);
+            }
+        }
+        if let Some(op) = conn.query_extension("Composite") {
+            let mut qv = [0u8; 12];
+            qv[0] = op;
+            qv[1] = 0; // CompositeQueryVersion
+            qv[2..4].copy_from_slice(&3u16.to_le_bytes());
+            qv[4..8].copy_from_slice(&0u32.to_le_bytes());
+            qv[8..12].copy_from_slice(&4u32.to_le_bytes());
+            if conn.round_trip(&qv).is_ok() {
+                conn.composite_opcode = Some(op);
+            }
+        }
         let _ = conn.flush();
         Some(conn)
     }
@@ -1734,6 +1772,91 @@ pub fn safe_XRRGetMonitors(d: P, root: H, get_active: bool) -> Vec<XMonitorRecor
         }
     })
     .unwrap_or_default()
+}
+
+/// Read the active X11 cursor bitmap via pure-Rust XFIXES `GetCursorImage` (zero `libXfixes`).
+pub fn safe_XFixesGetCursorImage(d: P) -> Option<XCursorImage> {
+    with_conn(d, |c| {
+        let op = c.xfixes_opcode?;
+        let req = [op, 4, 1, 0]; // XFixesGetCursorImage (minor=4, len=1 word)
+        let (rep, extra) = c.round_trip(&req).ok()?;
+        let x = i16::from_le_bytes([rep[8], rep[9]]);
+        let y = i16::from_le_bytes([rep[10], rep[11]]);
+        let width = u16::from_le_bytes([rep[12], rep[13]]);
+        let height = u16::from_le_bytes([rep[14], rep[15]]);
+        let xhot = u16::from_le_bytes([rep[16], rep[17]]);
+        let yhot = u16::from_le_bytes([rep[18], rep[19]]);
+        let count = usize::from(width).saturating_mul(usize::from(height));
+        if count == 0 || extra.len() < count * 4 {
+            return None;
+        }
+        let mut pixels = Vec::with_capacity(count);
+        for chunk in extra[..count * 4].chunks_exact(4) {
+            pixels.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Some(XCursorImage {
+            x,
+            y,
+            width,
+            height,
+            xhot,
+            yhot,
+            pixels,
+        })
+    })
+    .flatten()
+}
+
+/// Capture an offscreen redirected X11 window pixmap via pure-Rust `Composite`
+/// (`RedirectWindow` + `NameWindowPixmap` + `GetImage` + `FreePixmap`, zero `libXcomposite`).
+pub fn safe_XCompositeCaptureWindowBgra(
+    d: P,
+    window: H,
+    sub_x: i32,
+    sub_y: i32,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    let pixmap = with_conn(d, |c| -> Result<u32, String> {
+        let op = c
+            .composite_opcode
+            .ok_or_else(|| "XComposite extension is not enabled on this X server".to_string())?;
+        let win_u32 = window as u32;
+        // RedirectWindow (minor=1, len=3 words, update=0 Automatic)
+        let mut redir = [0u8; 12];
+        redir[0] = op;
+        redir[1] = 1;
+        redir[2..4].copy_from_slice(&3u16.to_le_bytes());
+        redir[4..8].copy_from_slice(&win_u32.to_le_bytes());
+        redir[8] = 0;
+        let _ = c.send(&redir);
+        c.sync(false);
+        let pix = c.xids.next_id();
+        // NameWindowPixmap (minor=6, len=3 words)
+        let mut name_req = [0u8; 12];
+        name_req[0] = op;
+        name_req[1] = 6;
+        name_req[2..4].copy_from_slice(&3u16.to_le_bytes());
+        name_req[4..8].copy_from_slice(&win_u32.to_le_bytes());
+        name_req[8..12].copy_from_slice(&pix.to_le_bytes());
+        c.send(&name_req)
+            .map_err(|_| "Failed to send CompositeNameWindowPixmap".to_string())?;
+        c.sync(false);
+        Ok(pix)
+    })
+    .ok_or_else(|| "X11 connection unavailable".to_string())??;
+
+    let read = safe_read_drawable_bgra(d, pixmap as H, sub_x, sub_y, width, height);
+    let _ = with_conn(d, |c| {
+        // FreePixmap (core opcode=54, len=2 words)
+        let mut free_req = [0u8; 8];
+        free_req[0] = 54;
+        free_req[2..4].copy_from_slice(&2u16.to_le_bytes());
+        free_req[4..8].copy_from_slice(&pixmap.to_le_bytes());
+        let _ = c.send(&free_req);
+        let _ = c.flush();
+    });
+    read.ok_or_else(|| "XGetImage on XComposite window pixmap returned no pixels".to_string())
 }
 
 /// Run an X11 operation while tracking any X11 protocol error after `XSync`.

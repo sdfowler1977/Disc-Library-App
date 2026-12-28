@@ -1010,13 +1010,18 @@ mod tests {
         assert_eq!(resolve_batch_workers(Some(5), 8), 5);
         assert_eq!(resolve_batch_workers(Some(5), 3), 3);
 
-        // Standard mode default uses bounded multicore baseline (2).
+        // Standard mode default scales proportionally with host CPU cores.
         fs::write(
             data.path.join("studio.json"),
             r#"{"overrides":{"memory_budget.mode":"standard","compute.parallel_encodes":0}}"#,
         )
         .unwrap();
-        assert_eq!(resolve_batch_workers(None, 8), 2);
+        let expected_std = crate::memory_budget::auto_parallel_encodes(
+            crate::memory_budget::ResourceMode::Standard,
+            crate::memory_budget::host_cpu_cores(),
+        )
+        .min(8);
+        assert_eq!(resolve_batch_workers(None, 8), expected_std);
 
         // Runtime setting compute.parallel_encodes overrides the default.
         fs::write(

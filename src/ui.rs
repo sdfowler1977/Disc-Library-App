@@ -139,6 +139,10 @@ struct App {
     cap_dpi_framing: bool,
     /// Capture region mode (`Manual` or `Ai`) in the Capture tab.
     cap_region_mode: crate::capture_select::RegionMode,
+    /// Selected window/display capture method in the Capture tab.
+    cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod,
+    /// Whether mouse cursor capture is enabled in the Capture tab.
+    cap_capture_cursor: bool,
     /// Current display list page index so >= 6 displays paginate cleanly without overlap.
     cap_display_page: usize,
     /// Current capture source list page index for `cap_src:i` pagination.
@@ -169,6 +173,7 @@ struct App {
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
     cs_bitrate_buf: String,
+    cs_web_page_url_buf: String,
     pad_clip_window_buf: String,
     /// Macro Pad key pagination, selected key index for assignment, and
     /// selected command index into `PAD_KEY_COMMANDS`.
@@ -336,6 +341,7 @@ impl App {
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
+        let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
@@ -472,6 +478,8 @@ impl App {
             cap_picker: crate::monitor_picker::PickerState::default(),
             cap_dpi_framing: true,
             cap_region_mode: crate::capture_select::RegionMode::Manual,
+            cap_window_method: disc_os_ffi::capture_devices::WindowCaptureMethod::Auto,
+            cap_capture_cursor: true,
             cap_display_page: 0,
             cap_src_page: 0,
             accelerator_editing: None,
@@ -485,6 +493,7 @@ impl App {
             stream_deck,
             cs_frame_rate_buf,
             cs_bitrate_buf,
+            cs_web_page_url_buf,
             pad_clip_window_buf,
             pad_key_page: 0,
             pad_selected_key: 0,
@@ -604,6 +613,7 @@ impl App {
         a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
+        if let Err(e) = a.mcp.sync_remote(&a.studio_settings) { a.status = e; }
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.refresh_midi_state();
@@ -618,6 +628,9 @@ impl App {
             .find(|(idx, s)| *idx != init_active && s.3 > 0)
             .map(|(idx, _)| idx)
             .unwrap_or_else(|| init_active.min(init_scenes.len().saturating_sub(1)));
+        if let Some((preview_name, ..)) = init_scenes.get(a.pro_preview_scene) {
+            let _ = a.mcp.set_preview_scene(Some(preview_name));
+        }
         Ok(a)
     }
     #[cfg(test)]
@@ -651,7 +664,14 @@ impl App {
             Ok(result) if result["matched"] == true => {
                 let stroke = result["stroke"].as_str().unwrap_or("");
                 let ran = result["actions_run"].as_u64().unwrap_or(0);
-                self.status = format!("Hotkey {stroke} ran {ran} action(s).");
+                self.status = if result["builtin_action"] == "studio_status" {
+                    let state = &result["results"][0];
+                    format!("{} · Recording {} · Stream {} · {}",
+                        state["scene"]["name"].as_str().unwrap_or("Studio"),
+                        if state["capture"]["running"] == true { "on" } else { "off" },
+                        if state["stream"]["running"] == true { "on" } else { "off" },
+                        state["workspace"]["virtual_camera"]["status"].as_str().unwrap_or(""))
+                } else { format!("Hotkey {stroke} ran {ran} action(s).") };
                 true
             }
             Ok(_) => false,
@@ -665,12 +685,21 @@ impl App {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
-        let strokes: Vec<crate::hotkey_macros::KeyStroke> = self
+        let mut strokes: Vec<crate::hotkey_macros::KeyStroke> = self
             .hk_profile
             .bindings
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
+        for action in crate::hotkey_macros::STUDIO_BINDINGS {
+            if let Ok(text) = self.studio_settings.get_text(&format!("hotkeys.{action}")) {
+                if let Ok(stroke) = crate::hotkey_macros::KeyStroke::parse(&text) {
+                    if !strokes.contains(&stroke) {
+                        strokes.push(stroke);
+                    }
+                }
+            }
+        }
         let registered = sync_global_hotkeys(self.win, &strokes, should_grab_global);
         if should_grab_global && !strokes.is_empty() && registered == 0 {
             self.status = "Background hotkeys unavailable. No shortcuts registered.".into();
@@ -1031,12 +1060,19 @@ impl App {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
         let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
+        let workspace_changed = ["scene_collections.active_collection", "scene_collections.active_profile"]
+            .iter().any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
         self.studio_settings = refreshed;
         self.sync_transition_selection();
         if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
+        if workspace_changed {
+            if let Err(e) = self.mcp.studio_reload_scenes() { self.status = e; }
+        }
+        if let Err(e) = self.mcp.sync_remote(&self.studio_settings) { self.status = e; }
+        self.sync_platform_hotkeys();
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
@@ -1329,6 +1365,14 @@ impl App {
 
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        let recording = self.has_active_capture();
+        let streaming = self.mcp.studio_streaming();
+        if recording != self.capture_studio.recording() || streaming != self.capture_studio.streaming() {
+            let (packets, bytes) = self.mcp.replay_stats().unwrap_or_default();
+            self.capture_studio.sync_live_state(recording, streaming, packets, bytes);
+            crate::capture_studio_widgets::sync_tallies(&self.capture_studio, &mut self.stream_deck);
+            change = true;
+        }
         if let Some(mut session) = self.remote_window.take() {
             match session.step() {
                 Ok(None) => {
@@ -4561,6 +4605,299 @@ mod ui_tests {
     }
 
     #[test]
+    fn capture_studio_gui_configures_live_web_page_source() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-studio-gui-web-page");
+        let page = data.path.join("overlay.html");
+        let page2 = data.path.join("scoreboard.html");
+        let page3 = data.path.join("pro-lower-third.html");
+        fs::write(
+            &page,
+            "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page2,
+            "<!DOCTYPE html><html><body style=\"background:#0000ff\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page3,
+            "<!DOCTYPE html><html><body style=\"background:#ff00ff\"></body></html>",
+        )
+        .unwrap();
+        let page_url = page.display().to_string();
+        let page2_url = page2.display().to_string();
+        let page3_url = page3.display().to_string();
+
+        let assert_web_controls = |app: &App, context: &str| {
+            let url_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "capedit:cs_web_page_url")
+                .unwrap_or_else(|| panic!("{context}: missing capedit:cs_web_page_url"));
+            let apply_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "cs_web_page_apply")
+                .unwrap_or_else(|| panic!("{context}: missing cs_web_page_apply"));
+            for hit in [url_hit, apply_hit] {
+                assert!(
+                    hit.w >= 24
+                        && hit.h >= 24
+                        && hit.x >= 0
+                        && hit.y >= 0
+                        && hit.x + hit.w <= 1200
+                        && hit.y + hit.h <= 750,
+                    "{context}: invalid hit geometry for {:?}: ({},{},{}x{})",
+                    hit.action,
+                    hit.x,
+                    hit.y,
+                    hit.w,
+                    hit.h
+                );
+                for other in &app.hits {
+                    if other.action == hit.action {
+                        continue;
+                    }
+                    let overlap = hit.x < other.x + other.w
+                        && other.x < hit.x + hit.w
+                        && hit.y < other.y + other.h
+                        && other.y < hit.y + hit.h;
+                    assert!(
+                        !overlap,
+                        "{context}: hit {:?} overlaps {:?}",
+                        hit.action,
+                        other.action
+                    );
+                }
+            }
+        };
+
+        // Path 1: Normal user opens Capture page (capture_details starts false), clicks
+        // the rendered "Manual setup" (`guided:details`) button to reveal the Capture Studio
+        // details controls, types a URL, and presses Set.
+        let mut app = App::try_new(start(true)).expect("load fresh GUI app");
+        let mut canvas = Canvas::new(1200, 750);
+        assert!(!app.capture_details, "capture_details starts false");
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        let manual_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "guided:details")
+            .expect("Manual setup (guided:details) button must be rendered on initial Capture page");
+        assert!(manual_hit.w >= 24 && manual_hit.h >= 24);
+        app.action("guided:details").unwrap();
+        assert!(app.capture_details, "clicking guided:details must open Capture Studio details");
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode after clicking Manual setup (guided:details)");
+
+        app.action("capedit:cs_web_page_url").unwrap();
+        app.input(&page_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(app.capture_studio.web_page_url(), page_url);
+
+        let (_, _, layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            layers.iter().any(|(_, id, visible)| id == &page_url && *visible),
+            "live Studio scene must carry visible web_page layer for {page_url}: {layers:?}"
+        );
+
+        // Path 2: Return to Standard Auto (`capture_details == false`) via `guided:details`,
+        // cycle Capture Studio sources with `cs_src_next` until Web Page is selected, and verify
+        // the Web Page URL control is directly reachable without enabling Manual setup.
+        app.action("guided:details").unwrap();
+        assert!(!app.capture_details);
+        app.action("cs_src_next").unwrap();
+        assert_ne!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                break;
+            }
+            app.action("cs_src_next").unwrap();
+        }
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode with Web Page source selected directly");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page2_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page2_url);
+
+        // Path 3: Switch to Professional Mode via the top-bar toggle (`capmode:professional`)
+        // and verify the Sources & Layers dock exposes the Web Page URL control with clean
+        // non-overlapping geometry and updates the live scene.
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Professional mode Sources & Layers dock");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page3_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page3_url);
+        let (_, _, pro_layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            pro_layers
+                .iter()
+                .any(|(_, id, visible)| id == &page3_url && *visible),
+            "Professional mode must wire live web_page layer for {page3_url}: {pro_layers:?}"
+        );
+
+        drop(app);
+        let relaunched = App::try_new(start(true)).expect("relaunch GUI with saved web page");
+        assert_eq!(
+            relaunched.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(relaunched.capture_studio.web_page_url(), page3_url);
+        assert_eq!(relaunched.cs_web_page_url_buf, page3_url);
+    }
+
+    #[test]
+    fn operations_tab_gui_wires_web_page_javascript_controls() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-tab-web-page-js");
+        let page = data.path.join("script_overlay.html");
+        std::fs::write(
+            &page,
+            r##"<!DOCTYPE html><html><body style="margin:0;background:#ff0000">
+                <div id="box" style="width:32px;height:32px;background:#ff0000"></div>
+                <script>document.getElementById("box").style.backgroundColor = "#00ff00";</script>
+            </body></html>"##,
+        )
+        .unwrap();
+        let page_url = page.to_str().unwrap().to_owned();
+        let out_ppm = data.path.join("gui_js.ppm");
+
+        let mut app = App::try_new(start(true)).expect("open GUI");
+        app.action("operations_page").unwrap();
+        app.action("op:kind:web_page").unwrap();
+        assert_eq!(app.operation.bool_defaults.get("javascript"), Some(&true));
+        assert_eq!(app.operation.bool_defaults.get("transparent"), Some(&true));
+
+        let visible = app.operation.visible_fields();
+        for expected in [
+            "javascript:bool",
+            "max_js_ops:uint",
+            "js_timeout_ms:uint",
+            "js_time_advance_ms:uint",
+            "max_js_string_bytes:uint",
+            "max_js_iterable_items:uint",
+        ] {
+            assert!(
+                visible.iter().any(|spec| *spec == expected),
+                "web_page operation panel missing GUI field {expected}: {visible:?}"
+            );
+        }
+
+        // Fill fields through real GUI actions and render the script-driven page.
+        app.action("op:action:render").unwrap();
+        app.action("op:field:url").unwrap();
+        app.input(&page_url);
+        app.action("op:field:width").unwrap();
+        app.input("32");
+        app.action("op:field:height").unwrap();
+        app.input("32");
+        app.action("op:field:output").unwrap();
+        app.input(out_ppm.to_str().unwrap());
+
+        let req_json = app.operation.payload().expect("build web_page JSON from GUI");
+        let resp = crate::engine_cli::gui_operation("web_page", &req_json)
+            .expect("GUI-built web_page request renders");
+        assert_eq!(resp["scripts"], 1);
+        assert_eq!(resp["scripts_executed"], 1);
+        let ppm = std::fs::read(&out_ppm).expect("GUI render wrote ppm");
+        let off = 13 + (16 * 32 + 16) * 3;
+        assert_eq!(&ppm[off..off + 3], &[0, 255, 0], "JS-mutated box must be green");
+
+        // Exercise runtime-configurable JS string & iterable limits directly via GUI fields.
+        let repeat_page = data.path.join("repeat_limit.html");
+        std::fs::write(
+            &repeat_page,
+            r##"<!DOCTYPE html><html><head><title>init</title></head><body><script>
+                document.title = "x".repeat(100001).length + "," + Array.from({ length: 100001 }).length;
+            </script></body></html>"##,
+        )
+        .unwrap();
+        let repeat_url = repeat_page.to_str().unwrap().to_owned();
+
+        let mut app_lim = App::try_new(start(true)).expect("open GUI for JS limits");
+        app_lim.action("operations_page").unwrap();
+        app_lim.action("op:kind:web_page").unwrap();
+        app_lim.action("op:action:inspect").unwrap();
+        app_lim.action("op:field:url").unwrap();
+        app_lim.input(&repeat_url);
+        app_lim.action("op:field:max_js_string_bytes").unwrap();
+        app_lim.input("100000");
+        app_lim.action("op:field:max_js_iterable_items").unwrap();
+        app_lim.input("100000");
+        let capped_json = app_lim
+            .operation
+            .payload()
+            .expect("build capped web_page JSON from GUI");
+        let capped_resp = crate::engine_cli::gui_operation("web_page", &capped_json)
+            .expect("GUI-built capped inspect succeeds with scoped error");
+        assert_eq!(capped_resp["title"], "init", "must never silently truncate");
+        assert!(
+            capped_resp["script_errors"].as_array().is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str()
+                        .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
+                })
+            }),
+            "expected scoped max_js_string_bytes RangeError: {capped_resp}"
+        );
+
+        let mut app_ok = App::try_new(start(true)).expect("open GUI for raised JS limits");
+        app_ok.action("operations_page").unwrap();
+        app_ok.action("op:kind:web_page").unwrap();
+        app_ok.action("op:action:inspect").unwrap();
+        app_ok.action("op:field:url").unwrap();
+        app_ok.input(&repeat_url);
+        app_ok.action("op:field:max_js_string_bytes").unwrap();
+        app_ok.input("100001");
+        app_ok.action("op:field:max_js_iterable_items").unwrap();
+        app_ok.input("100001");
+        let raised_json = app_ok
+            .operation
+            .payload()
+            .expect("build raised web_page JSON from GUI");
+        let raised_resp = crate::engine_cli::gui_operation("web_page", &raised_json)
+            .expect("GUI-built raised inspect succeeds");
+        assert_eq!(raised_resp["title"], "100001,100001");
+        assert_eq!(raised_resp["script_errors"], serde_json::json!([]));
+
+        // Persisted web_page.javascript=false overrides the GUI default on reload.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "web_page.javascript=false".into(),
+        ])
+        .unwrap();
+        let mut app2 = App::try_new(start(true)).expect("reopen GUI");
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:web_page").unwrap();
+        assert_eq!(app2.operation.bool_defaults.get("javascript"), Some(&false));
+    }
+
+    #[test]
     fn tray_replay_controller_runs_in_product_event_loop_with_real_capture_and_preserves_instant_clip() {
         use crate::capture_tray_replay::{
             is_compliant_clip_filename, read_clip_file, FeedState, PacketKind, KEEP_MEDIUM_MS,
@@ -5329,6 +5666,142 @@ mod ui_tests {
     }
 
     #[test]
+    fn studio_remote_settings_reject_busy_port_and_keep_the_preview_in_sync() {
+        use std::net::{TcpListener, TcpStream};
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-remote-settings");
+        let scenes = serde_json::json!({"version":1,"active":0,"scenes":[
+            {"name":"Front","width":128,"height":96,"layers":[{"name":"Red","source":{"kind":"color","id":"FF0000"}}]},
+            {"name":"Side","width":128,"height":96,"layers":[{"name":"Blue","source":{"kind":"color","id":"0000FF"}}]}
+        ]});
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capmode:professional").unwrap();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        app.apply_studio_json_setting("studio.remote_port", &port.to_string()).unwrap();
+        app.apply_studio_json_setting("studio.remote_enabled", "true").unwrap();
+        app.apply_studio_json_setting("studio.remote_max_connections", "3").unwrap();
+        let error = app.apply_studio_json_setting("studio.remote_port",
+            &busy.local_addr().unwrap().port().to_string()).unwrap_err();
+        assert!(error.contains("Studio control unavailable"), "{error}");
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_int("studio.remote_port").unwrap(), i64::from(port));
+        assert_eq!(disk.get_int("studio.remote_max_connections").unwrap(), 3);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let mut canvas = Canvas::new(1200, 750);
+        for (name, index) in [("Front", 0), ("Side", 1)] {
+            app.mcp.set_preview_scene(Some(name)).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.pro_preview_scene, index);
+        }
+        for source in ["preview", "scene", "program"] {
+            let action = format!("pro:camera:{source}");
+            assert!(app.hits.iter().any(|hit| hit.action == action));
+            app.action(&action).unwrap();
+            let camera = app.mcp.studio_camera(serde_json::json!({})).unwrap();
+            assert_eq!(camera["source"], source);
+            assert_eq!(camera["enabled"], false);
+            if source == "scene" {
+                assert_eq!(camera["scene"], "Side");
+                app.mcp.set_preview_scene(Some("Front")).unwrap();
+                app.draw(&mut canvas);
+                assert_eq!(app.pro_preview_scene, 0);
+                assert_eq!(app.studio_settings.get_text("output.virtual_camera_scene").unwrap(), "Side");
+            }
+        }
+        app.apply_studio_json_setting("studio.remote_enabled", "false").unwrap();
+    }
+
+    #[test]
+    fn settings_ui_failed_camera_configuration_preserves_previous_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-ui-camera-atomic");
+        let scenes = serde_json::json!({
+            "version": 1,
+            "active": 0,
+            "scenes": [
+                {"name": "Front", "width": 128, "height": 96, "layers": []},
+                {"name": "Side", "width": 128, "height": 96, "layers": []}
+            ]
+        });
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+
+        let mut app = App::try_new(start(true)).expect("load app");
+        app.apply_studio_json_setting("output.virtual_camera_scene", "Front")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .unwrap();
+
+        let prev_status = app.status.clone();
+        let err = app
+            .apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .expect_err("nonexistent pinned scene must fail while camera is enabled");
+        assert!(err.contains("DoesNotExist"), "{err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_scene")
+                .unwrap(),
+            "Front"
+        );
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "scene"
+        );
+        assert!(app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        assert_eq!(app.status, prev_status);
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_scene").unwrap(), "Front");
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "scene");
+        assert!(disk.get_bool("output.virtual_camera_enabled").unwrap());
+
+        // Switching to "program", setting a missing scene name while inactive, then attempting
+        // to switch source back to "scene" must fail and keep "program" in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_source", "program")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .unwrap();
+        let source_err = app
+            .apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .expect_err("switching source to scene with missing target must fail");
+        assert!(source_err.contains("DoesNotExist"), "{source_err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "program"
+        );
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "program");
+
+        // Disabling camera, switching source to scene with missing target, then trying to
+        // enable must fail and leave output.virtual_camera_enabled = false in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "false")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        let enable_err = app
+            .apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .expect_err("enabling camera with missing pinned scene must fail");
+        assert!(enable_err.contains("DoesNotExist"), "{enable_err}");
+        assert!(!app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!disk.get_bool("output.virtual_camera_enabled").unwrap());
+    }
+
+    #[test]
     fn capture_tab_picker_wiring_controls_coordinates_and_six_plus_displays_no_overlap() {
         let _env_lock = crate::overrides::test_env_lock();
         let _data = crate::overrides::TestDataDir::new("capture-picker-gui");
@@ -5405,6 +5878,8 @@ mod ui_tests {
                     "cap_dpi_framing",
                     "cap_region_mode:manual",
                     "cap_region_mode:ai",
+                    "cap_window_method:auto",
+                    "cap_capture_cursor",
                     "cap_assist_toggle",
                     "cap_assist_share_dec",
                     "cap_assist_share_inc",
@@ -5445,6 +5920,59 @@ mod ui_tests {
         assert!(a.cap_crop_line().contains("1280x720"), "{}", a.cap_crop_line());
         a.action("cap_dpi_framing").unwrap();
         assert!(a.cap_dpi_framing);
+
+        // Window capture method segmented buttons and cursor capture switch persist to studio.json.
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
+        let chosen_method = disc_os_ffi::capture_devices::WindowCaptureMethod::available_for_platform()
+            .iter()
+            .copied()
+            .find(|&m| m != disc_os_ffi::capture_devices::WindowCaptureMethod::Auto)
+            .unwrap_or(disc_os_ffi::capture_devices::WindowCaptureMethod::Auto);
+        a.action(&format!("cap_window_method:{}", chosen_method.as_str())).unwrap();
+        assert_eq!(a.cap_window_method, chosen_method);
+        a.action("cap_capture_cursor").unwrap();
+        assert!(!a.cap_capture_cursor);
+        {
+            let reg = crate::capture_select::load_registry().unwrap();
+            let saved = crate::capture_select::load_capture_settings(&reg).unwrap();
+            assert_eq!(saved.window_method, chosen_method);
+            assert!(!saved.capture_cursor);
+        }
+        a.action("cap_window_method:auto").unwrap();
+        a.action("cap_capture_cursor").unwrap();
+        assert_eq!(
+            a.cap_window_method,
+            disc_os_ffi::capture_devices::WindowCaptureMethod::Auto
+        );
+        assert!(a.cap_capture_cursor);
+
+        // Selecting a window-only method while a display source is active must surface
+        // the truthful effective backend + fallback metadata in UI status and readout.
+        let window_only_method = if cfg!(windows) {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::PrintWindow
+        } else {
+            disc_os_ffi::capture_devices::WindowCaptureMethod::X11Composite
+        };
+        let (expected_effective, expected_fallback) = window_only_method.resolve_for_target(false);
+        assert!(expected_fallback.is_some());
+        a.action(&format!("cap_window_method:{}", window_only_method.as_str()))
+            .unwrap();
+        assert!(
+            a.cap_crop_line()
+                .contains(&format!("{} -> {}", window_only_method.label(), expected_effective.label())),
+            "UI crop line must report display fallback backend: {}",
+            a.cap_crop_line()
+        );
+        assert!(
+            a.status.contains(expected_effective.label()),
+            "UI status must report fallback backend for display target: {}",
+            a.status
+        );
+        a.action("cap_window_method:auto").unwrap();
 
         // Live region mode switch and declared assist-toggle / assist-share controls
         // drive PickerState::{assist, max_shrink_percent} via monitor_picker::set_assist
