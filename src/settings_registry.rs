@@ -5113,6 +5113,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"fps":25,"denominator":1}"#,
     ),
     (
+        "nested_sequences",
+        "Nested sequences (sequences, root, placements, fps, denominator, reel sources)",
+        r#"{"fps":25,"denominator":1}"#,
+    ),
+    (
         "video_filters",
         "Picture sharpening (amount, radius, threshold)",
         r#"{"amount":1,"radius":1,"threshold":0}"#,
@@ -6184,6 +6189,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         entries.push(descriptor(
             key, label, ValueType::Int, Unit::Pixels,
             SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    for (key, label, value) in [
+        ("nested_sequences.carry_markers", "Carry the notes of a nested sequence", true),
+        ("nested_sequences.carry_effects", "Carry the curves of a nested sequence", true),
+        ("nested_sequences.mix_audio", "Carry the sound of a nested sequence", true),
+        (
+            "nested_sequences.follow_source_length",
+            "Follow the length of the source sequence",
+            true,
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(value), Rule::Boolean, BOTH_MODES, 2,
         ));
     }
     for (key, label, value, rule) in [
@@ -9599,6 +9619,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "photo_slideshow"
         || key == "interchange_atoms"
         || key == "timeline_edl"
+        || key == "nested_sequences"
+        || key.starts_with("nested_sequences.")
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
