@@ -249,6 +249,57 @@ fn properties(name: &str, props: &mut Value) {
                 "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
             });
         }
+        "adaptive_stream_export" => {
+            props["formats"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["renditions"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "integer", "minimum": 16},
+                        {"type": "object"}
+                    ]}}
+                ]
+            });
+            props["audio_tracks"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 0},
+                    {"type": "array", "items": {"anyOf": [
+                        {"type": "string"},
+                        {"type": "integer", "minimum": 0}
+                    ]}}
+                ]
+            });
+            props["subtitles"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["subtitle_languages"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "array", "items": {"type": "string"}}
+                ]
+            });
+            props["fps"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "integer", "minimum": 1}
+                ]
+            });
+            props["naming"] = json!({
+                "anyOf": [
+                    {"type": "string"},
+                    {"type": "object", "additionalProperties": {"type": "string"}}
+                ]
+            });
+        }
         _ => sound::properties(name, props),
     }
 }
