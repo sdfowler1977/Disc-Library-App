@@ -5834,8 +5834,9 @@ mod tests {
     /// Every field the operations widget declaration publishes is accepted by
     /// the request table, so a GUI or MCP client can never declare a field the
     /// engine then rejects. Declared `*_file` fields travel under their wire
-    /// name, and an operation that declares actions or roles must accept the
-    /// `action` or `role` key.
+    /// name, conversion profile parameters travel under the `overrides` object
+    /// the panel builds, and an operation that declares actions or roles must
+    /// accept the `action` or `role` key.
     #[test]
     fn the_operations_widget_declaration_and_the_request_table_agree() {
         let document: Value = serde_json::from_str(include_str!(
@@ -5867,8 +5868,14 @@ mod tests {
                     "bindings_file" => "bindings",
                     other => other,
                 };
+                let nested = operation == "conversion_profiles"
+                    && fields
+                        .get("overrides")
+                        .and_then(|value| value.get("properties"))
+                        .and_then(Value::as_object)
+                        .is_some_and(|properties| properties.contains_key(wire));
                 assert!(
-                    fields.contains_key(wire),
+                    fields.contains_key(wire) || nested,
                     "{operation} declares {key} but the request table rejects it"
                 );
             }
@@ -7099,6 +7106,14 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             [folder, output, flag, track] if flag == "--soundtrack" =>
                 Ok(json!({"folder":folder, "output":output, "soundtrack":track}).to_string()),
             _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
+        };
+    }
+    if name == "adaptive_stream_export" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [source, output] =>
+                Ok(json!({"source":source, "output":output}).to_string()),
+            _ => Err("Use --adaptive-stream-export SOURCE OUTPUT or a JSON object".into()),
         };
     }
     // The drive, disc and crash recovery operations work on one path, so a
@@ -9707,6 +9722,7 @@ fn run_operation_inner(
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "contact_sheet" => crate::contact_sheet::operation(&x),
+        "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
