@@ -8955,7 +8955,6 @@ impl App {
             if value == "video_stabilizer" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
-                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue =
                     serde_json::from_str(&saved).map_err(|e| e.to_string())?;
                 let built_in = crate::settings_registry::OPERATIONS.iter()
@@ -8965,10 +8964,9 @@ impl App {
                 if let (Some(fields), Some(saved)) = (defaults.as_object_mut(), configured.as_object()) {
                     fields.extend(saved.clone());
                 }
+                // This is an editable per-job default, just like the border
+                // and estimator. Only explicit changes go into the payload.
                 let key = "rolling_shutter";
-                if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
-                    self.operation.configured_bools.insert(key.into());
-                }
                 self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(false));
                 self.operation.field_defaults = defaults;
             }
@@ -10827,6 +10825,17 @@ impl App {
                     0,
                 );
             } else if kind == "bool" {
+                let enabled = self.operation.effective_bool(key);
+                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                    format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                } else {
+                    format!(
+                        "{}: {}{}",
+                        key.replace('_', " "),
+                        enabled,
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                    )
+                };
                 self.btn(
                     c,
                     fx,
@@ -10834,17 +10843,8 @@ impl App {
                     col,
                     35,
                     &format!("op:toggle:{key}"),
-                    &format!(
-                        "{}: {}{}",
-                        key.replace('_', " "),
-                        self.operation.effective_bool(key),
-                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
-                    ),
-                    if self.operation.effective_bool(key) {
-                        2
-                    } else {
-                        0
-                    },
+                    &label,
+                    if enabled { 2 } else { 0 },
                 );
             } else if kind == "choice" {
                 let label = if self.operation.kind == "time_remap" {
@@ -10882,6 +10882,8 @@ impl App {
                         ("photo_slideshow", "motion") => "Motion".into(),
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
+                        ("video_stabilizer", "border") => "Border".into(),
+                        ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -10980,7 +10982,17 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "preview_viewport" {
+                    let choice_label = if self.operation.kind == "video_stabilizer" {
+                        match *choice {
+                            "crop" => "Crop",
+                            "zoom" => "Zoom",
+                            "mirror" => "Mirror",
+                            "phase" => "Phase",
+                            "block" => "Block",
+                            "both" => "Both",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "preview_viewport" {
                         match *choice {
                             "fit" => "Fit",
                             "fill" => "Fill",
@@ -11075,6 +11087,31 @@ impl App {
                         "bitrate_kbps" => format!("AAC kbps (16–4608, default {})", self.operation.field("default_bitrate")),
                         "duration_ms" => "Duration in ms (blank for manual stop)".to_owned(),
                         _ => key.replace('_', " "),
+                    }
+                } else if self.operation.kind == "video_stabilizer" {
+                    let label = match key {
+                        "source" => "Source",
+                        "output" => "Output",
+                        "smoothing_window" => "Smoothing window (frames)",
+                        "strength" => "Strength (0–1)",
+                        "max_shift" => "Maximum shift (px)",
+                        "readout_ms" => "Sensor readout (ms)",
+                        "block_size" => "Block size (px)",
+                        "search_range" => "Search range (px)",
+                        "estimator_scale" => "Estimator downsampling factor",
+                        "workers" => "Workers",
+                        "bitrate_kbps" => "Video bitrate (kbps)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        _ => key,
+                    };
+                    // Keep the filename visible even when a long directory
+                    // fills the editable path control.
+                    let path = std::path::Path::new(self.operation.field(key));
+                    match path.file_name().and_then(|s| s.to_str()) {
+                        Some(name) if matches!(key, "source" | "output") && path.components().count() > 1 => {
+                            format!("{label}   ·   {name}")
+                        }
+                        _ => label.to_owned(),
                     }
                 } else if self.operation.kind == "time_remap" {
                     match key {
@@ -14286,7 +14323,12 @@ mod operation_tests {
             app.input(path.to_str().unwrap());
         }
         app.action("op:choice:border:mirror").unwrap();
+        assert!(app.operation.effective_bool("rolling_shutter"));
+        let initial: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(initial.get("rolling_shutter").is_none());
         app.action("op:toggle:rolling_shutter").unwrap();
+        let edited: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(edited["rolling_shutter"], false);
         app.action("op:choice:estimator:block").unwrap();
         app.draw(&mut canvas);
         let snapshot = |canvas: &mut Canvas, name: &str| {
