@@ -1165,7 +1165,6 @@ impl App {
         let cs_streaming = self.capture_studio.streaming();
         let cs_frame_rate = self.capture_studio.frame_rate();
         let cs_bitrate = self.capture_studio.bitrate_kbps();
-        let cs_last_clip = self.capture_studio.last_clip().cloned();
 
         let cs_mode_full = if cs_mode == crate::capture_studio_widgets::ProductMode::Professional {
             "Professional Mode"
@@ -1326,10 +1325,7 @@ impl App {
         );
         self.btn(c, cs_ix + (tbw + 8) * 3, ty, tbw, 28, "cs_clip", "Save clip", 0);
 
-        let cs_clip_note = match &cs_last_clip {
-            Some(receipt) => format!("last clip {} s ({} pkts)", receipt.requested_seconds, receipt.packet_count),
-            None => "no clip saved".to_string(),
-        };
+        let cs_clip_note = self.capture_studio_clip_note();
         let detail = if self.capture_details {
             format!(
                 "{} · {} fps · {} kbps · {} s replay · {} tracks · {}",
@@ -1803,11 +1799,22 @@ impl App {
         self.cap_field(c, inner_x + 64, clip_y, 58, 24, "capedit:pad_clip_window", &pad_clip_buf, "60");
         self.btn(c, inner_x + 126, clip_y, 24, 24, "pad_clip_more", "+", 0);
         self.btn(c, inner_x + 156, clip_y, 96, 24, "pad_instant_clip", "Instant clip", 1);
-        let pad_clip_note = match self.stream_deck.last_clip() {
-            Some(receipt) => format!("Saved {} s ({} pkts)", receipt.requested_seconds, receipt.packet_count),
-            None => "Replay ring ready".to_owned(),
-        };
+        let pad_clip_note = self.macro_pad_clip_note();
         c.txt(inner_x + 260, clip_y + 5, (inner_x + inner_w - (inner_x + 260)).max(40), &pad_clip_note, 11, false, SOFT);
+    }
+
+    pub(crate) fn capture_studio_clip_note(&self) -> String {
+        match self.capture_studio.last_clip() {
+            Some(receipt) => receipt.studio_summary(),
+            None => "no clip saved".to_owned(),
+        }
+    }
+
+    pub(crate) fn macro_pad_clip_note(&self) -> String {
+        match self.stream_deck.last_clip() {
+            Some(receipt) => receipt.pad_summary(),
+            None => "Replay ring ready".to_owned(),
+        }
     }
 
     fn studio_field(

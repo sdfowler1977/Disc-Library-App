@@ -2512,3 +2512,191 @@ fn live_d3d11va_decodes_real_material_with_hardware_receipt_and_sw_parity() {
     memory_budget::apply_shared_config(previous_budget);
     hw_decode::set_session_accelerator(None);
 }
+
+#[test]
+fn master_merge_preserves_dv_dnxhr_h264_sps_and_saturating_keyframe_interval() {
+    use disc_library::media_pipeline::dv;
+
+    // 1. Master's `media_pipeline::dv` module probes and decodes a real NTSC DV25 frame.
+    let mut dv_frame = vec![0u8; 10 * dv::DV_SEQ_BYTES];
+    dv_frame[0] = 0x1F;
+    dv_frame[1] = 0x07;
+    dv_frame[dv::DV_DIF_SIZE] = 1 << 5;
+    dv_frame[3 * dv::DV_DIF_SIZE] = 2 << 5;
+    assert!(dv::is_iec_dv_frame(&dv_frame));
+    let dv_info = dv::probe_iec_dv(&dv_frame).expect("probe NTSC DV25 frame");
+    assert!(!dv_info.pal);
+    assert_eq!((dv_info.width, dv_info.height), (720, 480));
+    let decoded_dv = dv::decode_dv_frame_video(&dv_frame).expect("decode NTSC DV25 frame");
+    assert_eq!((decoded_dv.width, decoded_dv.height), (720, 480));
+    assert_eq!(decoded_dv.y.len(), 720 * 480);
+
+    // 2. Lane's `media_pipeline::dnxhr_tables` (via DnxhrEncoder) encodes a real YUV420 frame.
+    let (mw, mh) = (128usize, 96usize);
+    let (my, mu, mv) = synthetic_yuv_frame(mw, mh, 0);
+    let mut dnx = DnxhrEncoder::new(mw, mh, DnxhrProfile::Sq).expect("create DNxHR encoder");
+    let dnx_bytes = dnx
+        .encode_yuv420p_8bit(&my, &mu, &mv)
+        .expect("encode DNxHR frame");
+    let dec_dnx = mezzanine::decode_dnxhr_frame(&dnx_bytes).expect("decode DNxHR frame");
+    assert_eq!((dec_dnx.width, dec_dnx.height), (mw as u32, mh as u32));
+
+    // 3. `H264EncoderConfig::new` keeps both `vbr_two_pass == false` and saturating keyframe interval.
+    let cfg_max_fps = H264EncoderConfig::new(160, 120, u32::MAX, 1000);
+    assert!(!cfg_max_fps.vbr_two_pass);
+    assert_eq!(cfg_max_fps.keyframe_interval, u32::MAX);
+
+    // 4. Rational-framerate H.264 stream (24000/1001) round-trips through real encode + MP4 + decode.
+    let dir = temp_test_dir("merge-h264-rational");
+    let mp4_path = dir.join("rational_23976.mp4");
+    let (w, h) = (160usize, 120usize);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let cfg = H264EncoderConfig::new_rational(w, h, 24000, 1001, 800);
+    assert!(!cfg.vbr_two_pass);
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let mut writer =
+        Mp4Writer::create(&mp4_path, w as u32, h as u32, 24, &MediaTags::default(), &[])
+            .expect("create rational mp4");
+    writer.set_video_config(enc.avcc_record());
+    for i in 0..3usize {
+        let (y, u, v) = synthetic_yuv_frame(w, h, i);
+        let (pkt, _) = enc.encode_yuv420p(&topology, &y, &u, &v, i as u64 * 41_708, i == 0);
+        writer
+            .write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+            .expect("write sample");
+    }
+    writer.finish().expect("finish rational mp4");
+
+    let tracks = mp4::read_tracks(&mp4_path).expect("read rational mp4");
+    let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+    let mut decoded_count = 0usize;
+    let mut f = std::fs::File::open(&mp4_path).expect("open rational mp4");
+    video_track::stream_ordered_video_frames_from(&mut f, video, 0, |_, pic| {
+        assert_eq!((pic.width, pic.height), (w, h));
+        decoded_count += 1;
+        Ok(true)
+    })
+    .expect("decode rational H.264 mp4");
+    assert_eq!(decoded_count, 3);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runtime_hardware_decode_config_disables_d3d11va_under_auto_policy_on_real_media() {
+    use disc_library::media_pipeline::hardware_decode::{
+        hardware_decode_config, set_hardware_decode_config, HardwareDecodeConfig,
+    };
+
+    let _guard = POLICY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_cfg = hardware_decode_config();
+    hw_decode::set_session_accelerator(Some("auto"));
+
+    let dir = temp_test_dir("no-hw-decode-auto");
+    let (w, h) = (128usize, 96usize);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+
+    // Encode real H.264 MP4.
+    let h264_mp4 = dir.join("sample_h264.mp4");
+    let mut h264_enc = RealH264Encoder::new(w, h, 24, 900);
+    let mut h264_writer =
+        Mp4Writer::create(&h264_mp4, w as u32, h as u32, 24, &MediaTags::default(), &[])
+            .expect("create h264 mp4");
+    h264_writer.set_video_config(h264_enc.avcc_record());
+    for i in 0..3usize {
+        let (y, u, v) = synthetic_yuv_frame(w, h, i);
+        let (pkt, _) = h264_enc.encode_yuv420p(&topology, &y, &u, &v, i as u64 * 41_667, i == 0);
+        h264_writer
+            .write_video_sample_at(&pkt.avcc_sample, pkt.keyframe, 0)
+            .expect("write h264 sample");
+    }
+    h264_writer.finish().expect("finish h264 mp4");
+
+    // Encode real AV1 MP4.
+    let av1_mp4 = dir.join("sample_av1.mp4");
+    let mut av1_enc = Av1SoftwareEncoder::new(w, h, 8, 0, 2, 1).expect("AV1 8-bit encoder");
+    let av1c = av1_enc.av1c_record().to_vec();
+    let mut av1_writer =
+        Mp4Writer::create(&av1_mp4, w as u32, h as u32, 30, &MediaTags::default(), &[])
+            .expect("create av1 mp4");
+    av1_writer.set_video_codec(*b"av01", *b"av1C", av1c);
+    for i in 0..2usize {
+        let (y, u, v) = synthetic_yuv_frame(w, h, i);
+        let (sample, is_key) = av1_enc.encode_yuv420p_8bit(&y, &u, &v, i == 0).unwrap();
+        av1_writer
+            .write_video_sample_at(&sample, is_key, 0)
+            .expect("write av1 sample");
+    }
+    av1_writer.finish().expect("finish av1 mp4");
+
+    // Global disable (`--no-hw-decode` / `hardware_decode.enabled = false`) with policy = "auto".
+    set_hardware_decode_config(HardwareDecodeConfig {
+        enabled: false,
+        ..HardwareDecodeConfig::default()
+    });
+    assert!(hw_decode::disabled_reason().is_some());
+    assert!(hw_decode::disabled_reason_for("auto").is_some());
+    for (codec, depth) in [
+        (VideoCodec::H264, BitDepth::Eight),
+        (VideoCodec::Hevc, BitDepth::Eight),
+        (VideoCodec::Hevc, BitDepth::Ten),
+        (VideoCodec::Av1, BitDepth::Eight),
+        (VideoCodec::Av1, BitDepth::Ten),
+    ] {
+        let plan = hw_decode::plan(codec, depth);
+        assert_eq!(plan.choice, DecoderChoice::Software, "{codec:?} {depth:?}");
+        assert!(
+            plan.reason.to_ascii_lowercase().contains("disabled"),
+            "unexpected plan reason: {}",
+            plan.reason
+        );
+        assert!(hw_decode::select_adapter_for_policy(codec, depth, "auto").is_none());
+    }
+
+    // Decode both real MP4s under policy = "auto" and confirm pure software execution receipt.
+    for (path, expected_codec, expected_frames) in [
+        (&h264_mp4, "h264", 3u64),
+        (&av1_mp4, "av1", 2u64),
+    ] {
+        let tracks = mp4::read_tracks(path).expect("read tracks");
+        let video = tracks.iter().find(|t| t.is_video()).expect("video track");
+        let mut f = std::fs::File::open(path).expect("open mp4");
+        let mut count = 0u64;
+        let (res, receipt) = hw_decode::capture_execution_receipt(|| {
+            video_track::stream_ordered_video_frames_from(&mut f, video, 0, |_, pic| {
+                assert_eq!((pic.width, pic.height), (w, h));
+                count += 1;
+                Ok(true)
+            })
+        });
+        res.expect("software fallback decode must succeed");
+        assert_eq!(count, expected_frames);
+        let receipt = receipt.expect("decode must record execution receipt");
+        assert_eq!(receipt.codec, expected_codec);
+        assert_eq!(receipt.planned_decoder, "software");
+        assert_eq!(receipt.actual_decoder, "software");
+        assert_eq!(receipt.bytes_read_back, 0);
+        assert_eq!(receipt.host_transfers, 0);
+    }
+
+    // Per-codec AV1 disable (`--no-hw-decode-av1` / `hardware_decode.av1_enabled = false`)
+    // disables AV1 under policy = "auto" without globally disabling H.264 / HEVC.
+    set_hardware_decode_config(HardwareDecodeConfig {
+        enabled: true,
+        av1_enabled: false,
+        ..HardwareDecodeConfig::default()
+    });
+    assert!(hw_decode::disabled_reason().is_none());
+    assert_eq!(
+        hw_decode::plan(VideoCodec::Av1, BitDepth::Eight).choice,
+        DecoderChoice::Software
+    );
+    assert_eq!(
+        hw_decode::plan(VideoCodec::Av1, BitDepth::Ten).choice,
+        DecoderChoice::Software
+    );
+    assert!(hw_decode::select_adapter_for_policy(VideoCodec::Av1, BitDepth::Eight, "auto").is_none());
+
+    set_hardware_decode_config(prev_cfg);
+    hw_decode::set_session_accelerator(None);
+    let _ = std::fs::remove_dir_all(&dir);
+}

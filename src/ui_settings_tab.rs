@@ -221,6 +221,80 @@ impl App {
         items
     }
 
+    fn sync_unified_picture_settings(&mut self) {
+        use crate::settings_registry::{Origin, SettingValue};
+        let extra = crate::overrides::load_extra_settings();
+        let sync_text = |reg: &mut crate::settings_registry::SettingsRegistry,
+                         key: &str,
+                         val: &str,
+                         default: &str| {
+            if val == default {
+                reg.clear_user_override(key);
+            } else {
+                let _ = reg.set_user(key, SettingValue::Text(val.to_owned()));
+            }
+        };
+        sync_text(&mut self.studio_settings, "accelerator", &extra.accelerator, "auto");
+        if extra.accelerator_tile == 256 {
+            self.studio_settings.clear_user_override("accelerator_tile");
+        } else if let Ok(v) = i64::try_from(extra.accelerator_tile) {
+            let _ = self.studio_settings.set_user("accelerator_tile", SettingValue::Int(v));
+        }
+        if extra.accelerator_halo == 16 {
+            self.studio_settings.clear_user_override("accelerator_halo");
+        } else if let Ok(v) = i64::try_from(extra.accelerator_halo) {
+            let _ = self.studio_settings.set_user("accelerator_halo", SettingValue::Int(v));
+        }
+        if (extra.accelerator_budget_ms - 16.667).abs() <= 1e-6 {
+            self.studio_settings.clear_user_override("accelerator_budget_ms");
+        } else {
+            let _ = self.studio_settings.set_user(
+                "accelerator_budget_ms",
+                SettingValue::Float(extra.accelerator_budget_ms),
+            );
+        }
+        sync_text(
+            &mut self.studio_settings,
+            "denoise_grain.mode",
+            &extra.denoise_grain_mode,
+            "off",
+        );
+        self.studio_settings
+            .clear_layer(Origin::CliOrServeSession, "accelerator");
+        if let Some((_, cli_val)) = crate::overrides::get_cli_override("accelerator") {
+            let _ = self
+                .studio_settings
+                .set_session("accelerator", SettingValue::Text(cli_val));
+        }
+    }
+
+    fn persist_and_apply_unified_accelerator_setting(&mut self, key: &str, value: &str) -> R<()> {
+        let adv_key = format!("adv.{key}");
+        crate::overrides::save_accelerator_setting(&adv_key, value)?;
+        if key == "accelerator" {
+            crate::overrides::remove_cli_override("accelerator");
+            self.studio_settings.clear_layer(
+                crate::settings_registry::Origin::CliOrServeSession,
+                "accelerator",
+            );
+        }
+        let persisted = crate::overrides::load_extra_settings();
+        crate::accelerator::configure_from_settings(
+            &persisted.accelerator,
+            persisted.accelerator_tile,
+            persisted.accelerator_halo,
+            persisted.accelerator_budget_ms,
+        )?;
+        for target in [&mut self.edit.extra, &mut self.cfg.extra] {
+            target.accelerator = persisted.accelerator.clone();
+            target.accelerator_tile = persisted.accelerator_tile;
+            target.accelerator_halo = persisted.accelerator_halo;
+            target.accelerator_budget_ms = persisted.accelerator_budget_ms;
+            target.clear_invalid_policy_row(&adv_key);
+        }
+        Ok(())
+    }
+
     fn apply_studio_json_setting(&mut self, key: &str, raw: &str) -> R<()> {
         self.apply_studio_setting_with_inventory(key, raw, None)
     }
@@ -247,6 +321,42 @@ impl App {
             let mut updated = options.clone();
             updated[field] = parsed.to_json();
             return self.save_scene_options(updated);
+        }
+        if matches!(
+            key,
+            "accelerator" | "accelerator_tile" | "accelerator_halo" | "accelerator_budget_ms"
+        ) {
+            let mut probe = self.studio_settings.clone();
+            probe.set_user(key, parsed.clone()).map_err(|e| e.to_string())?;
+            let text_val = match &parsed {
+                crate::settings_registry::SettingValue::Text(s) => s.trim().to_owned(),
+                crate::settings_registry::SettingValue::Int(n) => n.to_string(),
+                crate::settings_registry::SettingValue::Float(f) => f.to_string(),
+                crate::settings_registry::SettingValue::Bool(b) => b.to_string(),
+            };
+            self.persist_and_apply_unified_accelerator_setting(key, &text_val)?;
+            self.studio_settings = probe;
+            self.sync_unified_picture_settings();
+            self.refresh_settings_validation();
+            self.status = format!("Setting updated: {key} = {raw}");
+            return Ok(());
+        }
+        if key == "denoise_grain.mode" {
+            let mut probe = self.studio_settings.clone();
+            probe.set_user(key, parsed.clone()).map_err(|e| e.to_string())?;
+            let mode = parsed
+                .as_text()
+                .ok_or_else(|| "Expected grain mode".to_owned())?;
+            crate::overrides::save_grain_mode(mode)?;
+            for target in [&mut self.edit.extra, &mut self.cfg.extra] {
+                target.denoise_grain_mode = mode.to_owned();
+                target.clear_invalid_policy_row("adv.denoise_grain_mode");
+            }
+            self.studio_settings = probe;
+            self.sync_unified_picture_settings();
+            self.refresh_settings_validation();
+            self.status = format!("Setting updated: {key} = {raw}");
+            return Ok(());
         }
         let changing_encode_device = key == "enc.device";
         if key == crate::settings_registry::MODE_KEY {
@@ -1396,32 +1506,46 @@ impl App {
                             .filter(|(k, _)| k == view.key)
                             .map(|(_, d)| d.clone())
                             .unwrap_or(val_text);
-                        let ehot = self.hit(c, ctrl_x, ry + 3, 250, 26, &format!("cfg:edit:{}", view.key));
+                        let has_presets = view.key == "premiere_ingest.frame_rate";
+                        let box_w = if has_presets { 192 } else { 250 };
+                        let ehot = self.hit(c, ctrl_x, ry + 3, box_w, 26, &format!("cfg:edit:{}", view.key));
                         c.panel(
                             ctrl_x,
                             ry + 3,
-                            250,
+                            box_w,
                             26,
                             4,
                             if editing && self.all { CYAN_DIM } else { PANEL },
                             if editing || ehot { CYAN } else { LINE_HI },
                         );
-                        c.txt(ctrl_x + 8, ry + 9, 234, &shown, 12, false, WHITE);
+                        c.txt(ctrl_x + 8, ry + 9, box_w - 16, &shown, 12, false, WHITE);
                         if editing {
                             self.record_text_caret(
                                 c,
                                 ctrl_x,
                                 ry + 3,
-                                250,
+                                box_w,
                                 26,
                                 ctrl_x + 8,
                                 ry + 9,
-                                234,
+                                box_w - 16,
                                 20,
                                 &shown,
                                 12,
                                 false,
                                 false,
+                            );
+                        }
+                        if has_presets {
+                            self.btn(
+                                c,
+                                ctrl_x + box_w + 6,
+                                ry + 3,
+                                52,
+                                26,
+                                &format!("cfg:cycle:{}", view.key),
+                                "Preset",
+                                0,
                             );
                         }
                     }
@@ -1693,11 +1817,26 @@ impl App {
                 }
                 self.settings_editing = None;
                 self.studio_settings.reset_user_overrides();
+                crate::overrides::remove_cli_override("accelerator");
                 crate::overrides::remove_cli_override("memory_budget_mode");
                 crate::overrides::remove_cli_override("hardware_decode_enabled");
                 crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
                 crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
                 crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
+                self.studio_settings.clear_layer(
+                    crate::settings_registry::Origin::CliOrServeSession,
+                    "accelerator",
+                );
+                let _ = crate::overrides::save_accelerator_options("auto", 256, 16, 16.667);
+                let _ = crate::overrides::save_grain_mode("off");
+                let _ = crate::accelerator::configure_from_settings("auto", 256, 16, 16.667);
+                for target in [&mut self.edit.extra, &mut self.cfg.extra] {
+                    target.accelerator = "auto".into();
+                    target.accelerator_tile = 256;
+                    target.accelerator_halo = 16;
+                    target.accelerator_budget_ms = 16.667;
+                    target.denoise_grain_mode = "off".into();
+                }
                 for cap_key in [
                     crate::capture_select::SOURCE_KEY,
                     crate::capture_select::REGION_KEY,
@@ -1732,13 +1871,23 @@ impl App {
             return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
-            let choices = match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
-                Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
-                _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+            let choices = if setting_key == "premiere_ingest.frame_rate" {
+                crate::premiere_ingest::FRAME_RATE_CHOICES
+            } else {
+                match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
+                    Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
+                    _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+                }
             };
-            let cur = self.editor_value(setting_key).ok().and_then(|v| v.as_text().map(str::to_owned)).unwrap_or_default();
-            let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
-            let next = choices[(pos + 1) % choices.len()];
+            let cur = self
+                .editor_value(setting_key)
+                .ok()
+                .and_then(|v| v.as_text().map(str::to_owned))
+                .unwrap_or_default();
+            let next = match choices.iter().position(|c| *c == cur) {
+                Some(pos) => choices[(pos + 1) % choices.len()],
+                None => choices[0],
+            };
             return Some(self.apply_studio_json_setting(setting_key, next));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:inc:").or_else(|| key.strip_prefix("cfg:dec:")) {
@@ -1927,6 +2076,46 @@ impl App {
                 return Some(self.save_scene_options(updated));
             }
             self.studio_settings.clear_user_override(setting_key);
+            if matches!(
+                setting_key,
+                "accelerator" | "accelerator_tile" | "accelerator_halo" | "accelerator_budget_ms"
+            ) {
+                if setting_key == "accelerator" {
+                    self.studio_settings.clear_layer(
+                        crate::settings_registry::Origin::CliOrServeSession,
+                        "accelerator",
+                    );
+                }
+                let default_val = match self.studio_settings.get(setting_key) {
+                    Ok(crate::settings_registry::SettingValue::Text(s)) => s,
+                    Ok(crate::settings_registry::SettingValue::Int(n)) => n.to_string(),
+                    Ok(crate::settings_registry::SettingValue::Float(f)) => f.to_string(),
+                    Ok(crate::settings_registry::SettingValue::Bool(b)) => b.to_string(),
+                    Err(e) => return Some(Err(e.to_string())),
+                };
+                if let Err(e) =
+                    self.persist_and_apply_unified_accelerator_setting(setting_key, &default_val)
+                {
+                    return Some(Err(e));
+                }
+                self.sync_unified_picture_settings();
+                self.refresh_settings_validation();
+                self.status = format!("Restored {setting_key} to mode preset / default.");
+                return Some(Ok(()));
+            }
+            if setting_key == "denoise_grain.mode" {
+                if let Err(e) = crate::overrides::save_grain_mode("off") {
+                    return Some(Err(e));
+                }
+                for target in [&mut self.edit.extra, &mut self.cfg.extra] {
+                    target.denoise_grain_mode = "off".into();
+                    target.clear_invalid_policy_row("adv.denoise_grain_mode");
+                }
+                self.sync_unified_picture_settings();
+                self.refresh_settings_validation();
+                self.status = format!("Restored {setting_key} to mode preset / default.");
+                return Some(Ok(()));
+            }
             if setting_key == "video.transition_kind" { self.sync_transition_selection(); }
             if crate::capture_select::is_capture_setting_key(setting_key) {
                 self.studio_settings

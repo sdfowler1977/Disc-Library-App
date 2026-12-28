@@ -283,12 +283,25 @@ fn evaluate_policy(policy: &str) -> VideoDecodePolicy {
     }
 }
 
-/// If hardware video decoding is disabled by `policy`, returns the explicit
-/// reason without probing Direct3D 11.
+fn hardware_decode_disabled_reason(codec: Option<VideoCodec>) -> Option<String> {
+    let cfg = crate::media_pipeline::hardware_decode::hardware_decode_config();
+    if !cfg.enabled {
+        return Some("Hardware video decode disabled by runtime configuration".to_owned());
+    }
+    if codec == Some(VideoCodec::Av1) && !cfg.av1_enabled {
+        return Some("Hardware AV1 video decode disabled by runtime configuration".to_owned());
+    }
+    None
+}
+
+/// If hardware video decoding is disabled by `policy` or runtime
+/// `HardwareDecodeConfig` (for example `--no-hw-decode` or
+/// `hardware_decode.enabled = false`), returns the explicit reason without
+/// probing Direct3D 11.
 pub fn disabled_reason_for(policy: &str) -> Option<String> {
     match evaluate_policy(policy) {
         VideoDecodePolicy::Disabled(reason) => Some(reason),
-        VideoDecodePolicy::Enabled { .. } => None,
+        VideoDecodePolicy::Enabled { .. } => hardware_decode_disabled_reason(None),
     }
 }
 
@@ -400,6 +413,9 @@ pub fn select_adapter_for_policy(
         VideoDecodePolicy::Disabled(_) => return None,
         VideoDecodePolicy::Enabled { pinned_gpu_luid } => pinned_gpu_luid,
     };
+    if hardware_decode_disabled_reason(Some(codec)).is_some() {
+        return None;
+    }
     if let Some(luid) = pinned_luid {
         let caps = capabilities_for(Some(&luid));
         return (caps.available && caps.profiles.iter().any(|p| p.carries(codec, bit_depth)))
@@ -461,6 +477,12 @@ pub fn plan_for_policy(codec: VideoCodec, bit_depth: BitDepth, policy: &str) -> 
         }
         VideoDecodePolicy::Enabled { pinned_gpu_luid } => pinned_gpu_luid,
     };
+    if let Some(reason) = hardware_decode_disabled_reason(Some(codec)) {
+        return DecoderPlan {
+            choice: DecoderChoice::Software,
+            reason,
+        };
+    }
 
     if !is_codec_implemented(codec, bit_depth) {
         return DecoderPlan {
@@ -1792,8 +1814,10 @@ mod tests {
             vui_matrix_coefficients: None,
             vui_primaries: None,
             vui_transfer: None,
+            vui_timing_present: false,
             vui_num_units_in_tick: None,
             vui_time_scale: None,
+            vui_fixed_frame_rate: false,
         }
     }
 

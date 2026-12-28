@@ -3283,6 +3283,22 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("cd_rip.") {
+            crate::cd_rip::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
+        if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
+            crate::premiere_ingest::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -3599,6 +3615,26 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("cd_rip.") {
+                if let Err(reason) =
+                    crate::cd_rip::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
+            if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
+                if let Err(reason) =
+                    crate::premiere_ingest::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -3644,6 +3680,27 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("audio_track_splitter.") {
                             if let Err(reason) = crate::audio_track_splitter::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("cd_rip.") {
+                            if let Err(reason) =
+                                crate::cd_rip::validate_default_field(field, value.to_json())
+                            {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
+                            if let Err(reason) = crate::premiere_ingest::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -4016,6 +4073,9 @@ pub fn validate_descriptor_value(
         if height != 0 && !(16..=4320).contains(&height) {
             return Err("restore_presets target_height must be 0 or between 16 and 4320".into());
         }
+    }
+    if let Some(field) = descriptor.key.strip_prefix("premiere_ingest.") {
+        crate::premiere_ingest::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -4419,6 +4479,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "cd_rip",
+        "Audio CD rip into the library (status, drives, inspect, cdtext, rip; source, output_dir, tracks, output_format, name_template, write_tags, write_track_sheet, include_pregap, overwrite, bitrate_kbps, extraction_mode, verify_reads, max_rereads, jitter_correction, overlap_frames, read_offset_samples, abort_on_unrecoverable, block_frames, transfer_frames)",
+        r#"{}"#,
+    ),
+    (
         "radio_recorder",
         "Scheduled Internet radio recorder with Icecast/SHOUTcast ICY song splitting, playback tagging, wishlist auto-capture, parallel multi-station recording, and unattended scheduler",
         r#"{"output_format":"flac","split_songs":true,"write_tags":true,"bitrate_kbps":192}"#,
@@ -4437,6 +4502,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audiobook_hub",
         "Audiobook chapter detection, tagged chapter splitting, and chapter-marked M4B packaging",
         r#"{"output_format":"flac","silence_threshold_db":-45.0,"min_silence_seconds":1.2}"#,
+    ),
+    (
+        "premiere_ingest",
+        "Premiere ingest pre-work (status, analyze, plan, render, split, proxy; input, output, proxy_output, output_dir, frame_rate, codec, rate_control, target_bitrate, max_bitrate, crf, preset, stem_layout, proxy_scale, resource_mode)",
+        r#"{"stem_layout":"track","proxy_scale":"quarter"}"#,
     ),
     (
         "crash_safe_recover",
@@ -5226,6 +5296,297 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The audio CD rip: the container the tracks are written in, the name
+    // they are given and the policy the rip follows when it writes them.
+    entries.push(descriptor(
+        "cd_rip.output_format",
+        "Ripped track container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("flac".into()),
+        Rule::Choice(crate::cd_rip::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.name_template",
+        "Ripped track file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.write_tags",
+        "Ripped tracks carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.write_track_sheet",
+        "A track sheet is written beside the ripped tracks",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.include_pregap",
+        "Ripped tracks include the track pregap",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.overwrite",
+        "Ripped tracks replace an existing file",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.bitrate_kbps",
+        "Ripped lossy track bitrate",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::AudioBitrate,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.extraction_mode",
+        "Audio CD sector extraction mode (burst or secure)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text(crate::cd_rip::secure::DEFAULT_EXTRACTION_MODE.into()),
+        Rule::Choice(crate::cd_rip::EXTRACTION_MODES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.verify_reads",
+        "Matching verification read passes required per block in secure mode",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_VERIFY_READS)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.max_rereads",
+        "Maximum additional rereads per block on mismatch or read error",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_MAX_REREADS)),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.jitter_correction",
+        "Enable overlap-based sample-accurate jitter correction",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(crate::cd_rip::secure::DEFAULT_JITTER_CORRECTION),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.overlap_frames",
+        "Overlapping CD-DA frames read across block boundaries for jitter alignment",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_OVERLAP_FRAMES)),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.read_offset_samples",
+        "Drive read sample offset compensation in stereo samples",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_READ_OFFSET_SAMPLES)),
+        Rule::BoundedInt {
+            min: i64::from(i32::MIN),
+            max: i64::from(i32::MAX),
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.abort_on_unrecoverable",
+        "Fail a track if secure rereads cannot reach consensus on a block",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(crate::cd_rip::secure::DEFAULT_ABORT_ON_UNRECOVERABLE),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.block_frames",
+        "CD-DA frames requested per read block",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_BLOCK_FRAMES)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "cd_rip.transfer_frames",
+        "CD-DA frames transferred per optical drive I/O call",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(i64::from(crate::cd_rip::secure::DEFAULT_TRANSFER_FRAMES)),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    // The Premiere ingest pre-work: the codec and the rate control the
+    // mezzanine is written with, the way the stems are cut, the size of the
+    // edit proxy and the resource mode the run works in.
+    entries.push(descriptor(
+        "premiere_ingest.preset",
+        "Ingest mezzanine preset",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("prores_422_master".into()),
+        Rule::Choice(crate::premiere_ingest::PRESET_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.codec",
+        "Ingest mezzanine codec",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("prores_422".into()),
+        Rule::Choice(crate::premiere_ingest::CODEC_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.rate_control",
+        "Ingest encoder rate control",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("vbr_1pass".into()),
+        Rule::Choice(crate::premiere_ingest::RATE_CONTROL_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.frame_rate",
+        "Ingest picture frame rate",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("24".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.target_bitrate",
+        "Ingest target bitrate in kilobits per second",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8_000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.max_bitrate",
+        "Ingest peak bitrate ceiling in kilobits per second",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12_000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.crf",
+        "Ingest constant rate factor",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(23),
+        Rule::BoundedInt {
+            min: i64::from(crate::premiere_ingest::MIN_CRF),
+            max: i64::from(crate::premiere_ingest::MAX_CRF),
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.stem_layout",
+        "Ingest stem layout",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("track".into()),
+        Rule::Choice(crate::premiere_ingest::STEM_LAYOUT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.proxy_scale",
+        "Ingest edit proxy scale",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("quarter".into()),
+        Rule::Choice(crate::premiere_ingest::PROXY_SCALE_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.resource_mode",
+        "Ingest resource mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("standard".into()),
+        Rule::Choice(crate::premiere_ingest::RESOURCE_MODE_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.workers",
+        "Ingest parallel frame workers (zero auto)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "premiere_ingest.mkv_metadata_limit_bytes",
+        "Matroska metadata read limit in bytes (zero uncapped)",
+        ValueType::Int,
+        Unit::Bytes,
+        SettingValue::Int(crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -6584,6 +6945,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.auto_remux_mp4", "Remux finished recordings to MP4", false),
         ("output.psycho_visual_tuning", "Psychovisual encoder tuning", true),
         ("output.replay_buffer_enabled", "Enable live replay buffer", true),
+        ("output.tray_replay_enabled", "Show system tray replay icon", true),
         ("output.virtual_camera_enabled", "Enable virtual camera feed", false),
         ("audio.noise_suppression_enabled", "Audio noise suppression filter", false),
         ("audio.noise_gate_enabled", "Audio noise gate filter", false),
@@ -6810,6 +7172,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.filename_template", "Recording filename pattern", "%Y-%m-%d_%H-%M-%S"),
         ("output.record_audio_tracks", "Enabled recording audio tracks", "1,2,3,4,5,6"),
         ("output.replay_prefix", "Replay clip filename prefix", "Replay"),
+        ("output.replay_directory", "Replay clip output folder", ""),
+        ("output.replay_name_pattern", "Replay clip name pattern", "{prefix}-{timestamp}"),
         ("audio.monitoring_device", "Audio monitoring output device", "Default"),
         ("audio.desktop_device_1", "Desktop audio input 1", "Default"),
         ("audio.desktop_device_2", "Desktop audio input 2", "Disabled"),

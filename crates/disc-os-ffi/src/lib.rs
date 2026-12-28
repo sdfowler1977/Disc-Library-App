@@ -3,6 +3,7 @@
 
 pub mod accel;
 pub mod capture_devices;
+pub mod cdda;
 pub mod compute;
 pub mod video_decode;
 pub mod drives;
