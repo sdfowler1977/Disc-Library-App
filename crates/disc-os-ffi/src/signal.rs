@@ -14,7 +14,7 @@ pub struct Report {
 
 #[cfg(not(windows))]
 pub fn probe() -> Report {
-    let reason = "CDSP FastRPC requires an installed Windows CDSP driver".to_string();
+    let reason = "CDSP RPC requires an installed Windows CDSP driver".to_string();
     Report {
         request: 2,
         file: Err(reason.clone()),
@@ -29,7 +29,7 @@ pub fn probe() -> Report {
 
 #[cfg(not(windows))]
 pub fn dispatch(_: &[f32], _: usize, _: usize, _: usize) -> Result<Vec<f32>, String> {
-    Err("CDSP FastRPC requires an installed Windows CDSP driver".to_string())
+    Err("CDSP RPC requires an installed Windows CDSP driver".to_string())
 }
 
 #[cfg(windows)]
@@ -56,7 +56,7 @@ mod windows_driver {
     const GLOBAL: u32 = 1;
     const DRIVER_KEY: u32 = 2;
     const KEY_READ: u32 = 0x20019;
-    // Published FastRPC remote.h assigns unsigned-module control request 2.
+    // Published DSP RPC remote.h assigns unsigned-module control request 2.
     // Request 8 is PD dump in current headers; no verified OEM override exists.
     const UNSIGNED_MODULE: u32 = 2;
     const CDSP: i32 = 3;
@@ -506,7 +506,7 @@ mod windows_driver {
             let ptr = GetProcAddress(self.0, name.as_ptr().cast());
             if ptr.is_null() {
                 return Err(format!(
-                    "OEM FastRPC export {} missing",
+                    "OEM DSP RPC export {} missing",
                     name.to_string_lossy()
                 ));
             }
@@ -636,13 +636,13 @@ mod windows_driver {
         if bytes == 0 || bytes > i32::MAX as usize {
             return Err("CDSP buffer size unsupported".into());
         }
-        // SAFETY: symbol ABIs are fixed by FastRPC headers; library outlives Shared.
+        // SAFETY: symbol ABIs are fixed by DSP RPC headers; library outlives Shared.
         let alloc: RpcmemAlloc = unsafe { library.symbol(c"rpcmem_alloc")? };
         let free: RpcmemFree = unsafe { library.symbol(c"rpcmem_free")? };
         let to_fd: RpcmemFd = unsafe { library.symbol(c"rpcmem_to_fd")? };
         let mmap: FastMap = unsafe { library.symbol(c"fastrpc_mmap")? };
         let munmap: FastUnmap = unsafe { library.symbol(c"fastrpc_munmap")? };
-        // System heap and default flags are FastRPC's published constants.
+        // System heap and default flags are DSP RPC's published constants.
         let ptr = unsafe { alloc(25, 1, bytes as i32) };
         if ptr.is_null() {
             return Err("OEM rpcmem allocation failed".into());
@@ -674,7 +674,7 @@ mod windows_driver {
         })
     }
     fn session(library: &Library) -> Result<(), String> {
-        // SAFETY: signatures match the OEM FastRPC C ABI; symbol lifetime is bounded by library.
+        // SAFETY: signatures match the OEM DSP RPC C ABI; symbol lifetime is bounded by library.
         let init: RpcmemInit = unsafe { library.symbol(c"rpcmem_init")? };
         let control: SessionControl = unsafe { library.symbol(c"remote_session_control")? };
         unsafe {
@@ -980,7 +980,7 @@ mod windows_driver {
             .iter()
             .any(|&n| n > i32::MAX as usize)
         {
-            return Err("CDSP convolution buffer exceeds FastRPC ABI".into());
+            return Err("CDSP convolution buffer exceeds DSP RPC ABI".into());
         }
         let _guard = DSP_LOCK
             .lock()
@@ -1006,7 +1006,7 @@ mod windows_driver {
         let _search = SearchPath::install(&package)?;
         let library = Library::open(&package.join("libcdsprpc.dll"))?;
         session(&library)?;
-        // SAFETY: signatures follow the installed FastRPC ABI; library outlives the handle.
+        // SAFETY: signatures follow the installed DSP RPC ABI; library outlives the handle.
         let open: RemoteOpen = unsafe { library.symbol(c"remote_handle64_open")? };
         let invoke: RemoteInvoke = unsafe { library.symbol(c"remote_handle64_invoke")? };
         let close: RemoteClose = unsafe { library.symbol(c"remote_handle64_close")? };
@@ -1342,7 +1342,7 @@ mod windows_driver {
                 return Err(format!("OEM CDSP invocation failed: {code:#x}"));
             }
         }
-        // SAFETY: synchronous FastRPC invocation has completed and output remains allocated.
+        // SAFETY: synchronous DSP RPC invocation has completed and output remains allocated.
         let result = unsafe { std::slice::from_raw_parts(output.ptr.cast::<u16>(), out_count) }
             .iter()
             .map(|&x| crate::compute::half::from_f16(x))
@@ -1373,7 +1373,7 @@ pub fn convolve(
     _: usize,
     _: &[f32],
 ) -> Result<Vec<f32>, String> {
-    Err("CDSP FastRPC requires an installed Windows CDSP driver".into())
+    Err("CDSP RPC requires an installed Windows CDSP driver".into())
 }
 
 #[cfg(windows)]

@@ -258,11 +258,13 @@ fn assert_ffmpeg_decodes_cleanly(path: &Path) {
     );
 }
 
+#[cfg(target_os = "linux")]
 struct XvfbSession {
     child: Child,
     display: String,
 }
 
+#[cfg(target_os = "linux")]
 impl XvfbSession {
     fn start(screen_spec: &str) -> Self {
         let mut child = Command::new("Xvfb")
@@ -294,6 +296,7 @@ impl XvfbSession {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for XvfbSession {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -331,16 +334,57 @@ fn spawn_retrying_etxtbsy(cmd: &mut Command) -> Child {
     unreachable!()
 }
 
+// Exercise real window selection without recording the operator's desktop.
+// Keep the window responsive while the recorder queries and captures it.
+#[cfg(windows)]
+fn capture_window(work: &Work, cmd: &mut Command) -> std::process::Output {
+    use disc_os_ffi::platform_win as win;
+    struct Fixture(isize);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            win::destroy_window(self.0);
+        }
+    }
+    let hwnd = win::create_window(
+        &win::wide("STATIC"), &win::wide("Studio capture fixture"),
+        0x80c0_0001, // WS_POPUP | WS_CAPTION | SS_CENTER
+        32, 32, 640, 360, 0, win::module_handle(),
+    );
+    assert_ne!(hwnd, 0, "create capture fixture");
+    let _window = Fixture(hwnd);
+    win::show_window(hwnd, 4); // SW_SHOWNOACTIVATE
+    std::thread::scope(|scope| {
+        let recording = scope.spawn(move || {
+            work.set_setting("capture.source", &format!("window:{hwnd}"));
+            output_retrying_etxtbsy(cmd)
+        });
+        let mut msg = win::Msg::default();
+        while !recording.is_finished() {
+            while win::peek_window_message(hwnd, &mut msg) {
+                win::translate_message(&msg);
+                win::dispatch_message(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        recording.join().unwrap()
+    })
+}
+
 fn run_cli_screen_capture(work: &Work, out_path: &Path, extra_args: &[&str]) -> String {
     let bin = env!("CARGO_BIN_EXE_disc-library");
+    #[cfg(target_os = "linux")]
     let xvfb = XvfbSession::start("640x360x24");
     let mut cmd = Command::new(bin);
     cmd.env("DISC_LIBRARY_DATA", &work.0);
     cmd.env("CUDA_VISIBLE_DEVICES", "");
+    #[cfg(target_os = "linux")]
     cmd.env("DISPLAY", &xvfb.display);
     cmd.env_remove("XAUTHORITY");
     cmd.args(extra_args);
     cmd.args(["--capture-test", out_path.to_str().unwrap(), "1"]);
+    #[cfg(windows)]
+    let out = capture_window(work, &mut cmd);
+    #[cfg(not(windows))]
     let out = output_retrying_etxtbsy(&mut cmd);
     assert!(
         out.status.success(),
@@ -353,9 +397,21 @@ fn run_cli_screen_capture(work: &Work, out_path: &Path, extra_args: &[&str]) -> 
 
 #[test]
 fn basic_default_records_standard_mp4_and_professional_default_records_crash_safe_hybrid_mp4() {
-    // 1. Basic Mode default -> standard MP4 via CLI screen capture under Xvfb.
+    // The recorder can suffix the title with a timestamp and a collision
+    // counter. Each recording has a fresh directory in this fixture.
+    let live_mp4 = |start: Value, title: &str| {
+        let dir = Path::new(start["output_directory"].as_str().unwrap());
+        let files: Vec<_> = fs::read_dir(dir).unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "mp4")
+                && p.file_stem().unwrap().to_string_lossy().starts_with(title))
+            .collect();
+        assert_eq!(files.len(), 1, "expected one live {title} recording in {dir:?}");
+        files.into_iter().next().unwrap()
+    };
+    // 1. Basic Mode default -> standard MP4 via CLI screen capture.
     let basic_work = Work::new("basic-mp4");
-    assert_eq!(basic_work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(basic_work.get_setting("capture.mode")["value"], "standard");
     assert_eq!(basic_work.get_setting("output.container")["value"], "mp4");
 
     let basic_target = basic_work.file("basic_default_capture.mp4");
@@ -396,8 +452,8 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     server.call("scene_new", json!({"name": "HybridScene", "width": 96, "height": 64}));
     server.call("source_switch", json!({"kind": "media", "id": fixture_media, "scene": "HybridScene"}));
 
-    server.call("capture_start", json!({"name": "hybrid_clean", "scene": "HybridScene"}));
-    let live_path = pro_work.file("captures/hybrid_clean.mp4");
+    let start = server.call("capture_start", json!({"name": "hybrid_clean", "scene": "HybridScene"}));
+    let live_path = live_mp4(start, "hybrid_clean");
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut saw_live_moof = false;
     while Instant::now() < deadline {
@@ -419,6 +475,7 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
 
     let stopped = server.call("capture_stop", json!({}));
     let final_path = PathBuf::from(stopped["output"].as_str().unwrap());
+    assert_eq!(final_path, live_path);
     let final_bytes = fs::read(&final_path).unwrap();
     assert_eq!(&final_bytes[4..8], b"ftyp");
     assert!(
@@ -441,9 +498,8 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
     let mut kill_server = Server::start(&kill_work);
     kill_server.call("scene_new", json!({"name": "KillScene", "width": 96, "height": 64}));
     kill_server.call("source_switch", json!({"kind": "media", "id": kill_media, "scene": "KillScene"}));
-    kill_server.call("capture_start", json!({"name": "hybrid_killed", "scene": "KillScene"}));
-
-    let killed_file = kill_work.file("captures/hybrid_killed.mp4");
+    let start = kill_server.call("capture_start", json!({"name": "hybrid_killed", "scene": "KillScene"}));
+    let killed_file = live_mp4(start, "hybrid_killed");
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut flushed = false;
     while Instant::now() < deadline {
@@ -604,11 +660,11 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
 #[test]
 fn serve_mode_switch_persists_global_product_mode_reversibly() {
     let work = Work::new("serve-mode-switch");
-    assert_eq!(work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(work.get_setting("capture.mode")["value"], "standard");
 
     let server = Server::start(&work);
     let initial = server.call("studio_status", json!({}));
-    assert_eq!(initial["workspace"]["mode"], "basic");
+    assert_eq!(initial["workspace"]["mode"], "standard");
     assert_eq!(initial["workspace"]["container"], "mp4");
 
     // 1. Switch to Professional Mode via `studio_set_mode`.
@@ -631,15 +687,15 @@ fn serve_mode_switch_persists_global_product_mode_reversibly() {
     assert_eq!(work.get_setting("capture.mode")["value"], "professional");
     assert_eq!(work.get_setting("output.container")["value"], "hybrid_mp4");
 
-    // 2. Reversible switch back to Basic Mode via `capture_studio_widgets` set_mode=basic.
+    // 2. Reversible switch back to Standard Mode via `capture_studio_widgets` set_mode=basic (legacy alias).
     server.call(
         "capture_studio_widgets",
         json!({"commands": [{"command": "set_mode", "parameter": "basic"}]}),
     );
     let basic_status = server.call("studio_status", json!({}));
-    assert_eq!(basic_status["workspace"]["mode"], "basic");
+    assert_eq!(basic_status["workspace"]["mode"], "standard");
     assert_eq!(basic_status["workspace"]["container"], "mp4");
-    assert_eq!(work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(work.get_setting("capture.mode")["value"], "standard");
     assert_eq!(work.get_setting("output.container")["value"], "mp4");
 
     // 3. Switch back to Professional Mode via `capture_studio_widgets` set_mode=professional.
@@ -653,13 +709,17 @@ fn serve_mode_switch_persists_global_product_mode_reversibly() {
     );
     assert_eq!(work.get_setting("capture.mode")["value"], "professional");
 
-    // 4. Switch back to Basic Mode via `settings_set`.
-    server.call("settings_set", json!({"key": "capture.mode", "value": "basic"}));
+    // 4. Switch back to Standard Mode via `settings_set`.
+    server.call("settings_set", json!({"key": "capture.mode", "value": "standard"}));
     assert_eq!(
         server.call("studio_status", json!({}))["workspace"]["mode"],
-        "basic"
+        "standard"
     );
-    assert_eq!(work.get_setting("capture.mode")["value"], "basic");
+    assert_eq!(work.get_setting("capture.mode")["value"], "standard");
+    let widgets = server.call("capture_studio_widgets", json!({}));
+    for id in ["widget.disc-library.capture-studio", "widget.disc-library.macro-pad"] {
+        assert_eq!(widgets["state"][id]["mode"], "standard", "{id}");
+    }
 }
 
 fn decode_stereo_pcm_rms(path: &Path) -> (f64, f64) {
@@ -700,19 +760,20 @@ fn solo_gating_mutes_non_soloed_tracks_in_real_recorded_output() {
     work.set_setting("output.container", "mov");
     work.set_setting("output.audio_encoder", "pcm");
 
-    // Track 2 carries a 440 Hz tone on Left channel ONLY; Track 3 carries a 1000 Hz tone on Right channel ONLY.
-    let left_only = work.media_fixture_with_sound("left_track2", 100, 440.0, 0.0);
-    let right_only = work.media_fixture_with_sound("right_track3", 140, 0.0, 1000.0);
+    // Tracks 1 through 3 are the program mix, microphone and desktop.
+    // Track 4 carries a 440 Hz tone on Left channel ONLY; Track 5 carries a 1000 Hz tone on Right channel ONLY.
+    let left_only = work.media_fixture_with_sound("left_track4", 100, 440.0, 0.0);
+    let right_only = work.media_fixture_with_sound("right_track5", 140, 0.0, 1000.0);
 
     let server = Server::start(&work);
     server.call("scene_new", json!({"name": "SoloScene", "width": 96, "height": 64}));
     server.call(
         "source_switch",
-        json!({"kind": "media", "id": left_only, "layer": "Track2Left", "scene": "SoloScene"}),
+        json!({"kind": "media", "id": left_only, "layer": "Track4Left", "scene": "SoloScene"}),
     );
     server.call(
         "source_switch",
-        json!({"kind": "media", "id": right_only, "layer": "Track3Right", "scene": "SoloScene"}),
+        json!({"kind": "media", "id": right_only, "layer": "Track5Right", "scene": "SoloScene"}),
     );
 
     let record_clip = |clip_name: &str| -> PathBuf {
@@ -730,32 +791,32 @@ fn solo_gating_mutes_non_soloed_tracks_in_real_recorded_output() {
         PathBuf::from(stopped["output"].as_str().unwrap())
     };
 
-    // Baseline (no Solo): both Left (Track 2) and Right (Track 3) are present in recorded audio.
+    // Baseline (no Solo): both Left (Track 4) and Right (Track 5) are present in recorded audio.
     let both_path = record_clip("both_unsoloed");
     let (both_l, both_r) = decode_stereo_pcm_rms(&both_path);
     assert!(
         both_l > 0.05 && both_r > 0.05,
-        "unsoloed mix must contain both Track 2 (L={both_l}) and Track 3 (R={both_r})"
+        "unsoloed mix must contain both Track 4 (L={both_l}) and Track 5 (R={both_r})"
     );
 
-    // Solo Track 2: Left channel stays active while Track 3 (Right channel) is gated to silence!
-    let solo_res = server.call("audio_solo", json!({"track": 2, "solo": true}));
+    // Solo Track 4: Left channel stays active while Track 5 (Right channel) is gated to silence!
+    let solo_res = server.call("audio_solo", json!({"track": 4, "solo": true}));
     assert_eq!(solo_res["solo"], true);
-    let solo2_path = record_clip("solo_track2");
-    let (solo2_l, solo2_r) = decode_stereo_pcm_rms(&solo2_path);
+    let solo4_path = record_clip("solo_track4");
+    let (solo4_l, solo4_r) = decode_stereo_pcm_rms(&solo4_path);
     assert!(
-        solo2_l > 0.05 && solo2_r < 0.005,
-        "Solo Track 2 must preserve Track 2 (L={solo2_l}) and gate Track 3 to silence (R={solo2_r})"
+        solo4_l > 0.05 && solo4_r < 0.005,
+        "Solo Track 4 must preserve Track 4 (L={solo4_l}) and gate Track 5 to silence (R={solo4_r})"
     );
 
-    // Switch Solo to Track 3: Right channel is active while Track 2 (Left channel) is gated to silence!
-    server.call("audio_solo", json!({"track": 2, "solo": false}));
-    server.call("audio_solo", json!({"track": 3, "solo": true}));
-    let solo3_path = record_clip("solo_track3");
-    let (solo3_l, solo3_r) = decode_stereo_pcm_rms(&solo3_path);
+    // Switch Solo to Track 5: Right channel is active while Track 4 (Left channel) is gated to silence!
+    server.call("audio_solo", json!({"track": 4, "solo": false}));
+    server.call("audio_solo", json!({"track": 5, "solo": true}));
+    let solo5_path = record_clip("solo_track5");
+    let (solo5_l, solo5_r) = decode_stereo_pcm_rms(&solo5_path);
     assert!(
-        solo3_r > 0.05 && solo3_l < 0.005,
-        "Solo Track 3 must preserve Track 3 (R={solo3_r}) and gate Track 2 to silence (L={solo3_l})"
+        solo5_r > 0.05 && solo5_l < 0.005,
+        "Solo Track 5 must preserve Track 5 (R={solo5_r}) and gate Track 4 to silence (L={solo5_l})"
     );
 }
 
@@ -973,7 +1034,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
             "shipped declaration {name} must not contain regressed mode labels"
         );
     }
-    assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Basic Mode\""));
+    assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Standard Mode\""));
     assert!(disc_library::studio_shell::STUDIO_HEADER_CHROME_SOURCE.contains("\"Professional Mode\""));
 
     // 2. Copy disc-library binary to an isolated temp folder with NO design/ directory beside it
@@ -992,7 +1053,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
     fs::write(data_dir.join("settings"), mcp_settings.join("\n")).unwrap();
 
     let src_bin = PathBuf::from(env!("CARGO_BIN_EXE_disc-library"));
-    let reloc_bin = bin_dir.join("disc-library");
+    let reloc_bin = bin_dir.join(src_bin.file_name().unwrap());
     if fs::hard_link(&src_bin, &reloc_bin).is_err() {
         fs::copy(&src_bin, &reloc_bin).unwrap();
     }
@@ -1013,7 +1074,7 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
         String::from_utf8_lossy(&cli_out.stderr)
     );
     let parsed: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
-    assert_eq!(parsed["value"], "basic");
+    assert_eq!(parsed["value"], "standard");
 
     // 2b. Relocated --serve succeeds and configures distinct Preview + Program scenes.
     let port = TcpListener::bind("127.0.0.1:0")
@@ -1053,17 +1114,19 @@ fn mode_labels_neutral_settings_naming_and_relocated_binary_without_design() {
     );
     drop(srv);
 
-    // 2c. Relocated GUI --snapshot under Xvfb succeeds without design/ on disk,
+    // 2c. Relocated GUI --snapshot succeeds without design/ on disk,
     //     and renders real distinct Preview (Amber) and Program (Blue) monitor pictures.
+    #[cfg(target_os = "linux")]
     let xvfb = XvfbSession::start("1600x1000x24");
     for screen in ["settings", "studio", "capture"] {
         let png = snap_dir.join(format!("{screen}.png"));
         let mut snap_cmd = Command::new(&reloc_bin);
+        #[cfg(target_os = "linux")]
+        snap_cmd.env("DISPLAY", &xvfb.display);
         snap_cmd
             .current_dir(&run_cwd)
             .env("DISC_LIBRARY_DATA", &data_dir)
             .env("CUDA_VISIBLE_DEVICES", "")
-            .env("DISPLAY", &xvfb.display)
             .env_remove("XAUTHORITY")
             .args([
                 "--snapshot",

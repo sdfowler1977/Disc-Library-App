@@ -1,22 +1,51 @@
-//! Native Linux Wayland desktop/window capture via `xdg-desktop-portal`
-//! (`org.freedesktop.portal.ScreenCast`) and PipeWire (`libpipewire-0.3.so.0`).
-//!
-//! Pure-Rust white-room implementation with zero external CLI processes and
-//! zero link-time dependencies:
+//! Native Linux Wayland desktop/window capture and desktop folder opener via
+//! pure-Rust wire protocols with zero external libraries or CLI processes:
 //! - **D-Bus 1.0 Binary Wire Protocol** (`dbus`): speaks directly over the
 //!   session bus Unix domain socket (`DBUS_SESSION_BUS_ADDRESS`) with SASL
 //!   `EXTERNAL` auth, `NEGOTIATE_UNIX_FD`, and `SCM_RIGHTS` file-descriptor
-//!   passing to drive `CreateSession` -> `SelectSources` -> `Start` ->
-//!   `OpenPipeWireRemote`.
-//! - **PipeWire SPA Pod Codec** (`spa`): builds `SPA_PARAM_EnumFormat` pods
-//!   and parses negotiated `SPA_PARAM_Format` pods (`BGRx`, `BGRA`, `RGBx`,
-//!   `RGBA`) to deliver top-down opaque BGRA frames.
-//! - **Dynamic `libpipewire-0.3.so.0` Session** (`WaylandPipeWireSession` on
-//!   Linux): connects using the portal's PipeWire FD, attaches to the granted
-//!   `node_id`, and maintains a thread-safe latest-frame buffer for real-time
-//!   Studio and Basic capture loops.
+//!   passing to drive `org.freedesktop.portal.ScreenCast` (`CreateSession` ->
+//!   `SelectSources` -> `Start` -> `OpenPipeWireRemote`) and
+//!   `org.freedesktop.portal.OpenURI.OpenDirectory` / `FileManager1.ShowFolders`.
+//! - **Wayland 1.0 + `zwlr_screencopy_manager_v1` Wire Codec** (`wl_wire`):
+//!   direct Wayland display socket capture using `wl_shm` + `memfd_create` +
+//!   `SCM_RIGHTS` with zero runtime library dependencies.
+//! - **PipeWire Native Socket Wire Protocol & SPA Pod Codec** (`pw_wire`, `spa`):
+//!   16-byte PipeWire packet framing and SPA Pod builders/parsers (`BGRx`,
+//!   `BGRA`, `RGBx`, `RGBA`) communicating directly over the portal's PipeWire
+//!   socket FD with zero `libpipewire` dependency.
 
 use crate::capture_devices::{CaptureRect, R};
+
+/// Format an absolute filesystem path as a percent-encoded RFC 8089 `file://` URI
+/// for `org.freedesktop.FileManager1.ShowFolders`.
+pub fn file_uri_from_path(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::with_capacity(7 + raw.len());
+    out.push_str("file://");
+    for b in raw.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(*b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+/// `org.freedesktop.portal.ScreenCast` `cursor_mode` bitflag:
+/// `1` = Hidden (cursor omitted), `2` = Embedded (cursor composited in video).
+pub const PORTAL_CURSOR_MODE_HIDDEN: u32 = 1;
+pub const PORTAL_CURSOR_MODE_EMBEDDED: u32 = 2;
+
+/// Map runtime cursor capture boolean to the portal `cursor_mode` u32 value.
+pub fn portal_cursor_mode(capture_cursor: bool) -> u32 {
+    if capture_cursor {
+        PORTAL_CURSOR_MODE_EMBEDDED
+    } else {
+        PORTAL_CURSOR_MODE_HIDDEN
+    }
+}
 
 /// Returns `true` when the active desktop environment advertises Wayland.
 pub fn is_wayland_session() -> bool {
@@ -197,6 +226,22 @@ pub mod dbus {
         signature: &str,
         body: &[u8],
     ) -> Vec<u8> {
+        build_method_call_with_fds(serial, destination, path, interface, member, signature, body, 0)
+    }
+
+    /// Build a complete little-endian D-Bus v1 `METHOD_CALL` frame carrying
+    /// `unix_fds` ancillary file descriptors via `SCM_RIGHTS` (`HDR_UNIX_FDS`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_method_call_with_fds(
+        serial: u32,
+        destination: &str,
+        path: &str,
+        interface: &str,
+        member: &str,
+        signature: &str,
+        body: &[u8],
+        unix_fds: u32,
+    ) -> Vec<u8> {
         let mut w = Writer::new();
         w.byte(b'l'); // Little-endian
         w.byte(MSG_METHOD_CALL);
@@ -231,10 +276,38 @@ pub mod dbus {
                 h.signature("g");
                 h.signature(signature);
             }
+            if unix_fds > 0 {
+                h.align(8);
+                h.byte(HDR_UNIX_FDS);
+                h.signature("u");
+                h.u32_val(unix_fds);
+            }
         });
         w.align(8);
         w.buf.extend_from_slice(body);
         w.buf
+    }
+
+    /// Percent-encode a local filesystem path into a `file://` URI suitable
+    /// for `org.freedesktop.FileManager1.ShowFolders`.
+    pub fn file_uri_from_path(path: &std::path::Path) -> String {
+        let raw = path.to_string_lossy();
+        let mut out = String::with_capacity(raw.len() + 16);
+        out.push_str("file://");
+        for b in raw.as_bytes() {
+            match *b {
+                b'A'..=b'Z'
+                | b'a'..=b'z'
+                | b'0'..=b'9'
+                | b'/'
+                | b'-'
+                | b'_'
+                | b'.'
+                | b'~' => out.push(*b as char),
+                other => out.push_str(&format!("%{other:02X}")),
+            }
+        }
+        out
     }
 
     /// Decoded D-Bus message header + raw body bytes.
@@ -904,18 +977,262 @@ pub mod spa {
 }
 
 // ---------------------------------------------------------------------------
-// Linux Runtime Implementation: Portal D-Bus + Dynamic `libpipewire-0.3.so.0`
+// Pure-Rust Wayland 1.0 + zwlr_screencopy_manager_v1 Binary Wire Codec
+// ---------------------------------------------------------------------------
+
+pub mod wl_wire {
+    use super::spa;
+
+    pub const WL_DISPLAY_ID: u32 = 1;
+    pub const WL_DISPLAY_SYNC: u16 = 0;
+    pub const WL_DISPLAY_GET_REGISTRY: u16 = 1;
+    pub const WL_REGISTRY_BIND: u16 = 0;
+    pub const WL_REGISTRY_GLOBAL_EVT: u16 = 0;
+    pub const WL_CALLBACK_DONE_EVT: u16 = 0;
+    pub const WL_SHM_CREATE_POOL: u16 = 0;
+    pub const WL_SHM_POOL_CREATE_BUFFER: u16 = 0;
+    pub const WL_SHM_POOL_DESTROY: u16 = 1;
+    pub const WL_BUFFER_DESTROY: u16 = 0;
+    pub const ZWLR_SCREENCOPY_CAPTURE_OUTPUT: u16 = 0;
+    pub const ZWLR_FRAME_COPY: u16 = 0;
+    pub const ZWLR_FRAME_DESTROY: u16 = 1;
+    pub const ZWLR_FRAME_BUFFER_EVT: u16 = 0;
+    pub const ZWLR_FRAME_FLAGS_EVT: u16 = 1;
+    pub const ZWLR_FRAME_READY_EVT: u16 = 2;
+    pub const ZWLR_FRAME_FAILED_EVT: u16 = 3;
+
+    pub const WL_SHM_FORMAT_ARGB8888: u32 = 0;
+    pub const WL_SHM_FORMAT_XRGB8888: u32 = 1;
+    pub const WL_SHM_FORMAT_ABGR8888: u32 = 0x3432_4241;
+    pub const WL_SHM_FORMAT_XBGR8888: u32 = 0x3432_4258;
+
+    /// Map a Wayland `wl_shm` pixel format to our SPA video format constant.
+    pub fn wl_shm_format_to_spa(fmt: u32) -> Option<u32> {
+        match fmt {
+            WL_SHM_FORMAT_ARGB8888 => Some(spa::SPA_VIDEO_FORMAT_BGRA),
+            WL_SHM_FORMAT_XRGB8888 => Some(spa::SPA_VIDEO_FORMAT_BGRX),
+            WL_SHM_FORMAT_ABGR8888 => Some(spa::SPA_VIDEO_FORMAT_RGBA),
+            WL_SHM_FORMAT_XBGR8888 => Some(spa::SPA_VIDEO_FORMAT_RGBX),
+            _ => None,
+        }
+    }
+
+    pub fn encode_msg(object_id: u32, opcode: u16, body: &[u8]) -> Vec<u8> {
+        let size = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(size as usize);
+        out.extend_from_slice(&object_id.to_ne_bytes());
+        out.extend_from_slice(&((size << 16) | u32::from(opcode)).to_ne_bytes());
+        out.extend_from_slice(body);
+        out
+    }
+
+    pub fn decode_header(hdr: &[u8; 8]) -> (u32, u16, usize) {
+        let object_id = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let word = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let size = (word >> 16) as usize;
+        let opcode = (word & 0xFFFF) as u16;
+        (object_id, opcode, size)
+    }
+
+    pub fn push_string(buf: &mut Vec<u8>, s: &str) {
+        let len_with_nul = (s.len() + 1) as u32;
+        buf.extend_from_slice(&len_with_nul.to_ne_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+    }
+
+    pub fn read_string(data: &[u8], off: &mut usize) -> Option<String> {
+        let raw_len = u32::from_ne_bytes(data.get(*off..*off + 4)?.try_into().ok()?) as usize;
+        *off += 4;
+        if raw_len == 0 || *off + raw_len > data.len() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&data[*off..*off + raw_len - 1]).into_owned();
+        let padded = (raw_len + 3) & !3;
+        *off = (*off + padded).min(data.len());
+        Some(s)
+    }
+
+    pub fn encode_display_get_registry(registry_id: u32) -> Vec<u8> {
+        encode_msg(WL_DISPLAY_ID, WL_DISPLAY_GET_REGISTRY, &registry_id.to_ne_bytes())
+    }
+
+    pub fn encode_display_sync(callback_id: u32) -> Vec<u8> {
+        encode_msg(WL_DISPLAY_ID, WL_DISPLAY_SYNC, &callback_id.to_ne_bytes())
+    }
+
+    pub fn encode_registry_bind(
+        registry_id: u32,
+        global_name: u32,
+        interface: &str,
+        version: u32,
+        new_id: u32,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&global_name.to_ne_bytes());
+        push_string(&mut body, interface);
+        body.extend_from_slice(&version.to_ne_bytes());
+        body.extend_from_slice(&new_id.to_ne_bytes());
+        encode_msg(registry_id, WL_REGISTRY_BIND, &body)
+    }
+
+    pub fn encode_shm_create_pool(shm_id: u32, pool_id: u32, size_bytes: i32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(8);
+        body.extend_from_slice(&pool_id.to_ne_bytes());
+        body.extend_from_slice(&size_bytes.to_ne_bytes());
+        encode_msg(shm_id, WL_SHM_CREATE_POOL, &body)
+    }
+
+    pub fn encode_shm_pool_create_buffer(
+        pool_id: u32,
+        buffer_id: u32,
+        offset: i32,
+        width: i32,
+        height: i32,
+        stride: i32,
+        format: u32,
+    ) -> Vec<u8> {
+        let mut body = Vec::with_capacity(24);
+        body.extend_from_slice(&buffer_id.to_ne_bytes());
+        body.extend_from_slice(&offset.to_ne_bytes());
+        body.extend_from_slice(&width.to_ne_bytes());
+        body.extend_from_slice(&height.to_ne_bytes());
+        body.extend_from_slice(&stride.to_ne_bytes());
+        body.extend_from_slice(&format.to_ne_bytes());
+        encode_msg(pool_id, WL_SHM_POOL_CREATE_BUFFER, &body)
+    }
+
+    pub fn encode_screencopy_capture_output(
+        manager_id: u32,
+        frame_id: u32,
+        overlay_cursor: i32,
+        output_id: u32,
+    ) -> Vec<u8> {
+        let mut body = Vec::with_capacity(12);
+        body.extend_from_slice(&frame_id.to_ne_bytes());
+        body.extend_from_slice(&overlay_cursor.to_ne_bytes());
+        body.extend_from_slice(&output_id.to_ne_bytes());
+        encode_msg(manager_id, ZWLR_SCREENCOPY_CAPTURE_OUTPUT, &body)
+    }
+
+    pub fn encode_screencopy_frame_copy(frame_id: u32, buffer_id: u32) -> Vec<u8> {
+        encode_msg(frame_id, ZWLR_FRAME_COPY, &buffer_id.to_ne_bytes())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Rust PipeWire Native Socket Wire Protocol (16-byte header + SPA Pod)
+// ---------------------------------------------------------------------------
+
+pub mod pw_wire {
+    pub const PW_ID_CORE: u32 = 0;
+    pub const PW_CORE_METHOD_HELLO: u8 = 1;
+    pub const PW_CORE_METHOD_GET_REGISTRY: u8 = 3;
+    pub const PW_CORE_METHOD_SYNC: u8 = 4;
+    pub const PW_CORE_METHOD_PONG: u8 = 5;
+    pub const PW_CORE_EVENT_PING: u8 = 2;
+    pub const PW_CORE_EVENT_DONE: u8 = 1;
+    pub const PW_CORE_VERSION: i32 = 4;
+
+    const SPA_TYPE_INT: u32 = 4;
+    const SPA_TYPE_STRUCT: u32 = 14;
+
+    /// Encode a single 16-byte SPA Int pod.
+    pub fn spa_int_pod(v: i32) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        out[4..8].copy_from_slice(&SPA_TYPE_INT.to_ne_bytes());
+        out[8..12].copy_from_slice(&v.to_ne_bytes());
+        out
+    }
+
+    /// Wrap one or more pre-padded SPA pods in an 8-byte-aligned `SPA_TYPE_Struct`.
+    pub fn spa_struct_pod(fields: &[&[u8]]) -> Vec<u8> {
+        let body_len: usize = fields.iter().map(|f| f.len()).sum();
+        let mut out = Vec::with_capacity(8 + body_len);
+        out.extend_from_slice(&(body_len as u32).to_ne_bytes());
+        out.extend_from_slice(&SPA_TYPE_STRUCT.to_ne_bytes());
+        for f in fields {
+            out.extend_from_slice(f);
+        }
+        while out.len() % 8 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    /// Encode a PipeWire native wire protocol packet (16-byte header + 8-byte padded SPA pod).
+    pub fn encode_packet(id: u32, opcode: u8, seq: u32, n_fds: u32, payload: &[u8]) -> Vec<u8> {
+        let padded_len = (payload.len() + 7) & !7;
+        let size_and_opcode = (u32::from(opcode) << 24) | ((padded_len as u32) & 0x00FF_FFFF);
+        let mut out = Vec::with_capacity(16 + padded_len);
+        out.extend_from_slice(&id.to_ne_bytes());
+        out.extend_from_slice(&size_and_opcode.to_ne_bytes());
+        out.extend_from_slice(&seq.to_ne_bytes());
+        out.extend_from_slice(&n_fds.to_ne_bytes());
+        out.extend_from_slice(payload);
+        out.resize(16 + padded_len, 0);
+        out
+    }
+
+    /// Decode a 16-byte PipeWire native wire header into `(id, opcode, size, seq, n_fds)`.
+    pub fn decode_header(hdr: &[u8; 16]) -> (u32, u8, usize, u32, u32) {
+        let id = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let word = u32::from_ne_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let opcode = (word >> 24) as u8;
+        let size = (word & 0x00FF_FFFF) as usize;
+        let seq = u32::from_ne_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+        let n_fds = u32::from_ne_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
+        (id, opcode, size, seq, n_fds)
+    }
+
+    pub fn encode_core_hello(seq: u32) -> Vec<u8> {
+        let ver = spa_int_pod(PW_CORE_VERSION);
+        let body = spa_struct_pod(&[&ver]);
+        encode_packet(PW_ID_CORE, PW_CORE_METHOD_HELLO, seq, 0, &body)
+    }
+
+    pub fn encode_core_get_registry(seq: u32, registry_id: i32) -> Vec<u8> {
+        let ver = spa_int_pod(3);
+        let new_id = spa_int_pod(registry_id);
+        let body = spa_struct_pod(&[&ver, &new_id]);
+        encode_packet(PW_ID_CORE, PW_CORE_METHOD_GET_REGISTRY, seq, 0, &body)
+    }
+
+    pub fn encode_core_sync(seq: u32, target_id: i32, sync_seq: i32) -> Vec<u8> {
+        let id_pod = spa_int_pod(target_id);
+        let seq_pod = spa_int_pod(sync_seq);
+        let body = spa_struct_pod(&[&id_pod, &seq_pod]);
+        encode_packet(PW_ID_CORE, PW_CORE_METHOD_SYNC, seq, 0, &body)
+    }
+
+    pub fn encode_core_pong(seq: u32, id: i32, ping_seq: i32) -> Vec<u8> {
+        let id_pod = spa_int_pod(id);
+        let seq_pod = spa_int_pod(ping_seq);
+        let body = spa_struct_pod(&[&id_pod, &seq_pod]);
+        encode_packet(PW_ID_CORE, PW_CORE_METHOD_PONG, seq, 0, &body)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Linux Runtime Implementation: Pure-Rust D-Bus + Wayland Screencopy + PipeWire Wire
 // ---------------------------------------------------------------------------
 
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::dbus::{self, BusSocketAddr, DecodedMessage, VarVal, Writer};
+    use super::pw_wire;
     use super::spa::{self, NegotiatedVideoFormat};
+    use super::wl_wire;
     use super::{CaptureRect, R};
     use std::ffi::{c_char, c_int, c_void, CString};
     use std::os::fd::RawFd;
-    use std::ptr::{null, null_mut};
-    use std::sync::{Arc, Mutex};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+    use std::ptr::null_mut;
     use std::time::{Duration, Instant};
 
     type P = *mut c_void;
@@ -925,8 +1242,13 @@ mod linux_impl {
     const SOL_SOCKET: c_int = 1;
     const SCM_RIGHTS: c_int = 1;
     const PROT_READ: c_int = 1;
+    const PROT_WRITE: c_int = 2;
     const MAP_SHARED: c_int = 1;
     const MAP_FAILED: P = !0usize as P;
+    const O_RDONLY: c_int = 0;
+    const O_CLOEXEC: c_int = 0o2000000;
+    const O_DIRECTORY: c_int = 0o200000;
+    const MFD_CLOEXEC: u32 = 1;
 
     #[repr(C)]
     struct SockAddrUn {
@@ -965,9 +1287,13 @@ mod linux_impl {
         fn socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int;
         fn connect(fd: c_int, addr: *const SockAddrUn, len: u32) -> c_int;
         fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize;
+        fn sendmsg(fd: c_int, msg: *const MsgHdr, flags: c_int) -> isize;
         fn recvmsg(fd: c_int, msg: *mut MsgHdr, flags: c_int) -> isize;
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn geteuid() -> u32;
+        fn memfd_create(name: *const c_char, flags: u32) -> c_int;
+        fn ftruncate(fd: c_int, length: i64) -> c_int;
         fn mmap(
             addr: P,
             len: usize,
@@ -979,34 +1305,149 @@ mod linux_impl {
         fn munmap(addr: P, len: usize) -> c_int;
     }
 
-    #[link(name = "dl")]
-    extern "C" {
-        fn dlopen(name: *const c_char, flags: c_int) -> P;
-        fn dlsym(lib: P, symbol: *const u8) -> P;
-    }
-
-    fn dl_open(name: &str) -> Option<P> {
-        let c = CString::new(name).ok()?;
-        // SAFETY: `c` is NUL-terminated; RTLD_LAZY (1) loads shared object cleanly.
-        let h = unsafe { dlopen(c.as_ptr(), 1) };
-        (!h.is_null()).then_some(h)
-    }
-
-    fn dl_sym(lib: P, name: &str) -> Option<P> {
-        let c = CString::new(name).ok()?;
-        // SAFETY: `lib` came from `dlopen` and `c` is NUL-terminated.
-        let s = unsafe { dlsym(lib, c.as_ptr().cast()) };
-        (!s.is_null()).then_some(s)
-    }
-
     struct OwnedFd(RawFd);
     impl Drop for OwnedFd {
         fn drop(&mut self) {
             if self.0 >= 0 {
-                // SAFETY: `self.0` is an owned Unix/PipeWire file descriptor.
+                // SAFETY: `self.0` is an owned Unix/memfd/PipeWire file descriptor.
                 unsafe { close(self.0) };
             }
         }
+    }
+
+    fn connect_unix_path(path: &str) -> R<OwnedFd> {
+        let raw_fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+        if raw_fd < 0 {
+            return Err("socket(AF_UNIX) failed".into());
+        }
+        let fd = OwnedFd(raw_fd);
+        let b = path.as_bytes();
+        if b.len() >= 107 {
+            return Err(format!("Unix socket path too long: {path}"));
+        }
+        let mut sun = SockAddrUn {
+            sun_family: AF_UNIX as u16,
+            sun_path: [0u8; 108],
+        };
+        sun.sun_path[..b.len()].copy_from_slice(b);
+        let sock_len = (2 + b.len() + 1) as u32;
+        if unsafe { connect(fd.0, &sun, sock_len) } != 0 {
+            return Err(format!("Could not connect to Unix socket {path}"));
+        }
+        Ok(fd)
+    }
+
+    fn send_msg_with_fds(sock: RawFd, bytes: &[u8], fds: &[RawFd]) -> R<()> {
+        if fds.is_empty() {
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let n = unsafe {
+                    send(
+                        sock,
+                        bytes.as_ptr().add(off).cast(),
+                        bytes.len() - off,
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    return Err("Unix socket write failed".into());
+                }
+                off += n as usize;
+            }
+            return Ok(());
+        }
+        let mut iov = IoVec {
+            iov_base: bytes.as_ptr() as P,
+            iov_len: bytes.len(),
+        };
+        let hdr_size = std::mem::size_of::<CMsgHdr>();
+        let data_size = std::mem::size_of_val(fds);
+        let cmsg_len = hdr_size + data_size;
+        let align = std::mem::size_of::<usize>();
+        let total_ctrl = (cmsg_len + align - 1) & !(align - 1);
+        let mut ctrl = vec![0u64; total_ctrl.div_ceil(8).max(4)];
+        let base = ctrl.as_mut_ptr().cast::<u8>();
+        unsafe {
+            let chdr = base as *mut CMsgHdr;
+            (*chdr).cmsg_len = cmsg_len;
+            (*chdr).cmsg_level = SOL_SOCKET;
+            (*chdr).cmsg_type = SCM_RIGHTS;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                base.add(hdr_size),
+                data_size,
+            );
+        }
+        let msg = MsgHdr {
+            msg_name: null_mut(),
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: &mut iov,
+            msg_iovlen: 1,
+            msg_control: base.cast(),
+            msg_controllen: total_ctrl,
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        let n = unsafe { sendmsg(sock, &msg, 0) };
+        if n <= 0 {
+            return Err("Unix socket sendmsg with SCM_RIGHTS failed".into());
+        }
+        let sent = n as usize;
+        if sent < bytes.len() {
+            send_msg_with_fds(sock, &bytes[sent..], &[])?;
+        }
+        Ok(())
+    }
+
+    fn recv_chunk_with_fds(sock: RawFd, rx_buf: &mut Vec<u8>, rx_fds: &mut Vec<RawFd>) -> R<()> {
+        let mut tmp = [0u8; 4096];
+        let mut cbuf = [0u64; 16];
+        let mut iov = IoVec {
+            iov_base: tmp.as_mut_ptr().cast(),
+            iov_len: tmp.len(),
+        };
+        let mut msg = MsgHdr {
+            msg_name: null_mut(),
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: &mut iov,
+            msg_iovlen: 1,
+            msg_control: cbuf.as_mut_ptr().cast(),
+            msg_controllen: std::mem::size_of_val(&cbuf),
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        let n = unsafe { recvmsg(sock, &mut msg, 0) };
+        if n <= 0 {
+            return Err("Unix socket closed".into());
+        }
+        rx_buf.extend_from_slice(&tmp[..n as usize]);
+        let ctrl_len = msg.msg_controllen;
+        let base = cbuf.as_ptr().cast::<u8>();
+        let mut off = 0usize;
+        let hdr_size = std::mem::size_of::<CMsgHdr>();
+        while off + hdr_size <= ctrl_len {
+            let chdr = unsafe { &*(base.add(off) as *const CMsgHdr) };
+            if chdr.cmsg_len < hdr_size || off + chdr.cmsg_len > ctrl_len {
+                break;
+            }
+            if chdr.cmsg_level == SOL_SOCKET && chdr.cmsg_type == SCM_RIGHTS {
+                let data_len = chdr.cmsg_len - hdr_size;
+                let fd_count = data_len / std::mem::size_of::<RawFd>();
+                let fd_ptr = unsafe { base.add(off + hdr_size) as *const RawFd };
+                for i in 0..fd_count {
+                    rx_fds.push(unsafe { *fd_ptr.add(i) });
+                }
+            }
+            let step = (chdr.cmsg_len + std::mem::size_of::<usize>() - 1)
+                & !(std::mem::size_of::<usize>() - 1);
+            if step == 0 {
+                break;
+            }
+            off += step;
+        }
+        Ok(())
     }
 
     struct DbusClient {
@@ -1210,10 +1651,117 @@ mod linux_impl {
             sig: &str,
             body: &[u8],
         ) -> R<(DecodedMessage, Vec<RawFd>)> {
+            self.call_with_fds(dest, path, iface, member, sig, body, &[])
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn call_with_fds(
+            &mut self,
+            dest: &str,
+            path: &str,
+            iface: &str,
+            member: &str,
+            sig: &str,
+            body: &[u8],
+            send_fds: &[RawFd],
+        ) -> R<(DecodedMessage, Vec<RawFd>)> {
             let serial = self.next_serial;
             self.next_serial = self.next_serial.wrapping_add(1).max(1);
-            let frame = dbus::build_method_call(serial, dest, path, iface, member, sig, body);
-            self.send_all(&frame)?;
+            let frame = dbus::build_method_call_with_fds(
+                serial,
+                dest,
+                path,
+                iface,
+                member,
+                sig,
+                body,
+                send_fds.len() as u32,
+            );
+            send_msg_with_fds(self.fd.0, &frame, send_fds)?;
+            for _ in 0..128 {
+                let (msg, fds) = self.read_message()?;
+                if msg.reply_serial == Some(serial) {
+                    if msg.msg_type == dbus::MSG_ERROR {
+                        for fd in fds {
+                            unsafe { close(fd) };
+                        }
+                        return Err(format!(
+                            "D-Bus {iface}.{member} error: {}",
+                            msg.error_name.as_deref().unwrap_or("unknown")
+                        ));
+                    }
+                    return Ok((msg, fds));
+                }
+                for fd in fds {
+                    unsafe { close(fd) };
+                }
+            }
+            Err(format!("D-Bus {iface}.{member} timed out waiting for reply"))
+        }
+
+        fn send_all_with_fd(&self, bytes: &[u8], attach_fd: RawFd) -> R<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            let hdr_size = std::mem::size_of::<CMsgHdr>();
+            let data_len = std::mem::size_of::<RawFd>();
+            let cmsg_len = hdr_size + data_len;
+            let align = std::mem::size_of::<usize>();
+            let space = (cmsg_len + align - 1) & !(align - 1);
+            let mut cbuf = [0u64; 8];
+            debug_assert!(space <= std::mem::size_of_val(&cbuf));
+            let base = cbuf.as_mut_ptr().cast::<u8>();
+            // SAFETY: `cbuf` is 8-byte aligned and larger than `space`.
+            unsafe {
+                *(base as *mut CMsgHdr) = CMsgHdr {
+                    cmsg_len,
+                    cmsg_level: SOL_SOCKET,
+                    cmsg_type: SCM_RIGHTS,
+                };
+                *(base.add(hdr_size) as *mut RawFd) = attach_fd;
+            }
+            let mut iov = IoVec {
+                iov_base: bytes.as_ptr() as P,
+                iov_len: bytes.len(),
+            };
+            let msg = MsgHdr {
+                msg_name: null_mut(),
+                msg_namelen: 0,
+                _pad0: 0,
+                msg_iov: &mut iov,
+                msg_iovlen: 1,
+                msg_control: cbuf.as_mut_ptr().cast(),
+                msg_controllen: space,
+                msg_flags: 0,
+                _pad1: 0,
+            };
+            // SAFETY: `self.fd.0` is an open connected AF_UNIX socket with valid iovec and SCM_RIGHTS control buffer.
+            let n = unsafe { sendmsg(self.fd.0, &msg, 0) };
+            if n <= 0 {
+                return Err("Session D-Bus sendmsg(SCM_RIGHTS) failed".into());
+            }
+            let sent = n as usize;
+            if sent < bytes.len() {
+                self.send_all(&bytes[sent..])?;
+            }
+            Ok(())
+        }
+
+        fn call_with_fd(
+            &mut self,
+            dest: &str,
+            path: &str,
+            iface: &str,
+            member: &str,
+            sig: &str,
+            body: &[u8],
+            attach_fd: RawFd,
+        ) -> R<(DecodedMessage, Vec<RawFd>)> {
+            let serial = self.next_serial;
+            self.next_serial = self.next_serial.wrapping_add(1).max(1);
+            let frame =
+                dbus::build_method_call_with_fds(serial, dest, path, iface, member, sig, body, 1);
+            self.send_all_with_fd(&frame, attach_fd)?;
             for _ in 0..128 {
                 let (msg, fds) = self.read_message()?;
                 if msg.reply_serial == Some(serial) {
@@ -1281,7 +1829,7 @@ mod linux_impl {
         }
     }
 
-    fn request_portal_screencast() -> R<PortalGrant> {
+    fn request_portal_screencast(capture_cursor: bool) -> R<PortalGrant> {
         let mut dbus = DbusClient::connect_session()?;
         let pid = std::process::id();
         // Subscribe to org.freedesktop.portal.Request.Response signals.
@@ -1317,7 +1865,7 @@ mod linux_impl {
             .session_handle
             .ok_or("ScreenCast CreateSession returned no session_handle")?;
 
-        // 2. SelectSources (MONITOR | WINDOW = 3, cursor EMBEDDED = 2)
+        // 2. SelectSources (MONITOR | WINDOW = 3, cursor_mode = Embedded(2) or Hidden(1))
         let ss_tok = format!("disc_ss_{pid}");
         let ss_req_path = dbus::portal_request_path(&dbus.unique_name, &ss_tok);
         let mut ss_body = Writer::new();
@@ -1326,7 +1874,7 @@ mod linux_impl {
             ("handle_token", VarVal::Str(&ss_tok)),
             ("types", VarVal::U32(3)),
             ("multiple", VarVal::Bool(false)),
-            ("cursor_mode", VarVal::U32(2)),
+            ("cursor_mode", VarVal::U32(super::portal_cursor_mode(capture_cursor))),
         ]);
         let _ = dbus.call(PORTAL_DEST, PORTAL_PATH, SC_IFACE, "SelectSources", "oa{sv}", &ss_body.buf)?;
         let _ = dbus.wait_portal_response(&ss_req_path)?;
@@ -1369,441 +1917,564 @@ mod linux_impl {
         })
     }
 
-    // ---- Dynamic `libpipewire-0.3.so.0` C ABI ----
-
-    const PW_DIRECTION_INPUT: u32 = 0;
-    const PW_STREAM_FLAG_AUTOCONNECT: u32 = 1 << 0;
-    const PW_STREAM_FLAG_MAP_BUFFERS: u32 = 1 << 2;
-    const SPA_DATA_MEMPTR: u32 = 1;
-    const SPA_DATA_MEMFD: u32 = 2;
-
-    #[repr(C)]
-    struct SpaHook {
-        link_next: P,
-        link_prev: P,
-        cb_funcs: P,
-        cb_data: P,
-        removed: P,
-        priv_: P,
-    }
-
-    #[repr(C)]
-    struct PwStreamEvents {
-        version: u32,
-        _pad: u32,
-        destroy: P,
-        state_changed: P,
-        control_info: P,
-        io_changed: P,
-        param_changed: Option<unsafe extern "C" fn(data: P, id: u32, param: *const u8)>,
-        add_buffer: P,
-        remove_buffer: P,
-        process: Option<unsafe extern "C" fn(data: P)>,
-        drained: P,
-        command: P,
-        trigger_done: P,
-    }
-
-    #[repr(C)]
-    struct SpaChunk {
-        offset: u32,
-        size: u32,
-        stride: i32,
-        flags: i32,
-    }
-
-    #[repr(C)]
-    struct SpaData {
-        ty: u32,
-        flags: u32,
-        fd: i64,
-        mapoffset: u32,
-        maxsize: u32,
-        data: *mut u8,
-        chunk: *mut SpaChunk,
-    }
-
-    #[repr(C)]
-    struct SpaBuffer {
-        n_metas: u32,
-        n_datas: u32,
-        metas: P,
-        datas: *mut SpaData,
-    }
-
-    #[repr(C)]
-    struct PwBuffer {
-        buffer: *mut SpaBuffer,
-        user_data: P,
-        size: u64,
-        requested: u64,
-    }
-
-    type PwInit = unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char);
-    type PwThreadLoopNew = unsafe extern "C" fn(*const c_char, P) -> P;
-    type PwThreadLoopGetLoop = unsafe extern "C" fn(P) -> P;
-    type PwThreadLoopStart = unsafe extern "C" fn(P) -> c_int;
-    type PwThreadLoopStop = unsafe extern "C" fn(P);
-    type PwThreadLoopLock = unsafe extern "C" fn(P);
-    type PwThreadLoopUnlock = unsafe extern "C" fn(P);
-    type PwThreadLoopDestroy = unsafe extern "C" fn(P);
-    type PwContextNew = unsafe extern "C" fn(P, P, usize) -> P;
-    type PwContextConnectFd = unsafe extern "C" fn(P, c_int, P, usize) -> P;
-    type PwContextDestroy = unsafe extern "C" fn(P);
-    type PwCoreDisconnect = unsafe extern "C" fn(P) -> c_int;
-    type PwStreamNew = unsafe extern "C" fn(P, *const c_char, P) -> P;
-    type PwStreamAddListener =
-        unsafe extern "C" fn(P, *mut SpaHook, *const PwStreamEvents, P);
-    type PwStreamConnect = unsafe extern "C" fn(
-        P,
-        u32,
-        u32,
-        u32,
-        *const *const u8,
-        u32,
-    ) -> c_int;
-    type PwStreamDequeueBuffer = unsafe extern "C" fn(P) -> *mut PwBuffer;
-    type PwStreamQueueBuffer = unsafe extern "C" fn(P, *mut PwBuffer) -> c_int;
-    type PwStreamDisconnect = unsafe extern "C" fn(P) -> c_int;
-    type PwStreamDestroy = unsafe extern "C" fn(P);
-
-    struct PipeWireApi {
-        init: PwInit,
-        loop_new: PwThreadLoopNew,
-        loop_get: PwThreadLoopGetLoop,
-        loop_start: PwThreadLoopStart,
-        loop_stop: PwThreadLoopStop,
-        loop_lock: PwThreadLoopLock,
-        loop_unlock: PwThreadLoopUnlock,
-        loop_destroy: PwThreadLoopDestroy,
-        ctx_new: PwContextNew,
-        ctx_connect_fd: PwContextConnectFd,
-        ctx_destroy: PwContextDestroy,
-        core_disconnect: PwCoreDisconnect,
-        stream_new: PwStreamNew,
-        stream_add_listener: PwStreamAddListener,
-        stream_connect: PwStreamConnect,
-        stream_dequeue: PwStreamDequeueBuffer,
-        stream_queue: PwStreamQueueBuffer,
-        stream_disconnect: PwStreamDisconnect,
-        stream_destroy: PwStreamDestroy,
-    }
-
-    fn load_pipewire() -> R<PipeWireApi> {
-        let lib = dl_open("libpipewire-0.3.so.0")
-            .ok_or("libpipewire-0.3.so.0 is not installed on this Linux host")?;
-        macro_rules! sym {
-            ($name:literal, $ty:ty) => {
-                unsafe {
-                    std::mem::transmute::<P, $ty>(
-                        dl_sym(lib, $name).ok_or(concat!("Missing PipeWire symbol ", $name))?,
-                    )
-                }
-            };
+    /// Open a local directory in the user's Linux desktop file manager directly
+    /// over the pure-Rust session D-Bus binary wire protocol (`OpenURI.OpenDirectory`
+    /// with `SCM_RIGHTS` directory FD, falling back to `FileManager1.ShowFolders`),
+    /// with zero external CLI processes (`xdg-open`).
+    pub fn open_directory_portal(path: &Path) -> R<()> {
+        if !path.is_dir() {
+            return Err(format!("Not a directory: {}", path.display()));
         }
-        Ok(PipeWireApi {
-            init: sym!("pw_init", PwInit),
-            loop_new: sym!("pw_thread_loop_new", PwThreadLoopNew),
-            loop_get: sym!("pw_thread_loop_get_loop", PwThreadLoopGetLoop),
-            loop_start: sym!("pw_thread_loop_start", PwThreadLoopStart),
-            loop_stop: sym!("pw_thread_loop_stop", PwThreadLoopStop),
-            loop_lock: sym!("pw_thread_loop_lock", PwThreadLoopLock),
-            loop_unlock: sym!("pw_thread_loop_unlock", PwThreadLoopUnlock),
-            loop_destroy: sym!("pw_thread_loop_destroy", PwThreadLoopDestroy),
-            ctx_new: sym!("pw_context_new", PwContextNew),
-            ctx_connect_fd: sym!("pw_context_connect_fd", PwContextConnectFd),
-            ctx_destroy: sym!("pw_context_destroy", PwContextDestroy),
-            core_disconnect: sym!("pw_core_disconnect", PwCoreDisconnect),
-            stream_new: sym!("pw_stream_new", PwStreamNew),
-            stream_add_listener: sym!("pw_stream_add_listener", PwStreamAddListener),
-            stream_connect: sym!("pw_stream_connect", PwStreamConnect),
-            stream_dequeue: sym!("pw_stream_dequeue_buffer", PwStreamDequeueBuffer),
-            stream_queue: sym!("pw_stream_queue_buffer", PwStreamQueueBuffer),
-            stream_disconnect: sym!("pw_stream_disconnect", PwStreamDisconnect),
-            stream_destroy: sym!("pw_stream_destroy", PwStreamDestroy),
-        })
-    }
-
-    struct CallbackState {
-        stream: P,
-        dequeue: PwStreamDequeueBuffer,
-        queue: PwStreamQueueBuffer,
-        format: Mutex<Option<NegotiatedVideoFormat>>,
-        latest_frame: Arc<Mutex<Option<(usize, usize, Vec<u8>)>>>,
-    }
-
-    unsafe extern "C" fn on_param_changed(data: P, id: u32, param: *const u8) {
-        if data.is_null() || param.is_null() || id != spa::SPA_PARAM_FORMAT {
-            return;
-        }
-        let state = &*(data as *const CallbackState);
-        // First 4 bytes of spa_pod are body_size; total pod size is 8 + body_size.
-        let body_size = u32::from_le_bytes(*(param as *const [u8; 4])) as usize;
-        if body_size > 16_384 {
-            return;
-        }
-        let pod_slice = std::slice::from_raw_parts(param, 8 + body_size);
-        if let Some(fmt) = spa::parse_video_format_pod(pod_slice) {
-            if let Ok(mut guard) = state.format.lock() {
-                *guard = Some(fmt);
+        let mut dbus = DbusClient::connect_session()?;
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| "Directory path contains an interior NUL byte".to_owned())?;
+        let raw_dir_fd = unsafe { open(c_path.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) };
+        if raw_dir_fd >= 0 {
+            let dir_fd = OwnedFd(raw_dir_fd);
+            let tok = format!("disc_open_{}", std::process::id());
+            let mut body = Writer::new();
+            body.string(""); // parent_window
+            body.u32_val(0); // UNIX FD index 0 in SCM_RIGHTS array
+            body.vardict(&[("handle_token", VarVal::Str(&tok))]);
+            if dbus
+                .call_with_fds(
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.OpenURI",
+                    "OpenDirectory",
+                    "sha{sv}",
+                    &body.buf,
+                    &[dir_fd.0],
+                )
+                .is_ok()
+            {
+                return Ok(());
             }
         }
+
+        // Fallback: standard freedesktop FileManager1 D-Bus interface (`ShowFolders`).
+        let uri = dbus::file_uri_from_path(path);
+        let mut fm_body = Writer::new();
+        fm_body.array(4, |arr| {
+            arr.string(&uri);
+        });
+        fm_body.string(""); // startup_id
+        let _ = dbus.call(
+            "org.freedesktop.FileManager1",
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowFolders",
+            "ass",
+            &fm_body.buf,
+        )?;
+        Ok(())
     }
 
-    unsafe extern "C" fn on_process(data: P) {
-        if data.is_null() {
-            return;
+    pub fn open_folder_via_dbus(path: &Path) -> R<()> {
+        open_directory_portal(path)
+    }
+
+    // ---- Strategy 1: Pure-Rust Wayland `zwlr_screencopy_manager_v1` Client ----
+
+    struct WlrScreencopyClient {
+        fd: OwnedFd,
+        shm_id: u32,
+        output_id: u32,
+        manager_id: u32,
+        next_id: u32,
+        rx_buf: Vec<u8>,
+        rx_fds: Vec<RawFd>,
+        last_bounds: CaptureRect,
+        capture_cursor: bool,
+    }
+
+    impl WlrScreencopyClient {
+        fn open(capture_cursor: bool) -> R<Self> {
+            let display = std::env::var("WAYLAND_DISPLAY")
+                .map_err(|_| "WAYLAND_DISPLAY is unset".to_owned())?;
+            let sock_path = if display.starts_with('/') {
+                display
+            } else {
+                let runtime = std::env::var("XDG_RUNTIME_DIR")
+                    .map_err(|_| "XDG_RUNTIME_DIR is unset".to_owned())?;
+                format!("{runtime}/{display}")
+            };
+            let fd = connect_unix_path(&sock_path)?;
+            let mut client = Self {
+                fd,
+                shm_id: 0,
+                output_id: 0,
+                manager_id: 0,
+                next_id: 2,
+                rx_buf: Vec::new(),
+                rx_fds: Vec::new(),
+                last_bounds: CaptureRect::new(0, 0, 1920, 1080),
+                capture_cursor,
+            };
+            let registry_id = client.alloc_id();
+            let sync_id = client.alloc_id();
+            send_msg_with_fds(
+                client.fd.0,
+                &wl_wire::encode_display_get_registry(registry_id),
+                &[],
+            )?;
+            send_msg_with_fds(client.fd.0, &wl_wire::encode_display_sync(sync_id), &[])?;
+
+            let mut shm_global: Option<(u32, u32)> = None;
+            let mut output_global: Option<(u32, u32)> = None;
+            let mut sc_global: Option<(u32, u32)> = None;
+
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                let (obj, opcode, payload) = client.read_event()?;
+                if obj == registry_id && opcode == wl_wire::WL_REGISTRY_GLOBAL_EVT {
+                    if payload.len() >= 12 {
+                        let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                        let mut off = 4;
+                        if let Some(iface) = wl_wire::read_string(&payload, &mut off) {
+                            if off + 4 <= payload.len() {
+                                let ver =
+                                    u32::from_ne_bytes(payload[off..off + 4].try_into().unwrap());
+                                match iface.as_str() {
+                                    "wl_shm" if shm_global.is_none() => {
+                                        shm_global = Some((name, ver.min(1)));
+                                    }
+                                    "wl_output" if output_global.is_none() => {
+                                        output_global = Some((name, ver.min(3)));
+                                    }
+                                    "zwlr_screencopy_manager_v1" if sc_global.is_none() => {
+                                        sc_global = Some((name, ver.min(3)));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                } else if obj == sync_id && opcode == wl_wire::WL_CALLBACK_DONE_EVT {
+                    break;
+                }
+            }
+
+            let (shm_name, shm_ver) = shm_global
+                .ok_or("Wayland compositor did not advertise wl_shm")?;
+            let (out_name, out_ver) = output_global
+                .ok_or("Wayland compositor did not advertise wl_output")?;
+            let (sc_name, sc_ver) = sc_global
+                .ok_or("Wayland compositor does not advertise zwlr_screencopy_manager_v1")?;
+
+            client.shm_id = client.alloc_id();
+            client.output_id = client.alloc_id();
+            client.manager_id = client.alloc_id();
+            send_msg_with_fds(
+                client.fd.0,
+                &wl_wire::encode_registry_bind(registry_id, shm_name, "wl_shm", shm_ver, client.shm_id),
+                &[],
+            )?;
+            send_msg_with_fds(
+                client.fd.0,
+                &wl_wire::encode_registry_bind(
+                    registry_id,
+                    out_name,
+                    "wl_output",
+                    out_ver,
+                    client.output_id,
+                ),
+                &[],
+            )?;
+            send_msg_with_fds(
+                client.fd.0,
+                &wl_wire::encode_registry_bind(
+                    registry_id,
+                    sc_name,
+                    "zwlr_screencopy_manager_v1",
+                    sc_ver,
+                    client.manager_id,
+                ),
+                &[],
+            )?;
+            Ok(client)
         }
-        let state = &*(data as *const CallbackState);
-        if state.stream.is_null() {
-            return;
+
+        fn alloc_id(&mut self) -> u32 {
+            let id = self.next_id;
+            self.next_id += 1;
+            id
         }
-        let pw_buf = (state.dequeue)(state.stream);
-        if pw_buf.is_null() {
-            return;
+
+        fn read_event(&mut self) -> R<(u32, u16, Vec<u8>)> {
+            while self.rx_buf.len() < 8 {
+                recv_chunk_with_fds(self.fd.0, &mut self.rx_buf, &mut self.rx_fds)?;
+            }
+            let hdr: [u8; 8] = self.rx_buf[..8].try_into().unwrap();
+            let (obj, opcode, size) = wl_wire::decode_header(&hdr);
+            if size < 8 {
+                return Err("Malformed Wayland wire message size".into());
+            }
+            while self.rx_buf.len() < size {
+                recv_chunk_with_fds(self.fd.0, &mut self.rx_buf, &mut self.rx_fds)?;
+            }
+            let full: Vec<u8> = self.rx_buf.drain(..size).collect();
+            for fd in self.rx_fds.drain(..) {
+                unsafe { close(fd) };
+            }
+            Ok((obj, opcode, full[8..].to_vec()))
         }
-        let fmt_opt = state.format.lock().ok().and_then(|g| *g);
-        if let Some(fmt) = fmt_opt {
-            let spa_buf = (*pw_buf).buffer;
-            if !spa_buf.is_null() && (*spa_buf).n_datas > 0 && !(*spa_buf).datas.is_null() {
-                let d0 = &*(*spa_buf).datas;
-                let (offset, size, stride) = if !d0.chunk.is_null() {
-                    let c = &*d0.chunk;
-                    (c.offset as usize, c.size as usize, c.stride.max(0) as usize)
-                } else {
-                    (0, d0.maxsize as usize, fmt.width as usize * 4)
-                };
-                let converted = if !d0.data.is_null() && size > 0 {
-                    let slice = std::slice::from_raw_parts(d0.data.add(offset), size);
-                    spa::convert_pipewire_frame_to_bgra(
-                        fmt.format,
-                        fmt.width as usize,
-                        fmt.height as usize,
-                        stride,
-                        slice,
-                    )
-                } else if (d0.ty == SPA_DATA_MEMFD || d0.ty == SPA_DATA_MEMPTR)
-                    && d0.fd >= 0
-                    && d0.maxsize > 0
-                {
-                    let map_len = d0.mapoffset as usize + d0.maxsize as usize;
-                    let mapped = mmap(null_mut(), map_len, PROT_READ, MAP_SHARED, d0.fd as c_int, 0);
+
+        fn capture_frame(&mut self, rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
+            let frame_id = self.alloc_id();
+            send_msg_with_fds(
+                self.fd.0,
+                &wl_wire::encode_screencopy_capture_output(
+                    self.manager_id,
+                    frame_id,
+                    i32::from(self.capture_cursor),
+                    self.output_id,
+                ),
+                &[],
+            )?;
+
+            let mut buf_spec: Option<(u32, u32, u32, u32)> = None;
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            while Instant::now() < deadline {
+                let (obj, opcode, payload) = self.read_event()?;
+                if obj != frame_id {
+                    continue;
+                }
+                if opcode == wl_wire::ZWLR_FRAME_BUFFER_EVT && payload.len() >= 16 {
+                    let fmt = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                    let w = u32::from_ne_bytes(payload[4..8].try_into().unwrap());
+                    let h = u32::from_ne_bytes(payload[8..12].try_into().unwrap());
+                    let stride = u32::from_ne_bytes(payload[12..16].try_into().unwrap());
+                    if wl_wire::wl_shm_format_to_spa(fmt).is_some() {
+                        buf_spec = Some((fmt, w, h, stride));
+                        break;
+                    }
+                } else if opcode == wl_wire::ZWLR_FRAME_FAILED_EVT {
+                    let _ = send_msg_with_fds(
+                        self.fd.0,
+                        &wl_wire::encode_msg(frame_id, wl_wire::ZWLR_FRAME_DESTROY, &[]),
+                        &[],
+                    );
+                    return Err("Wayland screencopy frame capture failed".into());
+                }
+            }
+            let (fmt, w, h, stride) =
+                buf_spec.ok_or("Wayland screencopy advertised no supported wl_shm pixel format")?;
+            let spa_fmt = wl_wire::wl_shm_format_to_spa(fmt)
+                .ok_or("Unsupported Wayland wl_shm pixel format")?;
+            let total_bytes = (stride as usize)
+                .checked_mul(h as usize)
+                .filter(|&n| n > 0 && n <= 256 * 1024 * 1024)
+                .ok_or("Invalid Wayland screencopy buffer dimensions")?;
+
+            let mname = CString::new("disc-wl-sc").unwrap();
+            let raw_memfd = unsafe { memfd_create(mname.as_ptr(), MFD_CLOEXEC) };
+            if raw_memfd < 0 {
+                return Err("memfd_create failed for Wayland screencopy".into());
+            }
+            let memfd = OwnedFd(raw_memfd);
+            if unsafe { ftruncate(memfd.0, total_bytes as i64) } != 0 {
+                return Err("ftruncate failed for Wayland screencopy buffer".into());
+            }
+            let mapped = unsafe {
+                mmap(
+                    null_mut(),
+                    total_bytes,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    memfd.0,
+                    0,
+                )
+            };
+            if mapped == MAP_FAILED || mapped.is_null() {
+                return Err("mmap failed for Wayland screencopy buffer".into());
+            }
+
+            let pool_id = self.alloc_id();
+            let buffer_id = self.alloc_id();
+            let send_res = (|| -> R<()> {
+                send_msg_with_fds(
+                    self.fd.0,
+                    &wl_wire::encode_shm_create_pool(self.shm_id, pool_id, total_bytes as i32),
+                    &[memfd.0],
+                )?;
+                send_msg_with_fds(
+                    self.fd.0,
+                    &wl_wire::encode_shm_pool_create_buffer(
+                        pool_id,
+                        buffer_id,
+                        0,
+                        w as i32,
+                        h as i32,
+                        stride as i32,
+                        fmt,
+                    ),
+                    &[],
+                )?;
+                send_msg_with_fds(
+                    self.fd.0,
+                    &wl_wire::encode_screencopy_frame_copy(frame_id, buffer_id),
+                    &[],
+                )?;
+                Ok(())
+            })();
+            if let Err(e) = send_res {
+                unsafe { munmap(mapped, total_bytes) };
+                return Err(e);
+            }
+
+            let mut y_invert = false;
+            let mut ready = false;
+            while Instant::now() < deadline {
+                let (obj, opcode, payload) = self.read_event()?;
+                if obj != frame_id {
+                    continue;
+                }
+                match opcode {
+                    wl_wire::ZWLR_FRAME_FLAGS_EVT if payload.len() >= 4 => {
+                        let flags = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                        y_invert = (flags & 1) != 0;
+                    }
+                    wl_wire::ZWLR_FRAME_READY_EVT => {
+                        ready = true;
+                        break;
+                    }
+                    wl_wire::ZWLR_FRAME_FAILED_EVT => break,
+                    _ => {}
+                }
+            }
+
+            let _ = send_msg_with_fds(
+                self.fd.0,
+                &wl_wire::encode_msg(frame_id, wl_wire::ZWLR_FRAME_DESTROY, &[]),
+                &[],
+            );
+            let _ = send_msg_with_fds(
+                self.fd.0,
+                &wl_wire::encode_msg(buffer_id, wl_wire::WL_BUFFER_DESTROY, &[]),
+                &[],
+            );
+            let _ = send_msg_with_fds(
+                self.fd.0,
+                &wl_wire::encode_msg(pool_id, wl_wire::WL_SHM_POOL_DESTROY, &[]),
+                &[],
+            );
+
+            if !ready {
+                unsafe { munmap(mapped, total_bytes) };
+                return Err("Wayland screencopy frame did not become ready".into());
+            }
+
+            let slice = unsafe { std::slice::from_raw_parts(mapped as *const u8, total_bytes) };
+            let mut bgra = spa::convert_pipewire_frame_to_bgra(
+                spa_fmt,
+                w as usize,
+                h as usize,
+                stride as usize,
+                slice,
+            );
+            unsafe { munmap(mapped, total_bytes) };
+            let Some(ref mut pixels) = bgra else {
+                return Err("Failed to convert Wayland screencopy frame to BGRA".into());
+            };
+            if y_invert {
+                let row_bytes = (w as usize) * 4;
+                for y in 0..(h as usize / 2) {
+                    let top = y * row_bytes;
+                    let bot = (h as usize - 1 - y) * row_bytes;
+                    for x in 0..row_bytes {
+                        pixels.swap(top + x, bot + x);
+                    }
+                }
+            }
+            self.last_bounds = CaptureRect::new(0, 0, w, h).even();
+            Ok(spa::crop_bgra_frame(w as usize, h as usize, pixels, rect))
+        }
+    }
+
+    // ---- Strategy 2: Portal ScreenCast + Pure-Rust PipeWire Socket Wire Client ----
+
+    struct PortalPipeWireClient {
+        grant: PortalGrant,
+        pw_fd: OwnedFd,
+        next_seq: u32,
+        rx_buf: Vec<u8>,
+        rx_fds: Vec<RawFd>,
+        format: Option<NegotiatedVideoFormat>,
+        latest_frame: Option<(usize, usize, Vec<u8>)>,
+    }
+
+    impl PortalPipeWireClient {
+        fn open(capture_cursor: bool) -> R<Self> {
+            let grant = request_portal_screencast(capture_cursor)?;
+            let pw_fd = OwnedFd(grant.pw_fd);
+            let mut client = Self {
+                grant,
+                pw_fd,
+                next_seq: 1,
+                rx_buf: Vec::new(),
+                rx_fds: Vec::new(),
+                format: None,
+                latest_frame: None,
+            };
+            // Pure-Rust PipeWire native handshake: Core::Hello + Core::GetRegistry + Core::Sync
+            let hello = pw_wire::encode_core_hello(client.alloc_seq());
+            send_msg_with_fds(client.pw_fd.0, &hello, &[])?;
+            let get_reg = pw_wire::encode_core_get_registry(client.alloc_seq(), 2);
+            send_msg_with_fds(client.pw_fd.0, &get_reg, &[])?;
+            let sync_pkt = pw_wire::encode_core_sync(client.alloc_seq(), 0, 1);
+            send_msg_with_fds(client.pw_fd.0, &sync_pkt, &[])?;
+            Ok(client)
+        }
+
+        fn alloc_seq(&mut self) -> u32 {
+            let s = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1).max(1);
+            s
+        }
+
+        fn pump_once(&mut self) -> R<()> {
+            while self.rx_buf.len() < 16 {
+                recv_chunk_with_fds(self.pw_fd.0, &mut self.rx_buf, &mut self.rx_fds)?;
+            }
+            let hdr: [u8; 16] = self.rx_buf[..16].try_into().unwrap();
+            let (id, opcode, size, _seq, n_fds) = pw_wire::decode_header(&hdr);
+            let total = 16 + size;
+            while self.rx_buf.len() < total {
+                recv_chunk_with_fds(self.pw_fd.0, &mut self.rx_buf, &mut self.rx_fds)?;
+            }
+            let payload: Vec<u8> = self.rx_buf.drain(..total).skip(16).collect();
+            let take_fds = (n_fds as usize).min(self.rx_fds.len());
+            let fds: Vec<RawFd> = self.rx_fds.drain(..take_fds).collect();
+
+            if id == pw_wire::PW_ID_CORE && opcode == pw_wire::PW_CORE_EVENT_PING && payload.len() >= 40 {
+                let ping_id = i32::from_ne_bytes(payload[16..20].try_into().unwrap_or([0; 4]));
+                let ping_seq = i32::from_ne_bytes(payload[32..36].try_into().unwrap_or([0; 4]));
+                let pong = pw_wire::encode_core_pong(self.alloc_seq(), ping_id, ping_seq);
+                let _ = send_msg_with_fds(self.pw_fd.0, &pong, &[]);
+            } else if let Some(fmt) = spa::parse_video_format_pod(&payload) {
+                self.format = Some(fmt);
+            }
+
+            if let (Some(fmt), Some(&mem_fd)) = (self.format, fds.first()) {
+                let stride = (fmt.width as usize).saturating_mul(4);
+                let total_bytes = stride.saturating_mul(fmt.height as usize);
+                if total_bytes > 0 && total_bytes <= 256 * 1024 * 1024 {
+                    let mapped = unsafe {
+                        mmap(null_mut(), total_bytes, PROT_READ, MAP_SHARED, mem_fd, 0)
+                    };
                     if mapped != MAP_FAILED && !mapped.is_null() {
-                        let start = d0.mapoffset as usize + offset;
-                        let avail = map_len.saturating_sub(start).min(size);
-                        let slice = std::slice::from_raw_parts(
-                            (mapped as *const u8).add(start),
-                            avail,
-                        );
-                        let out = spa::convert_pipewire_frame_to_bgra(
+                        let slice =
+                            unsafe { std::slice::from_raw_parts(mapped as *const u8, total_bytes) };
+                        if let Some(bgra) = spa::convert_pipewire_frame_to_bgra(
                             fmt.format,
                             fmt.width as usize,
                             fmt.height as usize,
                             stride,
                             slice,
-                        );
-                        munmap(mapped, map_len);
-                        out
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(bgra) = converted {
-                    if let Ok(mut slot) = state.latest_frame.lock() {
-                        *slot = Some((fmt.width as usize, fmt.height as usize, bgra));
+                        ) {
+                            self.latest_frame = Some((fmt.width as usize, fmt.height as usize, bgra));
+                        }
+                        unsafe { munmap(mapped, total_bytes) };
                     }
                 }
             }
+            for fd in fds {
+                unsafe { close(fd) };
+            }
+            Ok(())
         }
-        let _ = (state.queue)(state.stream, pw_buf);
+
+        fn capture_frame(&mut self, rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
+            let deadline = Instant::now() + Duration::from_millis(1_500);
+            while Instant::now() < deadline {
+                if let Some((w, h, ref bgra)) = self.latest_frame {
+                    return Ok(spa::crop_bgra_frame(w, h, bgra, rect));
+                }
+                if self.pump_once().is_err() {
+                    break;
+                }
+            }
+            Err(format!(
+                "PipeWire portal node {} delivered no raw SHM frames within 1.5s",
+                self.grant.node_id
+            ))
+        }
+
+        fn bounds(&self) -> CaptureRect {
+            if let Some((w, h, _)) = self.latest_frame {
+                CaptureRect::new(0, 0, w as u32, h as u32).even()
+            } else if let Some(fmt) = self.format {
+                CaptureRect::new(0, 0, fmt.width, fmt.height).even()
+            } else {
+                CaptureRect::new(0, 0, 1920, 1080)
+            }
+        }
     }
 
-    /// Active Wayland PipeWire ScreenCast capture session delivering live
-    /// top-down opaque BGRA frames without spawning external capture tools.
+    enum WaylandBackend {
+        WlrScreencopy(WlrScreencopyClient),
+        PortalPipeWire(PortalPipeWireClient),
+    }
+
+    /// Active pure-Rust Linux Wayland capture session delivering live top-down
+    /// opaque BGRA frames with zero external runtime libraries (`libpipewire`
+    /// is never loaded) and zero external CLI capture tools.
     pub struct WaylandPipeWireSession {
-        api: PipeWireApi,
-        thread_loop: P,
-        context: P,
-        core: P,
-        stream: P,
-        _hook: Box<SpaHook>,
-        _events: Box<PwStreamEvents>,
-        _cb_state: Box<CallbackState>,
-        latest_frame: Arc<Mutex<Option<(usize, usize, Vec<u8>)>>>,
-        _grant: PortalGrant,
+        backend: WaylandBackend,
     }
-
-    // SAFETY: PipeWire handles are guarded by `pw_thread_loop_lock`/`unlock` and owned exclusively.
-    unsafe impl Send for WaylandPipeWireSession {}
 
     impl WaylandPipeWireSession {
-        /// Open a Wayland ScreenCast session via `xdg-desktop-portal` + PipeWire.
+        /// Open a Wayland capture session using pure-Rust wire protocols:
+        /// prefers direct `zwlr_screencopy_manager_v1` over `WAYLAND_DISPLAY`,
+        /// falling back to `xdg-desktop-portal` ScreenCast + pure-Rust PipeWire
+        /// socket wire framing, with cursor capture enabled by default.
         pub fn open() -> R<Self> {
+            Self::open_with_cursor(true)
+        }
+
+        /// Open a Wayland capture session honoring runtime cursor capture
+        /// (`overlay_cursor` for `zwlr_screencopy_manager_v1`, or
+        /// `cursor_mode = Embedded` vs `Hidden` for `xdg-desktop-portal` PipeWire).
+        pub fn open_with_cursor(capture_cursor: bool) -> R<Self> {
             if !super::is_wayland_session() {
                 return Err("Not running inside a Wayland session".into());
             }
-            let api = load_pipewire()?;
-            let grant = request_portal_screencast()?;
-
-            // SAFETY: initialize PipeWire library once (idempotent in libpipewire).
-            unsafe { (api.init)(null_mut(), null_mut()) };
-            let loop_name = CString::new("disc-library-pw").unwrap();
-            let thread_loop = unsafe { (api.loop_new)(loop_name.as_ptr(), null_mut()) };
-            if thread_loop.is_null() {
-                unsafe { close(grant.pw_fd) };
-                return Err("pw_thread_loop_new failed".into());
+            match WlrScreencopyClient::open(capture_cursor) {
+                Ok(client) => Ok(Self {
+                    backend: WaylandBackend::WlrScreencopy(client),
+                }),
+                Err(wl_err) => match PortalPipeWireClient::open(capture_cursor) {
+                    Ok(client) => Ok(Self {
+                        backend: WaylandBackend::PortalPipeWire(client),
+                    }),
+                    Err(pw_err) => Err(format!(
+                        "Wayland capture unavailable (screencopy: {wl_err}; portal PipeWire: {pw_err})"
+                    )),
+                },
             }
-            let raw_loop = unsafe { (api.loop_get)(thread_loop) };
-            let context = unsafe { (api.ctx_new)(raw_loop, null_mut(), 0) };
-            if context.is_null() {
-                unsafe {
-                    (api.loop_destroy)(thread_loop);
-                    close(grant.pw_fd);
-                }
-                return Err("pw_context_new failed".into());
-            }
-            // `pw_context_connect_fd` takes ownership of `grant.pw_fd`.
-            let core = unsafe { (api.ctx_connect_fd)(context, grant.pw_fd, null_mut(), 0) };
-            if core.is_null() {
-                unsafe {
-                    (api.ctx_destroy)(context);
-                    (api.loop_destroy)(thread_loop);
-                }
-                return Err("pw_context_connect_fd failed".into());
-            }
-            let stream_name = CString::new("Disc Library ScreenCast").unwrap();
-            let stream = unsafe { (api.stream_new)(core, stream_name.as_ptr(), null_mut()) };
-            if stream.is_null() {
-                unsafe {
-                    (api.core_disconnect)(core);
-                    (api.ctx_destroy)(context);
-                    (api.loop_destroy)(thread_loop);
-                }
-                return Err("pw_stream_new failed".into());
-            }
-
-            let latest_frame = Arc::new(Mutex::new(None));
-            let mut cb_state = Box::new(CallbackState {
-                stream,
-                dequeue: api.stream_dequeue,
-                queue: api.stream_queue,
-                format: Mutex::new(None),
-                latest_frame: latest_frame.clone(),
-            });
-            let mut hook = Box::new(SpaHook {
-                link_next: null_mut(),
-                link_prev: null_mut(),
-                cb_funcs: null_mut(),
-                cb_data: null_mut(),
-                removed: null_mut(),
-                priv_: null_mut(),
-            });
-            let events = Box::new(PwStreamEvents {
-                version: 2, // PW_VERSION_STREAM_EVENTS
-                _pad: 0,
-                destroy: null_mut(),
-                state_changed: null_mut(),
-                control_info: null_mut(),
-                io_changed: null_mut(),
-                param_changed: Some(on_param_changed),
-                add_buffer: null_mut(),
-                remove_buffer: null_mut(),
-                process: Some(on_process),
-                drained: null_mut(),
-                command: null_mut(),
-                trigger_done: null_mut(),
-            });
-
-            let pod = spa::build_video_enum_format_pod();
-            let pod_ptrs = [pod.as_ptr()];
-            // SAFETY: `hook`, `events`, and `cb_state` are heap-pinned in `Box` for the lifetime of `Self`.
-            unsafe {
-                (api.stream_add_listener)(
-                    stream,
-                    &mut *hook,
-                    &*events,
-                    (&mut *cb_state as *mut CallbackState).cast(),
-                );
-                let rc = (api.stream_connect)(
-                    stream,
-                    PW_DIRECTION_INPUT,
-                    grant.node_id,
-                    PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS,
-                    pod_ptrs.as_ptr(),
-                    1,
-                );
-                if rc < 0 || (api.loop_start)(thread_loop) < 0 {
-                    (api.stream_destroy)(stream);
-                    (api.core_disconnect)(core);
-                    (api.ctx_destroy)(context);
-                    (api.loop_destroy)(thread_loop);
-                    return Err(format!("pw_stream_connect/start failed ({rc})"));
-                }
-            }
-
-            Ok(Self {
-                api,
-                thread_loop,
-                context,
-                core,
-                stream,
-                _hook: hook,
-                _events: events,
-                _cb_state: cb_state,
-                latest_frame,
-                _grant: grant,
-            })
         }
 
-        /// Return the latest captured PipeWire BGRA frame (cropped to `rect` if requested),
-        /// waiting up to 1,500 ms for the very first compositor frame to arrive.
+        /// Capture the latest Wayland frame cropped to `rect` as top-down BGRA.
         pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
-            let deadline = Instant::now() + Duration::from_millis(1_500);
-            loop {
-                if let Ok(guard) = self.latest_frame.lock() {
-                    if let Some((w, h, ref bgra)) = *guard {
-                        return Ok(spa::crop_bgra_frame(w, h, bgra, rect));
-                    }
-                }
-                if Instant::now() >= deadline {
-                    return Err("Wayland PipeWire stream delivered no frames within 1.5s".into());
-                }
-                std::thread::sleep(Duration::from_millis(5));
+            match &mut self.backend {
+                WaylandBackend::WlrScreencopy(client) => client.capture_frame(rect),
+                WaylandBackend::PortalPipeWire(client) => client.capture_frame(rect),
             }
         }
 
-        /// Bounds reported by the negotiated PipeWire stream (or 1920x1080 before first frame).
+        /// Bounds reported by the active Wayland capture backend.
         pub fn bounds(&self) -> CaptureRect {
-            if let Ok(guard) = self.latest_frame.lock() {
-                if let Some((w, h, _)) = *guard {
-                    return CaptureRect::new(0, 0, w as u32, h as u32).even();
-                }
-            }
-            CaptureRect::new(0, 0, 1920, 1080)
-        }
-    }
-
-    impl Drop for WaylandPipeWireSession {
-        fn drop(&mut self) {
-            // SAFETY: lock thread loop, tear down stream/core/context, then stop and destroy loop.
-            unsafe {
-                (self.api.loop_lock)(self.thread_loop);
-                let _ = (self.api.stream_disconnect)(self.stream);
-                (self.api.stream_destroy)(self.stream);
-                let _ = (self.api.core_disconnect)(self.core);
-                (self.api.ctx_destroy)(self.context);
-                (self.api.loop_unlock)(self.thread_loop);
-                (self.api.loop_stop)(self.thread_loop);
-                (self.api.loop_destroy)(self.thread_loop);
+            match &self.backend {
+                WaylandBackend::WlrScreencopy(client) => client.last_bounds,
+                WaylandBackend::PortalPipeWire(client) => client.bounds(),
             }
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::WaylandPipeWireSession;
+pub use linux_impl::{open_directory_portal, open_folder_via_dbus, WaylandPipeWireSession};
 
 #[cfg(test)]
 mod tests {
@@ -1927,5 +2598,74 @@ mod tests {
         assert_eq!((cw, ch), (2, 2));
         assert_eq!(&cropped[0..4], &[20, 20, 200, 255]);
         assert_eq!(&cropped[12..16], &[30, 30, 200, 255]);
+    }
+
+    #[test]
+    fn wayland_and_pipewire_pure_rust_wire_codecs_roundtrip() {
+        // Wayland wire framing + registry bind + string padding
+        let reg = wl_wire::encode_display_get_registry(2);
+        let (obj, op, size) = wl_wire::decode_header(reg[..8].try_into().unwrap());
+        assert_eq!((obj, op, size), (1, wl_wire::WL_DISPLAY_GET_REGISTRY, 12));
+
+        let bind = wl_wire::encode_registry_bind(2, 7, "zwlr_screencopy_manager_v1", 3, 5);
+        assert_eq!(bind.len() % 4, 0);
+        let (bobj, bop, bsize) = wl_wire::decode_header(bind[..8].try_into().unwrap());
+        assert_eq!((bobj, bop, bsize), (2, wl_wire::WL_REGISTRY_BIND, bind.len()));
+        let mut off = 12;
+        assert_eq!(
+            wl_wire::read_string(&bind, &mut off).as_deref(),
+            Some("zwlr_screencopy_manager_v1")
+        );
+        assert_eq!(
+            wl_wire::wl_shm_format_to_spa(wl_wire::WL_SHM_FORMAT_XRGB8888),
+            Some(spa::SPA_VIDEO_FORMAT_BGRX)
+        );
+        assert_eq!(
+            wl_wire::wl_shm_format_to_spa(wl_wire::WL_SHM_FORMAT_ABGR8888),
+            Some(spa::SPA_VIDEO_FORMAT_RGBA)
+        );
+
+        // PipeWire native 16-byte packet header + SPA struct pod framing
+        let hello = pw_wire::encode_core_hello(1);
+        assert_eq!(hello.len() % 8, 0);
+        let (pid, pop, psize, pseq, nfds) =
+            pw_wire::decode_header(hello[..16].try_into().unwrap());
+        assert_eq!((pid, pop, pseq, nfds), (0, pw_wire::PW_CORE_METHOD_HELLO, 1, 0));
+        assert_eq!(16 + psize, hello.len());
+
+        let sync_pkt = pw_wire::encode_core_sync(3, 0, 9);
+        let (sid, sop, ssize, sseq, _) =
+            pw_wire::decode_header(sync_pkt[..16].try_into().unwrap());
+        assert_eq!((sid, sop, sseq), (0, pw_wire::PW_CORE_METHOD_SYNC, 3));
+        assert_eq!(16 + ssize, sync_pkt.len());
+
+        // D-Bus OpenDirectory FD header + file:// URI encoding
+        assert_eq!(
+            dbus::file_uri_from_path(std::path::Path::new("/media/My Movies #1/100% Real")),
+            "file:///media/My%20Movies%20%231/100%25%20Real"
+        );
+        let mut body = dbus::Writer::new();
+        body.string("");
+        body.u32_val(0);
+        body.vardict(&[]);
+        let open_msg = dbus::build_method_call_with_fds(
+            11,
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.OpenURI",
+            "OpenDirectory",
+            "sha{sv}",
+            &body.buf,
+            1,
+        );
+        let decoded = dbus::decode_message(&open_msg).unwrap();
+        assert_eq!(decoded.serial, 11);
+        assert_eq!(decoded.unix_fds, 1);
+        assert_eq!(decoded.member.as_deref(), Some("OpenDirectory"));
+        assert_eq!(decoded.signature, "sha{sv}");
+        assert_eq!(
+            dbus::file_uri_from_path(std::path::Path::new("/home/movies/My Film #1")),
+            "file:///home/movies/My%20Film%20%231"
+        );
     }
 }

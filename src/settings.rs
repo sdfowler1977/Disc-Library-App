@@ -187,6 +187,30 @@ pub fn apply_studio(
     use crate::settings_registry::{Origin, SettingValue};
     use super::config::EncoderPreference;
 
+    // Existing manual Studio sessions keep their scene and timing unless
+    // automation is selected. Standard guided sessions use the same keys.
+    if engine.guided.is_some() || registry.mode() == crate::settings_registry::Mode::Professional {
+        engine.automation = super::config::CaptureAutomation {
+            grab: registry.get_bool("capture.auto_grab").map_err(|e| e.to_string())?,
+            crop: registry.get_bool("capture.auto_crop").map_err(|e| e.to_string())?,
+            upscale: registry.get_bool("capture.auto_upscale").map_err(|e| e.to_string())?,
+            start: registry.get_bool("capture.auto_start").map_err(|e| e.to_string())?,
+            levels: registry.get_bool("capture.auto_levels").map_err(|e| e.to_string())?,
+            calculate: registry.get_bool("capture.auto_calculate").map_err(|e| e.to_string())?,
+        };
+    }
+    for (key, value) in [
+        ("cap.basic.auto_start", &mut engine.basic.auto_start),
+        ("cap.basic.auto_stop", &mut engine.basic.auto_stop),
+        ("cap.basic.auto_crop", &mut engine.basic.auto_crop),
+    ] {
+        if let Ok((SettingValue::Bool(v), Origin::Profile | Origin::UserOverride | Origin::CliOrServeSession)) =
+            registry.get_with_origin(key)
+        {
+            *value = v;
+        }
+    }
+
     // Mode-default and user-selected recording container (`output.container`):
     // Basic Mode defaults to `mp4`; Professional Mode defaults to `hybrid_mp4`;
     // explicit user/profile/session overrides apply to both capture engines.
@@ -223,14 +247,22 @@ pub fn apply_studio(
     // Broadcast / Output / Video / Audio / Stream / NLE settings from `studio.json`
     if let Some(SettingValue::Text(v)) = is_explicit("output.video_encoder") {
         let mapped = if v.eq_ignore_ascii_case("auto") { "h264".to_owned() } else { v };
-        if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&mapped).is_some() {
+        if disc_os_ffi::encode_settings::EncodeVideoCodec::parse(&mapped).is_some()
+            || crate::container_recording::RecordingVideoCodec::parse(&mapped).is_ok()
+        {
             engine.basic.video_codec = mapped.clone();
             engine.studio.video_codec = mapped;
         }
     }
     if let Some(SettingValue::Text(v)) = is_explicit("output.rate_control") {
-        let mapped = match v.as_str() {
-            "abr" | "vbr_1pass" => "vbr",
+        let normalized = v.trim().to_ascii_lowercase();
+        let mapped = match normalized.as_str() {
+            "crf" => "crf",
+            "cqp" => "cqp",
+            "cbr" => "cbr",
+            "abr" | "vbr" | "vbr_1pass" | "vbr1pass" | "1pass" => "vbr",
+            "vbr_2pass" | "vbr2" | "vbr-2pass" | "vbr2pass" | "2pass" | "two_pass" | "twopass" => "vbr_2pass",
+            "lossless" => "lossless",
             other => other,
         };
         if disc_os_ffi::encode_settings::EncodeRateControl::parse(mapped).is_some() {
@@ -380,7 +412,11 @@ pub fn apply_studio(
         let (value, origin) = registry.get_with_origin(key).map_err(|e| e.to_string())?;
         let always_sync = matches!(
             key,
-            "capture.region" | "capture.region_mode" | "capture.dpi_framing"
+            "capture.region"
+                | "capture.region_mode"
+                | "capture.dpi_framing"
+                | "capture.window_method"
+                | "capture.capture_cursor"
         );
         if !always_sync
             && !matches!(
@@ -415,6 +451,14 @@ pub fn apply_studio(
             ("capture.dpi_framing", SettingValue::Bool(v)) => {
                 engine.basic.dpi_framing = v;
             }
+            ("capture.window_method", SettingValue::Text(v)) => {
+                let parsed = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&v)
+                    .map_err(|e| format!("studio.json: {key}: {e}"))?;
+                engine.basic.window_method = parsed.as_str().to_owned();
+            }
+            ("capture.capture_cursor", SettingValue::Bool(v)) => {
+                engine.basic.capture_cursor = v;
+            }
             ("cap.basic.fps", SettingValue::Int(v)) => engine.basic.fps = pixels_or_rate(key, v)?,
             ("cap.pro.fps", SettingValue::Int(v)) => studio.fps = pixels_or_rate(key, v)?,
             ("cap.pro.video_kbps", SettingValue::Int(v)) => studio.video_bitrate_kbps = pixels_or_rate(key, v)?,
@@ -430,8 +474,30 @@ pub fn apply_studio(
             ("cap.pro.endpoint", SettingValue::Text(v)) => studio.stream_endpoint = v,
             ("cap.pro.camera_effects", SettingValue::Bool(v)) => studio.camera_effects = v,
             ("cap.pro.mic_effects", SettingValue::Bool(v)) => studio.mic_effects = v,
+            ("cap.pro.sdi_device", SettingValue::Text(v)) => studio.sdi_device = v,
+            ("cap.pro.sdi_key_device", SettingValue::Text(v)) => studio.sdi_key_device = v,
+            ("cap.pro.sdi_input_format", SettingValue::Text(v)) => studio.sdi_input_format = v,
+            ("cap.pro.sdi_timecode", SettingValue::Bool(v)) => studio.sdi_timecode = v,
+            ("cap.pro.sdi_timecode_source", SettingValue::Text(v)) => studio.sdi_timecode_source = v,
+            ("cap.pro.sdi_timecode_drop_frame", SettingValue::Text(v)) => studio.sdi_timecode_drop_frame = v,
+            ("cap.pro.sdi_key_fill", SettingValue::Bool(v)) => studio.sdi_key_fill = v,
+            ("cap.pro.sdi_key_fill_mode", SettingValue::Text(v)) => studio.sdi_key_fill_mode = v,
+            ("cap.pro.sdi_audio_channels", SettingValue::Text(v)) => studio.sdi_audio_channels = v,
+            ("cap.pro.sdi_fixture_path", SettingValue::Text(v)) => studio.sdi_fixture_path = v,
+            ("cap.pro.sdi_key_fixture_path", SettingValue::Text(v)) => studio.sdi_key_fixture_path = v,
+            ("cap.pro.sdi_workers", SettingValue::Int(v)) => studio.sdi_workers = v.max(0) as usize,
+            ("cap.pro.sdi_yolo", SettingValue::Bool(v)) => studio.sdi_yolo = v,
+            ("cap.pro.sdi_key_fill_max_skew_ms", SettingValue::Int(v)) => {
+                studio.sdi_key_fill_max_skew_ms = v.max(0) as u64;
+            }
+            ("cap.pro.sdi_key_fill_sync_policy", SettingValue::Text(v)) => {
+                studio.sdi_key_fill_sync_policy = v;
+            }
             _ => {}
         }
+    }
+    if let Some(SettingValue::Bool(true)) = is_explicit("enc.force_software") {
+        engine.studio.encoder = EncoderPreference::Software;
     }
     Ok(())
 }
@@ -538,6 +604,22 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
             _ => {}
         }
     }
+    if let Some(v) = top_layer("capture_window_method", "DISC_CAPTURE_WINDOW_METHOD")
+        .or_else(|| top_layer("capture_window_method", "DISC_LIBRARY_CAPTURE_WINDOW_METHOD"))
+    {
+        if let Ok(parsed) = disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&v) {
+            b.window_method = parsed.as_str().to_owned();
+        }
+    }
+    if let Some(v) = top_layer("capture_cursor", "DISC_CAPTURE_CURSOR")
+        .or_else(|| top_layer("capture_cursor", "DISC_LIBRARY_CAPTURE_CURSOR"))
+    {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "true" | "on" | "yes" | "1" => b.capture_cursor = true,
+            "false" | "off" | "no" | "0" => b.capture_cursor = false,
+            _ => {}
+        }
+    }
 }
 
 /// The runtime picture encode settings for one capture mode.
@@ -555,7 +637,7 @@ pub fn video_settings(
     pixel_format: EncodePixelFormat,
 ) -> VideoEncodeSettings {
     let (bitrate_kbps, fps, rate_control, codec, keyframes, bframes, lookahead) = match mode {
-        EngineMode::Basic => (
+        EngineMode::Standard => (
             engine.basic.video_bitrate_kbps,
             engine.basic.fps,
             engine.basic.rate_control.as_str(),
@@ -607,11 +689,15 @@ fn audio_track_settings(choice: &AudioTrackChoice) -> AudioTrackSettings {
 /// default track rather than a fixed single-track shape.
 pub fn audio_tracks(engine: &EngineSettings, mode: EngineMode) -> Vec<AudioTrackSettings> {
     let choices = match mode {
-        EngineMode::Basic => &engine.basic.audio_tracks,
+        EngineMode::Standard => &engine.basic.audio_tracks,
         EngineMode::Studio => &engine.studio.audio_tracks,
     };
     if choices.is_empty() {
-        return vec![audio_track_settings(&default_audio_track())];
+        let mut track = default_audio_track();
+        if mode == EngineMode::Studio && engine.automation.calculate {
+            track.bitrate_kbps = engine.studio.audio_bitrate_kbps;
+        }
+        return vec![audio_track_settings(&track)];
     }
     choices.iter().map(audio_track_settings).collect()
 }
@@ -646,7 +732,7 @@ mod tests {
     #[test]
     fn an_uncapped_rate_and_frame_rate_reach_the_encoder_settings() {
         let engine = basic_engine();
-        let video = video_settings(&engine, EngineMode::Basic, 3840, 2160, EncodePixelFormat::Nv12);
+        let video = video_settings(&engine, EngineMode::Standard, 3840, 2160, EncodePixelFormat::Nv12);
         // 250,000 kbps is far beyond any product ceiling and is carried whole.
         assert_eq!(video.bitrate_bps, 250_000_000);
         assert_eq!(video.bitrate_attr(), 250_000_000);
@@ -677,7 +763,7 @@ mod tests {
                 bitrate_kbps: 192 + i * 64,
             })
             .collect();
-        let tracks = audio_tracks(&engine, EngineMode::Basic);
+        let tracks = audio_tracks(&engine, EngineMode::Standard);
         assert_eq!(tracks.len(), 6);
         assert_eq!(tracks[0].codec, EncodeAudioCodec::Aac);
         assert_eq!(tracks[1].codec, EncodeAudioCodec::Pcm);
@@ -687,7 +773,7 @@ mod tests {
     #[test]
     fn an_empty_track_list_falls_back_to_the_default_track() {
         let engine = EngineSettings::default();
-        let tracks = audio_tracks(&engine, EngineMode::Basic);
+        let tracks = audio_tracks(&engine, EngineMode::Standard);
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].codec, EncodeAudioCodec::Aac);
         assert_eq!(tracks[0].sample_rate, 48_000);
@@ -714,7 +800,7 @@ mod tests {
         assert_eq!(engine.basic.rate_control, "lossless");
         assert_eq!(engine.basic.video_codec, "av1");
         assert_eq!(engine.basic.audio_tracks.len(), 2);
-        let video = video_settings(&engine, EngineMode::Basic, 1920, 1080, EncodePixelFormat::Nv12);
+        let video = video_settings(&engine, EngineMode::Standard, 1920, 1080, EncodePixelFormat::Nv12);
         assert_eq!(video.bitrate_bps, 60_000_000);
         assert_eq!(video.fps, 120);
         assert_eq!(video.rate_control, EncodeRateControl::Lossless);
@@ -843,5 +929,86 @@ mod tests {
             assert_eq!(video.frame_timestamp_hns(fps as u64), 10_000_000);
             assert!(video.frame_duration_hns() > 0);
         }
+    }
+
+    #[test]
+    fn apply_studio_restores_non_default_basic_encoder_preference() {
+        use super::super::config::EncoderPreference;
+        use crate::settings_registry::{Mode, SettingValue, SettingsRegistry};
+
+        // 1. Both-modes `enc.force_software=true` in Basic mode selects Software encoder.
+        let mut reg_basic = SettingsRegistry::new();
+        reg_basic.set_mode(Mode::Standard);
+        reg_basic
+            .set_user("enc.force_software", SettingValue::Bool(true))
+            .unwrap();
+        let mut engine_basic = EngineSettings::default();
+        apply_studio(&mut engine_basic, &reg_basic).unwrap();
+        assert_eq!(engine_basic.studio.encoder, EncoderPreference::Software);
+        assert_eq!(engine_basic.basic.container, "mp4");
+
+        // 2. Non-default `cap.pro.encoder` persisted from Professional mode survives
+        //    switching back to Basic mode and is restored into EngineSettings.
+        for (raw, expected) in [
+            ("software", EncoderPreference::Software),
+            ("hardware", EncoderPreference::Hardware),
+        ] {
+            let mut reg = SettingsRegistry::new();
+            reg.set_mode(Mode::Professional);
+            reg.set_user("cap.pro.encoder", SettingValue::Text(raw.into()))
+                .unwrap();
+            reg.set_mode(Mode::Standard);
+            let mut engine = EngineSettings::default();
+            apply_studio(&mut engine, &reg).unwrap();
+            assert_eq!(engine.studio.encoder, expected);
+            assert_eq!(engine.basic.container, "mp4");
+        }
+    }
+
+    #[test]
+    fn apply_studio_preserves_crf_distinct_from_cqp_and_vbr_2pass() {
+        use crate::settings_registry::{SettingValue, SettingsRegistry};
+
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("output.rate_control", SettingValue::Text("crf".into()))
+            .expect("set output.rate_control=crf");
+        let mut engine = EngineSettings::default();
+        apply_studio(&mut engine, &reg).expect("apply_studio crf");
+        assert_eq!(engine.basic.rate_control, "crf");
+        assert_eq!(engine.studio.rate_control, "crf");
+        assert_eq!(
+            video_settings(&engine, EngineMode::Standard, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::ConstantRateFactor
+        );
+        assert_eq!(
+            video_settings(&engine, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::ConstantRateFactor
+        );
+
+        reg.set_user("output.rate_control", SettingValue::Text("cqp".into()))
+            .expect("set output.rate_control=cqp");
+        let mut engine_cqp = EngineSettings::default();
+        apply_studio(&mut engine_cqp, &reg).expect("apply_studio cqp");
+        assert_eq!(engine_cqp.basic.rate_control, "cqp");
+        assert_eq!(engine_cqp.studio.rate_control, "cqp");
+        assert_eq!(
+            video_settings(&engine_cqp, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::ConstantQuantizer
+        );
+
+        reg.set_user("output.rate_control", SettingValue::Text("vbr_2pass".into()))
+            .expect("set output.rate_control=vbr_2pass");
+        let mut engine_vbr2 = EngineSettings::default();
+        apply_studio(&mut engine_vbr2, &reg).expect("apply_studio vbr_2pass");
+        assert_eq!(engine_vbr2.basic.rate_control, "vbr_2pass");
+        assert_eq!(engine_vbr2.studio.rate_control, "vbr_2pass");
+        assert_eq!(
+            video_settings(&engine_vbr2, EngineMode::Studio, 1920, 1080, EncodePixelFormat::Nv12)
+                .rate_control,
+            EncodeRateControl::VariableBitrate2Pass
+        );
     }
 }

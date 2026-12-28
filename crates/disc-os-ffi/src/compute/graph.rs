@@ -1,7 +1,8 @@
 //! DirectML graph construction for the tile convolution and spatial shuffle.
 //! The caller owns command recording, resource binding, and readback.
 
-use super::interpolation::phase_weights;
+use super::interpolation::{kernel_phase_weights, kernel_radius};
+use super::ResampleKernel;
 use core::ffi::{c_char, c_void};
 use core::ptr::{null, null_mut};
 
@@ -223,15 +224,25 @@ fn tensor(sizes: &[u32; 4]) -> Result<BufferTensor, String> {
     })
 }
 
-/// Compiles denoise with a fused ReLU or signed bicubic phases followed by spatial shuffle.
-/// `d3d_device` must be a live ID3D12Device on the selected adapter.
-pub(super) fn compile(
+/// Compiles a 2× spatial resampling graph for the requested filter kernel
+/// (Nearest, Bilinear, Bicubic, or Lanczos3) followed by DepthToSpace(2).
+pub(super) fn compile_kernel(
     d3d_device: Raw,
     width: u32,
     height: u32,
     scale: u32,
+    resample_kernel: ResampleKernel,
 ) -> Result<CompiledGraph, String> {
-    compile_inner(d3d_device, width, height, 1, scale * scale, scale, false)
+    compile_inner(
+        d3d_device,
+        width,
+        height,
+        1,
+        scale * scale,
+        scale,
+        false,
+        resample_kernel,
+    )
 }
 
 pub(super) fn compile_convolution(
@@ -249,6 +260,7 @@ pub(super) fn compile_convolution(
         output_channels,
         1,
         true,
+        ResampleKernel::Bicubic,
     )
 }
 
@@ -260,6 +272,7 @@ fn compile_inner(
     output_channels: u32,
     scale: u32,
     learned: bool,
+    resample_kernel: ResampleKernel,
 ) -> Result<CompiledGraph, String> {
     if d3d_device.is_null()
         || width == 0
@@ -268,13 +281,17 @@ fn compile_inner(
         || output_channels == 0
         || !matches!(scale, 1 | 2)
     {
-        return Err("invalid DirectML graph inputs".into());
+        return Err("invalid GPU graph inputs".into());
     }
     let out_width = width.checked_mul(scale).ok_or("output width overflow")?;
     let out_height = height.checked_mul(scale).ok_or("output height overflow")?;
     let channels = output_channels;
     let input_shape = [1, input_channels, height, width];
-    let kernel = if !learned && scale == 2 { 5 } else { 3 };
+    let kernel = if !learned && scale == 2 {
+        (kernel_radius(resample_kernel) * 2 + 1) as u32
+    } else {
+        3
+    };
     let filter_shape = [channels, input_channels, kernel, kernel];
     let conv_shape = [1, channels, height, width];
     let output_shape = [1, if learned { channels } else { 1 }, out_height, out_width];
@@ -341,7 +358,7 @@ fn compile_inner(
     // resolution to the operating-system directory.
     let library = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
     if library.is_null() {
-        return Err("DirectML system library unavailable".into());
+        return Err("GPU system library unavailable".into());
     }
     // SAFETY: `library` is a live module handle, and the symbol is NUL terminated.
     let create = unsafe { GetProcAddress(library, b"DMLCreateDevice1\0".as_ptr()) };
@@ -350,7 +367,7 @@ fn compile_inner(
         unsafe {
             FreeLibrary(library);
         }
-        return Err("DirectML device entry unavailable".into());
+        return Err("GPU device entry unavailable".into());
     }
     // SAFETY: DirectML.h declares this exact DMLCreateDevice1 ABI.
     let create: unsafe extern "system" fn(Raw, u32, u32, *const Guid, *mut Raw) -> i32 =
@@ -372,7 +389,7 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML device creation failed: {hr:#x}"));
+        return Err(format!("GPU device creation failed: {hr:#x}"));
     }
     // SAFETY: The base device owns a live IUnknown interface. QueryInterface
     // supplies an independent reference only if graph compilation is supported.
@@ -388,7 +405,7 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML graph interface unavailable: {hr:#x}"));
+        return Err(format!("GPU graph interface unavailable: {hr:#x}"));
     }
     // SAFETY: IDMLDevice1 inherits IDMLDevice; CreateOperator is vtable slot 8.
     let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
@@ -404,7 +421,7 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML convolution creation failed: {hr:#x}"));
+        return Err(format!("GPU convolution creation failed: {hr:#x}"));
     }
     let mut shuffle_op = null_mut();
     if scale == 2 {
@@ -418,7 +435,7 @@ fn compile_inner(
                 release(dml_device);
                 FreeLibrary(library);
             }
-            return Err(format!("DirectML spatial shuffle creation failed: {hr:#x}"));
+            return Err(format!("GPU spatial shuffle creation failed: {hr:#x}"));
         }
     }
     let node_desc = [
@@ -521,15 +538,15 @@ fn compile_inner(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML graph compilation failed: {hr:#x}"));
+        return Err(format!("GPU graph compilation failed: {hr:#x}"));
     }
     let mut filters = Vec::new();
     if !learned {
         for phase in 0..channels {
             let x = phase % scale;
             let y = phase / scale;
-            let horizontal = phase_weights(x, scale);
-            let vertical = phase_weights(y, scale);
+            let horizontal = kernel_phase_weights(resample_kernel, x, scale);
+            let vertical = kernel_phase_weights(resample_kernel, y, scale);
             for row in vertical {
                 for &col in &horizontal {
                     filters.push(super::half::to_f16(row * col));
@@ -582,17 +599,17 @@ pub(super) fn compile_model(
     layers: &[super::ModelLayer<'_>],
 ) -> Result<CompiledModelGraph, String> {
     if d3d_device.is_null() || width == 0 || height == 0 || layers.is_empty() {
-        return Err("invalid DirectML model graph inputs".into());
+        return Err("invalid GPU model graph inputs".into());
     }
     let name: Vec<u16> = "DirectML.dll\0".encode_utf16().collect();
     let library = unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), 0x800) };
     if library.is_null() {
-        return Err("DirectML system library unavailable".into());
+        return Err("GPU system library unavailable".into());
     }
     let create = unsafe { GetProcAddress(library, b"DMLCreateDevice1\0".as_ptr()) };
     if create.is_null() {
         unsafe { FreeLibrary(library) };
-        return Err("DirectML device entry unavailable".into());
+        return Err("GPU device entry unavailable".into());
     }
     let create: unsafe extern "system" fn(Raw, u32, u32, *const Guid, *mut Raw) -> i32 =
         unsafe { core::mem::transmute(create) };
@@ -608,7 +625,7 @@ pub(super) fn compile_model(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML device creation failed: {hr:#x}"));
+        return Err(format!("GPU device creation failed: {hr:#x}"));
     }
     let base = dml_device;
     let query: unsafe extern "system" fn(Raw, *const Guid, *mut Raw) -> i32 =
@@ -621,7 +638,7 @@ pub(super) fn compile_model(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML graph interface unavailable: {hr:#x}"));
+        return Err(format!("GPU graph interface unavailable: {hr:#x}"));
     }
 
     let create_op: unsafe extern "system" fn(Raw, *const Operator, *const Guid, *mut Raw) -> i32 =
@@ -711,7 +728,7 @@ pub(super) fn compile_model(
             let hr = unsafe { create_op(dml_device, &conv_desc, &IID_OPERATOR, &mut conv_op) };
             if hr < 0 || conv_op.is_null() {
                 unsafe { release(conv_op) };
-                return Err(format!("DirectML model Conv2d creation failed: {hr:#x}"));
+                return Err(format!("GPU model Conv2d creation failed: {hr:#x}"));
             }
             let conv_node = ops.len() as u32;
             ops.push(conv_op);
@@ -779,7 +796,7 @@ pub(super) fn compile_model(
                 let hr = unsafe { create_op(dml_device, &prelu_desc, &IID_OPERATOR, &mut prelu_op) };
                 if hr < 0 || prelu_op.is_null() {
                     unsafe { release(prelu_op) };
-                    return Err(format!("DirectML model PReLU creation failed: {hr:#x}"));
+                    return Err(format!("GPU model PReLU creation failed: {hr:#x}"));
                 }
                 let prelu_node = ops.len() as u32;
                 ops.push(prelu_op);
@@ -875,7 +892,7 @@ pub(super) fn compile_model(
             release(dml_device);
             FreeLibrary(library);
         }
-        return Err(format!("DirectML fused model compilation failed: {hr:#x}"));
+        return Err(format!("GPU fused model compilation failed: {hr:#x}"));
     }
 
     Ok(CompiledModelGraph {

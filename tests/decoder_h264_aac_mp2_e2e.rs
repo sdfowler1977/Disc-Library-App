@@ -15,6 +15,17 @@ pub mod h264_cabac;
 pub mod h264_deblock;
 #[path = "../src/media_pipeline/h264.rs"]
 pub mod h264;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_cdf.rs"]
+pub mod av1_cdf;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1_dsp.rs"]
+pub mod av1_dsp;
+#[allow(dead_code)]
+#[path = "../src/media_pipeline/av1.rs"]
+pub mod av1;
+#[path = "../src/media_pipeline/hardware_decode.rs"]
+pub mod hardware_decode;
 #[path = "../src/media_pipeline/aac_lc.rs"]
 pub mod aac_lc;
 #[path = "../src/media_pipeline/aac.rs"]
@@ -229,8 +240,8 @@ fn ffmpeg_decode_yuv420p(path: &Path, width: usize, height: usize) -> Vec<Vec<u8
             "error",
             "-i",
             path.to_str().unwrap(),
-            "-vsync",
-            "0",
+            "-fps_mode",
+            "passthrough",
             "-f",
             "rawvideo",
             "-pix_fmt",

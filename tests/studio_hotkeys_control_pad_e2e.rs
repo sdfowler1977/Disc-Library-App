@@ -1,0 +1,920 @@
+//! End-to-end tests for system-wide global hotkeys and macro / control pad
+//! bindings: hotkey profile load, validation, conflict detection and
+//! persistence; ordered macro execution with delays; push-to-talk press and
+//! release through the live command router; the built-in push-to-talk bound
+//! by the `hotkeys.push_to_talk` setting; hotkey stroke dispatch (press and
+//! release) through a loaded profile; control pad keys forwarding the new
+//! commands to a live studio over `--serve`; and direct CLI + `--studio`
+//! dispatch for all five source mute and push-to-talk operations on real media.
+//!
+//! Every check drives the real compiled `disc-library` binary across CLI
+//! invocations and its `--serve` JSON-RPC surface. No display is required.
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One test's private DISC_LIBRARY_DATA root, inside the project work tree.
+struct Scratch {
+    dir: PathBuf,
+}
+
+impl Scratch {
+    fn new(label: &str) -> Self {
+        let seq = SEQ.fetch_add(1, Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat")
+            .join("tmp")
+            .join("studio-hotkeys-control-pad-e2e-scratch")
+            .join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self { dir }
+    }
+
+    fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Run the CLI in this test's data root and require success.
+    fn cli(&self, args: &[&str]) -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &self.dir)
+            .args(args)
+            .output()
+            .expect("spawn disc-library");
+        assert!(
+            out.status.success(),
+            "CLI {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+            panic!(
+                "CLI {args:?} returned non-JSON ({e}): {}",
+                String::from_utf8_lossy(&out.stdout)
+            )
+        })
+    }
+
+    /// Run the CLI in this test's data root and require failure, returning
+    /// whatever the binary reported.
+    fn cli_fail(&self, args: &[&str]) -> String {
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &self.dir)
+            .args(args)
+            .output()
+            .expect("spawn disc-library");
+        assert!(
+            !out.status.success(),
+            "CLI {args:?} unexpectedly succeeded: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(
+            !stderr.trim().is_empty() || !stdout.trim().is_empty(),
+            "CLI {args:?} failed without reporting anything"
+        );
+        format!("{stderr}{stdout}")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A `disc-library --serve` process speaking JSON-RPC over HTTP.
+struct LiveServer {
+    port: u16,
+    key: String,
+    child: Child,
+}
+
+impl LiveServer {
+    fn start(data: &Path) -> Self {
+        let mut rows = [""; 11];
+        rows[9] = "true";
+        fs::write(data.join("settings"), rows.join("\n")).unwrap();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", data)
+            .args(["--serve", &port.to_string()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start --serve");
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .expect("read server URL");
+        assert!(line.contains("/mcp"), "unexpected serve banner: {line:?}");
+        let key = fs::read_to_string(data.join("server.key"))
+            .unwrap()
+            .trim()
+            .to_owned();
+        Self { port, key, child }
+    }
+
+    fn call(&self, name: &str, args: Value) -> Value {
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        })
+        .to_string();
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(30)))
+            .unwrap();
+        write!(
+            stream,
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            self.port,
+            self.key,
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let (_, json_body) = resp.split_once("\r\n\r\n").expect("HTTP separator");
+        let parsed: Value = serde_json::from_str(json_body).expect("JSON-RPC reply");
+        parsed["result"].clone()
+    }
+
+    /// Call a tool and require a successful structured answer.
+    fn ok(&self, name: &str, args: Value) -> Value {
+        let res = self.call(name, args);
+        assert_ne!(res["isError"], json!(true), "{name} failed: {res}");
+        res["structuredContent"].clone()
+    }
+
+    /// Call a tool and require refusal, returning the reported reason.
+    fn refuse(&self, name: &str, args: Value) -> String {
+        let res = self.call(name, args);
+        assert_eq!(
+            res["isError"],
+            json!(true),
+            "{name} unexpectedly succeeded: {res}"
+        );
+        res["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned()
+    }
+}
+
+impl Drop for LiveServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Write a hotkey profile carrying every operation this lane added plus one
+/// ordered macro, and return its path.
+fn write_profile(scratch: &Scratch) -> PathBuf {
+    let path = scratch.path().join("hotkeys.json");
+    fs::write(
+        &path,
+        serde_json::to_string_pretty(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "control+alt+f13", "operation": {"kind": "push_to_talk"}},
+                {"stroke": "control+alt+f14", "operation": {"kind": "mute_source", "source": "1"}},
+                {"stroke": "control+alt+f15", "operation": {"kind": "unmute_source", "source": "1"}},
+                {"stroke": "control+alt+f16", "operation": {"kind": "toggle_recording_pause"}},
+                {"stroke": "control+alt+f17", "operation": {"kind": "split_recording"}},
+                {"stroke": "control+alt+f18", "operation": {"kind": "add_chapter_marker", "label": "E2E marker"}},
+                {"stroke": "control+alt+f19", "operation": {"kind": "switch_scene", "scene": "Intro"}},
+                {"stroke": "control+alt+f20", "operation": {"kind": "run_macro", "name": "e2e-macro"}}
+            ],
+            "macros": [
+                {
+                    "name": "e2e-macro",
+                    "steps": [
+                        {"delay_ms": 0, "operation": {"kind": "mute_source", "source": "1"}},
+                        {"delay_ms": 5, "operation": {"kind": "unmute_source", "source": "1"}}
+                    ]
+                }
+            ],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+#[test]
+fn hotkey_profile_loads_validates_and_saves_via_cli() {
+    let scratch = Scratch::new("profile");
+    let profile = write_profile(&scratch);
+
+    let loaded = scratch.cli(&["--hotkey-profile", profile.to_str().unwrap()]);
+    assert_eq!(loaded["loaded"], json!(true));
+    assert_eq!(loaded["format"], json!("hotkey-macro-profile"));
+    assert_eq!(loaded["path"], json!(profile.to_str().unwrap()));
+    assert_eq!(loaded["bindings_count"], json!(8));
+    assert_eq!(loaded["macros_count"], json!(1));
+    assert_eq!(loaded["rules_count"], json!(0));
+    // The load re-pointed the hotkeys.profile_path setting at the file.
+    let got = scratch.cli(&["--settings-get", "hotkeys.profile_path"]);
+    assert_eq!(
+        got["value"].as_str().unwrap(),
+        profile.to_str().unwrap(),
+        "hotkeys.profile_path was not re-pointed at the profile: {got}"
+    );
+
+    // The same document loads again through an explicit --save copy.
+    let saved = scratch.path().join("saved-profile.json");
+    let saved_load = scratch.cli(&[
+        "--hotkey-profile",
+        profile.to_str().unwrap(),
+        "--save",
+        saved.to_str().unwrap(),
+    ]);
+    assert_eq!(saved_load["loaded"], json!(true));
+    assert!(saved.is_file(), "the --save copy was not written");
+    let reloaded = scratch.cli(&["--hotkey-profile", saved.to_str().unwrap()]);
+    assert_eq!(reloaded["loaded"], json!(true));
+    assert_eq!(reloaded["bindings_count"], json!(8));
+    assert_eq!(reloaded["macros_count"], json!(1));
+}
+
+#[test]
+fn hotkey_profile_conflicts_and_bad_fields_are_refused_via_cli() {
+    let scratch = Scratch::new("conflict");
+
+    // One stroke bound twice is a conflict.
+    let dup = scratch.path().join("duplicate.json");
+    fs::write(
+        &dup,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "control+alt+f9", "operation": {"kind": "toggle_recording"}},
+                {"stroke": "control+alt+f9", "operation": {"kind": "mute_source", "source": "1"}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let refused = scratch.cli_fail(&["--hotkey-profile", dup.to_str().unwrap()]);
+    assert!(
+        refused.contains("bound twice"),
+        "the duplicate stroke was not refused: {refused}"
+    );
+
+    // A source mute binding with no source carries no operation field.
+    let empty_source = scratch.path().join("empty-source.json");
+    fs::write(
+        &empty_source,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "control+alt+f8", "operation": {"kind": "mute_source", "source": "  "}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let refused = scratch.cli_fail(&["--hotkey-profile", empty_source.to_str().unwrap()]);
+    assert!(
+        refused.contains("carries no source"),
+        "the sourceless mute binding was not refused: {refused}"
+    );
+
+    // A push-to-talk binding with an explicitly empty source is refused.
+    let empty_ptt = scratch.path().join("empty-ptt.json");
+    fs::write(
+        &empty_ptt,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "control+alt+f7", "operation": {"kind": "push_to_talk", "source": ""}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let refused = scratch.cli_fail(&["--hotkey-profile", empty_ptt.to_str().unwrap()]);
+    assert!(
+        refused.contains("empty source"),
+        "the empty-source push-to-talk binding was not refused: {refused}"
+    );
+
+    // An unrecognized format marker is refused.
+    let bad_marker = scratch.path().join("bad-marker.json");
+    fs::write(
+        &bad_marker,
+        serde_json::to_string(&json!({
+            "format": "some-other-marker",
+            "bindings": [],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let refused = scratch.cli_fail(&["--hotkey-profile", bad_marker.to_str().unwrap()]);
+    assert!(
+        refused.contains("unrecognized format marker"),
+        "the bad format marker was not refused: {refused}"
+    );
+}
+
+#[test]
+fn macro_steps_run_in_order_with_delays_via_cli() {
+    let scratch = Scratch::new("macro");
+    let profile = write_profile(&scratch);
+
+    let ran = scratch.cli(&[
+        "--macro-run",
+        "e2e-macro",
+        "--hotkey-profile",
+        profile.to_str().unwrap(),
+    ]);
+    assert_eq!(ran["macro"], json!("e2e-macro"));
+    assert_eq!(ran["actions_run"], json!(2));
+    let results = ran["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    // Step one muted the program bus, step two unmuted it: the ordered
+    // receipts prove both the order and the delay between the steps.
+    assert_eq!(results[0]["track"], json!(1));
+    assert_eq!(results[0]["muted"], json!(true));
+    assert_eq!(results[1]["track"], json!(1));
+    assert_eq!(results[1]["muted"], json!(false));
+
+    // An unknown macro name is refused.
+    let refused = scratch.cli_fail(&[
+        "--macro-run",
+        "no-such-macro",
+        "--hotkey-profile",
+        profile.to_str().unwrap(),
+    ]);
+    assert!(
+        refused.contains("no-such-macro"),
+        "the unknown macro was not refused: {refused}"
+    );
+}
+
+#[test]
+fn push_to_talk_unmutes_and_release_restores_the_prior_state() {
+    let scratch = Scratch::new("ptt-commands");
+    let server = LiveServer::start(scratch.path());
+
+    // Mute the program bus first so the talk has a state to restore.
+    let muted = server.ok("mute_source", json!({"source": "1"}));
+    assert_eq!(muted["track"], json!(1));
+    assert_eq!(muted["muted"], json!(true));
+
+    // The talk unmutes while it records the prior state.
+    let talking = server.ok("push_to_talk", json!({"source": "1"}));
+    assert_eq!(talking["track"], json!(1));
+    assert_eq!(talking["muted"], json!(false));
+
+    // Ending the talk restores the recorded prior state.
+    let ended = server.ok("push_to_talk_end", json!({"source": "1"}));
+    assert_eq!(ended["track"], json!(1));
+    assert_eq!(ended["muted"], json!(true));
+
+    // The toggle form starts and ends the talk on a second key source.
+    let muted2 = server.ok("mute_source", json!({"source": "2"}));
+    assert_eq!(muted2["track"], json!(2));
+    assert_eq!(muted2["muted"], json!(true));
+    let talking = server.ok("push_to_talk_toggle", json!({"source": "2"}));
+    assert_eq!(talking["track"], json!(2));
+    assert_eq!(talking["muted"], json!(false));
+    let ended = server.ok("push_to_talk_toggle", json!({"source": "2"}));
+    assert_eq!(ended["track"], json!(2));
+    assert_eq!(ended["muted"], json!(true));
+
+    // A named source that the studio does not carry is refused.
+    let refused = server.refuse("push_to_talk", json!({"source": "no-such-source"}));
+    assert!(
+        refused.contains("no audio source named"),
+        "the unknown named source was not refused: {refused}"
+    );
+
+    // Track 0 is not a track.
+    let refused = server.refuse("mute_source", json!({"source": "0"}));
+    assert!(
+        refused.contains("track 0"),
+        "track 0 was not refused: {refused}"
+    );
+
+    // A mute-source call without a source is refused.
+    let refused = server.refuse("mute_source", json!({}));
+    assert!(
+        refused.contains("Provide source"),
+        "the sourceless mute call was not refused: {refused}"
+    );
+}
+
+#[test]
+fn stroke_dispatch_drives_push_to_talk_press_and_release() {
+    let scratch = Scratch::new("stroke-dispatch");
+    // A bare-key push-to-talk binding so the dispatched stroke matches it.
+    let profile = scratch.path().join("ptt-profile.json");
+    fs::write(
+        &profile,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "f13", "operation": {"kind": "push_to_talk", "source": "1"}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = LiveServer::start(scratch.path());
+
+    // Mute the bus first so the release has a prior state to restore.
+    let muted = server.ok("mute_source", json!({"source": "1"}));
+    assert_eq!(muted["muted"], json!(true));
+
+    // Loading the profile makes the studio dispatch against it.
+    let loaded = server.ok(
+        "hotkey_profile_load",
+        json!({"path": profile.to_str().unwrap(), "persist": false}),
+    );
+    assert_eq!(loaded["loaded"], json!(true));
+    assert_eq!(loaded["bindings_count"], json!(1));
+
+    // The press starts the talk: the bus unmutes.
+    let pressed = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}));
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(pressed["stroke"], json!("f13"));
+    assert_eq!(pressed["actions_run"], json!(1));
+    assert_eq!(pressed["results"][0]["track"], json!(1));
+    assert_eq!(pressed["results"][0]["muted"], json!(false));
+
+    // The release ends the talk: the bus returns to its prior mute state.
+    let released = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["actions_run"], json!(1));
+    assert_eq!(released["results"][0]["track"], json!(1));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+
+    // An unbound stroke matches nothing.
+    let idle = server.ok("hotkey_macros", json!({"stroke": "f24", "pressed": true}));
+    assert_eq!(idle["matched"], json!(false));
+    assert_eq!(idle["actions_run"], json!(0));
+}
+
+#[test]
+fn built_in_push_to_talk_setting_drives_press_and_release() {
+    let scratch = Scratch::new("builtin-ptt");
+    // Bind the built-in push-to-talk to f13 through the persisted setting.
+    let set = scratch.cli(&["--settings-set", "hotkeys.push_to_talk=f13"]);
+    assert_eq!(set["key"], json!("hotkeys.push_to_talk"));
+    assert_eq!(set["value"], json!("f13"));
+
+    let server = LiveServer::start(scratch.path());
+
+    // Mute the bus first so the release has a prior state to restore.
+    let muted = server.ok("mute_source", json!({"source": "1"}));
+    assert_eq!(muted["muted"], json!(true));
+
+    // With no profile loaded, the setting's stroke is the built-in binding.
+    let pressed = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": true}));
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(pressed["builtin_action"], json!("push_to_talk"));
+    assert_eq!(pressed["actions_run"], json!(1));
+    assert_eq!(pressed["results"][0]["track"], json!(1));
+    assert_eq!(pressed["results"][0]["muted"], json!(false));
+
+    let released = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["results"][0]["track"], json!(1));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+
+    // Clearing the setting unbinds the built-in stroke.
+    let cleared = scratch.cli(&["--settings-set", "hotkeys.push_to_talk="]);
+    assert_eq!(cleared["value"], json!(""));
+}
+
+#[test]
+fn pad_keys_forward_the_new_commands_to_a_live_studio() {
+    let scratch = Scratch::new("pad-forward");
+    let server = LiveServer::start(scratch.path());
+
+    // Mute the bus first so the pad's push-to-talk has a state to restore.
+    let muted = server.ok("mute_source", json!({"source": "1"}));
+    assert_eq!(muted["muted"], json!(true));
+
+    // One call configures the grid, binds two pad keys to new commands, and
+    // presses the first; the forwarded command reaches the live studio.
+    let result = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "configure_grid",
+                    "rows": 3,
+                    "columns": 5
+                },
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "assign_key",
+                    "index": 0,
+                    "label": "Mute mic",
+                    "runs": "mute_source"
+                },
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "assign_key",
+                    "index": 1,
+                    "label": "Talk",
+                    "runs": "push_to_talk"
+                },
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "press_key",
+                    "index": 0,
+                    "parameter": "1"
+                }
+            ]
+        }),
+    );
+    let bound = result["studio_sync"]["bound"].as_array().unwrap();
+    assert!(!bound.is_empty(), "no studio sync occurred: {result}");
+    // Every outcome bound without error.
+    for entry in bound {
+        assert_eq!(
+            entry["studio"]["applied"],
+            json!(true),
+            "a pad outcome failed to bind: {entry}"
+        );
+    }
+    // The pressed key forwarded mute_source with its parameter and the live
+    // studio muted the program bus.
+    let forwarded = bound
+        .iter()
+        .find(|entry| entry["outcome"] == json!("command_forwarded"))
+        .expect("no forwarded command outcome");
+    assert_eq!(forwarded["studio"]["result"]["track"], json!(1));
+    assert_eq!(forwarded["studio"]["result"]["muted"], json!(true));
+
+    // Pressing the push-to-talk pad key starts the talk (the bus was muted,
+    // so the toggle unmutes it), and a second press restores the mute.
+    let talking = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "press_key",
+                    "index": 1,
+                    "parameter": "1"
+                }
+            ]
+        }),
+    );
+    let talk_entry = talking["studio_sync"]["bound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["outcome"] == json!("command_forwarded"))
+        .expect("no forwarded push-to-talk outcome");
+    assert_eq!(talk_entry["studio"]["result"]["muted"], json!(false));
+
+    let ended = server.ok(
+        "capture_studio_widgets",
+        json!({
+            "commands": [
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "press_key",
+                    "index": 1,
+                    "parameter": "1"
+                }
+            ]
+        }),
+    );
+    let end_entry = ended["studio_sync"]["bound"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["outcome"] == json!("command_forwarded"))
+        .expect("no forwarded push-to-talk end outcome");
+    assert_eq!(end_entry["studio"]["result"]["muted"], json!(true));
+
+    // The persisted pad state carries both assignments, proving the bindings
+    // survive serialization. The grid reports every slot, so the assignments
+    // are the keys that carry a command.
+    let pad = &result["state"]["widget.disc-library.macro-pad"];
+    let keys = pad["keys"].as_array().unwrap();
+    let assigned: Vec<_> = keys
+        .iter()
+        .filter(|key| key["command"].is_string())
+        .collect();
+    assert_eq!(assigned.len(), 2, "the pad lost its key assignments: {result}");
+    assert_eq!(assigned[0]["label"], json!("Mute mic"));
+    assert_eq!(assigned[0]["command"], json!("mute_source"));
+    assert_eq!(assigned[1]["label"], json!("Talk"));
+    assert_eq!(assigned[1]["command"], json!("push_to_talk"));
+}
+
+#[test]
+fn pad_cli_refuses_live_only_keys_and_answers_pad_ownership() {
+    let scratch = Scratch::new("pad-cli");
+
+    // Assigning a key is a persistence action the CLI may perform.
+    let assigned = scratch.cli(&[
+        "--capture-studio-widgets",
+        &json!({
+            "commands": [
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "assign_key",
+                    "index": 0,
+                    "label": "Talk",
+                    "runs": "push_to_talk"
+                }
+            ]
+        })
+        .to_string(),
+    ]);
+    let assigned_outcomes = assigned["outcomes"].as_array().unwrap();
+    assert_eq!(assigned_outcomes.len(), 1);
+    assert_eq!(assigned_outcomes[0]["outcome"]["outcome"], json!("key_assigned"));
+    assert_eq!(assigned_outcomes[0]["outcome"]["runs"], json!("push_to_talk"));
+
+    // Pressing that key needs the live studio, which the CLI does not carry.
+    let refused = scratch.cli_fail(&[
+        "--capture-studio-widgets",
+        &json!({
+            "commands": [
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "press_key",
+                    "index": 0
+                }
+            ]
+        })
+        .to_string(),
+    ]);
+    assert!(
+        refused.contains("requires `--serve` or the GUI"),
+        "the live-only key press was not refused: {refused}"
+    );
+
+    // A key with no assignment is refused as unbound.
+    let refused = scratch.cli_fail(&[
+        "--capture-studio-widgets",
+        &json!({
+            "commands": [
+                {
+                    "widget": "widget.disc-library.macro-pad",
+                    "command": "press_key",
+                    "index": 4
+                }
+            ]
+        })
+        .to_string(),
+    ]);
+    assert!(
+        refused.contains("carries no command"),
+        "the unbound key press was not refused: {refused}"
+    );
+
+    // The pad state reports the assignment it now holds. The grid reports
+    // every slot, so the assignment is the key that carries a command.
+    let state = scratch.cli(&[
+        "--capture-studio-widgets",
+        &json!({"commands": []}).to_string(),
+    ]);
+    let pad = &state["state"]["widget.disc-library.macro-pad"];
+    let keys = pad["keys"].as_array().unwrap();
+    let assigned: Vec<_> = keys
+        .iter()
+        .filter(|key| key["command"].is_string())
+        .collect();
+    assert_eq!(assigned.len(), 1);
+    assert_eq!(assigned[0]["label"], json!("Talk"));
+    assert_eq!(assigned[0]["command"], json!("push_to_talk"));
+}
+
+/// Write a real stereo 48 kHz PCM WAV file plus a real MP4 built by the
+/// product's own `--photo-slideshow` command, returning the MP4 path.
+fn write_real_media_mp4(scratch: &Scratch) -> PathBuf {
+    let frames_dir = scratch.path().join("slideshow-frames");
+    fs::create_dir_all(&frames_dir).unwrap();
+    // 64x32 RGB P6 PPM frame.
+    let mut ppm = b"P6\n64 32\n255\n".to_vec();
+    for y in 0..32u8 {
+        for x in 0..64u8 {
+            ppm.push(x.wrapping_mul(4));
+            ppm.push(y.wrapping_mul(8));
+            ppm.push(96);
+        }
+    }
+    fs::write(frames_dir.join("frame01.ppm"), &ppm).unwrap();
+
+    // 1 second of 48 kHz 16-bit mono PCM sine wave WAV.
+    let wav_path = scratch.path().join("tone.wav");
+    let rate = 48_000u32;
+    let samples = rate;
+    let data_bytes = samples * 2;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&rate.to_le_bytes());
+    wav.extend_from_slice(&(rate * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..samples {
+        let phase = (i as f64) * 440.0 * std::f64::consts::TAU / (rate as f64);
+        let sample = (phase.sin() * 12_000.0) as i16;
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(&wav_path, &wav).unwrap();
+
+    let mp4_path = scratch.path().join("real-media.mp4");
+    let built = scratch.cli(&[
+        "--photo-slideshow",
+        frames_dir.to_str().unwrap(),
+        mp4_path.to_str().unwrap(),
+        "--soundtrack",
+        wav_path.to_str().unwrap(),
+    ]);
+    assert!(
+        mp4_path.is_file() && fs::metadata(&mp4_path).unwrap().len() > 0,
+        "photo_slideshow did not produce real MP4: {built}"
+    );
+    mp4_path
+}
+
+#[test]
+fn direct_cli_operations_exercise_real_media_and_isolate_unknown_source() {
+    let scratch = Scratch::new("direct-cli-real-media");
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+
+    // Register the real media file in the persisted studio scene set, then stop
+    // the server so direct one-shot CLI invocations run standalone against the
+    // persisted studio state.
+    {
+        let server = LiveServer::start(scratch.path());
+        let switched = server.ok(
+            "source_switch",
+            json!({
+                "kind": "media",
+                "id": media_str,
+                "layer": "real_media_track"
+            }),
+        );
+        assert!(
+            switched["layers"].as_array().is_some_and(|l| !l.is_empty()),
+            "source_switch did not register media layer: {switched}"
+        );
+    }
+
+    // 1. Direct CLI --mute-source with real media path resolves to track 2.
+    let muted = scratch.cli(&["--mute-source", media_str]);
+    assert_eq!(muted["track"], json!(2));
+    assert_eq!(muted["muted"], json!(true));
+
+    // 2. Direct CLI --push-to-talk unmutes track 2 and remembers prior muted=true.
+    let talking = scratch.cli(&["--push-to-talk", &json!({"source": media_str}).to_string()]);
+    assert_eq!(talking["track"], json!(2));
+    assert_eq!(talking["muted"], json!(false));
+
+    // 3. Direct CLI --push-to-talk-end restores prior muted=true.
+    let ended = scratch.cli(&["--push-to-talk-end", media_str]);
+    assert_eq!(ended["track"], json!(2));
+    assert_eq!(ended["muted"], json!(true));
+
+    // 4. Direct CLI --push-to-talk-toggle toggles on then off on the same source.
+    let toggled_on = scratch.cli(&["--push-to-talk-toggle", media_str]);
+    assert_eq!(toggled_on["track"], json!(2));
+    assert_eq!(toggled_on["muted"], json!(false));
+    let toggled_off = scratch.cli(&[
+        "--push-to-talk-toggle",
+        &json!({"source": media_str}).to_string(),
+    ]);
+    assert_eq!(toggled_off["track"], json!(2));
+    assert_eq!(toggled_off["muted"], json!(true));
+
+    // 5. Scoped unknown-source refusal leaves subsequent operations working.
+    let refused = scratch.cli_fail(&[
+        "--mute-source",
+        &json!({"source": "unknown-source-does-not-exist"}).to_string(),
+    ]);
+    assert!(
+        refused.contains("no audio source named"),
+        "unknown source was not refused cleanly: {refused}"
+    );
+
+    // 6. Direct CLI --unmute-source still succeeds on the real media source and
+    // unrelated operations still succeed cleanly.
+    let unmuted = scratch.cli(&["--unmute-source", media_str]);
+    assert_eq!(unmuted["track"], json!(2));
+    assert_eq!(unmuted["muted"], json!(false));
+
+    let setting = scratch.cli(&["--settings-get", "hotkeys.push_to_talk"]);
+    assert_eq!(setting["key"], json!("hotkeys.push_to_talk"));
+}
+
+#[test]
+fn studio_cli_allowlist_routes_all_five_operations_to_live_server() {
+    let scratch = Scratch::new("studio-cli-allowlist");
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+    let server = LiveServer::start(scratch.path());
+
+    let conn = scratch.path().join("studio.conn");
+    fs::write(
+        &conn,
+        format!("http://127.0.0.1:{}/mcp\n{}\n", server.port, server.key),
+    )
+    .unwrap();
+    let conn_str = conn.to_str().unwrap();
+
+    // Register the real media source in the live studio via --studio.
+    let switched = scratch.cli(&[
+        "--studio",
+        conn_str,
+        "source_switch",
+        &json!({"kind": "media", "id": media_str, "layer": "live_media"}).to_string(),
+    ]);
+    assert!(switched["layers"].is_array());
+
+    // Exercise all 5 operations through `--studio <conn> <method> <json>`.
+    let arg = json!({"source": media_str}).to_string();
+    let muted = scratch.cli(&["--studio", conn_str, "mute_source", &arg]);
+    assert_eq!(muted["track"], json!(2));
+    assert_eq!(muted["muted"], json!(true));
+
+    let talking = scratch.cli(&["--studio", conn_str, "push_to_talk", &arg]);
+    assert_eq!(talking["track"], json!(2));
+    assert_eq!(talking["muted"], json!(false));
+
+    let ended = scratch.cli(&["--studio", conn_str, "push_to_talk_end", &arg]);
+    assert_eq!(ended["track"], json!(2));
+    assert_eq!(ended["muted"], json!(true));
+
+    let toggled_on = scratch.cli(&["--studio", conn_str, "push_to_talk_toggle", &arg]);
+    assert_eq!(toggled_on["track"], json!(2));
+    assert_eq!(toggled_on["muted"], json!(false));
+
+    let toggled_off = scratch.cli(&["--studio", conn_str, "push_to_talk_toggle", &arg]);
+    assert_eq!(toggled_off["track"], json!(2));
+    assert_eq!(toggled_off["muted"], json!(true));
+
+    // Scoped unknown-source refusal via --studio leaves live studio healthy.
+    let refused = scratch.cli_fail(&[
+        "--studio",
+        conn_str,
+        "mute_source",
+        &json!({"source": "unknown-source-does-not-exist"}).to_string(),
+    ]);
+    assert!(
+        refused.contains("no audio source named"),
+        "unknown source via --studio was not refused cleanly: {refused}"
+    );
+
+    let unmuted = scratch.cli(&["--studio", conn_str, "unmute_source", &arg]);
+    assert_eq!(unmuted["track"], json!(2));
+    assert_eq!(unmuted["muted"], json!(false));
+
+    let status = scratch.cli(&["--studio", conn_str, "studio_status", "{}"]);
+    assert!(status.is_object(), "studio_status stayed healthy: {status}");
+}

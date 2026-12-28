@@ -143,6 +143,23 @@ extern "system" {
         n: *const u16,
     ) -> H;
 }
+pub(crate) unsafe fn create_top_down_dib_32(
+    hdc: H,
+    width: i32,
+    height: i32,
+    bits: *mut *mut u32,
+) -> H {
+    let bmi = Bmi {
+        size: 40,
+        w: width,
+        h: -height,
+        planes: 1,
+        bits: 32,
+        rest: [0; 7],
+    };
+    CreateDIBSection(hdc, &bmi, 0, bits, 0, 0)
+}
+
 #[link(name = "dwmapi")]
 extern "system" {
     fn DwmSetWindowAttribute(w: H, a: u32, v: *const u32, n: u32) -> i32;
