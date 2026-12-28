@@ -2363,6 +2363,159 @@ fn build_vorbis_window(
     w
 }
 
+/// Stream Ogg pages of the first audio logical bitstream directly from `path`
+/// in bounded page-sized reads, invoking `on_packet` for each reassembled
+/// packet (including header packets) without loading the file into memory.
+pub fn stream_ogg_first_audio_packets(
+    path: &std::path::Path,
+    mut on_packet: impl FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    visit_audio_packets(path, |packet| on_packet(packet).map(|()| true))
+}
+
+/// Returning false finishes the scan at the current packet, including when
+/// the comment header spans pages or shares a page with audio data.
+pub(crate) fn visit_audio_packets(
+    path: &std::path::Path,
+    mut on_packet: impl FnMut(&[u8]) -> Result<bool, String>,
+) -> Result<(), String> {
+    use std::io::Read;
+    use crate::memory_budget::{self, AccountedVec};
+
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut target_serial: Option<u32> = None;
+    let yolo = memory_budget::shared_config().mode.is_yolo();
+    let mut current_pkt = AccountedVec::new("ogg:packet", yolo);
+    let mut hdr = [0u8; 27];
+    let mut seg_table = [0u8; 255];
+    let mut page_body = AccountedVec::new("ogg:page", yolo);
+
+    loop {
+        match file.read_exact(&mut hdr) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(e) => return Err(format!("Read Ogg page header: {e}")),
+        }
+        if &hdr[..4] != b"OggS" {
+            return Err("Invalid OggS page capture pattern".into());
+        }
+        let flags = hdr[5];
+        let serial = u32::from_le_bytes([hdr[14], hdr[15], hdr[16], hdr[17]]);
+        let nseg = usize::from(hdr[26]);
+        if nseg > 0 {
+            file.read_exact(&mut seg_table[..nseg])
+                .map_err(|e| format!("Read Ogg segment table: {e}"))?;
+        }
+        let body_len: usize = seg_table[..nseg].iter().map(|&s| usize::from(s)).sum();
+        page_body.resize_filled(body_len, 0, "Ogg page")?;
+        if body_len > 0 {
+            file.read_exact(&mut page_body)
+                .map_err(|e| format!("Read Ogg page body: {e}"))?;
+        }
+
+        if target_serial.is_none() && (flags & 0x02) != 0 {
+            let first_seg = seg_table.first().copied().unwrap_or(0) as usize;
+            let bos = &page_body[..first_seg.min(page_body.len())];
+            let is_audio = (bos.len() >= 7 && bos[0] == 1 && &bos[1..7] == b"vorbis")
+                || (bos.len() >= 8 && &bos[..8] == b"OpusHead")
+                || (bos.len() >= 5 && &bos[..5] == b"\x7fFLAC");
+            if is_audio {
+                target_serial = Some(serial);
+            }
+        }
+        if target_serial != Some(serial) {
+            continue;
+        }
+        if (flags & 0x01) == 0 && !current_pkt.is_empty() {
+            return Err("Incomplete Ogg packet at page boundary".into());
+        }
+        let mut off = 0usize;
+        for &seg in &seg_table[..nseg] {
+            let len = usize::from(seg);
+            if off + len > page_body.len() {
+                break;
+            }
+            current_pkt.extend_from_slice(&page_body[off..off + len])?;
+            off += len;
+            if seg < 255 {
+                if !on_packet(&current_pkt)? {
+                    return Ok(());
+                }
+                current_pkt.resize_filled(0, 0, "Ogg packet")?;
+            }
+        }
+        if (flags & 0x04) != 0 {
+            break;
+        }
+    }
+    if !current_pkt.is_empty() {
+        return Err("Incomplete Ogg packet at end of stream".into());
+    }
+    Ok(())
+}
+
+/// Stateful per-packet Vorbis decoder that decodes one audio packet at a time
+/// into a reusable R16-budgeted frame buffer without retaining full-track PCM.
+pub struct VorbisStreamDecoder {
+    inner: VorbisDecoder,
+    scratch: Vec<f32>,
+    _lease: crate::memory_budget::BudgetLease,
+}
+
+impl VorbisStreamDecoder {
+    pub fn from_headers(
+        id_pkt: &[u8],
+        comment_pkt: &[u8],
+        setup_pkt: &[u8],
+    ) -> Result<Self, String> {
+        let inner = VorbisDecoder::from_headers(id_pkt, comment_pkt, setup_pkt)?;
+        let max_samples = inner
+            .blocksize_1
+            .checked_mul(inner.channels)
+            .ok_or("Vorbis frame scratch sample count overflow")?;
+        let scratch_bytes = (max_samples as u64)
+            .checked_mul(std::mem::size_of::<f32>() as u64)
+            .ok_or("Vorbis frame scratch byte count overflow")?;
+        let lease = crate::memory_budget::BudgetLease::reserve(
+            "mkv-audio-vorbis-decoder",
+            scratch_bytes,
+            false,
+        )?;
+        let mut scratch = Vec::new();
+        scratch
+            .try_reserve_exact(max_samples)
+            .map_err(|_| "Unable to allocate Vorbis frame scratch")?;
+        Ok(Self {
+            inner,
+            scratch,
+            _lease: lease,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.inner.sample_rate
+    }
+
+    pub fn channels(&self) -> usize {
+        self.inner.channels
+    }
+
+    pub fn decode_packet(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        self.inner.decode_packet(pkt, out)
+    }
+
+    /// Decode one Vorbis audio packet and return the number of PCM sample
+    /// frames it produced, discarding the samples immediately afterward.
+    pub fn decode_packet_frame_count(&mut self, pkt: &[u8]) -> Result<u64, String> {
+        self.scratch.clear();
+        self.inner.decode_packet(pkt, &mut self.scratch)?;
+        let frames = self.scratch.len() / self.inner.channels.max(1);
+        self.scratch.clear();
+        Ok(frames as u64)
+    }
+}
+
 /// Decode Vorbis packets given the 3 setup headers and raw audio packets
 /// (reusable for both Ogg Vorbis and Matroska `A_VORBIS`).
 pub fn decode_vorbis_packets(

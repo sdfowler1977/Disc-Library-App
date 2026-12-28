@@ -207,7 +207,9 @@ impl AacEncoder {
                 .round()
                 .max(64.0) as usize;
             let data = if self.bitrate_kbps > 0 {
-                encode_aac_lc_frame_with_target_bits(chunk, &mut prev_pcm, ch, frame_budget)
+                encode_aac_lc_frame_with_target_bits(
+                    chunk, &mut prev_pcm, ch, self.sample_rate, frame_budget,
+                )
             } else {
                 encode_aac_lc_frame(
                     chunk,
@@ -254,6 +256,15 @@ impl AacPcmStream {
 
     pub fn bitrate_kbps(&self) -> u32 {
         self.encoder.bitrate_kbps
+    }
+
+    /// Preserve the overlap state and sample clock across decoded chunks.
+    /// Only finish the stream once, after the final chunk of the clip.
+    pub fn push_f32(&mut self, samples: &[f32]) -> Vec<EncodedAudioFrame> {
+        self.pending.extend(samples.iter().map(|&s| {
+            (f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16
+        }));
+        self.push(&[])
     }
 
     pub fn push(&mut self, samples: &[i16]) -> Vec<EncodedAudioFrame> {

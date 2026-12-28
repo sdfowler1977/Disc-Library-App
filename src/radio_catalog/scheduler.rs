@@ -1,26 +1,29 @@
+//! Durable scheduled and immediate catalog recording jobs with cross-process locking and crash recovery.
 use super::*;
+use crate::settings_registry::SettingsRegistry;
+use crate::stream_ingest::RadioStationCatalog;
 use recording::Output;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
 };
 
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) struct Job {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Job {
     pub id: u64,
     pub entry: Entry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    episode: Option<Entry>,
+    pub episode: Option<Entry>,
     pub start: u64,
     pub duration: u64,
     pub folder: PathBuf,
-    repeat_seconds: u64,
-    state: String,
-    attempt: String,
-    error: String,
-    output: Option<Output>,
+    pub repeat_seconds: u64,
+    pub state: String,
+    pub attempt: String,
+    pub error: String,
+    pub output: Option<Output>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    staged: Option<Output>,
+    pub staged: Option<Output>,
 }
 
 impl Job {
@@ -30,13 +33,15 @@ impl Job {
             "scheduled" | "recording" | "publishing"
         ) && self.start <= time
     }
+
     pub(super) fn temporary(&self) -> PathBuf {
-        self.folder
-            .join(format!("Recording-{}-{}.part", self.id, self.attempt))
+        self.folder.join(format!("Recording__{}.part", self.attempt))
     }
+
     fn end(&self) -> u64 {
         self.start.saturating_add(self.duration)
     }
+
     fn successor(&self, time: u64) -> R<Option<Self>> {
         if self.repeat_seconds == 0 {
             return Ok(None);
@@ -65,7 +70,7 @@ impl Job {
 }
 
 fn finish(
-    data: &mut Catalog,
+    data: &mut RadioStationCatalog,
     index: usize,
     state: &str,
     error: String,
@@ -78,7 +83,7 @@ fn finish(
     job.staged = None;
     let result = job.clone();
     if let Some(mut next) = job.successor(now())? {
-        next.id = data.id()?;
+        next.id = next_catalog_id(data)?;
         data.jobs.push(next);
     }
     Ok(result)
@@ -92,12 +97,14 @@ struct Claim {
 }
 
 fn ownership(store: &Store, id: u64) -> R<Option<File>> {
+    let dir = store.lock_dir();
+    fs::create_dir_all(&dir).map_err(err)?;
     let lock = File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(store.0.join(format!("recording-{id}.lock")))
+        .open(dir.join(format!("radio-catalog-job-{id}.lock")))
         .map_err(err)?;
     match lock.try_lock() {
         Ok(()) => Ok(Some(lock)),
@@ -121,7 +128,7 @@ fn claim(store: &Store, id: u64) -> R<Option<Claim>> {
             return Ok(None);
         }
         if job.state == "publishing" {
-            // The bytes are already durable. Finish publication without reacquiring media.
+            // Bytes are already durable on disk; finish publication without re-fetching.
         } else if job.end() <= now() {
             finish(
                 data,
@@ -132,7 +139,7 @@ fn claim(store: &Store, id: u64) -> R<Option<Claim>> {
             )?;
         } else {
             job.state = "recording".into();
-            job.attempt = crate::queue::id();
+            job.attempt = fresh_attempt_token();
         }
         Ok(Some(Claim {
             store: store.clone(),
@@ -162,7 +169,7 @@ impl Claim {
                 .iter()
                 .position(|j| j.id == job.id && j.attempt == job.attempt && j.state == "recording")
                 .ok_or("Recording cancelled")?;
-            data.merge(rows, false)?;
+            merge_catalog_entries(data, rows, false)?;
             let episode = data
                 .entries
                 .iter()
@@ -170,7 +177,7 @@ impl Claim {
                     e.feed == first.feed
                         && ((!first.guid.is_empty() && e.guid == first.guid) || e.url == first.url)
                 })
-                .cloned()
+                .map(entry_from_catalog)
                 .ok_or("Episode is missing after refresh")?;
             let duplicate = data.jobs.iter().any(|j| {
                 j.id != job.id
@@ -189,7 +196,11 @@ impl Claim {
     fn publish(&self, job: &Job) -> R<Job> {
         let temp = job.temporary();
         let output = job.staged.clone().ok_or("Missing staged recording")?;
-        if !job.attempt.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+        if job.attempt.is_empty()
+            || !job
+                .attempt
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-')
             || output.path.parent() != Some(job.folder.as_path())
         {
             return Err("Invalid recording publication path".into());
@@ -198,15 +209,13 @@ impl Claim {
             if fs::metadata(&temp).map_err(err)?.len() != output.bytes || output.bytes == 0 {
                 return Err("Staged recording length changed".into());
             }
-            // Keep the staging link until the final catalog write succeeds. A
-            // restart between link and commit can verify and finish the same copy.
             match fs::hard_link(&temp, &output.path) {
                 Ok(()) => Ok(()),
                 Err(e)
                     if e.kind() == std::io::ErrorKind::AlreadyExists
                         && self.job.state == "publishing" =>
                 {
-                    if crate::net::digest(&temp)? != crate::net::digest(&output.path)? {
+                    if file_sha256_hex(&temp)? != file_sha256_hex(&output.path)? {
                         Err("Another file occupies the recording path".into())
                     } else {
                         Ok(())
@@ -322,7 +331,7 @@ fn due(store: &Store) -> R<Vec<u64>> {
         .collect())
 }
 
-pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
+pub(super) fn operation(store: &Store, req: &Request, reg: &SettingsRegistry) -> R<Value> {
     match req.action.as_str() {
         "jobs" => {
             let data = store.read()?;
@@ -330,7 +339,7 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                 .jobs
                 .iter()
                 .rev()
-                .filter(|j| req.id.is_none_or(|id| id == j.id))
+                .filter(|j| req.numeric_id().is_none_or(|id| id == j.id))
                 .collect::<Vec<_>>();
             let count = jobs.len();
             let rows = jobs
@@ -338,13 +347,15 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                 .skip(req.offset)
                 .take(req.limit.unwrap_or(100))
                 .collect::<Vec<_>>();
-            let settings = crate::engine_cli::runtime_settings()?;
-            Ok(
-                json!({"total":count,"jobs":rows,"scheduler_enabled":settings.get_bool("radio.scheduler_enabled").map_err(err)?}),
-            )
+            Ok(json!({
+                "total": count,
+                "jobs": rows,
+                "scheduler_enabled": reg.get_bool("radio.scheduler_enabled").unwrap_or(true),
+                "catalog_path": store.path().display().to_string(),
+            }))
         }
         "cancel" | "retry" => store.update(|data| {
-            let id = req.id()?;
+            let id = req.require_numeric_id()?;
             let job = data
                 .jobs
                 .iter_mut()
@@ -367,7 +378,7 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                 job.repeat_seconds = 0;
                 job.error.clear();
             }
-            Ok(json!({"job":job}))
+            Ok(json!({"job": job}))
         }),
         "run_due" => {
             let mut results = Vec::new();
@@ -390,14 +401,15 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                 .iter()
                 .filter(|j| matches!(j.state.as_str(), "failed" | "missed"))
                 .count();
-            Ok(json!({"jobs":results,"failed":failures}))
+            Ok(json!({"jobs": results, "failed": failures}))
         }
         _ => {
             let entry = req.target(store)?;
-            let settings = crate::engine_cli::runtime_settings()?;
-            let duration = req
-                .duration
-                .unwrap_or(settings.get_int("radio.duration_seconds").map_err(err)? as u64);
+            let default_dur = reg
+                .get_int("radio.duration_seconds")
+                .map(|v| v.max(1) as u64)
+                .unwrap_or(3600);
+            let duration = req.duration.unwrap_or(default_dur);
             let repeat_seconds = req.repeat_seconds.unwrap_or_default();
             if duration == 0 || (repeat_seconds != 0 && repeat_seconds < duration) {
                 return Err(
@@ -421,11 +433,13 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                     .and_then(|s| s.checked_add(duration))
                     .ok_or("Repeat timestamp overflow")?;
             }
-            let folder = req.folder.clone().unwrap_or(PathBuf::from(
-                settings.get_text("radio.recording_folder").map_err(err)?,
-            ));
+            let configured_folder = reg.get_text("radio.recording_folder").unwrap_or_default();
+            let folder = req
+                .folder
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(configured_folder));
             let folder = if folder.as_os_str().is_empty() {
-                store.0.join("Recordings")
+                store.default_recordings_dir()
             } else {
                 std::path::absolute(folder).map_err(err)?
             };
@@ -438,7 +452,7 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                     return Err("This source is already scheduled at that time".into());
                 }
                 let mut job = Job {
-                    id: data.id()?,
+                    id: next_catalog_id(data)?,
                     entry,
                     episode: None,
                     start,
@@ -454,7 +468,7 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                 let immediate = if req.action == "record" {
                     let lock = ownership(store, job.id)?.ok_or("Recording already claimed")?;
                     job.state = "recording".into();
-                    job.attempt = crate::queue::id();
+                    job.attempt = fresh_attempt_token();
                     Some(Claim {
                         store: store.clone(),
                         job: job.clone(),
@@ -474,107 +488,77 @@ pub(super) fn operation(store: &Store, req: &Request) -> R<Value> {
                         job.id, result.state, result.error
                     ));
                 }
-                return Ok(json!({"job":result}));
+                return Ok(json!({"job": result}));
             }
-            Ok(json!({"job":job}))
+            Ok(json!({"job": job}))
         }
     }
 }
 
-/// Poll only while the desktop or serving process is alive. One-shot commands
-/// use the same claim and publication path without starting a daemon.
-pub(crate) struct Worker {
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
-}
-impl Worker {
-    pub(crate) fn start() -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let shutdown = stop.clone();
-        let handle = thread::spawn(move || {
-            let store = Store::current();
-            let mut pending = Vec::<thread::JoinHandle<R<Job>>>::new();
-            let mut previous = String::new();
-            let mut stamp = None;
-            let mut wake = 0;
-            while !shutdown.load(Ordering::Relaxed) {
-                let poll = (|| -> R<()> {
-                    for index in (0..pending.len()).rev() {
-                        if pending[index].is_finished() {
-                            pending
-                                .swap_remove(index)
-                                .join()
-                                .map_err(|_| "Recording thread stopped")??;
-                        }
-                    }
-                    let modified = match fs::metadata(store.path()) {
-                        Ok(meta) => meta.modified().ok(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                        Err(e) => return Err(err(e)),
-                    };
-                    if modified.is_some() && stamp == modified && now() < wake {
-                        return Ok(());
-                    }
-                    let mut jobs = store.read()?.jobs;
-                    jobs.retain(|j| {
-                        matches!(j.state.as_str(), "scheduled" | "recording" | "publishing")
-                    });
-                    jobs.sort_by_key(|j| (j.start, j.id));
-                    stamp = modified;
-                    wake = jobs.first().map_or(u64::MAX, |j| j.start);
-                    let time = now();
-                    let jobs = jobs
-                        .into_iter()
-                        .filter(|j| j.due(time))
-                        .map(|j| j.id)
-                        .collect::<Vec<_>>();
-                    if jobs.is_empty()
-                        || !crate::engine_cli::runtime_settings()?
-                            .get_bool("radio.scheduler_enabled")
-                            .map_err(err)?
-                    {
-                        return Ok(());
-                    }
-                    crate::engine_cli::sync_memory_budget_settings()?;
-                    let limit = workers();
-                    for id in jobs {
-                        if pending.len() >= limit {
-                            break;
-                        }
-                        if let Some(task) = claim(&store, id)? {
-                            let signal = shutdown.clone();
-                            pending.push(
-                                thread::Builder::new()
-                                    .spawn(move || task.execute(&signal))
-                                    .map_err(err)?,
-                            );
-                        }
-                    }
-                    Ok(())
-                })();
-                let message = poll.err().unwrap_or_default();
-                if !message.is_empty() && message != previous {
-                    eprintln!("Radio scheduler: {message}");
-                }
-                previous = message;
-                thread::park_timeout(Duration::from_secs(1));
-            }
-            for task in pending {
-                let _ = task.join();
-            }
-        });
-        Self {
-            stop,
-            handle: Some(handle),
+/// Non-blocking scheduler tick called by `stream_ingest::StreamSchedulerWorker`
+/// so catalog recordings share the single unified background scheduler without
+/// spawning a duplicate daemon thread.
+pub(crate) fn poll_due_jobs(
+    data_dir: &Path,
+    pending: &mut Vec<thread::JoinHandle<R<Job>>>,
+    shutdown: &Arc<AtomicBool>,
+) -> R<(usize, usize, usize, bool)> {
+    for index in (0..pending.len()).rev() {
+        if pending[index].is_finished() {
+            let _ = pending.swap_remove(index).join();
         }
     }
-}
-impl Drop for Worker {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
+    let store = Store::for_data_dir(data_dir);
+    if !store.path().is_file() {
+        return Ok((0, 0, 0, false));
+    }
+    let data = store.read()?;
+    let pending_count = data
+        .jobs
+        .iter()
+        .filter(|j| matches!(j.state.as_str(), "scheduled" | "recording" | "publishing"))
+        .count();
+    let completed_count = data.jobs.iter().filter(|j| j.state == "completed").count();
+    let failed_count = data
+        .jobs
+        .iter()
+        .filter(|j| matches!(j.state.as_str(), "failed" | "missed"))
+        .count();
+
+    let mut active: Vec<&Job> = data
+        .jobs
+        .iter()
+        .filter(|j| matches!(j.state.as_str(), "scheduled" | "recording" | "publishing"))
+        .collect();
+    active.sort_by_key(|j| (j.start, j.id));
+    let time = now();
+    let due_ids: Vec<u64> = active
+        .iter()
+        .filter(|j| j.due(time))
+        .map(|j| j.id)
+        .collect();
+    let has_active = !active.is_empty();
+    if due_ids.is_empty() {
+        return Ok((pending_count, completed_count, failed_count, has_active));
+    }
+    let reg = crate::stream_ingest::load_radio_podcast_settings();
+    if !reg.get_bool("radio.scheduler_enabled").unwrap_or(true) {
+        return Ok((pending_count, completed_count, failed_count, has_active));
+    }
+    let limit = workers();
+    for id in due_ids {
+        if pending.len() >= limit {
+            break;
+        }
+        if let Some(task) = claim(&store, id)? {
+            let signal = shutdown.clone();
+            pending.push(
+                thread::Builder::new()
+                    .name("radio-catalog-rec".into())
+                    .spawn(move || task.execute(&signal))
+                    .map_err(err)?,
+            );
         }
     }
+    Ok((pending_count, completed_count, failed_count, has_active))
 }

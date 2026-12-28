@@ -8,7 +8,7 @@
 //! decide whether the session survives it.
 
 use super::super::frame::{blend_over, Frame, R};
-use super::filters::{apply_chroma_key, apply_color_correction, fit_frame};
+use super::filters::{apply_color_correction, fit_frame, try_apply_chroma_key};
 use super::scene::{Layer, Scene};
 use super::sources::SourceSpec;
 
@@ -41,7 +41,7 @@ fn render_layer(canvas: &mut Frame, layer: &Layer, resolve: Resolver) -> R<bool>
         return Ok(false);
     }
     if let Some(key) = &layer.chroma_key {
-        apply_chroma_key(&mut frame, key);
+        try_apply_chroma_key(&mut frame, key)?;
     }
     if let Some(color) = &layer.color {
         apply_color_correction(&mut frame, color);
@@ -220,6 +220,7 @@ mod tests {
             color: [0, 255, 0, 255],
             similarity: 0.5,
             smoothing: 0.0,
+            ..ChromaKey::default()
         });
         scene.layers.push(bottom);
         scene.layers.push(top);

@@ -20,7 +20,7 @@ use crate::screen_capture::studio::compositor::render_scene;
 use crate::screen_capture::studio::recorder::DisplaySource;
 use crate::screen_capture::studio::scene::{Layer, Scene, SceneSet, SourceSpec};
 use crate::screen_capture::studio::sources::{
-    FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource,
+    FrameSource, NetworkStreamFrameSource, SourceKind, SrtFrameSource, WebPageFrameSource,
 };
 use crate::screen_capture::studio::stream::{Endpoint, SrtStreamSource};
 use crate::screen_capture::studio::whep::{
@@ -36,41 +36,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// Parse a studio color source id (`#rrggbb`, `#rrggbbaa`, or named color)
-/// into BGRA bytes matching `capture/studio/recorder.rs`.
-fn parse_color_source_bgra(id: &str) -> [u8; 4] {
-    let trimmed = id.trim();
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 6 {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
-                return [b, g, r, 255];
-            }
-        } else if hex.len() == 8 {
-            if let (Ok(r), Ok(g), Ok(b), Ok(a)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-                u8::from_str_radix(&hex[6..8], 16),
-            ) {
-                return [b, g, r, a];
-            }
-        }
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "red" => [32, 32, 220, 255],
-        "green" => [48, 196, 48, 255],
-        "blue" => [220, 96, 32, 255],
-        "cyan" => [220, 200, 32, 255],
-        "amber" | "yellow" => [32, 190, 240, 255],
-        "white" => [235, 235, 235, 255],
-        "black" => [12, 12, 12, 255],
-        _ => [32, 40, 56, 255],
-    }
-}
+use crate::screen_capture::studio::recorder::parse_color_source_bgra;
 
 /// Swap R and B channels (BGRA <-> RGBA) across bounded multicore CPU workers.
 fn swap_rb_with_workers(src: &[u8], workers: usize) -> Vec<u8> {
@@ -367,11 +333,14 @@ fn is_live_capture_kind(kind: SourceKind) -> bool {
         kind,
         SourceKind::Screen
             | SourceKind::Window
+            | SourceKind::GameCapture
             | SourceKind::Camera
             | SourceKind::Sdi
             | SourceKind::Srt
             | SourceKind::NetworkStream
             | SourceKind::WhepStream
+            | SourceKind::Browser
+            | SourceKind::WebPage
     )
 }
 
@@ -418,8 +387,7 @@ impl ProjectorFeed {
         })
     }
 
-    /// Construct a feed directly from an in-memory `SceneSet` (used by unit tests).
-    #[cfg(test)]
+    /// Render a consistent scene snapshot for a preview or projector.
     pub(crate) fn from_scenes(scenes: SceneSet, stamp: Option<(u64, u64)>) -> ProjectorFeed {
         ProjectorFeed {
             scenes,
@@ -589,6 +557,51 @@ impl ProjectorFeed {
                     capture_rect: Some(rect),
                 })
             }
+            SourceKind::GameCapture => {
+                let runtime_reg = crate::engine_cli::runtime_settings().ok();
+                let preferences = crate::game_capture::Preferences::from_spec_with_settings(
+                    &spec.id,
+                    runtime_reg.as_ref(),
+                );
+                let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+                let source: Box<dyn FrameSource> =
+                    match crate::game_capture::source::GameCaptureSource::open(
+                        preferences.clone(),
+                        clock,
+                    ) {
+                        Ok(src) => Box::new(src),
+                        Err(reason) => {
+                            if !preferences.fallback {
+                                return Err(reason);
+                            }
+                            let fallback_cfg = preferences.to_fallback_config(&spec.id);
+                            Box::new(
+                                crate::screen_capture::studio::scene_sources::GameCaptureFrameSource::new(
+                                    fallback_cfg,
+                                ),
+                            )
+                        }
+                    };
+                Ok(LiveHandle {
+                    source,
+                    stop: None,
+                    capture_rect: None,
+                })
+            }
+            SourceKind::Browser => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let src = crate::screen_capture::studio::scene_sources::BrowserFrameSource::open_spec(
+                    &spec.id,
+                    1280,
+                    720,
+                    stop.clone(),
+                )?;
+                Ok(LiveHandle {
+                    source: Box::new(src),
+                    stop: Some(stop),
+                    capture_rect: None,
+                })
+            }
             SourceKind::Srt => {
                 let endpoint = Endpoint::parse(&spec.id)?;
                 let Endpoint::Srt { host, port, .. } = endpoint else {
@@ -639,6 +652,21 @@ impl ProjectorFeed {
                     capture_rect: None,
                 })
             }
+            SourceKind::WebPage => {
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let request = crate::web_page::scene_source_request(
+                    &spec.id,
+                    0,
+                    0,
+                    registry.as_ref(),
+                )?;
+                let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+                Ok(LiveHandle {
+                    source: Box::new(WebPageFrameSource::open(request, clock)?),
+                    stop: None,
+                    capture_rect: None,
+                })
+            }
             SourceKind::Camera => {
                 let cameras = devices::list_cameras();
                 let target_idx = spec
@@ -662,25 +690,19 @@ impl ProjectorFeed {
                 }
             }
             SourceKind::Sdi => {
-                let sdi_devices = devices::probe_sdi_devices();
-                let target = spec
-                    .id
-                    .trim()
-                    .strip_prefix("sdi:")
-                    .unwrap_or(spec.id.trim());
-                let matched = sdi_devices.iter().find(|d| {
-                    d.vendor.eq_ignore_ascii_case(target) || d.model.eq_ignore_ascii_case(target)
-                });
-                match matched {
-                    Some(dev) => Err(format!(
-                        "SDI source '{}' ({} {}) live frame capture is unavailable on this host",
-                        spec.id, dev.vendor, dev.model
-                    )),
-                    None => Err(format!(
-                        "SDI source '{}' is unavailable: no matching SDI capture device found on this host",
-                        spec.id
-                    )),
-                }
+                let settings = crate::screen_capture::config::EngineSettings::load();
+                let reg = crate::engine_cli::runtime_settings().ok();
+                let mut cfg = crate::screen_capture::studio::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                )?;
+                cfg.apply_source_id(&spec.id)?;
+                let src = crate::screen_capture::studio::sdi::SdiFrameSource::open(&cfg)?;
+                Ok(LiveHandle {
+                    source: Box::new(src),
+                    stop: None,
+                    capture_rect: None,
+                })
             }
             other => Err(format!(
                 "source kind '{}' is not a live video capture source",
@@ -781,7 +803,7 @@ impl ProjectorFeed {
     }
 
     /// Render one studio target (`program`, `preview`, `multiview`, `scene:<name>`, `source:<name>`).
-    fn frame_for(&mut self, target: &str) -> R<StudioFrame> {
+    pub(crate) fn frame_for(&mut self, target: &str) -> R<StudioFrame> {
         match target {
             "program" => {
                 let scene = self
@@ -836,8 +858,34 @@ impl ProjectorFeed {
                 canvas_h,
                 0,
             ))),
-            SourceKind::Microphone => {
+            SourceKind::Microphone
+            | SourceKind::AudioInput
+            | SourceKind::AudioOutput
+            | SourceKind::ApplicationAudio => {
                 // Audio-only source contributes no video pixels to the canvas.
+                Ok(None)
+            }
+            SourceKind::Image | SourceKind::ImageSlideshow => {
+                if let Some(cached) = self.media_cache.get(&spec.id) {
+                    return Ok(Some(cached.clone()));
+                }
+                let mut src = crate::screen_capture::studio::scene_sources::ImageFrameSource::open_spec(&spec.id)?;
+                if let Some(frame) = src.read_frame()? {
+                    self.media_cache.insert(spec.id.clone(), frame.clone());
+                    return Ok(Some(frame));
+                }
+                Ok(None)
+            }
+            SourceKind::Text => {
+                let mut src = crate::screen_capture::studio::scene_sources::TextFrameSource::from_spec(
+                    &spec.id,
+                    canvas_w,
+                    canvas_h,
+                );
+                src.read_frame()
+            }
+            SourceKind::NestedScene | SourceKind::Group => {
+                // Nested scenes and groups are composed by the scene graph; standalone fallback yields transparent frame.
                 Ok(None)
             }
             SourceKind::MediaFile => {

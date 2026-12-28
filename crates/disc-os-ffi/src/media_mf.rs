@@ -93,6 +93,8 @@ extern "system" {
 }
 #[cfg_attr(windows, link(name = "mfreadwrite"))]
 extern "system" {
+    #[cfg(windows)]
+    fn MFCreateSourceReaderFromMediaSource(source: P, attr: P, p: *mut P) -> i32;
     fn MFCreateSourceReaderFromURL(w: *const u16, attr: P, p: *mut P) -> i32;
     fn MFCreateSinkWriterFromURL(w: *const u16, stream: P, attr: P, p: *mut P) -> i32;
 }
@@ -100,7 +102,7 @@ extern "system" {
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
-    fn PropVariantClear(value: *mut PropVariant) -> i32;
+    pub(crate) fn PropVariantClear(value: *mut PropVariant) -> i32;
     // The allocator frees a block of memory the platform gave out; the
     // pointer it takes is the block itself, whatever the block holds.
     fn CoTaskMemFree(p: *mut u16);
@@ -124,10 +126,10 @@ fn path(p: &Path) -> R<Vec<u16>> {
 // a counted pointer. MF_PD_DURATION uses its unsigned 64-bit member.
 #[repr(C)]
 #[derive(Default)]
-struct PropVariant {
-    vt: u16,
+pub(crate) struct PropVariant {
+    pub(crate) vt: u16,
     reserved: [u16; 3],
-    value: u64,
+    pub(crate) value: u64,
     #[cfg(target_pointer_width = "64")]
     tail: u64,
 }
@@ -341,6 +343,111 @@ impl C {
         }
         id.0
     }
+    /// Read a 64-bit unsigned attribute (`IMFAttributes::GetUINT64`, slot 8).
+    pub fn u64_attr(&self, k: G) -> Option<u64> {
+        let mut val = 0u64;
+        if invoke!(self, Attributes, 8, *const G => &k, *mut u64 => &mut val) < 0 {
+            None
+        } else {
+            Some(val)
+        }
+    }
+    /// Read a binary blob attribute (`IMFAttributes::GetBlobSize` slot 14 +
+    /// `GetBlob` slot 15) from an `IMFAttributes`, `IMFMediaType`, or `IMFSample`.
+    pub fn blob(&self, k: G) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        if invoke!(self, Attributes, 14, *const G => &k, *mut u32 => &mut size) < 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut written = 0u32;
+        if invoke!(
+            self,
+            Attributes,
+            15,
+            *const G => &k,
+            *mut u8 => buf.as_mut_ptr(),
+            u32 => size,
+            *mut u32 => &mut written
+        ) < 0
+        {
+            return None;
+        }
+        buf.truncate(written as usize);
+        Some(buf)
+    }
+    /// Enumerate a native media type on an `IMFSourceReader` (`GetNativeMediaType`, slot 5).
+    /// Returns `Ok(None)` when `MF_E_NO_MORE_TYPES` (`0xC00D36B9`) is reached.
+    pub fn native_media_type(&self, stream: u32, index: u32) -> R<Option<Self>> {
+        const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+        let mut ptr = nil();
+        let hr = invoke!(self, Reader, 5, u32 => stream, u32 => index, *mut P => &mut ptr);
+        if hr == MF_E_NO_MORE_TYPES {
+            return Ok(None);
+        }
+        ck(hr, "Native media type")?;
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Self(
+            ptr,
+            Interface::MediaType,
+            Some(self.session()?.clone()),
+            Cell::default(),
+        )))
+    }
+    /// Number of media buffers attached to an `IMFSample` (`GetBufferCount`, slot 39).
+    pub fn buffer_count(&self) -> u32 {
+        let mut count = 0u32;
+        if invoke!(self, Sample, 39, *mut u32 => &mut count) < 0 {
+            0
+        } else {
+            count
+        }
+    }
+    /// Read raw bytes from one indexed buffer on an `IMFSample` (`GetBufferByIndex`, slot 40).
+    /// Used to inspect secondary VANC/ancillary/timecode buffers without disturbing buffer 0.
+    pub fn buffer_bytes(&self, index: u32) -> R<Vec<u8>> {
+        self.available_sample()?;
+        let b = Self::output(
+            self.session()?,
+            Interface::Buffer,
+            "Read sample buffer",
+            |out| invoke!(self, Sample, 40, u32 => index, *mut P => out),
+        )?;
+        let (mut len, mut capacity) = (0u32, 0u32);
+        let mut raw: *mut u8 = nil();
+        ck(
+            invoke!(b, Buffer, 3, *mut *mut u8 => &mut raw, *mut u32 => &mut capacity, *mut u32 => &mut len),
+            "Lock sample buffer",
+        )?;
+        self.3.set(SampleState::Locked);
+        let mut lock = BufferLock {
+            buffer: Some(&b),
+            state: &self.3,
+        };
+        let result = if raw.is_null() || len > capacity || len as usize > isize::MAX as usize {
+            Err("Invalid sample buffer".into())
+        } else {
+            // SAFETY: Lock returned a non-null mapping with `len` initialized bytes.
+            Ok(unsafe { std::slice::from_raw_parts(raw, len as usize) }.to_vec())
+        };
+        lock.unlock()?;
+        result
+    }
+    /// # Safety
+    /// The caller must hold a live IMFMediaSource on the current apartment
+    /// for this call. A successful reader retains and shuts down the source.
+    #[cfg(windows)]
+    pub(crate) unsafe fn from_device(source: P) -> R<Self> {
+        let a = C::attr()?;
+        a.u(PROCESS, 1)?;
+        Self::output(a.session()?, Interface::Reader, "Opening capture device", |out| {
+            // SAFETY: source is borrowed from the caller, a and out are live.
+            unsafe { MFCreateSourceReaderFromMediaSource(source, a.0, out) }
+        })
+    }
+
     pub fn reader(src: &Path) -> R<Self> {
         let a = C::attr()?;
         a.u(PROCESS, 1)?;
@@ -1597,6 +1704,7 @@ pub struct MfH264LiveEncoder {
     width: u32,
     height: u32,
     fps: u32,
+    applied_bitrate_bps: u32,
     hardware: bool,
     d3d11_aware: bool,
     friendly_name: String,
@@ -1739,7 +1847,7 @@ impl MfH264LiveEncoder {
                 width,
                 height,
                 fps.max(1),
-                bitrate_kbps.max(128),
+                crate::encode_settings::normalize_live_bitrate_kbps(bitrate_kbps),
                 gop_frames.max(1),
                 use_d3d11,
                 external_d3d11_device,
@@ -1949,7 +2057,7 @@ impl MfH264LiveEncoder {
         // forced before stream start, so AV1 only applies mean bitrate and GOP size.
         // SAFETY: query optional ICodecAPI on the live MFT.
         let codec_api = unsafe { com_qi(mft.0, &IID_ICODECAPI) };
-        let bitrate_bps = bitrate_kbps.saturating_mul(1_000);
+        let bitrate_bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
         if let Some(ref api) = codec_api {
             // SAFETY: `api` is a valid ICodecAPI handle.
             unsafe {
@@ -2055,6 +2163,7 @@ impl MfH264LiveEncoder {
             width,
             height,
             fps,
+            applied_bitrate_bps: bitrate_bps,
             hardware: is_hw,
             d3d11_aware,
             friendly_name,
@@ -2062,6 +2171,7 @@ impl MfH264LiveEncoder {
             pending_need_input: 0,
             emitted_any: false,
         };
+        enc.refresh_applied_bitrate_bps();
         enc.seed_sequence_header_from_output_type();
         enc.process_message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
         enc.process_message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
@@ -2107,14 +2217,50 @@ impl MfH264LiveEncoder {
         self.packer.config_record()
     }
 
+    pub fn applied_bitrate_kbps(&self) -> u32 {
+        crate::encode_settings::applied_bitrate_kbps_from_bps(u64::from(self.applied_bitrate_bps))
+    }
+
     /// Dynamically adjust target bitrate while streaming without restarting the MFT.
     pub fn set_bitrate_kbps(&mut self, bitrate_kbps: u32) -> bool {
         if let Some(ref api) = self.codec_api {
-            let bps = bitrate_kbps.max(128).saturating_mul(1_000);
+            let bps = crate::encode_settings::live_bitrate_bps_u32(bitrate_kbps);
             // SAFETY: `api` is live for the lifetime of `self`.
-            unsafe { codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bps)) }
+            let ok = unsafe {
+                codec_api_set(api, &CODECAPI_AV_ENC_COMMON_MEAN_BIT_RATE, ComVariant::u32(bps))
+            };
+            if ok {
+                self.applied_bitrate_bps = bps;
+            }
+            ok
         } else {
             false
+        }
+    }
+
+    fn refresh_applied_bitrate_bps(&mut self) {
+        let mut ty_ptr = nil();
+        // SAFETY: slot 18 on IMFTransform is GetOutputCurrentType.
+        let hr = unsafe {
+            let table = *self.mft.0.cast::<*const P>();
+            let get_ty: unsafe extern "system" fn(P, u32, *mut P) -> i32 =
+                std::mem::transmute(*table.add(18));
+            get_ty(self.mft.0, self.out_stream_id, &mut ty_ptr)
+        };
+        if hr < 0 || ty_ptr.is_null() {
+            return;
+        }
+        let ty = RawCom(ty_ptr);
+        let mut actual_bps: u32 = 0;
+        // SAFETY: slot 7 on IMFAttributes is GetUINT32.
+        let got_hr = unsafe {
+            let table = *ty.0.cast::<*const P>();
+            let get_u32: unsafe extern "system" fn(P, *const G, *mut u32) -> i32 =
+                std::mem::transmute(*table.add(7));
+            get_u32(ty.0, &AVERAGE_BITRATE, &mut actual_bps)
+        };
+        if got_hr >= 0 && actual_bps > 0 {
+            self.applied_bitrate_bps = actual_bps;
         }
     }
 
@@ -2709,6 +2855,72 @@ impl Drop for MfH264LiveEncoder {
         self.video_proc = None;
         self.d3d11_bridge = None;
     }
+}
+
+/// Decode one video frame at `target_frame` (or `target_time_ms`) through the
+/// Windows Media Foundation Source Reader into NV12 (`width * height * 3 / 2` bytes),
+/// enabling native OS codec decoding for AV1, VP9, HEVC 10-bit, VC-1/WMV, MPEG-4, etc.
+#[cfg(windows)]
+pub fn decode_video_frame_nv12(
+    path: &Path,
+    target_frame: u64,
+    target_time_ms: Option<u64>,
+) -> R<(u32, u32, (u32, u32), u64, u64, Vec<u8>)> {
+    let _s = Session::new()?;
+    let r = C::reader(path)?;
+    let info = r.info()?;
+    let (w, h) = info.size;
+    if w < 2 || h < 2 {
+        return Err("Media Foundation reader reported empty video geometry".into());
+    }
+    let fps = if info.fps.0 > 0 && info.fps.1 > 0 {
+        info.fps
+    } else {
+        (24, 1)
+    };
+    let duration_ms = info.ticks / 10_000;
+    r.select(ALL, false)?;
+    r.select(V, true)?;
+    let out_ty = C::ty(VID, NV)?;
+    out_ty.geometry((w, h), info.par, fps)?;
+    r.set(V, &out_ty)?;
+
+    let mut frame_seen = 0u64;
+    let mut first_ts: Option<i64> = None;
+    let mut best: Option<(u64, Vec<u8>)> = None;
+    let target_ms = target_time_ms;
+    loop {
+        let (sample, ts, flags) = r.read(V)?;
+        if flags & 2 != 0 {
+            break;
+        }
+        if sample.is_null() {
+            continue;
+        }
+        let start = *first_ts.get_or_insert(ts);
+        let rel_ms = ((ts - start).max(0) / 10_000) as u64;
+        let hit = match target_ms {
+            Some(ms) => rel_ms >= ms,
+            None => frame_seen >= target_frame,
+        };
+        if hit || best.is_none() {
+            let mut copy = Vec::new();
+            sample.pixels(|p| {
+                copy.extend_from_slice(p);
+                Ok(())
+            })?;
+            best = Some((rel_ms, copy));
+            if hit {
+                break;
+            }
+        }
+        frame_seen += 1;
+        if frame_seen > target_frame.saturating_add(1200) && target_ms.is_none() {
+            break;
+        }
+    }
+    let (time_ms, nv12) = best.ok_or("Media Foundation decoded no video frames")?;
+    Ok((w, h, fps, duration_ms, time_ms, nv12))
 }
 
 #[cfg(test)]

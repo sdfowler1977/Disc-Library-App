@@ -30,6 +30,9 @@
 // for it rather than being removed.
 
 use crate::media_pipeline::compute::parallel_map;
+use disc_library::audio_restoration::{
+    interpolation_phases, LIMITER_GUARD, OVERSAMPLE_HALF, OVERSAMPLE_PHASES, OVERSAMPLE_WIDTH,
+};
 use std::collections::VecDeque;
 
 const PI: f64 = std::f64::consts::PI;
@@ -49,6 +52,7 @@ const RUMBLE_RESONANCE: f64 = 0.5003270373253953;
 const LOUDNESS_OFFSET: f64 = -0.691;
 
 /// The weight a surround channel carries in a loudness measurement.
+#[cfg(test)]
 const SURROUND_WEIGHT: f64 = 1.41;
 
 /// The absolute gate of the measurement, in loudness units.
@@ -76,70 +80,10 @@ const PUBLISHED_RUMBLE: [f64; 5] = [
     0.99007225036621,
 ];
 
-/// The eight-times oversampled peak kernel: a symmetric Kaiser-windowed sinc
-/// with 33 taps per phase across 8 phases (264-tap polyphase FIR).
-const OVERSAMPLE_PHASES: usize = 8;
-const OVERSAMPLE_HALF: usize = 16;
-const OVERSAMPLE_WIDTH: usize = 2 * OVERSAMPLE_HALF + 1;
-const OVERSAMPLE_WINDOW: f64 = 8.5;
-const OVERSAMPLE_RADIUS: f64 = 17.0;
-
-/// Guard factor (-0.13 dB) for the 8x polyphase true-peak limiter so inter-sample
-/// peaks stay strictly below the requested ceiling without excessive headroom loss.
-const LIMITER_GUARD: f64 = 0.985;
-
-/// The ticks of the programme stream clock in one second, and the modulus a
+/// The clock the programme stream clock ticks in, and the modulus a
 /// presentation timestamp wraps at.
 const CLOCK_TICKS_PER_SECOND: i64 = 90000;
 const CLOCK_MODULUS: i64 = 1i64 << 33;
-
-/// The modified Bessel function of the first kind at zero order, by its
-/// series. It shapes the interpolation kernel.
-fn bessel_zero(x: f64) -> f64 {
-    let mut sum = 1.0;
-    let mut term = 1.0;
-    for step in 1..80 {
-        term *= x * x / (4.0 * (step * step) as f64);
-        sum += term;
-    }
-    sum
-}
-
-/// The eight interpolation phases of the true-peak kernel.
-///
-/// Each phase holds one eighth-sample position between two samples, so the
-/// eight together capture inter-sample peaks with sub-0.01 dB passband ripple.
-/// The kernel is a Kaiser-windowed sinc whose window follows the fractional
-/// position of each tap so every phase stays symmetric around its own centre
-/// and sums to one for exact DC reconstruction.
-fn interpolation_phases() -> [[f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES] {
-    let scale = bessel_zero(OVERSAMPLE_WINDOW);
-    let mut phases = [[0.0f64; OVERSAMPLE_WIDTH]; OVERSAMPLE_PHASES];
-    for (phase_index, row) in phases.iter_mut().enumerate() {
-        let phase = phase_index as f64 / OVERSAMPLE_PHASES as f64;
-        let mut sum = 0.0;
-        for (index, tap) in row.iter_mut().enumerate() {
-            let offset = OVERSAMPLE_HALF as f64 - index as f64;
-            let argument = offset + phase;
-            let sinc = if argument == 0.0 {
-                1.0
-            } else {
-                (PI * argument).sin() / (PI * argument)
-            };
-            let edge = (argument / OVERSAMPLE_RADIUS).abs().min(1.0);
-            let window =
-                bessel_zero(OVERSAMPLE_WINDOW * (1.0 - edge * edge).max(0.0).sqrt()) / scale;
-            *tap = sinc * window;
-            sum += *tap;
-        }
-        if sum != 0.0 {
-            for tap in row.iter_mut() {
-                *tap /= sum;
-            }
-        }
-    }
-    phases
-}
 
 /// One two-pole section of the weighting filter, in direct form one.
 struct TwoPole {
@@ -252,34 +196,7 @@ impl KWeighting {
 /// soundtrack carries (ITU-R BS.1770-4 / SMPTE / WAVEFORMATEXTENSIBLE order).
 /// Fronts and centre carry 1.0, surrounds/backs carry 1.41, and LFE carries 0.0.
 fn measurement_weights(channels: usize) -> R<Vec<f64>> {
-    let weights = match channels {
-        1 => vec![1.0],
-        2 => vec![1.0, 1.0],
-        3 => vec![1.0, 1.0, 1.0],
-        4 => vec![1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        5 => vec![1.0, 1.0, 1.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        6 => vec![1.0, 1.0, 1.0, 0.0, SURROUND_WEIGHT, SURROUND_WEIGHT],
-        7 => vec![
-            1.0,
-            1.0,
-            1.0,
-            0.0,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-        ],
-        8 => vec![
-            1.0,
-            1.0,
-            1.0,
-            0.0,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-            SURROUND_WEIGHT,
-        ],
-        other => vec![1.0; other],
-    };
+    let weights = disc_library::audio_restoration::measurement_weights(channels);
     Ok(weights)
 }
 
@@ -355,7 +272,7 @@ pub fn measure_soundtrack(
     let weights = measurement_weights(channels)?;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let (traces, _) = parallel_map(&topology, "audio-loudness-measure", &indices, |&index| {
         measure_channel(samples, channels, index, sample_rate, &phases)
     });
@@ -609,7 +526,7 @@ pub fn limit_to_ceiling(
     let guard_ceiling = ceiling * LIMITER_GUARD;
     let indices: Vec<usize> = (0..channels).collect();
     let phases = interpolation_phases();
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
 
     // Deinterleave and measure 8x oversampled peak envelopes in parallel per channel.
     let (ch_and_peaks, _) = parallel_map(
@@ -854,7 +771,7 @@ pub fn compress(
     }
 
     let indices: Vec<usize> = (0..channels).collect();
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let (compressed, _) = parallel_map(
         &topology,
         "audio-dialogue-compress",

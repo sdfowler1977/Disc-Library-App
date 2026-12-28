@@ -28,6 +28,20 @@ use std::{
 pub mod memory_budget;
 #[path = "../src/overrides.rs"]
 pub mod overrides;
+#[path = "../src/hw_encoder_tuning.rs"]
+pub mod hw_encoder_tuning;
+
+/// The recording sink derives an extra speech-boost track from the primary
+/// audio, and the derivation is written against the crate's own result alias.
+pub mod disc {
+    pub type R<T> = Result<T, String>;
+}
+#[allow(dead_code)]
+#[path = "../src/audio_mastering.rs"]
+pub mod audio_mastering;
+#[allow(dead_code)]
+#[path = "../src/speech_boost.rs"]
+pub mod speech_boost;
 
 pub mod media_pipeline {
     #[path = "../../src/media_pipeline/aac.rs"]
@@ -44,8 +58,21 @@ pub mod media_pipeline {
     pub mod compute;
     #[path = "../../src/media_pipeline/containers.rs"]
     pub mod containers;
+    #[path = "../../src/media_pipeline/ffv1.rs"]
+    pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]
     pub mod h264;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_cdf.rs"]
+    pub mod av1_cdf;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1_dsp.rs"]
+    pub mod av1_dsp;
+    #[allow(dead_code)]
+    #[path = "../../src/media_pipeline/av1.rs"]
+    pub mod av1;
+    #[path = "../../src/media_pipeline/hardware_decode.rs"]
+    pub mod hardware_decode;
     #[path = "../../src/media_pipeline/h264_cabac.rs"]
     pub mod h264_cabac;
     #[path = "../../src/media_pipeline/h264_deblock.rs"]
@@ -64,6 +91,10 @@ pub mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
+    #[path = "../../src/media_pipeline/prores.rs"]
+    pub mod prores;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]
@@ -1439,7 +1470,7 @@ fn operations_ui_formatter_and_widget_control() {
     let controls = widget["controls"].as_object().unwrap();
     assert!(
         controls.len() >= 48,
-        "44 existing controls plus recording_pause, captions, scene_collections, streaming_outputs, disc_mastering, live_chapter_markers, and whep_studio, got {}",
+        "44 existing controls plus recording_pause, captions, scene_collections, streaming_outputs, disc_mastering, live_chapter_markers, whep_studio, and color_scopes, got {}",
         controls.len()
     );
     assert!(controls.contains_key("library_catalog"));
@@ -1458,6 +1489,9 @@ fn operations_ui_formatter_and_widget_control() {
     ] {
         assert!(controls.contains_key(kept), "master control {kept} must survive the merge");
     }
+    let scopes = &controls["color_scopes"];
+    assert_eq!(scopes["label"], json!("Colour grading"));
+    assert_eq!(scopes["actions"], json!(["measure", "grade", "export_lut"]));
     let control = &controls["recording_pause"];
     assert_eq!(control["label"], json!("Recording pause"));
     assert_eq!(control["actions"], json!(["pause", "resume", "toggle", "status"]));

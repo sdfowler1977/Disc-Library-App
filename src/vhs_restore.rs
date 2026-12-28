@@ -11,7 +11,7 @@
 //! [`read_container`] and written by [`write_container`] is documented at the
 //! end of this file.
 
-use crate::disc::{Io, R};
+type R<T> = Result<T, String>;
 use crate::media_pipeline::cleanup::{
     compensate_with_gate, measure_motion_with_cap, MOTION_BLOCK, MOTION_RANGE,
 };
@@ -1698,9 +1698,9 @@ fn take_u64(bytes: &[u8], at: &mut usize) -> R<u64> {
 /// Read the capture container described at the end of this file.
 pub fn read_container(path: &Path) -> R<Container> {
     crate::tape_media::validate_regular_source_path(path)?;
-    let file_len = std::fs::symlink_metadata(path).msg()?.len();
+    let file_len = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?.len();
     crate::tape_media::check_tape_allocation_budget(file_len, "DISCTAPE1 capture read")?;
-    let bytes = std::fs::read(path).msg()?;
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     if bytes.len() < CONTAINER_MAGIC.len() || bytes[..CONTAINER_MAGIC.len()] != CONTAINER_MAGIC {
         return Err(format!(
             "{} is not a tape capture. Raw pictures need --size WIDTHxHEIGHT.",
@@ -2327,7 +2327,7 @@ impl StoredAdvisor {
     pub fn load(path: &Path) -> R<Self> {
         crate::tape_media::validate_regular_source_path(path)?;
         Ok(Self {
-            tuning: parse_tuning(&std::fs::read_to_string(path).msg()?)?,
+            tuning: parse_tuning(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?,
         })
     }
 }
@@ -2771,7 +2771,7 @@ fn bounded_number(args: &[String], index: &mut usize, name: &str, lo: f64, hi: f
     parse_bounded_f64_str(&raw, name, lo, hi)
 }
 
-fn map_media_order(order: crate::tape_media::MediaFieldOrder) -> FieldOrder {
+pub fn map_media_order(order: crate::tape_media::MediaFieldOrder) -> FieldOrder {
     match order {
         crate::tape_media::MediaFieldOrder::Unknown => FieldOrder::Unknown,
         crate::tape_media::MediaFieldOrder::Progressive => FieldOrder::Progressive,
@@ -4308,6 +4308,25 @@ mod tests {
             .filter(|(a, b)| **a >= 80 && **b < 80)
             .count();
         assert_eq!(invented, 0, "The filter must not invent speckle");
+    }
+
+    #[test]
+    fn temporal_denoise_retains_a_cut_after_accumulating_grain() {
+        let (w, h) = (48, 32);
+        let mut filter = TemporalDenoise::new(w, h);
+        let mut out = vec![0; w * h];
+        let mut unfiltered = TemporalDenoise::new(w, h);
+        let mut bypass = out.clone();
+        for seed in [101, 907, 1901, 3001, 4339] {
+            let frame = still(w, h, seed);
+            filter.apply(&frame, 1.0, 2, &mut out);
+            unfiltered.apply(&frame, 0.0, 2, &mut bypass);
+            assert_eq!(bypass, frame);
+        }
+        assert!(local_grain(&out, w, h) < local_grain(&bypass, w, h) * 0.9);
+        let cut = vec![12; w * h];
+        filter.apply(&cut, 1.0, 2, &mut out);
+        assert_eq!(out, cut);
     }
 
     #[test]

@@ -68,14 +68,14 @@ fn directories_offline_subscriptions_refresh_and_guid_rotation() {
     let app = Library::new();
     let path=app.file("stations.xml",r#"<directory>
       <entry><listen_url/></entry>
-      <entry><server_name>Club &amp; Culture</server_name><listen_url>http://ibizasonica.streaming-pro.com:8011/sonicaclub</listen_url><bitrate>192</bitrate><genre>Talk</genre><server_type>audio/mpeg</server_type></entry>
+      <entry><server_name>Club &amp; Culture</server_name><listen_url>http://127.0.0.1:18011/club</listen_url><bitrate>192</bitrate><genre>Talk</genre><server_type>audio/mpeg</server_type></entry>
     </directory>"#);
     let listing = app.call(json!({"action":"discover","source":path,"query":"TALK culture"}));
     assert_eq!(listing["entries"][0]["title"], "Club & Culture");
     assert_eq!(listing["entries"][0]["bitrate_kbps"], 192);
     let station = &listing["entries"][0]["id"];
     app.call(json!({"action":"favorite","id":station}));
-    let path=app.file("feeds.json",r#"{"results":[{"collectionName":"Stories","feedUrl":"http://podcasts.files.bbci.co.uk/p02nrsl2.rss","primaryGenreName":"Drama"},{"name":"Talk","url_resolved":"http://bitsmitter.com:9000/omr","country":"Netherlands","bitrate":128}]}"#);
+    let path=app.file("feeds.json",r#"{"results":[{"collectionName":"Stories","feedUrl":"http://127.0.0.1:18012/stories.rss","primaryGenreName":"Drama"},{"name":"Talk","url_resolved":"http://127.0.0.1:18013/talk","country":"Netherlands","bitrate":128}]}"#);
     assert_eq!(
         app.call(json!({"action":"import","source":path}))["imported"],
         2
@@ -188,7 +188,7 @@ fn nested_playlists_best_variant_and_offline_hls_recording() {
         .contains("loop"));
     let path = app.file(
         "links.m3u",
-        "#EXTM3U\n#EXTINF:-1,Club\nhttp://ibizasonica.streaming-pro.com:8011/sonicaclub\n",
+        "#EXTM3U\n#EXTINF:-1,Club\nhttp://127.0.0.1:18011/club\n",
     );
     assert_eq!(
         app.call(json!({"action":"resolve","source":path}))["details"]["opened"],
@@ -433,13 +433,13 @@ fn interrupted_publication_and_missed_window_recover_without_network() {
     let job = &first["job"];
     let final_path = PathBuf::from(job["output"]["path"].as_str().unwrap());
     let staging = final_path.parent().unwrap().join(format!(
-        "Recording-{}-{}.part",
-        job["id"],
+        "Recording__{}.part",
         job["attempt"].as_str().unwrap()
     ));
     fs::hard_link(&final_path, &staging).unwrap();
     app.call(json!({"action":"schedule","source":path,"repeat_seconds":3600,"duration":30}));
-    let catalog = app.0.join("radio/catalog.json");
+    let jobs_resp = app.call(json!({"action":"jobs"}));
+    let catalog = PathBuf::from(jobs_resp["catalog_path"].as_str().unwrap());
     let mut data: Value = serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
     let jobs = &mut data["jobs"];
     jobs[0]["state"] = json!("publishing");
@@ -503,4 +503,111 @@ fn scheduler_survives_process_exit_and_parallel_claims() {
         "cancelled"
     );
     assert_eq!(app.call(json!({"action":"run_due"}))["jobs"], json!([]));
+}
+
+#[test]
+fn runtime_configurable_directory_endpoints_and_sequence_free_unique_filenames() {
+    let app = Library::new();
+    // Unconfigured directory shortcuts must fail cleanly without reaching any external host.
+    assert!(app
+        .failure(json!({"action":"discover","source":"stations"}))
+        .contains("radio.station_directory_url"));
+    assert!(app
+        .failure(json!({"action":"discover","source":"podcasts"}))
+        .contains("radio.podcast_directory_url"));
+
+    // Configure both directory endpoints via Settings and verify offline local discovery works.
+    let stations_xml = app.file(
+        "local-stations.xml",
+        r#"<directory><entry><server_name>Studio Jazz</server_name><listen_url>http://127.0.0.1:18050/jazz.mp3</listen_url><genre>Jazz</genre><bitrate>256</bitrate><server_type>audio/mpeg</server_type></entry></directory>"#,
+    );
+    let podcasts_opml = app.file(
+        "local-podcasts.opml",
+        r#"<opml version="2.0"><body><outline text="Tech"><outline title="Sound Desk" xmlUrl="http://127.0.0.1:18051/feed.rss"/></outline></body></opml>"#,
+    );
+    parse(
+        app.command()
+            .args([
+                "--settings-set",
+                &format!("radio.station_directory_url={}", stations_xml.display()),
+            ])
+            .output()
+            .unwrap(),
+    );
+    parse(
+        app.command()
+            .args([
+                "--settings-set",
+                &format!("radio.podcast_directory_url={}", podcasts_opml.display()),
+            ])
+            .output()
+            .unwrap(),
+    );
+    let discovered_stations = app.call(json!({"action":"discover","source":"stations"}));
+    assert_eq!(discovered_stations["entries"][0]["title"], "Studio Jazz");
+    let discovered_podcasts = app.call(json!({"action":"discover","source":"podcasts"}));
+    assert_eq!(discovered_podcasts["entries"][0]["title"], "Sound Desk");
+
+    // Master add/search/favorite and unified catalog operations share the same store.
+    let added = app.call(json!({
+        "action": "add",
+        "name": "Local Classical",
+        "genre": "Classical",
+        "url": "http://127.0.0.1:18052/classical.mp3"
+    }));
+    assert_eq!(added["catalog_total"], 3);
+    let master_search = parse(
+        app.command()
+            .args(["--radio-catalog", "search", "--query", "Classical"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(master_search["total_matches"], 1);
+    assert_eq!(master_search["results"][0]["name"], "Local Classical");
+
+    // Two recordings with the same title and same start timestamp must produce distinct,
+    // sequence-free filenames containing no job sequence number.
+    let wav = b"RIFF&\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x02\0\0\0\0\0";
+    let clip_a = app.file("clip-a.wav", wav);
+    let clip_b = app.file("clip-b.wav", wav);
+    let out_dir = app.0.join("recs");
+    let start = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rec_a = app.call(json!({
+        "action": "record",
+        "source": clip_a,
+        "title": "Evening Bulletin",
+        "start": start,
+        "duration": 30,
+        "folder": out_dir
+    }));
+    let rec_b = app.call(json!({
+        "action": "record",
+        "source": clip_b,
+        "title": "Evening Bulletin",
+        "start": start,
+        "duration": 30,
+        "folder": out_dir
+    }));
+    let path_a = PathBuf::from(rec_a["job"]["output"]["path"].as_str().unwrap());
+    let path_b = PathBuf::from(rec_b["job"]["output"]["path"].as_str().unwrap());
+    assert_ne!(path_a, path_b, "same-second recordings must remain unique");
+    assert_eq!(fs::read(&path_a).unwrap(), wav);
+    assert_eq!(fs::read(&path_b).unwrap(), wav);
+    for (rec, path) in [(&rec_a, &path_a), (&rec_b, &path_b)] {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        let job_id = rec["job"]["id"].as_u64().unwrap();
+        assert!(
+            !name.contains(&format!(" - {job_id}")),
+            "filename must not embed job sequence number: {name}"
+        );
+        assert!(
+            !name.contains(&format!("-{job_id}.")),
+            "filename must not end with job sequence number: {name}"
+        );
+        assert!(name.starts_with("Evening Bulletin__"), "{name}");
+        assert!(name.ends_with(".wav"), "{name}");
+    }
 }

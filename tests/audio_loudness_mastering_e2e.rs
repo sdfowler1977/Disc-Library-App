@@ -551,6 +551,155 @@ fn audio_route_mixes_sources_onto_buses_and_writes_every_stem() {
 }
 
 #[test]
+fn live_voice_chain_render_steps_use_the_same_pcm_and_codec_as_direct_delivery() {
+    let dir = scratch("voice-steps");
+    let source = dir.join("talk.wav");
+    tone(&source, 48_000, 1, 1, 650.0, 0.09);
+    let direct = dir.join("direct.flac");
+    let queued = dir.join("queued.flac");
+    let request = json!({
+        "source":source, "output":direct, "voice_preset":"broadcast", "format":"flac",
+        "voice_limiter_lookahead_ms":1.5, "voice_suppression_enabled":false
+    });
+    cli(&dir, &["--live-voice-chain", &request.to_string()]);
+    let mut step = request.clone();
+    let fields = step.as_object_mut().unwrap();
+    fields.remove("source");
+    fields.remove("output");
+    fields.insert("operation".into(), "live_voice_chain".into());
+    let mut render = json!({"action":"render","source":source,"output":queued,
+        "steps":[{"operation":"live_voice_chain","voice_preset":"off"},step]});
+    render["steps"][1]["voice_limiter_lookahead_ms"] = (-1).into();
+    let error = cli_error(&dir, &["--render-queue", &render.to_string()]);
+    assert!(error.contains("voice_limiter_lookahead_ms"), "{error}");
+    assert!(!queued.exists());
+    render["steps"][1]["voice_limiter_lookahead_ms"] = 1.5.into();
+    let result = cli(&dir, &["--render-queue", &render.to_string()]);
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(fs::read(queued).unwrap(), fs::read(direct).unwrap());
+}
+
+#[test]
+fn live_voice_chain_keeps_video_and_routes_real_multitrack_media() {
+    let dir = scratch("voice-media");
+    let endpoint = serve(&dir);
+    let input = dir.join("voice.wav");
+    tone(&input, 48_000, 2, 2, 320.0, 0.15);
+    let replay = endpoint.call("replay_save", json!({
+        "duration_seconds":2, "width":64, "height":48,
+        "name":"voice_input", "source_wav":input
+    }));
+    assert_eq!(replay["isError"], false, "{replay}");
+    let picture = dir.join("program.mkv");
+    let rendered = endpoint.call("live_voice_chain", json!({
+        "source":replay["structuredContent"]["saved"],"output":picture,"voice_preset":"streaming"
+    }));
+    assert_eq!(rendered["isError"], false, "{rendered}");
+    assert_eq!(rendered["structuredContent"]["video_preserved"], true);
+    assert_eq!(decode_and_check(&dir, &picture, 2, 1.5)["has_video"], true);
+
+    let tracks = [
+        pcm_tone(48_000, 2, 1, 310.0, 0.09, *b"spa", "Second"),
+        pcm_tone(48_000, 2, 1, 840.0, 0.18, *b"eng", "First"),
+    ];
+    let multi = dir.join("languages.ogg");
+    fs::write(&multi, disc_library::audio_codecs::ogg::encode_ogg_vorbis(&tracks, 192).unwrap()).unwrap();
+    let all = dir.join("languages.mkv");
+    let result = cli(&dir, &["--live-voice-chain", &json!({
+        "source":multi, "output":all, "voice_preset":"podcast"
+    }).to_string()]);
+    assert_eq!(result["detail"]["tracks"].as_array().unwrap().len(), 2);
+    let check = decode_and_check(&dir, &all, 2, 0.85);
+    assert_eq!(check["audio_tracks"][0]["language"], "eng");
+    assert_eq!(check["audio_tracks"][1]["language"], "spa");
+    for (name, mut args) in [("selected.wav", json!({"track":1})), ("mix.wav", json!({"downmix":true}))] {
+        let destination = dir.join(name);
+        args["source"] = json!(multi);
+        args["output"] = json!(destination);
+        let converted = endpoint.call("live_voice_chain", args);
+        assert_eq!(converted["isError"], false, "{converted}");
+        assert_eq!(converted["structuredContent"]["audio_tracks"], 1);
+        assert_audio(&destination, -1.0);
+    }
+    assert_ne!(wav_samples(&dir.join("selected.wav")), wav_samples(&dir.join("mix.wav")));
+}
+
+#[test]
+fn live_voice_chain_rpc_settings_and_scoped_failure_match_cli_audio() {
+    let dir = scratch("voice-rpc");
+    let source = dir.join("source.wav");
+    tone(&source, 48_000, 2, 1, 8_000.0, 0.36);
+    let endpoint = serve(&dir);
+    let tools = endpoint.rpc("tools/list", json!({}));
+    let schema = &tools["tools"].as_array().unwrap().iter()
+        .find(|tool| tool["name"] == "live_voice_chain").unwrap()["inputSchema"];
+    assert_eq!(schema["required"], json!([]));
+    assert_eq!(schema["oneOf"][0]["required"], json!(["source","output"]));
+    assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
+    let wrapped = &schema["oneOf"][1]["properties"]["input"]["anyOf"][0];
+    assert_eq!(wrapped["required"], json!(["source","output"]));
+    for &field in disc_library::live_voice_chain::FIELD_NAMES {
+        assert!(schema["properties"][field].is_object(), "{field}");
+        assert_eq!(schema["properties"][field], wrapped["properties"][field]);
+    }
+    let set = endpoint.call("settings_set", json!({"key":"audio.voice_preset","value":"broadcast"}));
+    assert_eq!(set["isError"], false, "{set}");
+    let defaults = json!({"voice_ride_ms": 360.0, "voice_target_lufs": -19.5});
+    cli(&dir, &["--settings-set", &format!("live_voice_chain={defaults}")]);
+    let saved = fs::read(dir.join("studio.json")).unwrap();
+    let rejected = endpoint.call("settings_set", json!({
+        "key":"live_voice_chain", "value":r#"{"voice_limiter_release_ms":-1}"#
+    }));
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert_eq!(fs::read(dir.join("studio.json")).unwrap(), saved);
+    let bad_path = dir.join("invalid.wav");
+    for bad in [
+        json!({"voice_de_esser_split_hz": 25000.0}),
+        json!({"track": 0, "downmix": true}),
+        json!({"voice_preset":"unknown"}),
+        json!({"voice_suppression_strength":1.2}),
+        json!({"voice_limiter_lookahead_ms":1.0e100}),
+        json!({"voice_target_lufs": 7.0}),
+    ] {
+        let mut request = bad;
+        request["source"] = json!(source);
+        request["output"] = json!(bad_path);
+        let refused = endpoint.call("live_voice_chain", request);
+        assert_eq!(refused["isError"], true, "{refused}");
+        assert!(!bad_path.exists());
+    }
+    let other = endpoint.call("audio_loudness", json!({
+        "source":source, "output":dir.join("measured.wav")
+    }));
+    assert_eq!(other["isError"], false, "{other}");
+    let served_path = dir.join("served.flac");
+    let mut request = json!({"source":source, "output":served_path,
+        "voice_target_lufs": -18.25, "voice_suppression_enabled":false,
+        "voice_de_esser_attack_ms": 1.5});
+    let served = endpoint.call("live_voice_chain", json!({"input": request.to_string()}));
+    assert_eq!(served["isError"], false, "{served}");
+    let detail = &served["structuredContent"]["detail"];
+    assert_eq!(detail["voice_preset"], "broadcast");
+    assert_eq!(detail["suppression_enabled"], false);
+    assert_eq!(detail["settings"]["voice_ride_ms"].as_f64(), Some(360.0));
+    assert_eq!(detail["target_lufs"], -18.25);
+    assert!(detail["tracks"][0]["sibilance_db"].as_f64().unwrap() > 0.0);
+    let cli_path = dir.join("cli.flac");
+    request["output"] = json!(cli_path);
+    let response = cli(&dir, &["--live-voice-chain", &request.to_string()]);
+    assert_eq!(response["detail"], *detail);
+    assert_eq!(fs::read(&cli_path).unwrap(), fs::read(&served_path).unwrap());
+    let decoded = dir.join("decoded.wav");
+    let again = endpoint.call("live_voice_chain", json!({"input":{
+        "source": served_path,"output":decoded,"voice_preset":"off"
+    }}));
+    assert_eq!(again["isError"], false, "{again}");
+    let samples = wav_samples(&decoded);
+    assert_eq!(samples.len(), 96_000);
+    assert!(samples.iter().any(|s| s.abs() > 0.01));
+}
+
+#[test]
 fn served_operations_reproduce_the_cli_results_byte_for_byte() {
     let dir = scratch("rpc");
     let source = dir.join("tone.wav");
@@ -3233,7 +3382,10 @@ fn saved_defaults_stem_safety_bitrates_true_peak_and_schemas() {
             .unwrap_or_else(|| panic!("missing tool {tool_name}"));
         let schema = &t["inputSchema"];
         assert_eq!(schema["additionalProperties"], json!(false), "{tool_name}");
-        assert_eq!(schema["required"], json!(exp_req), "{tool_name} required");
+        assert_eq!(schema["required"], json!([]));
+        assert_eq!(schema["oneOf"][0]["required"], json!(exp_req), "{tool_name} direct requirements");
+        assert_eq!(schema["oneOf"][1]["required"], json!(["input"]));
+        assert_eq!(schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"], json!(exp_req));
         assert_eq!(
             schema["properties"]["bitrate_kbps"],
             json!({"type": "integer", "minimum": 16, "maximum": 2304}),

@@ -83,20 +83,32 @@ impl LiveLink {
     }
 
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
-        // Pump acknowledgements and loss requests even on a one-way output.
-        self.socket.receive(Duration::from_millis(1))?;
+        // Pump acknowledgements and loss requests even on a one-way output
+        // without blocking or starving behind heavy retransmission flushes.
+        // Surface ICMP peer-unreachable resets before sending the next packet
+        // so established live streams fail over immediately when the peer closes.
+        self.socket.pump_live()?;
         let mut bytes = Vec::with_capacity(9 + packet.payload.len());
         bytes.push(packet.kind);
         bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());
         bytes.extend_from_slice(&packet.payload);
+        let needed = self.socket.link().packets_needed(bytes.len())?;
+        let config = self.socket.link().config();
+        let wait = Duration::from_millis(
+            (config.latency_ms as u64)
+                .saturating_mul(4)
+                .max(1_000)
+                .min(config.peer_idle_timeout_ms),
+        );
+        self.socket.wait_for_send_room(needed, wait)?;
         let sent = self.socket.send_message(&bytes)?;
-        self.socket.receive(Duration::from_millis(1))?;
+        self.socket.pump_live()?;
         Ok(sent)
     }
 
     pub fn receive(&mut self, timeout: Duration) -> Result<Vec<LivePacket>, String> {
         self.socket
-            .receive(timeout)?
+            .receive_live(timeout)?
             .into_iter()
             .map(|message| {
                 if message.payload.len() < 9 {
@@ -116,8 +128,28 @@ impl LiveLink {
     pub fn local_addr(&self) -> Result<SocketAddr, String> {
         self.socket.local_addr()
     }
+    pub fn drain(&mut self, timeout: Duration) -> Result<(), String> {
+        self.socket.drain_unacknowledged(timeout)
+    }
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
+    }
+
+    /// Drain immediately available control/data datagrams without blocking,
+    /// updating peer activity timestamps and surfacing ICMP peer-unreachable
+    /// resets promptly.
+    pub fn pump_live(&mut self) -> Result<(), String> {
+        self.socket.pump_live()
+    }
+
+    /// The round-trip time the last acknowledgement on this link measured,
+    /// in milliseconds. `None` until an acknowledgement has arrived.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.socket.network_rtt_ms()
+    }
+
+    pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
+        self.socket.wire_telemetry()
     }
 }
 
@@ -290,7 +322,7 @@ fn receive(
                         let wait = linger
                             .saturating_duration_since(Instant::now())
                             .min(Duration::from_millis(20));
-                        for followup in link.receive(wait)? {
+                        for followup in link.receive_after_file_ack(wait)? {
                             let payload = followup.payload;
                             if payload.len() == 9 && payload[1..] == sequence.to_be_bytes() {
                                 if payload[0] == b'F' {
@@ -523,7 +555,18 @@ fn live_operation(x: &Value, action: &str) -> Result<Value, String> {
         while packets.len() < count {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("live receive timed out".into());
+                return Err(format!(
+                    "live receive timed out (got={}/{count}, rx_dgrams={}, tx_dgrams={}, discarded={}, base_seq={}, highest_seq={}, buf_len={}, missing={:?}, peer={:?})",
+                    packets.len(),
+                    link.socket.datagrams_received(),
+                    link.socket.datagrams_sent(),
+                    link.socket.discarded_datagrams(),
+                    link.socket.link().receiver().base_sequence(),
+                    link.socket.link().receiver().highest_sequence(),
+                    link.socket.link().receiver().len(),
+                    link.socket.link().receiver().missing_ranges(),
+                    link.socket.peer_addr(),
+                ));
             }
             for packet in link.receive(left.min(Duration::from_millis(20)))? {
                 packets.push(json!({"kind": packet.kind, "pts_ms": packet.pts_ms,

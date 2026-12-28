@@ -1,8 +1,11 @@
+//! Stream resolution, ICY metadata stripping, HLS segment capture, and unique sequence-free recording filenames.
 use super::*;
+use crate::stream_ingest::{self, HlsKeyMethod};
 use directory::Media;
-use disc_library::stream_ingest::{self, HlsKeyMethod};
+use scheduler::Job;
 use std::io::{BufRead, Read, Write};
 use transport::{open, Response};
+use uri::RadioUrl;
 
 enum Input {
     Direct(Response),
@@ -25,7 +28,7 @@ fn media_format(r: &mut Response) -> R<Option<String>> {
         || r.mime.starts_with("text/")
         || matches!(
             ext.as_str(),
-            "m3u" | "m3u8" | "pls" | "xml" | "rss" | "opml" | "atom" | "json"
+            "m3u" | "m3u8" | "pls" | "xml" | "rss" | "opml" | "atom" | "json" | "xspf"
         ) && !r.mime.starts_with("audio/")
     {
         return Ok(None);
@@ -76,7 +79,7 @@ fn media_format(r: &mut Response) -> R<Option<String>> {
     Ok(Some(kind.into()))
 }
 
-pub(super) fn listing(source: &Url) -> R<directory::Listing> {
+pub(super) fn listing(source: &RadioUrl) -> R<directory::Listing> {
     let mut response = open(source.clone())?;
     if let Some(format) = media_format(&mut response)? {
         let mut row = Entry::new("station", &response.station, source);
@@ -145,10 +148,10 @@ fn follow(
             format: "hls".into(),
         });
     }
-    if !matches!(doc.format, "m3u" | "pls" | "hls_master" | "atom" | "rss") {
+    if !matches!(doc.format, "m3u" | "pls" | "hls_master" | "atom" | "rss" | "xspf") {
         return Err("Browse this directory and select a station or feed first".into());
     }
-    if matches!(doc.format, "m3u" | "pls") {
+    if matches!(doc.format, "m3u" | "pls" | "xspf") {
         doc.rows
             .sort_by_key(|r| std::cmp::Reverse((r.bitrate_kbps, r.url.starts_with("https:"))));
     }
@@ -187,8 +190,8 @@ pub(super) fn resolve(entry: Entry, offline: bool) -> R<Value> {
     Ok(json!({"entry":resolved.entry,"format":resolved.format,"details":details}))
 }
 
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
-pub(super) struct Output {
+#[derive(Default, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Output {
     pub path: PathBuf,
     pub bytes: u64,
     pub segments: u64,
@@ -260,7 +263,6 @@ fn direct(
         output.bytes += n as u64;
         remaining -= n;
     }
-    // A successful HTTP reply can contain an error page even with an audio MIME type.
     let recognized = match format {
         "mp3" | "aac" => {
             prefix.starts_with(b"ID3")
@@ -397,14 +399,9 @@ fn segments(
     Ok(format)
 }
 
-pub(super) fn record(job: &Job, mut stop: impl FnMut() -> R<bool>) -> R<Output> {
-    let resolved = follow(
-        job.entry.clone(),
-        false,
-        &mut Vec::new(),
-        &mut 64,
-        &mut stop,
-    )?;
+/// Build a unique, sequence-free filename using sanitized title, UTC date/time,
+/// and a deterministic alphabetic uniqueness tag derived from the job attempt.
+pub(super) fn build_recording_stem(job: &Job) -> String {
     let label = if job.entry.title == job.entry.url {
         "Recording"
     } else {
@@ -421,8 +418,30 @@ pub(super) fn record(job: &Job, mut stop: impl FnMut() -> R<bool>) -> R<Output> 
             }
         })
         .collect();
+    let clean_title = title.trim();
+    let clean_title = if clean_title.is_empty() {
+        "Recording"
+    } else {
+        clean_title
+    };
+    let (year, month, day, hour, minute, second) =
+        civil_utc_components(job.start.min(253_402_300_799) as i64);
+    let tag = safe_unique_tag(&format!("{}|{}|{}", job.entry.url, job.start, job.attempt));
+    format!(
+        "{clean_title}__{year:04}-{month:02}-{day:02}__{hour:02}-{minute:02}-{second:02}Z__{tag}"
+    )
+}
+
+pub(super) fn record(job: &Job, mut stop: impl FnMut() -> R<bool>) -> R<Output> {
+    let resolved = follow(
+        job.entry.clone(),
+        false,
+        &mut Vec::new(),
+        &mut 64,
+        &mut stop,
+    )?;
     fs::create_dir_all(&job.folder).map_err(err)?;
-    let stem = format!("{} - {} - {}", title.trim(), job.start, job.id);
+    let stem = build_recording_stem(job);
     let temp = job.temporary();
     let mut file = File::create_new(&temp).map_err(err)?;
     let mut output = Output::default();

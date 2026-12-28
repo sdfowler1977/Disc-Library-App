@@ -64,16 +64,21 @@ fn radio_catalog_ui_import_favorite_and_scheduled_output() {
     assert_eq!(app.lib.radio.row()["favorite"], true);
     click(&mut app, "lib:radio-schedule");
     assert_eq!(app.lib.radio.page["jobs"][0]["state"], "scheduled");
-    let _worker = crate::radio_catalog::Worker::start();
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         app.poll_radio();
         let job = &app.lib.radio.page["jobs"][0];
         if job["state"] == "completed" {
-            assert_eq!(
-                fs::read(job["output"]["path"].as_str().unwrap()).unwrap(),
-                bytes
+            let saved_path = job["output"]["path"].as_str().unwrap();
+            let file_name = std::path::Path::new(saved_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap();
+            assert!(
+                !file_name.contains(&format!(" - {}", job["id"])),
+                "recording filename must not contain a job sequence number: {file_name}"
             );
+            assert_eq!(fs::read(saved_path).unwrap(), bytes);
             break;
         }
         assert!(Instant::now() < deadline, "{job} {}", app.lib.note);
@@ -102,7 +107,7 @@ impl RadioPanel {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         thread::spawn(move || {
-            let op = crate::radio_catalog::operation;
+            let op = disc_library::stream_ingest::radio_catalog_operation;
             let result = (|| {
                 let mut note = String::new();
                 if let Some(input) = change {
@@ -172,6 +177,11 @@ impl App {
                     });
                     if !note.is_empty() {
                         self.lib.note = note;
+                    }
+                    if radio.kind == "jobs" {
+                        if let Some(worker) = &self.stream_scheduler {
+                            worker.trigger_now();
+                        }
                     }
                 }
                 Err(error) => self.lib.note = error,
@@ -512,7 +522,7 @@ impl App {
             } else if !self.lib.radio.query.is_empty() {
                 "No matches. Change the search terms or select All."
             } else {
-                "Import a local file or select Find stations or Find podcasts to browse a public directory."
+                "Import a local file or configure directory URLs in Settings, then select Find stations or Find podcasts."
             };
             c.txt(x + 16, t + 269, span - 32, hint, 15, false, SOFT);
         }

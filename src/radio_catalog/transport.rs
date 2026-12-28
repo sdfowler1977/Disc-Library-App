@@ -1,57 +1,21 @@
-//! Streaming HTTP and local input. Redirects are resolved against the final document URI.
+//! Streaming HTTP/HTTPS and local file input. Redirects are resolved against the final document URI.
 use super::*;
 use disc_os_ffi::tls_http::TlsStream;
 use std::collections::HashSet;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use url::Position;
+use uri::RadioUrl;
 
-pub(super) fn location(source: &str) -> R<Url> {
-    let source = source.trim();
-    if source.is_empty() {
-        return Err("Choose a file or URL".into());
-    }
-    if source.contains("://") {
-        return checked(Url::parse(source).map_err(err)?, true);
-    }
-    let path = std::path::absolute(source).map_err(err)?;
-    Url::from_file_path(path).map_err(|_| "Invalid local path".into())
+pub(super) fn location(source: &str) -> R<RadioUrl> {
+    uri::location(source)
 }
 
-fn checked(mut u: Url, local: bool) -> R<Url> {
-    if !u.username().is_empty() || u.password().is_some() {
-        return Err("Credentials in URLs are not supported".into());
-    }
-    match u.scheme() {
-        "http" | "https" if u.host().is_some() => (),
-        "file" if local && u.host().is_none() => (),
-        _ => return Err(format!("Unsupported or unsafe URL scheme: {}", u.scheme())),
-    }
-    u.set_fragment(None);
-    Ok(u)
-}
-
-pub(super) fn join(base: &Url, reference: &str) -> R<Url> {
-    let s = reference.trim();
-    if s.is_empty() || s.chars().any(char::is_control) {
-        return Err("Missing or invalid resource URI".into());
-    }
-    let local = base.scheme() == "file";
-    #[cfg(windows)]
-    if local && Path::new(s).is_absolute() && s.as_bytes().get(1) == Some(&b':') {
-        return location(s);
-    }
-    let u = if local && s.starts_with("//") {
-        Url::parse(&format!("https:{s}"))
-    } else {
-        base.join(s)
-    }
-    .map_err(err)?;
-    checked(u, local)
+pub(super) fn join(base: &RadioUrl, reference: &str) -> R<RadioUrl> {
+    base.join(reference)
 }
 
 pub(super) struct Response {
-    pub url: Url,
+    pub url: RadioUrl,
     pub mime: String,
     pub station: String,
     pub genre: String,
@@ -81,6 +45,7 @@ impl Response {
         }
         Ok(bytes)
     }
+
     pub fn text(self) -> R<String> {
         String::from_utf8(self.bytes()?)
             .map_err(|_| "Expected a UTF-8 directory, feed or playlist".into())
@@ -109,6 +74,7 @@ struct Body<R> {
     chunked: bool,
     finished: bool,
 }
+
 impl<R: BufRead> Read for Body<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         use io::{Error, ErrorKind::*};
@@ -145,13 +111,13 @@ impl<R: BufRead> Read for Body<R> {
     }
 }
 
-pub(super) fn open(url: Url) -> R<Response> {
+pub(super) fn open(url: RadioUrl) -> R<Response> {
     request(url, None)
 }
 
 pub(super) type Span = std::ops::Range<u64>;
 
-pub(super) fn resource(url: Url, range: Option<&Span>) -> R<Vec<u8>> {
+pub(super) fn resource(url: RadioUrl, range: Option<&Span>) -> R<Vec<u8>> {
     let result = request(url, range)?.bytes()?;
     if range.is_some_and(|r| r.end - r.start != result.len() as u64) {
         return Err("Incomplete HLS byte range".into());
@@ -159,9 +125,9 @@ pub(super) fn resource(url: Url, range: Option<&Span>) -> R<Vec<u8>> {
     Ok(result)
 }
 
-fn request(mut url: Url, range: Option<&Span>) -> R<Response> {
+fn request(mut url: RadioUrl, range: Option<&Span>) -> R<Response> {
     if url.scheme() == "file" {
-        let path = url.to_file_path().map_err(|_| "Invalid file URL")?;
+        let path = url.to_file_path()?;
         if !path.is_file() {
             return Err(format!("File unavailable: {}", path.display()));
         }
@@ -213,9 +179,14 @@ fn request(mut url: Url, range: Option<&Span>) -> R<Response> {
             || "Icy-MetaData: 1\r\n".into(),
             |r| format!("Range: bytes={}-{}\r\n", r.start, r.end - 1),
         );
-        let target = &url[Position::BeforePath..Position::AfterQuery];
-        let authority = &url[Position::BeforeHost..Position::AfterPort];
-        write!(stream,"GET {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: DiscLibrary\r\n{extra}Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n").map_err(err)?;
+        let target = url.request_target();
+        let authority = url.authority();
+        // Omit User-Agent to keep network requests free of client fingerprints.
+        write!(
+            stream,
+            "GET {target} HTTP/1.1\r\nHost: {authority}\r\n{extra}Accept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        )
+        .map_err(err)?;
         stream.flush().map_err(err)?;
         let mut reader = BufReader::new(stream);
         let mut raw = line(&mut reader).map_err(err)?;
@@ -294,7 +265,6 @@ fn request(mut url: Url, range: Option<&Span>) -> R<Response> {
             finished: false,
         });
         if let Some(span) = range.filter(|_| code == 200) {
-            // An origin may ignore Range and return the whole resource.
             let skipped =
                 io::copy(&mut body.by_ref().take(span.start), &mut io::sink()).map_err(err)?;
             if skipped != span.start {
