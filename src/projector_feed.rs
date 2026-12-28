@@ -36,41 +36,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-/// Parse a studio color source id (`#rrggbb`, `#rrggbbaa`, or named color)
-/// into BGRA bytes matching `capture/studio/recorder.rs`.
-fn parse_color_source_bgra(id: &str) -> [u8; 4] {
-    let trimmed = id.trim();
-    if let Some(hex) = trimmed.strip_prefix('#') {
-        if hex.len() == 6 {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
-                return [b, g, r, 255];
-            }
-        } else if hex.len() == 8 {
-            if let (Ok(r), Ok(g), Ok(b), Ok(a)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-                u8::from_str_radix(&hex[6..8], 16),
-            ) {
-                return [b, g, r, a];
-            }
-        }
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "red" => [32, 32, 220, 255],
-        "green" => [48, 196, 48, 255],
-        "blue" => [220, 96, 32, 255],
-        "cyan" => [220, 200, 32, 255],
-        "amber" | "yellow" => [32, 190, 240, 255],
-        "white" => [235, 235, 235, 255],
-        "black" => [12, 12, 12, 255],
-        _ => [32, 40, 56, 255],
-    }
-}
+use crate::screen_capture::studio::recorder::parse_color_source_bgra;
 
 /// Swap R and B channels (BGRA <-> RGBA) across bounded multicore CPU workers.
 fn swap_rb_with_workers(src: &[u8], workers: usize) -> Vec<u8> {
@@ -373,6 +339,7 @@ fn is_live_capture_kind(kind: SourceKind) -> bool {
             | SourceKind::Srt
             | SourceKind::NetworkStream
             | SourceKind::WhepStream
+            | SourceKind::Browser
     )
 }
 
@@ -419,8 +386,7 @@ impl ProjectorFeed {
         })
     }
 
-    /// Construct a feed directly from an in-memory `SceneSet` (used by unit tests).
-    #[cfg(test)]
+    /// Render a consistent scene snapshot for a preview or projector.
     pub(crate) fn from_scenes(scenes: SceneSet, stamp: Option<(u64, u64)>) -> ProjectorFeed {
         ProjectorFeed {
             scenes,
@@ -581,13 +547,35 @@ impl ProjectorFeed {
                     capture_rect: Some(rect),
                 })
             }
-            SourceKind::Window | SourceKind::GameCapture => {
+            SourceKind::Window => {
                 let rect = resolve_window_rect(&spec.id)?;
                 let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
                 Ok(LiveHandle {
                     source: Box::new(DisplaySource::new(rect, clock)),
                     stop: None,
                     capture_rect: Some(rect),
+                })
+            }
+            SourceKind::GameCapture => {
+                let src = crate::screen_capture::studio::scene_sources::GameCaptureFrameSource::from_spec(&spec.id);
+                Ok(LiveHandle {
+                    source: Box::new(src),
+                    stop: None,
+                    capture_rect: None,
+                })
+            }
+            SourceKind::Browser => {
+                let stop = Arc::new(AtomicBool::new(false));
+                let src = crate::screen_capture::studio::scene_sources::BrowserFrameSource::open_spec(
+                    &spec.id,
+                    1280,
+                    720,
+                    stop.clone(),
+                )?;
+                Ok(LiveHandle {
+                    source: Box::new(src),
+                    stop: Some(stop),
+                    capture_rect: None,
                 })
             }
             SourceKind::Srt => {
@@ -776,7 +764,7 @@ impl ProjectorFeed {
     }
 
     /// Render one studio target (`program`, `preview`, `multiview`, `scene:<name>`, `source:<name>`).
-    fn frame_for(&mut self, target: &str) -> R<StudioFrame> {
+    pub(crate) fn frame_for(&mut self, target: &str) -> R<StudioFrame> {
         match target {
             "program" => {
                 let scene = self
@@ -838,21 +826,30 @@ impl ProjectorFeed {
                 // Audio-only source contributes no video pixels to the canvas.
                 Ok(None)
             }
+            SourceKind::Image | SourceKind::ImageSlideshow => {
+                if let Some(cached) = self.media_cache.get(&spec.id) {
+                    return Ok(Some(cached.clone()));
+                }
+                let mut src = crate::screen_capture::studio::scene_sources::ImageFrameSource::open_spec(&spec.id)?;
+                if let Some(frame) = src.read_frame()? {
+                    self.media_cache.insert(spec.id.clone(), frame.clone());
+                    return Ok(Some(frame));
+                }
+                Ok(None)
+            }
             SourceKind::Text => {
-                let mut src = crate::screen_capture::studio::sources::TextFrameSource::new(
+                let mut src = crate::screen_capture::studio::scene_sources::TextFrameSource::from_spec(
                     &spec.id,
-                    canvas_w.max(64),
-                    canvas_h.max(32),
-                    24,
-                    [255, 255, 255, 255],
-                )?;
+                    canvas_w,
+                    canvas_h,
+                );
                 src.read_frame()
             }
             SourceKind::NestedScene | SourceKind::Group => {
                 // Nested scenes and groups are composed by the scene graph; standalone fallback yields transparent frame.
                 Ok(None)
             }
-            SourceKind::MediaFile | SourceKind::Image | SourceKind::ImageSlideshow => {
+            SourceKind::MediaFile => {
                 if let Some(cached) = self.media_cache.get(&spec.id) {
                     return Ok(Some(cached.clone()));
                 }
