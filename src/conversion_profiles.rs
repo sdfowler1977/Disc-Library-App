@@ -14,7 +14,7 @@ mod transcode;
 type R<T> = Result<T, String>;
 
 pub const GOALS: [(&str, &str); 4] = [
-    ("edit", "Edit in Premiere Pro"),
+    ("edit", "Edit in NLE"),
     ("archive", "Keep an archive"),
     ("share", "Share a video"),
     ("broadcast", "Broadcast replay"),

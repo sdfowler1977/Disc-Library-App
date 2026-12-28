@@ -94,7 +94,7 @@ impl Clock {
         }
         let g = gcd_u64(u64::from(n), u64::from(d)) as u32;
         let fps = (n / g, d / g);
-        // Represent `fps = (n, d)` exactly in FCP 7 XML `<rate><timebase>T</timebase><ntsc>B</ntsc></rate>`:
+        // Represent `fps = (n, d)` exactly in standard XML interchange `<rate><timebase>T</timebase><ntsc>B</ntsc></rate>`:
         // - Integer rates `(n, 1)`: `timebase = n, ntsc = false, unit_scale = 1`.
         // - NTSC pull-down rates where `d | 1001` and scaling reduces `timebase < n`:
         //   `(T * 1000 / 1001) / unit_scale == n / d`.

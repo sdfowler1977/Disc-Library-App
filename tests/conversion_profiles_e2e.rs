@@ -1215,7 +1215,7 @@ fn conversion_profiles_xml_timebase_preserves_exact_rational_rates_on_real_mater
         (25, 2, 4)
     );
 
-    // Verify FCP 7 XML preserves exact 12.5 fps timing via timebase=25, ntsc=FALSE, 2 edit units/frame
+    // Verify standard XML interchange preserves exact 12.5 fps timing via timebase=25, ntsc=FALSE, 2 edit units/frame
     // instead of silently rounding to 13 fps.
     let xml = fs::read_to_string(half_rate_mov.with_extension("xml")).unwrap();
     assert!(
