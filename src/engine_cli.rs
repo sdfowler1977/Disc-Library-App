@@ -1792,6 +1792,18 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "dds_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The DDS sequence action must be text")?,
+            };
+            let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown dds_sequence field {key:?}"));
+                }
+            }
+        }
         "scene_cut" => {
             crate::scene_cut::validate_request_fields(fields)?;
         }
@@ -7516,6 +7528,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "midi_control"
             | "premiere_ingest"
             | "bmp_sequence"
+            | "dds_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -7550,6 +7563,19 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
         Some(crate::clip_color_match::allowed_fields_for_action(action)?)
+    } else if name == "dds_sequence" {
+        // The three actions of a texture sequence read different fields, and
+        // most of them are settings. A saved compression, header or naming
+        // preference would otherwise reach an import that never reads one and
+        // be refused there, so the fields an action does not read are dropped
+        // before the saved settings are merged in.
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("export");
+        let allowed = crate::dds_sequence::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
     } else {
         None
     };
@@ -7704,6 +7730,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
+                | "dds_sequence"
         ) {
             // Keep the panel's request alongside the built fields instead of
             // moving it into them, so the saved settings below only fill what
@@ -7859,6 +7886,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "webp_sequence" => Some("webp_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
+        "dds_sequence" => Some("dds_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
@@ -8006,6 +8034,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             // setting that the action does not read is left out rather than
             // carried into a request the action would refuse.
             if let Some(allowed) = &timecode_slate_allowed {
+                if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            // The same holds for an operation whose actions read different
+            // fields: a setting the chosen action does not read must not ride
+            // into a request that action would refuse, even when the setting
+            // still carries its built-in value.
+            if let Some(allowed) = action_allowed {
                 if !allowed.contains(&field) {
                     continue;
                 }
@@ -8608,6 +8645,7 @@ pub(crate) fn run_operation(
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
+        "dds_sequence" => crate::dds_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))

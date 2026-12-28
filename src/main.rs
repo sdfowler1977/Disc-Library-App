@@ -123,6 +123,7 @@ mod webp;
 mod webp_sequence;
 mod qoi_sequence;
 mod bmp_sequence;
+mod dds_sequence;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;

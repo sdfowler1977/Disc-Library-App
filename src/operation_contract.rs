@@ -103,6 +103,14 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
+        "dds_sequence" => {
+            props["compression"] = json!(
+                {"type":"string","enum":["uncompressed_rgba","bc1","bc2","bc3"]}
+            );
+            props["header"] = json!({"type":"string","enum":["classic","dx10"]});
+            props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+            props["folder"] = text.clone();
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
