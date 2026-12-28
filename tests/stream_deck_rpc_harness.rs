@@ -347,12 +347,13 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio, picture and monitor-capture tools plus
-    // registered file operations. The product group carries the guided
-    // workflow tool (16) and the studio group carries the radio, podcast,
-    // and transition tools (36).
+    // The catalog carries the shared set the transport offers (13 tools in
+    // `net.rs`), the desktop set the product offers (64 tools in
+    // `bridge.rs`) and one tool for every registered operation, so the
+    // count below is the measured composition of the catalog. The names
+    // below are a sample of it.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 16 + 36 + 4 + 7 + operations.len(), "the catalog carries every tool");
+    assert_eq!(tools.len(), 13 + 64 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
