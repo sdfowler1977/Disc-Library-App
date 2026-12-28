@@ -18,11 +18,12 @@
 //! weighted sum of named evidence items, and the report prints each one so a
 //! human can judge the detector instead of trusting it.
 
-use crate::disc::R;
 use crate::intro_credits_markers::store::Marker;
 use crate::intro_credits_markers::Settings;
 use serde_json::{json, Value};
 use std::path::Path;
+
+type R<T> = Result<T, String>;
 
 /// The number of spectral bands in one audio fingerprint block.
 pub const FINGERPRINT_BANDS: usize = 16;
@@ -290,13 +291,14 @@ fn analyse_audio(path: &Path, settings: &Settings) -> R<Option<AudioAnalysis>> {
         .map(|&db| 10.0f64.powf(db / 20.0) <= silence_threshold)
         .collect();
     let silence_runs = runs_from_mask(&quiet, settings.audio_block_ms, settings.silence_min_ms);
+    let absent = fingerprints.is_empty();
     Ok(Some(AudioAnalysis {
         rate,
         block_ms: settings.audio_block_ms,
         fingerprints,
         rms_db,
         silence_runs,
-        absent: fingerprints.is_empty(),
+        absent,
     }))
 }
 
@@ -359,7 +361,7 @@ fn sample_stride(fps: f64, target_fps: f64) -> usize {
 
 /// Decodes every sampled frame of an MP4-family source and measures it.
 fn analyse_mp4_video(path: &Path, settings: &Settings, fps: f64) -> R<Option<VideoAnalysis>> {
-    use crate::media_pipeline::mp4::{self, Mp4Track};
+    use crate::media_pipeline::mp4;
     let tracks = mp4::read_tracks(path)?;
     let Some(video) = tracks.iter().find(|track| track.is_video()) else {
         return Ok(None);
@@ -415,7 +417,7 @@ fn analyse_mp4_video(path: &Path, settings: &Settings, fps: f64) -> R<Option<Vid
         "hvc1" | "hev1" => {
             let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
             let mut decoder =
-                crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(&video.avcc_record)?;
+                crate::media_pipeline::hevc::dec::HvccStreamDecoder::from_hvcc(&video.avcc_record)?;
             for index in 0..video.sizes.len() {
                 if emitted >= cap {
                     break;
@@ -448,9 +450,421 @@ fn analyse_mp4_video(path: &Path, settings: &Settings, fps: f64) -> R<Option<Vid
     Ok(Some(analysis))
 }
 
+/// One EBML variable-size integer: its value and the offset just past it. An
+/// ID keeps every bit of the first byte; a size drops the marker bit.
+fn ebml_vint(data: &[u8], at: usize, id: bool) -> R<(u64, usize)> {
+    let first = *data.get(at).ok_or("Truncated Matroska element")?;
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || at + width > data.len() {
+        return Err("Invalid Matroska variable integer".into());
+    }
+    let mut value = if id { u64::from(first) } else { u64::from(first) & (0xff >> width) };
+    for &byte in &data[at + 1..at + width] {
+        value = (value << 8) | u64::from(byte);
+    }
+    Ok((value, at + width))
+}
+
+/// One EBML element size: `None` marks the unknown-size sentinel.
+fn ebml_vint_size(data: &[u8], at: usize) -> R<(Option<u64>, usize)> {
+    let first = *data.get(at).ok_or("Truncated Matroska element")?;
+    let width = first.leading_zeros() as usize + 1;
+    if width > 8 || at + width > data.len() {
+        return Err("Invalid Matroska variable integer".into());
+    }
+    let mask = 0xffu64 >> width;
+    let mut value = u64::from(first) & mask;
+    let mut unknown = value == mask;
+    for &byte in &data[at + 1..at + width] {
+        unknown &= byte == 0xff;
+        value = (value << 8) | u64::from(byte);
+    }
+    Ok((if unknown { None } else { Some(value) }, at + width))
+}
+
+/// A big-endian EBML unsigned integer payload.
+fn ebml_uint(data: &[u8]) -> R<u64> {
+    if data.len() > 8 {
+        return Err("Matroska integer too large".into());
+    }
+    Ok(data.iter().fold(0u64, |value, byte| (value << 8) | u64::from(*byte)))
+}
+
+/// Reads the element at `at`: its ID, its body span, and whether its size was
+/// the unknown-size sentinel. An unknown size ends the scan at `end`.
+fn ebml_element(data: &[u8], at: usize, end: usize) -> R<(u64, usize, usize, bool)> {
+    let (id, body) = ebml_vint(data, at, true)?;
+    let (size, start) = ebml_vint_size(data, body)?;
+    let (finish, unknown) = match size {
+        Some(size) => {
+            let size = usize::try_from(size).map_err(|_| "Matroska element too large")?;
+            (
+                start
+                    .checked_add(size)
+                    .filter(|&finish| finish <= end)
+                    .ok_or("Matroska element exceeds parent")?,
+                false,
+            )
+        }
+        None => (end, true),
+    };
+    Ok((id, start, finish, unknown))
+}
+
+/// Visits every child element of `data[start..end]`, skipping EBML padding.
+fn ebml_visit(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    mut visit: impl FnMut(u64, usize, usize) -> R<()>,
+) -> R<()> {
+    let mut at = start;
+    while at < end {
+        if data[at] == 0 {
+            while at < end && data[at] == 0 {
+                at += 1;
+            }
+            if at >= end {
+                break;
+            }
+        }
+        let (id, body, finish, _) = ebml_element(data, at, end)?;
+        visit(id, body, finish)?;
+        at = finish;
+    }
+    Ok(())
+}
+
+/// The element IDs that terminate an unknown-size cluster.
+fn cluster_sibling(id: u64) -> bool {
+    matches!(
+        id,
+        0x1853_8067
+            | 0x1F43_B675
+            | 0x1654_AE6B
+            | 0x1549_A966
+            | 0x114D_9B74
+            | 0x1C53_BB6B
+            | 0x1A45_DFA3
+            | 0x1941_A469
+            | 0x1043_A770
+            | 0x1254_C367
+    )
+}
+
+/// An unknown-size cluster ends at the next sibling element, never at a byte
+/// pattern inside the compressed payload.
+fn cluster_extent(data: &[u8], start: usize, end: usize) -> usize {
+    let mut at = start;
+    while at < end {
+        let Ok((id, _, finish, _)) = ebml_element(data, at, end) else {
+            break;
+        };
+        if cluster_sibling(id) {
+            return at;
+        }
+        at = finish;
+    }
+    end
+}
+
+/// One block's track, relative timecode, and the payload span of each lace.
+fn block_layout(data: &[u8], start: usize, end: usize) -> R<(u64, i16, Vec<(usize, usize)>)> {
+    let (track, mut at) = ebml_vint(data, start, false)?;
+    if track == 0 {
+        return Err("Invalid Matroska block track".into());
+    }
+    if at + 3 > end {
+        return Err("Truncated Matroska block".into());
+    }
+    let relative = i16::from_be_bytes([data[at], data[at + 1]]);
+    let flags = data[at + 2];
+    at += 3;
+    let mode = flags & 6;
+    let count = if mode == 0 {
+        1
+    } else {
+        if at >= end {
+            return Err("Truncated Matroska lace count".into());
+        }
+        let laces = data[at];
+        at += 1;
+        if laces == 0 {
+            return Err("Invalid single-frame Matroska lace".into());
+        }
+        usize::from(laces) + 1
+    };
+    let mut lengths = Vec::with_capacity(count);
+    match mode {
+        2 => {
+            for _ in 1..count {
+                let mut len = 0usize;
+                loop {
+                    if at >= end {
+                        return Err("Truncated Xiph lace size".into());
+                    }
+                    let byte = data[at];
+                    at += 1;
+                    len += usize::from(byte);
+                    if len > end - at {
+                        return Err("Xiph lace exceeds block".into());
+                    }
+                    if byte != 255 {
+                        break;
+                    }
+                }
+                lengths.push(len);
+            }
+        }
+        4 => {
+            let even = (end - at) / count;
+            lengths.extend(std::iter::repeat_n(even, count - 1));
+        }
+        6 => {
+            let (first, next) = ebml_vint(data, at, false)?;
+            at = next;
+            lengths.push(usize::try_from(first).map_err(|_| "Invalid first EBML lace size")?);
+            while lengths.len() < count - 1 {
+                let (encoded, next) = ebml_vint(data, at, false)?;
+                let vint_width = next - at;
+                at = next;
+                let delta = i128::from(encoded) - ((1i128 << (vint_width * 7 - 1)) - 1);
+                let previous = *lengths.last().ok_or("Invalid EBML lace size")? as i128;
+                lengths.push(usize::try_from(previous + delta).map_err(|_| "Invalid EBML lace size")?);
+            }
+        }
+        _ => {}
+    }
+    let taken: usize = lengths.iter().sum();
+    if taken > end - at {
+        return Err("Matroska lace exceeds block".into());
+    }
+    lengths.push(end - at - taken);
+    let cursor = at;
+    let spans = lengths
+        .iter()
+        .map(|&len| {
+            if len == 0 {
+                Err("Empty Matroska packet".to_string())
+            } else {
+                Ok((cursor, cursor + len))
+            }
+        })
+        .collect::<R<Vec<(usize, usize)>>>();
+    Ok((track, relative, spans?))
+}
+
+/// The video track of one Matroska source plus every access unit in decode
+/// order, with presentation times relative to the first displayed picture.
+struct MkvVideoPackets {
+    codec: String,
+    config: Vec<u8>,
+    width: usize,
+    height: usize,
+    /// Access units in container/decode order.
+    packets: Vec<Vec<u8>>,
+    /// Presentation time of each packet in decode order, in nanoseconds.
+    pts_ns: Vec<i64>,
+}
+
+/// Reads one TrackEntry and keeps it when it is the video track.
+fn mkv_video_track(
+    data: &[u8],
+    start: usize,
+    end: usize,
+) -> R<Option<(u64, String, Vec<u8>, usize, usize)>> {
+    let mut number = 0u64;
+    let mut kind = 0u64;
+    let mut codec = String::new();
+    let mut private = Vec::new();
+    let mut width = 0usize;
+    let mut height = 0usize;
+    ebml_visit(data, start, end, |id, body, finish| {
+        let value = &data[body..finish];
+        match id {
+            0xD7 => number = ebml_uint(value)?,
+            0x83 => kind = ebml_uint(value)?,
+            0x86 => {
+                codec = std::str::from_utf8(value)
+                    .map_err(|_| "Invalid Matroska codec name")?
+                    .trim_end_matches('\0')
+                    .to_owned();
+            }
+            0x63A2 => private = value.to_vec(),
+            0xE0 => {
+                ebml_visit(data, body, finish, |vid, vbody, vfinish| {
+                    match vid {
+                        0xB0 => width = ebml_uint(&data[vbody..vfinish])? as usize,
+                        0xBA => height = ebml_uint(&data[vbody..vfinish])? as usize,
+                        _ => {}
+                    }
+                    Ok(())
+                })?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    if kind != 1 {
+        return Ok(None);
+    }
+    Ok(Some((number, codec, private, width, height)))
+}
+
+/// Demuxes the video track of one Matroska source without any external tool.
+fn matroska_video_packets(path: &Path) -> R<MkvVideoPackets> {
+    let data = std::fs::read(path).map_err(|e| format!("Read {}: {e}", path.display()))?;
+    let file_len = data.len();
+    let mut scale = 1_000_000u64;
+    let mut video: Option<(u64, String, Vec<u8>, usize, usize)> = None;
+    let mut found: Vec<(i128, Vec<u8>)> = Vec::new();
+
+    let mut segment: Option<(usize, usize)> = None;
+    let mut at = 0;
+    while at < file_len {
+        if data[at] == 0 {
+            while at < file_len && data[at] == 0 {
+                at += 1;
+            }
+            if at >= file_len {
+                break;
+            }
+        }
+        let (id, body, finish, unknown) = ebml_element(&data, at, file_len)?;
+        at = finish;
+        if id == 0x1853_8067 {
+            segment = Some((body, if unknown { file_len } else { finish }));
+            break;
+        }
+    }
+    let (seg_start, seg_end) = segment.ok_or("Matroska has no Segment")?;
+
+    let mut pos = seg_start;
+    while pos < seg_end {
+        if data[pos] == 0 {
+            while pos < seg_end && data[pos] == 0 {
+                pos += 1;
+            }
+            if pos >= seg_end {
+                break;
+            }
+        }
+        let (id, body, finish, unknown) = ebml_element(&data, pos, seg_end)?;
+        let finish = if unknown {
+            match id {
+                0x1F43_B675 => cluster_extent(&data, body, finish),
+                _ => return Err("Matroska non-streaming element has unknown size".into()),
+            }
+        } else {
+            finish
+        };
+        match id {
+            0x1549_A966 => {
+                ebml_visit(&data, body, finish, |kid, kbody, kfinish| {
+                    if kid == 0x2AD7_B1 {
+                        scale = ebml_uint(&data[kbody..kfinish])?;
+                    }
+                    Ok(())
+                })?;
+            }
+            0x1654_AE6B => {
+                ebml_visit(&data, body, finish, |tid, tbody, tfinish| {
+                    if tid == 0xAE {
+                        if let Some(track) = mkv_video_track(&data, tbody, tfinish)? {
+                            if video.is_some() {
+                                return Err("Invalid or duplicate Matroska track number".into());
+                            }
+                            video = Some(track);
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            0x1F43_B675 => {
+                let video_number = video.as_ref().map(|video| video.0);
+                let mut base = 0i128;
+                let mut at = body;
+                while at < finish {
+                    if data[at] == 0 {
+                        while at < finish && data[at] == 0 {
+                            at += 1;
+                        }
+                        if at >= finish {
+                            break;
+                        }
+                    }
+                    let (cid, cbody, cfinish, _) = ebml_element(&data, at, finish)?;
+                    at = cfinish;
+                    match cid {
+                        0xE7 => base = i128::from(ebml_uint(&data[cbody..cfinish])?),
+                        0xA3 | 0xA0 => {
+                            let block = if cid == 0xA3 {
+                                Some((cbody, cfinish))
+                            } else {
+                                let mut block = None;
+                                ebml_visit(&data, cbody, cfinish, |bid, bbody, bfinish| {
+                                    if bid == 0xA1 && block.is_none() {
+                                        block = Some((bbody, bfinish));
+                                    }
+                                    Ok(())
+                                })?;
+                                block
+                            };
+                            let Some((bstart, bend)) = block else {
+                                continue;
+                            };
+                            let (track, relative, spans) = block_layout(&data, bstart, bend)?;
+                            if video_number.is_some_and(|number| number == track) {
+                                let start =
+                                    (base + i128::from(relative)) * i128::from(scale.max(1));
+                                for (start_byte, end_byte) in spans {
+                                    found.push((start, data[start_byte..end_byte].to_vec()));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        pos = finish;
+    }
+
+    let (_number, codec, config, width, height) =
+        video.ok_or("Matroska has no video track")?;
+    if !matches!(codec.as_str(), "V_MPEG4/ISO/AVC" | "V_MPEGH/ISO/HEVC") {
+        return Err(format!("Unsupported Matroska video codec {codec}"));
+    }
+    if found.is_empty() {
+        return Err("Matroska contains no video frames".into());
+    }
+    if scale == 0 {
+        return Err("Invalid Matroska timestamp scale".into());
+    }
+    let first = found.iter().map(|&(start, _)| start).min().unwrap_or(0);
+    let pts_ns = found
+        .iter()
+        .map(|&(start, _)| {
+            i64::try_from((start - first).checked_mul(i128::from(scale)).ok_or(
+                "Matroska timestamp overflow",
+            )?)
+            .map_err(|_| "Matroska timestamp overflow".to_string())
+        })
+        .collect::<R<Vec<i64>>>()?;
+    Ok(MkvVideoPackets {
+        codec,
+        config,
+        width,
+        height,
+        packets: found.into_iter().map(|(_, packet)| packet).collect(),
+        pts_ns,
+    })
+}
+
 /// Decodes every sampled frame of a Matroska source and measures it.
 fn analyse_mkv_video(path: &Path, settings: &Settings, fps: f64) -> R<Option<VideoAnalysis>> {
-    let packets = crate::legacy_footage::matroska_video_packets(path)?;
+    let packets = matroska_video_packets(path)?;
     if packets.width == 0 || packets.height == 0 {
         return Ok(None);
     }
@@ -496,7 +910,7 @@ fn analyse_mkv_video(path: &Path, settings: &Settings, fps: f64) -> R<Option<Vid
         }
         "V_MPEGH/ISO/HEVC" => {
             let mut decoder =
-                crate::legacy_footage::hevc::dec::HvccStreamDecoder::from_hvcc(&packets.config)?;
+                crate::media_pipeline::hevc::dec::HvccStreamDecoder::from_hvcc(&packets.config)?;
             for index in 0..packets.packets.len() {
                 if emitted >= cap {
                     break;
@@ -601,7 +1015,7 @@ pub fn analyse_file(path: &Path, settings: &Settings) -> R<FileAnalysis> {
         .unwrap_or(0);
     let fps = profile
         .frame_rate
-        .filter(|(numerator, denominator)| *denominator != 0)
+        .filter(|(_, denominator)| *denominator != 0)
         .map(|(numerator, denominator)| numerator as f64 / denominator as f64)
         .unwrap_or(0.0);
     let mut notes = Vec::new();
@@ -699,6 +1113,7 @@ fn best_repeat(
 }
 
 /// One episode's contribution to the batch decision.
+#[derive(Clone)]
 struct EpisodeSignals {
     /// The head fingerprint range searched for a shared opening theme.
     head: std::ops::Range<usize>,
@@ -797,7 +1212,7 @@ pub fn match_batch(analyses: &[FileAnalysis], settings: &Settings) -> BatchResul
         let Some(audio) = analysis.audio.as_ref() else {
             continue;
         };
-        let Some(signals) = signals[index].clone() else {
+        let Some(own) = signals[index].clone() else {
             continue;
         };
         let strong: Vec<(usize, f64)> = partners[index]
@@ -825,7 +1240,7 @@ pub fn match_batch(analyses: &[FileAnalysis], settings: &Settings) -> BatchResul
         };
         let Some(found) = best_repeat(
             &audio.fingerprints,
-            signals.head.clone(),
+            own.head.clone(),
             &best_audio.fingerprints,
             best_signals.head.clone(),
             min_blocks,
@@ -859,7 +1274,7 @@ pub fn match_batch(analyses: &[FileAnalysis], settings: &Settings) -> BatchResul
         let Some(audio) = analysis.audio.as_ref() else {
             continue;
         };
-        let Some(signals) = signals[index].clone() else {
+        let Some(own) = signals[index].clone() else {
             continue;
         };
         let mut evidence: Vec<String> = Vec::new();
@@ -877,7 +1292,7 @@ pub fn match_batch(analyses: &[FileAnalysis], settings: &Settings) -> BatchResul
             };
             let Some(found) = best_repeat(
                 &audio.fingerprints,
-                signals.tail.clone(),
+                own.tail.clone(),
                 &partner_audio.fingerprints,
                 partner_signals.tail.clone(),
                 min_blocks,
@@ -894,9 +1309,9 @@ pub fn match_batch(analyses: &[FileAnalysis], settings: &Settings) -> BatchResul
         }
         if let Some(head) = best_repeat(
             &audio.fingerprints,
-            signals.head.clone(),
+            own.head.clone(),
             &audio.fingerprints,
-            signals.tail.clone(),
+            own.tail.clone(),
             min_blocks,
             step,
         )
@@ -914,7 +1329,7 @@ pub fn match_batch(analyses: &[FileAnalysis], settings: &Settings) -> BatchResul
         let end_ms = analysis
             .duration_ms
             .max(start_ms + min_blocks as u64 * audio.block_ms);
-        let confidence = (0.45 + 0.35 * score + 0.1 * usize::from(evidence.len() > 1))
+        let confidence = (0.45 + 0.35 * score + 0.1 * f64::from(evidence.len() > 1))
             .clamp(0.0, 0.95);
         credits[index].push(Marker {
             kind: "end_credits".to_owned(),
@@ -1043,7 +1458,7 @@ pub fn single_file_markers(analysis: &FileAnalysis, settings: &Settings) -> Vec<
             .map(|run| run.start_ms);
         if let Some(boundary_ms) = boundary {
             let mut evidence = vec![format!("silence_boundary:{boundary_ms}")];
-            let mut confidence = 0.55;
+            let mut confidence = 0.55f64;
             if let Some(video) = analysis.video.as_ref() {
                 if video
                     .black_runs
@@ -1081,7 +1496,7 @@ pub fn single_file_markers(analysis: &FileAnalysis, settings: &Settings) -> Vec<
             .max_by_key(|run| run.end_ms);
         if let Some(run) = run {
             let mut evidence = vec![format!("credit_visual_run:{}-{}", run.start_ms, run.end_ms)];
-            let mut confidence = 0.7;
+            let mut confidence = 0.7f64;
             if let Some(theme) = theme_match(analysis, settings) {
                 if theme >= settings.match_threshold {
                     evidence.push(format!("theme_self_match:{theme:.3}"));

@@ -62,6 +62,7 @@ pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
 pub use disc_library::library_export;
+pub use disc_library::intro_credits_markers;
 mod per_app_audio;
 mod game_capture;
 #[allow(dead_code)] mod mp4_mux;

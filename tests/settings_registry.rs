@@ -3,6 +3,7 @@
 
 pub use disc_library::audio_ducking;
 pub use disc_library::audials_autotag;
+pub use disc_library::intro_credits_markers;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::media_hub;

@@ -22,10 +22,11 @@
 pub mod detect;
 pub mod store;
 
-use crate::disc::R;
 use crate::intro_credits_markers::store::{Marker, MarkerStore};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+type R<T> = Result<T, String>;
 
 /// The marker kinds this operation produces and accepts.
 pub const MARKER_KINDS: [&str; 4] = ["intro", "recap", "preview", "end_credits"];
@@ -302,9 +303,11 @@ impl Settings {
         settings.duration_ms = object.get("duration_ms").and_then(Value::as_u64);
         settings.sample_fps = bounded_f64(object, "sample_fps", settings.sample_fps, 0.25, 10.0)?;
         settings.black_threshold =
-            bounded_u64(object, "black_threshold", settings.black_threshold, 0, 255)? as u8;
+            bounded_u64(object, "black_threshold", u64::from(settings.black_threshold), 0, 255)?
+                as u8;
         settings.black_spread =
-            bounded_u64(object, "black_spread", settings.black_spread, 0, 255)? as u8;
+            bounded_u64(object, "black_spread", u64::from(settings.black_spread), 0, 255)?
+                as u8;
         settings.black_min_ms =
             bounded_u64(object, "black_min_ms", settings.black_min_ms, 0, 600_000)?;
         settings.silence_threshold_db =
@@ -673,12 +676,14 @@ fn run_analyses(
         }
     });
     let mut out = Vec::with_capacity(count);
-    for (index, slot) in slots.into_iter().enumerate() {
+    for (index, (slot, failure_slot)) in
+        slots.into_iter().zip(failures.into_iter()).enumerate()
+    {
         let analysis = slot.into_inner().unwrap_or_else(|e| e.into_inner());
         match analysis {
             Some(analysis) => out.push(analysis),
             None => {
-                let failure = failures[index].into_inner().unwrap_or_else(|e| e.into_inner());
+                let failure = failure_slot.into_inner().unwrap_or_else(|e| e.into_inner());
                 return Err(failure.unwrap_or_else(|| {
                     format!("{} could not be analysed", paths[index].display())
                 }));
@@ -700,11 +705,10 @@ fn markers_action(settings: &Settings) -> R<Value> {
                 None => {
                     // The GUI's marker panel carries the fields at the top
                     // level, so a hand-made marker can be built from them.
-                    let kind = settings
-                        .kind
-                        .as_str()
-                        .filter(|kind| !kind.is_empty())
-                        .ok_or("The add action needs a marker object or a kind")?;
+                    let kind = settings.kind.as_str();
+                    if kind.is_empty() {
+                        return Err("The add action needs a marker object or a kind".to_owned());
+                    }
                     if !MARKER_KINDS.contains(&kind) {
                         return Err(format!("Unknown marker kind '{kind}'"));
                     }
@@ -898,7 +902,7 @@ fn export(settings: &Settings) -> R<Value> {
         let path = base.with_file_name(format!(
             "{}.{}",
             base.file_stem()
-                .map(|stem| stem.to_string_lossy().to_owned())
+                .map(|stem| stem.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "markers".to_owned()),
             store::SIDECAR_SUFFIX
         ));

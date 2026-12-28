@@ -8,9 +8,10 @@
 //! action edits it by hand, and `export` renders it as chapters and as
 //! sidecar metadata. Nothing here touches the media file itself.
 
-use crate::disc::R;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+
+type R<T> = Result<T, String>;
 
 /// The sidecar file name suffix, shared by every tool that reads markers.
 pub const SIDECAR_SUFFIX: &str = "intro-markers.json";
@@ -186,11 +187,13 @@ impl MarkerStore {
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::new(path.parent().unwrap_or(Path::new(".")).join(
-                    path.file_stem()
-                        .map(|stem| stem.to_string_lossy().trim_end_matches(".intro-markers").to_owned())
-                        .unwrap_or_default(),
-                )));
+                return Ok(Self::new(
+                    &path.parent().unwrap_or(Path::new(".")).join(
+                        path.file_stem()
+                            .map(|stem| stem.to_string_lossy().trim_end_matches(".intro-markers").to_owned())
+                            .unwrap_or_default(),
+                    ),
+                ));
             }
             Err(error) => return Err(format!("Read {}: {error}", path.display())),
         };
