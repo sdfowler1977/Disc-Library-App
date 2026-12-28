@@ -551,6 +551,51 @@ fn audio_route_mixes_sources_onto_buses_and_writes_every_stem() {
 }
 
 #[test]
+fn live_voice_chain_keeps_video_and_routes_real_multitrack_media() {
+    let dir = scratch("voice-media");
+    let endpoint = serve(&dir);
+    let input = dir.join("voice.wav");
+    tone(&input, 48_000, 2, 2, 320.0, 0.15);
+    let replay = endpoint.call("replay_save", json!({
+        "duration_seconds":2, "width":64, "height":48,
+        "name":"voice_input", "source_wav":input
+    }));
+    assert_eq!(replay["isError"], false, "{replay}");
+    let picture = dir.join("program.mkv");
+    let rendered = endpoint.call("live_voice_chain", json!({
+        "source":replay["structuredContent"]["saved"],"output":picture,"voice_preset":"streaming"
+    }));
+    assert_eq!(rendered["isError"], false, "{rendered}");
+    assert_eq!(rendered["structuredContent"]["video_preserved"], true);
+    assert_eq!(decode_and_check(&dir, &picture, 2, 1.5)["has_video"], true);
+
+    let tracks = [
+        pcm_tone(48_000, 2, 1, 310.0, 0.09, *b"spa", "Second"),
+        pcm_tone(48_000, 2, 1, 840.0, 0.18, *b"eng", "First"),
+    ];
+    let multi = dir.join("languages.ogg");
+    fs::write(&multi, disc_library::audio_codecs::ogg::encode_ogg_vorbis(&tracks, 192).unwrap()).unwrap();
+    let all = dir.join("languages.mkv");
+    let result = cli(&dir, &["--live-voice-chain", &json!({
+        "source":multi, "output":all, "voice_preset":"podcast"
+    }).to_string()]);
+    assert_eq!(result["detail"]["tracks"].as_array().unwrap().len(), 2);
+    let check = decode_and_check(&dir, &all, 2, 0.85);
+    assert_eq!(check["audio_tracks"][0]["language"], "eng");
+    assert_eq!(check["audio_tracks"][1]["language"], "spa");
+    for (name, mut args) in [("selected.wav", json!({"track":1})), ("mix.wav", json!({"downmix":true}))] {
+        let destination = dir.join(name);
+        args["source"] = json!(multi);
+        args["output"] = json!(destination);
+        let converted = endpoint.call("live_voice_chain", args);
+        assert_eq!(converted["isError"], false, "{converted}");
+        assert_eq!(converted["structuredContent"]["audio_tracks"], 1);
+        assert_audio(&destination, -1.0);
+    }
+    assert_ne!(wav_samples(&dir.join("selected.wav")), wav_samples(&dir.join("mix.wav")));
+}
+
+#[test]
 fn live_voice_chain_rpc_settings_and_scoped_failure_match_cli_audio() {
     let dir = scratch("voice-rpc");
     let source = dir.join("source.wav");

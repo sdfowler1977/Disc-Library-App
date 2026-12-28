@@ -403,17 +403,27 @@ impl VoiceChainSettings {
             return Err("The voice chain needs a positive sample rate and channel count".into());
         }
         if self.de_esser.enabled && self.de_esser.split_hz >= f64::from(rate) / 2.0 {
-            return Err(format!("voice_de_esser_split_hz must be below half the sample rate ({rate} Hz)"));
+            return Err(format!(
+                "voice_de_esser_split_hz must be below half the sample rate ({rate} Hz)"
+            ));
         }
-        let front = if self.noise.enabled { self.noise.quality.frame() } else { 0 };
+        let front = if self.noise.enabled {
+            self.noise.quality.frame()
+        } else {
+            0
+        };
         if !self.loudness.enabled {
             return Ok(front);
         }
         let requested = (self.loudness.lookahead_ms / 1000.0 * f64::from(rate)).round() as usize;
-        let delay = requested.max(OVERSAMPLE_HALF).checked_add(OVERSAMPLE_HALF + front)
+        let delay = requested
+            .max(OVERSAMPLE_HALF)
+            .checked_add(OVERSAMPLE_HALF + front)
             .ok_or("Voice limiter delay exceeds addressable memory")?;
         // Delay line, sliding peak values and candidates, and the drain buffer.
-        let bytes = delay.checked_mul(channels).and_then(|n| n.checked_mul(4 * size_of::<f64>()))
+        let bytes = delay
+            .checked_mul(channels)
+            .and_then(|n| n.checked_mul(4 * size_of::<f64>()))
             .ok_or("Voice limiter delay exceeds addressable memory")?;
         if bytes as u64 > crate::memory_budget::shared_system_policy().system_ceiling() {
             return Err("Voice limiter delay exceeds the selected memory budget".into());
@@ -439,17 +449,16 @@ impl VoiceChainSettings {
     /// them off again.
     pub fn from_values(values: &Map<String, Value>) -> R<Self> {
         let preset = match values.get("voice_preset") {
-            Some(Value::String(name)) => {
-                VoicePreset::from_name(name).ok_or_else(|| format!("Unknown voice preset {name:?}"))?
-            }
+            Some(Value::String(name)) => VoicePreset::from_name(name)
+                .ok_or_else(|| format!("Unknown voice preset {name:?}"))?,
             None => VoicePreset::Off,
             Some(other) => return Err(format!("The voice preset must be a name, it is {other}")),
         };
         let mut settings = preset.settings();
         if let Some(value) = values.get("voice_suppression_enabled") {
-            settings.noise.enabled = value
-                .as_bool()
-                .ok_or_else(|| "The voice noise suppression switch must be true or false".to_string())?;
+            settings.noise.enabled = value.as_bool().ok_or_else(|| {
+                "The voice noise suppression switch must be true or false".to_string()
+            })?;
         }
         if let Some(value) = values.get("voice_suppression_strength") {
             settings.noise.strength = fraction(value, "voice noise suppression strength")?;
@@ -489,9 +498,9 @@ impl VoiceChainSettings {
             settings.de_esser.max_reduction_db = amount * 2.0;
         }
         if let Some(value) = values.get("voice_loudness_enabled") {
-            settings.loudness.enabled = value
-                .as_bool()
-                .ok_or_else(|| "The voice loudness ride switch must be true or false".to_string())?;
+            settings.loudness.enabled = value.as_bool().ok_or_else(|| {
+                "The voice loudness ride switch must be true or false".to_string()
+            })?;
         }
         if let Some(value) = values.get("voice_target_lufs") {
             settings.loudness.target_lufs = value
@@ -520,22 +529,30 @@ impl VoiceChainSettings {
             }
         }
         if let Some(value) = values.get("voice_suppression_speech_presence") {
-            settings.noise.speech_presence = value.as_bool().ok_or("Invalid voice_suppression_speech_presence")?;
+            settings.noise.speech_presence = value
+                .as_bool()
+                .ok_or("Invalid voice_suppression_speech_presence")?;
         }
         if let Some(value) = values.get("voice_de_esser_threshold_db") {
-            settings.de_esser.threshold_db = value.as_f64().ok_or("Invalid voice_de_esser_threshold_db")?;
+            settings.de_esser.threshold_db = value
+                .as_f64()
+                .ok_or("Invalid voice_de_esser_threshold_db")?;
         }
         if let Some(value) = values.get("voice_de_esser_max_reduction_db") {
-            settings.de_esser.max_reduction_db = value.as_f64().ok_or("Invalid voice_de_esser_max_reduction_db")?;
+            settings.de_esser.max_reduction_db = value
+                .as_f64()
+                .ok_or("Invalid voice_de_esser_max_reduction_db")?;
         }
         if let Some(value) = values.get("voice_de_esser_quality") {
             settings.de_esser.quality = value.as_f64().ok_or("Invalid voice_de_esser_quality")?;
         }
         if let Some(value) = values.get("voice_de_esser_attack_ms") {
-            settings.de_esser.attack_ms = value.as_f64().ok_or("Invalid voice_de_esser_attack_ms")?;
+            settings.de_esser.attack_ms =
+                value.as_f64().ok_or("Invalid voice_de_esser_attack_ms")?;
         }
         if let Some(value) = values.get("voice_de_esser_release_ms") {
-            settings.de_esser.release_ms = value.as_f64().ok_or("Invalid voice_de_esser_release_ms")?;
+            settings.de_esser.release_ms =
+                value.as_f64().ok_or("Invalid voice_de_esser_release_ms")?;
         }
         if let Some(value) = values.get("voice_de_esser_mix") {
             settings.de_esser.mix = value.as_f64().ok_or("Invalid voice_de_esser_mix")?;
@@ -550,7 +567,8 @@ impl VoiceChainSettings {
             settings.loudness.max_cut_db = value.as_f64().ok_or("Invalid voice_max_cut_db")?;
         }
         if let Some(value) = values.get("voice_limiter_attack_ms") {
-            settings.loudness.attack_ms = value.as_f64().ok_or("Invalid voice_limiter_attack_ms")?;
+            settings.loudness.attack_ms =
+                value.as_f64().ok_or("Invalid voice_limiter_attack_ms")?;
         }
         settings.validate()?;
         Ok(settings)
@@ -563,7 +581,10 @@ impl VoiceChainSettings {
             "voice_preset".into(),
             Value::String(self.preset.name().to_string()),
         );
-        values.insert("voice_suppression_enabled".into(), Value::Bool(self.noise.enabled));
+        values.insert(
+            "voice_suppression_enabled".into(),
+            Value::Bool(self.noise.enabled),
+        );
         values.insert(
             "voice_suppression_strength".into(),
             number_value(self.noise.strength),
@@ -576,7 +597,10 @@ impl VoiceChainSettings {
             "voice_suppression_quality".into(),
             Value::String(self.noise.quality.name().to_string()),
         );
-        values.insert("voice_de_esser_enabled".into(), Value::Bool(self.de_esser.enabled));
+        values.insert(
+            "voice_de_esser_enabled".into(),
+            Value::Bool(self.de_esser.enabled),
+        );
         values.insert(
             "voice_de_esser_split_hz".into(),
             number_value(self.de_esser.split_hz),
@@ -585,7 +609,10 @@ impl VoiceChainSettings {
             "voice_de_esser_amount_db".into(),
             number_value(self.de_esser.range_db),
         );
-        values.insert("voice_loudness_enabled".into(), Value::Bool(self.loudness.enabled));
+        values.insert(
+            "voice_loudness_enabled".into(),
+            Value::Bool(self.loudness.enabled),
+        );
         values.insert(
             "voice_target_lufs".into(),
             number_value(self.loudness.target_lufs),
@@ -602,17 +629,44 @@ impl VoiceChainSettings {
             "voice_limiter_lookahead_ms".into(),
             number_value(self.loudness.lookahead_ms),
         );
-        values.insert("voice_suppression_speech_presence".into(), Value::Bool(self.noise.speech_presence));
-        values.insert("voice_de_esser_threshold_db".into(), number_value(self.de_esser.threshold_db));
-        values.insert("voice_de_esser_max_reduction_db".into(), number_value(self.de_esser.max_reduction_db));
-        values.insert("voice_de_esser_quality".into(), number_value(self.de_esser.quality));
-        values.insert("voice_de_esser_attack_ms".into(), number_value(self.de_esser.attack_ms));
-        values.insert("voice_de_esser_release_ms".into(), number_value(self.de_esser.release_ms));
+        values.insert(
+            "voice_suppression_speech_presence".into(),
+            Value::Bool(self.noise.speech_presence),
+        );
+        values.insert(
+            "voice_de_esser_threshold_db".into(),
+            number_value(self.de_esser.threshold_db),
+        );
+        values.insert(
+            "voice_de_esser_max_reduction_db".into(),
+            number_value(self.de_esser.max_reduction_db),
+        );
+        values.insert(
+            "voice_de_esser_quality".into(),
+            number_value(self.de_esser.quality),
+        );
+        values.insert(
+            "voice_de_esser_attack_ms".into(),
+            number_value(self.de_esser.attack_ms),
+        );
+        values.insert(
+            "voice_de_esser_release_ms".into(),
+            number_value(self.de_esser.release_ms),
+        );
         values.insert("voice_de_esser_mix".into(), number_value(self.de_esser.mix));
         values.insert("voice_ride_ms".into(), number_value(self.loudness.ride_ms));
-        values.insert("voice_max_boost_db".into(), number_value(self.loudness.max_boost_db));
-        values.insert("voice_max_cut_db".into(), number_value(self.loudness.max_cut_db));
-        values.insert("voice_limiter_attack_ms".into(), number_value(self.loudness.attack_ms));
+        values.insert(
+            "voice_max_boost_db".into(),
+            number_value(self.loudness.max_boost_db),
+        );
+        values.insert(
+            "voice_max_cut_db".into(),
+            number_value(self.loudness.max_cut_db),
+        );
+        values.insert(
+            "voice_limiter_attack_ms".into(),
+            number_value(self.loudness.attack_ms),
+        );
         values
     }
 
@@ -706,22 +760,31 @@ impl VoiceChainSettings {
                 settings.loudness.lookahead_ms = lookahead;
             }
         }
-        if let Some(v) = chosen("audio.voice_suppression_speech_presence").and_then(|value| value.as_bool()) {
+        if let Some(v) =
+            chosen("audio.voice_suppression_speech_presence").and_then(|value| value.as_bool())
+        {
             settings.noise.speech_presence = v;
         }
-        if let Some(v) = chosen("audio.voice_de_esser_threshold_db").and_then(|value| value.as_float()) {
+        if let Some(v) =
+            chosen("audio.voice_de_esser_threshold_db").and_then(|value| value.as_float())
+        {
             settings.de_esser.threshold_db = v;
         }
-        if let Some(v) = chosen("audio.voice_de_esser_max_reduction_db").and_then(|value| value.as_float()) {
+        if let Some(v) =
+            chosen("audio.voice_de_esser_max_reduction_db").and_then(|value| value.as_float())
+        {
             settings.de_esser.max_reduction_db = v;
         }
         if let Some(v) = chosen("audio.voice_de_esser_quality").and_then(|value| value.as_float()) {
             settings.de_esser.quality = v;
         }
-        if let Some(v) = chosen("audio.voice_de_esser_attack_ms").and_then(|value| value.as_float()) {
+        if let Some(v) = chosen("audio.voice_de_esser_attack_ms").and_then(|value| value.as_float())
+        {
             settings.de_esser.attack_ms = v;
         }
-        if let Some(v) = chosen("audio.voice_de_esser_release_ms").and_then(|value| value.as_float()) {
+        if let Some(v) =
+            chosen("audio.voice_de_esser_release_ms").and_then(|value| value.as_float())
+        {
             settings.de_esser.release_ms = v;
         }
         if let Some(v) = chosen("audio.voice_de_esser_mix").and_then(|value| value.as_float()) {
@@ -736,7 +799,8 @@ impl VoiceChainSettings {
         if let Some(v) = chosen("audio.voice_max_cut_db").and_then(|value| value.as_float()) {
             settings.loudness.max_cut_db = v;
         }
-        if let Some(v) = chosen("audio.voice_limiter_attack_ms").and_then(|value| value.as_float()) {
+        if let Some(v) = chosen("audio.voice_limiter_attack_ms").and_then(|value| value.as_float())
+        {
             settings.loudness.attack_ms = v;
         }
         settings
@@ -824,7 +888,10 @@ fn transform(re: &mut [f64], im: &mut [f64], inverse: bool) {
                 let odd = even + len / 2;
                 let (xr, xi) = (re[even], im[even]);
                 let (yr, yi) = (re[odd], im[odd]);
-                let (tr, ti) = (yr * factor_re - yi * factor_im, yr * factor_im + yi * factor_re);
+                let (tr, ti) = (
+                    yr * factor_re - yi * factor_im,
+                    yr * factor_im + yi * factor_re,
+                );
                 re[even] = xr + tr;
                 im[even] = xi + ti;
                 re[odd] = xr - tr;
@@ -865,9 +932,17 @@ impl PeakWindow {
     fn new(capacity: usize) -> R<Self> {
         let mut values = VecDeque::new();
         let mut candidates = VecDeque::new();
-        values.try_reserve_exact(capacity + 1).map_err(|e| e.to_string())?;
-        candidates.try_reserve_exact(capacity).map_err(|e| e.to_string())?;
-        Ok(Self { values, candidates, capacity })
+        values
+            .try_reserve_exact(capacity + 1)
+            .map_err(|e| e.to_string())?;
+        candidates
+            .try_reserve_exact(capacity)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            values,
+            candidates,
+            capacity,
+        })
     }
 
     /// Add a value and drop the ones that fall out of the window.
@@ -877,17 +952,17 @@ impl PeakWindow {
             let oldest = self.values.pop_front().unwrap_or(0.0);
             // The value that left the window is the oldest, so it can only be
             // the front of the candidates.
-            if self.candidates.front().is_some_and(|front| *front == oldest) {
+            if self
+                .candidates
+                .front()
+                .is_some_and(|front| *front == oldest)
+            {
                 // The front candidate is the oldest of the candidates and the
                 // oldest value left the window, so it goes with it.
                 self.candidates.pop_front();
             }
         }
-        while self
-            .candidates
-            .back()
-            .is_some_and(|back| *back < value)
-        {
+        while self.candidates.back().is_some_and(|back| *back < value) {
             self.candidates.pop_back();
         }
         self.candidates.push_back(value);
@@ -1147,8 +1222,14 @@ impl SuppressorChannel {
         }
         for index in 0..hop {
             let norm = self.overlap_norm[index];
-            let value = if norm > 1e-9 { self.overlap[index] / norm } else { 0.0 };
-            if full { self.ready.push_back(value); }
+            let value = if norm > 1e-9 {
+                self.overlap[index] / norm
+            } else {
+                0.0
+            };
+            if full {
+                self.ready.push_back(value);
+            }
             self.overlap[index] = 0.0;
             self.overlap_norm[index] = 0.0;
         }
@@ -1181,7 +1262,9 @@ impl NoiseSuppressor {
     fn new(channels: usize, quality: VoiceQuality) -> Self {
         let frame = quality.frame();
         Self {
-            channels: (0..channels).map(|_| SuppressorChannel::new(frame)).collect(),
+            channels: (0..channels)
+                .map(|_| SuppressorChannel::new(frame))
+                .collect(),
             frame,
             hop: quality.hop(),
             position: 0,
@@ -1225,7 +1308,12 @@ impl NoiseSuppressor {
     /// the sample it belongs to: the stage holds the length of its frame and
     /// lets the content out at the same place in the stream every time, so
     /// the pieces of a capture join up without a step between them.
-    fn process(&mut self, samples: &mut [f64], channels: usize, settings: &NoiseSuppressionSettings) {
+    fn process(
+        &mut self,
+        samples: &mut [f64],
+        channels: usize,
+        settings: &NoiseSuppressionSettings,
+    ) {
         if samples.is_empty() || channels == 0 {
             return;
         }
@@ -1351,9 +1439,7 @@ impl LoudnessMeter {
         let (shelf, rumble) = weighting_filters(rate as f64);
         let weights = crate::audio_restoration::measurement_weights(channels);
         Self {
-            filters: (0..channels.max(1))
-                .map(|_| (shelf, rumble))
-                .collect(),
+            filters: (0..channels.max(1)).map(|_| (shelf, rumble)).collect(),
             weights,
             block_energy: 0.0,
             block_count: 0,
@@ -1459,7 +1545,9 @@ impl LoudnessStage {
             attack_coefficient: 1.0 - (-1.0 / (settings.attack_ms / 1000.0 * rate as f64)).exp(),
             release_coefficient: 1.0 - (-1.0 / (release_ms / 1000.0 * rate as f64)).exp(),
             guard: ceiling * LIMITER_GUARD,
-            lines: (0..channels).map(|_| LimiterLine::new(delay)).collect::<R<_>>()?,
+            lines: (0..channels)
+                .map(|_| LimiterLine::new(delay))
+                .collect::<R<_>>()?,
             detectors: (0..channels)
                 .map(|_| TruePeakChannel::new(lookahead))
                 .collect::<R<_>>()?,
@@ -1490,7 +1578,9 @@ impl LimiterLine {
     /// A line that holds the given number of samples.
     fn new(length: usize) -> R<Self> {
         let mut queue = VecDeque::new();
-        queue.try_reserve_exact(length + 1).map_err(|e| e.to_string())?;
+        queue
+            .try_reserve_exact(length + 1)
+            .map_err(|e| e.to_string())?;
         Ok(Self { queue, length })
     }
 
@@ -1641,8 +1731,17 @@ impl VoiceChain {
         let delay = settings.latency_frames(self.rate, self.channels)?;
         if settings.loudness.enabled {
             if self.programme.is_none() || self.settings.loudness != settings.loudness {
-                let front = if settings.noise.enabled { settings.noise.quality.frame() } else { 0 };
-                self.programme = Some(LoudnessStage::new(self.rate, self.channels, &settings.loudness, delay - front)?);
+                let front = if settings.noise.enabled {
+                    settings.noise.quality.frame()
+                } else {
+                    0
+                };
+                self.programme = Some(LoudnessStage::new(
+                    self.rate,
+                    self.channels,
+                    &settings.loudness,
+                    delay - front,
+                )?);
             }
         } else {
             self.programme = None;
@@ -1655,7 +1754,8 @@ impl VoiceChain {
         while self.sources.is_empty() {
             self.sources
                 .push(NoiseSuppressor::new(self.channels, quality));
-            self.sibilance.push((0..self.channels).map(|_| None).collect());
+            self.sibilance
+                .push((0..self.channels).map(|_| None).collect());
             self.alignment.push(DelayLine::new(0, self.channels));
         }
         for source in &mut self.sources {
@@ -1746,10 +1846,13 @@ impl VoiceChain {
         if source >= self.sources.len() {
             while self.sources.len() <= source {
                 let quality = self.settings.noise.quality;
-                self.sources.push(NoiseSuppressor::new(self.channels, quality));
-                self.sibilance.push((0..self.channels).map(|_| None).collect());
+                self.sources
+                    .push(NoiseSuppressor::new(self.channels, quality));
+                self.sibilance
+                    .push((0..self.channels).map(|_| None).collect());
                 if self.alignment.len() < self.sources.len() {
-                    self.alignment.push(DelayLine::new(self.source_latency(), self.channels));
+                    self.alignment
+                        .push(DelayLine::new(self.source_latency(), self.channels));
                 }
             }
             if self.settings.de_esser.enabled {
@@ -1773,7 +1876,11 @@ impl VoiceChain {
         // The control works on one channel at a time and every channel holds
         // its own state, so one channel does not read the envelope the other
         // one left behind.
-        let mut plane = if self.settings.de_esser.enabled { vec![0.0f64; frames] } else { Vec::new() };
+        let mut plane = if self.settings.de_esser.enabled {
+            vec![0.0f64; frames]
+        } else {
+            Vec::new()
+        };
         for channel_index in 0..channels {
             let Some(control) = self.sibilance[source][channel_index].as_mut() else {
                 continue;
@@ -1804,8 +1911,7 @@ impl VoiceChain {
             return Ok(());
         }
         while self.alignment.len() <= source {
-            self.alignment
-                .push(DelayLine::new(latency, self.channels));
+            self.alignment.push(DelayLine::new(latency, self.channels));
         }
         let line = &mut self.alignment[source];
         if line.length() != latency {
@@ -1889,7 +1995,9 @@ impl VoiceChain {
             stage.limiter_gain += coefficient * (required - stage.limiter_gain);
             // The smoothed attack can still be above the safe gain when a
             // short lookahead expires. Enforce the linked bound at release.
-            let departing = stage.detectors.iter()
+            let departing = stage
+                .detectors
+                .iter()
                 .filter_map(|channel| channel.peaks.values.front().copied())
                 .fold(0.0, f64::max);
             if departing > stage.guard {
@@ -1948,7 +2056,10 @@ impl VoiceChain {
             return Err("The voice recording contains no samples".into());
         }
         let channels = self.channels;
-        let delay = self.latency().checked_mul(channels).ok_or("Voice delay overflow")?;
+        let delay = self
+            .latency()
+            .checked_mul(channels)
+            .ok_or("Voice delay overflow")?;
         // Process the body in place. Only the delayed tail needs extra storage.
         let mut tail = Vec::new();
         tail.try_reserve_exact(delay).map_err(|e| e.to_string())?;
@@ -1980,7 +2091,9 @@ impl VoiceChain {
                 let correction = stage.guard / peak;
                 for value in samples.iter_mut() {
                     *value *= correction;
-                    if pcm { *value = f64::from(*value as f32); }
+                    if pcm {
+                        *value = f64::from(*value as f32);
+                    }
                 }
                 self.report.limiter_db += 20.0 * correction.log10();
                 peak = self.recording_peak(samples);
@@ -1998,8 +2111,12 @@ impl VoiceChain {
         let mut peak = 0.0f64;
         for index in 0..self.channels {
             let mut detector = TruePeakDetector::new();
-            for value in samples[index..].iter().step_by(self.channels).copied()
-                .chain(std::iter::repeat_n(0.0, OVERSAMPLE_HALF)) {
+            for value in samples[index..]
+                .iter()
+                .step_by(self.channels)
+                .copied()
+                .chain(std::iter::repeat_n(0.0, OVERSAMPLE_HALF))
+            {
                 if let Some(measured) = detector.push(value) {
                     peak = peak.max(measured);
                 }
@@ -2020,9 +2137,7 @@ mod live_voice_chain_tests {
     fn sine(frequency: f64, seconds: f64, amplitude: f64) -> Vec<f64> {
         let count = (RATE as f64 * seconds) as usize;
         (0..count)
-            .map(|index| {
-                amplitude * (2.0 * PI * frequency * index as f64 / RATE as f64).sin()
-            })
+            .map(|index| amplitude * (2.0 * PI * frequency * index as f64 / RATE as f64).sin())
             .collect()
     }
 
@@ -2049,8 +2164,14 @@ mod live_voice_chain_tests {
     #[test]
     fn the_presets_carry_the_levels_they_are_named_for() {
         assert_eq!(VoicePreset::Podcast.settings().loudness.target_lufs, -16.0);
-        assert_eq!(VoicePreset::Streaming.settings().loudness.target_lufs, -14.0);
-        assert_eq!(VoicePreset::Broadcast.settings().loudness.target_lufs, -23.0);
+        assert_eq!(
+            VoicePreset::Streaming.settings().loudness.target_lufs,
+            -14.0
+        );
+        assert_eq!(
+            VoicePreset::Broadcast.settings().loudness.target_lufs,
+            -23.0
+        );
         assert!(!VoicePreset::Off.settings().active());
         assert!(VoicePreset::Podcast.settings().active());
     }
@@ -2195,7 +2316,9 @@ mod live_voice_chain_tests {
         assert_eq!(samples.len(), length);
         // The tail of the recording holds the voice again, so the chain has
         // not thrown the programme away.
-        assert!(samples[length - 100..].iter().any(|sample| sample.abs() > 0.05));
+        assert!(samples[length - 100..]
+            .iter()
+            .any(|sample| sample.abs() > 0.05));
     }
 
     #[test]
@@ -2254,7 +2377,9 @@ mod live_voice_chain_tests {
     #[test]
     fn repeated_peaks_expire_individually() {
         let mut window = PeakWindow::new(3).unwrap();
-        for v in [1.0, 1.0, 0.3, 0.2] { window.push(v); }
+        for v in [1.0, 1.0, 0.3, 0.2] {
+            window.push(v);
+        }
         assert_eq!(window.maximum(), 1.0);
         window.push(0.1);
         assert_eq!(window.maximum(), 0.3);
@@ -2273,7 +2398,10 @@ mod live_voice_chain_tests {
             samples[2713] = -0.75;
             let before = samples.clone();
             chain.process_recording(&mut samples).unwrap();
-            assert!(samples.iter().zip(before).all(|(a,b)| (a-b).abs() < 1e-10));
+            assert!(samples
+                .iter()
+                .zip(before)
+                .all(|(a, b)| (a - b).abs() < 1e-10));
             assert!((chain.report().true_peak_dbtp - 20.0 * 0.75f64.log10()).abs() < 1e-8);
         }
     }
@@ -2289,9 +2417,9 @@ mod live_voice_chain_tests {
         let mut samples = vec![1.0, 0.25, 0.0, 0.0, -1.0, -0.25];
         samples.resize(samples.len() + chain.latency() * 2, 0.0);
         chain.process_programme(&mut samples).unwrap();
-        for index in [chain.latency()*2, samples.len()-2] {
+        for index in [chain.latency() * 2, samples.len() - 2] {
             let peak = samples[index].abs();
-            assert!(peak > 0.15 && peak <= 10f64.powf(-12.0/20.0), "{peak}");
+            assert!(peak > 0.15 && peak <= 10f64.powf(-12.0 / 20.0), "{peak}");
             assert_eq!(samples[index + 1], samples[index] * 0.25);
         }
     }
@@ -2305,7 +2433,10 @@ mod live_voice_chain_tests {
         settings.loudness.release_ms = 6100.0;
         settings.de_esser.mix = 0.72;
         settings.noise.speech_presence = false;
-        assert_eq!(VoiceChainSettings::from_values(&settings.to_values()).unwrap(), settings);
+        assert_eq!(
+            VoiceChainSettings::from_values(&settings.to_values()).unwrap(),
+            settings
+        );
         let mut chain = VoiceChain::new(RATE, 2, &settings).unwrap();
         assert!(chain.process_source(0, &mut [0.1]).is_err());
         assert!(chain.process_programme(&mut [f64::NAN, 0.0]).is_err());

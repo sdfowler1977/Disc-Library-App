@@ -171,8 +171,7 @@ fn read_wav(path: &Path) -> (u32, usize, Vec<f64>) {
         match id {
             b"fmt " => {
                 format = u16::from_le_bytes([bytes[start], bytes[start + 1]]);
-                channels =
-                    u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]) as usize;
+                channels = u16::from_le_bytes([bytes[start + 2], bytes[start + 3]]) as usize;
                 rate = u32::from_le_bytes([
                     bytes[start + 4],
                     bytes[start + 5],
@@ -400,7 +399,9 @@ fn bypass_preserves_the_wave_and_reports_its_actual_peak() {
     for (actual, value) in output.iter().zip(input) {
         assert!((actual - (value * 32767.0).round() / 32768.0).abs() < 1.0e-6);
     }
-    let measured = answer["detail"]["tracks"][0]["true_peak_dbtp"].as_f64().unwrap();
+    let measured = answer["detail"]["tracks"][0]["true_peak_dbtp"]
+        .as_f64()
+        .unwrap();
     let sample_peak = output.iter().copied().map(f64::abs).fold(0.0, f64::max);
     assert!(measured < -1.0 && measured >= 20.0 * sample_peak.log10() - 1e-8);
 }

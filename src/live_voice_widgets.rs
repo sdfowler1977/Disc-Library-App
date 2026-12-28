@@ -17,8 +17,10 @@ use disc_library::live_voice_chain::{
 };
 
 /// The declaration as this tree ships it.
-pub const LIVE_VOICE_SOURCE: &str =
-    include_str!(concat!("../design", "/widgets/widget.disc-library.live-voice-chain.dzv3"));
+pub const LIVE_VOICE_SOURCE: &str = include_str!(concat!(
+    "../design",
+    "/widgets/widget.disc-library.live-voice-chain.dzv3"
+));
 
 /// The identifier of the declaration.
 pub const LIVE_VOICE_WIDGET_ID: &str = "widget.disc-library.live-voice-chain";
@@ -150,8 +152,10 @@ impl LiveVoiceSurface {
     pub fn choose_preset(&mut self, preset: VoicePreset) {
         self.report = None;
         self.values.clear();
-        self.values
-            .insert("voice_preset".to_owned(), Value::String(preset.name().to_owned()));
+        self.values.insert(
+            "voice_preset".to_owned(),
+            Value::String(preset.name().to_owned()),
+        );
     }
 
     /// The value one field holds.
@@ -261,7 +265,9 @@ mod tests {
     fn the_readout_names_every_reading_the_widget_carries() {
         let mut surface = LiveVoiceSurface::new(VoicePreset::Streaming);
         let mut samples = vec![0.1; 4_800];
-        surface.run(48_000, 1, &mut samples).expect("the chain runs");
+        surface
+            .run(48_000, 1, &mut samples)
+            .expect("the chain runs");
         let state = surface.state();
         let reading = state["reading"]
             .as_object()
