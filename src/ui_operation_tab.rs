@@ -3193,6 +3193,39 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_png_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let colour_type = response["colour_type"].as_str().unwrap_or("unknown");
+    let bit_depth = response["bit_depth"].as_u64().unwrap_or(0);
+    lines.push(format!(
+        "{width} x {height} · {frames} PNG files · {colour_type} {bit_depth}-bit"
+    ));
+    let interlace = response["interlace"].as_str().unwrap_or("none");
+    let row_filter = response["row_filter"].as_str().unwrap_or("auto");
+    let compression = response["compression_level"].as_u64().unwrap_or(6);
+    lines.push(format!(
+        "Interlace: {interlace} · row filter {row_filter} · compression {compression}"
+    ));
+    let first = response["first_frame"].as_u64().unwrap_or(0);
+    let last = response["last_frame"].as_u64().unwrap_or(0);
+    let rate = response["frame_rate"].as_str().unwrap_or("unknown");
+    lines.push(format!("Frames {first} to {last} · {rate} fps"));
+    if response["colour_type"].as_str() == Some("rgba")
+        && response["source_has_alpha"].as_bool().unwrap_or(false)
+    {
+        lines.push("Source alpha channel carried".to_owned());
+    }
+    if let Some(directory) = response["directory"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Directory: {directory}"));
+    }
+    let bytes = response["bytes"].as_u64().unwrap_or(0);
+    lines.push(format!("Written: {bytes} bytes"));
+    lines
+}
+
 fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -5527,6 +5560,12 @@ fn operation_result_lines(
         }
         if kind == "alpha_channel_export" {
             let lines = format_alpha_channel_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "png_sequence" {
+            let lines = format_png_sequence_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -18881,6 +18920,115 @@ mod operation_tests {
         );
         assert!(
             lines.iter().any(|l| l.contains("Colour against alpha: keep")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn png_sequence_gui_writes_a_numbered_png_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("png-sequence-gui");
+        let source = data.path.join("png-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:png_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the PNG sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:colour_type:rgba"),
+            "the PNG sequence panel exposes the colour type choice"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:bit_depth:16"),
+            "the PNG sequence panel exposes the bit depth choice"
+        );
+
+        let output = data.path.join("gui-png-sequence");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:colour_type:rgba").unwrap();
+        app.action("op:choice:bit_depth:16").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            output.join("frame_00000.png").is_file(),
+            "the GUI PNG sequence export must write the numbered files"
+        );
+        assert!(
+            output.join("frame_00002.png").is_file(),
+            "the GUI PNG sequence export must write every frame"
+        );
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the PNG sequence response");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["colour_type"], "rgba");
+        assert_eq!(response["bit_depth"], 16);
+        assert_eq!(response["source_has_alpha"], true);
+        assert_eq!(response["interlace"], "none");
+
+        let (lines, label) =
+            operation_result_lines("png_sequence", Some(response), "")
+                .expect("the PNG sequence details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(lines[0].contains("3 PNG files"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Source alpha channel carried")),
             "{lines:?}"
         );
         assert!(

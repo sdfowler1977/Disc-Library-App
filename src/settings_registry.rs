@@ -4575,6 +4575,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, output_depth, codec, bitrate_kbps, rate_control, quality, gop, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
         r#"{}"#,
     ),
+    (
+        "png_sequence",
+        "PNG image-sequence export: every requested frame of a movie becomes a numbered PNG file through the native PNG encoder (source, output directory, colour type RGB or RGBA, bit depth 8 or 16, compression level 0 to 9, automatic or named row filter, Adam7 interlacing, worker threads, file name pattern, frame range and frame rate)",
+        r#"{}"#,
+    ),
 ];
 
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
@@ -5389,6 +5394,89 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::Bytes,
         SettingValue::Int(crate::premiere_ingest::DEFAULT_MKV_METADATA_LIMIT_BYTES as i64),
         Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    // The PNG image-sequence export's settings. The source and the output
+    // directory are request fields, so they carry no descriptor here; the
+    // encoding decisions below are what an operator can persist.
+    entries.push(descriptor(
+        "png_sequence.colour_type",
+        "PNG sequence colour type (RGB or RGBA; the source decides when unset)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("rgb".into()),
+        Rule::Choice(&["rgb", "rgba"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.bit_depth",
+        "PNG sequence bit depth (8 or 16; the source decides when unset)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("8".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.compression_level",
+        "PNG sequence DEFLATE compression level (0 to 9)",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(6),
+        Rule::BoundedInt { min: 0, max: 9 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.row_filter",
+        "PNG sequence row filter (auto lets the encoder choose)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "none", "sub", "up", "avg", "paeth"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.interlace",
+        "PNG sequence interlacing (none or Adam7)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("none".into()),
+        Rule::Choice(&["none", "adam7"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.workers",
+        "PNG sequence encoder worker threads (zero picks from the host)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.name_pattern",
+        "PNG sequence file name pattern (index, frame or time placeholders)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("frame_{index:05}.png".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.frame_rate",
+        "PNG sequence frame rate for the time placeholder (for example 24 or 24000/1001)",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("24".into()),
+        Rule::Text,
         BOTH_MODES,
         1,
     ));
@@ -7224,6 +7312,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "png_sequence"
+        || key.starts_with("png_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

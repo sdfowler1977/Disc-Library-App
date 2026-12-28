@@ -6585,6 +6585,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         } else if name == "premiere_ingest" {
             crate::premiere_ingest::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        } else if name == "png_sequence" {
+            crate::png_sequence::validate_defaults(&saved_map)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if let Some(allowed) = color_scopes_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
@@ -6645,6 +6648,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "png_sequence" => Some("png_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
@@ -6742,13 +6746,15 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 {
                     continue
                 }
-                None if name == "premiere_ingest"
+                None if matches!(name, "premiere_ingest" | "png_sequence")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
-                    // dropdowns hold. The built-in defaults of those settings
-                    // are where the panel starts, not a choice the caller
-                    // made, so they do not ride into a request.
+                    // dropdowns hold, and the PNG sequence operation derives
+                    // its colour type and bit depth from the source. The
+                    // built-in defaults of those settings are where the panel
+                    // or the operation starts, not a choice the caller made,
+                    // so they do not ride into a request.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -7242,6 +7248,7 @@ pub(crate) fn run_operation(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "png_sequence" => crate::png_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))

@@ -178,6 +178,7 @@ pub mod snapshot_png;
 pub mod paint;
 pub mod design_widgets;
 pub mod mezzanine_codecs;
+pub mod png_encoder;
 pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
