@@ -742,9 +742,19 @@ fn encode_pictures(job: &Path, idx: &V, vf: &str, cadence: Cadence) -> R<String>
         Some(pool)=>crate::media_pipeline::encode_with_neural_pool(&mut request,pool),
         None=>crate::media_pipeline::encode(&mut request),
     }
-    .map_err(|e|{ if e.contains("damaged")||e.contains("corrupt"){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
+    .map_err(|e|{ if !e.starts_with("Damaged DVD")&&(e.contains("damaged")||e.contains("corrupt")){format!("Damaged DVD picture or sound. Clean the disc and retry. {e}")}else{e} })?;
     drop(request);
     drop(neural);
+    // Record what error concealment repaired, so verification can account for
+    // pictures refilled in place of pictures lost with unreadable sectors.
+    let damage=crate::media_pipeline::mpeg2::take_published_damage();
+    if damage.any() {
+        eprintln!("{damage}");
+        save(&job.join("concealment.json"),&json!({"source_bytes":bytes,"selection":idx,
+            "concealed_macroblocks":damage.concealed_macroblocks,"decoded_macroblocks":damage.decoded_macroblocks,
+            "damaged_pictures":damage.damaged_pictures,"inserted_pictures":damage.inserted_pictures,
+            "skipped_packets":damage.skipped_packets,"resynced_packets":damage.resynced_packets}).to_string())?;
+    }
     let ai_report=if let Some(pool)=parallel_pool.as_ref() {
         pool.describe(720,480,plan.scaled.0 as usize,plan.scaled.1 as usize)
     } else if resolved_tier==crate::temporal_vsr::ResolvedUpscaleMode::Fast {
@@ -903,6 +913,15 @@ pub(crate) fn audit_program(job:&Path,idx:&V)->R<(u64,u64)>{
     let src=inspect_source(job,idx,None)?;
     Ok((src.frames,src.duration))
 }
+fn concealment_refill(job: &Path, idx: &V) -> u64 {
+    let Ok(report) = read(&job.join("concealment.json")) else { return 0 };
+    let bytes = job.join("feature.mpg").metadata().map(|m| m.len()).unwrap_or(0);
+    let selection = read(&job.join("selection.json")).unwrap_or_default();
+    if report["source_bytes"] != bytes || (report["selection"] != *idx && report["selection"] != selection) {
+        return 0;
+    }
+    report["inserted_pictures"].as_u64().unwrap_or(0)
+}
 fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceInspection> {
     let played=crate::playback::played_index(job,idx)?;
     let idx=&played;
@@ -935,7 +954,11 @@ fn inspect_source(job: &Path, idx: &V, encoded: Option<(u64,u64)>) -> R<SourceIn
     let cadence = Cadence::from_counts(pal, pics, fields)?;
     let unit = cadence.timing().2;
     let (frames, duration) = encoded.unwrap_or((pics, (pics as f64 * unit).round() as u64));
-    if pics != frames || frames == 0 {
+    // Pictures refilled by error concealment in place of pictures lost with
+    // unreadable sectors keep the delivered clock whole; the source scan
+    // cannot see them, so add exactly the recorded count for this source.
+    let refilled = if encoded.is_some() { concealment_refill(job, idx) } else { 0 };
+    if pics + refilled != frames || frames == 0 {
         return Err(format!("Picture count mismatch: {pics} vs {frames}"));
     }
     let fieldms = if pal { 20.0 } else { 1001. / 60. };
