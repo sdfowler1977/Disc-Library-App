@@ -3543,11 +3543,10 @@ mod capture;
 mod capture_select;
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
-#[cfg(windows)]
-use disc_library::replay_buffer;
-#[cfg(windows)]
 #[path = "../src/streaming_backend/camera.rs"]
 mod streaming_backend;
+#[cfg(windows)]
+use disc_library::replay_buffer;
 
 #[cfg(windows)]
 #[test]
@@ -3654,7 +3653,17 @@ mod queue_device;
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
 #[cfg(windows)]
-pub use disc_library::{monitor_picker, streaming_outputs, transport_rist, transport_srt};
+pub use disc_library::{
+    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
+    transport_srt,
+};
+
+#[cfg(windows)]
+#[path = "../src/captions_operation.rs"]
+mod captions_operation;
+#[cfg(windows)]
+#[path = "../src/caption_burn_in.rs"]
+mod caption_burn_in;
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3727,10 +3736,6 @@ mod per_app_audio {
 mod game_capture;
 
 mod engine_cli {
-    pub fn sync_memory_budget_settings() -> Result<(), String> {
-        Ok(())
-    }
-
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
         if path.is_file() {
@@ -3741,6 +3746,11 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    pub fn sync_memory_budget_settings() -> Result<(), String> {
+        let _ = runtime_settings()?;
+        Ok(())
     }
 
     pub(crate) fn load_streaming_outputs_secrets_snapshot(
@@ -3898,7 +3908,7 @@ impl ScratchDir {
             .unwrap()
             .subsec_nanos();
         let path = root()
-            .join("target")
+            .join("bloat").join("tmp")
             .join("sota-e2e-scratch")
             .join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
         fs::create_dir_all(&path).unwrap_or_else(|e| panic!("create scratch {}: {e}", path.display()));

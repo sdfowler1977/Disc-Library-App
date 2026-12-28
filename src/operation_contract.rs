@@ -24,6 +24,15 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
             }
         }
+        "jpeg_sequence" => {
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["quality"] = json!({"type":"integer","minimum":1,"maximum":100});
+            props["restart_interval"] = json!({"type":"integer","minimum":0,"maximum":u16::MAX});
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+        }
         "vhs_restore" => {
             props["field_order"]["enum"] = json!([
                 "auto",
@@ -82,6 +91,17 @@ fn properties(name: &str, props: &mut Value) {
         "timeline_edl" => {
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
+        }
+        "nested_sequences" => {
+            let cut = json!({"type":"string","format":"multiline"});
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text.clone(),
+                "items":record(json!({"reel":text.clone(),"path":text.clone()}))});
+            props["sequences"] = json!({"type":"object","additionalProperties":cut.clone()});
+            props["changes"] = json!({"type":"object","additionalProperties":cut});
+            props["placements"]["items"] = record(json!({
+                "parent":text.clone(),"sequence":text.clone(),"track":uint,
+                "at":{"type":"number"},"source_in":{"type":"number"},"source_out":{"type":"number"},
+                "transition":{"type":"string","enum":["C","D"]}}));
         }
         "qoi_sequence" => {
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
@@ -178,6 +198,30 @@ fn properties(name: &str, props: &mut Value) {
             );
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
+        }
+        "tiff_sequence_export" => {
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            props["bits_per_sample"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 8, 16, 32, 64, "1", "8", "16", "32", "64"]
+            });
+            props["resolution_unit"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 2, 3, "1", "2", "3"]
+            });
+            props["step"] = json!({
+                "type": ["integer", "string"],
+                "minimum": 1
+            });
+            props["channel_bits"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "integer", "minimum": 1, "maximum": 64}
+            });
+            props["channel_sample_formats"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
+            });
         }
         _ => sound::properties(name, props),
     }

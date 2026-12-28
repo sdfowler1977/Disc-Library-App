@@ -4178,12 +4178,15 @@ fn decode_precision_cabac_idr(
     })
 }
 
-/// Decode hvcC-framed samples into native planar YCbCr preserving bit depth
-/// (8/10/12-bit), chroma subsampling (4:2:0 / 4:2:2 / 4:4:4), and VUI colourimetry.
-pub fn decode_hvcc_precision(
+/// Try decoding hvcC-framed samples through the exact precision intra
+/// decoders (8/10/12-bit, 4:2:0 / 4:2:2 / 4:4:4 `I_PCM` and precision CABAC
+/// IDR) without falling back to an 8-bit decoder. Returns `Ok(None)` when the
+/// bitstream uses general HEVC Main / Main 10 syntax so streaming callers can
+/// route it to `HvccStreamDecoder::push_signal` at full native bit depth.
+pub(crate) fn try_decode_hvcc_precision_exact(
     configuration: &[u8],
     samples: &[Vec<u8>],
-) -> R<(usize, usize, Vec<HevcPrecisionFrame>)> {
+) -> R<Option<Vec<HevcPrecisionFrame>>> {
     let config = parse_hvcc(configuration)?;
     if samples.is_empty() {
         return Err("HEVC input contains no samples".into());
@@ -4260,13 +4263,34 @@ pub fn decode_hvcc_precision(
                         }
                     }
                     if ok && !frames.is_empty() {
-                        let (w, h) = seq.display_dims()?;
-                        return Ok((w, h, frames));
+                        return Ok(Some(frames));
                     }
                 }
             }
         }
     }
+    Ok(None)
+}
+
+/// Decode hvcC-framed samples into native planar YCbCr preserving bit depth
+/// (8/10/12-bit), chroma subsampling (4:2:0 / 4:2:2 / 4:4:4), and VUI colourimetry.
+pub fn decode_hvcc_precision(
+    configuration: &[u8],
+    samples: &[Vec<u8>],
+) -> R<(usize, usize, Vec<HevcPrecisionFrame>)> {
+    if let Some(frames) = try_decode_hvcc_precision_exact(configuration, samples)? {
+        let w = frames[0].width;
+        let h = frames[0].height;
+        return Ok((w, h, frames));
+    }
+    let config = parse_hvcc(configuration)?;
+    let sps_nal = config
+        .arrays
+        .iter()
+        .filter(|array| array.unit_type == SEQUENCE_PARAMETER_SET)
+        .flat_map(|array| array.units.iter())
+        .next()
+        .map(Vec::as_slice);
 
     let color = sps_nal
         .and_then(|nal| parse_precision_sequence(nal).ok())

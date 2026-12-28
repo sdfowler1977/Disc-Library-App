@@ -1930,6 +1930,7 @@ pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
     "rolling_shutter",
     "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
     "audio_restoration", "live_voice_chain", "mixer_widgets", "media_organizer",
+    "nested_sequences",
 ];
 
 /// A media chain owns its input and output paths. Validate the entire list
