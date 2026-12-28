@@ -6690,7 +6690,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Video capture device pixel format",
             ValueType::Text,
             Unit::Choice,
-            SettingValue::Text(String::new()),
+            // The first preference the device is asked for when no picture is
+            // chosen; the module reads a built-in-default value as unset.
+            SettingValue::Text(VIDEO_CAPTURE_PIXEL_FORMATS[0].to_owned()),
             Rule::Choice(&VIDEO_CAPTURE_PIXEL_FORMATS),
         ),
         (
