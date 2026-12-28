@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bdb57dc8d09cf69451a7b6c34ff8883d1225d4faeba8dd55350d91178e8dc4b1",
+  "content_digest": "sha256:1dc5d22dd927b969fe5c6c6ec3cd336294ab16d93330877b2a59fedb372bc12b",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2469,6 +2469,72 @@
     "video_stabilizer": {
       "label": "Video stabilisation",
       "fields": ["source:path", "output:path", "smoothing_window:uint", "strength:float", "max_shift:float", "border:choice:crop|zoom|mirror", "rolling_shutter:bool", "readout_ms:float", "estimator:choice:phase|block|both", "block_size:uint", "search_range:uint", "estimator_scale:uint", "workers:uint", "bitrate_kbps:uint", "audio_bitrate_kbps:uint"]
+    },
+    "animated_gif": {
+      "label": "Animated GIF",
+      "actions": [
+        "export",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "start_ms:uint",
+        "end_ms:uint",
+        "frame_rate:float",
+        "width:uint",
+        "height:uint",
+        "fit:choice:stretch|fit|fill",
+        "palette:choice:adaptive|web|grayscale|fixed",
+        "palette_colors:uint",
+        "palette_hex:text",
+        "palette_samples:uint",
+        "dither:choice:none|bayer|floyd_steinberg|atkinson",
+        "dither_matrix:uint",
+        "dither_amount:float",
+        "loop_count:uint",
+        "pixel_budget:uint",
+        "workers:uint",
+        "yolo:bool"
+      ]
+    },
+    "motion_tracking_masks": {
+      "label": "Motion tracking masks",
+      "actions": [
+        "status",
+        "track",
+        "save_masks",
+        "load_masks",
+        "apply"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "path:path",
+        "points:list:x.float|y.float",
+        "regions:text",
+        "masks:text",
+        "masks_file:path",
+        "track_file:path",
+        "frame:uint",
+        "report:path",
+        "step:uint",
+        "direction:choice:forward|backward|both",
+        "pyramid_levels:uint",
+        "window:uint",
+        "search_radius:uint",
+        "max_iterations:uint",
+        "confidence_floor:float",
+        "feather:float",
+        "expansion:float",
+        "opacity:float",
+        "blur_radius:uint",
+        "sharpen_amount:float",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "output_depth:choice:source|8|10|12|16",
+        "alpha:choice:preserve|discard|black"
+      ]
     }
   }
 }
