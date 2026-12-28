@@ -541,7 +541,10 @@ mod real_window_windows {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    static REAL_WINDOW_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     struct RealTestWindow {
+        _lock: std::sync::MutexGuard<'static, ()>,
         hwnd: H,
         class_name: Vec<u16>,
         h_inst: H,
@@ -552,10 +555,31 @@ mod real_window_windows {
 
     impl RealTestWindow {
         fn create(tag: &str) -> Self {
+            let lock = REAL_WINDOW_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
             unsafe {
                 let mut orig_cursor = Point::default();
-                let _ = GetCursorPos(&mut orig_cursor);
+                let have_cursor = GetCursorPos(&mut orig_cursor) != 0;
+
+                let (win_w, win_h) = (420i32, 320i32);
+                let (mut wx, mut wy) = if have_cursor {
+                    (orig_cursor.x - win_w / 2, orig_cursor.y - win_h / 2)
+                } else {
+                    (120, 120)
+                };
+                if let Some(mon) = disc_os_ffi::capture_devices::enumerate_monitors()
+                    .into_iter()
+                    .find(|m| !have_cursor || m.bounds.contains(orig_cursor.x, orig_cursor.y))
+                {
+                    let min_x = mon.bounds.x;
+                    let min_y = mon.bounds.y;
+                    let max_x = (mon.bounds.x + mon.bounds.width as i32 - win_w).max(min_x);
+                    let max_y = (mon.bounds.y + mon.bounds.height as i32 - win_h).max(min_y);
+                    wx = wx.clamp(min_x, max_x);
+                    wy = wy.clamp(min_y, max_y);
+                }
 
                 let h_inst = GetModuleHandleW(null());
                 let class_name = wide(&format!(
@@ -584,10 +608,10 @@ mod real_window_windows {
                     class_name.as_ptr(),
                     title.as_ptr(),
                     WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                    120,
-                    120,
-                    420,
-                    320,
+                    wx,
+                    wy,
+                    win_w,
+                    win_h,
                     0,
                     0,
                     h_inst,
@@ -606,6 +630,7 @@ mod real_window_windows {
                 );
                 UpdateWindow(hwnd);
                 let mut wnd = Self {
+                    _lock: lock,
                     hwnd,
                     class_name,
                     h_inst,
@@ -1161,6 +1186,16 @@ mod real_window_windows {
         assert_eq!(sel["window_method"], "print_window");
         assert_eq!(sel["effective_window_method"], "bitblt");
         assert!(sel["window_method_fallback_reason"]
+            .as_str()
+            .unwrap_or("")
+            .contains("print_window"));
+
+        let st = server
+            .tool_json("studio_status", json!({}))
+            .expect("MCP studio_status succeeds");
+        assert_eq!(st["capture_settings"]["window_method"], "print_window");
+        assert_eq!(st["capture_settings"]["effective_window_method"], "bitblt");
+        assert!(st["capture_settings"]["window_method_fallback_reason"]
             .as_str()
             .unwrap_or("")
             .contains("print_window"));

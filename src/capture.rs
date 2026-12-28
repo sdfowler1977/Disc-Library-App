@@ -1172,21 +1172,27 @@ pub fn start_capture_with_container(
         });
         #[cfg(target_os = "linux")]
         let mut active_method = x11_session.method_used();
+        #[cfg(target_os = "linux")]
+        let mut active_fallback: Option<String> =
+            x11_session.fallback_reason().map(str::to_owned);
         let grab_fitted = |pts_ms: u64| -> R<Vec<u8>> {
             #[cfg(target_os = "linux")]
             let (gw, gh, bgra) = if let Some(win_id) = target_window_id {
                 match x11_session.capture_window_bgra(win_id, Some(rect)) {
                     Ok(frame) => {
                         active_method = frame.method_used;
+                        active_fallback = frame.fallback_reason;
                         (frame.width, frame.height, frame.bgra)
                     }
                     Err(_) => {
                         active_method = x11_session.method_used();
+                        active_fallback = x11_session.fallback_reason().map(str::to_owned);
                         x11_session.capture_region_bgra(rect)?
                     }
                 }
             } else {
                 active_method = x11_session.method_used();
+                active_fallback = x11_session.fallback_reason().map(str::to_owned);
                 x11_session.capture_region_bgra(rect)?
             };
             #[cfg(not(target_os = "linux"))]
@@ -1253,10 +1259,15 @@ pub fn start_capture_with_container(
                 cd::WindowCaptureMethod::X11Composite => "X11 Composite",
                 _ => "X11",
             };
+            let fallback_suffix = active_fallback
+                .as_deref()
+                .map(|r| format!(" [fallback: {r}]"))
+                .unwrap_or_default();
             format!(
-                "{} Display Capture (cursor {}){}",
+                "{} Display Capture (cursor {}){}{}",
                 method_label,
                 if capture_options.capture_cursor { "on" } else { "off" },
+                fallback_suffix,
                 audio_backend_label
             )
         };

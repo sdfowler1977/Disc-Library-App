@@ -2972,6 +2972,27 @@ impl Studio {
             "scope_chroma": m.scope_chroma,
             "scope_audio": m.scope_audio,
         }));
+        let cap_source_is_window = st
+            .limits
+            .get_text(crate::capture_select::SOURCE_KEY)
+            .ok()
+            .and_then(|s| crate::capture_select::SourceSelection::parse(&s).ok())
+            .map(|sel| sel.is_window())
+            .unwrap_or_else(|| {
+                matches!(
+                    st.settings.basic.focus,
+                    crate::screen_capture::config::MonitorFocus::Window(_)
+                )
+            });
+        let cap_window_method_raw = st
+            .limits
+            .get_text("capture.window_method")
+            .unwrap_or_else(|_| st.settings.basic.window_method.clone());
+        let cap_window_method =
+            disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&cap_window_method_raw)
+                .unwrap_or_default();
+        let (effective_window_method, window_method_fallback_reason) =
+            cap_window_method.resolve_for_target(cap_source_is_window);
         Ok(json!({
             "capture": capture,
             "stream": st.stream.as_ref().map(|running| json!({"running":true,"name":running.name,"frames":running.handle.frames()})).unwrap_or_else(||json!({"running":false})),
@@ -3002,7 +3023,9 @@ impl Studio {
                 "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
                 "multi_track_audio": st.settings.studio.audio_tracks.len() > 1 || st.application_inputs.iter().any(|s| s.isolated),
                 "transition": st.transition,
-                "window_method": st.limits.get_text("capture.window_method").unwrap_or_else(|_| st.settings.basic.window_method.clone()),
+                "window_method": cap_window_method.as_str(),
+                "effective_window_method": effective_window_method.as_str(),
+                "window_method_fallback_reason": window_method_fallback_reason,
                 "capture_cursor": st.limits.get_bool("capture.capture_cursor").unwrap_or(st.settings.basic.capture_cursor),
             },
             "workspace": {

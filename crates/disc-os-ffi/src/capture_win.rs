@@ -1356,10 +1356,14 @@ impl WgcSession {
         // cursor control is unavailable: Windows 10 < 2004 WGC always bakes the cursor into
         // frames, so refusing here forces fallback to a cursor-excluding backend instead of
         // reporting cursor-off while capturing the pointer.
-        crate::capture_devices::validate_wgc_cursor_capability(
+        if let Err(err) = crate::capture_devices::validate_wgc_cursor_capability(
             capture_cursor,
             cursor_control_supported,
-        )?;
+        ) {
+            close_iclosable(&session);
+            close_iclosable(&pool);
+            return Err(err);
+        }
         // GraphicsCaptureSession inherits IInspectable (6 slots), so StartCapture is slot 6.
         ck(vcall!(session, 6), "GraphicsCaptureSession::StartCapture")?;
         Ok(Self {
