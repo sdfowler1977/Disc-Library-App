@@ -83,6 +83,7 @@ pub mod render_delay_filter;
 pub mod pgs_subtitles;
 pub mod ui_font;
 pub mod premiere_ingest;
+pub mod radiance_hdr;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;
