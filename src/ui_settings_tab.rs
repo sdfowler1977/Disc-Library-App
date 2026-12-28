@@ -1516,6 +1516,7 @@ impl App {
                     | crate::settings_registry::Rule::AtLeastOne
                     | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegativeU32
+                    | crate::settings_registry::Rule::NonNegativeU64
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::ZeroOrAtLeast(_)
@@ -1989,8 +1990,8 @@ impl App {
                     .editor_value(setting_key)
                     .ok()
                     .and_then(|v| v.as_int())
-                    .unwrap_or(list[0]);
-                let next = match list.iter().position(|c| *c == cur) {
+                    .unwrap_or(i128::from(list[0]));
+                let next = match list.iter().position(|c| i128::from(*c) == cur) {
                     Some(pos) => list[(pos + 1) % list.len()],
                     None => list[0],
                 };
@@ -2041,7 +2042,7 @@ impl App {
                     crate::settings_registry::Rule::PictureSize | crate::settings_registry::Rule::PictureSizeOrKeep,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
-                    let step = 16i64;
+                    let step = 16i128;
                     let next = if inc { n.saturating_add(step) } else { (n - step).max(2) };
                     next.to_string()
                 }
@@ -2050,9 +2051,9 @@ impl App {
                     crate::settings_registry::Rule::PixelExtent { min, max },
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
-                    let step = if max <= 512 { 4i64 } else { 40i64 };
+                    let step = if max <= 512 { 4i128 } else { 40i128 };
                     let next = if inc { n.saturating_add(step) } else { n.saturating_sub(step) }
-                        .clamp(i64::from(min), i64::from(max));
+                        .clamp(i128::from(min), i128::from(max));
                     next.to_string()
                 }
                 (
@@ -2060,7 +2061,7 @@ impl App {
                     crate::settings_registry::Rule::Mpeg1Layer3Bitrate,
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
-                    const RATES: [i64; 14] =
+                    const RATES: [i128; 14] =
                         [32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
                     let pos = RATES.iter().position(|&r| r >= n).unwrap_or(10);
                     let next_idx = if inc {
@@ -2076,7 +2077,7 @@ impl App {
                     crate::settings_registry::SettingValue::Int(n),
                 ) => {
                     let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
-                    let floor = match rule {
+                    let floor: i128 = match rule {
                         crate::settings_registry::Rule::Positive
                         | crate::settings_registry::Rule::AtLeastOne
                         | crate::settings_registry::Rule::PositiveU32
@@ -2085,13 +2086,18 @@ impl App {
                         crate::settings_registry::Rule::NonNegative
                         | crate::settings_registry::Rule::ZeroOrAtLeast(_)
                         | crate::settings_registry::Rule::NonNegativeU32
+                        | crate::settings_registry::Rule::NonNegativeU64
                         | crate::settings_registry::Rule::MonitorIndex => 0,
-                        crate::settings_registry::Rule::BoundedInt { min, .. } => min,
-                        _ => i64::MIN / 2,
+                        crate::settings_registry::Rule::BoundedInt { min, .. } => i128::from(min),
+                        _ => i128::from(i64::MIN / 2),
                     };
                     let mut next = if inc {
                         let next = match rule {
-                            crate::settings_registry::Rule::ZeroOrAtLeast(min) if n < min => min,
+                            crate::settings_registry::Rule::ZeroOrAtLeast(min)
+                                if n < i128::from(min) =>
+                            {
+                                i128::from(min)
+                            }
                             _ => n.saturating_add(step),
                         };
                         if matches!(
@@ -2099,24 +2105,26 @@ impl App {
                             crate::settings_registry::Rule::PositiveU32
                                 | crate::settings_registry::Rule::NonNegativeU32
                         ) {
-                            next.min(i64::from(u32::MAX))
+                            next.min(i128::from(u32::MAX))
+                        } else if rule == crate::settings_registry::Rule::NonNegativeU64 {
+                            next.min(i128::from(u64::MAX))
                         } else if rule == crate::settings_registry::Rule::AudioBitrate {
                             next.min(2304)
                         } else if let crate::settings_registry::Rule::BoundedInt { max, .. } = rule
                         {
-                            next.min(max)
+                            next.min(i128::from(max))
                         } else if rule == crate::settings_registry::Rule::MonitorIndex {
-                            next.min(
+                            next.min(i128::from(
                                 disc_library::projector_limits::live_display_count()
                                     .saturating_sub(1) as i64,
-                            )
+                            ))
                         } else {
                             next
                         }
                     } else {
                         match rule {
                             crate::settings_registry::Rule::ZeroOrAtLeast(min)
-                                if n > 0 && n - step < min =>
+                                if n > 0 && n - step < i128::from(min) =>
                             {
                                 0
                             }

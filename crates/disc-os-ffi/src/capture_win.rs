@@ -572,10 +572,7 @@ extern "system" {
         di_flags: u32,
     ) -> i32;
 }
-#[link(name = "dwmapi")]
-extern "system" {
-    fn DwmGetWindowAttribute(hwnd: H, dw_attribute: u32, pv_attribute: P, cb_attribute: u32) -> i32;
-}
+use crate::win_dwm::DwmGetWindowAttribute;
 #[link(name = "gdi32")]
 extern "system" {
     fn CreateCompatibleDC(dc: H) -> H;
@@ -5426,5 +5423,13 @@ mod tests {
         assert_eq!(proc_6ch.channels(), 6, "per-process loopback must capture all 6 channels");
         assert!(samples_6ch.len() >= 6 * 2_000);
         assert!(peak6 > 0.01, "6ch per-process loopback captured silence: peak={peak6}");
+    }
+
+    #[test]
+    fn dwm_get_window_attribute_uses_canonical_void_pointer_signature() {
+        let _sig: unsafe extern "system" fn(isize, u32, *mut core::ffi::c_void, u32) -> i32 =
+            crate::win_dwm::DwmGetWindowAttribute;
+        assert_eq!(window_bounds(0), None);
+        assert_eq!(window_bounds(-1), None);
     }
 }
