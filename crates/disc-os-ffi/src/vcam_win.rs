@@ -1073,10 +1073,13 @@ mod win_impl {
             bgra: &[u8],
         ) -> Result<(), String> {
             let need = (width as usize).saturating_mul(height as usize).saturating_mul(4);
-            if need == 0 || bgra.len() < need || need > self.slot_capacity {
+            if fps == 0 {
+                return Err("Virtual camera frame rate must be positive".into());
+            }
+            if need == 0 || bgra.len() != need || need > self.slot_capacity {
                 return Err(format!(
-                    "Virtual camera frame {width}x{height} ({need} B) exceeds slot capacity {}",
-                    self.slot_capacity
+                    "Virtual camera frame {width}x{height} needs {need} bytes, received {} with slot capacity {}",
+                    bgra.len(), self.slot_capacity
                 ));
             }
             let next_slot = ((self.seq / 2) & 1) as usize;
@@ -1097,7 +1100,7 @@ mod win_impl {
                 seq_atomic.swap(self.seq, Ordering::AcqRel);
                 hdr.width = width;
                 hdr.height = height;
-                hdr.fps = fps.max(1);
+                hdr.fps = fps;
                 hdr.stride = width * 4;
                 hdr.pts_ms = pts_ms;
                 hdr.frame_bytes = need as u32;
@@ -1128,7 +1131,11 @@ mod win_impl {
                                 self.activation_retry.record_success();
                             }
                             Err(error) => {
-                                self.activation_error = Some(error);
+                                self.activation_error = Some(if self.mapping_name == VCAM_DEFAULT_MAPPING {
+                                    format!("{error}. Frame Server has no machine-wide camera provider")
+                                } else {
+                                    error
+                                });
                                 self.activation_retry.record_failure(now);
                             }
                         }
@@ -1500,6 +1507,9 @@ mod tests {
         assert!(reader.read_latest().is_none(), "no frame published yet");
 
         let mut frame = vec![0u8; 320 * 180 * 4];
+        assert!(producer.publish_bgra(320, 180, 0, 0, &frame).is_err());
+        assert!(producer.publish_bgra(318, 180, 60, 0, &frame).is_err());
+        assert!(reader.read_latest().is_none());
         for (i, px) in frame.chunks_exact_mut(4).enumerate() {
             px[0] = (i % 251) as u8;
             px[1] = 128;

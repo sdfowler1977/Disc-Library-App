@@ -149,6 +149,8 @@ mod win_com {
             d3: (value >> 64) as u16, d4: (value as u64).to_be_bytes() }
     }
     pub(super) const SOURCE_EX: ComGuid = guid(0x3c9b2eb9_86d5_4514_a394_f56664f9f0d8);
+    pub(super) const GET_SERVICE: ComGuid = guid(0xfa993888_4383_415a_a930_dd472a8cf6f7);
+    const MF_E_UNSUPPORTED_SERVICE: HResult = 0xC00D36BAu32 as i32;
     pub(super) const STREAM_EXTENDED: ComGuid = guid(0xc5bc37d6_75c7_46a1_a132_81b5f723c20f);
     const KS_CONTROL: ComGuid = guid(0x28f54685_06fd_11d2_b27a_00a0c9223196);
     const STREAM_ID: ComGuid = guid(0x11bd5120_d124_446b_88e6_17060257fff9);
@@ -344,8 +346,12 @@ mod win_com {
         let full_path = dll_path
             .canonicalize()
             .unwrap_or_else(|_| dll_path.to_path_buf());
-        let path_str = full_path.to_string_lossy();
-        let clean_path = path_str.strip_prefix("\\\\?\\").unwrap_or(&path_str);
+        let path_str = full_path.to_str().ok_or("Invalid UTF-16 camera provider path")?;
+        let clean_path = if path_str.encode_utf16().count() < 260 && !path_str.starts_with("\\\\?\\UNC\\") {
+            path_str.strip_prefix("\\\\?\\").unwrap_or(path_str)
+        } else {
+            path_str
+        };
 
         let root_sub = wide(&clsid_subkey(clsid));
         let inproc_sub = wide(&format!("{}\\InprocServer32", clsid_subkey(clsid)));
@@ -981,6 +987,7 @@ mod win_com {
     struct DiscVcamMediaSource {
         vtbl: *const MediaSourceVtbl,
         control: *const ControlVtbl,
+        services: *const ServiceVtbl,
         attributes: P,
         refs: AtomicU32,
         event_queue: P,
@@ -1046,14 +1053,22 @@ mod win_com {
             let get_handler: unsafe extern "system" fn(P, *mut P) -> HResult =
                 std::mem::transmute(*sd_tbl.add(34));
             let mut handler: P = null_mut();
-            if get_handler(sd, &mut handler) >= 0 && !handler.is_null() {
+            let mut hr = get_handler(sd, &mut handler);
+            if hr >= 0 && !handler.is_null() {
                 let htbl = *handler.cast::<*const P>();
                 let set_cur: unsafe extern "system" fn(P, P) -> HResult =
                     std::mem::transmute(*htbl.add(6));
-                let _ = set_cur(handler, mt);
+                hr = set_cur(handler, mt);
                 com_release(handler);
+            } else if hr >= 0 {
+                hr = E_FAIL;
             }
             com_release(mt);
+            if hr < 0 {
+                com_release(sd);
+                com_release(eq);
+                return Err(hr);
+            }
 
             let mut pd: P = null_mut();
             let hr_pd = MFCreatePresentationDescriptor(1, &sd, &mut pd);
@@ -1078,6 +1093,7 @@ mod win_com {
             Ok(Box::into_raw(Box::new(Self {
                 vtbl: &MEDIA_SOURCE_VTBL,
                 control: &CONTROL_VTBL,
+                services: &SERVICE_VTBL,
                 attributes,
                 refs: AtomicU32::new(1),
                 event_queue: eq,
@@ -1094,6 +1110,45 @@ mod win_com {
                 }),
             })))
         }
+    }
+
+    // Frame Server requires IMFGetService even on software sources that
+    // have no optional services. Share the source's identity and lifetime.
+    #[repr(C)]
+    struct ServiceVtbl {
+        query: unsafe extern "system" fn(P, *const ComGuid, *mut P) -> HResult,
+        add: unsafe extern "system" fn(P) -> u32,
+        release: unsafe extern "system" fn(P) -> u32,
+        get: unsafe extern "system" fn(P, *const ComGuid, *const ComGuid, *mut P) -> HResult,
+    }
+    static SERVICE_VTBL: ServiceVtbl = ServiceVtbl {
+        query: service_query,
+        add: service_add,
+        release: service_release,
+        get: get_service,
+    };
+    unsafe fn service_owner(this: P) -> P {
+        // SAFETY: source_qi returns the address of this repr(C) field
+        // with a reference on the containing source.
+        this.byte_sub(std::mem::offset_of!(DiscVcamMediaSource, services))
+    }
+    unsafe extern "system" fn service_query(this: P, iid: *const ComGuid, out: *mut P) -> HResult {
+        source_qi(service_owner(this), iid, out)
+    }
+    unsafe extern "system" fn service_add(this: P) -> u32 {
+        source_add_ref(service_owner(this))
+    }
+    unsafe extern "system" fn service_release(this: P) -> u32 {
+        source_release(service_owner(this))
+    }
+    unsafe extern "system" fn get_service(
+        _: P, _: *const ComGuid, _: *const ComGuid, out: *mut P,
+    ) -> HResult {
+        if out.is_null() {
+            return E_POINTER;
+        }
+        *out = null_mut();
+        MF_E_UNSUPPORTED_SERVICE
     }
 
     // IKsControl is a secondary COM interface. A software source exposes
@@ -1154,7 +1209,12 @@ mod win_com {
         }
         *ppv = null_mut();
         let id = *riid;
-        if id == KS_CONTROL {
+        if id == GET_SERVICE {
+            let s = this.cast::<DiscVcamMediaSource>();
+            source_add_ref(this);
+            *ppv = std::ptr::addr_of_mut!((*s).services).cast();
+            S_OK
+        } else if id == KS_CONTROL {
             let s = this.cast::<DiscVcamMediaSource>();
             source_add_ref(this);
             *ppv = std::ptr::addr_of_mut!((*s).control).cast();
@@ -1605,7 +1665,34 @@ mod tests {
             assert!(!factory.is_null());
             let ftbl = *factory.cast::<*const *mut c_void>();
             let f_rel: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*ftbl.add(2));
+            // Frame Server can request IMFGetService directly at creation.
+            // The source has no auxiliary services, but supports discovery.
+            let create: unsafe extern "system" fn(
+                *mut c_void, *mut c_void, *const ComGuid, *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*ftbl.add(3));
+            let mut services = null_mut();
+            assert_eq!(create(factory, null_mut(), &win_com::GET_SERVICE, &mut services), 0);
+            assert!(!services.is_null());
             f_rel(factory);
+            let table = *services.cast::<*const *mut c_void>();
+            let query: unsafe extern "system" fn(*mut c_void, *const ComGuid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*table);
+            let mut parent = null_mut();
+            assert_eq!(query(services, &IID_IMF_MEDIA_SOURCE, &mut parent), 0);
+            assert!(!parent.is_null());
+            let get_service: unsafe extern "system" fn(
+                *mut c_void, *const ComGuid, *const ComGuid, *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*table.add(3));
+            let mut result = parent;
+            assert_eq!(get_service(services, &CLSID_DISC_VCAM_SOURCE, &IID_IUNKNOWN, &mut result),
+                0xC00D36BAu32 as i32);
+            assert!(result.is_null());
+            let service_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*table.add(2));
+            assert_eq!(service_release(services), 1);
+            let parent_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*(*parent.cast::<*const *mut c_void>()).add(2));
+            assert_eq!(parent_release(parent), 0);
 
             // Drive full IMFMediaSource -> MENewStream -> IMFMediaStream -> RequestSample -> MEMediaSample!
             let src = win_com::create_test_media_source(map_name, w, h, 30)
@@ -1638,6 +1725,7 @@ mod tests {
                 release(result);
             };
             check_interface(src, &win_com::SOURCE_EX);
+            check_interface(src, &win_com::GET_SERVICE);
             let mut chars = 0u32;
             assert_eq!(get_chars(src, &mut chars), 0);
             assert_eq!(chars & 1, 1, "must report MFMEDIASOURCE_IS_LIVE");
