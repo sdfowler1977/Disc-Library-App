@@ -1031,3 +1031,392 @@ fn detector_parameters_are_runtime_configurable_on_real_video_and_uncapped() {
         String::from_utf8_lossy(&saved.stderr)
     );
 }
+
+/// Every picture of a movie, as the decoder gives them back.
+fn pictures(path: &Path) -> Vec<(usize, usize, Vec<u8>)> {
+    let tracks = mp4::read_tracks(path).expect("read_tracks");
+    let video = tracks.iter().find(|track| track.is_video()).expect("video");
+    let mut decoder = h264::BaselineH264Decoder::from_avcc(&video.avcc_record).expect("decoder");
+    let mut file = fs::File::open(path).unwrap();
+    let mut frames = Vec::new();
+    for index in 0..video.sizes.len() {
+        let sample = mp4::read_sample(&mut file, video, index).expect("sample");
+        let picture = decoder.decode_avcc_sample(&sample).expect("decode");
+        frames.push((picture.width, picture.height, picture.y));
+    }
+    frames
+}
+
+/// A reframe request for one picture, with the cue weights added to it.
+fn weighted_request(source: &Path, output: &Path, weights: &Value) -> Value {
+    let mut request = json!({
+        "source": source,
+        "output": output,
+        "aspect": "9:16",
+        "tracking_speed": 1.0,
+        "smoothing": 0.0,
+    });
+    let extra = weights.as_object().expect("the weights are an object").clone();
+    request
+        .as_object_mut()
+        .expect("the request is an object")
+        .extend(extra);
+    request
+}
+
+#[test]
+fn a_huge_cue_weight_reframes_the_same_movie_as_an_ordinary_weight() {
+    let work = work_dir("huge-weight");
+    let source = dual_cue_movie(&work);
+
+    // The ordinary weights: the motion cue leads, the person cue follows.
+    let ordinary = json!({
+        "motion_weight": 1.0,
+        "saliency_weight": 0.7,
+        "person_weight": 1.8,
+    });
+    let ordinary_out = work.join("ordinary.mp4");
+    let ordinary_receipt = call(
+        &work,
+        "auto_reframe",
+        weighted_request(&source, &ordinary_out, &ordinary),
+    );
+
+    // The same weights, written at a size no double would hold. The relation
+    // between the cues is the same, so the cut must be the same.
+    let scale = 2f64.powi(1000);
+    let huge = json!({
+        "motion_weight": 1.0 * scale,
+        "saliency_weight": 0.7 * scale,
+        "person_weight": 1.8 * scale,
+    });
+    let huge_out = work.join("huge.mp4");
+    let huge_receipt = call(
+        &work,
+        "auto_reframe",
+        weighted_request(&source, &huge_out, &huge),
+    );
+
+    // The weights are kept as they were written: nothing is quietly capped.
+    assert_eq!(ordinary_receipt["settings"]["person_weight"], 1.8);
+    assert_eq!(huge_receipt["settings"]["motion_weight"], 1.0 * scale);
+    assert_eq!(huge_receipt["settings"]["person_weight"], 1.8 * scale);
+
+    // The shares of the cues are the same for both, so the picture is cut in
+    // the same place.
+    for key in ["motion", "saliency", "person"] {
+        let ordinary_share = ordinary_receipt["cue_weights"][key]
+            .as_f64()
+            .unwrap_or_default();
+        let huge_share = huge_receipt["cue_weights"][key].as_f64().unwrap_or_default();
+        assert!(
+            ordinary_share.is_finite() && huge_share.is_finite(),
+            "the shares must be numbers: {key}"
+        );
+        assert!(
+            (ordinary_share - huge_share).abs() < 1e-9,
+            "the share of the {key} cue must be kept: {ordinary_share} against {huge_share}"
+        );
+    }
+    assert_eq!(
+        ordinary_receipt["cue_weights"]["peak"],
+        json!(1.8),
+        "the ordinary weights are read from the largest of them"
+    );
+    assert_eq!(
+        huge_receipt["cue_weights"]["peak"],
+        json!(1.8 * scale),
+        "the huge weights are read from the largest of them"
+    );
+
+    // Both movies are written, both hold the shape that was asked for, and
+    // every picture of one is the picture of the other.
+    let ordinary_frames = pictures(&ordinary_out);
+    let huge_frames = pictures(&huge_out);
+    assert_eq!(ordinary_frames.len(), huge_frames.len());
+    assert!(!ordinary_frames.is_empty(), "the movie must hold pictures");
+    for (index, (ordinary_frame, huge_frame)) in
+        ordinary_frames.iter().zip(huge_frames.iter()).enumerate()
+    {
+        assert_eq!(
+            (ordinary_frame.0, ordinary_frame.1),
+            (huge_frame.0, huge_frame.1),
+            "picture {index} must be the same size"
+        );
+        assert_eq!(
+            ordinary_frame.2, huge_frame.2,
+            "picture {index} must be cut in the same place"
+        );
+    }
+    assert_eq!(
+        ordinary_receipt["width"], huge_receipt["width"],
+        "the written width must be the same"
+    );
+    assert_eq!(
+        ordinary_receipt["average_tightness"],
+        huge_receipt["average_tightness"],
+        "the cut must be as tight in both"
+    );
+}
+
+#[test]
+fn the_largest_cue_weight_the_product_accepts_cannot_overflow_the_cut() {
+    let work = work_dir("largest-weight");
+    let source = dual_cue_movie(&work);
+
+    // The largest weight a double holds, on every cue at once.
+    let output = work.join("largest.mp4");
+    let receipt = call(
+        &work,
+        "auto_reframe",
+        json!({
+            "source": source,
+            "output": output,
+            "aspect": "9:16",
+            "motion_weight": 1e308,
+            "saliency_weight": 1e308,
+            "person_weight": 1e308,
+        }),
+    );
+
+    // The weights are kept as they were written, and the shares the scoring
+    // used are numbers.
+    assert_eq!(receipt["settings"]["motion_weight"], 1e308);
+    for key in ["motion", "saliency", "person"] {
+        let share = receipt["cue_weights"][key].as_f64().unwrap_or_default();
+        assert!(share.is_finite(), "the share of the {key} cue must be a number");
+        assert!((0.0..=1.0).contains(&share), "the share must lie inside a double");
+    }
+    assert_eq!(receipt["cue_weights"]["motion"], 1.0);
+
+    // The movie is written and holds the shape that was asked for.
+    let tracks = mp4::read_tracks(&output).expect("the finished file");
+    let video = tracks.iter().find(|track| track.is_video()).expect("the picture");
+    assert_eq!((video.width, video.height), (134, 240));
+    assert!(!video.sizes.is_empty(), "the movie must hold pictures");
+    assert!(
+        receipt["average_tightness"].as_f64().unwrap_or_default() > 0.0,
+        "the cut must have been measured: {receipt}"
+    );
+}
+
+#[test]
+fn an_unusable_cue_weight_is_refused_and_the_rest_carries_on() {
+    let work = work_dir("bad-weight");
+    let source = dual_cue_movie(&work);
+
+    // A weight that cannot be used is refused by name, and nothing is written.
+    let refused_output = work.join("refused.mp4");
+    let refused = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--auto-reframe")
+        .arg(
+            json!({
+                "source": source,
+                "output": refused_output,
+                "motion_weight": -1.0,
+            })
+            .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert!(!refused.status.success(), "a negative weight must be refused");
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        message.contains("motion_weight"),
+        "the refusal must name the field: {message}"
+    );
+    assert!(
+        !refused_output.exists(),
+        "a refused reframe must not write a file"
+    );
+
+    // The operation itself still works after the refusal.
+    let output = work.join("after.mp4");
+    let receipt = call(
+        &work,
+        "auto_reframe",
+        json!({"source":source,"output":output,"aspect":"1:1"}),
+    );
+    assert_eq!(receipt["width"], 240);
+    assert_eq!(receipt["height"], 240);
+    assert!(output.exists(), "the reframe must still write its file");
+
+    // A saved default that cannot be used is refused, and the default that
+    // was already saved stays as it was.
+    let saved = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-set")
+        .arg(r#"auto_reframe={"motion_weight":2.5}"#)
+        .output()
+        .unwrap();
+    assert!(saved.status.success());
+    let refused_save = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-set")
+        .arg(r#"auto_reframe={"person_weight":-2}"#)
+        .output()
+        .unwrap();
+    assert!(
+        !refused_save.status.success(),
+        "a weight that cannot be used must not be saved"
+    );
+    let message = String::from_utf8_lossy(&refused_save.stderr);
+    assert!(
+        message.contains("person_weight"),
+        "the refusal must name the field: {message}"
+    );
+    let fetched = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-get")
+        .arg("auto_reframe")
+        .output()
+        .unwrap();
+    assert!(fetched.status.success());
+    let stored: Value = serde_json::from_slice(&fetched.stdout).expect("the setting is answered");
+    let stored = stored.get("value").and_then(Value::as_str).unwrap_or_default();
+    assert!(
+        stored.contains("2.5"),
+        "the saved default must be left as it was: {stored}"
+    );
+}
+
+#[test]
+fn the_cue_weights_are_served_and_saved_the_same_way() {
+    let work = work_dir("served-weight");
+    let source = dual_cue_movie(&work);
+    let server = Mcp::start();
+
+    // The served schema carries the cue weights without a ceiling.
+    let listed = server.post(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+    let schema = listed["result"]["tools"]
+        .as_array()
+        .expect("the tool list is an array")
+        .iter()
+        .find(|tool| tool["name"] == "auto_reframe")
+        .expect("the operation is in the catalog")["inputSchema"]
+        .clone();
+    for key in ["motion_weight", "saliency_weight", "person_weight"] {
+        assert!(
+            schema["properties"][key].get("maximum").is_none(),
+            "{key} must not carry a ceiling: {}",
+            schema["properties"][key]
+        );
+        assert_eq!(schema["properties"][key]["minimum"], json!(0.0));
+    }
+
+    // The served operation reframes with a huge weight and answers with the
+    // shares it used.
+    let output = work.join("served.mp4");
+    let called = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "auto_reframe",
+            "arguments": {
+                "source": source,
+                "output": output,
+                "aspect": "9:16",
+                "motion_weight": 1e308,
+            },
+        },
+    }));
+    let result = &called["result"];
+    assert_ne!(
+        result["isError"],
+        json!(true),
+        "the call succeeds: {}",
+        result["content"][0]["text"]
+    );
+    let receipt = &result["structuredContent"];
+    assert_eq!(receipt["settings"]["motion_weight"], 1e308);
+    assert_eq!(receipt["cue_weights"]["motion"], 1.0);
+    assert!(receipt["cue_weights"]["person"]
+        .as_f64()
+        .unwrap_or_default()
+        .is_finite());
+    let tracks = mp4::read_tracks(&output).expect("the finished file");
+    let video = tracks.iter().find(|track| track.is_video()).expect("the picture");
+    assert_eq!((video.width, video.height), (134, 240));
+
+    // A weight that cannot be used is refused over the wire, and the server
+    // keeps serving.
+    let refused = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "auto_reframe",
+            "arguments": {
+                "source": source,
+                "output": work.join("refused.mp4"),
+                "motion_weight": -1.0,
+            },
+        },
+    }));
+    assert_eq!(
+        refused["result"]["isError"],
+        json!(true),
+        "the served call refuses a weight it cannot use: {refused}"
+    );
+    let text = refused["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        text.contains("motion_weight"),
+        "the refusal must name the field: {text}"
+    );
+    assert!(
+        !work.join("refused.mp4").exists(),
+        "a refused call must not write a file"
+    );
+
+    // The next call is answered, so the refusal stayed with the one call.
+    let after = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "auto_reframe",
+            "arguments": {
+                "source": source,
+                "output": work.join("after.mp4"),
+                "aspect": "1:1",
+            },
+        },
+    }));
+    assert_ne!(
+        after["result"]["isError"],
+        json!(true),
+        "the server keeps serving: {}",
+        after["result"]["content"][0]["text"]
+    );
+    assert_eq!(after["result"]["structuredContent"]["width"], 240);
+
+    // The saved default holds a weight of any size, and gives it back as it
+    // was written.
+    let saved = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-set")
+        .arg(r#"auto_reframe={"motion_weight":1e308}"#)
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "a weight of any size must save: {}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+    let fetched = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-get")
+        .arg("auto_reframe")
+        .output()
+        .unwrap();
+    assert!(fetched.status.success());
+    let row: Value = serde_json::from_slice(&fetched.stdout).expect("the setting is answered");
+    assert_eq!(row["value"], json!(r#"{"motion_weight":1e308}"#));
+}
+
+
