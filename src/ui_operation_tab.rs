@@ -1504,6 +1504,175 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    match action {
+        "" | "status" => {
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let limits = &response["effective_limits"];
+            let fmt_opt = |v: &OperationValue, unit: &str| -> String {
+                match v.as_u64() {
+                    Some(n) => format!("{n}{unit}"),
+                    None => "uncapped".to_owned(),
+                }
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Web page source ({mode}): HTTP {}, timeout {}, input {}, refreshes {}, workers {}, JS ops {}, JS timeout {}, JS string {}, JS iterable {}",
+                    fmt_opt(&limits["max_http_bytes"], " B"),
+                    fmt_opt(&limits["fetch_timeout_ms"], " ms"),
+                    fmt_opt(&limits["max_input_bytes"], " B"),
+                    fmt_opt(&limits["max_refreshes"], ""),
+                    fmt_opt(&limits["max_workers"], ""),
+                    fmt_opt(&limits["max_js_ops"], ""),
+                    fmt_opt(&limits["js_timeout_ms"], " ms"),
+                    fmt_opt(&limits["max_js_string_bytes"], " B"),
+                    fmt_opt(&limits["max_js_iterable_items"], ""),
+                ),
+            );
+        }
+        "inspect" => {
+            let document = &response["document"];
+            let width = document["width"].as_u64().unwrap_or(0);
+            let height = document["height"].as_u64().unwrap_or(0);
+            if width > 0 || height > 0 {
+                push_wrapped(
+                    &mut lines,
+                    format!("Web page document: {width} by {height} pixels"),
+                );
+            } else {
+                let elements = response["elements"].as_u64().unwrap_or(0);
+                let boxes = response["boxes"].as_u64().unwrap_or(0);
+                let scripts = response["scripts"].as_u64().unwrap_or(0);
+                let scripts_executed = response["scripts_executed"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Web page document: {elements} element(s), {boxes} box(es), {scripts_executed}/{scripts} script(s) executed"
+                    ),
+                );
+            }
+            for picture in document["pictures"]
+                .as_array()
+                .or_else(|| response["pictures"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+            for media in document["media"]
+                .as_array()
+                .or_else(|| response["media"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let source = media["source"].as_str().unwrap_or("media");
+                let element = media["element"].as_str().unwrap_or("");
+                let decoded = media["decoded"].as_bool().unwrap_or(false);
+                let seconds = media["seconds"].as_f64().unwrap_or(0.0);
+                let state = if decoded {
+                    format!("loaded, {seconds:.1} s")
+                } else {
+                    "not loaded".to_owned()
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!("Media {source} ({element}): {state}"),
+                );
+            }
+            if let Some(audio) = document["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            for err in response["script_errors"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Script error: {msg}"));
+                }
+            }
+            if let Some(status) = response["status"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(status.to_owned());
+            }
+        }
+        "render" => {
+            let frames = response["frames"]
+                .as_u64()
+                .or_else(|| response["refreshes"].as_u64())
+                .unwrap_or(0);
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Rendered {frames} frame(s) at {width} by {height}"),
+            );
+            if let Some(scripts) = response["scripts"].as_u64().filter(|&n| n > 0) {
+                let ran = response["scripts_executed"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Scripts executed: {ran}/{scripts}"),
+                );
+            }
+            for err in response["script_errors"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Script error: {msg}"));
+                }
+            }
+            if response["transparent"].as_bool().unwrap_or(false) {
+                lines.push("Transparency: on".to_owned());
+            }
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(audio) = response["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            for picture in response["pictures"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -3785,6 +3954,195 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The lines the music video ripper's own report is read as.
+fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "detect" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Scanned: {input}"));
+            }
+            let summary = format!(
+                "{} clip(s)  ·  {:.1}s of recording",
+                response["segments"].as_array().map(|s| s.len()).unwrap_or(0),
+                response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(segments) = response["segments"].as_array() {
+                for segment in segments {
+                    let index = segment["index"].as_u64().unwrap_or(0);
+                    let start = segment["start_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
+                    let end = segment["end_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
+                    let confidence = 100.0 * segment["confidence"].as_f64().unwrap_or(0.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!("Clip {index}: {start:.1}s - {end:.1}s  ·  {confidence:.0}% certain"),
+                    );
+                }
+            }
+            if let Some(rejected) = response["rejected"].as_array() {
+                for entry in rejected {
+                    let time = entry["time_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
+                    let reason = entry["reason"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("Not a boundary: {time:.1}s  ·  {reason}"));
+                }
+            }
+        }
+        "rip" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Ripped: {input}"));
+            }
+            let identity = response["identity"].clone();
+            let artist = identity["artist"].as_str().unwrap_or("");
+            let title = identity["title"].as_str().unwrap_or("");
+            let album = identity["album"].as_str().unwrap_or("");
+            if !artist.is_empty() || !title.is_empty() {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}  ·  {}",
+                        if artist.is_empty() { "unknown artist" } else { artist },
+                        if title.is_empty() { "untitled" } else { title },
+                        if album.is_empty() { "no album" } else { album }
+                    ),
+                );
+            }
+            let summary = format!(
+                "{} clip(s)  ·  {}  ·  {}",
+                response["clips"].as_array().map(|c| c.len()).unwrap_or(0),
+                response["cut_mode"].as_str().unwrap_or("stream_copy"),
+                response["container"].as_str().unwrap_or("source"),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(clips) = response["clips"].as_array() {
+                for clip in clips {
+                    let index = clip["index"].as_u64().unwrap_or(0);
+                    let path = clip["path"].as_str().unwrap_or("");
+                    let duration = clip["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0;
+                    let tracks = clip["audio_tracks"].as_u64().unwrap_or(0);
+                    let subtitles = clip["subtitle_tracks"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("Clip {index}: {path}"));
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "{duration:.1}s  ·  {tracks} sound track(s), {subtitles} subtitle track(s)"
+                        ),
+                    );
+                    if let Some(receipt) = clip.get("execution_receipt").filter(|r| r.is_object()) {
+                        let device = receipt["device_id"].as_str().unwrap_or("cpu:0");
+                        let engine = receipt["engine"].as_str().unwrap_or("unknown");
+                        let accel = if receipt["hardware_accelerated"].as_bool().unwrap_or(false) {
+                            "hardware"
+                        } else if receipt["fallback_used"].as_bool().unwrap_or(false) {
+                            "CPU fallback"
+                        } else {
+                            "CPU"
+                        };
+                        push_wrapped(
+                            &mut lines,
+                            format!("Re-encode: {device} ({engine}, {accel})"),
+                        );
+                    }
+                    let words = clip["lyrics"]["source"].as_str().unwrap_or("");
+                    if clip["cover"].as_bool() == Some(true) {
+                        push_wrapped(&mut lines, "Cover art embedded".to_owned());
+                    }
+                    if let Some(sidecar) = clip["lyrics"]["sidecar"].as_str() {
+                        push_wrapped(&mut lines, format!("Lyrics file: {sidecar}"));
+                    }
+                    if clip["lyrics"]["found"].as_bool().unwrap_or(false) {
+                        let timed = if clip["lyrics"]["timed"].as_bool().unwrap_or(false) {
+                            "with times"
+                        } else {
+                            "without times"
+                        };
+                        push_wrapped(&mut lines, format!("Words: {words}  ·  {timed}"));
+                    } else {
+                        push_wrapped(&mut lines, format!("Words: none found ({words})"));
+                    }
+                }
+            }
+        }
+        "identify" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Identified: {input}"));
+            }
+            for (label, value, source) in [
+                ("Artist", response["artist"].clone(), response["artist_source"].clone()),
+                ("Title", response["title"].clone(), response["title_source"].clone()),
+                ("Album", response["album"].clone(), response["album_source"].clone()),
+            ] {
+                let text = value.as_str().unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                let source = source.as_str().unwrap_or("");
+                push_wrapped(&mut lines, format!("{label}: {text}  ·  from {source}"));
+            }
+        }
+        "lyrics" => {
+            if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Words: {input}"));
+            }
+            let source = response["source"].as_str().unwrap_or("");
+            if response["found"].as_bool().unwrap_or(false) {
+                let timed = if response["timed"].as_bool().unwrap_or(false) {
+                    "with times"
+                } else {
+                    "without times"
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{} line(s)  ·  {timed}  ·  from {source}",
+                        response["line_count"].as_u64().unwrap_or(0)
+                            + response["plain_lines"].as_u64().unwrap_or(0)
+                    ),
+                );
+            } else {
+                push_wrapped(&mut lines, format!("No words found ({source})"));
+            }
+            if let Some(written) = response["written"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Written: {written}"));
+            }
+        }
+        "status" => {
+            if let Some(actions) = response["actions"].as_array() {
+                let summary = actions
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Actions: {summary}"));
+            }
+            if let Some(evidence) = response["evidence"].as_array() {
+                let summary = evidence
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Evidence: {summary}"));
+            }
+            if let Some(defaults) = response["defaults"].as_object() {
+                for (key, value) in defaults {
+                    let text = if let Some(text) = value.as_str() {
+                        text.to_owned()
+                    } else if let Some(flag) = value.as_bool() {
+                        flag.to_string()
+                    } else if let Some(number) = value.as_f64() {
+                        format!("{number}")
+                    } else {
+                        value.to_string()
+                    };
+                    push_wrapped(&mut lines, format!("{key}: {text}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 /// The panel lines of one scene-cut scan: what was measured, every cut with
 /// the evidence behind it, the chapters, the black and freeze runs, and the
 /// files one export wrote.
@@ -4360,6 +4718,81 @@ fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
         _ => {}
     }
     lines
+}
+
+/// The bounds the music video detection is measured against.
+///
+/// Every one of them is a setting, so the panel can change any of them and
+/// the engine reads the same number the panel shows.
+const MUSIC_VIDEO_RIP_DETECTION_FIELDS: [&str; 33] = [
+    "sensitivity",
+    "min_clip_ms",
+    "max_clip_ms",
+    "silence_db",
+    "min_silence_ms",
+    "boundary_window_ms",
+    "confidence_floor",
+    "confidence_span",
+    "level_window_ms",
+    "level_hop_ms",
+    "fft_size",
+    "frame_hop_ms",
+    "peak_floor_percent",
+    "peaks_per_frame",
+    "peak_tolerance",
+    "spectral_change_percent",
+    "onset_match_ms",
+    "tempo_min_bpm",
+    "tempo_max_bpm",
+    "grid_size",
+    "black_luma",
+    "shot_change_level",
+    "still_level",
+    "title_card_frames",
+    "title_card_extreme_percent",
+    "overlay_change_level",
+    "silence_weight",
+    "spectral_weight",
+    "onset_weight",
+    "shot_weight",
+    "title_card_weight",
+    "letterbox_weight",
+    "overlay_weight",
+];
+
+/// Whether the music video ripper's action takes a field.
+///
+/// The engine refuses a request that names a field its action does not
+/// accept, so the panel shows and sends exactly the fields the action
+/// takes.
+fn music_video_rip_allows(action: &str, key: &str) -> bool {
+    match action {
+        "status" => false,
+        "detect" => matches!(key, "input" | "workers") || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key),
+        "rip" => {
+            matches!(
+                key,
+                "input"
+                    | "output_dir"
+                    | "container"
+                    | "cut_mode"
+                    | "name_template"
+                    | "lyrics_source"
+                    | "catalog_dir"
+                    | "cover_path"
+                    | "write_tags"
+                    | "write_cover"
+                    | "write_lyrics_sidecar"
+                    | "overwrite"
+                    | "video_bitrate_kbps"
+                    | "audio_bitrate_kbps"
+                    | "workers"
+            ) || MUSIC_VIDEO_RIP_DETECTION_FIELDS.contains(&key)
+        }
+        "identify" => matches!(key, "input" | "catalog_dir"),
+        "lyrics" => matches!(key, "input" | "output" | "lyrics_source" | "overwrite"),
+        _ => false,
+    }
 }
 
 /// A float as a short number: two places, trailing zeros removed.
@@ -5044,6 +5477,40 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     }
     if audio_count > 0 {
         lines.push(format!("Audio tracks preserved: {audio_count}"));
+    }
+    lines
+}
+
+fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let shape = response["shape"].as_str().unwrap_or("Vertical");
+    let aspect = response["aspect"].as_str().unwrap_or("9:16");
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let container = response["container"]
+        .as_str()
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| "MP4".to_owned());
+    lines.push(format!(
+        "Reframed to {shape} ({aspect})  ·  {container}  ·  {width}x{height}  ·  {frames} pictures"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines.push(format!(
+        "Scene changes: {}  ·  Cut tightness: {:.2}",
+        response["cuts"].as_u64().unwrap_or(0),
+        response["average_tightness"].as_f64().unwrap_or(0.0),
+    ));
+    let sound = response["audio_tracks"].as_u64();
+    let markers = response["chapters"].as_u64();
+    if sound.is_some() || markers.is_some() {
+        lines.push(format!(
+            "Sound tracks kept: {}  ·  Chapters kept: {}",
+            sound.unwrap_or(0),
+            markers.unwrap_or(0),
+        ));
     }
     lines
 }
@@ -8813,6 +9280,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "web_page" {
+            let lines = format_web_page_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "radio_podcast" && matches!(resp["action"].as_str(), Some("status" | "record_station" | "podcast_refresh")) {
             let mut lines = Vec::new();
             let act = resp["action"].as_str().unwrap_or("status");
@@ -8885,6 +9358,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "music_video_rip" {
+            let lines = format_music_video_rip_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "loudness_normalizer" {
             let lines = format_loudness_normalizer_lines(resp);
             if !lines.is_empty() {
@@ -8929,6 +9408,12 @@ fn operation_result_lines(
         }
         if kind == "vhs_restore" {
             let lines = format_vhs_restore_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "auto_reframe" {
+            let lines = format_auto_reframe_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -9134,6 +9619,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "video_capture_device" {
+            let lines = format_video_capture_device_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "render_delay" {
             let lines = format_render_delay_lines(resp);
             if !lines.is_empty() {
@@ -9210,6 +9701,7 @@ fn operation_result_lines(
                 | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "desktop_audio_loopback"
                 | "cd_rip"
                 | "radio_hub"
@@ -9219,6 +9711,7 @@ fn operation_result_lines(
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
+                | "auto_reframe"
                 | "legacy_intake"
                 | "radio_podcast"
                 | "restore_presets"
@@ -9229,6 +9722,7 @@ fn operation_result_lines(
                 | "video_stabilizer"
                 | "library_export"
                 | "timecode_slate"
+                | "video_capture_device"
                 | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
@@ -9273,6 +9767,149 @@ fn operation_result_lines(
         return Some((lines, "Readout"));
     }
     None
+}
+
+fn format_video_capture_device_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let status = resp["status"].as_str().unwrap_or_default();
+    if status == "unavailable" {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "No capture device  ·  {}",
+                resp["message"].as_str().unwrap_or_default()
+            ),
+        );
+        return lines;
+    }
+    let device = resp["device"].as_str().filter(|s| !s.is_empty());
+    let picture = || {
+        format!(
+            "{}x{}",
+            resp["width"].as_u64().unwrap_or(0),
+            resp["height"].as_u64().unwrap_or(0)
+        )
+    };
+    let rate = resp["frame_rate"].as_str().filter(|s| !s.is_empty());
+    match status {
+        "listed" => {
+            let count = resp["device_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Capture devices: {count}"),
+            );
+            for entry in resp["devices"].as_array().into_iter().flatten() {
+                let formats = entry["formats"].as_array().map_or(0, Vec::len);
+                let controls = entry["controls"].as_array().map_or(0, Vec::len);
+                let inputs = entry["inputs"].as_array().map_or(0, Vec::len);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}  ·  {formats} formats  ·  {inputs} inputs  ·  {controls} controls",
+                        entry["name"].as_str().unwrap_or_default(),
+                        entry["path"].as_str().unwrap_or_default(),
+                    ),
+                );
+            }
+            for error in resp["errors"].as_array().into_iter().flatten() {
+                push_wrapped(&mut lines, format!("Unreadable: {error}"));
+            }
+        }
+        "configured" | "idle" => {
+            let mut head = String::from("Capture device");
+            if let Some(device) = device {
+                head.push_str(&format!("  ·  {device}"));
+            }
+            head.push_str(&format!("  ·  {}", picture()));
+            if let Some(rate) = rate {
+                head.push_str(&format!("  ·  {rate} fps"));
+            }
+            if let Some(format) = resp["pixel_format"].as_str().filter(|s| !s.is_empty()) {
+                head.push_str(&format!("  ·  {format}"));
+            }
+            push_wrapped(&mut lines, head);
+            if resp["adjusted"].as_bool().unwrap_or(false) {
+                push_wrapped(&mut lines, "Nearest picture the device reports");
+            }
+            if let Some(path) = resp["path"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Device: {path}"));
+            }
+        }
+        "recording" => {
+            let mut head = format!(
+                "Recording  ·  {}  ·  {} fps  ·  {} pictures",
+                picture(),
+                rate.unwrap_or("0/0"),
+                resp["frames"].as_u64().unwrap_or(0)
+            );
+            if let Some(device) = device {
+                head.push_str(&format!("  ·  {device}"));
+            }
+            push_wrapped(&mut lines, head);
+            if let Some(output) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        "reported" => {
+            let reported = resp["controls"].as_array().map_or(0, Vec::len);
+            let mut head = format!("Camera controls: {reported}");
+            if let Some(device) = device {
+                head.push_str(&format!("  ·  {device}"));
+            }
+            push_wrapped(&mut lines, head);
+            for control in resp["controls"].as_array().into_iter().flatten() {
+                let bounds = match (
+                    control["minimum"].as_i64(),
+                    control["maximum"].as_i64(),
+                ) {
+                    (Some(minimum), Some(maximum)) => {
+                        format!(" {minimum}..={maximum}")
+                    }
+                    _ => String::new(),
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}{}  ·  {}  ·  {}",
+                        control["label"].as_str().unwrap_or_default(),
+                        bounds,
+                        control["value"].as_i64().unwrap_or(0),
+                        control["name"].as_str().unwrap_or_default(),
+                    ),
+                );
+            }
+        }
+        "set" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{} set to {}  ·  read back {}  ·  {}",
+                    resp["control"].as_str().unwrap_or_default(),
+                    resp["value"].as_i64().unwrap_or(0),
+                    resp["read_back"].as_i64().unwrap_or(0),
+                    resp["name"].as_str().unwrap_or_default(),
+                ),
+            );
+            if let Some(device) = device {
+                push_wrapped(&mut lines, format!("Device: {device}"));
+            }
+        }
+        "stopped" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Stopped  ·  {} pictures  ·  {} ms",
+                    resp["frames"].as_u64().unwrap_or(0),
+                    resp["elapsed_ms"].as_u64().unwrap_or(0)
+                ),
+            );
+            if let Some(output) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+        }
+        _ => {}
+    }
+    lines
 }
 
 fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String> {
@@ -9411,6 +10048,7 @@ struct OperationPanel {
     timeout: String,
     fields: BTreeMap<String, String>,
     remap_defaults: OperationValue,
+    music_defaults: OperationValue,
     clip_defaults: OperationValue,
     library_defaults: OperationValue,
     voice_defaults: OperationValue,
@@ -9499,6 +10137,7 @@ impl Default for OperationPanel {
             timeout: String::new(),
             fields: BTreeMap::new(),
             remap_defaults: OperationValue::Null,
+            music_defaults: OperationValue::Null,
             clip_defaults: OperationValue::Null,
             library_defaults: OperationValue::Null,
             voice_defaults: OperationValue::Null,
@@ -9882,6 +10521,11 @@ impl OperationPanel {
                     ),
                     _ => false,
                 }
+            });
+        } else if self.kind == "music_video_rip" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                music_video_rip_allows(self.action, key)
             });
         } else if self.kind == "desktop_audio_loopback" {
             fields.retain(|field| {
@@ -10723,6 +11367,7 @@ impl OperationPanel {
                 | "game_capture"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
                 | "cd_rip"
@@ -10730,6 +11375,7 @@ impl OperationPanel {
                 | "radio_recorder"
                 | "podcast_manager"
                 | "radio_hub"
+                | "video_capture_device"
                 | "audials_autotag"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -10752,6 +11398,7 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "sdi_input"
+                | "web_page"
                 | "radio_podcast"
                 | "iso_archive"
                 | "midi_control"
@@ -10771,7 +11418,7 @@ impl OperationPanel {
             values.insert("role".into(), self.role.into());
         }
         for spec in self.visible_fields() {
-            let mut parts = spec.split(':');
+            let mut parts = spec.splitn(3, ':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
             if self.kind == "photo_slideshow" && key == "controls" {
@@ -11262,6 +11909,12 @@ impl OperationPanel {
                     "recover" => matches!(key, "directory" | "finalize"),
                     _ => false,
                 };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "music_video_rip" {
+                let keep = music_video_rip_allows(self.action, key);
                 if !keep {
                     continue;
                 }
@@ -12562,8 +13215,15 @@ impl App {
                     | "desktop_audio_loopback"
             ) {
                 "list"
+            } else if value == "video_capture_device" {
+                "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "music_video_rip" {
+                // The one-click action: find the music videos in the
+                // recording, cut each one out and write what is known of
+                // it into the file that was produced.
+                "rip"
             } else if value == "motion_tracking_masks" {
                 "track"
             } else if value == "scene_cut" {
@@ -12800,6 +13460,45 @@ impl App {
                     self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
+            if value == "web_page" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (field, dotted_key, default_on) in [
+                    ("transparent", "web_page.transparent", true),
+                    ("javascript", "web_page.javascript", true),
+                ] {
+                    let mut effective = configured[field].as_bool().unwrap_or(default_on);
+                    let mut configured_any =
+                        origin != crate::settings_registry::Origin::BuiltInDefault
+                            && configured.get(field).is_some();
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(field.into());
+                    }
+                    self.operation.bool_defaults.insert(field.into(), effective);
+                }
+            }
+            if value == "music_video_rip" {
+                // Show the exact same layered defaults the next operation will
+                // consume, without turning untouched fields into overrides.
+                let input = crate::engine_cli::operation_input(value, r#"{"action":"status"}"#, true)?;
+                self.operation.music_defaults = crate::music_video_rip::operation(&input)?["defaults"].take();
+                for key in ["write_tags", "write_cover", "write_lyrics_sidecar", "overwrite"] {
+                    if let Some(on) = self.operation.music_defaults[key].as_bool() {
+                        self.operation.bool_defaults.insert(key.into(), on);
+                    }
+                }
+            }
             if value == "loudness_normalizer" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -13004,6 +13703,39 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+            }
+            if value == "auto_reframe" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in crate::auto_reframe::DEFAULT_FIELDS {
+                    if key == "keyframes" {
+                        continue;
+                    }
+                    let text = match configured.get(key) {
+                        Some(OperationValue::String(raw)) => Some(raw.clone()),
+                        Some(OperationValue::Number(raw)) => Some(raw.to_string()),
+                        _ => None,
+                    };
+                    if let Some(text) = text {
+                        self.operation.fields.insert(key.into(), text);
+                    }
+                }
+                // The one-click choices carry their own defaults, so the
+                // panel is ready to run without a single choice being made.
+                self.operation
+                    .fields
+                    .entry("aspect".into())
+                    .or_insert_with(|| "9:16".into());
+                self.operation
+                    .fields
+                    .entry("fill".into())
+                    .or_insert_with(|| "crop".into());
+                self.operation
+                    .fields
+                    .entry("container".into())
+                    .or_insert_with(|| "auto".into());
             }
             if value == "video_stabilizer" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -14083,7 +14815,13 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
-        let hint = if self.operation.kind == "spherical_video" {
+        let hint = if self.operation.kind == "music_video_rip" {
+            match &self.operation.music_defaults[key] {
+                OperationValue::Number(n) => format!("Default   {n}"),
+                OperationValue::String(s) => s.clone(),
+                _ => "Click to enter".to_owned(),
+            }
+        } else if self.operation.kind == "spherical_video" {
             let saved = &self.operation.remap_defaults[key];
             match key {
                 "height" | "width" | "fps" if saved.as_f64().unwrap_or_default() == 0.0 => "Source".into(),
@@ -14468,6 +15206,8 @@ impl App {
                             format_layout_scaling_lines(&v).join("\n")
                         } else if self.operation.kind == "captions" {
                             format_captions_lines(&v).join("\n")
+                        } else if self.operation.kind == "music_video_rip" {
+                            format_music_video_rip_lines(&v).join("\n")
                         } else if self.operation.kind == "streaming_outputs" {
                             format_streaming_outputs_lines(&v).join("\n")
                         } else if self.operation.kind == "transport_rist" {
@@ -15171,6 +15911,10 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("music_video_rip", "detect") => "Detect",
+                ("music_video_rip", "rip") => "Rip",
+                ("music_video_rip", "identify") => "Identify",
+                ("music_video_rip", "lyrics") => "Lyrics",
                 ("autopilot", "status") => "Status",
                 ("autopilot", "propose") => "Propose",
                 ("autopilot", "accept") => "Accept",
@@ -15288,6 +16032,10 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("web_page", "negotiate") => "Negotiate",
+                ("web_page", "migrate") => "Migrate",
+                ("web_page", "inspect") => "Inspect",
+                ("web_page", "render") => "Render",
                 ("recording_recovery_prompt", "list") => "List",
                 ("recording_recovery_prompt", "recover") => "Recover",
                 ("recording_recovery_prompt", "keep_partial") => "Keep partial",
@@ -15481,7 +16229,7 @@ impl App {
         let start = self.operation.field_page * 9;
         let visible = fields.len().saturating_sub(start).min(9);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
-            let parts: Vec<_> = spec.split(':').collect();
+            let parts: Vec<_> = spec.splitn(3, ':').collect();
             let key = parts[0];
             let kind = parts.get(1).copied().unwrap_or("text");
             let fx = x + 24 + (i % 3) as i32 * (col + 8);
@@ -15595,6 +16343,9 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("music_video_rip", "container") => "Container".into(),
+                        ("music_video_rip", "cut_mode") => "Cut mode".into(),
+                        ("music_video_rip", "lyrics_source") => "Lyrics source".into(),
                         ("clip_color_match", "alpha") => "Alpha".into(),
                         ("clip_color_match", "output_depth") => "Output depth (bits)".into(),
                         ("clip_color_match", "consistency") => "Consistency".into(),
@@ -15664,6 +16415,7 @@ impl App {
                 let compact_segmented =
                     self.operation.kind == "spherical_video"
                     || (self.operation.kind == "streaming_outputs" && key == "protocol")
+                    || (self.operation.kind == "music_video_rip" && key == "lyrics_source")
                     || (self.operation.kind == "library_export" && key == "collision")
                     || (self.operation.kind == "live_voice_chain" && key == "voice_preset" && col >= 320)
                     || (self.operation.kind == "preview_viewport" && key == "fit");
@@ -15735,7 +16487,14 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "spherical_video" {
+                    let choice_label = if self.operation.kind == "music_video_rip" {
+                        match *choice {
+                            "source" => "Source", "mp4" => "MP4", "mkv" => "MKV",
+                            "stream_copy" => "Stream copy", "reencode" => "Re-encode",
+                            "auto" => "Auto", "embedded" => "Tags", "sidecar" => "Sidecar",
+                            "none" => "None", other => other,
+                        }
+                    } else if self.operation.kind == "spherical_video" {
                         match *choice {
                             "auto" => "Auto", "equirectangular" => "360°", "half_equirectangular" => "180°",
                             "cubemap" => "Cube", "mesh" => "Mesh", "monoscopic" => "Mono",
@@ -15824,6 +16583,9 @@ impl App {
                         if (self.operation.kind == "library_export" && key == "kinds"
                             && self.operation.field(key).split(',').any(|v| v.trim() == *choice))
                             || self.operation.display_choice(key) == *choice
+                            || (self.operation.kind == "music_video_rip"
+                                && self.operation.field(key).is_empty()
+                                && self.operation.music_defaults[key] == *choice)
                             || (self.operation.kind == "spherical_video"
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key].as_str().unwrap_or(choices[0]) == *choice)
@@ -15845,7 +16607,20 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "autopilot" && key == "source" {
+                let label = if self.operation.kind == "music_video_rip" {
+                    match key {
+                        "input" => "Recording", "output_dir" => "Clip folder",
+                        "output" => "Lyrics file (.lrc)", "catalog_dir" => "Catalog folder",
+                        "cover_path" => "Cover image", "name_template" => "Clip filename",
+                        "min_clip_ms" => "Minimum length (ms)",
+                        "max_clip_ms" => "Maximum length (ms, 0 = unlimited)",
+                        "silence_db" => "Silence threshold (dB)",
+                        "video_bitrate_kbps" => "Video bitrate (kbps)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        "workers" => "Workers (0 = auto)",
+                        _ => key,
+                    }.replace('_', " ")
+                } else if self.operation.kind == "autopilot" && key == "source" {
                     "Source file".to_owned()
                 } else if self.operation.kind == "library_export" {
                     match key {
@@ -16724,6 +17499,7 @@ impl App {
                                     | "layout_scaling"
                                     | "vhs_calibration"
                                     | "vhs_restore"
+                                    | "auto_reframe"
                                     | "legacy_intake"
                                     | "radio_podcast"
                                     | "restore_presets"
@@ -17875,6 +18651,83 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn music_video_rip_panel_runs_media_and_respects_saved_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("music-video-panel");
+        let source = data.path.join("studio.mp4");
+        let options = crate::container_recording::ContainerEncodeOptions::basic_default(
+            crate::container_recording::RecordingContainer::Mp4, 64, 48, (10, 1), 256, None,
+        );
+        let mut sink = crate::container_recording::ContainerMediaSink::create(&source, options).unwrap();
+        for _ in 0..5 {
+            sink.push_bgra(&[128; 64 * 48 * 4]).unwrap();
+        }
+        sink.finish().unwrap();
+        fs::write(source.with_extension("lrc"), "[00:00.123]Opening cue\n").unwrap();
+        fs::write(data.path.join("studio.json"), serde_json::json!({
+            "overrides": {"music_video_rip.min_clip_ms": 100, "music_video_rip.grid_size": 16,
+                "music_video_rip.container": "mp4", "music_video_rip.write_cover": false,
+                "music_video_rip.workers": 3}
+        }).to_string()).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:music_video_rip").unwrap();
+        assert_eq!(app.operation.action, "rip");
+        assert_eq!(app.operation.music_defaults["container"], "mp4");
+        assert_eq!(app.operation.music_defaults["min_clip_ms"], 100);
+        assert_eq!(app.operation.music_defaults["workers"], 3);
+        app.draw(&mut canvas);
+        let snapshot = |c: &mut Canvas, name: &str| {
+            if let Some(root) = std::env::var_os("DISC_MUSIC_PANEL_SNAPSHOTS") {
+                fs::write(PathBuf::from(root).join(name),
+                    crate::snapshot_png::encode(1440, 900, c.data(), &[])).unwrap();
+            }
+        };
+        snapshot(&mut canvas, "controls.png");
+        for action in ["op:action:rip", "op:action:detect", "op:action:lyrics",
+                       "op:action:identify", "op:action:status", "op:field:input", "op:execute"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "Missing control {action}");
+        }
+        for choice in ["auto", "embedded", "sidecar", "none"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:choice:lyrics_source:{choice}")));
+        }
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "settings.png");
+        app.action("op:toggle:write_cover").unwrap();
+        assert!(app.operation.effective_bool("write_cover"));
+        app.action("op:toggle:write_cover").unwrap();
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:input").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:choice:container:mkv").unwrap();
+        assert_eq!(app.operation.bool_defaults.get("write_cover"), Some(&false));
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["container"], "mkv", "{response}");
+        let path = PathBuf::from(response["clips"][0]["path"].as_str().unwrap());
+        let meta = crate::media_pipeline::mkv::read_mkv_metadata(&path).unwrap();
+        assert!(meta.tracks.iter().any(|track| track.track_type == 1));
+        assert!(meta.tags.iter().any(|(k, v)| k == "LYRICS" && v.contains("[00:00.123]Opening cue")));
+        assert!(app.operation.result.contains("Lyrics file"), "{}", app.operation.result);
+        snapshot(&mut canvas, "clips.png");
+
+        app.action("op:action:lyrics").unwrap();
+        assert!(app.operation.visible_fields().contains(&"overwrite:bool"));
+        app.action("op:action:status").unwrap();
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["defaults"]["min_clip_ms"], 100);
+        assert_eq!(response["defaults"]["grid_size"], 16);
+        let lines = format_music_video_rip_lines(&serde_json::json!({
+            "action": "detect", "segments": [{"index":1,"confidence":0.875}]
+        }));
+        assert!(lines.join(" ").contains("88%"));
+    }
+
     #[test]
     fn spherical_video_controls_render_and_recover() {
         let _lock = crate::overrides::test_env_lock();
@@ -27303,6 +28156,97 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+    #[test]
+    fn the_reframe_panel_keeps_the_ratio_in_its_shape_choices() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("auto-reframe-choices");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:auto_reframe").unwrap();
+        app.draw(&mut canvas);
+        // A shape is named by its ratio, so the choice keeps the colon that
+        // names it.
+        assert!(
+            app.hits
+                .iter()
+                .any(|hit| hit.action == "op:choice:aspect:1:1"),
+            "the shape choices keep their ratio: {:?}",
+            app.hits
+                .iter()
+                .map(|hit| hit.action.clone())
+                .collect::<Vec<_>>()
+        );
+        app.action("op:choice:aspect:1:1").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["aspect"], "1:1");
+        assert_eq!(payload["fill"], "crop");
+        assert_eq!(payload["container"], "auto");
+        // Verify detector parameters and container are exposed across field pages
+        // and serialize into a payload that passes strict CLI validation.
+        let mut discovered = std::collections::BTreeSet::new();
+        for page in 0..8 {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if let Some(rest) = hit.action.strip_prefix("op:field:") {
+                    discovered.insert(rest.to_owned());
+                } else if let Some(rest) = hit.action.strip_prefix("op:choice:") {
+                    if let Some((field, _)) = rest.split_once(':') {
+                        discovered.insert(field.to_owned());
+                    }
+                }
+            }
+        }
+        for required in [
+            "container",
+            "tightest_share",
+            "subject_share",
+            "grid_columns",
+            "grid_cell_min",
+            "grid_cell_max",
+            "skin_cb_min",
+            "skin_cb_max",
+            "skin_cr_min",
+            "skin_cr_max",
+            "histogram_bins",
+            "histogram_sample_limit",
+            "motion_weight",
+            "saliency_weight",
+            "person_weight",
+            "center_prior",
+            "cut_distance_percent",
+            "cut_change_percent",
+            "cut_block_level",
+            "blur_radius",
+            "bitrate_kbps",
+        ] {
+            assert!(
+                discovered.contains(required),
+                "auto_reframe UI must expose {required}; saw {discovered:?}"
+            );
+        }
+        let src_path = _data.path.join("in.mp4");
+        std::fs::write(&src_path, b"placeholder").unwrap();
+        let out_path = _data.path.join("out.mkv");
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:source").unwrap();
+        app.input(&src_path.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&out_path.to_string_lossy());
+        app.action("op:choice:container:mkv").unwrap();
+        app.operation.fields.insert("output_width".into(), "10000".into());
+        app.operation.fields.insert("tightest_share".into(), "0.35".into());
+        app.operation.fields.insert("motion_weight".into(), "2.0".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let parsed = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect("UI auto_reframe payload with detector params must validate");
+        assert_eq!(parsed["container"], "mkv");
+        assert_eq!(parsed["output_width"], 10000);
+        assert_eq!(parsed["tightest_share"], 0.35);
+        assert_eq!(parsed["motion_weight"], 2.0);
     }
 
     #[test]

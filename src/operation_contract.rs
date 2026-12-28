@@ -55,8 +55,14 @@ fn properties(name: &str, props: &mut Value) {
                 "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
             ]);
         }
-        "audio_track_splitter" | "audiobook_hub" | "premiere_ingest" => {
+        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest" => {
             props["input"] = json!({"type":"string","minLength":1});
+        }
+        "web_page" => {
+            props["schema"] = json!({"type":"string","minLength":1});
+            props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
         }
         "capture_studio_widgets" => capture::properties(props),
         "hotkey_macros" => shortcuts::properties(props),
@@ -284,7 +290,10 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
         json!({"type":"string","contentMediaType":"application/json","pattern":r"^\s*\{"});
     let wrapped = json!({"required":["input"],"maxProperties":1,
         "properties":{"input":{"anyOf":[schema,encoded]}}});
-    schema["properties"]["input"] = if matches!(name, "audio_track_splitter" | "audiobook_hub" | "premiere_ingest") {
+    schema["properties"]["input"] = if matches!(
+        name,
+        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest"
+    ) {
         plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
         json!({"type":["string","object"],"minLength":1})
     } else {

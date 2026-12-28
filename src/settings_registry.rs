@@ -103,6 +103,136 @@ impl Mode {
 /// The modes that show every setting.
 const BOTH_MODES: &[Mode] = &[Mode::Standard, Mode::Professional];
 
+/// Every camera control the video capture device operation can name, with the
+/// label a panel shows. A device that does not expose one simply does not
+/// report it, and the setting for it stays unused.
+pub const VIDEO_CAPTURE_CONTROLS: [(&str, &str); 24] = [
+    ("brightness", "Brightness"),
+    ("contrast", "Contrast"),
+    ("saturation", "Saturation"),
+    ("hue", "Hue"),
+    ("gamma", "Gamma"),
+    ("sharpness", "Sharpness"),
+    ("gain", "Gain"),
+    ("auto_gain", "Automatic gain"),
+    ("backlight", "Backlight compensation"),
+    ("white_balance", "White balance"),
+    ("auto_white_balance", "Automatic white balance"),
+    ("red_balance", "Red balance"),
+    ("blue_balance", "Blue balance"),
+    ("exposure", "Exposure"),
+    ("auto_exposure", "Automatic exposure"),
+    ("exposure_bias", "Exposure bias"),
+    ("focus", "Focus"),
+    ("auto_focus", "Automatic focus"),
+    ("iris", "Iris"),
+    ("zoom", "Zoom"),
+    ("power_line_frequency", "Power line frequency"),
+    ("horizontal_flip", "Horizontal flip"),
+    ("vertical_flip", "Vertical flip"),
+    ("privacy", "Privacy shutter"),
+];
+
+/// The pixel formats the video capture device operation converts, in the
+/// preference order a device is asked for when the user names none.
+pub const VIDEO_CAPTURE_PIXEL_FORMATS: [&str; 13] = [
+    "yuyv", "uyvy", "nv12", "nv21", "nv16", "nv61", "yu12", "yv12", "rgb24", "bgr24", "rgb32",
+    "bgr32", "mjpeg",
+];
+
+/// The recording containers a video capture device recording can be written
+/// into.
+pub const VIDEO_CAPTURE_CONTAINERS: [&str; 5] = ["mp4", "mkv", "webm", "mov", "ts"];
+
+/// The video codecs a video capture device recording can be encoded with.
+pub const VIDEO_CAPTURE_CODECS: [&str; 4] = ["auto", "h264", "hevc", "av1"];
+
+/// The persisted video capture device camera control settings, one per control
+/// the operation can name.
+const VIDEO_CAPTURE_CONTROL_SETTINGS: [(&str, &str); 24] = [
+    (
+        "video_capture_device.control_brightness",
+        "Video capture device brightness",
+    ),
+    (
+        "video_capture_device.control_contrast",
+        "Video capture device contrast",
+    ),
+    (
+        "video_capture_device.control_saturation",
+        "Video capture device saturation",
+    ),
+    (
+        "video_capture_device.control_hue",
+        "Video capture device hue",
+    ),
+    ("video_capture_device.control_gamma", "Video capture device gamma"),
+    (
+        "video_capture_device.control_sharpness",
+        "Video capture device sharpness",
+    ),
+    ("video_capture_device.control_gain", "Video capture device gain"),
+    (
+        "video_capture_device.control_auto_gain",
+        "Video capture device automatic gain",
+    ),
+    (
+        "video_capture_device.control_backlight",
+        "Video capture device backlight compensation",
+    ),
+    (
+        "video_capture_device.control_white_balance",
+        "Video capture device white balance",
+    ),
+    (
+        "video_capture_device.control_auto_white_balance",
+        "Video capture device automatic white balance",
+    ),
+    (
+        "video_capture_device.control_red_balance",
+        "Video capture device red balance",
+    ),
+    (
+        "video_capture_device.control_blue_balance",
+        "Video capture device blue balance",
+    ),
+    (
+        "video_capture_device.control_exposure",
+        "Video capture device exposure",
+    ),
+    (
+        "video_capture_device.control_auto_exposure",
+        "Video capture device automatic exposure",
+    ),
+    (
+        "video_capture_device.control_exposure_bias",
+        "Video capture device exposure bias",
+    ),
+    ("video_capture_device.control_focus", "Video capture device focus"),
+    (
+        "video_capture_device.control_auto_focus",
+        "Video capture device automatic focus",
+    ),
+    ("video_capture_device.control_iris", "Video capture device iris"),
+    ("video_capture_device.control_zoom", "Video capture device zoom"),
+    (
+        "video_capture_device.control_power_line_frequency",
+        "Video capture device power line frequency",
+    ),
+    (
+        "video_capture_device.control_horizontal_flip",
+        "Video capture device horizontal flip",
+    ),
+    (
+        "video_capture_device.control_vertical_flip",
+        "Video capture device vertical flip",
+    ),
+    (
+        "video_capture_device.control_privacy",
+        "Video capture device privacy shutter",
+    ),
+];
+
 // ---------------------------------------------------------------------------
 // The values
 // ---------------------------------------------------------------------------
@@ -4107,6 +4237,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("music_video_rip.") {
+            crate::music_video_rip::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if let Some(field) = descriptor.key.strip_prefix("spectral_audio_editor.") {
             crate::spectral_editor_defaults::validate_default_field(field, value.to_json())
                 .map_err(|reason| RegistryError::Refused {
@@ -4464,6 +4602,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("music_video_rip.") {
+                if let Err(reason) =
+                    crate::music_video_rip::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
             if let Some(field) = d.key.strip_prefix("spectral_audio_editor.") {
                 if let Err(reason) =
                     crate::spectral_editor_defaults::validate_default_field(field, d.default.to_json())
@@ -4552,6 +4700,16 @@ impl SettingsRegistry {
                                 field,
                                 value.to_json(),
                             ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("music_video_rip.") {
+                            if let Err(reason) =
+                                crate::music_video_rip::validate_default_field(field, value.to_json())
+                            {
                                 findings.push(AuditFinding {
                                     key: key.clone(),
                                     reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -5249,6 +5407,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"amount":1,"radius":1,"threshold":0}"#,
     ),
     (
+        "auto_reframe",
+        "Reframe a picture to another shape while keeping the subject in view (source, output, aspect, fill, container, tracking speed, smoothing, safe margin, output dimensions, bitrate, blur radius, detector tuning, keyframes)",
+        r#"{}"#,
+    ),
+    (
         "chroma_key",
         "Chroma, luma and spill keying (source, output, key_color, space, similarity, smoothness, choke, feather, preview, workers, bitrate_kbps)",
         "{}",
@@ -5403,6 +5566,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "web_page",
+        "A web page, local HTML document or image URL source drawn in this process with in-house JavaScript and live DOM execution, schema/capability negotiation, and persisted descriptor migration (action, schema, accepted_schemas, required_capabilities, source_descriptor, url, width, height, fps, css, refresh_ms, transparent, refreshes, max_http_bytes, fetch_timeout_ms, max_input_bytes, max_refreshes, max_workers, javascript, max_js_ops, js_timeout_ms, js_time_advance_ms, max_js_string_bytes, max_js_iterable_items, output)",
+        r#"{}"#,
+    ),
+    (
         "broadcast_capture",
         "Broadcast radio discovery, live and parallel multi-station recording with automatic splitting and tagging, wish-list matching, podcast subscriptions and downloads, and scheduled station recording (action, directory_url, stream_url, station_id, station_ids, feed_url, podcast_id, output_dir, output_format, duration_seconds, auto_split, write_tags, schedule_kind, start_utc, weekdays, time_of_day)",
         r#"{}"#,
@@ -5476,6 +5644,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
+        "music_video_rip",
+        "Music video auto-rip with lyrics and tags (status, detect, rip, identify, lyrics; input, output_dir, container, cut_mode, name_template, lyrics_source, workers, sensitivity, min_clip_ms, max_clip_ms, silence_db, min_silence_ms, boundary_window_ms)",
+        r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":0,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,
     ),
     (
         "desktop_audio_loopback",
@@ -5690,6 +5863,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "timecode_slate",
         "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, output_depth, codec, bitrate_kbps, rate_control, quality, gop, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
+        r#"{}"#,
+    ),
+    (
+        "video_capture_device",
+        "Native video capture device source for UVC webcams, HDMI and USB capture cards and analogue grabbers (list, configure, controls, set_control, start, stop, status; device, width, height, pixel_format, frame_rate, input, control, value, output, container, video_codec, bitrate_kbps, duration_ms)",
         r#"{}"#,
     ),
 ];
@@ -7233,6 +7411,449 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // The music video ripper: the container and the way a clip is cut, the
+    // name the clips are given, where the words of a song come from, and the
+    // bounds the detection measures the recording against.
+    entries.push(descriptor(
+        "music_video_rip.container",
+        "Music video clip container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::music_video_rip::CONTAINERS),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.cut_mode",
+        "Music video clip cut mode",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("stream_copy".into()),
+        Rule::Choice(crate::music_video_rip::CUT_MODES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.name_template",
+        "Music video clip file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index:02} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.lyrics_source",
+        "Where the words of a song are read from",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(crate::music_video_rip::LYRICS_SOURCES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.write_tags",
+        "Music video clips carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.write_cover",
+        "Music video clips carry cover art",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.write_lyrics_sidecar",
+        "A words file is written beside each music video clip",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.overwrite",
+        "Music video clips are written over an existing file",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.video_bitrate_kbps",
+        "Rate the pictures of a re-encoded clip are coded at",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(4000),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.audio_bitrate_kbps",
+        "Rate the sound of a re-encoded clip is coded at",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(192),
+        Rule::AudioBitrate,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.workers",
+        "Worker threads for music video detection and ripping (zero follows compute.parallel_encodes and resource mode)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.sensitivity",
+        "How eagerly a music video boundary is kept",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.5),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.min_clip_ms",
+        "Shortest music video clip that is kept",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(10_000),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.max_clip_ms",
+        "Longest music video clip that is kept; zero keeps every length",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.silence_db",
+        "Level at or below which a window of sound counts as silent",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-45.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.min_silence_ms",
+        "Shortest silence that separates two music video clips",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(400),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.boundary_window_ms",
+        "Span around a boundary in which two measures count as one",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(1_500),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.confidence_floor",
+        "Confidence a music video boundary must reach",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.55),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.confidence_span",
+        "How much the sensitivity moves the confidence a boundary needs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.25),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.level_window_ms",
+        "Span of one window of sound level",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(20),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.level_hop_ms",
+        "Distance between one window of sound level and the next",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(10),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.fft_size",
+        "Size of the transform the spectrum is measured with",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1024),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.frame_hop_ms",
+        "Distance between one spectral frame and the next",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(512),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.peak_floor_percent",
+        "Spectral peak floor as a share of the loudest peak",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(40),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.peaks_per_frame",
+        "Spectral peaks one frame contributes",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.peak_tolerance",
+        "Slack two spectral peaks may carry and still count as one",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(3),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.spectral_change_percent",
+        "Share of peaks that must change for a spectrum to count as changed",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.onset_match_ms",
+        "Span around a beat in which a boundary may sit",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(120),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.tempo_min_bpm",
+        "Slowest tempo the detection will believe",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(60.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.tempo_max_bpm",
+        "Fastest tempo the detection will believe",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(180.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.grid_size",
+        "Width and height of the grid a picture is reduced to",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(32),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.black_luma",
+        "Luma at or below which a pixel counts as dark",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(24),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.shot_change_level",
+        "Picture movement at or above which one shot changes to the next",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(10),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.still_level",
+        "Picture movement at or below which a picture counts as still",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(2),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.title_card_frames",
+        "Still pictures in a row that make a title card",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(6),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.title_card_extreme_percent",
+        "Share of extreme pixels at or above which a still picture is a title card",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(35),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.overlay_change_level",
+        "Corner movement at or above which an overlay is said to have changed",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(5),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.silence_weight",
+        "How much a silence at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.45),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.spectral_weight",
+        "How much a change of spectrum at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.35),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.onset_weight",
+        "How much a beat at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.20),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.shot_weight",
+        "How much a shot change at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.40),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.title_card_weight",
+        "How much a title card at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.25),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.letterbox_weight",
+        "How much a change of letterbox at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.20),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "music_video_rip.overlay_weight",
+        "How much a change of overlay at a boundary weighs",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(0.15),
+        Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
     // The scene-cut detector's own thresholds. Every one of them is a
     // setting the user can hold, so each one is registered here and read by
     // the operation, and each default is the value the detector ships with.
@@ -8743,6 +9364,105 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "video_capture_device.device",
+            "Video capture device",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "video_capture_device.width",
+            "Video capture device picture width",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "video_capture_device.height",
+            "Video capture device picture height",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "video_capture_device.pixel_format",
+            "Video capture device pixel format",
+            ValueType::Text,
+            Unit::Choice,
+            // The first preference the device is asked for when no picture is
+            // chosen; the module reads a built-in-default value as unset.
+            SettingValue::Text(VIDEO_CAPTURE_PIXEL_FORMATS[0].to_owned()),
+            Rule::Choice(&VIDEO_CAPTURE_PIXEL_FORMATS),
+        ),
+        (
+            "video_capture_device.frame_rate",
+            "Video capture device frame rate",
+            ValueType::Text,
+            Unit::FramesPerSecond,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "video_capture_device.input",
+            "Video capture device input",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "video_capture_device.container",
+            "Video capture device recording container",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("mp4".into()),
+            Rule::Choice(&VIDEO_CAPTURE_CONTAINERS),
+        ),
+        (
+            "video_capture_device.video_codec",
+            "Video capture device recording codec",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&VIDEO_CAPTURE_CODECS),
+        ),
+        (
+            "video_capture_device.bitrate_kbps",
+            "Video capture device recording bitrate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(8_000),
+            Rule::Positive,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label) in VIDEO_CAPTURE_CONTROL_SETTINGS {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::AnyInt,
+            BOTH_MODES,
+            1,
+        ));
+    }
     // The crash recovery prompt: whether the unfinished-recording prompt
     // offers its decisions, which folders the scan looks in beyond the
     // journal, and where discarded recordings are reviewed.
@@ -9661,6 +10381,20 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("render_delay.frame_rate_den", "Render delay frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
+        ("web_page.width", "Web page source width", 1280, Unit::Pixels, Rule::Positive),
+        ("web_page.height", "Web page source height", 720, Unit::Pixels, Rule::Positive),
+        ("web_page.fps", "Web page source frame rate", 30, Unit::FramesPerSecond, Rule::Positive),
+        ("web_page.refresh_ms", "Web page source refresh interval", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("web_page.max_http_bytes", "Web page HTTP response byte limit (zero follows resource mode)", 0, Unit::Bytes, Rule::NonNegative),
+        ("web_page.fetch_timeout_ms", "Web page network fetch timeout (zero follows resource mode)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("web_page.max_input_bytes", "Web page local and inline input byte limit (zero follows resource mode)", 0, Unit::Bytes, Rule::NonNegative),
+        ("web_page.max_refreshes", "Web page maximum render refreshes per call (zero follows resource mode)", 0, Unit::Count, Rule::NonNegative),
+        ("web_page.max_workers", "Web page shared scheduler worker limit (zero follows resource mode)", 0, Unit::Count, Rule::NonNegative),
+        ("web_page.max_js_ops", "Web page JavaScript operation limit (zero follows resource mode)", 0, Unit::Count, Rule::NonNegative),
+        ("web_page.js_timeout_ms", "Web page JavaScript execution timeout (zero follows resource mode)", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("web_page.js_time_advance_ms", "Web page JavaScript deterministic virtual clock advance for timers", 0, Unit::Milliseconds, Rule::NonNegative),
+        ("web_page.max_js_string_bytes", "Web page JavaScript generated string byte limit (zero follows resource mode)", 0, Unit::Bytes, Rule::NonNegative),
+        ("web_page.max_js_iterable_items", "Web page JavaScript array-like iterable item limit (zero follows resource mode)", 0, Unit::Count, Rule::NonNegative),
         ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
         ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
         ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),
@@ -9812,6 +10546,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "Blu-ray AACS KEYDB.cfg path (empty for auto-detect)",
             "",
         ),
+        ("web_page.url", "Web page source document (path, file:// or http(s):// URL)", ""),
+        ("web_page.css", "Web page source custom stylesheet", ""),
     ];
     for &(key, label, default_val) in studio_texts {
         entries.push(descriptor(
@@ -9904,6 +10640,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Rule::Boolean,
         BOTH_MODES,
         3,
+    ));
+    entries.push(descriptor(
+        "web_page.transparent",
+        "Draw the web page source over a transparent background",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "web_page.javascript",
+        "Execute inline and external JavaScript and apply live DOM updates in the web page source",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
     ));
     entries.extend(slideshow_settings());
     // The output projectors: the mode and flags a projector opens with and
@@ -10199,6 +10955,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("automation.")
         || key.starts_with("cap.")
         || key.starts_with("recording.")
+        || key.starts_with("web_page.")
         || key.starts_with("radio.")
         || key.starts_with("podcast.")
         || key == MODE_KEY
