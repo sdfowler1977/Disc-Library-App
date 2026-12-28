@@ -898,6 +898,9 @@ pub struct SequenceInfo {
     pub aspect: VideoAspect,
     pub frame_rate_num: u32,
     pub frame_rate_den: u32,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
 }
 
 /// The frame rates MPEG-2 can signal, as numerator and denominator.
@@ -965,6 +968,9 @@ impl Sequence {
                 aspect,
                 frame_rate_num,
                 frame_rate_den,
+                color_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: None,
             },
             progressive: true,
             matrices: [intra, inter],
@@ -985,6 +991,19 @@ impl Sequence {
         b.skip(9)?;
         self.info.frame_rate_num *= 1 + b.bits(2)?;
         self.info.frame_rate_den *= 1 + b.bits(5)?;
+        Ok(())
+    }
+    fn display_extension(&mut self, b: &mut BitReader) -> VideoResult<()> {
+        let _video_format = b.bits(3)?;
+        let colour_description = b.bit()? != 0;
+        if colour_description {
+            let primaries = b.bits(8)? as u8;
+            let transfer = b.bits(8)? as u8;
+            let matrix = b.bits(8)? as u8;
+            self.info.color_primaries = Some(primaries);
+            self.info.transfer_characteristics = Some(transfer);
+            self.info.matrix_coefficients = Some(matrix);
+        }
         Ok(())
     }
     fn size(&self) -> VideoResult<(usize, usize)> {
@@ -1891,8 +1910,28 @@ impl Reconstruction<'_> {
     }
 }
 
-fn visible(frame: &DecodedFrame, info: SequenceInfo) -> DecodedFrame {
-    let mut out = frame.clone();
+fn picture_plane(len: usize, source: Option<&[u8]>) -> VideoResult<Vec<u8>> {
+    let mut plane = Vec::new();
+    plane.try_reserve_exact(len).map_err(|_| "Cannot allocate MPEG picture plane")?;
+    if let Some(bytes) = source {
+        plane.extend_from_slice(bytes);
+    } else {
+        plane.resize(len, 0);
+    }
+    Ok(plane)
+}
+
+fn picture_copy(frame: &DecodedFrame) -> VideoResult<DecodedFrame> {
+    Ok(DecodedFrame {
+        y: picture_plane(frame.y.len(), Some(&frame.y))?,
+        cb: picture_plane(frame.cb.len(), Some(&frame.cb))?,
+        cr: picture_plane(frame.cr.len(), Some(&frame.cr))?,
+        ..*frame
+    })
+}
+
+fn visible(frame: &DecodedFrame, info: SequenceInfo) -> VideoResult<DecodedFrame> {
+    let mut out = picture_copy(frame)?;
     for (plane, scale) in [(&mut out.y, 1), (&mut out.cb, 2), (&mut out.cr, 2)] {
         let w = info.width.div_ceil(scale);
         let h = info.height.div_ceil(scale);
@@ -1906,7 +1945,7 @@ fn visible(frame: &DecodedFrame, info: SequenceInfo) -> DecodedFrame {
     }
     out.width = info.width;
     out.height = info.height;
-    out
+    Ok(out)
 }
 
 /// What error concealment repaired while decoding a damaged stream.
@@ -2076,14 +2115,19 @@ impl Decoder {
             self.damage.skipped_packets += 1;
         }
         if let (Some(frame), Some(info)) = (self.latest.take(), self.geometry.take()) {
-            let shown = visible(&frame, info);
+            let shown = visible(&frame, info)?;
             let meta = self.latest_meta;
             self.emit(out, shown, meta);
         }
         self.previous = None;
         Ok(())
     }
-    fn packet(&mut self, bytes: &[u8], out: &mut Vec<DecodedFrame>) -> VideoResult<()> {
+    fn packet(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<DecodedFrame>,
+        admit: &mut dyn FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
+    ) -> VideoResult<()> {
         let mut pic = None;
         let mut slices = Vec::new();
         let mut offset = 0;
@@ -2123,6 +2167,9 @@ impl Decoder {
                             seq.extension(&mut b)?;
                             extended = true
                         }
+                        2 => {
+                            let _ = seq.display_extension(&mut b);
+                        }
                         3 => {
                             // Table 7-5 assigns both 4:2:0 components the luma
                             // matrices. Consume the two chroma-only syntax slots.
@@ -2155,6 +2202,14 @@ impl Decoder {
                     } else {
                         0
                     };
+                    if slices.len() == slices.capacity() {
+                        let next = slices.capacity().max(4).checked_mul(2)
+                            .ok_or("MPEG slice table overflow")?;
+                        admit(next.checked_mul(std::mem::size_of::<(usize, &[u8])>())
+                            .ok_or("MPEG slice table overflow")?, None)?;
+                        slices.try_reserve_exact(next - slices.len())
+                            .map_err(|_| "Cannot allocate MPEG slice index")?;
+                    }
                     slices.push(((extension << 7) + code as usize - 1, data));
                 }
                 _ => {}
@@ -2164,6 +2219,15 @@ impl Decoder {
         self.picture_index += 1;
         let seq = self.seq.as_ref().unwrap();
         let (w, h) = seq.size()?;
+        // Use the coded, padded dimensions after the sequence extension. The
+        // container's display rectangle is not an upper bound for this work.
+        let coded = w.checked_mul(h).ok_or("MPEG coded picture size overflow")?;
+        let index_bytes = slices.capacity() * std::mem::size_of::<(usize, &[u8])>();
+        // Two anchors, fields, reconstruction and output copies, plus at
+        // most eight independently reconstructed slice groups and RGB.
+        let workspace = coded.checked_mul(40).and_then(|n| n.checked_add(index_bytes))
+            .ok_or("MPEG picture workspace overflow")?;
+        admit(workspace, Some(seq.info))?;
         if p.structure == 0 || seq.progressive && p.field() {
             return Err("invalid or missing picture coding extension".into());
         }
@@ -2214,17 +2278,17 @@ impl Decoder {
                 .as_ref()
                 .is_none_or(|(first, _)| first.kind == 2);
         let first = self.pending.as_ref().map(|(_, f)| f);
-        let mut frame = first.cloned().unwrap_or_else(|| DecodedFrame {
+        let mut frame = if let Some(field) = first { picture_copy(field)? } else { DecodedFrame {
             coding_type: p.kind,
             width: w,
             height: h,
-            y: vec![0; w * h],
-            cb: vec![0; w * h / 4],
-            cr: vec![0; w * h / 4],
+            y: picture_plane(coded, None)?,
+            cb: picture_plane(coded / 4, None)?,
+            cr: picture_plane(coded / 4, None)?,
             top_field_first: if p.field() { p.parity() == 0 } else { p.top },
             repeat_first_field: p.repeat,
             progressive_frame: p.progressive_frame,
-        });
+        }};
         let refs = if p.kind == 3 {
             [self.previous.as_ref(), self.latest.as_ref()]
         } else {
@@ -2281,7 +2345,7 @@ impl Decoder {
         }
         self.pending = None;
         if p.kind == 3 {
-            let shown = visible(&frame, info);
+            let shown = visible(&frame, info)?;
             let meta = (self.gop, p.time);
             self.emit(out, shown, meta);
         } else {
@@ -2291,7 +2355,7 @@ impl Decoder {
             self.previous = self.latest.replace(frame);
             self.previous_meta = std::mem::replace(&mut self.latest_meta, (self.gop, p.time));
             if let Some(prev) = &self.previous {
-                let shown = visible(prev, info);
+                let shown = visible(prev, info)?;
                 let meta = self.previous_meta;
                 self.emit(out, shown, meta);
             }
@@ -2324,11 +2388,13 @@ fn video_payloads(
     video_id: &mut Option<u8>,
     es: &mut Vec<u8>,
     eof: bool,
+    admit: &mut dyn FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
     mut resync: Option<&mut u64>,
 ) -> VideoResult<()> {
     let mut pos = 0;
     while let Some(header) = packets.get(pos..pos + 4) {
         let rest = &packets[pos..];
+        let mut admit_error: Option<String> = None;
         let step: Result<Option<usize>, &'static str> = (|| {
             if header[..3] != [0, 0, 1] {
                 return Err("invalid program stream packet prefix");
@@ -2369,10 +2435,37 @@ fn video_payloads(
                 let payload = packet
                     .get(9 + usize::from(packet[8])..)
                     .ok_or("video PES header exceeds packet length")?;
+                let total = match es.len().checked_add(payload.len()) {
+                    Some(v) => v,
+                    None => {
+                        admit_error = Some("MPEG packet size overflow".into());
+                        return Ok(None);
+                    }
+                };
+                if total > es.capacity() {
+                    let needed = match total.checked_add(packets.capacity()) {
+                        Some(v) => v,
+                        None => {
+                            admit_error = Some("MPEG input size overflow".into());
+                            return Ok(None);
+                        }
+                    };
+                    if let Err(err) = admit(needed, None) {
+                        admit_error = Some(err);
+                        return Ok(None);
+                    }
+                    if es.try_reserve_exact(payload.len()).is_err() {
+                        admit_error = Some("Cannot allocate MPEG payload".into());
+                        return Ok(None);
+                    }
+                }
                 es.extend_from_slice(payload);
             }
             Ok(Some(size))
         })();
+        if let Some(err) = admit_error {
+            return Err(err);
+        }
         match step {
             Ok(Some(size)) => pos += size,
             Ok(None) => break,
@@ -2438,6 +2531,27 @@ impl Mpeg2Reader {
             _ => self.buffer.extend_from_slice(bytes),
         }
     }
+
+    /// Admit a new packet against both compressed buffers before either can
+    /// grow. A packet can be split at any byte, even inside a start code.
+    pub fn try_push(&mut self, bytes: &[u8], admit: impl FnOnce(usize) -> VideoResult<()>) -> VideoResult<()> {
+        let (target, other) = match &mut self.input {
+            StreamInput::Program { packets, .. } => (packets, self.buffer.capacity()),
+            _ => (&mut self.buffer, 0),
+        };
+        let next = target.len().checked_add(bytes.len()).ok_or("MPEG input size overflow")?;
+        admit(next.max(target.capacity()).checked_add(other).ok_or("MPEG input size overflow")?)?;
+        target.try_reserve_exact(bytes.len()).map_err(|_| "Cannot allocate MPEG input packet")?;
+        target.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    pub fn input_bytes(&self) -> usize {
+        self.buffer.capacity() + match &self.input {
+            StreamInput::Program { packets, .. } => packets.capacity(),
+            _ => 0,
+        }
+    }
     pub fn finish(&mut self) {
         self.eof = true
     }
@@ -2452,6 +2566,24 @@ impl Mpeg2Reader {
     pub fn next_pictures_eof_tolerant(
         &mut self,
         allow_eof_truncation: bool,
+    ) -> VideoResult<Vec<DecodedFrame>> {
+        self.next_pictures_inner(allow_eof_truncation, 16, &mut |_, _| Ok(()))
+    }
+
+    /// Deliver one display step, checking packet and coded-picture allocations
+    /// with the caller. A paired-field or end-of-stream flush may return two.
+    pub fn next_pictures_admitted(
+        &mut self,
+        mut admit: impl FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
+    ) -> VideoResult<Vec<DecodedFrame>> {
+        self.next_pictures_inner(false, 1, &mut admit)
+    }
+
+    fn next_pictures_inner(
+        &mut self,
+        allow_eof_truncation: bool,
+        limit: usize,
+        admit: &mut dyn FnMut(usize, Option<SequenceInfo>) -> VideoResult<()>,
     ) -> VideoResult<Vec<DecodedFrame>> {
         // Decide once, before scanning pictures. Already demultiplexed video
         // must never be reclassified at an arbitrary input chunk boundary.
@@ -2474,7 +2606,7 @@ impl Mpeg2Reader {
             } else {
                 None
             };
-            if let Err(error) = video_payloads(packets, video_id, &mut self.buffer, self.eof, resync) {
+            if let Err(error) = video_payloads(packets, video_id, &mut self.buffer, self.eof, admit, resync) {
                 if allow_eof_truncation && self.eof && self.decoded_any {
                     packets.clear();
                 } else {
@@ -2486,7 +2618,8 @@ impl Mpeg2Reader {
         }
         let mut out = Vec::new();
         let mut consumed = 0;
-        while consumed < self.buffer.len() && out.len() < 16 {
+        let input = self.input_bytes();
+        while consumed < self.buffer.len() && out.len() < limit {
             let buf = &self.buffer[consumed..];
             if buf.len() < 4 || buf[..3] != [0, 0, 1] {
                 let skip = prefix(buf).unwrap_or_else(|| buf.len().saturating_sub(2));
@@ -2527,7 +2660,9 @@ impl Mpeg2Reader {
                 break;
             }
             self.scan = 0;
-            if let Err(e) = self.decoder.packet(&buf[..end], &mut out) {
+            if let Err(e) = self.decoder.packet(&buf[..end], &mut out, &mut |size, info| {
+                admit(input.checked_add(size).ok_or("MPEG decode size overflow")?, info)
+            }) {
                 let is_eof_tail = allow_eof_truncation
                     && self.eof
                     && (self.decoded_any || !out.is_empty())
@@ -3696,6 +3831,9 @@ mod tests {
                 aspect: VideoAspect::Ratio4x3,
                 frame_rate_num: 25,
                 frame_rate_den: 1,
+                color_primaries: None,
+                transfer_characteristics: None,
+                matrix_coefficients: None,
             },
             progressive: true,
             matrices: [[16; 64]; 2],

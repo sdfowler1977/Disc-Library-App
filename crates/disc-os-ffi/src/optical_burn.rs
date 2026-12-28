@@ -2596,26 +2596,7 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
     {
         use std::os::windows::ffi::OsStrExt;
 
-        #[repr(C)]
-        #[derive(Clone, Copy)]
-        struct FileTime {
-            low: u32,
-            high: u32,
-        }
-
-        #[repr(C)]
-        struct ByHandleFileInformation {
-            file_attributes: u32,
-            creation_time: FileTime,
-            last_access_time: FileTime,
-            last_write_time: FileTime,
-            volume_serial_number: u32,
-            file_size_high: u32,
-            file_size_low: u32,
-            number_of_links: u32,
-            file_index_high: u32,
-            file_index_low: u32,
-        }
+        use crate::win_kernel::{ByHandleFileInformation, CloseHandle, GetFileInformationByHandle};
 
         type Handle = isize;
 
@@ -2629,12 +2610,7 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
                 flags: u32,
                 tmpl: Handle,
             ) -> Handle;
-            fn GetFileInformationByHandle(
-                file: Handle,
-                info: *mut ByHandleFileInformation,
-            ) -> i32;
         }
-        use crate::win_kernel::CloseHandle;
 
         const INVALID_HANDLE: Handle = -1;
         const SHARE_ALL: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0004;
@@ -2664,20 +2640,9 @@ pub fn same_file_identity(a: &std::path::Path, b: &std::path::Path) -> bool {
             if h == INVALID_HANDLE {
                 return None;
             }
-            let mut info = ByHandleFileInformation {
-                file_attributes: 0,
-                creation_time: FileTime { low: 0, high: 0 },
-                last_access_time: FileTime { low: 0, high: 0 },
-                last_write_time: FileTime { low: 0, high: 0 },
-                volume_serial_number: 0,
-                file_size_high: 0,
-                file_size_low: 0,
-                number_of_links: 0,
-                file_index_high: 0,
-                file_index_low: 0,
-            };
+            let mut info = ByHandleFileInformation::zeroed();
             // SAFETY: `h` is an open Win32 file handle and `info` is a valid writable struct.
-            let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+            let ok = unsafe { GetFileInformationByHandle(h as *mut std::ffi::c_void, &mut info) };
             // SAFETY: `h` is closed exactly once before returning.
             unsafe { CloseHandle(h as *mut std::ffi::c_void) };
             if ok != 0 {

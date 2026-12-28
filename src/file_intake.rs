@@ -51,6 +51,10 @@ pub enum Container {
     Flv,
     /// Ogg container.
     Ogg,
+    /// RIFF WAVE audio container.
+    Wave,
+    /// Free Lossless Audio Codec container.
+    Flac,
     /// A raw elementary video or audio stream.
     Elementary,
     /// Not a container this survey recognizes.
@@ -69,6 +73,8 @@ impl Container {
             Self::Asf => "asf",
             Self::Flv => "flv",
             Self::Ogg => "ogg",
+            Self::Wave => "wave",
+            Self::Flac => "flac",
             Self::Elementary => "elementary",
             Self::Unknown => "unknown",
         }
@@ -245,10 +251,10 @@ impl MediaInfo {
 }
 
 /// File extensions the survey accepts, including the legacy ones.
-pub const EXTENSIONS: [&str; 34] = [
+pub const EXTENSIONS: [&str; 39] = [
     "mkv", "mp4", "m4v", "mov", "qt", "avi", "mpg", "mpeg", "mpe", "m2v", "mpv", "vob", "ts",
     "m2ts", "mts", "asf", "wmv", "flv", "f4v", "ogv", "ogg", "webm", "rm", "rmvb", "3gp", "3g2",
-    "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac",
+    "divx", "xvid", "dv", "h264", "264", "h265", "265", "aac", "ac3", "wav", "wave", "flac", "m4a",
 ];
 
 fn extension(path: &Path) -> String {
@@ -316,6 +322,12 @@ pub fn detect_container(head: &[u8]) -> Container {
     if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"AVI " {
         return Container::Avi;
     }
+    if head.len() >= 12 && &head[..4] == b"RIFF" && &head[8..12] == b"WAVE" {
+        return Container::Wave;
+    }
+    if head.len() >= 4 && &head[..4] == b"fLaC" {
+        return Container::Flac;
+    }
     if head.len() >= 4 && head[..4] == [0x00, 0x00, 0x01, 0xBA] {
         return Container::ProgramStream;
     }
@@ -338,6 +350,9 @@ pub fn detect_container(head: &[u8]) -> Container {
         return Container::Ogg;
     }
     if head.len() >= 4 && &head[..4] == [0x00, 0x00, 0x01, 0xB3] {
+        return Container::Elementary;
+    }
+    if disc_library::media_pipeline::ac3::parse_frame_header(head).is_some() {
         return Container::Elementary;
     }
     Container::Unknown
@@ -374,6 +389,8 @@ pub fn probe(path: &Path) -> R<MediaInfo> {
         Container::Asf => probe_asf(&head),
         Container::Flv => probe_flv(&head),
         Container::Ogg => probe_ogg(&head),
+        Container::Wave => probe_wave(&head),
+        Container::Flac => probe_flac(&head),
         Container::Elementary => probe_elementary(path, &head, size),
         Container::Unknown => {
             let mut found = probe_elementary(path, &head, size);
@@ -547,10 +564,12 @@ fn probe_iso(path: &Path, size: u64) -> MediaInfo {
             if let Some(tkhd) = find_box_path(&track.children, &["tkhd"]) {
                 if let Ok(data) = payload(&mut file, tkhd) {
                     let version = data.first().copied().unwrap_or(0);
-                    // The picture size sits after the layer, group, volume
-                    // and matrix fields, which start at a different offset
-                    // in each version of the box.
-                    let tail = if version == 1 { 36 } else { 24 };
+                    // ISO/IEC 14496-12 TrackHeaderBox (tkhd):
+                    // v0: 4 (ver/flags) + 20 (times/id/res/dur) + 8 (reserved[2]) = 32;
+                    // v1: 4 (ver/flags) + 32 (times/id/res/dur) + 8 (reserved[2]) = 44;
+                    // followed by layer(2), alt_group(2), volume(2), res(2), matrix(36) = 44,
+                    // then 16.16 fixed-point width(4) and height(4).
+                    let tail = if version == 1 { 44 } else { 32 };
                     if data.len() >= tail + 52 {
                         video.width = be32(&data, tail + 44).unwrap_or(0) >> 16;
                         video.height = be32(&data, tail + 48).unwrap_or(0) >> 16;
@@ -571,9 +590,22 @@ fn probe_iso(path: &Path, size: u64) -> MediaInfo {
             };
             if let Some(entry) = find_box_path(&track.children, &["mdia", "minf", "stbl", "stsd"]) {
                 if let Ok(data) = payload(&mut file, entry) {
-                    if data.len() >= 40 {
-                        audio.channels = Some(u32::from(be16(&data, 24).unwrap_or(0)));
-                        audio.sample_rate = Some(u32::from(be16(&data, 32).unwrap_or(0)));
+                    // The sample entry body follows the full-box header, entry
+                    // count, size and type. Rates above 16.16 use the media clock.
+                    if let Some(body) = data.get(16..).filter(|b| b.len() >= 28) {
+                        audio.channels = be16(body, 16).map(u32::from).filter(|&n| n > 0);
+                        audio.sample_rate = be16(body, 24).map(u32::from).filter(|&n| n > 0);
+                        if timescale > u32::from(u16::MAX)
+                            && matches!(audio.sample_rate, None | Some(65535))
+                        {
+                            audio.sample_rate = Some(timescale);
+                        }
+                        if be16(body, 8) == Some(2) && body.len() >= 64 {
+                            audio.channels = be32(body, 40).filter(|&n| n > 0);
+                            audio.sample_rate = be64(body, 32).map(f64::from_bits)
+                                .filter(|r| r.is_finite() && *r > 0.0 && *r <= u32::MAX as f64)
+                                .map(|r| r.round() as u32);
+                        }
                     }
                 }
             }
@@ -624,77 +656,20 @@ fn greatest_common_divisor(a: u64, b: u64) -> u64 {
     }
 }
 
-fn ebml_id(data: &[u8], at: usize) -> Option<(u64, usize)> {
-    let first = *data.get(at)?;
-    let length = if first & 0x80 != 0 {
-        1
-    } else if first & 0x40 != 0 {
-        2
-    } else if first & 0x20 != 0 {
-        3
-    } else if first & 0x10 != 0 {
-        4
-    } else {
-        return None;
-    };
-    if at + length > data.len() {
-        return None;
-    }
-    let mut id = 0u64;
-    for byte in &data[at..at + length] {
-        id = (id << 8) | u64::from(*byte);
-    }
-    Some((id, length))
-}
-
-fn ebml_size(data: &[u8], at: usize) -> Option<(u64, usize)> {
-    let first = *data.get(at)?;
-    let mut length = 0usize;
-    for index in 0..8 {
-        if first & (0x80 >> index) != 0 {
-            length = index + 1;
-            break;
-        }
-    }
-    if length == 0 || at + length > data.len() {
-        return None;
-    }
-    let mut value = u64::from(first & (0xFF >> length));
-    let mut all_ones = value == (0xFF >> length);
-    for byte in &data[at + 1..at + length] {
-        value = (value << 8) | u64::from(*byte);
-        if *byte != 0xFF {
-            all_ones = false;
-        }
-    }
-    if all_ones {
-        return None;
-    }
-    Some((value, length))
-}
-
 fn ebml_children(data: &[u8], start: usize, end: usize) -> Vec<(u64, usize, usize)> {
+    use disc_library::media_pipeline::mkv::{read_vint_id, read_vint_size};
     let mut out = Vec::new();
+    let data = &data[..end.min(data.len())];
     let mut at = start;
-    while at < end {
-        let (id, id_len) = match ebml_id(data, at) {
-            Some(value) => value,
-            None => break,
-        };
-        let (size, size_len) = match ebml_size(data, at + id_len) {
-            Some(value) => value,
-            None => break,
-        };
-        let payload = at + id_len + size_len;
-        if payload > end {
-            break;
-        }
-        let stop = (payload + size as usize).min(end);
-        out.push((id, payload, stop));
+    while let Some((id, size_at)) = read_vint_id(data, at) {
+        let Some((size, payload)) = read_vint_size(data, size_at) else { break };
+        // The survey can stop partway through a large or open-ended segment.
+        // Its track headers are still usable within the bytes actually read.
+        let stop = size.and_then(|n| usize::try_from(n).ok())
+            .and_then(|n| payload.checked_add(n))
+            .unwrap_or(data.len()).min(data.len());
+        out.push((u64::from(id), payload, stop));
         at = stop;
-        if size == 0 {
-            break;
-        }
     }
     out
 }
@@ -784,6 +759,13 @@ fn probe_matroska(head: &[u8]) -> MediaInfo {
                         match field {
                             0x83 => track_type = ebml_uint(head, c, d).unwrap_or(0),
                             0x86 => codec = ebml_string(head, c, d),
+                            0x23E3_83 => {
+                                if let Some(ns) = ebml_uint(head, c, d)
+                                    .and_then(|ns| u32::try_from(ns).ok()).filter(|&ns| ns > 0)
+                                {
+                                    track.fps = Some((1_000_000_000, ns));
+                                }
+                            }
                             0xE0 => {
                                 for (item, e, f) in ebml_children(head, c, d) {
                                     match item {
@@ -1167,12 +1149,13 @@ fn mpeg_sequence(data: &[u8]) -> Option<VideoTrack> {
             // generations: twelve bits of width, twelve of height, four of
             // aspect and four of frame rate.
             let horizontal = (u16::from(header[0]) << 4) | (u16::from(header[1]) >> 4);
-            let vertical =
-                ((u16::from(header[1]) & 0x0F) << 8) | (u16::from(header[2]) << 4) | (u16::from(header[3]) >> 4);
-            let rate_code = header[4] >> 4;
-            // The second generation repeats a marker bit at bit sixty-four;
-            // the first generation has quantiser matrix data there instead.
-            let is_mpeg2 = header[8] & 0x01 != 0;
+            let vertical = ((u16::from(header[1]) & 0x0F) << 8) | u16::from(header[2]);
+            let rate_code = header[3] & 0x0f;
+            // A sequence extension (identifier 1) distinguishes MPEG-2.
+            // An eight-byte sequence header can end exactly at the probe boundary.
+            let is_mpeg2 = header[8..].windows(5)
+                .find(|bytes| bytes[..3] == [0, 0, 1])
+                .is_some_and(|bytes| bytes[3] == 0xb5 && bytes[4] >> 4 == 1);
             return Some(VideoTrack {
                 codec: if is_mpeg2 {
                     VideoCodec::Mpeg2
@@ -1519,6 +1502,96 @@ fn transport_video(head: &[u8], pid: u16) -> Option<VideoTrack> {
     Some(track)
 }
 
+fn probe_wave(head: &[u8]) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::Wave,
+        ..MediaInfo::default()
+    };
+    if head.len() < 12 || &head[..4] != b"RIFF" || &head[8..12] != b"WAVE" {
+        return info;
+    }
+    let read_le16 = |b: &[u8], off: usize| -> Option<u16> {
+        Some(u16::from_le_bytes([*b.get(off)?, *b.get(off + 1)?]))
+    };
+    let read_le32 = |b: &[u8], off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes([
+            *b.get(off)?,
+            *b.get(off + 1)?,
+            *b.get(off + 2)?,
+            *b.get(off + 3)?,
+        ]))
+    };
+    let mut at = 12usize;
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut byte_rate = 0u32;
+    let mut data_len = 0u32;
+    while at + 8 <= head.len() {
+        let id = &head[at..at + 4];
+        let len = read_le32(head, at + 4).unwrap_or(0) as usize;
+        let payload = at + 8;
+        if id == b"fmt " && payload + 16 <= head.len() {
+            channels = read_le16(head, payload + 2).map(u32::from).filter(|&c| c > 0);
+            sample_rate = read_le32(head, payload + 4).filter(|&r| r > 0);
+            byte_rate = read_le32(head, payload + 8).unwrap_or(0);
+        } else if id == b"data" {
+            data_len = len as u32;
+        }
+        let step = len.saturating_add(len & 1);
+        at = payload.saturating_add(step);
+        if step == 0 && len == 0 {
+            break;
+        }
+    }
+    if sample_rate.is_some() || channels.is_some() {
+        info.audio = Some(AudioTrack {
+            codec: AudioCodec::Pcm,
+            sample_rate,
+            channels,
+        });
+    }
+    if byte_rate > 0 && data_len > 0 {
+        info.duration_ms = Some((u64::from(data_len) * 1000) / u64::from(byte_rate));
+    }
+    info
+}
+
+fn probe_flac(head: &[u8]) -> MediaInfo {
+    let mut info = MediaInfo {
+        container: Container::Flac,
+        ..MediaInfo::default()
+    };
+    // fLaC (4) + metadata block header (4) + STREAMINFO (34) = 42 bytes minimum.
+    if head.len() < 42 || &head[..4] != b"fLaC" {
+        return info;
+    }
+    let block_type = head[4] & 0x7f;
+    let block_len = ((head[5] as usize) << 16) | ((head[6] as usize) << 8) | (head[7] as usize);
+    if block_type == 0 && block_len >= 34 {
+        let si = &head[8..42];
+        // Bytes 10..18 of STREAMINFO: 20-bit sample_rate, 3-bit (channels-1),
+        // 5-bit (bps-1), 36-bit total_samples.
+        let sr = (u32::from(si[10]) << 12)
+            | (u32::from(si[11]) << 4)
+            | (u32::from(si[12]) >> 4);
+        let ch = ((si[12] >> 1) & 0x07) + 1;
+        let total_samples = ((u64::from(si[13] & 0x0f)) << 32)
+            | (u64::from(si[14]) << 24)
+            | (u64::from(si[15]) << 16)
+            | (u64::from(si[16]) << 8)
+            | u64::from(si[17]);
+        info.audio = Some(AudioTrack {
+            codec: AudioCodec::Flac,
+            sample_rate: (sr > 0).then_some(sr),
+            channels: Some(u32::from(ch)),
+        });
+        if sr > 0 && total_samples > 0 {
+            info.duration_ms = Some(total_samples.saturating_mul(1000) / u64::from(sr));
+        }
+    }
+    info
+}
+
 fn probe_elementary(path: &Path, head: &[u8], size: u64) -> MediaInfo {
     let mut info = MediaInfo {
         container: Container::Elementary,
@@ -1526,6 +1599,16 @@ fn probe_elementary(path: &Path, head: &[u8], size: u64) -> MediaInfo {
         ..MediaInfo::default()
     };
     let ext = extension(path);
+    if let Some(frame) = disc_library::media_pipeline::ac3::parse_frame_header(head) {
+        if frame.frame_bytes <= head.len() {
+            info.audio = Some(AudioTrack {
+                codec: AudioCodec::Ac3,
+                sample_rate: Some(frame.sample_rate),
+                channels: Some(u32::from(frame.channels)),
+            });
+        }
+        return info;
+    }
     if ext == "aac" {
         if let Some(track) = adts_audio(head) {
             info.audio = Some(track);
@@ -2581,7 +2664,16 @@ mod tests {
         tkhd_body.extend_from_slice(&2000u32.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
         tkhd_body.extend_from_slice(&0u32.to_be_bytes());
-        tkhd_body.extend_from_slice(&[0u8; 36]);
+        // layer(2), alternate_group(2), volume(2), reserved(2)
+        tkhd_body.extend_from_slice(&[0u8; 8]);
+        // Standard ISO/IEC 14496-12 identity matrix (0x40000000 in final word).
+        for word in [
+            0x0001_0000u32, 0, 0,
+            0, 0x0001_0000, 0,
+            0, 0, 0x4000_0000,
+        ] {
+            tkhd_body.extend_from_slice(&word.to_be_bytes());
+        }
         tkhd_body.extend_from_slice(&(640u32 << 16).to_be_bytes());
         tkhd_body.extend_from_slice(&(480u32 << 16).to_be_bytes());
 
@@ -2671,6 +2763,21 @@ mod tests {
 
     fn ebml_float_value(id: &[u8], value: f64) -> Vec<u8> {
         ebml_element(id, &value.to_be_bytes())
+    }
+
+    #[test]
+    fn matroska_survey_handles_long_and_open_ended_segment_sizes() {
+        let file = build_matroska(5000.0);
+        let pos = file.windows(4).position(|b| b == [0x18, 0x53, 0x80, 0x67]).unwrap();
+        let (_, start) = disc_library::media_pipeline::mkv::read_vint_size(&file, pos + 4).unwrap();
+        let body = &file[start..];
+        for size in [(1u64 << 56) | body.len() as u64, (1u64 << 57) - 1] {
+            let mut bytes = file[..pos + 4].to_vec();
+            bytes.extend_from_slice(&size.to_be_bytes());
+            bytes.extend_from_slice(body);
+            assert_eq!(probe_matroska(&bytes), probe_matroska(&file));
+            assert!(probe_matroska(&bytes[..pos + 11]).video.is_none());
+        }
     }
 
     fn build_matroska(duration: f64) -> Vec<u8> {
@@ -2794,15 +2901,21 @@ mod tests {
         let mut out = vec![0x00, 0x00, 0x01, 0xB3];
         out.push((width >> 4) as u8);
         out.push((((width & 0x0F) << 4) | (height >> 8)) as u8);
-        out.push((height >> 4) as u8);
-        out.push((((height & 0x0F) << 4) | 0x01) as u8);
-        out.push(rate_code << 4);
-        out.push(0x00);
-        out.push(0x04);
-        out.push(0x00);
-        out.push(0x01);
-        out.push(0x00);
+        out.push((height & 0xFF) as u8);
+        out.push(0x10 | rate_code);
+        out.extend_from_slice(&[0x00, 0x00, 0x20, 0x00]);
+        out.extend_from_slice(&[0, 0, 1, 0xb5, 0x14, 0x8a, 0, 1, 0, 0]);
         out
+    }
+
+    #[test]
+    fn sequence_fields_use_their_own_bits_at_the_probe_boundary() {
+        let header = mpeg2_sequence_header(704, 486, 4);
+        let picture = mpeg_sequence(&header[..12]).unwrap();
+        assert_eq!((picture.width, picture.height), (704, 486));
+        assert_eq!(picture.fps, Some((30000, 1001)));
+        assert_eq!(picture.codec, VideoCodec::Mpeg1);
+        assert_eq!(mpeg_sequence(&header).unwrap().codec, VideoCodec::Mpeg2);
     }
 
     /// A pack header of the second generation: ten bytes after the start
