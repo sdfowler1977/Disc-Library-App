@@ -9493,6 +9493,132 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "surround_upmix" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output", "output_directory", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "layout".into(),
+                    json!({"type": "string", "enum": [
+                        "5.1",
+                        "7.1",
+                        "2.0",
+                        "3.0",
+                        "4.0",
+                        "5.0",
+                        "6.0",
+                        "6.1",
+                        "7.0",
+                        "2.1",
+                        "4.1",
+                        "5.1.2",
+                        "5.1.4",
+                        "5.1.6",
+                        "7.1.2",
+                        "7.1.4",
+                        "7.1.6"
+                    ]}),
+                );
+                props.insert(
+                    "mode".into(),
+                    json!({"type": "string", "enum": ["dpl", "matrix", "passthrough"]}),
+                );
+                props.insert(
+                    "lfe_source".into(),
+                    json!({"type": "string", "enum": ["extract", "off", "synthesize"]}),
+                );
+                props.insert(
+                    "center_extract".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "center_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 12}),
+                );
+                props.insert(
+                    "surround_level".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 2}),
+                );
+                props.insert(
+                    "surround_width".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "surround_delay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 120}),
+                );
+                props.insert(
+                    "surround_crossfeed".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "ambience".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "crossover_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                props.insert(
+                    "lfe_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 12}),
+                );
+                props.insert(
+                    "sub_amount".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "bass_rolloff_hz".into(),
+                    json!({"type": "number", "minimum": 20, "maximum": 1000}),
+                );
+                for gain_key in [
+                    "front_left_gain_db",
+                    "front_right_gain_db",
+                    "front_center_gain_db",
+                    "surround_left_gain_db",
+                    "surround_right_gain_db",
+                    "back_gain_db",
+                    "height_gain_db",
+                ] {
+                    props.insert(
+                        gain_key.into(),
+                        json!({"type": "number", "minimum": -60, "maximum": 12}),
+                    );
+                }
+                props.insert(
+                    "binaural_distance".into(),
+                    json!({"type": "number", "minimum": 0.25, "maximum": 2}),
+                );
+                props.insert(
+                    "peak_ceiling_db".into(),
+                    json!({"type": "number", "minimum": -24, "maximum": 0}),
+                );
+                for flag_key in ["bass_management", "binaural", "limiter", "overwrite", "strip_metadata"] {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
