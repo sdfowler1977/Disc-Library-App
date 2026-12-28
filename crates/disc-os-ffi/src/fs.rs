@@ -80,6 +80,24 @@ pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {
     Err(err.to_string())
 }
 
+/// True when two existing paths refer to the exact same underlying file
+/// (including hard links and equivalent volume/inode identities).
+#[cfg(windows)]
+pub fn same_file_identity(left: &Path, right: &Path) -> bool {
+    crate::optical_burn::same_file_identity(left, right)
+}
+
+/// True when two existing paths refer to the exact same underlying file
+/// (same device and inode).
+#[cfg(unix)]
+pub fn same_file_identity(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
 /// Atomically move `part` to `end` without replacing an existing file,
 /// preserving structured `std::io::Error` kinds (`AlreadyExists` when `end`
 /// exists, `Unsupported` when the target kernel or filesystem does not

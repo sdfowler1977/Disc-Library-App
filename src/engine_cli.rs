@@ -2437,6 +2437,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "motion_tracking_masks" => {
             crate::motion_tracking_masks::validate_request(fields)?;
         }
+        "caption_burn_in" => {
+            crate::caption_burn_in::validate_request(&Value::Object(fields.clone()))?;
+        }
         "clip_color_match" => {
             crate::clip_color_match::validate_request(&Value::Object(fields.clone()))?;
         }
@@ -6581,6 +6584,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_recovery_prompt"
             | "podcast_manager"
             | "color_scopes"
+            | "caption_burn_in"
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
@@ -7220,6 +7224,9 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "caption_burn_in" {
+        crate::caption_burn_in::validate_saved_defaults(&values)?;
+    }
     if name == "clip_color_match" {
         crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -7273,6 +7280,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("caption_burn_in.") {
+        crate::caption_burn_in::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("scene_cut.") {
         crate::scene_cut::validate_default_field(field, value.to_json())?;
@@ -7714,6 +7724,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "recording_pause"
             | "ab_compare"
             | "color_scopes"
+            | "caption_burn_in"
             | "spherical_video"
             | "clip_color_match"
             | "library_export"
@@ -7807,6 +7818,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    // The caption burn-in action is optional, so the request without one
+    // takes the report action's field list; the request itself is validated
+    // against the same list before it reaches the operation.
+    let caption_burn_in_allowed = if name == "caption_burn_in" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("report");
+        let allowed = crate::caption_burn_in::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     // The timecode burn-in reads a different set of fields for each action,
     // so the fields the action does not read are dropped before the defaults
     // and the saved settings are merged in.
@@ -7895,6 +7920,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "clip_color_match"
                 | "timecode_slate"
                 | "disc_mastering"
@@ -8035,6 +8061,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(allowed) = scene_cut_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(allowed) = caption_burn_in_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if let Some(ref allowed) = timecode_slate_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
@@ -8110,6 +8139,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "dvd_remote" => Some("dvd_remote."),
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
+        "caption_burn_in" => Some("caption_burn_in."),
         "timecode_slate" => Some("timecode_slate."),
         "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
@@ -8805,7 +8835,12 @@ fn execute_operation(
 ) -> R<Value> {
     let request = request_value(name, input)?;
     let x = operation_fields(name, &request, gui)?;
-    run_operation(name, x, &request, movie)
+    let caption_runtime = if gui {
+        crate::caption_burn_in::LiveRuntimeMode::InProcess
+    } else {
+        crate::caption_burn_in::LiveRuntimeMode::PersistedCli
+    };
+    run_operation_inner(name, x, &request, movie, caption_runtime)
 }
 
 pub(crate) fn run_operation(
@@ -8813,6 +8848,109 @@ pub(crate) fn run_operation(
     x: Value,
     input: &Value,
     movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    run_operation_inner(
+        name,
+        x,
+        input,
+        movie,
+        crate::caption_burn_in::LiveRuntimeMode::InProcess,
+    )
+}
+
+pub(crate) fn run_operation_in_server(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+) -> R<Value> {
+    run_operation_inner(
+        name,
+        x,
+        input,
+        movie,
+        crate::caption_burn_in::LiveRuntimeMode::PersistentServer,
+    )
+}
+
+fn try_route_caption_burn_in_to_local_runtime(request: &Value) -> R<Option<Value>> {
+    let conn_path = crate::queue::home().join(crate::bridge::RUNTIME_CONNECTION_FILE);
+    if std::fs::symlink_metadata(&conn_path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Ok(None);
+    }
+    if !conn_path.is_file() {
+        return Ok(None);
+    }
+    let Ok(client) = crate::net::Client::load(&conn_path) else {
+        return Ok(None);
+    };
+    if std::net::TcpStream::connect_timeout(
+        &client.addr,
+        std::time::Duration::from_millis(250),
+    )
+    .is_err()
+    {
+        return Ok(None);
+    }
+    client.rpc(
+        "initialize",
+        json!({"protocolVersion":crate::net::VERSION,"capabilities":{},"clientInfo":{"name":"Studio","version":crate::net::VERSION}}),
+    )?;
+    client.rpc("notifications/initialized", json!({}))?;
+    let mut response = client.call("caption_burn_in", request.clone())?;
+    if let Some(obj) = response.as_object_mut() {
+        obj.insert("routed".into(), json!(true));
+        if let Some(live) = obj.get_mut("live").and_then(Value::as_object_mut) {
+            live.insert("routed".into(), json!(true));
+        }
+    }
+    Ok(Some(response))
+}
+
+fn caption_burn_in_operation(
+    x: &Value,
+    runtime: crate::caption_burn_in::LiveRuntimeMode,
+) -> R<Value> {
+    let action = crate::caption_burn_in::validate_request(x)?;
+    if matches!(
+        action.as_str(),
+        "live_start" | "live_ingest" | "live_status" | "live_stop"
+    ) {
+        if let Some(connection) = x
+            .get("connection")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let mut forwarded = x.clone();
+            if let Some(map) = forwarded.as_object_mut() {
+                map.remove("connection");
+            }
+            let mut response = call_studio_connection(connection, "caption_burn_in", forwarded)?;
+            if let Some(obj) = response.as_object_mut() {
+                obj.insert("routed".into(), json!(true));
+                obj.insert("connection".into(), json!(connection));
+                if let Some(live) = obj.get_mut("live").and_then(Value::as_object_mut) {
+                    live.insert("routed".into(), json!(true));
+                }
+            }
+            return Ok(response);
+        }
+        if runtime == crate::caption_burn_in::LiveRuntimeMode::PersistedCli {
+            if let Some(routed) = try_route_caption_burn_in_to_local_runtime(x)? {
+                return Ok(routed);
+            }
+        }
+    }
+    crate::caption_burn_in::operation_with_runtime(x, runtime)
+}
+
+fn run_operation_inner(
+    name: &str,
+    x: Value,
+    input: &Value,
+    movie: Option<&crate::photo_slideshow::Progress>,
+    caption_runtime: crate::caption_burn_in::LiveRuntimeMode,
 ) -> R<Value> {
     use crate::*;
     sync_memory_budget_settings()?;
@@ -9025,6 +9163,11 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             crate::motion_tracking_masks::operation(&x)
+        }
+        "caption_burn_in" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            caption_burn_in_operation(&x, caption_runtime)
         }
         "spherical_video" => {
             sync_memory_budget_settings()?;
