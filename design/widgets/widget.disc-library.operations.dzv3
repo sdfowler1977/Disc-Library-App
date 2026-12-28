@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8d4b08085b45964cfa2a00287a958252f1d3a3d58e617947d72265bb31fb2f2d",
+  "content_digest": "sha256:56cbe3ab80981a749a7abcc5e82e1572b66fffe99bf749bbe2a034dbbc911c70",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -743,6 +743,51 @@
       "label": "Capture studio widgets",
       "fields": [
         "commands:list:widget.text|command.text|parameter.text|rows.uint|columns.uint|index.uint|label.text|runs.text"
+      ]
+    },
+    "universal_auto_capture": {
+      "label": "Universal auto capture",
+      "actions": [
+        "plan",
+        "capture"
+      ],
+      "fields": [
+        "mode:choice:standard_auto|professional",
+        "source:path",
+        "monitor:text",
+        "window:text",
+        "region:text",
+        "fps:uint",
+        "output_height:uint",
+        "bitrate_kbps:uint",
+        "codec:choice:h264|hevc|av1",
+        "container:choice:mp4|mkv|mov",
+        "rate_control:choice:cbr|vbr|crf|cqp|lossless",
+        "keyframe_interval_seconds:uint",
+        "audio_bitrate_kbps:uint",
+        "resource_profile:choice:standard|performance|yolo",
+        "accelerators:choice:auto|cpu|gpu|npu|media",
+        "workers:uint",
+        "queue_depth:uint",
+        "lookahead:uint",
+        "black_luma:uint",
+        "min_area_fraction:float",
+        "motion_threshold:float",
+        "silence_threshold_db:float",
+        "content_start_streak:uint",
+        "content_end_streak:uint",
+        "stop_after_seconds:uint",
+        "auto_start:bool",
+        "auto_stop:bool",
+        "auto_crop:bool",
+        "auto_upscale:bool",
+        "output:path",
+        "duration_seconds:uint",
+        "max_frames:uint",
+        "crop_top:uint",
+        "crop_bottom:uint",
+        "crop_left:uint",
+        "crop_right:uint"
       ]
     },
     "hw_encoder_tuning": {
