@@ -4392,6 +4392,7 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
     let names = attributes
         .iter()
         .filter_map(OperationValue::as_str)
+        .map(|name| name.replace('_', " "))
         .collect::<Vec<_>>()
         .join(", ");
     push_wrapped(
@@ -6841,6 +6842,7 @@ struct OperationPanel {
     timeout: String,
     fields: BTreeMap<String, String>,
     remap_defaults: OperationValue,
+    clip_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -6909,6 +6911,7 @@ impl Default for OperationPanel {
             timeout: String::new(),
             fields: BTreeMap::new(),
             remap_defaults: OperationValue::Null,
+            clip_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -8813,6 +8816,14 @@ impl App {
             } else {
                 OperationValue::Null
             };
+            self.operation.clip_defaults = if value == "clip_color_match" {
+                let mut defaults = crate::engine_cli::operation_input(value, r#"{"action":"match"}"#, true)?;
+                let lut = crate::engine_cli::operation_input(value, r#"{"action":"export_lut"}"#, true)?;
+                defaults["lut_edge"] = lut["lut_edge"].clone();
+                defaults
+            } else {
+                OperationValue::Null
+            };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
             if value == "midi_control" {
@@ -9454,7 +9465,8 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            let color_report = self.operation.kind == "color_scopes" && field == "report";
+            let clip_report = self.operation.kind == "clip_color_match" && field == "report";
+            let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
             let movie = self.operation.kind == "photo_slideshow" && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
@@ -9482,6 +9494,8 @@ impl App {
                     if color_report || timecode_report {
                         let stem = if timecode_report {
                             "timecode-slate-report"
+                        } else if clip_report {
+                            "clip-match-report"
                         } else {
                             "color-report"
                         };
@@ -9763,6 +9777,14 @@ impl App {
                 | "target_fps" => "Automatic".to_owned(),
                 "audio_sync_max_offset_ms" => "Uncapped (0)".to_owned(),
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
+                _ => "Click to enter".to_owned(),
+            }
+        } else if self.operation.kind == "clip_color_match" {
+            match &self.operation.clip_defaults[key] {
+                OperationValue::Number(value) => format!("Default   {value}"),
+                OperationValue::String(value) => format!("Default   {value}"),
+                OperationValue::Array(names) => names.iter().filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>().join(", "),
                 _ => "Click to enter".to_owned(),
             }
         } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
@@ -10852,6 +10874,8 @@ impl App {
                     .to_owned()
                 } else if self.operation.kind == "photo_slideshow" {
                     "Photos in order".into()
+                } else if self.operation.kind == "clip_color_match" {
+                    "Target clips or pictures".into()
                 } else {
                     key.replace('_', " ")
                 };
@@ -10906,6 +10930,9 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("clip_color_match", "alpha") => "Alpha".into(),
+                        ("clip_color_match", "output_depth") => "Output depth (bits)".into(),
+                        ("clip_color_match", "consistency") => "Consistency".into(),
                         ("preview_viewport", "fit") => "Framing".to_owned(),
                         ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
                         ("preview_viewport", "compare_align") => "Dimension align".to_owned(),
@@ -11068,6 +11095,13 @@ impl App {
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
                         if self.operation.field(key) == *choice
+                            || (self.operation.kind == "clip_color_match"
+                                && self.operation.field(key).is_empty()
+                                && match &self.operation.clip_defaults[key] {
+                                    OperationValue::String(s) => s == *choice,
+                                    OperationValue::Number(n) => n.to_string() == *choice,
+                                    _ => false,
+                                })
                             || (self.operation.kind == "time_remap"
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
@@ -11150,6 +11184,28 @@ impl App {
                         "hidden" => "Hidden window",
                         "default_audio_language" => "Audio language",
                         "default_subtitle_language" => "Subtitle language",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "clip_color_match" {
+                    match key {
+                        "reference" => "Reference clip or picture",
+                        "output" if self.operation.action == "export_lut" => "LUT file (.cube)",
+                        "output" => "Output file (.mov, .png or .ppm)",
+                        "output_dir" => "Output folder for automatic names",
+                        "report" => "Optional report (.json)",
+                        "match_strength" => "Match strength (0 to 1)",
+                        "attributes" => "Attributes (comma separated)",
+                        "consistency_window" => "Smoothing window (shots)",
+                        "distribution_bins" => "Hue distribution bins",
+                        "analysis_frames" => "Analysis frames per clip",
+                        "iterations" => "Solver passes",
+                        "damping" => "Correction per pass (above 0 to 1)",
+                        "contrast_damping" => "Contrast per pass (above 0 to 1)",
+                        "lut_edge" => "LUT samples per edge",
+                        "workers" => "Workers (0 for automatic)",
+                        "frame" => "Frame (from zero)",
+                        "timestamp_ms" => "Timestamp (ms)",
+                        "timestamp_seconds" => "Timestamp (seconds)",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "photo_slideshow" {
@@ -19393,6 +19449,9 @@ mod operation_tests {
         app.draw(&mut canvas);
 
         assert_eq!(app.operation.action, "analyze");
+        assert_eq!(app.operation.clip_defaults["analysis_frames"], 2);
+        assert_eq!(app.operation.clip_defaults["lut_edge"], 7);
+        assert_eq!(app.operation.clip_defaults["workers"], 1);
         for action in [
             "op:action:analyze",
             "op:action:preview",
@@ -19492,11 +19551,29 @@ mod operation_tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("1 frame")), "{lines:?}");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:fields:1"));
         if let Some(folder) = std::env::var_os("DISC_CLIP_MATCH_SNAPSHOTS") {
-            app.draw(&mut canvas);
             let path = PathBuf::from(folder).join("clip-match.png");
             canvas.save_snapshot(path.to_str().unwrap(), "Clip colour match");
         }
+        app.action("op:fields:1").unwrap();
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        for key in [
+            "distribution_bins", "analysis_frames", "iterations",
+            "damping", "contrast_damping", "workers",
+        ] {
+            let action = format!("op:field:{key}");
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:output_depth:16"));
+        if let Some(folder) = std::env::var_os("DISC_CLIP_MATCH_SNAPSHOTS") {
+            let path = PathBuf::from(folder).join("clip-controls.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Clip colour match controls");
+        }
+        app.action("op:fields:0").unwrap();
+        app.action("op:jobs:0").unwrap();
 
         app.action("op:action:export_lut").unwrap();
         app.operation.output.clear();
