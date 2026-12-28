@@ -4600,6 +4600,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "webp_sequence",
+        "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -5229,6 +5234,46 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
+        SettingValue::Text("lossless".into()),
+        Rule::Choice(&["lossless", "lossy"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.quality", "WebP sequence quality of a lossy encoding", ValueType::Int, Unit::None,
+        SettingValue::Int(80), Rule::BoundedInt { min: 0, max: 100 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.alpha", "Alpha channel of the WebP sequence", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.frame_start", "First picture of the WebP sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.frame_count", "Pictures of the WebP sequence (zero writes every picture that follows)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.frame_rate", "Rate the WebP sequence runs at (empty keeps the rate of the source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.prefix", "Prefix of the written WebP file names", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.start_number", "Number the first written WebP file name carries", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "webp_sequence.digits", "Digits the written WebP file names carry", ValueType::Int, Unit::None,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -8204,6 +8249,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "webp_sequence"
+        || key.starts_with("webp_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

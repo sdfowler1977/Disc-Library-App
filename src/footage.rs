@@ -1632,6 +1632,26 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             _ => {}
         }
     }
+    // read() also accepts raw timed HEVC outside the container detector.
+    // Admit the elementary stream and parameter-set scratch before reading it.
+    if source::detect(path).is_err() && looks_like_hevc_annexb(path)? {
+        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        let _lease = crate::memory_budget::reserve_host_memory(
+            len.checked_mul(2).ok_or("HEVC stream size overflow")?, 0,
+        )?;
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let (width, height, fps, frame_count) =
+            crate::legacy_footage::hevc::probe_annexb_timed(&data)?;
+        return Ok(PrecisionHeader {
+            width, height, fps, frame_count, bit_depth: 8,
+            chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+            has_alpha: false, color: disc_library::time_remap::ColorMetadata::bt709(),
+            is_native_yuv: false, audio_tracks: 0,
+            audio_track_estimated_bytes: Vec::new(), audio_track_compressed_bytes: Vec::new(),
+            audio_track_decode_peak_bytes: Vec::new(), estimated_audio_bytes: 0,
+            supports_streaming: false, presentation_ns: None,
+        });
+    }
     let info = source::probe(path)?;
     if info.size.0 == 0 || info.size.1 == 0 {
         return Err("Time remap requires video".into());
@@ -1940,6 +1960,56 @@ impl PrecisionVideoReader {
         self.cache_bytes
     }
 
+    /// Additional input and decoded-picture storage needed by a streaming
+    /// read. Most codecs consume one packet. The HEVC reader can collect
+    /// every packet and decoded picture back to the preceding sync sample.
+    pub(crate) fn decode_group_bytes(&self) -> Result<u64, String> {
+        let mut group = 0u128;
+        let mut peak = 0u128;
+        let picture = self.header.width as u128 * self.header.height as u128 * 8
+            + std::mem::size_of::<PrecisionFrame>() as u128;
+        let mut account = |len: usize, sync: bool, hevc: bool| {
+            if sync || !hevc {
+                group = 0;
+            }
+            group += len as u128;
+            if hevc {
+                group += picture + std::mem::size_of::<Vec<u8>>() as u128;
+            }
+            peak = peak.max(group);
+        };
+        match &self.backend {
+            PrecisionReaderBackend::Mp4 { video, .. } => {
+                let hevc = matches!(video.codec.as_str(), "hvc1" | "hev1");
+                let mut sync = video.sync_samples.iter().copied().peekable();
+                for (i, &len) in video.sizes.iter().enumerate() {
+                    let key = video.sync_samples.is_empty()
+                        || sync.next_if_eq(&(i as u32 + 1)).is_some();
+                    account(len as usize, key, hevc);
+                }
+            }
+            PrecisionReaderBackend::Matroska { index, .. } => {
+                for &(_, len, key) in &index.frames {
+                    account(len, key, index.codec == "V_MPEGH/ISO/HEVC");
+                }
+            }
+            PrecisionReaderBackend::Avi { index, .. } => {
+                for &(_, len) in &index.frames {
+                    account(len, true, false);
+                }
+            }
+            PrecisionReaderBackend::Loaded { .. } => {}
+        }
+        u64::try_from(peak).map_err(|_| "Video decode group size overflow".into())
+    }
+
+    /// Apply the admitted batch size before decoding any frame.
+    pub(crate) fn with_cache_capacity(mut self, frames: usize) -> Self {
+        self.clear_cache();
+        self.max_cached_frames = frames.max(2);
+        self
+    }
+
     pub fn clear_cache(&mut self) {
         self.cache.clear();
         self.lru.clear();
@@ -1978,6 +2048,12 @@ impl PrecisionVideoReader {
                 "Requested source frame {display_index} exceeds clip length {}",
                 self.header.frame_count
             ));
+        }
+        // A loaded clip already owns every decoded frame. Inserting a
+        // second copy into the streaming cache wastes memory and distorts
+        // cache_resident_bytes().
+        if let PrecisionReaderBackend::Loaded { frames, .. } = &self.backend {
+            return Ok(frames[display_index].clone());
         }
         if let Some(cached) = self.cache.get(&display_index) {
             return Ok(cached.clone());
@@ -3560,14 +3636,14 @@ mod tests {
         let tracks = mp4::read_tracks(&path).unwrap();
         let sound: Vec<_> = tracks.iter().filter(|track| &track.handler == b"soun").collect();
         assert_eq!(sound.len(), 4);
-        // The first declared track is the selected main track on disk.
-        // Language preference applies when reopening for editing.
-        assert_eq!(sound[0].language, *b"fra");
-        assert_eq!(sound[0].name, "French");
+        // The clip writer selects the preferred main mix before declaring
+        // the tracks. The muxer preserves that order and the paired samples.
+        assert_eq!(sound[0].language, *b"eng");
+        assert_eq!(sound[0].name, "English");
         assert!(sound[0].enabled);
         assert!(!sound[1].enabled);
         assert_eq!(sound.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),
-            ["French", "English commentary", "Spanish", "English"]);
+            ["English", "English commentary", "French", "Spanish"]);
         assert!(sound.iter().all(|track| track.alternate_group == 1));
         assert!(sound.iter().skip(1).all(|track| !track.enabled));
         // Compare each label with its actual encoded PCM, both when keeping
@@ -3597,7 +3673,7 @@ mod tests {
         let reopened = read(&path).unwrap();
         assert_eq!(reopened.audio.len(), 4);
         assert_eq!(reopened.audio.iter().map(|track| track.name.as_str()).collect::<Vec<_>>(),
-            ["English commentary", "English", "French", "Spanish"]);
+            ["English", "English commentary", "French", "Spanish"]);
         assert_eq!(reopened.audio[2].language, *b"fra");
         assert_eq!(reopened.audio[2].name, "French");
         std::fs::remove_file(path).unwrap();
