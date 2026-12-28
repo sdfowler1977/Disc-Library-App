@@ -6146,6 +6146,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "contact_sheet",
+        "Contact sheet export (source, output_dir, sampling interval/count/scene/chapter, interval, frame count, scene detection, rows, columns, thumbnail size, spacing, margin, background, scale filter, fit, timestamp and chapter labels, format, name pattern, range, workers)",
+        "{}",
+    ),
+    (
         "webp_sequence",
         "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
@@ -7309,6 +7314,114 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
         SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.sampling", "Contact sheet frame sampling", ValueType::Text, Unit::Choice,
+        SettingValue::Text("interval".into()),
+        Rule::Choice(&["interval", "count", "scene", "chapter"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.interval_seconds", "Contact sheet interval between sampled frames", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.frame_count", "Contact sheet frames to sample when sampling by count", ValueType::Int, Unit::Count,
+        SettingValue::Int(25), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_change_percent", "Contact sheet scene change threshold as a percent of the baseline", ValueType::Int, Unit::None,
+        SettingValue::Int(250), Rule::BoundedInt { min: 1, max: 100_000 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_gap", "Contact sheet minimum frames between scene changes", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scene_scan_frames", "Contact sheet frames the scene scan covers (zero scans the whole range)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.rows", "Contact sheet rows per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.columns", "Contact sheet columns per sheet", ValueType::Int, Unit::Count,
+        SettingValue::Int(5), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_width", "Contact sheet thumbnail width", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(320), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.thumbnail_height", "Contact sheet thumbnail height (zero keeps the source aspect)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.scale_filter", "Contact sheet thumbnail resampling filter", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bilinear".into()),
+        Rule::Choice(&["nearest", "bilinear", "box"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.fit", "Contact sheet thumbnail fit", ValueType::Text, Unit::Choice,
+        SettingValue::Text("contain".into()),
+        Rule::Choice(&["contain", "stretch", "crop"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.spacing", "Contact sheet spacing between thumbnails", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.margin", "Contact sheet margin around the sheet", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(8), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.background", "Contact sheet background colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_timestamp", "Contact sheet draws a timestamp on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_chapter", "Contact sheet draws a chapter title on every thumbnail", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_px", "Contact sheet label text size in pixels", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(14), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.label_color", "Contact sheet label colour as #RRGGBB", ValueType::Text, Unit::None,
+        SettingValue::Text("#FFFFFF".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.format", "Contact sheet image format", ValueType::Text, Unit::Choice,
+        SettingValue::Text("png".into()),
+        Rule::Choice(&["png", "jpeg", "bmp", "webp", "qoi"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.name_pattern", "Contact sheet output name pattern ({name}, {page}, {pages}, {format})", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_contact_sheet_{page}".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.output_dir", "Contact sheet output folder", ValueType::Text, Unit::Folder,
+        SettingValue::Text(String::new()), Rule::OutputFolder, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.start_ms", "Contact sheet range start in milliseconds (zero starts at the first frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.end_ms", "Contact sheet range end in milliseconds (zero ends at the last frame)", ValueType::Int, Unit::Milliseconds,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "contact_sheet.workers", "Contact sheet decode workers (zero picks from the budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
