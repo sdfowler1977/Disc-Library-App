@@ -3193,6 +3193,36 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_qoi_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames_written"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let colorspace = response["colorspace"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {channels} channels · {colorspace}"
+    ));
+    let alpha = response["alpha"].as_str().unwrap_or("keep");
+    lines.push(format!("Colour against alpha: {alpha}"));
+    if let Some(detected) = response["source_alpha"].as_str() {
+        lines.push(format!("Source association: {detected}"));
+    }
+    let numerator = response["fps"].as_u64().unwrap_or(0);
+    let denominator = response["fps_denominator"].as_u64().unwrap_or(1);
+    lines.push(format!("Rate {numerator}/{denominator}"));
+    if let Some(first) = response["first_file"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("First file: {first}"));
+    }
+    if let Some(last) = response["last_file"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("Last file: {last}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -5531,6 +5561,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "qoi_sequence" {
+            let lines = format_qoi_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -7035,7 +7071,7 @@ impl OperationPanel {
                 continue;
             }
             if !rows.is_empty() {
-                if self.kind == "timeline_edl" && key == "sources" {
+                if (self.kind == "timeline_edl" || self.kind == "qoi_sequence") && key == "sources" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
@@ -18881,6 +18917,137 @@ mod operation_tests {
         );
         assert!(
             lines.iter().any(|l| l.contains("Colour against alpha: keep")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn qoi_sequence_gui_writes_a_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("qoi-sequence-export-gui");
+        let source = data.path.join("qoi-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for frame in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16.wrapping_add((frame * 512) as u16),
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:qoi_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the QOI sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the QOI sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:channels:rgba"),
+            "the QOI sequence panel exposes the channel layout choice"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:colorspace:srgb"),
+            "the QOI sequence panel exposes the colour space choice"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:frame_count"),
+            "the QOI sequence panel exposes the frame count field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:frame_rate"),
+            "the QOI sequence panel exposes the frame rate field"
+        );
+
+        let output = data.path.join("gui-frames");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:channels:rgba").unwrap();
+        app.action("op:choice:colorspace:srgb").unwrap();
+        execute(&mut app, &mut canvas);
+
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the QOI sequence response");
+        assert_eq!(response["frames_written"], 3);
+        assert_eq!(response["width"], 8);
+        assert_eq!(response["height"], 4);
+        assert_eq!(response["channels"], 4);
+        assert_eq!(response["colorspace"], "srgb");
+        assert_eq!(response["first_file"], "frame0001.qoi");
+
+        let written: Vec<String> = fs::read_dir(&output)
+            .expect("the GUI export folder is read")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(written.len(), 3, "the GUI export wrote every frame");
+        for name in &written {
+            let bytes = fs::read(output.join(name)).expect("the written file is read");
+            let decoded = disc_library::preview_stills::decode_qoi_bytes(&bytes, 1 << 20)
+                .expect("the GUI export decodes with the product's decoder");
+            assert_eq!(decoded.width, 8);
+            assert_eq!(decoded.height, 4);
+        }
+
+        let (lines, label) = operation_result_lines("qoi_sequence", Some(response), "")
+            .expect("the QOI sequence details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(lines[0].contains("3 pictures"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("4 channels")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("First file: frame0001.qoi")),
             "{lines:?}"
         );
         assert!(

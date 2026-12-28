@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:75046380d2469ed63595a10ed3ef4457071fa7761d5f7fc4245716e482be36d6",
+  "content_digest": "sha256:6e3968393762165535fcf64aee9dd23daf41631e3def65622cc5efeb0826977d",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -191,6 +191,27 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "qoi_sequence": {
+      "label": "QOI image sequence",
+      "fields": [
+        "source:path",
+        "output:path",
+        "channels:choice:rgb|rgba",
+        "colorspace:choice:srgb|linear",
+        "alpha:choice:keep|premultiplied|straight|discard",
+        "source_alpha:choice:auto|straight|premultiplied",
+        "frame_rate:text",
+        "frame_start:uint",
+        "frame_count:uint",
+        "text_file:path",
+        "fps:uint",
+        "denominator:uint",
+        "sources:list:reel.text|path.path",
+        "name:text",
+        "number_start:uint",
+        "number_width:uint"
       ]
     },
     "keyframe_motion": {
