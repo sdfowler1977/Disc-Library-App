@@ -739,7 +739,8 @@ fn the_pfm_family_sets_its_endianness_from_the_scale() {
     );
     assert_eq!(decoded_greys[0], expected_luma());
 
-    // A scale whose magnitude is not one does not round-trip.
+    // A scale magnitude of 2 halves the stored floats in the file and the
+    // decoder multiplies by the scale magnitude to recover the original sample.
     let output = root.join("scale-2");
     let answer = export(
         &data,
@@ -747,14 +748,21 @@ fn the_pfm_family_sets_its_endianness_from_the_scale() {
         &output,
         json!({ "format": "pfm", "channels": "gray", "alpha": "discard", "source_alpha": "straight", "pfm_scale": 2.0 }),
     );
-    assert_eq!(answer["exact"], json!(false), "the scale 2 does not round-trip");
+    assert_eq!(answer["exact"], json!(false), "grey from colour is not exact");
     let names = written_names(&answer);
-    let decoded = read_pnm(&output.join(&names[0]));
-    let grey = decoded.rgba16[0];
-    let half = expected_luma() / 2;
+    let path = output.join(&names[0]);
+    let raster = binary_raster(&path);
+    let stored = f32::from_be_bytes(raster[..4].try_into().unwrap());
+    let expected_stored = expected_luma() as f32 / (65_535.0 * 2.0);
     assert!(
-        grey == half || grey == half + 1,
-        "the scale 2 halves the sample: {grey} against {half}"
+        (stored - expected_stored).abs() < 1e-6,
+        "the scale 2 stores halved float {stored} against {expected_stored}"
+    );
+    let decoded = read_pnm(&path);
+    assert_eq!(
+        decoded.rgba16[0],
+        expected_luma(),
+        "decoding applies the scale magnitude 2.0 to recover the sample"
     );
 }
 
@@ -1279,6 +1287,215 @@ fn the_import_reads_one_named_picture() {
         binary_raster(&again.join("frame0001.ppm")),
         binary_raster(&sequence.join("frame0002.ppm")),
         "the re-exported picture is the picture that was imported"
+    );
+}
+
+#[test]
+fn crlf_binary_ppm_import_preserves_raster_bytes() {
+    let scratch = Scratch::new("import-crlf-p6");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real CRLF-terminated P6 file matching the audit reproducer plus a second
+    // CRLF P6 file whose raster starts with whitespace bytes (\n, \r, space).
+    let seq = root.join("crlf-seq");
+    fs::create_dir_all(&seq).expect("the CRLF folder is created");
+    let mut frame1 = b"P6\r\n2 1\r\n255\r\n".to_vec();
+    frame1.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+    fs::write(seq.join("frame0001.ppm"), &frame1).expect("frame 1 writes");
+
+    let mut frame2 = b"P6\r\n2 1\r\n255\r\n".to_vec();
+    frame2.extend_from_slice(&[b'\n', b'\r', b' ', 0x77, 0x88, 0x99]);
+    fs::write(seq.join("frame0002.ppm"), &frame2).expect("frame 2 writes");
+
+    let restored = root.join("crlf.mov");
+    let answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": seq.to_string_lossy(),
+            "output": restored.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["action"], json!("import"));
+    assert_eq!(answer["frames"], json!(2));
+    assert_eq!(answer["width"], json!(2));
+    assert_eq!(answer["height"], json!(1));
+    assert_eq!(answer["family"], json!("ppm"));
+    assert_eq!(answer["exact"], json!(true));
+
+    let reexport = root.join("reexport");
+    export(
+        &data,
+        &restored,
+        &reexport,
+        json!({
+            "format": "ppm",
+            "depth": "16",
+            "channels": "rgb",
+            "alpha": "discard",
+            "source_alpha": "straight",
+        }),
+    );
+
+    let expected_frame1: Vec<u8> = [0x1111u16, 0x2222, 0x3333, 0x4444, 0x5555, 0x6666]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(
+        binary_raster(&reexport.join("frame0001.ppm")),
+        expected_frame1,
+        "CRLF P6 import must not treat the header LF as the first raster byte"
+    );
+
+    let expected_frame2: Vec<u8> = [0x0a0au16, 0x0d0d, 0x2020, 0x7777, 0x8888, 0x9999]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(
+        binary_raster(&reexport.join("frame0002.ppm")),
+        expected_frame2,
+        "CRLF P6 import must preserve leading whitespace bytes in the raster"
+    );
+}
+
+#[test]
+fn pfm_import_applies_scale_magnitude_and_reports_exactness() {
+    let scratch = Scratch::new("import-pfm-scale");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1. Little-endian Pf with scale -2.0 and sample 0.1f -> scaled 0.2 -> 0x3333.
+    let pf_path = root.join("scale-neg2.pfm");
+    let mut pf_bytes = b"Pf\n2 1\n-2.0\n".to_vec();
+    pf_bytes.extend_from_slice(&0.1f32.to_le_bytes());
+    pf_bytes.extend_from_slice(&0.5f32.to_le_bytes());
+    fs::write(&pf_path, &pf_bytes).expect("Pf file writes");
+
+    let pf_mov = root.join("scale-neg2.mov");
+    let answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": pf_path.to_string_lossy(),
+            "output": pf_mov.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["family"], json!("pfm"));
+    assert_eq!(answer["pfm_scale"], json!(-2.0));
+    assert_eq!(answer["exact"], json!(true));
+
+    let pf_out = root.join("scale-neg2-ppm");
+    export(
+        &data,
+        &pf_mov,
+        &pf_out,
+        json!({
+            "format": "ppm",
+            "depth": "16",
+            "channels": "rgb",
+            "alpha": "discard",
+            "source_alpha": "straight",
+        }),
+    );
+    let expected_pf: Vec<u8> = [0x3333u16, 0x3333, 0x3333, 0xffff, 0xffff, 0xffff]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(
+        binary_raster(&pf_out.join("frame0001.ppm")),
+        expected_pf,
+        "Pf scale -2.0 must scale 0.1f to 0.2 (0x3333) and 0.5f to 1.0 (0xffff)"
+    );
+
+    // 2. Little-endian PF with scale -0.5 and HDR-range floats [1.6, 0.8, 0.4]
+    //    scaled before clamping to [0.8, 0.4, 0.2] -> [0xcccc, 0x6666, 0x3333].
+    let half_path = root.join("scale-neg-half.pfm");
+    let mut half_bytes = b"PF\n1 1\n-0.5\n".to_vec();
+    for sample in [1.6f32, 0.8, 0.4] {
+        half_bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    fs::write(&half_path, &half_bytes).expect("PF scale -0.5 file writes");
+
+    let half_mov = root.join("scale-neg-half.mov");
+    let answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": half_path.to_string_lossy(),
+            "output": half_mov.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["pfm_scale"], json!(-0.5));
+    assert_eq!(answer["exact"], json!(true));
+
+    let half_out = root.join("scale-neg-half-ppm");
+    export(
+        &data,
+        &half_mov,
+        &half_out,
+        json!({
+            "format": "ppm",
+            "depth": "16",
+            "channels": "rgb",
+            "alpha": "discard",
+            "source_alpha": "straight",
+        }),
+    );
+    let expected_half: Vec<u8> = [0xccccu16, 0x6666, 0x3333]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(
+        binary_raster(&half_out.join("frame0001.ppm")),
+        expected_half,
+        "PF scale -0.5 must scale before clamping"
+    );
+
+    // 3. Lossy PFM imports (quantization and HDR clipping) must report exact = false.
+    let lossy_path = root.join("lossy.pfm");
+    let mut lossy_bytes = b"Pf\n2 1\n-2.0\n".to_vec();
+    lossy_bytes.extend_from_slice(&0.25f32.to_le_bytes());
+    lossy_bytes.extend_from_slice(&0.75f32.to_le_bytes());
+    fs::write(&lossy_path, &lossy_bytes).expect("lossy Pf file writes");
+
+    let lossy_mov = root.join("lossy.mov");
+    let answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": lossy_path.to_string_lossy(),
+            "output": lossy_mov.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["pfm_scale"], json!(-2.0));
+    assert_eq!(
+        answer["exact"],
+        json!(false),
+        "quantized and HDR-clipped PFM import must report exact = false"
+    );
+
+    let lossy_out = root.join("lossy-ppm");
+    export(
+        &data,
+        &lossy_mov,
+        &lossy_out,
+        json!({
+            "format": "ppm",
+            "depth": "16",
+            "channels": "rgb",
+            "alpha": "discard",
+            "source_alpha": "straight",
+        }),
+    );
+    let expected_lossy: Vec<u8> = [0x8000u16, 0x8000, 0x8000, 0xffff, 0xffff, 0xffff]
+        .into_iter()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    assert_eq!(
+        binary_raster(&lossy_out.join("frame0001.ppm")),
+        expected_lossy,
+        "lossy Pf decodes 0.25*2.0 to 0x8000 and clips 0.75*2.0 to 0xffff"
     );
 }
 

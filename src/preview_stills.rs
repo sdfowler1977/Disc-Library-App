@@ -2245,7 +2245,37 @@ fn next_pnm_tok<'a>(bytes: &'a [u8], at: &mut usize) -> Result<&'a str, String> 
     std::str::from_utf8(&bytes[s..*at]).map_err(|e| e.to_string())
 }
 
+fn consume_pnm_separator(data: &[u8], at: &mut usize, err: &str) -> Result<(), String> {
+    match data.get(*at) {
+        Some(b'\r') if data.get(*at + 1) == Some(&b'\n') => {
+            *at += 2;
+            Ok(())
+        }
+        Some(b) if b.is_ascii_whitespace() => {
+            *at += 1;
+            Ok(())
+        }
+        _ => Err(err.to_owned()),
+    }
+}
+
+/// Decoded PNM or PFM picture together with its header metadata and whether
+/// every input sample mapped into 16-bit RGBA without clamping or rounding loss.
+pub struct DecodedPnmPfm {
+    pub frame: FrameData,
+    pub maxval: u32,
+    pub exact: bool,
+    pub pfm_scale: Option<f32>,
+}
+
 pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    decode_pnm_or_pfm_bytes_detailed(data, resident).map(|decoded| decoded.frame)
+}
+
+pub fn decode_pnm_or_pfm_bytes_detailed(
+    data: &[u8],
+    resident: usize,
+) -> Result<DecodedPnmPfm, String> {
     let mut at = 0usize;
     let magic = next_pnm_tok(data, &mut at)?;
     let width: usize = next_pnm_tok(data, &mut at)?
@@ -2265,13 +2295,17 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         let scale: f32 = next_pnm_tok(data, &mut at)?
             .parse()
             .map_err(|_| "Invalid PFM scale")?;
-        if data.get(at).is_none_or(|b| !b.is_ascii_whitespace()) {
-            return Err("Invalid PFM separator".into());
+        if !scale.is_finite() || scale == 0.0 {
+            return Err("Invalid PFM scale".into());
         }
-        at += 1;
+        consume_pnm_separator(data, &mut at, "Invalid PFM separator")?;
         let le = scale < 0.0;
+        let scale_mag = f64::from(scale.abs());
         let comps = if magic == "PF" { 3usize } else { 1usize };
-        let need = pixels * comps * 4;
+        let need = pixels
+            .checked_mul(comps)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("PNM/PFM dimensions overflow")?;
         if data.len().saturating_sub(at) < need {
             return Err("Truncated PFM float raster".into());
         }
@@ -2285,6 +2319,28 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
                 f32::from_be_bytes([payload[p], payload[p + 1], payload[p + 2], payload[p + 3]])
             }
         };
+        let mut exact = true;
+        let mut decode_sample = |raw: f32| -> u16 {
+            if !raw.is_finite() {
+                exact = false;
+                return if raw.is_sign_positive() && raw.is_infinite() {
+                    65_535
+                } else {
+                    0
+                };
+            }
+            let scaled = f64::from(raw) * scale_mag;
+            if !(0.0..=1.0).contains(&scaled) {
+                exact = false;
+            }
+            let clamped = scaled.clamp(0.0, 1.0);
+            let sample = (clamped * 65_535.0).round() as u16;
+            let reencoded = (f64::from(sample) / (65_535.0 * scale_mag)) as f32;
+            if reencoded != raw {
+                exact = false;
+            }
+            sample
+        };
         for y in 0..height {
             // PFM rows are stored bottom-to-top.
             let src_y = (height - 1) - y;
@@ -2292,11 +2348,11 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
                 let d = (y * width + x) * 4;
                 if comps == 3 {
                     let s = (src_y * width + x) * 3;
-                    rgba16[d] = (rf(s).clamp(0.0, 1.0) * 65_535.0).round() as u16;
-                    rgba16[d + 1] = (rf(s + 1).clamp(0.0, 1.0) * 65_535.0).round() as u16;
-                    rgba16[d + 2] = (rf(s + 2).clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                    rgba16[d] = decode_sample(rf(s));
+                    rgba16[d + 1] = decode_sample(rf(s + 1));
+                    rgba16[d + 2] = decode_sample(rf(s + 2));
                 } else {
-                    let v = (rf(src_y * width + x).clamp(0.0, 1.0) * 65_535.0).round() as u16;
+                    let v = decode_sample(rf(src_y * width + x));
                     rgba16[d] = v;
                     rgba16[d + 1] = v;
                     rgba16[d + 2] = v;
@@ -2326,7 +2382,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             has_alpha: false,
             ..Default::default()
         };
-        return FrameData::from_leased_rgba16(
+        let frame = FrameData::from_leased_rgba16(
             width as u32,
             height as u32,
             rgba16,
@@ -2335,11 +2391,19 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             color,
             media,
             resident,
-        );
+        )?;
+        return Ok(DecodedPnmPfm {
+            frame,
+            maxval: 0,
+            exact,
+            pfm_scale: Some(scale),
+        });
     }
 
     let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
     let mut bit_depth = 8u8;
+    let mut maxval = 1u32;
+    let mut exact = true;
     let container = match magic {
         "P1" | "P4" => "pbm",
         "P2" | "P5" => "pgm",
@@ -2355,7 +2419,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             }
         }
         "P4" => {
-            at += 1;
+            consume_pnm_separator(data, &mut at, "Invalid P4 separator")?;
             let row_bytes = width.div_ceil(8);
             if data.len().saturating_sub(at) < row_bytes * height {
                 return Err("Truncated P4 PBM raster".into());
@@ -2371,7 +2435,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             }
         }
         "P2" | "P3" => {
-            let maxval: u32 = next_pnm_tok(data, &mut at)?
+            maxval = next_pnm_tok(data, &mut at)?
                 .parse()
                 .map_err(|_| "Invalid PNM maxval")?;
             if maxval == 0 || maxval > 65_535 {
@@ -2380,7 +2444,13 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
             if maxval > 255 {
                 bit_depth = 16;
             }
-            let scale = |v: u32| ((u64::from(v) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16;
+            let mut scale = |v: u32| -> u16 {
+                if v > maxval || (u64::from(v) * 65_535) % u64::from(maxval) != 0 {
+                    exact = false;
+                }
+                let clamped = v.min(maxval);
+                ((u64::from(clamped) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16
+            };
             if magic == "P2" {
                 for i in 0..pixels {
                     let v: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P2 sample")?;
@@ -2392,18 +2462,21 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
                     let r: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P3 R")?;
                     let g: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P3 G")?;
                     let b: u32 = next_pnm_tok(data, &mut at)?.parse().map_err(|_| "Invalid P3 B")?;
-                    rgba16[i * 4..i * 4 + 4].copy_from_slice(&[scale(r), scale(g), scale(b), 65_535]);
+                    let sr = scale(r);
+                    let sg = scale(g);
+                    let sb = scale(b);
+                    rgba16[i * 4..i * 4 + 4].copy_from_slice(&[sr, sg, sb, 65_535]);
                 }
             }
         }
         "P5" => {
-            let maxval: u32 = next_pnm_tok(data, &mut at)?
+            maxval = next_pnm_tok(data, &mut at)?
                 .parse()
                 .map_err(|_| "Invalid P5 maxval")?;
             if maxval == 0 || maxval > 65_535 {
                 return Err("Invalid P5 maxval".into());
             }
-            at += 1;
+            consume_pnm_separator(data, &mut at, "Invalid P5 separator")?;
             let bps = if maxval > 255 {
                 bit_depth = 16;
                 2usize
@@ -2420,7 +2493,11 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
                 } else {
                     u32::from(u16::from_be_bytes([payload[i * 2], payload[i * 2 + 1]]))
                 };
-                let g = ((u64::from(raw_v) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16;
+                if raw_v > maxval || (u64::from(raw_v) * 65_535) % u64::from(maxval) != 0 {
+                    exact = false;
+                }
+                let clamped = raw_v.min(maxval);
+                let g = ((u64::from(clamped) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16;
                 rgba16[i * 4..i * 4 + 4].copy_from_slice(&[g, g, g, 65_535]);
             }
         }
@@ -2435,7 +2512,7 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         has_alpha: false,
         ..Default::default()
     };
-    FrameData::from_leased_rgba16(
+    let frame = FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
         rgba16,
@@ -2444,7 +2521,13 @@ pub fn decode_pnm_or_pfm_bytes(data: &[u8], resident: usize) -> Result<FrameData
         ColorMetadata::default(),
         media,
         resident,
-    )
+    )?;
+    Ok(DecodedPnmPfm {
+        frame,
+        maxval,
+        exact,
+        pfm_scale: None,
+    })
 }
 
 // ===========================================================================

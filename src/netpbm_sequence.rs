@@ -924,7 +924,13 @@ fn to_u8(sample: u16) -> u8 {
 
 /// A file sample as the sixteen-bit sample it stands for.
 fn scale_to_u16(raw: u32, maxval: u32) -> u16 {
-    ((u64::from(raw) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16
+    let clamped = raw.min(maxval);
+    ((u64::from(clamped) * 65_535 + u64::from(maxval) / 2) / u64::from(maxval)) as u16
+}
+
+/// Whether scaling `raw` from `0..=maxval` into `0..=65535` is exact.
+fn sample_scales_exactly(raw: u32, maxval: u32) -> bool {
+    raw <= maxval && (u64::from(raw) * 65_535) % u64::from(maxval) == 0
 }
 
 /// The grey value of a colour, the ITU-R BT.601 luma the PBM and PGM
@@ -1164,12 +1170,22 @@ fn encode(
             // The sign of the scale names the endianness of the floats and
             // the magnitude scales them; the rows run bottom to top.
             let little = encoding.pfm_scale < 0.0;
-            let scale = encoding.pfm_scale.abs();
+            let scale = f64::from(encoding.pfm_scale.abs());
             for y in (0..height).rev() {
                 for x in 0..width {
                     let index = (y * width + x) as usize;
                     for plane in &planes {
-                        let value = u32::from(plane[index]) as f32 / (65_535.0 * scale);
+                        let sample = plane[index];
+                        let value = (f64::from(sample) / (65_535.0 * scale)) as f32;
+                        let scaled = f64::from(value) * scale;
+                        let roundtrip = if scaled.is_nan() {
+                            None
+                        } else {
+                            Some((scaled.clamp(0.0, 1.0) * 65_535.0).round() as u16)
+                        };
+                        if !value.is_finite() || roundtrip != Some(sample) {
+                            exact = false;
+                        }
                         if little {
                             out.extend_from_slice(&value.to_le_bytes());
                         } else {
@@ -1177,12 +1193,6 @@ fn encode(
                         }
                     }
                 }
-            }
-            // The product's reader rescales by 65535 and reads the endianness
-            // from the sign of the scale, so a scale whose magnitude is not
-            // one does not round-trip.
-            if scale != 1.0 {
-                exact = false;
             }
         }
         _ => {
@@ -1861,6 +1871,8 @@ struct NetpbmFrame {
     maxval: u32,
     storage: &'static str,
     family: &'static str,
+    exact: bool,
+    pfm_scale: Option<f32>,
 }
 
 /// The next whitespace- or comment-delimited token of a header.
@@ -1908,10 +1920,11 @@ fn read_ppm_binary(data: &[u8]) -> Result<NetpbmFrame, String> {
     if maxval == 0 || maxval > 65_535 {
         return Err("the PPM maximum sample value lies outside one to 65535".to_owned());
     }
-    if data.get(at).is_none_or(|byte| !byte.is_ascii_whitespace()) {
-        return Err("the PPM header carries no separator".to_owned());
+    match data.get(at) {
+        Some(b'\r') if data.get(at + 1) == Some(&b'\n') => at += 2,
+        Some(byte) if byte.is_ascii_whitespace() => at += 1,
+        _ => return Err("the PPM header carries no separator".to_owned()),
     }
-    at += 1;
     let pixels = width
         .checked_mul(height)
         .ok_or_else(|| "the PPM dimensions overflow".to_owned())?;
@@ -1922,6 +1935,7 @@ fn read_ppm_binary(data: &[u8]) -> Result<NetpbmFrame, String> {
     }
     let payload = &data[at..];
     let mut rgba16 = vec![0u16; pixels * 4];
+    let mut exact = true;
     for index in 0..pixels {
         for plane in 0..3usize {
             let offset = (index * 3 + plane) * bytes_per_sample;
@@ -1930,6 +1944,7 @@ fn read_ppm_binary(data: &[u8]) -> Result<NetpbmFrame, String> {
             } else {
                 u32::from(u16::from_be_bytes([payload[offset], payload[offset + 1]]))
             };
+            exact &= sample_scales_exactly(raw, maxval);
             rgba16[index * 4 + plane] = scale_to_u16(raw, maxval);
         }
         rgba16[index * 4 + 3] = u16::MAX;
@@ -1943,6 +1958,8 @@ fn read_ppm_binary(data: &[u8]) -> Result<NetpbmFrame, String> {
         maxval,
         storage: "binary",
         family: "ppm",
+        exact,
+        pfm_scale: None,
     })
 }
 
@@ -2051,7 +2068,9 @@ fn read_pam(data: &[u8]) -> Result<NetpbmFrame, String> {
     }
     let payload = &data[at..];
     let has_alpha = matches!(tupltype.as_deref(), Some("GRAYSCALE_ALPHA") | Some("RGB_ALPHA"));
+    let is_blackandwhite = tupltype.as_deref() == Some("BLACKANDWHITE");
     let mut rgba16 = vec![0u16; pixels * 4];
+    let mut exact = true;
     for index in 0..pixels {
         let mut samples = [0u16; 4];
         for plane in 0..planes {
@@ -2061,10 +2080,15 @@ fn read_pam(data: &[u8]) -> Result<NetpbmFrame, String> {
             } else {
                 u32::from(u16::from_be_bytes([payload[offset], payload[offset + 1]]))
             };
+            if is_blackandwhite {
+                exact &= raw == 0 || raw == maxval;
+            } else {
+                exact &= sample_scales_exactly(raw, maxval);
+            }
             samples[plane] = scale_to_u16(raw, maxval);
         }
         let target = &mut rgba16[index * 4..index * 4 + 4];
-        if tupltype.as_deref() == Some("BLACKANDWHITE") {
+        if is_blackandwhite {
             // One is black and zero is white, as the bit family reads.
             let grey = if samples[0] != 0 { 0 } else { u16::MAX };
             target.copy_from_slice(&[grey, grey, grey, u16::MAX]);
@@ -2095,6 +2119,8 @@ fn read_pam(data: &[u8]) -> Result<NetpbmFrame, String> {
         maxval,
         storage: "binary",
         family: "pam",
+        exact,
+        pfm_scale: None,
     })
 }
 
@@ -2106,8 +2132,9 @@ fn decode_netpbm_bytes(bytes: &[u8]) -> Result<NetpbmFrame, String> {
         "P6" => read_ppm_binary(bytes),
         "P7" => read_pam(bytes),
         "P1" | "P4" | "P2" | "P5" | "P3" | "PF" | "Pf" => {
-            let frame = disc_library::preview_stills::decode_pnm_or_pfm_bytes(bytes, 0)
-                .map_err(|e| format!("the picture does not read: {e}"))?;
+            let decoded =
+                disc_library::preview_stills::decode_pnm_or_pfm_bytes_detailed(bytes, 0)
+                    .map_err(|e| format!("the picture does not read: {e}"))?;
             let (family, planes, storage) = match magic {
                 "P1" => ("pbm", 1, "ascii"),
                 "P4" => ("pbm", 1, "binary"),
@@ -2117,26 +2144,17 @@ fn decode_netpbm_bytes(bytes: &[u8]) -> Result<NetpbmFrame, String> {
                 "PF" => ("pfm", 3, "binary"),
                 _ => ("pfm", 1, "binary"),
             };
-            let maxval = match family {
-                "pbm" => 1,
-                "pfm" => 0,
-                _ => {
-                    if frame.bit_depth == 16 {
-                        65_535
-                    } else {
-                        255
-                    }
-                }
-            };
             Ok(NetpbmFrame {
-                width: frame.width,
-                height: frame.height,
-                rgba16: frame.rgba16,
-                has_alpha: frame.has_alpha,
+                width: decoded.frame.width,
+                height: decoded.frame.height,
+                rgba16: decoded.frame.rgba16,
+                has_alpha: decoded.frame.has_alpha,
                 planes,
-                maxval,
+                maxval: decoded.maxval,
                 storage,
                 family,
+                exact: decoded.exact,
+                pfm_scale: decoded.pfm_scale,
             })
         }
         other => Err(format!("the picture is not a Netpbm picture ({other})")),
@@ -2296,6 +2314,7 @@ pub fn import(options: &Options) -> Result<Report, String> {
 
     let mut bytes_written = 0u64;
     let mut source_has_alpha = first.has_alpha;
+    let mut exact = true;
     for path in &paths {
         let frame = read_netpbm(path)?;
         if frame.width != width || frame.height != height {
@@ -2317,6 +2336,7 @@ pub fn import(options: &Options) -> Result<Report, String> {
             .checked_add(sample.len() as u64)
             .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
         source_has_alpha |= frame.has_alpha;
+        exact &= frame.exact;
     }
     writer
         .finish()
@@ -2403,8 +2423,8 @@ pub fn import(options: &Options) -> Result<Report, String> {
         alpha_written: true,
         composited: false,
         source_alpha: None,
-        exact: true,
-        pfm_scale: None,
+        exact,
+        pfm_scale: first.pfm_scale,
         fps,
         bytes_written,
         frames_from: "sequence",
@@ -3120,7 +3140,8 @@ mod tests {
             );
             assert!((first - u32::from(last_row_grey) as f32 / 65_535.0).abs() < 1e-6);
         }
-        // A scale of two halves every sample and breaks exactness.
+        // A scale magnitude other than one scales stored floats and is applied
+        // back on decode so samples round-trip accurately.
         let (bytes, exact, _alpha, _flatten) = encode(
             &BatchItem::Frame(PrecisionFrame::Rgb16(picture.clone())),
             &encoding(2.0),
@@ -3128,12 +3149,179 @@ mod tests {
             2,
         )
         .expect("the picture is encoded");
-        assert!(!exact, "a scale other than one does not round-trip");
+        assert!(!exact, "a grey plane drawn from a colour that is not grey is new information");
+        let raster = &bytes[bytes.len() - 8 * 4..];
+        let first_stored = f32::from_be_bytes(raster[..4].try_into().unwrap());
+        let alpha4 = picture.alpha().unwrap()[4];
+        let last_row_grey = luma(
+            premultiply(picture.pixels()[4].r, alpha4),
+            premultiply(picture.pixels()[4].g, alpha4),
+            premultiply(picture.pixels()[4].b, alpha4),
+        );
+        assert!(
+            (first_stored - u32::from(last_row_grey) as f32 / (65_535.0 * 2.0)).abs() < 1e-6,
+            "the stored float is divided by the scale magnitude"
+        );
         let frame = decode_netpbm_bytes(&bytes).expect("the written picture decodes");
-        let colour = picture.pixels()[0];
-        let grey = luma(colour.r, colour.g, colour.b);
-        assert_eq!(frame.rgba16[0], 0);
-        let _ = grey;
+        assert_eq!(frame.pfm_scale, Some(2.0));
+        assert!(frame.exact, "all exported PFM samples round-trip cleanly");
+        for index in 0..8usize {
+            let colour = picture.pixels()[index];
+            let alpha = picture.alpha().unwrap()[index];
+            let grey = luma(
+                premultiply(colour.r, alpha),
+                premultiply(colour.g, alpha),
+                premultiply(colour.b, alpha),
+            );
+            assert_eq!(
+                frame.rgba16[index * 4], grey,
+                "pixel {index} recovers its sample after applying scale magnitude 2.0"
+            );
+        }
+    }
+
+    #[test]
+    fn binary_ppm_handles_crlf_without_consuming_raster_data() {
+        // Exact CRLF header from the bug report: pixel 0 = (0x11, 0x22, 0x33),
+        // pixel 1 = (0x44, 0x55, 0x66).
+        let mut crlf = b"P6\r\n2 1\r\n255\r\n".to_vec();
+        crlf.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        let frame = decode_netpbm_bytes(&crlf).expect("CRLF P6 decodes");
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 1);
+        assert_eq!(frame.maxval, 255);
+        assert!(frame.exact);
+        assert_eq!(
+            frame.rgba16,
+            vec![
+                0x1111, 0x2222, 0x3333, 0xffff,
+                0x4444, 0x5555, 0x6666, 0xffff,
+            ]
+        );
+
+        // A CRLF header followed immediately by raster bytes that look like
+        // whitespace (\n, \r, space) must not consume any raster bytes.
+        let mut crlf_ws_raster = b"P6\r\n1 1\r\n255\r\n".to_vec();
+        crlf_ws_raster.extend_from_slice(&[b'\n', b'\r', b' ']);
+        let frame = decode_netpbm_bytes(&crlf_ws_raster).expect("CRLF P6 with whitespace raster decodes");
+        assert_eq!(frame.rgba16, vec![0x0a0a, 0x0d0d, 0x2020, 0xffff]);
+
+        // An LF header followed immediately by a raster byte 0x0a (\n) must
+        // consume only the single header LF.
+        let mut lf_ws_raster = b"P6\n1 1\n255\n".to_vec();
+        lf_ws_raster.extend_from_slice(&[b'\n', 0x11, 0x22]);
+        let frame = decode_netpbm_bytes(&lf_ws_raster).expect("LF P6 with 0x0a raster decodes");
+        assert_eq!(frame.rgba16, vec![0x0a0a, 0x1111, 0x2222, 0xffff]);
+
+        // A 16-bit CRLF P6 decodes big-endian samples starting right after CRLF.
+        let mut crlf16 = b"P6\r\n1 1\r\n65535\r\n".to_vec();
+        crlf16.extend_from_slice(&[0x0a, 0x0d, 0x12, 0x34, 0xab, 0xcd]);
+        let frame = decode_netpbm_bytes(&crlf16).expect("16-bit CRLF P6 decodes");
+        assert!(frame.exact);
+        assert_eq!(frame.rgba16, vec![0x0a0d, 0x1234, 0xabcd, 0xffff]);
+
+        // A truncated CRLF P6 must be rejected rather than misreading the LF as raster.
+        let mut truncated = b"P6\r\n2 1\r\n255\r\n".to_vec();
+        truncated.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert!(decode_netpbm_bytes(&truncated).is_err());
+
+        // A non-divisor maxval reports exactness truthfully as false when rounding occurs.
+        let mut non_exact = b"P6\r\n1 1\r\n100\r\n".to_vec();
+        non_exact.extend_from_slice(&[1, 50, 100]);
+        let frame = decode_netpbm_bytes(&non_exact).expect("maxval 100 P6 decodes");
+        assert!(!frame.exact);
+    }
+
+    #[test]
+    fn pfm_import_applies_scale_magnitude_and_reports_exactness_truthfully() {
+        // Little-endian Pf with scale -2.0 and sample 0.1f => 0.2 => 0x3333.
+        let mut pf_neg2 = b"Pf\n1 1\n-2.0\n".to_vec();
+        pf_neg2.extend_from_slice(&0.1f32.to_le_bytes());
+        let frame = decode_netpbm_bytes(&pf_neg2).expect("Pf scale -2.0 decodes");
+        assert_eq!(frame.pfm_scale, Some(-2.0));
+        assert!(frame.exact, "0.1f at scale -2.0 maps to exact 13107/65535 (0x3333)");
+        assert_eq!(frame.rgba16, vec![0x3333, 0x3333, 0x3333, 0xffff]);
+
+        // CRLF header in Pf also decodes without shifting the float raster.
+        let mut pf_crlf = b"Pf\r\n1 1\r\n-2.0\r\n".to_vec();
+        pf_crlf.extend_from_slice(&0.1f32.to_le_bytes());
+        let frame = decode_netpbm_bytes(&pf_crlf).expect("CRLF Pf decodes");
+        assert_eq!(frame.rgba16, vec![0x3333, 0x3333, 0x3333, 0xffff]);
+
+        // Big-endian PF with scale +2.0: [0.1, 0.2, 0.5] => [0.2, 0.4, 1.0].
+        let mut pf_pos2 = b"PF\n1 1\n2.0\n".to_vec();
+        for sample in [0.1f32, 0.2, 0.5] {
+            pf_pos2.extend_from_slice(&sample.to_be_bytes());
+        }
+        let frame = decode_netpbm_bytes(&pf_pos2).expect("PF scale +2.0 decodes");
+        assert_eq!(frame.pfm_scale, Some(2.0));
+        assert!(frame.exact);
+        assert_eq!(frame.rgba16, vec![0x3333, 0x6666, 0xffff, 0xffff]);
+
+        // Scale magnitude < 1.0 (-0.5) must scale before clamping: 1.6 * 0.5 = 0.8.
+        let mut pf_half = b"PF\n1 1\n-0.5\n".to_vec();
+        for sample in [1.6f32, 0.8, 0.4] {
+            pf_half.extend_from_slice(&sample.to_le_bytes());
+        }
+        let frame = decode_netpbm_bytes(&pf_half).expect("PF scale -0.5 decodes");
+        assert_eq!(frame.pfm_scale, Some(-0.5));
+        assert!(frame.exact);
+        assert_eq!(frame.rgba16, vec![0xcccc, 0x6666, 0x3333, 0xffff]);
+
+        // Quantized float (0.25 * 2.0 = 0.5 -> 32767.5 rounds to 32768) is not exact.
+        let mut pf_quantized = b"Pf\n1 1\n-2.0\n".to_vec();
+        pf_quantized.extend_from_slice(&0.25f32.to_le_bytes());
+        let frame = decode_netpbm_bytes(&pf_quantized).expect("quantized Pf decodes");
+        assert_eq!(frame.rgba16[0], 0x8000);
+        assert!(!frame.exact, "quantization to 16-bit must report exact = false");
+
+        // HDR value exceeding 1.0 after scaling (0.75 * 2.0 = 1.5) clips and is not exact.
+        let mut pf_hdr = b"Pf\n1 1\n-2.0\n".to_vec();
+        pf_hdr.extend_from_slice(&0.75f32.to_le_bytes());
+        let frame = decode_netpbm_bytes(&pf_hdr).expect("HDR Pf decodes");
+        assert_eq!(frame.rgba16[0], 0xffff);
+        assert!(!frame.exact, "HDR clipping must report exact = false");
+
+        // Negative float clips to 0 and is not exact.
+        let mut pf_neg = b"Pf\n1 1\n2.0\n".to_vec();
+        pf_neg.extend_from_slice(&(-0.1f32).to_be_bytes());
+        let frame = decode_netpbm_bytes(&pf_neg).expect("negative Pf decodes");
+        assert_eq!(frame.rgba16[0], 0x0000);
+        assert!(!frame.exact, "negative clipping must report exact = false");
+
+        // Scale 0.0 is invalid per PFM specification.
+        let mut pf_zero = b"Pf\n1 1\n0.0\n".to_vec();
+        pf_zero.extend_from_slice(&0.1f32.to_le_bytes());
+        assert!(decode_netpbm_bytes(&pf_zero).is_err());
+
+        // End-to-end import() reports truthful exactness for both exact and lossy PFM files.
+        let root = scratch("pfm-import-exactness");
+        let exact_in = root.join("exact.pfm");
+        fs::write(&exact_in, &pf_neg2).expect("exact PFM writes");
+        let exact_out = root.join("exact.mov");
+        let report = import(&Options {
+            action: Action::Import,
+            source: exact_in,
+            output: exact_out,
+            ..Options::default()
+        })
+        .expect("exact PFM imports");
+        assert!(report.exact);
+        assert_eq!(report.pfm_scale, Some(-2.0));
+
+        let lossy_in = root.join("lossy.pfm");
+        fs::write(&lossy_in, &pf_quantized).expect("lossy PFM writes");
+        let lossy_out = root.join("lossy.mov");
+        let report = import(&Options {
+            action: Action::Import,
+            source: lossy_in,
+            output: lossy_out,
+            ..Options::default()
+        })
+        .expect("lossy PFM imports");
+        assert!(!report.exact, "lossy PFM import must report exact = false");
+        assert_eq!(report.pfm_scale, Some(-2.0));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
