@@ -4091,6 +4091,9 @@ mod per_app_audio {
 #[cfg(windows)]
 #[path = "../src/game_capture.rs"]
 mod game_capture;
+#[cfg(windows)]
+#[path = "../src/video_capture_device.rs"]
+mod video_capture_device;
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {

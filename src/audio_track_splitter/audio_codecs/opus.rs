@@ -4004,6 +4004,83 @@ pub struct OpusStreamDecoder {
 }
 
 impl OpusStreamDecoder {
+    pub fn new(head_bytes: &[u8]) -> Result<Self, String> {
+        Self::from_head(head_bytes)
+    }
+
+    /// Decode one Opus packet into interleaved 48 kHz `f32` PCM samples
+    /// appended to `out`, trimming any remaining `pre_skip` samples.
+    pub fn decode_packet(&mut self, pkt: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        if pkt.is_empty() {
+            return Ok(());
+        }
+        let mut pos = 0usize;
+        let mut stream_outputs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.head.streams);
+        let mut pkt_frames = 0usize;
+        let mut leases = Vec::with_capacity(self.head.streams);
+
+        for s in 0..self.head.streams {
+            let self_delim = s + 1 < self.head.streams;
+            let sub = parse_opus_subpacket(pkt, &mut pos, self_delim)?;
+            let (start_b, end_b, lm) = celt_config_params(sub.config)?;
+            let stream_ch = usize::from(sub.stereo) + 1;
+            let out_ch = self.decoders[s].channels;
+            let frame_est = (120u64 << lm)
+                .checked_mul(sub.frames.len() as u64)
+                .and_then(|v| v.checked_mul(out_ch as u64))
+                .and_then(|v| v.checked_mul(std::mem::size_of::<f32>() as u64))
+                .ok_or("Opus frame buffer byte count overflow")?;
+            let _pkt_lease = crate::memory_budget::BudgetLease::reserve(
+                "mkv-audio-opus-frame",
+                frame_est,
+                false,
+            )?;
+            leases.push(_pkt_lease);
+            let mut stream_pcm = Vec::new();
+            for frame_bytes in sub.frames {
+                let decoded =
+                    self.decoders[s].decode_frame(frame_bytes, start_b, end_b, stream_ch, lm)?;
+                stream_pcm.extend_from_slice(&decoded);
+            }
+            let frames = stream_pcm.len() / out_ch;
+            if s == 0 {
+                pkt_frames = frames;
+            }
+            stream_outputs.push((out_ch, stream_pcm));
+        }
+
+        let start_len = out.len();
+        out.resize(start_len + pkt_frames * self.head.channels, 0.0);
+        for f in 0..pkt_frames {
+            for out_c in 0..self.head.channels {
+                let mapped = usize::from(self.head.mapping[out_c]);
+                let sample = if mapped == 255 {
+                    0.0
+                } else if mapped < self.head.coupled * 2 {
+                    let s = mapped / 2;
+                    let lc = mapped % 2;
+                    let (sc, ref buf) = stream_outputs[s];
+                    buf.get(f * sc + lc).copied().unwrap_or(0.0)
+                } else {
+                    let s = self.head.coupled + (mapped - self.head.coupled * 2);
+                    if s < stream_outputs.len() {
+                        let (sc, ref buf) = stream_outputs[s];
+                        buf.get(f * sc).copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    }
+                };
+                out[start_len + f * self.head.channels + out_c] =
+                    (f64::from(sample) * self.head.output_gain) as f32;
+            }
+        }
+
+        let skip = self.remaining_pre_skip.min(pkt_frames as u64);
+        out.drain(start_len..start_len + skip as usize * self.head.channels);
+        self.remaining_pre_skip -= skip;
+        Ok(())
+    }
+
     pub fn from_head(head_bytes: &[u8]) -> Result<Self, String> {
         let head = parse_opus_head(head_bytes)?;
         let state_bytes = (head.streams as u64)

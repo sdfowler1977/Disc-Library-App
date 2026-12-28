@@ -1500,6 +1500,66 @@ mod platform {
         reader
     }
 
+    /// List the video capture devices the platform exposes.
+    pub fn list_video_capture_devices() -> Vec<super::CaptureDeviceInfo> {
+        let mut found = Vec::new();
+        enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID, |device, _| {
+            found.push(super::CaptureDeviceInfo {
+                index: device.index,
+                name: device.name.clone(),
+                path: String::new(),
+                driver: String::new(),
+                card: String::new(),
+                bus: String::new(),
+            });
+        });
+        found
+    }
+
+    /// Open one video capture device and keep its media source beside the
+    /// reader, so the camera controls the source exposes stay reachable.
+    pub fn open_capture_source(device: &super::CameraInfo) -> Result<(P, crate::media_mf::C), String> {
+        use crate::media_mf::{g, C, G};
+        const MEDIA_SOURCE: G = g(0x279a808d_aec7_40c8_9c6b_a6b492c78a66);
+        let subtype = match device.kind {
+            super::DeviceKind::Camera => VIDCAP_GUID,
+            super::DeviceKind::Microphone => AUDCAP_GUID,
+        };
+        let mut opened: Result<(P, C), String> =
+            Err(format!("{} is no longer connected", device.name));
+        enumerate_mf(device.kind, subtype, |candidate, activate| {
+            if candidate != device {
+                return;
+            }
+            let mut source: P = std::ptr::null_mut();
+            // SAFETY: IMFActivate::ActivateObject follows IMFAttributes at
+            // slot 33. The enumerator owns activate until this callback exits.
+            let hr = vcall!(activate, 33, *const G => &MEDIA_SOURCE, *mut P => &mut source);
+            if hr < 0 || source.is_null() {
+                opened = Err(format!("Cannot open {} ({hr:#x})", device.name));
+                return;
+            }
+            // SAFETY: ActivateObject returned an owned IMFMediaSource. The
+            // reader takes its own reference and this one is released below.
+            let reader = unsafe { C::from_device(source) };
+            match reader {
+                Ok(reader) => {
+                    // SAFETY: the source is live and AddRef returns one owned
+                    // reference the caller releases.
+                    vcall!(source, 1);
+                    opened = Ok((source, reader));
+                }
+                Err(error) => {
+                    // SAFETY: the source is live and Shutdown releases it.
+                    vcall!(source, 12);
+                    opened = Err(error);
+                }
+            }
+            vcall!(source, 2);
+        });
+        opened
+    }
+
     // The in-house window observer. A window event hook is installed out of
     // context, so the observer never enters the target process and never has
     // to share an address space with the game.
@@ -3017,6 +3077,1504 @@ pub fn active_window_info() -> Option<(String, String)> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
+    }
+}
+
+/// A video capture device the engine can open: a UVC webcam, an HDMI or USB
+/// capture card, or a composite or S-video grabber.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CaptureDeviceInfo {
+    pub index: u32,
+    pub name: String,
+    pub path: String,
+    pub driver: String,
+    pub card: String,
+    pub bus: String,
+}
+
+/// One frame rate a device reports for a frame size. A discrete rate carries
+/// its numerator and denominator; a stepwise device reports a range instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFrameRate {
+    pub numerator: u32,
+    pub denominator: u32,
+    pub stepwise: bool,
+    pub minimum: (u32, u32),
+    pub maximum: (u32, u32),
+    pub step: (u32, u32),
+}
+
+impl DeviceFrameRate {
+    /// The rate in whole frames per second, or zero when the device reports a
+    /// rate below one frame per second or a range instead of one rate.
+    pub fn frames_per_second(&self) -> u32 {
+        if self.denominator == 0 {
+            return 0;
+        }
+        self.numerator / self.denominator.max(1)
+    }
+}
+
+/// The pixel formats the operating system capture interfaces name, carried as
+/// four-character codes.
+pub mod fourcc {
+    pub const YUYV: u32 = 0x5659_5559;
+    pub const UYVY: u32 = 0x5956_5955;
+    pub const NV12: u32 = 0x3231_564E;
+    pub const NV21: u32 = 0x3132_564E;
+    pub const NV16: u32 = 0x3631_564E;
+    pub const NV61: u32 = 0x3136_564E;
+    pub const YU12: u32 = 0x3231_5559;
+    pub const YV12: u32 = 0x3231_5659;
+    pub const RGB24: u32 = 0x3342_4752;
+    pub const BGR24: u32 = 0x3352_4742;
+    pub const RGB32: u32 = 0x3442_4752;
+    pub const BGR32: u32 = 0x3452_4742;
+    pub const MJPEG: u32 = 0x4750_4A4D;
+}
+
+/// One frame size a device reports for a pixel format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFrameSize {
+    pub width: u32,
+    pub height: u32,
+    pub stepwise: bool,
+    pub minimum_width: u32,
+    pub maximum_width: u32,
+    pub step_width: u32,
+    pub minimum_height: u32,
+    pub maximum_height: u32,
+    pub step_height: u32,
+    pub rates: Vec<DeviceFrameRate>,
+}
+
+/// One pixel format a device exposes, with every frame size and rate it
+/// supports for that format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFormat {
+    pub index: u32,
+    pub fourcc: u32,
+    pub name: String,
+    pub sizes: Vec<DeviceFrameSize>,
+}
+
+/// One physical or logical input a device routes to the capture stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInput {
+    pub index: u32,
+    pub name: String,
+    pub kind: u32,
+    pub status: u32,
+}
+
+/// One named entry of a menu control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceControlMenuEntry {
+    pub index: u32,
+    pub name: String,
+    pub value: i64,
+}
+
+/// One camera control a device exposes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceControl {
+    pub id: u32,
+    pub name: String,
+    pub kind: u32,
+    pub minimum: i64,
+    pub maximum: i64,
+    pub step: i64,
+    pub default: i64,
+    pub value: i64,
+    pub flags: u32,
+    pub menu: Vec<DeviceControlMenuEntry>,
+}
+
+/// Everything a device reports about itself: its pixel formats with the frame
+/// sizes and rates each supports, its inputs and its camera controls.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCapabilities {
+    pub formats: Vec<DeviceFormat>,
+    pub inputs: Vec<DeviceInput>,
+    pub controls: Vec<DeviceControl>,
+}
+
+/// The picture settings one capture session asks the device for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureRequest {
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub rate_numerator: u32,
+    pub rate_denominator: u32,
+    pub input: Option<u32>,
+}
+
+/// One captured picture in the pixel format the device delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub fourcc: u32,
+    pub pts_ms: u64,
+    pub data: Vec<u8>,
+}
+
+/// List every video capture device the operating system exposes.
+pub fn list_capture_devices() -> Vec<CaptureDeviceInfo> {
+    capture_runtime::list_devices()
+}
+
+/// Read one device's pixel formats, inputs and camera controls.
+pub fn device_capabilities(info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+    capture_runtime::capabilities(info)
+}
+
+/// A live capture session on one device.
+pub struct CaptureSession {
+    runtime: capture_runtime::Session,
+}
+
+impl CaptureSession {
+    /// Open the device and start delivering pictures in the requested format.
+    pub fn open(info: &CaptureDeviceInfo, request: &CaptureRequest) -> R<Self> {
+        Ok(Self {
+            runtime: capture_runtime::Session::open(info, request)?,
+        })
+    }
+
+    /// The next picture the device delivered, or `None` when none arrived.
+    pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+        self.runtime.read_frame()
+    }
+
+    /// Write one camera control on the running device.
+    pub fn set_control(&mut self, id: u32, value: i64) -> R<()> {
+        self.runtime.set_control(id, value)
+    }
+
+    /// Read one camera control back from the running device.
+    pub fn control_value(&self, id: u32) -> R<i64> {
+        self.runtime.control_value(id)
+    }
+
+    /// The frame interval the device negotiated, in milliseconds.
+    pub fn frame_interval_ms(&self) -> u64 {
+        self.runtime.frame_interval_ms()
+    }
+
+    /// Stop the stream and release the device.
+    pub fn stop(&mut self) {
+        self.runtime.stop();
+    }
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        self.runtime.stop();
+    }
+}
+
+// SAFETY: a session owns its device descriptor, its mmap mappings and its
+// buffers outright and no second owner shares them, so handing a session to
+// another thread hands the whole capture with it. The capture worker in the
+// product crate records on its own thread and stops it through a flag.
+unsafe impl Send for CaptureSession {}
+
+/// The video capture device runtime for platforms without one.
+#[cfg(not(any(windows, target_os = "linux")))]
+mod capture_runtime {
+    use super::{
+        CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, R,
+    };
+
+    pub fn list_devices() -> Vec<CaptureDeviceInfo> {
+        Vec::new()
+    }
+
+    pub fn capabilities(_info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+        Err("Video capture devices are not exposed on this platform".into())
+    }
+
+    pub struct Session;
+
+    impl Session {
+        pub fn open(_info: &CaptureDeviceInfo, _request: &CaptureRequest) -> R<Self> {
+            Err("Video capture devices are not exposed on this platform".into())
+        }
+        pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+            Ok(None)
+        }
+        pub fn set_control(&mut self, _id: u32, _value: i64) -> R<()> {
+            Err("Video capture devices are not exposed on this platform".into())
+        }
+        pub fn control_value(&self, _id: u32) -> R<i64> {
+            Err("Video capture devices are not exposed on this platform".into())
+        }
+        pub fn frame_interval_ms(&self) -> u64 {
+            0
+        }
+        pub fn stop(&mut self) {}
+    }
+}
+
+/// The Linux video capture device runtime, built on the kernel's V4L2
+/// interface. Every unsafe block stays in this module.
+#[cfg(target_os = "linux")]
+mod capture_runtime {
+    #![allow(non_snake_case)]
+    use super::{
+        CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, DeviceControl,
+        DeviceControlMenuEntry, DeviceFormat, DeviceFrameRate, DeviceFrameSize, DeviceInput, R,
+    };
+    use std::collections::VecDeque;
+    use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
+    use std::ptr;
+    use std::time::Instant;
+
+    const O_RDWR: c_int = 0o2;
+    const O_NONBLOCK: c_int = 0o4000;
+    const PROT_READ: c_int = 0o1;
+    const PROT_WRITE: c_int = 0o2;
+    const MAP_SHARED: c_int = 0o01;
+    const POLLIN: i16 = 0x001;
+
+    const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+    const V4L2_MEMORY_MMAP: u32 = 1;
+    const V4L2_FIELD_NONE: u32 = 1;
+    const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+    const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
+    // linux/videodev2.h numbers both the frame-size and frame-interval type
+    // enums DISCRETE = 1, CONTINUOUS = 2, STEPWISE = 3.
+    const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
+    const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
+    const V4L2_FRMSIZE_TYPE_STEPWISE: u32 = 3;
+    const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
+    const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
+    const V4L2_FRMIVAL_TYPE_STEPWISE: u32 = 3;
+    const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
+    const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
+    const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
+    const V4L2_CTRL_TYPE_MENU: u32 = 3;
+    const V4L2_CTRL_TYPE_INTEGER64: u32 = 5;
+    const V4L2_CAP_TIMEPERFRAME: u32 = 0x0000_1000;
+    const V4L2_MODE_HIGHQUALITY: u32 = 0x0000_0001;
+
+    const VIDIOC_QUERYCAP: c_ulong = 0x8068_5600;
+    const VIDIOC_ENUM_FMT: c_ulong = 0xC040_5602;
+    const VIDIOC_S_FMT: c_ulong = 0xC0D0_5605;
+    const VIDIOC_REQBUFS: c_ulong = 0xC014_5608;
+    const VIDIOC_QUERYBUF: c_ulong = 0xC058_5609;
+    const VIDIOC_S_PARM: c_ulong = 0xC0CC_5616;
+    const VIDIOC_S_CTRL: c_ulong = 0xC008_561C;
+    const VIDIOC_G_CTRL: c_ulong = 0xC008_561B;
+    const VIDIOC_QBUF: c_ulong = 0xC058_560F;
+    const VIDIOC_DQBUF: c_ulong = 0xC058_5611;
+    const VIDIOC_STREAMON: c_ulong = 0x4004_5612;
+    const VIDIOC_STREAMOFF: c_ulong = 0x4004_5613;
+    const VIDIOC_S_INPUT: c_ulong = 0xC004_5627;
+    const VIDIOC_QUERYCTRL: c_ulong = 0xC044_5624;
+    const VIDIOC_QUERYMENU: c_ulong = 0xC02C_5625;
+    const VIDIOC_ENUMINPUT: c_ulong = 0xC050_561A;
+    const VIDIOC_ENUM_FRAMESIZES: c_ulong = 0xC02C_564A;
+    const VIDIOC_ENUM_FRAMEINTERVALS: c_ulong = 0xC034_564B;
+
+    const BUFFER_COUNT: u32 = 4;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Capability {
+        driver: [u8; 16],
+        card: [u8; 32],
+        bus_info: [u8; 32],
+        version: u32,
+        capabilities: u32,
+        device_caps: u32,
+        reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FrameSize {
+        index: u32,
+        pixel_format: u32,
+        kind: u32,
+        values: [u32; 6],
+        reserved: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FrameInterval {
+        index: u32,
+        pixel_format: u32,
+        width: u32,
+        height: u32,
+        kind: u32,
+        values: [u32; 6],
+        reserved: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Input {
+        index: u32,
+        name: [u8; 32],
+        kind: u32,
+        audioset: u32,
+        tuner: u32,
+        standard: u64,
+        status: u32,
+        capabilities: u32,
+        reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct QueryControl {
+        id: u32,
+        kind: u32,
+        name: [u8; 32],
+        minimum: i32,
+        maximum: i32,
+        step: i32,
+        default_value: i32,
+        flags: u32,
+        reserved: [u32; 2],
+    }
+
+    #[repr(C, packed)]
+    #[derive(Default, Clone, Copy)]
+    struct QueryMenu {
+        id: u32,
+        index: u32,
+        payload: [u8; 32],
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Control {
+        id: u32,
+        value: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct PixelFormat {
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        field: u32,
+        bytes_per_line: u32,
+        size_image: u32,
+        color_space: u32,
+        priv_: u32,
+        flags: u32,
+        ycbcr_enc: u32,
+        quantization: u32,
+        xfer_func: u32,
+    }
+
+    #[repr(C)]
+    struct Format {
+        kind: u32,
+        pad: [u8; 4],
+        pix: PixelFormat,
+        rest: [u8; 152],
+    }
+
+    impl Default for Format {
+        fn default() -> Self {
+            Self {
+                kind: 0,
+                pad: [0; 4],
+                pix: PixelFormat::default(),
+                rest: [0; 152],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CaptureParameter {
+        capability: u32,
+        capture_mode: u32,
+        time_per_frame_numerator: u32,
+        time_per_frame_denominator: u32,
+        extended_mode: u32,
+        read_buffers: u32,
+        reserved: [u32; 4],
+    }
+
+    #[repr(C)]
+    struct StreamParameter {
+        kind: u32,
+        capture: CaptureParameter,
+        rest: [u8; 160],
+    }
+
+    impl Default for StreamParameter {
+        fn default() -> Self {
+            Self {
+                kind: 0,
+                capture: CaptureParameter::default(),
+                rest: [0; 160],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct RequestBuffers {
+        count: u32,
+        kind: u32,
+        memory: u32,
+        capabilities: u32,
+        flags: u8,
+        reserved: [u8; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeCode {
+        kind: u32,
+        flags: u32,
+        frames: u8,
+        seconds: u8,
+        minutes: u8,
+        hours: u8,
+        user_bits: [u8; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Buffer {
+        index: u32,
+        kind: u32,
+        bytes_used: u32,
+        flags: u32,
+        field: u32,
+        timestamp_seconds: i64,
+        timestamp_microseconds: i64,
+        time_code: TimeCode,
+        sequence: u32,
+        memory: u32,
+        offset: u64,
+        length: u32,
+        reserved_2: u32,
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PollSet {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    #[link(name = "c")]
+    extern "C" {
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn poll(set: *mut PollSet, count: usize, timeout: c_int) -> c_int;
+    }
+
+    fn errno_text(what: &str) -> String {
+        format!("{what}: {}", std::io::Error::last_os_error())
+    }
+
+    fn text(bytes: &[u8]) -> String {
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+    }
+
+    fn path_of(info: &CaptureDeviceInfo) -> R<CString> {
+        if info.path.is_empty() {
+            return Err(format!("{} has no device node", info.name));
+        }
+        CString::new(info.path.clone()).map_err(|_| "The device path holds a NUL byte".to_owned())
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FormatDescriptor {
+        index: u32,
+        kind: u32,
+        flags: u32,
+        description: [u8; 32],
+        pixel_format: u32,
+        media_bus_code: u32,
+        reserved: [u32; 3],
+    }
+
+    fn query_capability(fd: c_int) -> R<Capability> {
+        let mut capability = Capability::default();
+        // SAFETY: the file descriptor is open and `capability` outlives the call.
+        let code = unsafe { ioctl(fd, VIDIOC_QUERYCAP, &mut capability as *mut Capability) };
+        if code < 0 {
+            return Err(errno_text("The device does not answer a capability query"));
+        }
+        Ok(capability)
+    }
+
+    fn captures_video(capability: &Capability) -> bool {
+        let caps = if capability.device_caps != 0 {
+            capability.device_caps
+        } else {
+            capability.capabilities
+        };
+        caps & V4L2_CAP_VIDEO_CAPTURE != 0 && caps & V4L2_CAP_STREAMING != 0
+    }
+
+    pub fn list_devices() -> Vec<CaptureDeviceInfo> {
+        let mut found = Vec::new();
+        let directory = match std::fs::read_dir("/dev") {
+            Ok(directory) => directory,
+            Err(_) => return found,
+        };
+        let mut nodes: Vec<(String, std::path::PathBuf)> = Vec::new();
+        use std::os::unix::fs::FileTypeExt;
+        for entry in directory.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("video") {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            // Only a character device node carries a V4L2 interface.
+            if !metadata.file_type().is_char_device() {
+                continue;
+            }
+            nodes.push((name, path));
+        }
+        nodes.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in nodes {
+            let Ok(path_text) = CString::new(path.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: the path is NUL terminated and the descriptor is closed below.
+            let fd = unsafe { open(path_text.as_ptr(), O_RDWR | O_NONBLOCK) };
+            if fd < 0 {
+                continue;
+            }
+            let capability = query_capability(fd);
+            // SAFETY: the descriptor came from `open` above.
+            unsafe { close(fd) };
+            let Ok(capability) = capability else { continue };
+            if !captures_video(&capability) {
+                continue;
+            }
+            let card = text(&capability.card);
+            found.push(CaptureDeviceInfo {
+                index: found.len() as u32,
+                name: if card.is_empty() {
+                    name
+                } else {
+                    card.clone()
+                },
+                path: path.to_string_lossy().into_owned(),
+                driver: text(&capability.driver),
+                card,
+                bus: text(&capability.bus_info),
+            });
+        }
+        found
+    }
+
+    fn enumerate_formats(fd: c_int) -> R<Vec<DeviceFormat>> {
+        let mut formats = Vec::new();
+        for index in 0u32.. {
+            let mut descriptor = FormatDescriptor::default();
+            descriptor.index = index;
+            descriptor.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            // SAFETY: the descriptor is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_ENUM_FMT, &mut descriptor as *mut FormatDescriptor) };
+            if code < 0 {
+                break;
+            }
+            let sizes = enumerate_sizes(fd, descriptor.pixel_format)?;
+            formats.push(DeviceFormat {
+                index,
+                fourcc: descriptor.pixel_format,
+                name: text(&descriptor.description),
+                sizes,
+            });
+        }
+        Ok(formats)
+    }
+
+    fn enumerate_sizes(fd: c_int, pixel_format: u32) -> R<Vec<DeviceFrameSize>> {
+        let mut sizes = Vec::new();
+        for index in 0u32.. {
+            let mut size = FrameSize::default();
+            size.index = index;
+            size.pixel_format = pixel_format;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &mut size as *mut FrameSize) };
+            if code < 0 {
+                break;
+            }
+            match size.kind {
+                V4L2_FRMSIZE_TYPE_DISCRETE => {
+                    let width = size.values[0];
+                    let height = size.values[1];
+                    let rates = enumerate_intervals(fd, pixel_format, width, height)?;
+                    sizes.push(DeviceFrameSize {
+                        width,
+                        height,
+                        stepwise: false,
+                        minimum_width: width,
+                        maximum_width: width,
+                        step_width: 0,
+                        minimum_height: height,
+                        maximum_height: height,
+                        step_height: 0,
+                        rates,
+                    });
+                }
+                // A continuous device answers with the one range that covers
+                // every size it accepts, so there is no discrete size to list.
+                V4L2_FRMSIZE_TYPE_CONTINUOUS => {}
+                V4L2_FRMSIZE_TYPE_STEPWISE => {
+                    let (minimum_width, maximum_width, step_width) =
+                        (size.values[0], size.values[1], size.values[2]);
+                    let (minimum_height, maximum_height, step_height) =
+                        (size.values[3], size.values[4], size.values[5]);
+                    let rates = enumerate_intervals(
+                        fd,
+                        pixel_format,
+                        maximum_width.max(minimum_width),
+                        maximum_height.max(minimum_height),
+                    )?;
+                    sizes.push(DeviceFrameSize {
+                        width: minimum_width,
+                        height: minimum_height,
+                        stepwise: true,
+                        minimum_width,
+                        maximum_width,
+                        step_width,
+                        minimum_height,
+                        maximum_height,
+                        step_height,
+                        rates,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(sizes)
+    }
+
+    fn enumerate_intervals(
+        fd: c_int,
+        pixel_format: u32,
+        width: u32,
+        height: u32,
+    ) -> R<Vec<DeviceFrameRate>> {
+        let mut rates = Vec::new();
+        for index in 0u32.. {
+            let mut interval = FrameInterval::default();
+            interval.index = index;
+            interval.pixel_format = pixel_format;
+            interval.width = width;
+            interval.height = height;
+            // SAFETY: the request is initialized and outlives the call.
+            let code =
+                unsafe { ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &mut interval as *mut FrameInterval) };
+            if code < 0 {
+                break;
+            }
+            // The kernel answers with a frame interval, the seconds one
+            // picture occupies. The product carries a rate everywhere else,
+            // so each fraction is turned over here and never again below.
+            let rate = |numer: u32, denom: u32| (denom, numer);
+            match interval.kind {
+                V4L2_FRMIVAL_TYPE_DISCRETE => {
+                    let (numerator, denominator) =
+                        rate(interval.values[0], interval.values[1]);
+                    rates.push(DeviceFrameRate {
+                        numerator,
+                        denominator,
+                        stepwise: false,
+                        minimum: (numerator, denominator),
+                        maximum: (numerator, denominator),
+                        step: (0, 0),
+                    })
+                }
+                // A continuous device reports the one interval range that
+                // covers every rate it accepts, so there is no discrete rate.
+                V4L2_FRMIVAL_TYPE_CONTINUOUS => {}
+                // The longest interval in a stepwise range is its slowest
+                // rate and the shortest its fastest, so the bounds swap.
+                V4L2_FRMIVAL_TYPE_STEPWISE => {
+                    let slowest = rate(interval.values[2], interval.values[3]);
+                    let fastest = rate(interval.values[0], interval.values[1]);
+                    rates.push(DeviceFrameRate {
+                        numerator: 0,
+                        denominator: 0,
+                        stepwise: true,
+                        minimum: slowest,
+                        maximum: fastest,
+                        step: rate(interval.values[4], interval.values[5]),
+                    })
+                }
+                _ => {}
+            }
+        }
+        Ok(rates)
+    }
+
+    fn enumerate_inputs(fd: c_int) -> R<Vec<DeviceInput>> {
+        let mut inputs = Vec::new();
+        for index in 0u32.. {
+            let mut input = Input::default();
+            input.index = index;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_ENUMINPUT, &mut input as *mut Input) };
+            if code < 0 {
+                break;
+            }
+            inputs.push(DeviceInput {
+                index,
+                name: text(&input.name),
+                kind: input.kind,
+                status: input.status,
+            });
+        }
+        Ok(inputs)
+    }
+
+    fn enumerate_controls(fd: c_int) -> R<Vec<DeviceControl>> {
+        let mut controls = Vec::new();
+        let mut id = V4L2_CTRL_FLAG_NEXT_CTRL;
+        loop {
+            let mut query = QueryControl::default();
+            query.id = id;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_QUERYCTRL, &mut query as *mut QueryControl) };
+            if code < 0 {
+                // The driver has no further control to describe.
+                break;
+            }
+            let kind = match query.kind {
+                V4L2_CTRL_TYPE_INTEGER => 0,
+                V4L2_CTRL_TYPE_BOOLEAN => 1,
+                V4L2_CTRL_TYPE_MENU => 2,
+                V4L2_CTRL_TYPE_INTEGER64 => 3,
+                _ => 4,
+            };
+            let mut menu = Vec::new();
+            if kind == 2 || kind == 3 {
+                for entry in 0u32.. {
+                    let mut item = QueryMenu::default();
+                    item.id = query.id;
+                    item.index = entry;
+                    // SAFETY: the request is initialized and outlives the call.
+                    let item_code =
+                        unsafe { ioctl(fd, VIDIOC_QUERYMENU, &mut item as *mut QueryMenu) };
+                    if item_code < 0 {
+                        break;
+                    }
+                    menu.push(DeviceControlMenuEntry {
+                        index: entry,
+                        name: text(&item.payload),
+                        value: if kind == 3 {
+                            i64::from_le_bytes(item.payload[..8].try_into().unwrap_or([0; 8]))
+                        } else {
+                            i64::from(entry)
+                        },
+                    });
+                }
+            }
+            let value = {
+                let mut control = Control::default();
+                control.id = query.id;
+                // SAFETY: the request is initialized and outlives the call.
+                let value_code = unsafe { ioctl(fd, VIDIOC_G_CTRL, &mut control as *mut Control) };
+                if value_code < 0 {
+                    i64::from(query.default_value)
+                } else {
+                    i64::from(control.value)
+                }
+            };
+            controls.push(DeviceControl {
+                id: query.id,
+                name: text(&query.name),
+                kind,
+                minimum: i64::from(query.minimum),
+                maximum: i64::from(query.maximum),
+                step: i64::from(query.step),
+                default: i64::from(query.default_value),
+                value,
+                flags: query.flags,
+                menu,
+            });
+            id = query.id | V4L2_CTRL_FLAG_NEXT_CTRL;
+        }
+        Ok(controls)
+    }
+
+    pub fn capabilities(info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+        let path = path_of(info)?;
+        // SAFETY: the path is NUL terminated and the descriptor is closed below.
+        let fd = unsafe { open(path.as_ptr(), O_RDWR | O_NONBLOCK) };
+        if fd < 0 {
+            return Err(errno_text(&format!("Cannot open {}", info.path)));
+        }
+        let result = (|| {
+            let capability = query_capability(fd)?;
+            let caps = if capability.device_caps != 0 {
+                capability.device_caps
+            } else {
+                capability.capabilities
+            };
+            if caps & V4L2_CAP_VIDEO_CAPTURE == 0 {
+                return Err(format!("{} does not capture video", info.name));
+            }
+            Ok(DeviceCapabilities {
+                formats: enumerate_formats(fd)?,
+                inputs: enumerate_inputs(fd)?,
+                controls: enumerate_controls(fd)?,
+            })
+        })();
+        // SAFETY: the descriptor came from `open` above.
+        unsafe { close(fd) };
+        result
+    }
+
+    struct Mapped {
+        address: *mut c_void,
+        length: usize,
+    }
+
+    pub struct Session {
+        fd: c_int,
+        mapped: Vec<Mapped>,
+        queued: VecDeque<u32>,
+        captured: VecDeque<u32>,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixel_format: u32,
+        interval_ms: u64,
+        started: Instant,
+        stopped: bool,
+    }
+
+    impl Session {
+        pub fn open(info: &CaptureDeviceInfo, request: &CaptureRequest) -> R<Self> {
+            let path = path_of(info)?;
+            // SAFETY: the path is NUL terminated; the descriptor lives in the session.
+            let fd = unsafe { open(path.as_ptr(), O_RDWR | O_NONBLOCK) };
+            if fd < 0 {
+                return Err(errno_text(&format!("Cannot open {}", info.path)));
+            }
+            let mut session = Session {
+                fd,
+                mapped: Vec::new(),
+                queued: VecDeque::new(),
+                captured: VecDeque::new(),
+                width: request.width,
+                height: request.height,
+                stride: 0,
+                pixel_format: request.fourcc,
+                interval_ms: 33,
+                started: Instant::now(),
+                stopped: false,
+            };
+            if let Err(error) = session.configure(request) {
+                session.teardown();
+                return Err(error);
+            }
+            Ok(session)
+        }
+
+        fn configure(&mut self, request: &CaptureRequest) -> R<()> {
+            if let Some(input) = request.input {
+                let mut selection = Input::default();
+                selection.index = input;
+                // SAFETY: the request is initialized and outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_S_INPUT, &mut selection as *mut Input) };
+                if code < 0 {
+                    return Err(errno_text(&format!("Cannot select input {input}")));
+                }
+            }
+            let mut format = Format::default();
+            format.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            format.pix.width = request.width;
+            format.pix.height = request.height;
+            format.pix.pixel_format = request.fourcc;
+            format.pix.field = V4L2_FIELD_NONE;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_S_FMT, &mut format as *mut Format) };
+            if code < 0 {
+                return Err(errno_text("The device refuses the requested picture format"));
+            }
+            self.width = format.pix.width.max(1);
+            self.height = format.pix.height.max(1);
+            self.stride = if format.pix.bytes_per_line > 0 {
+                format.pix.bytes_per_line
+            } else {
+                self.width * bytes_per_pixel(request.fourcc).max(1)
+            };
+            self.pixel_format = format.pix.pixel_format;
+
+            let mut parameter = StreamParameter::default();
+            parameter.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            parameter.capture.capability = V4L2_CAP_TIMEPERFRAME;
+            parameter.capture.capture_mode = V4L2_MODE_HIGHQUALITY;
+            parameter.capture.time_per_frame_numerator = request.rate_denominator.max(1);
+            parameter.capture.time_per_frame_denominator = request.rate_numerator.max(1);
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_S_PARM, &mut parameter as *mut StreamParameter) };
+            if code >= 0 {
+                self.interval_ms = interval_milliseconds(
+                    request.rate_numerator,
+                    request.rate_denominator,
+                );
+            }
+
+            let mut buffers = RequestBuffers::default();
+            buffers.count = BUFFER_COUNT;
+            buffers.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buffers.memory = V4L2_MEMORY_MMAP;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_REQBUFS, &mut buffers as *mut RequestBuffers) };
+            if code < 0 || buffers.count == 0 {
+                return Err(errno_text("The device cannot map capture buffers"));
+            }
+            for index in 0..buffers.count {
+                let mut buffer = Buffer::default();
+                buffer.index = index;
+                buffer.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                buffer.memory = V4L2_MEMORY_MMAP;
+                // SAFETY: the request is initialized and outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_QUERYBUF, &mut buffer as *mut Buffer) };
+                if code < 0 {
+                    return Err(errno_text("The device cannot describe a capture buffer"));
+                }
+                let length = buffer.length.max(1) as usize;
+                // SAFETY: the offset and length come from the driver for this buffer.
+                let address = unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        length,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        self.fd,
+                        buffer.offset as i64,
+                    )
+                };
+                if address == ptr::null_mut() {
+                    return Err(errno_text("The capture buffer cannot be mapped"));
+                }
+                self.mapped.push(Mapped {
+                    address,
+                    length,
+                });
+                let mut queue = buffer;
+                queue.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                // SAFETY: the buffer is mapped and the request outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_QBUF, &mut queue as *mut Buffer) };
+                if code < 0 {
+                    return Err(errno_text("The device refuses a queued capture buffer"));
+                }
+                self.queued.push_back(index);
+            }
+            let mut kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            // SAFETY: the buffer type outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_STREAMON, &mut kind as *mut u32) };
+            if code < 0 {
+                return Err(errno_text("The capture stream will not start"));
+            }
+            Ok(())
+        }
+
+        fn dequeue(&mut self) -> R<Option<CaptureFrame>> {
+            let mut buffer = Buffer::default();
+            buffer.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buffer.memory = V4L2_MEMORY_MMAP;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_DQBUF, &mut buffer as *mut Buffer) };
+            if code < 0 {
+                return Ok(None);
+            }
+            let index = buffer.index as usize;
+            let Some(mapped) = self.mapped.get(index) else {
+                return Ok(None);
+            };
+            let used = if buffer.bytes_used > 0 {
+                buffer.bytes_used as usize
+            } else {
+                mapped.length
+            };
+            let used = used.min(mapped.length);
+            // SAFETY: the mapping covers `length` bytes and `used` is within it.
+            let data = unsafe {
+                std::slice::from_raw_parts(mapped.address as *const u8, used).to_vec()
+            };
+            let elapsed = self.started.elapsed().as_millis() as u64;
+            let pts_ms = if buffer.timestamp_seconds > 0 || buffer.timestamp_microseconds > 0 {
+                (buffer.timestamp_seconds.max(0) as u64) * 1000
+                    + (buffer.timestamp_microseconds.max(0) as u64) / 1000
+            } else {
+                elapsed
+            };
+            self.captured.push_back(buffer.index);
+            let frame = CaptureFrame {
+                width: self.width,
+                height: self.height,
+                stride: self.stride,
+                fourcc: self.pixel_format,
+                pts_ms,
+                data,
+            };
+            Ok(Some(frame))
+        }
+
+        fn requeue(&mut self) -> R<()> {
+            while let Some(index) = self.captured.pop_front() {
+                let slot = index as usize;
+                let mut buffer = Buffer::default();
+                buffer.index = index;
+                buffer.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                buffer.memory = V4L2_MEMORY_MMAP;
+                // SAFETY: the index names a mapped buffer and the request outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_QBUF, &mut buffer as *mut Buffer) };
+                if code < 0 {
+                    return Err(errno_text("A capture buffer cannot be returned to the device"));
+                }
+                self.queued.push_back(index);
+                let _ = slot;
+            }
+            Ok(())
+        }
+
+        pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+            if self.stopped {
+                return Ok(None);
+            }
+            if self.captured.is_empty() {
+                let mut set = PollSet::default();
+                set.fd = self.fd;
+                set.events = POLLIN;
+                // SAFETY: the poll set is initialized and outlives the call.
+                let ready = unsafe { poll(&mut set, 1, self.interval_ms.min(1000) as c_int) };
+                if ready < 0 {
+                    return Err(errno_text("The capture stream stopped answering"));
+                }
+                if ready == 0 {
+                    return Ok(None);
+                }
+            }
+            let frame = self.dequeue()?;
+            self.requeue()?;
+            Ok(frame)
+        }
+
+        pub fn set_control(&mut self, id: u32, value: i64) -> R<()> {
+            let mut control = Control::default();
+            control.id = id;
+            control.value = value as i32;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_S_CTRL, &mut control as *mut Control) };
+            if code < 0 {
+                return Err(errno_text(&format!("The device refuses control {id:#x}")));
+            }
+            Ok(())
+        }
+
+        pub fn control_value(&self, id: u32) -> R<i64> {
+            let mut control = Control::default();
+            control.id = id;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_G_CTRL, &mut control as *mut Control) };
+            if code < 0 {
+                return Err(errno_text(&format!("The device does not report control {id:#x}")));
+            }
+            Ok(i64::from(control.value))
+        }
+
+        pub fn frame_interval_ms(&self) -> u64 {
+            self.interval_ms
+        }
+
+        fn teardown(&mut self) {
+            if self.stopped {
+                return;
+            }
+            self.stopped = true;
+            let mut kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            // SAFETY: the buffer type outlives the call.
+            unsafe { ioctl(self.fd, VIDIOC_STREAMOFF, &mut kind as *mut u32) };
+            for mapped in self.mapped.drain(..) {
+                // SAFETY: the mapping came from `mmap` with this length.
+                unsafe { munmap(mapped.address, mapped.length) };
+            }
+            // SAFETY: the descriptor came from `open`.
+            unsafe { close(self.fd) };
+        }
+
+        pub fn stop(&mut self) {
+            self.teardown();
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.teardown();
+        }
+    }
+
+    fn bytes_per_pixel(fourcc: u32) -> u32 {
+        use super::fourcc as F;
+        match fourcc {
+            F::YUYV | F::UYVY | F::NV16 | F::NV61 => 2,
+            F::NV12 | F::NV21 | F::YU12 | F::YV12 => 1,
+            F::RGB24 | F::BGR24 => 3,
+            F::RGB32 | F::BGR32 | F::MJPEG => 4,
+            _ => 1,
+        }
+    }
+
+    fn interval_milliseconds(numerator: u32, denominator: u32) -> u64 {
+        let numerator = numerator.max(1) as u64;
+        let denominator = denominator.max(1) as u64;
+        ((denominator * 1000 + numerator - 1) / numerator).max(1)
+    }
+}
+
+/// The Windows video capture device runtime, built on Media Foundation. Every
+/// unsafe block stays in this module.
+#[cfg(windows)]
+mod capture_runtime {
+    #![allow(non_snake_case)]
+    use super::{
+        CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, DeviceControl,
+        DeviceControlMenuEntry, DeviceFormat, DeviceFrameRate, DeviceFrameSize, R,
+    };
+    use crate::media_mf as mf;
+    use std::ffi::c_void;
+
+    type P = *mut c_void;
+
+    macro_rules! vcall {
+        ($o:expr, $i:expr $(, $t:ty => $v:expr)* $(,)?) => {{
+            let ptr: P = $o;
+            let f: unsafe extern "system" fn(P, $($t),*) -> i32 =
+                unsafe { std::mem::transmute(*(*(ptr as *const *const P)).add($i)) };
+            unsafe { f(ptr, $($v),*) }
+        }};
+    }
+
+    /// The camera control interface a video proc amp source exposes.
+    const VIDEO_PROC_AMP: mf::G = mf::g(0xc6e13360_30ac_11d0_a18c_00a0c9118956);
+    /// The camera control interface a pan tilt zoom source exposes.
+    const CAMERA_CONTROL: mf::G = mf::g(0xc6e13370_30ac_11d0_a18c_00a0c9118956);
+
+    /// The major type every Media Foundation video format carries.
+    const MEDIA_TYPE_VIDEO: u32 = 0x7364_6976;
+
+    const PROC_AMP_BASE: u32 = 0x0000_0100;
+    const CAMERA_BASE: u32 = 0x0000_0200;
+
+    const PROC_AMP_NAMES: [&str; 10] = [
+        "Brightness",
+        "Contrast",
+        "Hue",
+        "Saturation",
+        "Sharpness",
+        "Gamma",
+        "Color Enable",
+        "White Balance",
+        "Backlight Compensation",
+        "Gain",
+    ];
+    const CAMERA_NAMES: [&str; 7] = [
+        "Pan",
+        "Tilt",
+        "Roll",
+        "Zoom",
+        "Exposure",
+        "Iris",
+        "Focus",
+    ];
+
+    fn query(source: P, iid: mf::G) -> Option<P> {
+        let mut out: P = std::ptr::null_mut();
+        // SAFETY: the source is live and slot 0 is IUnknown::QueryInterface.
+        let hr = vcall!(source, 0, *const mf::G => &iid, *mut P => &mut out);
+        if hr < 0 || out.is_null() {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn control_table(source: P, base: u32, names: &[&str]) -> Vec<DeviceControl> {
+        let mut controls = Vec::new();
+        for (property, name) in names.iter().enumerate() {
+            let mut minimum = 0i32;
+            let mut maximum = 0i32;
+            let mut step = 0i32;
+            let mut default = 0i32;
+            let mut flags = 0i32;
+            // SAFETY: the interface is live and the five out pointers are valid.
+            let hr = vcall!(
+                source,
+                3,
+                i32 => property as i32,
+                *mut i32 => &mut minimum,
+                *mut i32 => &mut maximum,
+                *mut i32 => &mut step,
+                *mut i32 => &mut default,
+                *mut i32 => &mut flags
+            );
+            if hr < 0 {
+                continue;
+            }
+            let mut value = default;
+            let mut value_flags = 0i32;
+            // SAFETY: the interface is live and both out pointers are valid.
+            let value_hr = vcall!(
+                source,
+                4,
+                i32 => property as i32,
+                *mut i32 => &mut value,
+                *mut i32 => &mut value_flags
+            );
+            if value_hr < 0 {
+                value = default;
+            }
+            controls.push(DeviceControl {
+                id: base + property as u32,
+                name: (*name).to_owned(),
+                kind: 0,
+                minimum: i64::from(minimum),
+                maximum: i64::from(maximum),
+                step: i64::from(step),
+                default: i64::from(default),
+                value: i64::from(value),
+                flags: 0,
+                menu: Vec::<DeviceControlMenuEntry>::new(),
+            });
+        }
+        controls
+    }
+
+    pub fn list_devices() -> Vec<CaptureDeviceInfo> {
+        super::platform::list_video_capture_devices()
+    }
+
+    pub fn capabilities(info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+        let device = super::CameraInfo {
+            index: info.index,
+            name: info.name.clone(),
+            kind: super::DeviceKind::Camera,
+        };
+        let (source, reader) = super::platform::open_capture_source(&device)?;
+        let mut formats: Vec<DeviceFormat> = Vec::new();
+        for index in 0u32.. {
+            let Ok(Some(kind)) = reader.native_media_type(mf::V, index) else {
+                break;
+            };
+            if kind.id(mf::MAJOR) != MEDIA_TYPE_VIDEO {
+                break;
+            }
+            let subtype = kind.id(mf::SUB);
+            let (width, height) = kind.ratio(mf::SIZE);
+            let (numerator, denominator) = kind.ratio(mf::RATE);
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let rate = DeviceFrameRate {
+                numerator,
+                denominator,
+                stepwise: false,
+                minimum: (numerator, denominator),
+                maximum: (numerator, denominator),
+                step: (0, 0),
+            };
+            let size = DeviceFrameSize {
+                width,
+                height,
+                stepwise: false,
+                minimum_width: width,
+                maximum_width: width,
+                step_width: 0,
+                minimum_height: height,
+                maximum_height: height,
+                step_height: 0,
+                rates: vec![rate],
+            };
+            match formats.iter_mut().find(|f| f.fourcc == subtype) {
+                Some(format) => format.sizes.push(size),
+                None => formats.push(DeviceFormat {
+                    index: formats.len() as u32,
+                    fourcc: subtype,
+                    name: format!("{subtype:08X}"),
+                    sizes: vec![size],
+                }),
+            }
+        }
+        // SAFETY: the source is live for the lifetime of this call.
+        let mut controls = control_table(source, PROC_AMP_BASE, &PROC_AMP_NAMES);
+        // SAFETY: the source is live for the lifetime of this call.
+        controls.extend(control_table(source, CAMERA_BASE, &CAMERA_NAMES));
+        // SAFETY: the caller added one reference to the source above.
+        vcall!(source, 2);
+        Ok(DeviceCapabilities {
+            formats,
+            inputs: Vec::new(),
+            controls,
+        })
+    }
+
+    pub struct Session {
+        reader: mf::C,
+        proc_amp: Option<P>,
+        camera: Option<P>,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        interval_ms: u64,
+        started: std::time::Instant,
+        stopped: bool,
+    }
+
+    impl Session {
+        pub fn open(info: &CaptureDeviceInfo, request: &CaptureRequest) -> R<Self> {
+            let device = super::CameraInfo {
+                index: info.index,
+                name: info.name.clone(),
+                kind: super::DeviceKind::Camera,
+            };
+            let (source, reader) = super::platform::open_capture_source(&device)?;
+            let subtype = mf::kind(request.fourcc);
+            let media = mf::C::ty(mf::VID, subtype)?;
+            media.pair(mf::SIZE, (request.width, request.height))?;
+            media.pair(
+                mf::RATE,
+                (request.rate_numerator, request.rate_denominator),
+            )?;
+            reader.select(mf::V, true)?;
+            reader.set(mf::V, &media)?;
+            let interval = {
+                let numerator = request.rate_numerator.max(1) as u64;
+                let denominator = request.rate_denominator.max(1) as u64;
+                ((denominator * 1000 + numerator - 1) / numerator).max(1)
+            };
+            // SAFETY: the source is live; a missing control interface is simply
+            // absent and reported as no such control.
+            let proc_amp = query(source, VIDEO_PROC_AMP);
+            // SAFETY: the source is live.
+            let camera = query(source, CAMERA_CONTROL);
+            // SAFETY: the caller added one reference to the source above.
+            vcall!(source, 2);
+            Ok(Self {
+                reader,
+                proc_amp,
+                camera,
+                width: request.width,
+                height: request.height,
+                fourcc: request.fourcc,
+                interval_ms: interval,
+                started: std::time::Instant::now(),
+                stopped: false,
+            })
+        }
+
+        pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+            if self.stopped {
+                return Ok(None);
+            }
+            let (sample, timestamp, _flags) = self.reader.read(mf::V)?;
+            let data = sample.pixels(|bytes| Ok(bytes.to_vec()))?;
+            let pts_ms = if timestamp > 0 {
+                (timestamp / 10_000) as u64
+            } else {
+                self.started.elapsed().as_millis() as u64
+            };
+            Ok(Some(CaptureFrame {
+                width: self.width,
+                height: self.height,
+                stride: self.width * 2,
+                fourcc: self.fourcc,
+                pts_ms,
+                data,
+            }))
+        }
+
+        pub fn set_control(&mut self, id: u32, value: i64) -> R<()> {
+            let (source, property) = if id >= CAMERA_BASE {
+                (self.camera, id - CAMERA_BASE)
+            } else {
+                (self.proc_amp, id - PROC_AMP_BASE)
+            };
+            let Some(source) = source else {
+                return Err(format!("The device exposes no control {id:#x}"));
+            };
+            // SAFETY: the control interface is live and the value fits a long.
+            let hr = vcall!(source, 5, i32 => property as i32, i32 => value as i32, i32 => 0x2);
+            if hr < 0 {
+                return Err(format!("The device refuses control {id:#x} ({hr:#x})"));
+            }
+            Ok(())
+        }
+
+        pub fn control_value(&self, id: u32) -> R<i64> {
+            let (source, property) = if id >= CAMERA_BASE {
+                (self.camera, id - CAMERA_BASE)
+            } else {
+                (self.proc_amp, id - PROC_AMP_BASE)
+            };
+            let Some(source) = source else {
+                return Err(format!("The device exposes no control {id:#x}"));
+            };
+            let mut value = 0i32;
+            let mut flags = 0i32;
+            // SAFETY: the control interface is live and both out pointers are valid.
+            let hr = vcall!(
+                source,
+                4,
+                i32 => property as i32,
+                *mut i32 => &mut value,
+                *mut i32 => &mut flags
+            );
+            if hr < 0 {
+                return Err(format!("The device does not report control {id:#x}"));
+            }
+            Ok(i64::from(value))
+        }
+
+        pub fn frame_interval_ms(&self) -> u64 {
+            self.interval_ms
+        }
+
+        pub fn stop(&mut self) {
+            self.stopped = true;
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.stopped = true;
+        }
     }
 }
 
