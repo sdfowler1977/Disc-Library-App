@@ -1962,3 +1962,155 @@ fn matroska_and_webm_timestamp_index_is_charged_against_a_tight_memory_budget() 
         );
     }
 }
+
+#[test]
+fn matroska_large_codec_id_hits_budget_boundary_over_cli_and_rpc() {
+    let scratch = Scratch::new("mkv-large-codec-id-budget");
+    let data = scratch.data();
+
+    // Real Matroska file carrying a 64 KiB valid CodecID so that reading
+    // `Tracks` (~64.1 KiB) fits inside an 80 KiB ceiling, while copying the
+    // 64 KiB CodecID beside the live Tracks buffer (~128.1 KiB peak) crosses
+    // the exact CodecID budget boundary.
+    let large_codec_id = format!("V_CUSTOM/{}", "A".repeat(64 * 1024));
+    let codec_id_len = large_codec_id.len() as u64;
+    let large_cid_mkv = scratch.path().join("large_codec_id.mkv");
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: large_codec_id,
+        codec_private: Vec::new(),
+        language: *b"und",
+        name: "large-codec-id".to_owned(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: WIDTH,
+            height: HEIGHT,
+            default_duration_ns: 40_000_000,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut writer =
+        MkvWriter::create(&large_cid_mkv, "Large CodecID E2E Fixture", &[track])
+            .expect("large codec_id mkv opens");
+    for frame in 0..4u64 {
+        writer
+            .write_block(1, frame * 40, true, &[0x11, 0x22, 0x33, 0x44])
+            .expect("mkv block writes");
+    }
+    writer.finish(None).expect("large codec_id mkv closes");
+
+    // Normal decodable MKV used to confirm scoped-failure isolation on the
+    // same server immediately after the CodecID budget refusal.
+    let small_mkv = scratch.path().join("small_ok.mkv");
+    write_vfr_mkv_source(&small_mkv, &[0, 40, 80, 120]);
+
+    let tight_ceiling = (codec_id_len + 16 * 1024).to_string();
+    let tight_envs: Vec<(&str, &str)> = vec![
+        ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard"),
+        ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &tight_ceiling),
+    ];
+    let refused_out = scratch.path().join("large_cid_refused");
+    let request = json!({
+        "source": large_cid_mkv.to_string_lossy(),
+        "output": format!("{}/%02d.tif", refused_out.display()),
+        "start_time_ms": 0,
+        "end_time_ms": 120,
+        "bits_per_sample": 8,
+    });
+
+    // 1. CLI refuses at the CodecID memory-budget boundary and leaves no output.
+    let cli_refusal = cli_fails_with_envs(
+        data,
+        &["--tiff-sequence-export", &request.to_string()],
+        &tight_envs,
+    );
+    assert!(
+        cli_refusal.contains("codec ID") || cli_refusal.contains("mkv_reader:codec_id"),
+        "CLI refusal must identify the CodecID allocation scope: {cli_refusal}"
+    );
+    assert!(
+        cli_refusal.to_ascii_lowercase().contains("memory budget")
+            || cli_refusal.contains("resident memory"),
+        "CLI refusal must be a scoped R16 memory-budget error: {cli_refusal}"
+    );
+    assert!(
+        !refused_out.exists(),
+        "refused large-CodecID export must leave no output directory"
+    );
+
+    // 2. Under a ceiling fitting Tracks + CodecID, the request clears the
+    //    memory budget check and reaches the truthful unsupported-codec error.
+    let generous_ceiling = (codec_id_len * 2 + 256 * 1024).to_string();
+    let generous_envs: Vec<(&str, &str)> = vec![
+        ("DISC_LIBRARY_MEMORY_BUDGET_MODE", "standard"),
+        ("DISC_LIBRARY_MEMORY_BUDGET_CEILING_BYTES", &generous_ceiling),
+    ];
+    let codec_err = cli_fails_with_envs(
+        data,
+        &["--tiff-sequence-export", &request.to_string()],
+        &generous_envs,
+    );
+    assert!(
+        !codec_err.to_ascii_lowercase().contains("memory budget")
+            && !codec_err.contains("resident memory"),
+        "generous ceiling must pass the CodecID budget boundary instead of refusing on memory: {codec_err}"
+    );
+
+    // 3. Served RPC returns the same scoped CodecID memory refusal and leaves
+    //    the server healthy for unrelated RPCs and a normal MKV export.
+    let server = Server::start_with_envs(data, &tight_envs);
+    let rpc_answer = server.call("tiff_sequence_export", request);
+    let rpc_result = rpc_answer
+        .get("result")
+        .expect("served call answers with result");
+    assert_eq!(
+        rpc_result["isError"],
+        json!(true),
+        "served RPC must refuse large CodecID under tight ceiling: {rpc_answer}"
+    );
+    let rpc_text = rpc_result["content"]
+        .as_array()
+        .and_then(|c| c.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        rpc_text.contains("codec ID") || rpc_text.contains("mkv_reader:codec_id"),
+        "served refusal must identify the CodecID scope: {rpc_text}"
+    );
+    assert!(
+        rpc_text.to_ascii_lowercase().contains("memory budget")
+            || rpc_text.contains("resident memory"),
+        "served refusal must be a scoped R16 memory-budget error: {rpc_text}"
+    );
+
+    let (list_status, list_body) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/list",
+        "params": {}
+    }));
+    assert_eq!(list_status, 200, "tools/list stays available after refusal");
+    assert!(list_body["result"]["tools"].is_array());
+
+    let ok_out = scratch.path().join("small_after_cid_refusal");
+    let ok_rpc = server.call(
+        "tiff_sequence_export",
+        json!({
+            "source": small_mkv.to_string_lossy(),
+            "output": format!("{}/%02d.tif", ok_out.display()),
+            "start_time_ms": 40,
+            "end_time_ms": 80,
+            "bits_per_sample": 8,
+        }),
+    );
+    assert_ne!(
+        ok_rpc["result"]["isError"],
+        json!(true),
+        "normal MKV export must succeed on the same server after CodecID refusal: {ok_rpc}"
+    );
+    let ok_pic = read_back(&ok_out.join("01.tif"));
+    assert_eq!(ok_pic.width, WIDTH);
+    assert_eq!(ok_pic.height, HEIGHT);
+}

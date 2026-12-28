@@ -3864,7 +3864,7 @@ pub struct MkvVideoStreamIndex {
 
 /// Streaming Matroska/WebM video track index paired with R16
 /// [`crate::memory_budget::BudgetLease`] reservations covering its live packet
-/// table and codec configuration bytes.
+/// table, `codec_id` string, and `codec_private` configuration bytes.
 ///
 /// `track` is declared before `_leases` so every heap buffer drops before its
 /// ledger reservation is released.
@@ -3914,6 +3914,87 @@ fn try_alloc_mkv_bytes(len: usize, max_bytes: Option<u64>, context: &str) -> Res
         .map_err(|e| format!("Cannot allocate Matroska {context} ({len} bytes): {e}"))?;
     buf.resize(len, 0);
     Ok(buf)
+}
+
+/// Strip trailing ASCII NUL bytes from a raw EBML string payload.
+///
+/// Because `0x00` never appears inside a multi-byte UTF-8 sequence or an
+/// invalid UTF-8 run, stripping trailing `0u8` bytes before lossy UTF-8
+/// decoding yields the exact same result as `String::from_utf8_lossy(raw)
+/// .trim_end_matches('\0')` without allocating a temporary `String`.
+fn trim_trailing_nul_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&0, rest)) = bytes.split_last() {
+        bytes = rest;
+    }
+    bytes
+}
+
+/// Measure the exact UTF-8 byte length that lossy decoding of `bytes` will
+/// occupy without allocating any heap memory.
+fn lossy_utf8_encoded_len(bytes: &[u8]) -> Result<usize, String> {
+    let mut len = 0usize;
+    for chunk in bytes.utf8_chunks() {
+        len = len
+            .checked_add(chunk.valid().len())
+            .ok_or("Matroska CodecID length overflows address space")?;
+        if !chunk.invalid().is_empty() {
+            len = len
+                .checked_add(char::REPLACEMENT_CHARACTER.len_utf8())
+                .ok_or("Matroska CodecID length overflows address space")?;
+        }
+    }
+    Ok(len)
+}
+
+/// Lossily decode `raw` (trimming trailing NUL bytes) into an R16-accounted
+/// UTF-8 byte buffer, charging the exact resulting capacity before copying.
+fn copy_lossy_utf8_into_accounted(
+    raw: &[u8],
+    dst: &mut crate::memory_budget::AccountedVec<u8>,
+    what: &str,
+) -> Result<(), String> {
+    let trimmed = trim_trailing_nul_bytes(raw);
+    let utf8_len = lossy_utf8_encoded_len(trimmed)?;
+    dst.clear_and_release();
+    if utf8_len == 0 {
+        return Ok(());
+    }
+    dst.try_reserve_exact(utf8_len, what)?;
+    for chunk in trimmed.utf8_chunks() {
+        dst.extend_from_slice(chunk.valid().as_bytes())?;
+        if !chunk.invalid().is_empty() {
+            dst.extend_from_slice("\u{FFFD}".as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+/// Lossily decode `raw` (trimming trailing NUL bytes) into a `String` while
+/// enforcing `max_bytes` against `already_resident_bytes + utf8_len` before
+/// allocating.
+fn copy_lossy_utf8_within_budget(
+    raw: &[u8],
+    already_resident_bytes: usize,
+    max_bytes: Option<u64>,
+    context: &str,
+) -> Result<String, String> {
+    let trimmed = trim_trailing_nul_bytes(raw);
+    let utf8_len = lossy_utf8_encoded_len(trimmed)?;
+    if utf8_len == 0 {
+        return Ok(String::new());
+    }
+    let peak = (already_resident_bytes as u64).saturating_add(utf8_len as u64);
+    check_mkv_budget(peak, max_bytes, context)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(utf8_len)
+        .map_err(|e| format!("Cannot allocate Matroska {context} ({utf8_len} bytes): {e}"))?;
+    for chunk in trimmed.utf8_chunks() {
+        out.extend_from_slice(chunk.valid().as_bytes());
+        if !chunk.invalid().is_empty() {
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+        }
+    }
+    String::from_utf8(out).map_err(|e| format!("Invalid UTF-8 in Matroska {context}: {e}"))
 }
 
 fn read_byte_at(file: &mut File, pos: u64, end: u64) -> Result<Option<u8>, String> {
@@ -4297,12 +4378,15 @@ pub fn index_mkv_video_streaming(
                         .map_err(|e| format!("Seek Matroska Tracks: {e}"))?;
                     file.read_exact(&mut body)
                         .map_err(|e| format!("Read Matroska Tracks: {e}"))?;
+                    let body_base = body.as_ptr() as usize;
+                    let mut found_cid: Option<(usize, usize)> = None;
+                    let mut found_cpriv: Option<(usize, usize)> = None;
                     walk_ebml(&body, |tid, entry| {
                         if tid == 0xAE && vid_track_num.is_none() {
                             let mut tnum = 0u64;
                             let mut ttype = 0u64;
-                            let mut cid_str = String::new();
-                            let mut cpriv = Vec::new();
+                            let mut cid_span: Option<(usize, usize)> = None;
+                            let mut cpriv_span: Option<(usize, usize)> = None;
                             let mut w = 0u32;
                             let mut h = 0u32;
                             let mut ddur = 0u64;
@@ -4310,11 +4394,13 @@ pub fn index_mkv_video_streaming(
                                 0xD7 => tnum = read_be_uint(eval),
                                 0x83 => ttype = read_be_uint(eval),
                                 0x86 => {
-                                    cid_str = String::from_utf8_lossy(eval)
-                                        .trim_end_matches('\0')
-                                        .to_owned();
+                                    let off = (eval.as_ptr() as usize).saturating_sub(body_base);
+                                    cid_span = Some((off, eval.len()));
                                 }
-                                0x63A2 => cpriv = eval.to_vec(),
+                                0x63A2 => {
+                                    let off = (eval.as_ptr() as usize).saturating_sub(body_base);
+                                    cpriv_span = Some((off, eval.len()));
+                                }
                                 0x23E3_83 => ddur = read_be_uint(eval),
                                 0xE0 => walk_ebml(eval, |vid, vval| match vid {
                                     0xB0 => w = read_be_uint(vval) as u32,
@@ -4325,14 +4411,41 @@ pub fn index_mkv_video_streaming(
                             });
                             if ttype == 1 {
                                 vid_track_num = Some(tnum);
-                                codec_id = cid_str;
-                                codec_private = cpriv;
+                                found_cid = cid_span;
+                                found_cpriv = cpriv_span;
                                 width = w;
                                 height = h;
                                 default_dur_ns = ddur;
                             }
                         }
                     });
+                    if let Some((off, clen)) = found_cid {
+                        if let Some(slice) = body.get(off..off.saturating_add(clen)) {
+                            codec_id = copy_lossy_utf8_within_budget(
+                                slice,
+                                body.len(),
+                                max_bytes,
+                                "codec ID",
+                            )?;
+                        }
+                    }
+                    if let Some((off, clen)) = found_cpriv {
+                        if let Some(slice) = body.get(off..off.saturating_add(clen)) {
+                            let peak = (body.len() as u64)
+                                .saturating_add(codec_id.len() as u64)
+                                .saturating_add(slice.len() as u64);
+                            check_mkv_budget(peak, max_bytes, "codec private")?;
+                            let mut cpriv = Vec::new();
+                            cpriv.try_reserve_exact(slice.len()).map_err(|e| {
+                                format!(
+                                    "Cannot allocate Matroska codec private ({} bytes): {e}",
+                                    slice.len()
+                                )
+                            })?;
+                            cpriv.extend_from_slice(slice);
+                            codec_private = cpriv;
+                        }
+                    }
                     pos = body_end;
                 }
                 0x1F43_B675 => {
@@ -4352,7 +4465,7 @@ pub fn index_mkv_video_streaming(
                             ts_scale_ns,
                             default_frame_dur_ms,
                             max_bytes,
-                            codec_private.len(),
+                            codec_private.len().saturating_add(codec_id.len()),
                             &mut packets,
                         )?;
                     } else if known_size {
@@ -4421,7 +4534,7 @@ pub fn index_mkv_video_streaming(
                 ts_scale_ns,
                 default_frame_dur_ms,
                 max_bytes,
-                codec_private.len(),
+                codec_private.len().saturating_add(codec_id.len()),
                 &mut deferred_packets,
             )?;
         }
@@ -4435,7 +4548,8 @@ pub fn index_mkv_video_streaming(
 
     let index_bytes = (packets.len() as u64)
         .saturating_mul(std::mem::size_of::<MkvVideoPacketIndex>() as u64)
-        .saturating_add(codec_private.len() as u64);
+        .saturating_add(codec_private.len() as u64)
+        .saturating_add(codec_id.len() as u64);
     check_mkv_budget(index_bytes, max_bytes, "packet index")?;
 
     let is_avc = codec_id == "V_MPEG4/ISO/AVC";
@@ -4630,8 +4744,8 @@ fn index_cluster_streaming_budgeted(
 /// Index any Matroska/WebM video track by streaming EBML headers directly from
 /// disk while accounting for every temporary header buffer and retaining live
 /// R16 [`crate::memory_budget::BudgetLease`] reservations for the returned
-/// packet index and codec configuration until the caller drops the returned
-/// [`BudgetedMkvVideoStreamIndex`].
+/// packet index, `codec_id` string, and `codec_private` configuration until
+/// the caller drops the returned [`BudgetedMkvVideoStreamIndex`].
 pub fn index_mkv_video_streaming_budgeted(
     path: &Path,
     yolo: bool,
@@ -4654,7 +4768,8 @@ pub fn index_mkv_video_streaming_budgeted(
 
     let mut ts_scale_ns = 1_000_000u64;
     let mut vid_track_num: Option<u64> = None;
-    let mut codec_id = String::new();
+    let mut codec_id_bytes =
+        crate::memory_budget::AccountedVec::<u8>::new("mkv_reader:codec_id", yolo);
     let mut codec_private =
         crate::memory_budget::AccountedVec::<u8>::new("mkv_reader:codec_private", yolo);
     let mut width = 0u32;
@@ -4752,12 +4867,13 @@ pub fn index_mkv_video_streaming_budgeted(
                     file.read_exact(body.as_mut_slice())
                         .map_err(|e| format!("Read Matroska Tracks: {e}"))?;
                     let body_base = body.as_slice().as_ptr() as usize;
+                    let mut found_cid: Option<(usize, usize)> = None;
                     let mut found_cpriv: Option<(usize, usize)> = None;
                     walk_ebml(body.as_slice(), |tid, entry| {
                         if tid == 0xAE && vid_track_num.is_none() {
                             let mut tnum = 0u64;
                             let mut ttype = 0u64;
-                            let mut cid_str = String::new();
+                            let mut cid_span: Option<(usize, usize)> = None;
                             let mut cpriv_span: Option<(usize, usize)> = None;
                             let mut w = 0u32;
                             let mut h = 0u32;
@@ -4766,9 +4882,8 @@ pub fn index_mkv_video_streaming_budgeted(
                                 0xD7 => tnum = read_be_uint(eval),
                                 0x83 => ttype = read_be_uint(eval),
                                 0x86 => {
-                                    cid_str = String::from_utf8_lossy(eval)
-                                        .trim_end_matches('\0')
-                                        .to_owned();
+                                    let off = (eval.as_ptr() as usize).saturating_sub(body_base);
+                                    cid_span = Some((off, eval.len()));
                                 }
                                 0x63A2 => {
                                     let off = (eval.as_ptr() as usize).saturating_sub(body_base);
@@ -4784,7 +4899,7 @@ pub fn index_mkv_video_streaming_budgeted(
                             });
                             if ttype == 1 {
                                 vid_track_num = Some(tnum);
-                                codec_id = cid_str;
+                                found_cid = cid_span;
                                 found_cpriv = cpriv_span;
                                 width = w;
                                 height = h;
@@ -4792,6 +4907,15 @@ pub fn index_mkv_video_streaming_budgeted(
                             }
                         }
                     });
+                    if let Some((off, clen)) = found_cid {
+                        if let Some(slice) = body.as_slice().get(off..off.saturating_add(clen)) {
+                            copy_lossy_utf8_into_accounted(
+                                slice,
+                                &mut codec_id_bytes,
+                                "Matroska codec ID",
+                            )?;
+                        }
+                    }
                     if let Some((off, clen)) = found_cpriv {
                         if let Some(slice) = body.as_slice().get(off..off.saturating_add(clen)) {
                             codec_private.clear_and_release();
@@ -4904,8 +5028,8 @@ pub fn index_mkv_video_streaming_budgeted(
         return Ok(None);
     }
 
-    let is_avc = codec_id == "V_MPEG4/ISO/AVC";
-    let is_hevc = codec_id == "V_MPEGH/ISO/HEVC";
+    let is_avc = codec_id_bytes.as_slice() == b"V_MPEG4/ISO/AVC";
+    let is_hevc = codec_id_bytes.as_slice() == b"V_MPEGH/ISO/HEVC";
     let nal_len_size = if is_avc && codec_private.len() >= 5 && codec_private[0] == 1 {
         let nls = usize::from((codec_private[4] & 0x03) + 1);
         codec_private[4] |= 0x03;
@@ -4924,12 +5048,18 @@ pub fn index_mkv_video_streaming_budgeted(
 
     let (packets_vec, packets_lease) = packets.into_parts();
     let (codec_private_vec, codec_private_lease) = codec_private.into_parts();
+    let (codec_id_vec, codec_id_lease) = codec_id_bytes.into_parts();
+    let codec_id = String::from_utf8(codec_id_vec)
+        .map_err(|e| format!("Invalid UTF-8 in Matroska CodecID: {e}"))?;
     let mut leases = Vec::new();
     if packets_lease.reserved_bytes() > 0 {
         leases.push(packets_lease);
     }
     if codec_private_lease.reserved_bytes() > 0 {
         leases.push(codec_private_lease);
+    }
+    if codec_id_lease.reserved_bytes() > 0 {
+        leases.push(codec_id_lease);
     }
 
     Ok(Some(BudgetedMkvVideoStreamIndex {
@@ -5377,6 +5507,281 @@ mod playback_tests {
             .expect("extract track")
             .expect("video track");
         assert_eq!(extracted.fps, (500, 1), "buffered timestamp-derived 500 fps");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mkv_tracks_body_len(path: &Path) -> u64 {
+        let mut file = File::open(path).expect("open mkv for Tracks size");
+        let file_len = file.metadata().expect("stat mkv").len();
+        let mut top_pos = 0u64;
+        while top_pos < file_len {
+            top_pos = skip_zero_padding_file(&mut file, top_pos, file_len).unwrap();
+            let Some((top_id, after_id)) = read_vint_id_file(&mut file, top_pos, file_len).unwrap()
+            else {
+                break;
+            };
+            let Some((top_size, seg_start)) =
+                read_vint_size_file(&mut file, after_id, file_len).unwrap()
+            else {
+                break;
+            };
+            let seg_limit = top_size
+                .map(|sz| seg_start.saturating_add(sz).min(file_len))
+                .unwrap_or(file_len);
+            if top_id != 0x1853_8067 {
+                top_pos = seg_limit;
+                continue;
+            }
+            let mut pos = seg_start;
+            while pos < seg_limit {
+                pos = skip_zero_padding_file(&mut file, pos, seg_limit).unwrap();
+                let Some((cid, c_after_id)) =
+                    read_vint_id_file(&mut file, pos, seg_limit).unwrap()
+                else {
+                    break;
+                };
+                let Some((c_size, body_start)) =
+                    read_vint_size_file(&mut file, c_after_id, seg_limit).unwrap()
+                else {
+                    break;
+                };
+                let body_end = c_size
+                    .map(|sz| body_start.saturating_add(sz).min(seg_limit))
+                    .unwrap_or(seg_limit);
+                if cid == 0x1654_AE6B {
+                    return body_end - body_start;
+                }
+                pos = body_end;
+            }
+            top_pos = seg_limit;
+        }
+        panic!("Matroska file {} missing Tracks element", path.display());
+    }
+
+    fn mkv_ledger_entries(prefix: &str) -> Vec<(String, u64)> {
+        let ledger = crate::memory_budget::shared_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ledger
+            .resident_modules()
+            .into_iter()
+            .filter(|m| m.name.starts_with(prefix))
+            .map(|m| (m.name, m.system_bytes))
+            .collect()
+    }
+
+    #[test]
+    fn budgeted_mkv_indexer_accounts_large_codec_id_during_parse_and_while_resident() {
+        use crate::memory_budget::{
+            enter_local_config, shared_status, BudgetConfig, BudgetLease, Ceiling, ResourceMode,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "disc-lib-mkv-large-codec-id-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // 64 KiB valid CodecID so CodecID dominates the tiny 4-packet index.
+        let large_codec_id = format!("V_CUSTOM/{}", "A".repeat(64 * 1024));
+        let codec_id_len = large_codec_id.len() as u64;
+
+        for (label, webm) in [("mkv", false), ("webm", true)] {
+            let path = dir.join(format!("large_codec_id.{label}"));
+            let track = MkvTrackSpec {
+                track_number: 1,
+                codec_id: large_codec_id.clone(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: "LargeCodecID".to_owned(),
+                default_track: true,
+                kind: MkvTrackKind::Video {
+                    width: 16,
+                    height: 16,
+                    default_duration_ns: 40_000_000,
+                    colour: Colour::default(),
+                    bits_per_channel: 8,
+                },
+            };
+            let mut writer = if webm {
+                MkvWriter::create_webm(&path, "Large CodecID WebM", &[track]).expect("create webm")
+            } else {
+                MkvWriter::create(&path, "Large CodecID MKV", &[track]).expect("create mkv")
+            };
+            for i in 0..4u64 {
+                writer
+                    .write_block(1, i * 40, true, &[0x11, 0x22, 0x33, 0x44])
+                    .expect("write video block");
+            }
+            writer.finish(Some(160)).expect("finish container");
+
+            let tracks_len = mkv_tracks_body_len(&path);
+            assert!(
+                tracks_len > codec_id_len,
+                "{label}: Tracks element ({tracks_len}) must contain the CodecID ({codec_id_len})"
+            );
+
+            // 1. Parse-time boundary: ceiling fits `mkv_reader:tracks` alone,
+            //    but cannot fit `tracks + codec_id` while CodecID is copied
+            //    beside the live Tracks buffer. Must refuse specifically at
+            //    `mkv_reader:codec_id` and leave the ledger clean.
+            let baseline = shared_status().resident_system;
+            {
+                let _tight = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len / 2),
+                    reserve: None,
+                });
+                let err = index_mkv_video_streaming_budgeted(&path, false)
+                    .expect_err("ceiling fitting Tracks but not Tracks + CodecID must refuse");
+                assert!(
+                    err.contains("mkv_reader:codec_id"),
+                    "{label}: refusal must name mkv_reader:codec_id: {err}"
+                );
+                assert!(
+                    err.contains("resident memory"),
+                    "{label}: refusal must be a scoped R16 memory-budget error: {err}"
+                );
+                assert!(
+                    mkv_ledger_entries("mkv_reader:").is_empty(),
+                    "{label}: refused parse must leave no mkv_reader reservations"
+                );
+            }
+
+            // 2. Non-lease streaming indexer enforces the same Tracks + CodecID
+            //    peak boundary too.
+            {
+                let err = index_mkv_video_streaming(&path, Some(tracks_len + codec_id_len / 2))
+                    .expect_err("streaming indexer must refuse Tracks + CodecID above max_bytes");
+                assert!(
+                    err.contains("codec ID"),
+                    "{label}: streaming refusal must name codec ID: {err}"
+                );
+                assert!(
+                    err.contains("memory budget"),
+                    "{label}: streaming refusal must name memory budget: {err}"
+                );
+            }
+
+            // 3. Sufficient Standard ceiling succeeds, releases `mkv_reader:tracks`,
+            //    and keeps `mkv_reader:codec_id` pinned in the ledger until the
+            //    returned `BudgetedMkvVideoStreamIndex` drops.
+            let baseline = shared_status().resident_system;
+            {
+                let _fit = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len + 16_384),
+                    reserve: None,
+                });
+                let held = index_mkv_video_streaming_budgeted(&path, false)
+                    .expect("ceiling fitting Tracks + CodecID + packets must succeed")
+                    .expect("video track present");
+                assert_eq!(held.track().codec_id, large_codec_id);
+                assert_eq!(held.track().packets.len(), 4);
+
+                assert!(
+                    mkv_ledger_entries("mkv_reader:tracks").is_empty(),
+                    "{label}: temporary Tracks buffer must drop before return"
+                );
+                let cid_entries = mkv_ledger_entries("mkv_reader:codec_id");
+                assert_eq!(
+                    cid_entries.len(),
+                    1,
+                    "{label}: returned index must retain a live mkv_reader:codec_id lease: {cid_entries:?}"
+                );
+                let cid_reserved = cid_entries[0].1;
+                assert_eq!(
+                    cid_reserved,
+                    held.track().codec_id.capacity() as u64,
+                    "{label}: codec_id lease must match live String capacity"
+                );
+                assert!(
+                    held.reserved_bytes() >= cid_reserved,
+                    "{label}: reserved_bytes() must include retained codec_id lease"
+                );
+                let total_mkv_ledger: u64 = mkv_ledger_entries("mkv_reader:")
+                    .into_iter()
+                    .map(|(_, b)| b)
+                    .sum();
+                assert_eq!(
+                    total_mkv_ledger,
+                    held.reserved_bytes(),
+                    "{label}: ledger mkv_reader total must match held.reserved_bytes()"
+                );
+
+                // Concurrent allocation cannot double-spend the live codec_id bytes.
+                let live_total = shared_status().resident_system;
+                let _tight_live = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(live_total + codec_id_len / 2),
+                    reserve: None,
+                });
+                assert!(
+                    BudgetLease::reserve("test:codec_id_concurrent", codec_id_len, false).is_err(),
+                    "{label}: concurrent reservation must be blocked while codec_id is live"
+                );
+
+                drop(held);
+                assert!(
+                    mkv_ledger_entries("mkv_reader:").is_empty(),
+                    "{label}: dropping index must release codec_id and packet leases"
+                );
+                let recovered =
+                    BudgetLease::reserve("test:codec_id_concurrent", codec_id_len, false)
+                        .expect("headroom must recover immediately once index drops");
+                drop(recovered);
+            }
+
+            // 4. Performance mode honors the same CodecID boundary; YOLO lifts it.
+            let baseline = shared_status().resident_system;
+            {
+                let _perf = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Performance,
+                    ceiling: Ceiling::Bytes(baseline + tracks_len + codec_id_len / 2),
+                    reserve: None,
+                });
+                let err = index_mkv_video_streaming_budgeted(&path, false)
+                    .expect_err("Performance mode must refuse Tracks + CodecID over ceiling");
+                assert!(err.contains("mkv_reader:codec_id"), "{label}: {err}");
+                assert!(mkv_ledger_entries("mkv_reader:").is_empty());
+            }
+            {
+                let _yolo = enter_local_config(BudgetConfig {
+                    mode: ResourceMode::Yolo,
+                    ceiling: Ceiling::Bytes(128),
+                    reserve: None,
+                });
+                let held = index_mkv_video_streaming_budgeted(&path, true)
+                    .expect("YOLO mode must lift the CodecID ceiling")
+                    .expect("video track present");
+                assert_eq!(held.track().codec_id, large_codec_id);
+                assert_eq!(held.reserved_bytes(), 0);
+                drop(held);
+            }
+        }
+
+        // 5. Lossy UTF-8 decoding with trailing NUL trimming preserves semantics
+        //    and accounts for expanded replacement-character bytes.
+        let baseline = shared_status().resident_system;
+        {
+            let _std = enter_local_config(BudgetConfig {
+                mode: ResourceMode::Standard,
+                ceiling: Ceiling::Bytes(baseline + 16_384),
+                reserve: None,
+            });
+            let mut accounted =
+                crate::memory_budget::AccountedVec::<u8>::new("mkv_reader:codec_id", false);
+            let raw = [b'V', b'_', 0xFF, b'X', 0, 0];
+            copy_lossy_utf8_into_accounted(&raw, &mut accounted, "Matroska codec ID")
+                .expect("lossy copy");
+            let (vec, lease) = accounted.into_parts();
+            let decoded = String::from_utf8(vec).expect("valid utf-8");
+            assert_eq!(decoded, "V_\u{FFFD}X");
+            assert_eq!(lease.reserved_bytes(), decoded.capacity() as u64);
+            drop(decoded);
+            drop(lease);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

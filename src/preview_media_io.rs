@@ -7148,4 +7148,116 @@ mod tests {
 
         let _ = std::fs::remove_file(&tmp);
     }
+
+    #[test]
+    fn mkv_and_webm_timestamp_index_large_codec_id_budget_boundary_is_accounted() {
+        use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+        let _test_lock = budget_test_lock();
+
+        let pts = [0u64, 40, 80, 120, 160, 200];
+        let large_codec_id = format!("V_CUSTOM/{}", "C".repeat(64 * 1024));
+        let codec_id_len = large_codec_id.len() as u64;
+
+        for (label, webm) in [("mkv", false), ("webm", true)] {
+            let tmp = std::env::temp_dir().join(format!(
+                "preview-media-io-timestamp-large-cid-{}-{}.{label}",
+                label,
+                std::process::id()
+            ));
+            let track = mkv::MkvTrackSpec {
+                track_number: 1,
+                codec_id: large_codec_id.clone(),
+                codec_private: Vec::new(),
+                language: *b"und",
+                name: "large-cid-ts".to_owned(),
+                default_track: true,
+                kind: mkv::MkvTrackKind::Video {
+                    width: 16,
+                    height: 16,
+                    default_duration_ns: 40_000_000,
+                    colour: Colour::default(),
+                    bits_per_channel: 8,
+                },
+            };
+            let mut writer = if webm {
+                mkv::MkvWriter::create_webm(&tmp, "Large CodecID WebM TS", &[track])
+                    .expect("create webm")
+            } else {
+                mkv::MkvWriter::create(&tmp, "Large CodecID MKV TS", &[track])
+                    .expect("create mkv")
+            };
+            for &pts_ms in &pts {
+                writer
+                    .write_block(1, pts_ms, true, &[0xAA, 0xBB, 0xCC, 0xDD])
+                    .expect("write block");
+            }
+            writer.finish(None).expect("finish container");
+
+            // Estimate Tracks body size: Tracks header wraps CodecID + small track metadata (~128 B).
+            // Under a ceiling of `codec_id_len + 16 KiB`, `Tracks` (~64.1 KiB) fits cleanly,
+            // while copying the 64 KiB `CodecID` beside the live `Tracks` buffer (~128.1 KiB peak)
+            // must refuse at `mkv_reader:codec_id`.
+            {
+                let _tight = apply_timestamp_budget(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(codec_id_len + 16 * 1024),
+                    reserve: None,
+                });
+                let err = read_source_frame_timestamps_ms(&tmp, 0)
+                    .expect_err("ceiling fitting Tracks but not Tracks + CodecID must refuse");
+                assert!(
+                    err.contains("mkv_reader:codec_id"),
+                    "{label}: refusal must name mkv_reader:codec_id: {err}"
+                );
+                assert!(
+                    err.contains("resident memory"),
+                    "{label}: refusal must name resident memory: {err}"
+                );
+                assert!(ledger_entries_with_prefix("mkv_reader:").is_empty());
+                assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            }
+
+            // Under a ceiling fitting Tracks + CodecID + packet/timestamp tables,
+            // the timestamp index succeeds, releases `mkv_reader:codec_id` before
+            // returning, and keeps `preview_media_io:timestamp_index` alive until drop.
+            {
+                let _fit = apply_timestamp_budget(BudgetConfig {
+                    mode: ResourceMode::Standard,
+                    ceiling: Ceiling::Bytes(codec_id_len * 2 + 32 * 1024),
+                    reserve: None,
+                });
+                let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                    .expect("ceiling fitting Tracks + CodecID + index must succeed")
+                    .expect("container carries timestamps");
+                assert_eq!(timestamps.as_slice(), pts.as_slice());
+                assert!(
+                    ledger_entries_with_prefix("mkv_reader:").is_empty(),
+                    "{label}: mkv_reader leases including codec_id must release before return"
+                );
+                assert_eq!(
+                    ledger_bytes_with_prefix("preview_media_io:timestamp_index"),
+                    timestamps.reserved_bytes()
+                );
+                drop(timestamps);
+                assert!(ledger_entries_with_prefix("preview_media_io:timestamp").is_empty());
+            }
+
+            // YOLO mode lifts the ceiling even at 128 bytes.
+            {
+                let _yolo = apply_timestamp_budget(BudgetConfig {
+                    mode: ResourceMode::Yolo,
+                    ceiling: Ceiling::Bytes(128),
+                    reserve: None,
+                });
+                let timestamps = read_source_frame_timestamps_ms(&tmp, 0)
+                    .expect("YOLO mode must lift CodecID budget ceiling")
+                    .expect("container carries timestamps");
+                assert_eq!(timestamps.as_slice(), pts.as_slice());
+                assert_eq!(timestamps.reserved_bytes(), 0);
+                drop(timestamps);
+            }
+
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
 }
