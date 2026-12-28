@@ -2947,6 +2947,51 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "web_page" => {
+            const ALL_FIELDS: &[&str] = &[
+                "action",
+                "schema",
+                "accepted_schemas",
+                "required_capabilities",
+                "source_descriptor",
+                "url",
+                "width",
+                "height",
+                "fps",
+                "css",
+                "refresh_ms",
+                "transparent",
+                "refreshes",
+                "max_http_bytes",
+                "fetch_timeout_ms",
+                "max_input_bytes",
+                "max_refreshes",
+                "max_workers",
+                "javascript",
+                "max_js_ops",
+                "js_timeout_ms",
+                "js_time_advance_ms",
+                "max_js_string_bytes",
+                "max_js_iterable_items",
+                "output",
+            ];
+            for key in fields.keys() {
+                if !ALL_FIELDS.contains(&key.as_str()) {
+                    return Err(format!("Unknown web_page field {key:?}"));
+                }
+            }
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The web page action must be text")?,
+            };
+            if !matches!(action, "status" | "negotiate" | "migrate" | "inspect" | "render") {
+                return Err(format!("Unknown web_page action {action}"));
+            }
+        }
         "spectral_audio_editor" => {
             let action = match fields.get("action") {
                 None => "analyze",
@@ -6517,6 +6562,7 @@ mod tests {
             cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
             target: None,
             neural: None,
+            reframe: None,
             deinterlace: None,
             resampler: crate::media_pipeline::scale::Resampler::Bicubic,
             frame_rate: None,
@@ -6685,6 +6731,9 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--auto-reframe '{"source":"movie.mp4","output":"vertical.mp4","aspect":"9:16"}'
+--auto-reframe '{"source":"movie.mp4","output":"square.mkv","aspect":"1:1"}'
+--auto-reframe '{"source":"movie.mp4","output":"filled.mp4","aspect":"4:5","fill":"blur"}'
 --dvd-remote inspect    '{"source":"disc"}'
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
@@ -6794,6 +6843,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "disc_mastering"
             | "whep_studio"
             | "sdi_input"
+            | "web_page"
             | "iso_archive"
             | "midi_control"
             | "premiere_ingest"
@@ -7399,6 +7449,9 @@ fn operation_defaults_inner(
     if name == "vhs_restore" {
         crate::vhs_restore::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "auto_reframe" {
+        crate::auto_reframe::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "legacy_intake" {
         crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -7945,6 +7998,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_mastering"
             | "audio_route"
             | "universal_auto_capture"
+            | "web_page"
             | "motion_tracking_masks"
             | "game_capture"
             | "loudness_normalizer"
@@ -8357,6 +8411,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "iso_archive" => Some("iso_archive."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
@@ -9320,6 +9375,10 @@ fn run_operation_inner(
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "sdi_input" => crate::screen_capture::studio::sdi::operation(&x),
+        "web_page" => {
+            sync_memory_budget_settings()?;
+            crate::web_page::operation(&x)
+        }
         "radio_podcast" => crate::radio_subscriptions::dispatch(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;
@@ -9353,6 +9412,10 @@ fn run_operation_inner(
         }
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
+        "auto_reframe" => {
+            sync_memory_budget_settings()?;
+            crate::auto_reframe::operation(&x)
+        }
         "legacy_intake" => {
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
@@ -10930,11 +10993,25 @@ fn push_collection_item_layers(
     let effective_pos = [offset[0] + item.position[0], offset[1] + item.position[1]];
     let layer_width = if item.size[0] > 0.5 {
         item.size[0].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("width")
+            .and_then(Value::as_f64)
+            .filter(|w| *w > 0.5)
+            .map(|w| (w * item.scale[0]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32
     };
     let layer_height = if item.size[1] > 0.5 {
         item.size[1].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("height")
+            .and_then(Value::as_f64)
+            .filter(|h| *h > 0.5)
+            .map(|h| (h * item.scale[1]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32
     };
@@ -11029,6 +11106,8 @@ fn push_collection_item_layers(
         "color" => "color",
         "srt" => "srt",
         "network_stream" => "network_stream",
+        "browser" => "browser",
+        "web_page" => "web_page",
         _ => return Ok(()),
     };
     let setting_str = |keys: &[&str]| -> Option<String> {
@@ -11064,6 +11143,76 @@ fn push_collection_item_layers(
                     })
             })
             .unwrap_or_else(|| "network_stream:0".to_owned())
+    } else if matches!(kind, "browser" | "web_page") {
+        let is_local = item
+            .settings
+            .get("is_local_file")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = if is_local {
+            setting_str(&["local_file", "file", "path", "url"])
+        } else {
+            setting_str(&["url", "local_file", "file", "path"])
+        }
+        .or_else(|| {
+            item.source_id.clone().filter(|id| {
+                let t = id.trim();
+                !t.is_empty()
+                    && !matches!(
+                        t,
+                        "browser_source" | "linuxbrowser-source" | "browser" | "web_page" | "web-page"
+                    )
+            })
+        })
+        .unwrap_or_else(|| format!("{kind}:0"));
+        let mut descriptor = serde_json::Map::new();
+        descriptor.insert("url".to_owned(), Value::String(target.clone()));
+        let mut has_extra = false;
+        if let Some(w) = item.settings.get("width").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("width".to_owned(), serde_json::json!(w));
+            has_extra = true;
+        }
+        if let Some(h) = item.settings.get("height").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("height".to_owned(), serde_json::json!(h));
+            has_extra = true;
+        }
+        if let Some(css) = setting_str(&["css", "custom_css", "stylesheet"]) {
+            descriptor.insert("css".to_owned(), Value::String(css));
+            has_extra = true;
+        }
+        if let Some(fps) = item
+            .settings
+            .get("fps")
+            .or_else(|| item.settings.get("frame_rate"))
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0)
+        {
+            descriptor.insert("fps".to_owned(), serde_json::json!(fps));
+            has_extra = true;
+        }
+        if let Some(refresh_ms) = item
+            .settings
+            .get("refresh_ms")
+            .or_else(|| item.settings.get("refresh_interval_ms"))
+            .and_then(Value::as_u64)
+        {
+            descriptor.insert("refresh_ms".to_owned(), serde_json::json!(refresh_ms));
+            has_extra = true;
+        }
+        if let Some(transparent) = item
+            .settings
+            .get("transparent")
+            .or_else(|| item.settings.get("transparent_background"))
+            .and_then(Value::as_bool)
+        {
+            descriptor.insert("transparent".to_owned(), Value::Bool(transparent));
+            has_extra = true;
+        }
+        if has_extra {
+            Value::Object(descriptor).to_string()
+        } else {
+            target
+        }
     } else {
         item.source_id
             .clone()

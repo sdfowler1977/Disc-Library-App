@@ -153,6 +153,8 @@ pub mod media_pipeline {
     pub mod ps;
     #[path = "quality.rs"]
     pub mod quality;
+    #[path = "reframe.rs"]
+    pub mod reframe;
     #[path = "scale.rs"]
     pub mod scale;
     #[path = "source.rs"]
@@ -218,6 +220,7 @@ pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 pub mod scene_collections;
+pub mod web_page;
 pub mod text_input;
 
 /// Resolve shortcut profiles identically for live controls and media edits.

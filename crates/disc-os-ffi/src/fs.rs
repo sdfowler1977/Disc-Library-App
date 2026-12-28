@@ -20,6 +20,106 @@ pub fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
 #[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
 
+/// Create a new output without following links in any component. The caller
+/// chooses the output directory, but may not traverse out of it with "..".
+pub fn create_exclusive_output(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::path::Component;
+    if path.file_name().is_none() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput, "invalid output path or parent traversal",
+        ));
+    }
+    create_output_at(path)
+}
+
+#[cfg(target_os = "linux")]
+fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::{c_char, c_int, CString};
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::{ffi::OsStrExt, io::{AsRawFd, FromRawFd}};
+    use std::path::Component;
+
+    extern "C" {
+        fn openat(dir: c_int, name: *const c_char, flags: c_int, ...) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const O_PATH: c_int = 0o10000000;
+    const O_CLOEXEC: c_int = 0o2000000;
+    const NEW_FILE: c_int = 0o1 | 0o100 | 0o200; // O_WRONLY | O_CREAT | O_EXCL
+    #[cfg(target_arch = "aarch64")]
+    const O_NOFOLLOW: c_int = 0o100000;
+    #[cfg(not(target_arch = "aarch64"))]
+    const O_NOFOLLOW: c_int = 0o400000;
+    // Hold each parent descriptor until its child is open. A rename during
+    // the walk cannot redirect a subsequent lookup through a replacement.
+    let mut parent: Option<File> = None;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        if part == Component::CurDir {
+            continue;
+        }
+        let dir = parent.as_ref().map_or(AT_FDCWD, AsRawFd::as_raw_fd);
+        let name = CString::new(part.as_os_str().as_bytes())?;
+        let leaf = parts.peek().is_none();
+        let flags = O_CLOEXEC | O_NOFOLLOW | if leaf { NEW_FILE } else { O_PATH };
+        // SAFETY: dir is a live descriptor or AT_FDCWD, name is terminated
+        // and the creation mode is passed with the required promoted type.
+        let fd = unsafe { openat(dir, name.as_ptr(), flags, 0o600u32) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful openat transfers a fresh descriptor to us.
+        let file = unsafe { File::from_raw_fd(fd) };
+        if leaf {
+            return Ok(file);
+        }
+        if !file.metadata()?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "linked or invalid output directory"));
+        }
+        parent = Some(file);
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, "missing output filename"))
+}
+
+#[cfg(windows)]
+fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Prefix};
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid or linked output path");
+    for part in path.components() {
+        match part {
+            Component::Prefix(p) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)) => return Err(invalid()),
+            Component::Normal(name) if name.to_string_lossy().contains(':') => return Err(invalid()),
+            _ => {}
+        }
+    }
+    let path = std::path::absolute(path)?;
+    // Open the reparse points themselves, holding all directories without
+    // FILE_SHARE_DELETE until the exclusive leaf creation finishes.
+    let mut held = Vec::new();
+    for dir in path.ancestors().skip(1).collect::<Vec<_>>().into_iter().rev() {
+        if !dir.has_root() {
+            continue;
+        }
+        let entry = OpenOptions::new().access_mode(0x80).share_mode(3)
+            .custom_flags(0x02000000 | 0x00200000).open(dir)?;
+        let meta = entry.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return Err(invalid());
+        }
+        held.push(entry);
+    }
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn create_output_at(_path: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "exclusive output unavailable"))
+}
+
 /// Atomically publish part to end without replacing an existing file.
 #[cfg(windows)]
 pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {

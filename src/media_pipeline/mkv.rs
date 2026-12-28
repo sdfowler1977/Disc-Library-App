@@ -1153,12 +1153,22 @@ pub fn remux_mp4_to_mkv(
             } else {
                 ("A_AAC".into(), tr.audio_specific_config.to_vec())
             };
+            let language = if tr.language.iter().all(|b| b.is_ascii_alphabetic()) {
+                tr.language
+            } else {
+                *b"und"
+            };
+            let name = if tr.name.is_empty() {
+                "Audio".into()
+            } else {
+                tr.name.clone()
+            };
             specs.push(MkvTrackSpec {
                 track_number,
                 codec_id,
                 codec_private: private,
-                language: *b"und",
-                name: "Audio".into(),
+                language,
+                name,
                 default_track: track_number == 2,
                 kind: MkvTrackKind::Audio {
                     sample_rate: tr.sample_rate.max(1),
