@@ -3926,6 +3926,14 @@ impl SettingsRegistry {
                 })?;
             }
         }
+        if let Some(field) = descriptor.key.strip_prefix("audials_autotag.") {
+            crate::audials_autotag::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {
                 if !matches!(requested, "cpu" | "auto") {
@@ -4272,6 +4280,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                if let Err(reason) =
+                    crate::audials_autotag::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
         }
         for (key, count) in counts {
             if count > 1 {
@@ -4349,6 +4367,17 @@ impl SettingsRegistry {
                         }
                         if let Some(field) = d.key.strip_prefix("premiere_ingest.") {
                             if let Err(reason) = crate::premiere_ingest::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("audials_autotag.") {
+                            if let Err(reason) = crate::audials_autotag::validate_default_field(
                                 field,
                                 value.to_json(),
                             ) {
@@ -4976,6 +5005,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Photo slideshow movie from folder or ordered images (path and optional duration_ms), output and optional soundtrack",
         "{}",
     ),
+    (
+        "animated_gif",
+        "Animated GIF export (action export or probe, source, output, start_ms, end_ms, frame_rate, width, height, fit, palette, palette_colors, palette_hex, palette_samples, dither, dither_matrix, dither_amount, loop_count, pixel_budget, workers, yolo)",
+        "{}",
+    ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -5232,6 +5266,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
     ),
     (
+        "audials_autotag",
+        "Media wishlist matching, auto-chapter track splitting, and cover-art and metadata enrichment for captured streams and audio conversions (status, analyze, split, wishlist, enrich, embed_cover; source, output_dir, output, metadata, cover, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, min_track_seconds, name_template, write_tags, embed_cover, album, artist, genre, match_genre, wishlist_dir)",
+        r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":150,"output_format":"source","name_template":"{index:02} - {artist} - {title}","write_tags":true,"embed_cover":true,"match_genre":true,"min_track_seconds":0.0}"#,
+    ),
+    (
         "podcast_hub",
         "Podcast RSS/Atom/Podlove feed subscriptions, episode discovery, search, format-converting downloads, and scheduled auto-sync",
         r#"{"output_format":"source","auto_download":true,"keep_latest":5}"#,
@@ -5370,6 +5409,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "color_scopes",
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
+    ),
+    (
+        "motion_tracking_masks",
+        "Motion tracking masks: track points and planar regions forward and backward, draw bezier and shape masks with rotation, feathering, expansion, inversion and keyframes, and apply the tracked masks to blur, colour correction, sharpening and compositing with precision preservation (status, track, save_masks, load_masks, apply; source, output, points, regions, masks, masks_file, track_file, path, frame, direction, step, pyramid_levels, window, search_radius, max_iterations, confidence_floor, feather, expansion, opacity, blur_radius, sharpen_amount, bitrate_kbps, output_depth, alpha, workers, report)",
+        r#"{"step":1,"direction":"both","pyramid_levels":3,"window":7,"search_radius":48,"max_iterations":24,"confidence_floor":0.05,"feather":0.0,"expansion":0.0,"opacity":1.0,"blur_radius":8,"sharpen_amount":0.75,"workers":0,"bitrate_kbps":8000,"output_depth":"source","alpha":"preserve"}"#,
     ),
     (
         "iso_archive",
@@ -7243,6 +7287,108 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    // The wishlist, auto-chapter splitter and cover-art pipeline.
+    entries.push(descriptor(
+        "audials_autotag.silence_threshold_db",
+        "Autotag split silence threshold in decibels",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-54.0),
+        Rule::SilenceThresholdDb,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.min_silence_seconds",
+        "Autotag split silence that has to last for a cut",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.3),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.detect_fades",
+        "Autotag splits on fade floors",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.padding_ms",
+        "Autotag cut padding in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(150),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.output_format",
+        "Autotag output container",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.name_template",
+        "Autotag file name template",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("{index:02} - {artist} - {title}".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.write_tags",
+        "Autotag tracks carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.embed_cover",
+        "Autotag tracks carry the cover picture",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.match_genre",
+        "Autotag wishlist matches the genre rule as well",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audials_autotag.min_track_seconds",
+        "Autotag shortest track that is written",
+        ValueType::Float,
+        Unit::Seconds,
+        SettingValue::Float(0.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    // First-class Internet Radio, Podcast, and Audiobook hub defaults.
     entries.push(descriptor(
         "radio.output_format",
         "Radio recording output audio format",
@@ -7945,6 +8091,159 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Unit::Count,
             SettingValue::Int(0),
             Rule::NonNegativeU32,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    // The animated GIF export draws every knob from the settings registry, so
+    // the rate, the geometry, the framing, the palette, the dither, the loop
+    // count and the worker count are set here and not only in the request. The
+    // paths belong to each job and are never carried by a saved setting.
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "animated_gif.frame_rate",
+            "Pictures per second the animated GIF plays at",
+            ValueType::Float,
+            Unit::FramesPerSecond,
+            SettingValue::Float(12.5),
+            Rule::Positive,
+        ),
+        (
+            "animated_gif.start_ms",
+            "Where the export starts in the source (zero for the first picture)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.end_ms",
+            "Where the export stops in the source (zero for the last picture)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.width",
+            "Width of the animated GIF in pixels (zero keeps the source width; up to 65535)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 65535 },
+        ),
+        (
+            "animated_gif.height",
+            "Height of the animated GIF in pixels (zero keeps the source height; up to 65535)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 65535 },
+        ),
+        (
+            "animated_gif.fit",
+            "How the source is mapped onto the output box",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("stretch".into()),
+            Rule::Choice(&["stretch", "fit", "fill"]),
+        ),
+        (
+            "animated_gif.palette",
+            "How the colour table is built",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("adaptive".into()),
+            Rule::Choice(&["adaptive", "web", "grayscale", "fixed"]),
+        ),
+        (
+            "animated_gif.palette_colors",
+            "Entries the colour table carries (rounded up to a GIF table size)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(256),
+            Rule::BoundedInt { min: 2, max: 256 },
+        ),
+        (
+            "animated_gif.palette_hex",
+            "Comma separated RGB colours the fixed palette carries",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "animated_gif.palette_samples",
+            "Pixel sample budget for adaptive palette construction (zero derives from the active memory budget; YOLO lifts software caps)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "animated_gif.dither",
+            "How the colours are dithered onto the palette",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("floyd_steinberg".into()),
+            Rule::Choice(&["none", "bayer", "floyd_steinberg", "atkinson"]),
+        ),
+        (
+            "animated_gif.dither_matrix",
+            "Edge length of the Bayer matrix an ordered dither uses",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(8),
+            Rule::BoundedInt { min: 2, max: 16 },
+        ),
+        (
+            "animated_gif.dither_amount",
+            "How much of the quantisation error the dither carries (percent)",
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(100.0),
+            Rule::Percentage,
+        ),
+        (
+            "animated_gif.loop_count",
+            "Times the animated GIF loops (zero loops forever)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 65535 },
+        ),
+        (
+            "animated_gif.pixel_budget",
+            "Maximum output pixels per frame (zero derives from the active memory budget; YOLO lifts software caps)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
+            "animated_gif.workers",
+            "Threads the encode runs on (zero for the automatic multicore default)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "animated_gif.yolo",
+            "Lift software memory and worker budget caps for this export",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
         ),
     ] {
         entries.push(descriptor(
@@ -9413,6 +9712,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "motion_graphics"
         || key == "preview_viewport"
         || key.starts_with("timecode_slate.")
+        || key == "animated_gif"
+        || key.starts_with("animated_gif.")
     {
         "nle_color"
     } else if key == "autopilot"
