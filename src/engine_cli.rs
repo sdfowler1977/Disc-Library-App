@@ -927,14 +927,16 @@ fn target_report_json(report: &crate::network_delivery::TargetReport) -> Value {
 }
 
 /// Strip global memory-budget CLI flags (`--memory-budget-mode MODE`,
-/// `--memory-budget-mode=MODE`, and the `--yolo` shorthand) from `args`,
-/// validate them strictly, and record the chosen mode as a CLI override.
+/// `--memory-budget-mode=MODE`, `--yolo`, and `--parallel-encodes N` /
+/// `--parallel-encodes=N`) from `args`, validate them strictly, and record the
+/// chosen values as CLI overrides.
 pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> {
     let mut clean = Vec::with_capacity(args.len());
     if let Some(first) = args.first() {
         clean.push(first.clone());
     }
     let mut chosen: Option<(String, crate::memory_budget::ResourceMode)> = None;
+    let mut chosen_parallel: Option<u32> = None;
     let mut record = |flag: &str, mode: crate::memory_budget::ResourceMode| -> R<()> {
         if let Some((prev_flag, prev_mode)) = &chosen {
             if *prev_mode != mode {
@@ -946,6 +948,15 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         }
         chosen = Some((flag.to_owned(), mode));
         Ok(())
+    };
+    let parse_parallel = |raw: &str| -> R<u32> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Missing --parallel-encodes value (expected a non-negative integer)".into());
+        }
+        trimmed.parse::<u32>().map_err(|_| {
+            format!("Invalid --parallel-encodes value {raw:?} (expected a non-negative integer)")
+        })
     };
     let mut i = 1usize;
     while i < args.len() {
@@ -970,13 +981,32 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         } else if token == "--yolo" {
             record("--yolo", crate::memory_budget::ResourceMode::Yolo)?;
             i += 1;
+        } else if token == "--parallel-encodes" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --parallel-encodes value (expected a non-negative integer)")?;
+            chosen_parallel = Some(parse_parallel(value)?);
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--parallel-encodes=") {
+            chosen_parallel = Some(parse_parallel(value)?);
+            i += 1;
         } else {
             clean.push(token.clone());
             i += 1;
         }
     }
-    if let Some((flag, mode)) = chosen {
-        crate::overrides::set_cli_override("memory_budget_mode", &flag, mode.key());
+    if let Some((ref flag, mode)) = chosen {
+        crate::overrides::set_cli_override("memory_budget_mode", flag, mode.key());
+    }
+    if let Some(count) = chosen_parallel {
+        crate::overrides::set_cli_override(
+            "parallel_encodes",
+            "--parallel-encodes",
+            &count.to_string(),
+        );
+    }
+    if chosen.is_some() || chosen_parallel.is_some() {
         let _ = sync_memory_budget_settings();
     }
     Ok(clean)
@@ -2186,6 +2216,118 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "music_video_rip" => {
+            let action = match fields.get("action") {
+                None => "rip",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The music video rip action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action"],
+                "detect" => &[
+                    "action",
+                    "input",
+                    "workers",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "rip" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "container",
+                    "cut_mode",
+                    "name_template",
+                    "lyrics_source",
+                    "catalog_dir",
+                    "cover_path",
+                    "write_tags",
+                    "write_cover",
+                    "write_lyrics_sidecar",
+                    "overwrite",
+                    "video_bitrate_kbps",
+                    "audio_bitrate_kbps",
+                    "workers",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "identify" => &["action", "input", "catalog_dir"],
+                "lyrics" => &["action", "input", "output", "lyrics_source", "overwrite"],
+                other => {
+                    return Err(format!(
+                        "Unknown music video rip action {other}; expected status, detect, rip, identify or lyrics"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown music_video_rip field {key:?}"));
+                }
+            }
+        }
         "premiere_ingest" => crate::premiere_ingest::IngestRequest::validate_fields(fields)?,
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
@@ -2941,6 +3083,97 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "speech_boost" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "output",
+                "format",
+                "track",
+                "bitrate_kbps",
+                "enabled",
+                "name",
+                "language",
+                "boost_db",
+                "band_center_hz",
+                "band_width_hz",
+                "reduction_db",
+                "band_low_hz",
+                "band_high_hz",
+                "gate_floor_db",
+                "gate_ceiling_db",
+                "analysis_ms",
+                "modulation_window_ms",
+                "modulation_floor",
+                "modulation_ceiling",
+                "attack_ms",
+                "release_ms",
+                "rumble_cutoff_hz",
+                "hum_frequency_hz",
+                "hum_harmonics",
+                "hum_resonance",
+                "presence_frequency_hz",
+                "presence_gain_db",
+                "trim_db",
+                "limit",
+                "ceiling_db",
+                "limiter_attack_ms",
+                "limiter_release_ms",
+                "limiter_lookahead_ms",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown speech_boost action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown speech_boost field {key:?}"));
+                }
+            }
+        }
+        "web_page" => {
+            const ALL_FIELDS: &[&str] = &[
+                "action",
+                "schema",
+                "accepted_schemas",
+                "required_capabilities",
+                "source_descriptor",
+                "url",
+                "width",
+                "height",
+                "fps",
+                "css",
+                "refresh_ms",
+                "transparent",
+                "refreshes",
+                "max_http_bytes",
+                "fetch_timeout_ms",
+                "max_input_bytes",
+                "max_refreshes",
+                "max_workers",
+                "javascript",
+                "max_js_ops",
+                "js_timeout_ms",
+                "js_time_advance_ms",
+                "max_js_string_bytes",
+                "max_js_iterable_items",
+                "output",
+            ];
+            for key in fields.keys() {
+                if !ALL_FIELDS.contains(&key.as_str()) {
+                    return Err(format!("Unknown web_page field {key:?}"));
+                }
+            }
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => "status",
+                Some(v) => v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or("The web page action must be text")?,
+            };
+            if !matches!(action, "status" | "negotiate" | "migrate" | "inspect" | "render") {
+                return Err(format!("Unknown web_page action {action}"));
+            }
+        }
         "spectral_audio_editor" => {
             let action = match fields.get("action") {
                 None => "analyze",
@@ -3570,12 +3803,60 @@ fn sync_preview_decode_chunk_setting() {
     );
 }
 
+/// Sync runtime `compute.parallel_encodes` from CLI, environment, studio.json
+/// registry, or legacy settings file into [`crate::memory_budget`].
+fn sync_parallel_encodes_setting() {
+    let parse_positive = |raw: &str| -> Option<Option<usize>> {
+        raw.trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| (n > 0).then_some(n))
+    };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("parallel_encodes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_parallel_encodes(parsed);
+            return;
+        }
+    }
+    if let Ok(raw) = std::env::var("DISC_PARALLEL_ENCODES") {
+        if !raw.trim().is_empty() {
+            if let Some(parsed) = parse_positive(&raw) {
+                crate::memory_budget::set_shared_parallel_encodes(parsed);
+                return;
+            }
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("compute.parallel_encodes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_parallel_encodes(parsed);
+            return;
+        }
+    }
+    if let Ok(settings) = runtime_settings() {
+        if let Ok((val, origin)) = settings.get_with_origin("compute.parallel_encodes") {
+            if origin != crate::settings_registry::Origin::BuiltInDefault {
+                if let Some(n) = val.as_int() {
+                    let parsed = (n > 0).then_some(n as usize);
+                    crate::memory_budget::set_shared_parallel_encodes(parsed);
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(n) = crate::overrides::load_extra_settings().parallel_encodes {
+        crate::memory_budget::set_shared_parallel_encodes((n > 0).then_some(n as usize));
+        return;
+    }
+    crate::memory_budget::set_shared_parallel_encodes(None);
+}
+
 /// Applies the saved and environment memory budget preferences to the
 /// running budget when they changed since the last apply. Unchanged
 /// preferences are not re-applied, so a mode configured through the served
 /// operation stays in force until the saved settings themselves change.
 pub(crate) fn sync_memory_budget_settings() -> R<()> {
     sync_preview_decode_chunk_setting();
+    sync_parallel_encodes_setting();
     let parsed = read_memory_budget_settings()?;
     let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
@@ -4247,10 +4528,12 @@ fn hdr_json(levels: &crate::hevc_av1::HdrMetadata) -> Value {
 pub fn audio_master_check(a: &[String]) -> R<String> {
     let path = first_path(a, "--audio-master-check FILE")?;
     crate::audio_io::refuse_parent_dir_segments(path, "source")?;
-    let program = crate::audio_io::read_media(path)?;
+    let (program, defaults) = crate::audio_io::read_media_container_order(path)?;
+    let default_idx = defaults.iter().position(|&d| d).unwrap_or(0);
     let track = program
         .audio
-        .first()
+        .get(default_idx)
+        .or_else(|| program.audio.first())
         .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
     let report = crate::audio_mastering::measure(track);
     let track_reports: Vec<Value> = program
@@ -4262,7 +4545,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
             let lang = std::str::from_utf8(&tr.language).unwrap_or("und");
             json!({
                 "index": idx,
-                "default": idx == 0,
+                "default": defaults.get(idx).copied().unwrap_or(idx == 0),
                 "language": lang,
                 "name": tr.name,
                 "sample_rate": tr.sample_rate,
@@ -6511,6 +6794,7 @@ mod tests {
             cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
             target: None,
             neural: None,
+            reframe: None,
             deinterlace: None,
             resampler: crate::media_pipeline::scale::Resampler::Bicubic,
             frame_rate: None,
@@ -6679,6 +6963,9 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
 --captions decode_cea   '{"source":"movie.mp4","output":"captions.srt","format":"srt","cea_channel":"cc1"}'
+--auto-reframe '{"source":"movie.mp4","output":"vertical.mp4","aspect":"9:16"}'
+--auto-reframe '{"source":"movie.mp4","output":"square.mkv","aspect":"1:1"}'
+--auto-reframe '{"source":"movie.mp4","output":"filled.mp4","aspect":"4:5","fill":"blur"}'
 --dvd-remote inspect    '{"source":"disc"}'
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
@@ -6759,6 +7046,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "music_video_rip"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -6788,6 +7076,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "disc_mastering"
             | "whep_studio"
             | "sdi_input"
+            | "web_page"
             | "iso_archive"
             | "midi_control"
             | "premiere_ingest"
@@ -6797,6 +7086,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "motion_tracking_masks"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
+            | "pcx_sequence"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -7250,7 +7540,10 @@ fn operation_defaults_inner(
             ));
         }
     }
-    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
+    if matches!(
+        name,
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+    ) {
         if values.is_empty() {
             return Err(format!(
                 "The {name} saved default must set at least one field"
@@ -7293,6 +7586,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "music_video_rip" {
+        crate::music_video_rip::validate_defaults(&values)?;
+    }
     if name == "motion_tracking_masks" {
         crate::motion_tracking_masks::validate_defaults(&values)?;
     }
@@ -7304,6 +7600,9 @@ fn operation_defaults_inner(
     }
     if name == "webp_sequence" {
         crate::webp_sequence::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "pcx_sequence" {
+        crate::pcx_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
@@ -7393,6 +7692,9 @@ fn operation_defaults_inner(
     if name == "vhs_restore" {
         crate::vhs_restore::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "auto_reframe" {
+        crate::auto_reframe::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "legacy_intake" {
         crate::legacy_intake::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -7472,6 +7774,9 @@ pub(crate) fn validate_dotted_operation_setting(
     if let Some(field) = key.strip_prefix("caption_burn_in.") {
         crate::caption_burn_in::validate_default_field(field, value.to_json())?;
     }
+    if let Some(field) = key.strip_prefix("music_video_rip.") {
+        crate::music_video_rip::validate_default_field(field, value.to_json())?;
+    }
     if let Some(field) = key.strip_prefix("scene_cut.") {
         crate::scene_cut::validate_default_field(field, value.to_json())?;
     }
@@ -7486,6 +7791,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("webp_sequence.") {
         crate::webp_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
+    }
+    if let Some(field) = key.strip_prefix("pcx_sequence.") {
+        crate::pcx_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
     }
     if let Some(field) = key.strip_prefix("jpeg_sequence.") {
         crate::jpeg_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
@@ -7753,7 +8061,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" =>
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
@@ -7908,6 +8216,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "per_app_audio"
             | "output_projector"
             | "audio_track_splitter"
+            | "music_video_rip"
             | "radio_recorder"
             | "radio_hub"
             | "audials_autotag"
@@ -7938,6 +8247,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "speech_boost"
+            | "web_page"
             | "motion_tracking_masks"
             | "game_capture"
             | "loudness_normalizer"
@@ -8054,6 +8365,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    // A Targa sequence reads one picture source or one timeline edit, so a
+    // saved path of the kind the request does not name is dropped rather than
+    // carried into a request that would refuse both at once.
+    let tga_sequence_excluded = if name == "tga_sequence_export" {
+        let named = |key: &str| {
+            explicit
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if named("timeline") {
+            Some(vec!["source".to_owned()])
+        } else if named("source") {
+            Some(vec!["timeline".to_owned()])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let delivery_action = if name == "network_delivery" {
         explicit
             .get("action")
@@ -8159,6 +8490,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
                 | "radio_recorder"
@@ -8203,6 +8535,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "spectral_audio_editor"
@@ -8226,6 +8559,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
@@ -8242,6 +8576,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
+            if name == "music_video_rip" {
+                crate::music_video_rip::validate_defaults(&saved_map)?;
+            }
             if name == "motion_tracking_masks" {
                 crate::motion_tracking_masks::validate_defaults(&saved_map)?;
             }
@@ -8257,11 +8594,17 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "audials_autotag" {
                 crate::audials_autotag::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+        } else if matches!(
+            name,
+            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+        ) {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         } else if name == "premiere_ingest" {
             crate::premiere_ingest::validate_defaults(&saved_map)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        } else if name == "png_sequence" {
+            crate::png_sequence::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if let Some(allowed) = action_allowed.or(library_export_allowed) {
@@ -8330,6 +8673,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "png_sequence" => Some("png_sequence."),
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
@@ -8337,7 +8681,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "farbfeld_sequence" => Some("farbfeld_sequence."),
+        "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "music_video_rip" => Some("music_video_rip."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -8352,6 +8698,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
         "timecode_slate" => Some("timecode_slate."),
+        "tga_sequence_export" => Some("tga_sequence_export."),
         "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
@@ -8361,11 +8708,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // surface starts on.
         "midi_control" => Some("midi."),
         "broadcast_capture" => Some("broadcast_capture."),
+        "video_capture_device" => Some("video_capture_device."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
+        // The extra speech-boost track carries its own band, gate and front-end
+        // settings, so its saved settings sit under the operation's own name.
+        "speech_boost" => Some("speech_boost."),
         "disc_mastering" => Some("burn."),
+        "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "iso_archive" => Some("iso_archive."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
@@ -8496,6 +8848,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
+            if let Some(excluded) = &tga_sequence_excluded {
+                if excluded.iter().any(|key| key == field) {
+                    continue;
+                }
+            }
             let (saved, origin) = settings.get_with_origin(key).map_err(|e| e.to_string())?;
             let value = match overrides::studio_environment(key)? {
                 Some((variable, raw)) => {
@@ -8524,13 +8881,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 {
                     continue
                 }
-                None if name == "premiere_ingest"
+                None if matches!(name, "premiere_ingest" | "png_sequence")
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     // The Premiere ingest panel sends the values its own
-                    // dropdowns hold. The built-in defaults of those settings
-                    // are where the panel starts, not a choice the caller
-                    // made, so they do not ride into a request.
+                    // dropdowns hold, and the PNG sequence operation derives
+                    // its colour type and bit depth from the source. The
+                    // built-in defaults of those settings are where the panel
+                    // or the operation starts, not a choice the caller made,
+                    // so they do not ride into a request.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -9198,6 +9557,7 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
@@ -9205,6 +9565,7 @@ fn run_operation_inner(
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "farbfeld_sequence" => crate::farbfeld_sequence::operation(&x),
+        "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -9219,7 +9580,7 @@ fn run_operation_inner(
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
@@ -9244,6 +9605,10 @@ fn run_operation_inner(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "music_video_rip" => {
+            sync_memory_budget_settings()?;
+            crate::music_video_rip::operation(&x)
         }
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
@@ -9334,6 +9699,10 @@ fn run_operation_inner(
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "sdi_input" => crate::screen_capture::studio::sdi::operation(&x),
+        "web_page" => {
+            sync_memory_budget_settings()?;
+            crate::web_page::operation(&x)
+        }
         "radio_podcast" => crate::radio_subscriptions::dispatch(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;
@@ -9367,12 +9736,17 @@ fn run_operation_inner(
         }
         "vhs_calibration" => crate::vhs_calibration::operation(&x),
         "vhs_restore" => crate::vhs_restore::operation(&x),
+        "auto_reframe" => {
+            sync_memory_budget_settings()?;
+            crate::auto_reframe::operation(&x)
+        }
         "legacy_intake" => {
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
         "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "video_capture_device" => crate::video_capture_device::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();
@@ -9411,6 +9785,7 @@ fn run_operation_inner(
         "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
+        "tga_sequence_export" => crate::tga_sequence::operation(&x),
         "animated_gif" => {
             sync_memory_budget_settings()?;
             crate::animated_gif::operation(&x)
@@ -10944,11 +11319,25 @@ fn push_collection_item_layers(
     let effective_pos = [offset[0] + item.position[0], offset[1] + item.position[1]];
     let layer_width = if item.size[0] > 0.5 {
         item.size[0].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("width")
+            .and_then(Value::as_f64)
+            .filter(|w| *w > 0.5)
+            .map(|w| (w * item.scale[0]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32
     };
     let layer_height = if item.size[1] > 0.5 {
         item.size[1].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("height")
+            .and_then(Value::as_f64)
+            .filter(|h| *h > 0.5)
+            .map(|h| (h * item.scale[1]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32
     };
@@ -11043,6 +11432,8 @@ fn push_collection_item_layers(
         "color" => "color",
         "srt" => "srt",
         "network_stream" => "network_stream",
+        "browser" => "browser",
+        "web_page" => "web_page",
         _ => return Ok(()),
     };
     let setting_str = |keys: &[&str]| -> Option<String> {
@@ -11078,6 +11469,76 @@ fn push_collection_item_layers(
                     })
             })
             .unwrap_or_else(|| "network_stream:0".to_owned())
+    } else if matches!(kind, "browser" | "web_page") {
+        let is_local = item
+            .settings
+            .get("is_local_file")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = if is_local {
+            setting_str(&["local_file", "file", "path", "url"])
+        } else {
+            setting_str(&["url", "local_file", "file", "path"])
+        }
+        .or_else(|| {
+            item.source_id.clone().filter(|id| {
+                let t = id.trim();
+                !t.is_empty()
+                    && !matches!(
+                        t,
+                        "browser_source" | "linuxbrowser-source" | "browser" | "web_page" | "web-page"
+                    )
+            })
+        })
+        .unwrap_or_else(|| format!("{kind}:0"));
+        let mut descriptor = serde_json::Map::new();
+        descriptor.insert("url".to_owned(), Value::String(target.clone()));
+        let mut has_extra = false;
+        if let Some(w) = item.settings.get("width").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("width".to_owned(), serde_json::json!(w));
+            has_extra = true;
+        }
+        if let Some(h) = item.settings.get("height").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("height".to_owned(), serde_json::json!(h));
+            has_extra = true;
+        }
+        if let Some(css) = setting_str(&["css", "custom_css", "stylesheet"]) {
+            descriptor.insert("css".to_owned(), Value::String(css));
+            has_extra = true;
+        }
+        if let Some(fps) = item
+            .settings
+            .get("fps")
+            .or_else(|| item.settings.get("frame_rate"))
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0)
+        {
+            descriptor.insert("fps".to_owned(), serde_json::json!(fps));
+            has_extra = true;
+        }
+        if let Some(refresh_ms) = item
+            .settings
+            .get("refresh_ms")
+            .or_else(|| item.settings.get("refresh_interval_ms"))
+            .and_then(Value::as_u64)
+        {
+            descriptor.insert("refresh_ms".to_owned(), serde_json::json!(refresh_ms));
+            has_extra = true;
+        }
+        if let Some(transparent) = item
+            .settings
+            .get("transparent")
+            .or_else(|| item.settings.get("transparent_background"))
+            .and_then(Value::as_bool)
+        {
+            descriptor.insert("transparent".to_owned(), Value::Bool(transparent));
+            has_extra = true;
+        }
+        if has_extra {
+            Value::Object(descriptor).to_string()
+        } else {
+            target
+        }
     } else {
         item.source_id
             .clone()

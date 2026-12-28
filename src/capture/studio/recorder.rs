@@ -649,6 +649,7 @@ pub(super) fn scene_audio_inputs(scene: Option<&super::scene::Scene>) -> Vec<Str
                         | SourceKind::Sdi
                         | SourceKind::AudioOutput
                         | SourceKind::ApplicationAudio
+                        | SourceKind::WebPage
                 )
         })
         .filter(|layer| seen.insert(&layer.source.id))
@@ -5493,6 +5494,18 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     }
                 }
             }
+            SourceKind::WebPage => {
+                let registry = crate::engine_cli::runtime_settings().ok();
+                if let Ok(request) =
+                    crate::web_page::scene_source_request(&id, w, h, registry.as_ref())
+                {
+                    if let Ok(src) =
+                        super::sources::WebPageFrameSource::open(request, clock.clone())
+                    {
+                        session.registry_mut().register(&id, Box::new(src));
+                    }
+                }
+            }
             SourceKind::Image | SourceKind::ImageSlideshow => {
                 let _ = session.registry_mut().register_image(&id, &id);
             }
@@ -5764,6 +5777,31 @@ pub(crate) fn register_scene_sources(
                 cfg.apply_source_id(&id)?;
                 let tel = session.registry_mut().register_sdi(&id, &cfg)?;
                 session.track_sdi_telemetry(tel);
+            }
+            SourceKind::WebPage if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let request =
+                    crate::web_page::scene_source_request(&id, width, height, registry.as_ref())?;
+                session.registry_mut().register(
+                    &id,
+                    Box::new(super::sources::WebPageFrameSource::open(request, clock.clone())?),
+                );
+            }
+            SourceKind::Camera if is_active => {
+                // A scene refresh can name the device a running source already
+                // holds, and the guided tape deck registers its own camera
+                // source before the scene sources are resolved.
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                // A host with no capture device leaves the layer unserved: the
+                // compositor skips it and every other source keeps recording.
+                // The video_capture_device operation is what reports the
+                // missing device, so one absent camera never fails a session.
+                let _ = crate::video_capture_device::register(session.registry_mut(), &id);
             }
             SourceKind::AudioOutput | SourceKind::ApplicationAudio if is_active => {
                 if session.registry_mut().contains(&id) {
@@ -8660,7 +8698,7 @@ impl PacketSink for OwnedContainerSink {
             return self.write_packet(packet);
         }
         let sink = self.sink.as_mut().ok_or("Recording already finished")?;
-        if stems.len() != sink.extra_audio_tracks_carried()
+        if stems.len() != sink.external_extra_audio_tracks_carried()
             || stems.iter().any(|samples| samples.len() != packet.bytes.len() / 2)
         {
             return Err("Recorded audio does not match the configured track layout or clock".into());
@@ -12767,6 +12805,195 @@ mod tests {
             .set_user("stream.vod_track_index", SettingValue::Int(8))
             .unwrap();
         assert_eq!(studio_extra_audio_track_ids(Some(&vod_reg)), vec![8]);
+    }
+
+    #[test]
+    fn owned_container_sink_write_bundle_preserves_derived_speech_boost_and_stems() {
+        use crate::caption_burn_in::CaptionBurnInPacketSink;
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingContainer,
+        };
+        use disc_library::settings_registry::SettingsRegistry;
+
+        let dir = std::env::temp_dir().join(format!(
+            "disc-owned-sink-speech-boost-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rate = 48_000usize;
+        let frames_per_packet = 1_600usize; // 1/30 s at 48 kHz
+        let make_speech_i16_bytes = |block_idx: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(frames_per_packet * 2 * 2);
+            for n in 0..frames_per_packet {
+                let t = (block_idx * frames_per_packet + n) as f64 / rate as f64;
+                let env = 0.5 + 0.5 * (2.0 * std::f64::consts::PI * 4.0 * t).sin();
+                let carrier = 0.35 * (2.0 * std::f64::consts::PI * 1_400.0 * t).sin();
+                let s = (env * carrier * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+                out.extend_from_slice(&s.to_le_bytes());
+                out.extend_from_slice(&s.to_le_bytes());
+            }
+            out
+        };
+        let video_bytes = vec![96u8; 64 * 48 * 4];
+
+        // 1. Default registry enables speech_boost with zero caller-fed extra tracks.
+        //    Through AdGateSink -> PausingSink -> CaptionBurnInPacketSink -> OwnedContainerSink,
+        //    write_packet/write_bundle(&pkt, &[]) must succeed and write Primary + Speech Boost.
+        let plain_path = dir.join("studio-speech-boost.mp4");
+        let reg = SettingsRegistry::new();
+        let mut plain_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate as u32, 2)),
+        );
+        plain_opts.apply_registry(&reg).unwrap();
+        let plain_container = ContainerMediaSink::create(&plain_path, plain_opts).unwrap();
+        assert_eq!(plain_container.extra_audio_tracks_carried(), 1);
+        assert_eq!(plain_container.external_extra_audio_tracks_carried(), 0);
+        let pause = Arc::new(Mutex::new(PauseController::new()));
+        let ad_gate = Arc::new(AtomicBool::new(false));
+        let mut plain_stack = AdGateSink {
+            inner: Box::new(PausingSink {
+                inner: Box::new(CaptionBurnInPacketSink::live(
+                    Box::new(OwnedContainerSink {
+                        sink: Some(plain_container),
+                        audio_channels: 2,
+                        extra_track_ids: Vec::new(),
+                        extra_track_bus: None,
+                    }),
+                    64,
+                    48,
+                    None,
+                )),
+                pause: pause.clone(),
+            }),
+            paused: ad_gate.clone(),
+        };
+        let spurious_stem = vec![0.1f32; frames_per_packet * 2];
+        for i in 0..8usize {
+            let pts_ms = (i as u64) * 33;
+            plain_stack
+                .write_packet(&Packet {
+                    kind: if i == 0 {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms,
+                    bytes: video_bytes.clone(),
+                })
+                .unwrap();
+            let audio_pkt = Packet {
+                kind: PacketKind::Audio,
+                pts_ms,
+                bytes: make_speech_i16_bytes(i),
+            };
+            if i == 0 {
+                let err = plain_stack
+                    .write_bundle(&audio_pkt, &[&spurious_stem])
+                    .unwrap_err();
+                assert!(
+                    err.contains("track layout or clock"),
+                    "unexpected layout mismatch error: {err}"
+                );
+            }
+            plain_stack.write_packet(&audio_pkt).unwrap();
+        }
+        plain_stack.finish().unwrap();
+        let plain_tracks = disc_library::media_pipeline::mp4::read_tracks(&plain_path).unwrap();
+        let plain_audio: Vec<_> = plain_tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(
+            plain_audio.len(),
+            2,
+            "expected primary + derived Speech Boost audio tracks, got {}",
+            plain_audio.len()
+        );
+        assert_eq!(plain_audio[1].name, "Speech Boost");
+        assert!(plain_audio.iter().all(|t| !t.sizes.is_empty()));
+
+        // 2. Per-app labelled stems + default speech_boost through CaptionBurnInPacketSink:
+        //    both application stems and the derived Speech Boost track must survive end to end.
+        let app_path = dir.join("studio-app-stems-speech-boost.mp4");
+        let labels = vec!["Game".to_owned(), "Voice".to_owned()];
+        let mut app_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate as u32, 2)),
+        );
+        app_opts.apply_registry(&reg).unwrap();
+        configure_application_recording(&mut app_opts, &labels).unwrap();
+        let app_container = ContainerMediaSink::create(&app_path, app_opts).unwrap();
+        assert_eq!(app_container.extra_audio_tracks_carried(), 3);
+        assert_eq!(app_container.external_extra_audio_tracks_carried(), 2);
+        let mut app_stack = AdGateSink {
+            inner: Box::new(PausingSink {
+                inner: Box::new(CaptionBurnInPacketSink::live(
+                    Box::new(OwnedContainerSink {
+                        sink: Some(app_container),
+                        audio_channels: 2,
+                        extra_track_ids: Vec::new(),
+                        extra_track_bus: None,
+                    }),
+                    64,
+                    48,
+                    None,
+                )),
+                pause,
+            }),
+            paused: ad_gate,
+        };
+        let game_stem = vec![0.2f32; frames_per_packet * 2];
+        let voice_stem = vec![0.35f32; frames_per_packet * 2];
+        for i in 0..8usize {
+            let pts_ms = (i as u64) * 33;
+            app_stack
+                .write_packet(&Packet {
+                    kind: if i == 0 {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms,
+                    bytes: video_bytes.clone(),
+                })
+                .unwrap();
+            let audio_pkt = Packet {
+                kind: PacketKind::Audio,
+                pts_ms,
+                bytes: make_speech_i16_bytes(i),
+            };
+            if i == 0 {
+                let wrong_count = app_stack
+                    .write_bundle(&audio_pkt, &[&game_stem])
+                    .unwrap_err();
+                assert!(wrong_count.contains("track layout or clock"), "{wrong_count}");
+                let wrong_len = app_stack
+                    .write_bundle(&audio_pkt, &[&game_stem[..16], &voice_stem])
+                    .unwrap_err();
+                assert!(wrong_len.contains("track layout or clock"), "{wrong_len}");
+            }
+            app_stack
+                .write_bundle(&audio_pkt, &[&game_stem, &voice_stem])
+                .unwrap();
+        }
+        app_stack.finish().unwrap();
+        let app_tracks = disc_library::media_pipeline::mp4::read_tracks(&app_path).unwrap();
+        let app_audio: Vec<_> = app_tracks.iter().filter(|t| t.is_audio()).collect();
+        assert_eq!(
+            app_audio.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+            vec!["Program Mix", "Game", "Voice", "Speech Boost"]
+        );
+        assert!(app_audio.iter().all(|t| !t.sizes.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

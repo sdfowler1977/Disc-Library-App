@@ -470,6 +470,15 @@ impl C {
             |out| invoke!(self, Reader, 6, u32 => s, *mut P => out),
         )
     }
+    /// The nth picture format the device offers natively on one stream.
+    pub fn native_media_type(&self, s: u32, index: u32) -> R<Self> {
+        Self::output(
+            self.session()?,
+            Interface::MediaType,
+            "Native format unavailable",
+            |out| invoke!(self, Reader, 5, u32 => s, u32 => index, *mut P => out),
+        )
+    }
     pub fn set(&self, s: u32, t: &C) -> R<()> {
         t.require(Interface::MediaType)?;
         ck(

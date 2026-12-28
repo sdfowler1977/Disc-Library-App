@@ -68,8 +68,12 @@ pub mod chroma_key;
 pub mod cd_rip;
 pub mod disc_mastering;
 pub mod disc_filesystem;
+#[path = "content_match.rs"]
+pub mod content_match;
+pub mod content_fingerprint;
 pub mod iso_archive;
 pub mod hevc_av1;
+pub mod music_video_rip;
 pub mod hdr_color;
 pub mod color_scopes;
 pub mod overrides;
@@ -153,6 +157,8 @@ pub mod media_pipeline {
     pub mod ps;
     #[path = "quality.rs"]
     pub mod quality;
+    #[path = "reframe.rs"]
+    pub mod reframe;
     #[path = "scale.rs"]
     pub mod scale;
     #[path = "source.rs"]
@@ -206,11 +212,13 @@ pub mod snapshot_png;
 pub mod paint;
 pub mod design_widgets;
 pub mod mezzanine_codecs;
+pub mod png_encoder;
 pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
 pub mod preview_viewport;
 pub mod tiff;
+pub mod pcx;
 pub mod bdmv_reader;
 pub mod disc_optical;
 pub mod dvd_remote;
@@ -218,6 +226,7 @@ pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 pub mod scene_collections;
+pub mod web_page;
 pub mod text_input;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
