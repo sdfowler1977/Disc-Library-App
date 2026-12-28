@@ -202,6 +202,8 @@ pub(super) fn properties(name: &str, props: &mut Value) {
 pub(super) fn schema_constraints(name: &str, schema: &mut Value) {
     if name == "interchange_atoms" {
         schema["allOf"] = crate::net::interchange_atoms_constraints();
+    } else if name == "scene_cut" {
+        schema["allOf"] = crate::net::scene_cut_constraints();
     }
 }
 

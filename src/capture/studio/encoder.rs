@@ -605,6 +605,12 @@ pub trait PacketSink {
     fn finish(&mut self) -> R<()>;
     /// Ask the next encoded picture to be a keyframe, where the sink encodes.
     fn request_keyframe(&mut self) {}
+    /// Whether this sink (or any downstream sink it wraps) needs a fresh
+    /// keyframe immediately, e.g. right after reconnecting or failing over to
+    /// a backup endpoint mid-stream.
+    fn wants_keyframe(&self) -> bool {
+        false
+    }
     /// Tell a sink how much wall time the recording has spent paused so a
     /// wall-clock stamped timeline can subtract it.
     fn set_paused_offset_ms(&mut self, _offset_ms: u64) {}

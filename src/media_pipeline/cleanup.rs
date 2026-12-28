@@ -783,6 +783,10 @@ struct Found {
     residual: f64,
     /// The mean absolute difference with the block left where it is.
     standing: f64,
+    /// The absolute mean luma difference with the block left where it is.
+    /// Zero-mean static grain has a small DC difference even when per-pixel
+    /// MAD is elevated, whereas fast motion / dark-vs-bright edges shift DC.
+    standing_dc: f64,
 }
 
 /// Measure how every block of a picture moved from a reference picture.
@@ -860,6 +864,7 @@ pub fn measure_motion_with_cap(
             dy: 0,
             residual: 0.0,
             standing: 0.0,
+            standing_dc: 0.0,
         },
     );
     let rows_per_band = down.div_ceil(bands.max(1));
@@ -952,14 +957,19 @@ pub fn measure_motion_with_cap(
     } else {
         base_limit
     };
+    let static_noise_limit = (limit_cap * 1.75).max(19.0);
     let mut unmatched = 0usize;
-    for (motion, &shift) in motions.iter_mut().zip(mean_shifts.iter()) {
+    for ((motion, &shift), entry) in motions.iter_mut().zip(&mean_shifts).zip(&found) {
         let block_limit = if static_noisy && shift <= 6.0 {
             limit
         } else {
             base_limit
         };
-        motion.matched = motion.residual <= block_limit;
+        let static_zero_mean_noise = motion.dx == 0
+            && motion.dy == 0
+            && entry.standing_dc <= 4.5
+            && motion.residual <= static_noise_limit;
+        motion.matched = motion.residual <= block_limit || static_zero_mean_noise;
         if !motion.matched {
             unmatched += 1;
         }
@@ -1112,6 +1122,7 @@ fn search_block(
         dy: 0,
         residual: 0.0,
         standing: 0.0,
+        standing_dc: 0.0,
     };
     let mut best_cost = i64::MAX;
     if shortlist <= 1 {
@@ -1143,13 +1154,24 @@ fn search_block(
             }
         }
     }
+    let mut sum_cur = 0i64;
+    let mut sum_ref = 0i64;
+    for row in 0..size {
+        let at = (y + row) as i32;
+        for column in 0..size {
+            let cx = (x + column) as i32;
+            sum_cur += i64::from(sample(current, width, height, cx, at));
+            sum_ref += i64::from(sample(reference, width, height, cx, at));
+        }
+    }
     best.standing =
         block_sad(current, reference, width, height, x, y, 0, 0, size) as f64 / samples;
+    best.standing_dc = (sum_cur - sum_ref).abs() as f64 / samples;
     best
 }
 
-/// The mean absolute difference of one sub-block at a measured motion.
-fn sub_residual(
+/// The mean absolute difference and absolute mean (DC) shift of one sub-block.
+fn sub_residual_and_dc(
     current: &[u8],
     reference: &[u8],
     width: usize,
@@ -1159,7 +1181,7 @@ fn sub_residual(
     dx: i32,
     dy: i32,
     size: usize,
-) -> f64 {
+) -> (f64, f64) {
     let samples = (size * size) as f64;
     let rx = x as i64 + i64::from(dx);
     let ry = y as i64 + i64::from(dy);
@@ -1174,16 +1196,27 @@ fn sub_residual(
         let rx = rx as usize;
         let ry = ry as usize;
         let mut total = 0u32;
+        let mut sum_l = 0i32;
+        let mut sum_r = 0i32;
         for row in 0..size {
             let lrow = &current[(y + row) * width + x..][..size];
             let rrow = &reference[(ry + row) * width + rx..][..size];
             for column in 0..size {
-                total += u32::from(lrow[column].abs_diff(rrow[column]));
+                let l = lrow[column];
+                let r = rrow[column];
+                total += u32::from(l.abs_diff(r));
+                sum_l += i32::from(l);
+                sum_r += i32::from(r);
             }
         }
-        return f64::from(total) / samples;
+        return (
+            f64::from(total) / samples,
+            f64::from((sum_l - sum_r).abs()) / samples,
+        );
     }
     let mut total = 0f64;
+    let mut sum_l = 0f64;
+    let mut sum_r = 0f64;
     for row in 0..size {
         for column in 0..size {
             let left =
@@ -1196,9 +1229,11 @@ fn sub_residual(
                 (y + row) as i32 + dy,
             ) as f64;
             total += (left - right).abs();
+            sum_l += left;
+            sum_r += right;
         }
     }
-    total / samples
+    (total / samples, (sum_l - sum_r).abs() / samples)
 }
 
 /// Fold one picture into the picture it moved from.
@@ -1250,9 +1285,14 @@ pub fn compensate_with_gate(
     let parts = (block / sub).max(1);
     let limit = field.limit;
     let sub_limit = (limit + 3.0).min(28.0);
+    let static_sub_limit = (limit + 8.0).max(20.0);
     // Smooth per-pixel Gaussian consistency gate: guarantees zero hard 4x4/8x8
     // mosaic block boundaries and zero ghost tracers on dark or bright motion.
-    let inv_2sigma2 = 0.5 / (sigma * sigma);
+    let (motion_sigma, motion_hard_cut): (f32, f32) = (sigma.max(1.0), hard_cut.max(1.0));
+    let motion_inv_2sigma2 = 0.5 / (motion_sigma * motion_sigma);
+    let (static_sigma, static_hard_cut): (f32, f32) = (28.0, 45.0);
+    let static_inv_2sigma2 = 0.5 / (static_sigma * static_sigma);
+    let static_weight = (weight * 1.45).min(0.68);
     let bands = if workers != 0 {
         workers.min(field.down.max(1))
     } else {
@@ -1272,7 +1312,8 @@ pub fn compensate_with_gate(
     parallel_for(bands.max(1), move |band| {
         let by_start = band * rows_per_band;
         let by_end = (by_start + rows_per_band).min(down);
-        let mut used = [false; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)
+        // 0 = skip, 1 = motion-gated blend, 2 = static zero-mean noise blend
+        let mut used = [0u8; (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)
             * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
         for by in by_start..by_end {
             for bx in 0..across {
@@ -1280,8 +1321,10 @@ pub fn compensate_with_gate(
                 let origin_x = bx * block;
                 let origin_y = by * block;
                 for slot in 0..parts * parts {
-                    used[slot] = motion.matched
-                        && sub_residual(
+                    used[slot] = if !motion.matched {
+                        0
+                    } else {
+                        let (mad, dc_diff) = sub_residual_and_dc(
                             current,
                             reference,
                             width,
@@ -1291,7 +1334,15 @@ pub fn compensate_with_gate(
                             motion.dx,
                             motion.dy,
                             sub,
-                        ) <= sub_limit;
+                        );
+                        if motion.dx == 0 && motion.dy == 0 && dc_diff <= 6.0 && mad <= static_sub_limit {
+                            2
+                        } else if mad <= sub_limit {
+                            1
+                        } else {
+                            0
+                        }
+                    };
                 }
                 for row in 0..block {
                     let y = origin_y + row;
@@ -1305,16 +1356,22 @@ pub fn compensate_with_gate(
                         }
                         let index = y * width + x;
                         let value = current[index];
-                        let result = if used[(row / sub) * parts + column / sub] {
+                        let mode = used[(row / sub) * parts + column / sub];
+                        let result = if mode != 0 {
                             let mx = (x as i32 + motion.dx).clamp(0, max_x) as usize;
                             let my = (y as i32 + motion.dy).clamp(0, max_y) as usize;
                             let matched = reference[my * width + mx];
                             let diff = (matched as f32 - value as f32).abs();
+                            let (hard_cut, inv_2sigma2, base_w) = if mode == 2 {
+                                (static_hard_cut, static_inv_2sigma2, static_weight)
+                            } else {
+                                (motion_hard_cut, motion_inv_2sigma2, weight)
+                            };
                             if diff >= hard_cut {
                                 value
                             } else {
                                 let gate = (-diff * diff * inv_2sigma2).exp();
-                                let eff_w = weight * gate;
+                                let eff_w = base_w * gate;
                                 (value as f32 + (matched as f32 - value as f32) * eff_w)
                                     .round()
                                     .clamp(0.0, 255.0) as u8
@@ -1629,6 +1686,7 @@ fn measure_three_planes(
         dy: 0,
         residual: 0.0,
         standing: 0.0,
+        standing_dc: 0.0,
     };
     let mut lfound = vec![zero; la * ld];
     let mut ufound = vec![zero; ca * cd];
@@ -1692,10 +1750,10 @@ fn measure_three_planes(
     )
 }
 
-/// The mean absolute difference of one sub-block at a measured motion,
+/// The mean absolute difference and absolute mean (DC) shift of one sub-block,
 /// reading through raw pointers so the caller can average a plane in place.
 #[allow(clippy::too_many_arguments)]
-unsafe fn sub_residual_ptr(
+unsafe fn sub_residual_and_dc_ptr(
     current: *const u8,
     reference: *const u8,
     width: usize,
@@ -1705,7 +1763,7 @@ unsafe fn sub_residual_ptr(
     dx: i32,
     dy: i32,
     size: usize,
-) -> f64 {
+) -> (f64, f64) {
     let samples = (size * size) as f64;
     let rx = x as i64 + i64::from(dx);
     let ry = y as i64 + i64::from(dy);
@@ -1720,28 +1778,43 @@ unsafe fn sub_residual_ptr(
         let rx = rx as usize;
         let ry = ry as usize;
         let mut total = 0u32;
+        let mut sum_l = 0i32;
+        let mut sum_r = 0i32;
         for row in 0..size {
             let lrow = current.add((y + row) * width + x);
             let rrow = reference.add((ry + row) * width + rx);
             for column in 0..size {
-                total += u32::from((*lrow.add(column)).abs_diff(*rrow.add(column)));
+                let l = *lrow.add(column);
+                let r = *rrow.add(column);
+                total += u32::from(l.abs_diff(r));
+                sum_l += i32::from(l);
+                sum_r += i32::from(r);
             }
         }
-        return f64::from(total) / samples;
+        return (
+            f64::from(total) / samples,
+            f64::from((sum_l - sum_r).abs()) / samples,
+        );
     }
     let max_x = width.saturating_sub(1) as i32;
     let max_y = height.saturating_sub(1) as i32;
     let mut total = 0f64;
+    let mut sum_l = 0f64;
+    let mut sum_r = 0f64;
     for row in 0..size {
         let cy = (y as i32 + row as i32).clamp(0, max_y) as usize;
         let ry = (y as i32 + row as i32 + dy).clamp(0, max_y) as usize;
         for column in 0..size {
             let cx = (x as i32 + column as i32).clamp(0, max_x) as usize;
             let rx2 = (x as i32 + column as i32 + dx).clamp(0, max_x) as usize;
-            total += f64::from((*current.add(cy * width + cx)).abs_diff(*reference.add(ry * width + rx2)));
+            let l = *current.add(cy * width + cx);
+            let r = *reference.add(ry * width + rx2);
+            total += f64::from(l.abs_diff(r));
+            sum_l += f64::from(l);
+            sum_r += f64::from(r);
         }
     }
-    total / samples
+    (total / samples, (sum_l - sum_r).abs() / samples)
 }
 
 /// Average one block row of a plane with the previous picture. The output
@@ -1761,28 +1834,34 @@ unsafe fn compensate_row(
     let block = field.block;
     let sub = MOTION_SUB_BLOCK.min(block);
     let parts = (block / sub).max(1);
+    let static_sub_limit = (field.limit + 8.0).max(20.0);
     let sub_limit = (field.limit + 3.0).min(28.0);
     let (base_sigma, base_cut): (f32, f32) = if weight > 0.55 {
         (14.0, 26.0)
     } else {
         (5.5, 13.0)
     };
-    let sigma = (field.limit as f32 * 0.90).clamp(base_sigma, 20.0);
-    let hard_cut = (field.limit as f32 * 1.85).clamp(base_cut, 38.0);
-    let inv_2sigma2 = 0.5 / (sigma * sigma);
+    let motion_sigma = (field.limit as f32 * 0.90).clamp(base_sigma, 20.0);
+    let motion_hard_cut = (field.limit as f32 * 1.85).clamp(base_cut, 38.0);
+    let motion_inv_2sigma2 = 0.5 / (motion_sigma * motion_sigma);
+    let (static_sigma, static_hard_cut): (f32, f32) = (28.0, 45.0);
+    let static_inv_2sigma2 = 0.5 / (static_sigma * static_sigma);
+    let static_weight = (weight * 1.45).min(0.68);
     let across = field.across;
     let motions: &[Motion] = &field.motion;
     let max_x = width.saturating_sub(1) as i32;
     let max_y = height.saturating_sub(1) as i32;
-    let mut used = [false;
+    let mut used = [0u8;
         (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK) * (MOTION_MAX_BLOCK / MOTION_SUB_BLOCK)];
     for bx in 0..across {
         let motion = motions[by * across + bx];
         let origin_x = bx * block;
         let origin_y = by * block;
         for slot in 0..parts * parts {
-            used[slot] = motion.matched
-                && sub_residual_ptr(
+            used[slot] = if !motion.matched {
+                0
+            } else {
+                let (mad, dc_diff) = sub_residual_and_dc_ptr(
                     current,
                     reference,
                     width,
@@ -1792,7 +1871,15 @@ unsafe fn compensate_row(
                     motion.dx,
                     motion.dy,
                     sub,
-                ) <= sub_limit;
+                );
+                if motion.dx == 0 && motion.dy == 0 && dc_diff <= 6.0 && mad <= static_sub_limit {
+                    2
+                } else if mad <= sub_limit {
+                    1
+                } else {
+                    0
+                }
+            };
         }
         for row in 0..block {
             let y = origin_y + row;
@@ -1806,16 +1893,22 @@ unsafe fn compensate_row(
                 }
                 let index = y * width + x;
                 let value = *current.add(index);
-                let result = if used[(row / sub) * parts + column / sub] {
+                let mode = used[(row / sub) * parts + column / sub];
+                let result = if mode != 0 {
                     let mx = (x as i32 + motion.dx).clamp(0, max_x) as usize;
                     let my = (y as i32 + motion.dy).clamp(0, max_y) as usize;
                     let matched = *reference.add(my * width + mx);
                     let diff = (matched as f32 - value as f32).abs();
+                    let (hard_cut, inv_2sigma2, base_w) = if mode == 2 {
+                        (static_hard_cut, static_inv_2sigma2, static_weight)
+                    } else {
+                        (motion_hard_cut, motion_inv_2sigma2, weight)
+                    };
                     if diff >= hard_cut {
                         value
                     } else {
                         let gate = (-diff * diff * inv_2sigma2).exp();
-                        let eff_w = weight * gate;
+                        let eff_w = base_w * gate;
                         (value as f32 + (matched as f32 - value as f32) * eff_w)
                             .round()
                             .clamp(0.0, 255.0) as u8

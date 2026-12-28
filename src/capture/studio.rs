@@ -12,8 +12,9 @@
 //!
 //! The module tree underneath is the white-room rebuild:
 //!
-//! - `sources`    what a layer can read: screen, window, camera, microphone,
-//!                media, SDI or colour - plus the mock and registry seams;
+//! - `sources`    what a layer can read: screen, window, a game window,
+//!                camera, microphone, media, SDI or colour - plus the mock
+//!                and registry seams;
 //! - `filters`    chroma key, colour correction and fit/fill geometry;
 //! - `scene`      scenes, layers and their persisted collection;
 //! - `compositor` the bottom-to-top layer renderer;
@@ -337,7 +338,7 @@ impl StudioSession {
             let Some(source) = sources.get_mut(&spec.id) else {
                 return Ok(None);
             };
-            let frame = match source.read_frame() {
+            let frame = match source.read_frame_at(pts_ms) {
                 Ok(frame) => {
                     failures.remove(&spec.id);
                     frame
@@ -519,7 +520,7 @@ impl StudioSession {
         self.step_with_audio_internal(pts_ms, audio.map(|(t, c, f)| (t, c, Some(f))), stems)
     }
 
-    fn step_with_audio_pts_and_stems(
+    pub(crate) fn step_with_audio_pts_and_stems(
         &mut self,
         pts_ms: u64,
         audio: Option<(u64, &AudioChunk)>,
@@ -670,7 +671,16 @@ impl StudioSession {
         self.flush_audio_f32_with_stems(audio_pts_ms, chunk, Some(program_f32), &[])
     }
 
-    fn flush_audio_f32_with_stems(
+    pub(crate) fn flush_audio_with_stems(
+        &mut self,
+        audio_pts_ms: u64,
+        chunk: &AudioChunk,
+        stems: &[&[f32]],
+    ) -> R<usize> {
+        self.flush_audio_f32_with_stems(audio_pts_ms, chunk, None, stems)
+    }
+
+    pub(crate) fn flush_audio_f32_with_stems(
         &mut self,
         audio_pts_ms: u64,
         chunk: &AudioChunk,

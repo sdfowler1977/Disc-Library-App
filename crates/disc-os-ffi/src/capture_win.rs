@@ -2971,6 +2971,8 @@ impl Mp4SinkWriter {
                 | EncodeVideoCodec::ProResLt
                 | EncodeVideoCodec::ProRes422
                 | EncodeVideoCodec::ProRes422Hq
+                | EncodeVideoCodec::ProRes4444
+                | EncodeVideoCodec::ProRes4444Xq
         ) {
             return Err(format!(
                 "{} must be encoded through the QuickTime ProRes container writer, not the Media Foundation MP4 sink",
