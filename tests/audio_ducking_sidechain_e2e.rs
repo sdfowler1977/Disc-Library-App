@@ -1,13 +1,14 @@
 //! End-to-end coverage of the broadcast sidechain ducking and per-source
-//! routing operation: real WAV fixtures in, a ducked program with six routed
-//! output tracks, a monitor mix and per-track stems out, through the CLI and
-//! the served MCP surface alike.
+//! routing operation: real WAV fixtures in, a ducked program with routed
+//! output tracks (default 6, runtime-configurable without a hardcoded
+//! ceiling), a monitor mix and per-track stems out, through the CLI and the
+//! served MCP surface alike.
 //!
 //! Every test runs the shipped `disc-library` binary against fixtures this
 //! file writes itself, so the assertions exercise the real engine rather than
 //! a stand-in: the sidechain detector closes on the voice source, the routing
-//! matrix spreads the sources across the six recording tracks, and no sample
-//! is ever dropped.
+//! matrix spreads the sources across the configured recording tracks, and no
+//! sample is ever dropped.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -35,7 +36,7 @@ impl Scratch {
     fn new(label: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
         let root = std::env::temp_dir()
-            .join("obs-audio-ducking-scratch")
+            .join("audio-ducking-scratch")
             .join(format!("{label}-{}-{id}", std::process::id()));
         fs::create_dir_all(&root).expect("the scratch folder is created");
         Scratch { root }
@@ -488,8 +489,9 @@ fn status_answers_with_the_effective_controls() {
     let explicit = ducking(
         root,
         r#"{"action":"status","threshold_db":-30.0,"ratio":8.0,"amount_db":12.0,
-            "attack_ms":20.0,"release_ms":400.0,"hold_ms":250.0}"#,
+            "attack_ms":20.0,"release_ms":400.0,"hold_ms":250.0,"max_output_tracks":16}"#,
     );
+    assert_eq!(explicit["max_output_tracks"], json!(16));
     assert_eq!(explicit["ducking"]["threshold_db"], json!(-30.0));
     assert_eq!(explicit["ducking"]["ratio"], json!(8.0));
     assert_eq!(explicit["ducking"]["amount_db"], json!(12.0));
@@ -1148,6 +1150,12 @@ fn served_rpc_executes_the_same_path() {
     assert_eq!(props["release_ms"]["maximum"], json!(5000.0));
     assert_eq!(props["hold_ms"]["minimum"], json!(0.0));
     assert_eq!(props["hold_ms"]["maximum"], json!(5000.0));
+    assert_eq!(props["max_output_tracks"]["type"], json!("integer"));
+    assert_eq!(props["max_output_tracks"]["minimum"], json!(1));
+    assert!(
+        props["max_output_tracks"].get("maximum").is_none(),
+        "max_output_tracks must not impose a hardcoded ceiling"
+    );
     let format_choices: Vec<Value> = disc_library::audio_codecs::FORMAT_CHOICES
         .iter()
         .map(|choice| json!(choice))
@@ -1162,7 +1170,10 @@ fn served_rpc_executes_the_same_path() {
     let item_props = item["properties"].as_object().expect("the source properties");
     assert_eq!(item_props["role"]["enum"], json!(["key", "ducked"]));
     assert_eq!(item_props["track"]["minimum"], json!(1));
-    assert_eq!(item_props["track"]["maximum"], json!(6));
+    assert!(
+        item_props["track"].get("maximum").is_none(),
+        "source track must not impose a hardcoded six-track ceiling"
+    );
     assert_eq!(item_props["gain_db"]["minimum"], json!(-24.0));
     assert_eq!(item_props["gain_db"]["maximum"], json!(24.0));
     assert_eq!(item_props["monitor"]["type"], json!("boolean"));
@@ -1302,6 +1313,9 @@ fn saved_settings_seed_the_operation_and_refuse_invalid_values() {
     let saved = settings_set(&data, "audio_ducking.hold_ms=0");
     assert_eq!(saved["key"], json!("audio_ducking.hold_ms"));
     assert_eq!(saved["value"], json!(0.0));
+    let saved = settings_set(&data, "audio_ducking.max_output_tracks=12");
+    assert_eq!(saved["key"], json!("audio_ducking.max_output_tracks"));
+    assert_eq!(saved["value"], json!(12));
     // The live-capture toggle is settable through the registry even though
     // the offline operation never reads it.
     let saved = settings_set(&data, "audio_ducking.enabled=true");
@@ -1311,10 +1325,14 @@ fn saved_settings_seed_the_operation_and_refuse_invalid_values() {
     let row = settings_get(&data, "audio_ducking.threshold_db");
     assert_eq!(row["key"], json!("audio_ducking.threshold_db"));
     assert_eq!(row["value"], json!(-30.0));
+    let track_row = settings_get(&data, "audio_ducking.max_output_tracks");
+    assert_eq!(track_row["key"], json!("audio_ducking.max_output_tracks"));
+    assert_eq!(track_row["value"], json!(12));
 
     // The status action reports the seeded controls; the untouched controls
     // keep their built-in values.
     let answer = ducking(&data, r#"{"action":"status"}"#);
+    assert_eq!(answer["max_output_tracks"], json!(12));
     assert_eq!(answer["ducking"]["threshold_db"], json!(-30.0));
     assert_eq!(answer["ducking"]["hold_ms"], json!(0.0));
     assert_eq!(answer["ducking"]["ratio"], json!(4.0));
@@ -1352,6 +1370,7 @@ fn saved_settings_seed_the_operation_and_refuse_invalid_values() {
         ("audio_ducking.attack_ms=0", "attack_ms"),
         ("audio_ducking.release_ms=5001", "release_ms"),
         ("audio_ducking.hold_ms=-1", "hold_ms"),
+        ("audio_ducking.max_output_tracks=0", "max_output_tracks"),
         ("audio_ducking.enabled=maybe", "true or false"),
         ("audio_ducking.nope=1", "nope"),
     ] {
@@ -1386,4 +1405,155 @@ fn saved_settings_seed_the_operation_and_refuse_invalid_values() {
         ducked["sources"][0]["ducked_frames"].as_u64().expect("ducked frames") > 80_000,
         "the seeded threshold still ducks the music"
     );
+}
+
+/// Routing to tracks greater than 6 works end-to-end on real WAV fixtures when
+/// configured via CLI request, saved settings, and served RPC, with real stem
+/// files written and verified on disk and no hardcoded ceiling.
+#[test]
+fn route_and_duck_supports_tracks_above_six_via_cli_settings_and_rpc() {
+    let scratch = Scratch::new("tracks-above-six");
+    let root = scratch.path();
+    let data = scratch.data();
+    let music = music_wav(root);
+    let voice = voice_wav(root);
+    let quiet = quiet_wav(root);
+    let short = short_wav(root);
+    fs::create_dir_all(&data).expect("the data folder exists");
+
+    // 1. CLI request with max_output_tracks=12 routes sources to tracks 1, 7, 8, and 12.
+    let cli_stems = root.join("cli-12-stems");
+    let cli_monitor = root.join("cli-12-monitor.wav");
+    let cli_sources = json!([
+        { "source": voice.display().to_string(), "role": "key", "track": 1, "monitor": true },
+        { "source": music.display().to_string(), "role": "ducked", "track": 7, "monitor": true },
+        { "source": short.display().to_string(), "role": "ducked", "track": 8 },
+        { "source": quiet.display().to_string(), "role": "ducked", "track": 12 },
+    ]);
+    let answer = ducking(
+        &data,
+        &request(
+            root,
+            "duck-12-tracks",
+            "duck",
+            cli_sources,
+            json!({
+                "max_output_tracks": 12,
+                "tracks_dir": cli_stems.display().to_string(),
+                "monitor": cli_monitor.display().to_string(),
+            }),
+        ),
+    );
+    assert_eq!(answer["action"], json!("duck"));
+    assert_eq!(answer["max_output_tracks"], json!(12));
+    assert_eq!(answer["audio_preserved"], json!(true));
+    let track_nums: Vec<u64> = answer["tracks"]
+        .as_array()
+        .expect("tracks array")
+        .iter()
+        .map(|entry| entry["track"].as_u64().expect("track number"))
+        .collect();
+    assert_eq!(track_nums, vec![1, 7, 8, 12]);
+    let stems = answer["stems"].as_array().expect("stems array");
+    assert_eq!(stems.len(), 4);
+    for expected_track in [1u64, 7, 8, 12] {
+        let stem_path = cli_stems.join(format!("track_{expected_track:02}.wav"));
+        assert!(
+            stem_path.is_file(),
+            "stem for track {expected_track} must be written at {}",
+            stem_path.display()
+        );
+        let (rate, ch, frames, rms) = read_wav_info_and_rms(&stem_path);
+        assert_eq!((rate, ch, frames), (RATE, 1, 88_200));
+        assert!(
+            rms > 0.0,
+            "stem for track {expected_track} must carry non-zero audio, got rms={rms}"
+        );
+    }
+    assert!(root.join("duck-12-tracks.wav").is_file());
+    assert!(cli_monitor.is_file());
+    assert!(
+        answer["sources"][1]["ducked_frames"].as_u64().unwrap_or(0) > 80_000,
+        "track 7 music must be ducked by track 1 voice"
+    );
+    assert!(
+        answer["sources"][1]["max_reduction_db"].as_f64().unwrap_or(0.0) > 6.0,
+        "track 7 reduction must exceed 6 dB"
+    );
+
+    // Exceeding the runtime-configured limit (13 > 12) is still refused cleanly.
+    let overflow_err = ducking_fails(
+        &data,
+        &request(
+            root,
+            "duck-12-overflow",
+            "route",
+            json!([{ "source": music.display().to_string(), "track": 13 }]),
+            json!({ "max_output_tracks": 12 }),
+        ),
+    );
+    assert!(
+        overflow_err.contains("1..=12"),
+        "overflow error should name configured track limit: {overflow_err}"
+    );
+
+    // 2. Saved setting audio_ducking.max_output_tracks=20 enables tracks 15 and 20
+    // without passing max_output_tracks in the request.
+    let saved = settings_set(&data, "audio_ducking.max_output_tracks=20");
+    assert_eq!(saved["value"], json!(20));
+    let settings_stems = root.join("settings-20-stems");
+    let seeded = ducking(
+        &data,
+        &request(
+            root,
+            "route-20-tracks",
+            "route",
+            json!([
+                { "source": voice.display().to_string(), "role": "key", "track": 15 },
+                { "source": music.display().to_string(), "role": "ducked", "track": 20 },
+            ]),
+            json!({ "tracks_dir": settings_stems.display().to_string() }),
+        ),
+    );
+    assert_eq!(seeded["max_output_tracks"], json!(20));
+    assert_eq!(seeded["audio_preserved"], json!(true));
+    for expected_track in [15u64, 20] {
+        let stem_path = settings_stems.join(format!("track_{expected_track:02}.wav"));
+        assert!(
+            stem_path.is_file(),
+            "saved-setting stem track_{expected_track:02}.wav must exist"
+        );
+        let (rate, ch, frames, rms) = read_wav_info_and_rms(&stem_path);
+        assert_eq!((rate, ch, frames), (RATE, 1, 88_200));
+        assert!(rms > 0.0);
+    }
+
+    // 3. Served RPC supports higher runtime-configured track counts (32) with no
+    // hardcoded ceiling and writes track_32.wav on disk.
+    let server = Server::start(&data);
+    let rpc_stems = root.join("rpc-32-stems");
+    let rpc_out = root.join("rpc-32-out.wav");
+    let rpc_answer = server.call(
+        "audio_ducking",
+        json!({
+            "action": "duck",
+            "max_output_tracks": 32,
+            "sources": [
+                { "source": voice.display().to_string(), "role": "key", "track": 1 },
+                { "source": music.display().to_string(), "role": "ducked", "track": 32 },
+            ],
+            "output": rpc_out.display().to_string(),
+            "tracks_dir": rpc_stems.display().to_string(),
+        }),
+    );
+    assert_eq!(rpc_answer["isError"], json!(false), "RPC with 32 tracks succeeds: {rpc_answer}");
+    let content = &rpc_answer["structuredContent"];
+    assert_eq!(content["max_output_tracks"], json!(32));
+    assert_eq!(content["audio_preserved"], json!(true));
+    let track_32 = rpc_stems.join("track_32.wav");
+    assert!(track_32.is_file(), "RPC stem track_32.wav must exist on disk");
+    let (rate, ch, frames, rms) = read_wav_info_and_rms(&track_32);
+    assert_eq!((rate, ch, frames), (RATE, 1, 88_200));
+    assert!(rms > 0.0);
+    assert!(rpc_out.is_file());
 }

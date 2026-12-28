@@ -7,8 +7,9 @@
 //! runs block by block inside the live capture mixer, so what the stream
 //! hears and what the recorder keeps come from one signal chain.
 //!
-//! The routing matrix sends every source to one of the six recording output
-//! tracks and to the monitoring bus. Mixed sample rates and channel layouts
+//! The routing matrix sends every source to a configured recording output
+//! track (defaulting to 6 tracks and configurable at runtime without a fixed
+//! ceiling) and to the monitoring bus. Mixed sample rates and channel layouts
 //! are conformed via windowed-sinc resampling and channel-matrix remixing,
 //! independent ducked sources and output tracks execute in parallel across
 //! bounded CPU workers with deterministic ordering, and no sample is ever
@@ -20,8 +21,9 @@
 use serde_json::{json, Value};
 use std::thread;
 
-/// The number of recording output tracks a source can be routed to.
-pub const MAX_OUTPUT_TRACKS: usize = 6;
+/// Default number of recording output tracks when none is configured.
+/// Callers may configure any positive track count at runtime.
+pub const DEFAULT_OUTPUT_TRACKS: usize = 6;
 
 /// Default ducking threshold: the key (voice) level in dBFS at which ducking begins.
 pub const DEFAULT_THRESHOLD_DB: f64 = -24.0;
@@ -65,6 +67,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "attack_ms",
     "release_ms",
     "hold_ms",
+    "max_output_tracks",
 ];
 
 /// The validated ducking controls. Every field is a finite number inside the
@@ -83,6 +86,8 @@ pub struct DuckSettings {
     pub release_ms: f64,
     /// Time the duck stays closed after the key goes quiet (ms).
     pub hold_ms: f64,
+    /// Number of supported recording output tracks (`>= 1`, runtime-configurable).
+    pub max_output_tracks: usize,
 }
 
 impl Default for DuckSettings {
@@ -94,13 +99,14 @@ impl Default for DuckSettings {
             attack_ms: DEFAULT_ATTACK_MS,
             release_ms: DEFAULT_RELEASE_MS,
             hold_ms: DEFAULT_HOLD_MS,
+            max_output_tracks: DEFAULT_OUTPUT_TRACKS,
         }
     }
 }
 
 impl DuckSettings {
-    /// Read the six ducking fields from a request object, defaulting each
-    /// field the request omits, then validate the whole set.
+    /// Read the ducking and routing fields from a request object, defaulting
+    /// each field the request omits, then validate the whole set.
     pub fn from_values(x: &Value) -> Result<Self, String> {
         let base = Self::default();
         let settings = Self {
@@ -110,6 +116,7 @@ impl DuckSettings {
             attack_ms: number_field(x, "attack_ms", base.attack_ms)?,
             release_ms: number_field(x, "release_ms", base.release_ms)?,
             hold_ms: number_field(x, "hold_ms", base.hold_ms)?,
+            max_output_tracks: usize_field(x, "max_output_tracks", base.max_output_tracks)?,
         };
         settings.validate()?;
         Ok(settings)
@@ -166,6 +173,11 @@ impl DuckSettings {
                 self.hold_ms
             ));
         }
+        if self.max_output_tracks == 0 {
+            return Err(
+                "Invalid audio_ducking max_output_tracks 0: must be at least 1".into(),
+            );
+        }
         Ok(())
     }
 
@@ -194,6 +206,16 @@ fn number_field(x: &Value, key: &str, default: f64) -> Result<f64, String> {
         Some(v) => v
             .as_f64()
             .ok_or_else(|| format!("Invalid audio_ducking {key}: expected a number")),
+    }
+}
+
+fn usize_field(x: &Value, key: &str, default: usize) -> Result<usize, String> {
+    match x.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| format!("Invalid audio_ducking {key}: expected a positive integer")),
     }
 }
 
@@ -233,7 +255,7 @@ impl Role {
 pub struct SourceRoute {
     /// Index of the source in the input list.
     pub source: usize,
-    /// Output track, `1..=MAX_OUTPUT_TRACKS`.
+    /// Output track, `1..=max_output_tracks`.
     pub track: usize,
     /// Whether the source is also summed into the monitor mix.
     pub monitor: bool,
@@ -294,7 +316,7 @@ pub struct SourceStats {
 /// One recording output track and the sources summed into it.
 #[derive(Clone, Debug)]
 pub struct TrackPlan {
-    /// The output track number, `1..=MAX_OUTPUT_TRACKS`.
+    /// The output track number, `1..=max_output_tracks`.
     pub track: usize,
     /// Indices of the sources routed to this track.
     pub sources: Vec<usize>,
@@ -480,8 +502,15 @@ impl DuckEngine {
     }
 }
 
-/// Validate a routing matrix against the source list and the product bounds.
-fn validate_routes(inputs: usize, routes: &[SourceRoute]) -> Result<(), String> {
+/// Validate a routing matrix against the source list and configured output track count.
+fn validate_routes(
+    inputs: usize,
+    routes: &[SourceRoute],
+    max_output_tracks: usize,
+) -> Result<(), String> {
+    if max_output_tracks == 0 {
+        return Err("Invalid audio_ducking max_output_tracks 0: must be at least 1".into());
+    }
     if routes.is_empty() {
         return Err("audio_ducking needs at least one routed source".into());
     }
@@ -500,9 +529,9 @@ fn validate_routes(inputs: usize, routes: &[SourceRoute]) -> Result<(), String> 
             ));
         }
         seen[route.source] = true;
-        if route.track < 1 || route.track > MAX_OUTPUT_TRACKS {
+        if route.track < 1 || route.track > max_output_tracks {
             return Err(format!(
-                "Invalid audio_ducking route: track {} must be 1..={MAX_OUTPUT_TRACKS}",
+                "Invalid audio_ducking route: track {} must be 1..={max_output_tracks}",
                 route.track
             ));
         }
@@ -913,7 +942,7 @@ pub fn route_and_duck(
     channels: usize,
     duck: bool,
 ) -> Result<RoutingOutput, String> {
-    let max_workers = worker_count(inputs.len().max(MAX_OUTPUT_TRACKS + 1));
+    let max_workers = worker_count(inputs.len().max(routes.len() + 1));
     route_and_duck_with_workers(inputs, routes, settings, sample_rate, channels, duck, max_workers)
 }
 
@@ -935,7 +964,7 @@ fn route_and_duck_with_workers(
     if sample_rate == 0 {
         return Err("Invalid audio_ducking sample_rate: expected at least 1".into());
     }
-    validate_routes(inputs.len(), routes)?;
+    validate_routes(inputs.len(), routes, settings.max_output_tracks)?;
     let mut frames_per_source = Vec::with_capacity(inputs.len());
     let mut frames = 0usize;
     for input in inputs {
@@ -1193,12 +1222,12 @@ fn route_and_duck_with_workers(
 }
 
 /// The status report the `status` action answers with: the effective ducking
-/// controls and the product bounds, with no file access at all.
+/// controls and configured track count, with no file access at all.
 pub fn status_report(settings: &DuckSettings) -> Value {
     json!({
         "operation": "audio_ducking",
         "action": "status",
-        "max_output_tracks": MAX_OUTPUT_TRACKS,
+        "max_output_tracks": settings.max_output_tracks,
         "actions": ["duck", "route", "status"],
         "roles": ["key", "ducked"],
         "ducking": {
@@ -1284,7 +1313,8 @@ mod tests {
         assert_eq!(settings.attack_ms, 10.0);
         assert_eq!(settings.release_ms, 250.0);
         assert_eq!(settings.hold_ms, 120.0);
-        assert_eq!(MAX_OUTPUT_TRACKS, 6);
+        assert_eq!(settings.max_output_tracks, DEFAULT_OUTPUT_TRACKS);
+        assert_eq!(DEFAULT_OUTPUT_TRACKS, 6);
     }
 
     #[test]
@@ -1298,6 +1328,7 @@ mod tests {
             "attack_ms": 5.0,
             "release_ms": 500.0,
             "hold_ms": 0.0,
+            "max_output_tracks": 16,
         }))
         .unwrap();
         assert_eq!(explicit.threshold_db, -30.0);
@@ -1306,6 +1337,7 @@ mod tests {
         assert_eq!(explicit.attack_ms, 5.0);
         assert_eq!(explicit.release_ms, 500.0);
         assert_eq!(explicit.hold_ms, 0.0);
+        assert_eq!(explicit.max_output_tracks, 16);
     }
 
     #[test]
@@ -1325,6 +1357,7 @@ mod tests {
             (|s| s.hold_ms = -1.0, "hold"),
             (|s| s.hold_ms = 5001.0, "hold"),
             (|s| s.ratio = f64::NAN, "finite"),
+            (|s| s.max_output_tracks = 0, "max_output_tracks"),
         ];
         for (mutate, needle) in cases {
             let mut candidate = base;
@@ -1706,13 +1739,28 @@ mod tests {
         let mut saved = serde_json::Map::new();
         saved.insert("threshold_db".into(), json!(-30.0));
         saved.insert("hold_ms".into(), json!(0.0));
+        saved.insert("max_output_tracks".into(), json!(16));
         assert!(validate_defaults(&saved).is_ok());
         saved.insert("mystery".into(), json!(1.0));
         assert!(validate_defaults(&saved).unwrap_err().contains("mystery"));
 
         assert!(validate_default_field("ratio", json!(6.0)).is_ok());
         assert!(validate_default_field("ratio", json!(0.2)).unwrap_err().contains("ratio"));
+        assert!(validate_default_field("max_output_tracks", json!(12)).is_ok());
+        assert!(validate_default_field("max_output_tracks", json!(128)).is_ok());
+        assert!(validate_default_field("max_output_tracks", json!(0))
+            .unwrap_err()
+            .contains("max_output_tracks"));
+        assert!(validate_default_field("max_output_tracks", json!(-4))
+            .unwrap_err()
+            .contains("max_output_tracks"));
         assert!(validate_default_field("mystery", json!(1.0)).unwrap_err().contains("mystery"));
+
+        let custom = DuckSettings {
+            max_output_tracks: 24,
+            ..settings()
+        };
+        assert_eq!(status_report(&custom)["max_output_tracks"], 24);
 
         // The live-capture toggle validates as a plain boolean; the offline
         // operation document refuses it because the operation never reads it.
@@ -1837,5 +1885,53 @@ mod tests {
             assert_eq!(a.ducked_frames, b.ducked_frames);
             assert_eq!(a.max_reduction_db, b.max_reduction_db);
         }
+    }
+
+    #[test]
+    fn routing_supports_more_than_six_tracks_without_hardcoded_ceiling() {
+        let rate = 48_000;
+        let frames = 4_800;
+        let voice = tone(frames, 1, 0.8, 1_000.0, rate);
+        let bed = tone(frames, 1, 0.4, 440.0, rate);
+        let inputs = vec![
+            SourceInput {
+                samples: &voice,
+                role: Role::Key,
+                label: "voice.wav".into(),
+            },
+            SourceInput {
+                samples: &bed,
+                role: Role::Ducked,
+                label: "bed_track_7.wav".into(),
+            },
+            SourceInput {
+                samples: &bed,
+                role: Role::Ducked,
+                label: "bed_track_12.wav".into(),
+            },
+            SourceInput {
+                samples: &bed,
+                role: Role::Ducked,
+                label: "bed_track_64.wav".into(),
+            },
+        ];
+        let custom = DuckSettings {
+            max_output_tracks: 64,
+            ..settings()
+        };
+        let routes = vec![route(0, 1), route(1, 7), route(2, 12), route(3, 64)];
+        let output = route_and_duck(&inputs, &routes, &custom, rate, 1, true).unwrap();
+        let track_numbers: Vec<usize> = output.tracks.iter().map(|t| t.track).collect();
+        assert_eq!(track_numbers, vec![1, 7, 12, 64]);
+        assert_eq!(output.track_samples.len(), 4);
+        assert!(output.stats[1].ducked_frames > 4_000);
+        assert!(output.stats[2].ducked_frames > 4_000);
+        assert!(output.stats[3].ducked_frames > 4_000);
+        assert_eq!(output.stats[3].track, 64);
+
+        // Exceeding the runtime-configured limit is refused with that configured limit.
+        let err = route_and_duck(&inputs, &[route(0, 1), route(1, 7), route(2, 12), route(3, 65)], &custom, rate, 1, true)
+            .unwrap_err();
+        assert!(err.contains("1..=64"), "expected configured limit in error: {err:?}");
     }
 }

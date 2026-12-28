@@ -1794,8 +1794,9 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
 /// Broadcast sidechain ducking and per-source routing over real files. The
 /// `duck` action lowers every `ducked` source by the summed `key` sources
 /// with the validated threshold, ratio, amount, attack, release and hold
-/// controls, then routes every source to one of the six recording output
-/// tracks and to the monitoring bus. The `route` action performs the same
+/// controls, then routes every source to the configured recording output
+/// tracks (default 6, runtime-configurable via `max_output_tracks`) and to
+/// the monitoring bus. The `route` action performs the same
 /// routing without ducking. The `status` action answers with the effective
 /// controls and needs no files at all. No sample is ever dropped: a source
 /// shorter than the program keeps its frames on its own track.
@@ -1824,8 +1825,8 @@ struct DuckingSource {
     audio_track: Option<usize>,
 }
 
-fn parse_ducking_sources(x: &Value) -> Result<Vec<DuckingSource>, String> {
-    use disc_library::audio_ducking::{GAIN_MAX_DB, MAX_OUTPUT_TRACKS};
+fn parse_ducking_sources(x: &Value, max_output_tracks: usize) -> Result<Vec<DuckingSource>, String> {
+    use disc_library::audio_ducking::GAIN_MAX_DB;
     let items = match x.get("sources") {
         None => return Err("audio_ducking needs a sources list".into()),
         Some(Value::Array(items)) if items.is_empty() => {
@@ -1862,9 +1863,9 @@ fn parse_ducking_sources(x: &Value) -> Result<Vec<DuckingSource>, String> {
         };
         let track = optional_usize(item, "track", &format!("audio_ducking sources[{index}]"))?;
         if let Some(track) = track {
-            if track < 1 || track > MAX_OUTPUT_TRACKS {
+            if track < 1 || track > max_output_tracks {
                 return Err(format!(
-                    "Invalid audio_ducking sources[{index}] track {track}: must be 1..={MAX_OUTPUT_TRACKS}"
+                    "Invalid audio_ducking sources[{index}] track {track}: must be 1..={max_output_tracks}"
                 ));
             }
         }
@@ -1898,7 +1899,7 @@ fn parse_ducking_sources(x: &Value) -> Result<Vec<DuckingSource>, String> {
 
 fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
     use disc_library::audio_ducking::{
-        route_and_duck, DuckSettings, SourceInput, SourceRoute, MAX_OUTPUT_TRACKS,
+        route_and_duck, DuckSettings, SourceInput, SourceRoute,
     };
     let settings = DuckSettings::from_values(x)?;
     let output = field(x, "output")?.to_owned();
@@ -1907,7 +1908,7 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
     let format = optional_str(x, "format")?;
     let bitrate = bitrate_from_input(x)?;
 
-    let parsed = parse_ducking_sources(x)?;
+    let parsed = parse_ducking_sources(x, settings.max_output_tracks)?;
     let source_paths: Vec<&str> = parsed.iter().map(|source| source.path.as_str()).collect();
     validate_new_output_path(&output, &source_paths)?;
     if let Some(dir) = tracks_dir {
@@ -2000,8 +2001,8 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
         (loaded.iter().map(|(_, track)| track.clone()).collect(), None)
     };
 
-    // Sources without an explicit track are assigned in order across the six
-    // recording tracks; explicit tracks may share a track, which sums them.
+    // Sources without an explicit track are assigned in order across the
+    // configured recording tracks; explicit tracks may share a track, which sums them.
     let mut next_auto = 1usize;
     let mut routes: Vec<SourceRoute> = Vec::with_capacity(parsed.len());
     for (index, source) in parsed.iter().enumerate() {
@@ -2009,7 +2010,7 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
             Some(track) => track,
             None => {
                 let track = next_auto;
-                next_auto = if next_auto >= MAX_OUTPUT_TRACKS {
+                next_auto = if next_auto >= settings.max_output_tracks {
                     1
                 } else {
                     next_auto + 1
@@ -2207,6 +2208,7 @@ fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
         Ok(json!({
             "operation": "audio_ducking",
             "action": if duck { "duck" } else { "route" },
+            "max_output_tracks": settings.max_output_tracks,
             "output": norm_output.display().to_string(),
             "format": receipt.format.extension(),
             "channels": channels,

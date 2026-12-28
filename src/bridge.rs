@@ -1,5 +1,6 @@
 pub(crate) mod transition;
 use crate::queue::{home, Job};
+use crate::screen_capture::engine::EngineMode;
 use std::{
     fs,
     ops::{Deref, DerefMut},
@@ -149,7 +150,7 @@ use crate::{capture_playbooks, replay_buffer};
 
 use crate::screen_capture::{
     config::{EngineSettings, EncoderPreference},
-    engine::{self as capture_engine, EngineMode},
+    engine as capture_engine,
     studio::{
         scene::{Layer, Scene, SceneSet, SourceSpec},
         blend_transition_frames,
@@ -249,6 +250,7 @@ struct StudioState {
     settings: EngineSettings,
     capture: Option<RunningCapture>,
     stream: Option<RunningCapture>,
+    pending_stream: Option<Arc<AtomicBool>>,
     audio: std::collections::BTreeMap<u64, AudioTrackState>,
     application_inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
     track_count: u64,
@@ -265,6 +267,7 @@ struct StudioState {
     tray_replay: Arc<Mutex<crate::capture_tray_replay::TrayReplayController>>,
     tray_drainer: Option<crate::capture_tray_replay::ReplayTapDrainer>,
     control: Arc<Mutex<crate::screen_capture::studio::recorder::LiveCaptureControl>>,
+    preview_scene: Option<String>,
     hotkeys: Option<crate::hotkey_macros::Engine>,
     hotkey_profile_path: Option<PathBuf>,
     events: std::collections::VecDeque<StudioEvent>,
@@ -462,6 +465,28 @@ impl StudioState {
         Some((metadata.modified().ok()?, metadata.len()))
     }
 
+    // Explicit collection switches and settings polling can observe the same
+    // write in either order. Publish on the first actual scene change only.
+    fn reload_scene_set(&mut self, stamp: Option<(std::time::SystemTime, u64)>) {
+        let next = SceneSet::load_or_default();
+        self.scene_stamp = stamp;
+        if next == self.scenes {
+            return;
+        }
+        self.scenes = next;
+        let Ok(scenes) = &self.scenes else { return };
+        if self.preview_scene.as_ref().is_some_and(|name| find_scene(scenes, name).is_none()) {
+            self.preview_scene = None;
+        }
+        let count = self.source_count();
+        for running in self.capture.iter_mut().chain(self.stream.iter_mut()) {
+            running.audio_source_count = count;
+        }
+        let mut ctrl = self.control.lock().unwrap_or_else(|p| p.into_inner());
+        ctrl.camera.set_preview_scene(self.preview_scene.clone());
+        ctrl.publish_scenes(scenes, None);
+    }
+
     fn scene_set(&self) -> R<&SceneSet> {
         self.scenes.as_ref().map_err(Clone::clone)
     }
@@ -613,9 +638,24 @@ impl StudioState {
             selected_playbook = pad_widget.selected_playbook().map(str::to_owned);
             pad_grid = pad_widget.grid_size();
         }
+        crate::screen_capture::settings::apply_studio(&mut settings, &limits)?;
         let control = Arc::new(Mutex::new(
             crate::screen_capture::studio::recorder::LiveCaptureControl::default(),
         ));
+        {
+            let vcam_source = limits
+                .get_text("output.virtual_camera_source")
+                .unwrap_or_else(|_| "program".to_owned());
+            let vcam_scene = limits
+                .get_text("output.virtual_camera_scene")
+                .unwrap_or_default();
+            let feed = crate::program_camera::FeedSource::from_settings(&vcam_source, &vcam_scene);
+            control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .camera
+                .set_feed_source(feed, None);
+        }
         let profile_file = default_hotkey_profile_path(&limits);
         let (hotkeys, hotkey_profile_path) = if profile_file.is_file() {
             match crate::hotkey_macros::Engine::load(&profile_file) {
@@ -646,6 +686,7 @@ impl StudioState {
             settings,
             capture: None,
             stream: None,
+            pending_stream: None,
             audio: Default::default(),
             application_inputs: Vec::new(),
             track_count,
@@ -663,6 +704,7 @@ impl StudioState {
             tray_replay: Arc::new(Mutex::new(tray_replay)),
             tray_drainer: None,
             control,
+            preview_scene: None,
             hotkeys,
             hotkey_profile_path,
             events: std::collections::VecDeque::new(),
@@ -2417,6 +2459,100 @@ fn safe_source_token(text: &str, fallback: &str) -> String {
 }
 
 impl Studio {
+    fn resolve_preview_scene_in(st: &StudioState, target: Option<&str>) -> R<Option<String>> {
+        match target.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => {
+                let scenes = st.scene_set()?;
+                let idx = match name.parse::<usize>() {
+                    Ok(i) if i < scenes.scenes.len() => i,
+                    Ok(_) => return Err(format!("The scene set holds {} scenes", scenes.scenes.len())),
+                    Err(_) => find_scene(scenes, name)
+                        .ok_or_else(|| format!("The scene '{name}' does not exist"))?,
+                };
+                Ok(Some(scenes.scenes[idx].name.clone()))
+            }
+            None => Ok(None),
+        }
+    }
+
+    fn preview_scene(&self) -> Option<String> {
+        self.lock().preview_scene.clone()
+    }
+
+    fn apply_preview_scene(&self, resolved: Option<String>) {
+        let mut st = self.lock();
+        st.preview_scene = resolved.clone();
+        st.control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .camera
+            .set_preview_scene(resolved);
+    }
+
+    fn validate_camera_settings(
+        &self,
+        reg: &crate::settings_registry::SettingsRegistry,
+        preview_override: Option<Option<&str>>,
+    ) -> R<Option<Option<String>>> {
+        self.refresh_settings()?;
+        let st = self.lock();
+        let enabled = reg
+            .get_bool("output.virtual_camera_enabled")
+            .map_err(|e| e.to_string())?;
+        let resolved_preview = match preview_override {
+            Some(target) => Some(Self::resolve_preview_scene_in(&st, target)?),
+            None => None,
+        };
+        let effective_preview = match &resolved_preview {
+            Some(opt) => opt.as_deref(),
+            None => st.preview_scene.as_deref(),
+        };
+        if enabled {
+            let scenes = st.scene_set()?;
+            crate::engine_cli::validate_virtual_camera_settings_against_scenes(
+                reg,
+                scenes,
+                effective_preview,
+            )?;
+        }
+        Ok(resolved_preview)
+    }
+
+    fn configure_camera(&self) -> R<()> {
+        let st = self.lock();
+        let enabled = st.limits.get_bool("output.virtual_camera_enabled").map_err(|e| e.to_string())?;
+        let source = st
+            .limits
+            .get_text("output.virtual_camera_source")
+            .unwrap_or_else(|_| "program".to_owned());
+        let scene = st
+            .limits
+            .get_text("output.virtual_camera_scene")
+            .unwrap_or_default();
+        let feed_source = crate::program_camera::FeedSource::from_settings(&source, &scene);
+        if enabled {
+            let scenes = st.scene_set()?;
+            feed_source.resolve_scene_index(scenes, st.preview_scene.as_deref())?;
+        }
+        let standalone = st.capture.is_none() && st.stream.is_none();
+        let mut ctrl = st.control.lock().map_err(|_| "Camera control unavailable")?;
+        ctrl.camera.set_ring_capacity(&st.limits);
+        ctrl.camera.set_feed_source(feed_source, st.preview_scene.clone());
+        ctrl.camera.configure(enabled, &st.settings, standalone);
+        Ok(())
+    }
+
+    fn set_preview_scene(&self, target: Option<&str>) -> R<Option<String>> {
+        let mut st = self.lock();
+        let resolved = Self::resolve_preview_scene_in(&st, target)?;
+        st.preview_scene = resolved.clone();
+        st.control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .camera
+            .set_preview_scene(resolved.clone());
+        Ok(resolved)
+    }
     fn refresh_settings(&self) -> R<()> {
         let limits = crate::engine_cli::runtime_settings()?;
         crate::engine_cli::sync_memory_budget_settings()?;
@@ -2439,17 +2575,7 @@ impl Studio {
         // Notice external repairs and edits without parsing the file on every UI frame.
         let stamp = StudioState::scene_stamp();
         if stamp != st.scene_stamp {
-            st.scene_stamp = stamp;
-            st.scenes = SceneSet::load_or_default();
-            if st.scenes.is_ok() {
-                let count = st.source_count();
-                if let Some(cap) = st.capture.as_mut() {
-                    cap.audio_source_count = count;
-                }
-                if let Some(stream) = st.stream.as_mut() {
-                    stream.audio_source_count = count;
-                }
-            }
+            st.reload_scene_set(stamp);
         }
         let new_mode = limits.mode().key().to_owned();
         let new_configured_retention = configured_replay_retention_ms(&limits)?;
@@ -2521,6 +2647,28 @@ impl Studio {
                 held.set_settings(crate::live_chapter_markers::LiveSettings::from_registry(
                     &limits,
                 ));
+            }
+        }
+        let enabled = limits.get_bool("output.virtual_camera_enabled").unwrap_or(false);
+        let source = limits
+            .get_text("output.virtual_camera_source")
+            .unwrap_or_else(|_| "program".to_owned());
+        let scene = limits
+            .get_text("output.virtual_camera_scene")
+            .unwrap_or_default();
+        let feed_source = crate::program_camera::FeedSource::from_settings(&source, &scene);
+        {
+            let mut ctrl = st.control.lock().unwrap_or_else(|e| e.into_inner());
+            if ["streaming_outputs", "stream.max_buffer_frames", "memory_budget.mode"].iter()
+                .any(|key| limits.get_with_origin(key).ok() != st.limits.get_with_origin(key).ok())
+            {
+                ctrl.camera.set_ring_capacity(&limits);
+            }
+            ctrl.camera.set_feed_source(feed_source, st.preview_scene.clone());
+            if enabled != st.limits.get_bool("output.virtual_camera_enabled").unwrap_or(false)
+                && (!enabled || st.capture.is_some() || st.stream.is_some())
+            {
+                ctrl.camera.configure(enabled, &st.settings, false);
             }
         }
         if limits.get_with_origin("video.transition_kind").ok() != st.limits.get_with_origin("video.transition_kind").ok() {
@@ -2611,9 +2759,10 @@ impl Studio {
     /// collection switch, import or rename wrote it.
     fn reload_scenes_from_disk(&self) -> R<()> {
         let mut st = self.lock();
-        st.scene_stamp = StudioState::scene_stamp();
-        st.scenes = SceneSet::load_or_default();
-        st.scene_set().map(|_| ())
+        st.reload_scene_set(StudioState::scene_stamp());
+        st.scene_set()?;
+        crate::output_projector::notify_live_refresh();
+        Ok(())
     }
 
     /// Synchronize live studio capture/encoder settings from persisted
@@ -2985,14 +3134,13 @@ impl Studio {
             "macros": 0,
             "rules": 0,
         }));
-        let (latest_metrics, fg_title, fg_process, vcam_frames, vcam_status, transition_error) = {
+        let (latest_metrics, fg_title, fg_process, camera, transition_error) = {
             let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
             (
                 ctrl.latest_metrics.clone(),
                 ctrl.window_title.clone(),
                 ctrl.window_process.clone(),
-                ctrl.virtual_camera_frames,
-                ctrl.virtual_camera_status.clone(),
+                ctrl.camera.status(),
                 ctrl.transition_error.clone(),
             )
         };
@@ -3004,6 +3152,27 @@ impl Studio {
             .limits
             .get_text("output.virtual_camera_source")
             .unwrap_or_else(|_| "program".into());
+        let vcam_scene = st
+            .limits
+            .get_text("output.virtual_camera_scene")
+            .unwrap_or_default();
+        let vcam_feed = crate::program_camera::FeedSource::from_settings(&vcam_source, &vcam_scene);
+        let vcam_preview_scene = crate::program_camera::FeedSource::Preview
+            .resolve_scene_index(scenes, st.preview_scene.as_deref())
+            .ok()
+            .and_then(|idx| scenes.scenes.get(idx))
+            .map(|s| s.name.clone())
+            .unwrap_or_default();
+        let vcam_resolved_scene = if !camera.resolved_scene.is_empty() {
+            camera.resolved_scene.clone()
+        } else {
+            vcam_feed
+                .resolve_scene_index(scenes, st.preview_scene.as_deref())
+                .ok()
+                .and_then(|idx| scenes.scenes.get(idx))
+                .map(|s| s.name.clone())
+                .unwrap_or_default()
+        };
         let vcam_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback()
             .map(|p| p.display().to_string());
         let metrics = latest_metrics.map(|m| json!({
@@ -3032,7 +3201,7 @@ impl Studio {
                     "frames": running.handle.frames(),
                     "state": if finished { "finished" } else { "running" },
                 })
-            }).unwrap_or_else(|| json!({"running": false})),
+            }).unwrap_or_else(|| json!({"running": false, "starting": st.pending_stream.is_some()})),
             "scene": {
                 "active": scenes.active,
                 "name": scenes.active_scene().map(|s| s.name.clone()).unwrap_or_default(),
@@ -3063,6 +3232,8 @@ impl Studio {
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
+                "collection": st.limits.get_text("scene_collections.active_collection").unwrap_or_default(),
+                "profile": st.limits.get_text("scene_collections.active_profile").unwrap_or_default(),
                 "layout": st.limits.get_text("pro.layout").unwrap_or_else(|_| "broadcast".into()),
                 "studio_mode": st.limits.get_bool("studio.studio_mode").unwrap_or(false),
                 "container": st.limits.get_text("output.container").unwrap_or_else(|_| "mp4".into()),
@@ -3073,16 +3244,22 @@ impl Studio {
                 "virtual_camera": {
                     "enabled": vcam_enabled,
                     "source": vcam_source,
-                    "frames_published": vcam_frames,
+                    "scene": vcam_scene,
+                    "preview_scene": vcam_preview_scene,
+                    "resolved_scene": vcam_resolved_scene,
+                    "frames_published": camera.frames,
+                    "ipc_frames": camera.ipc_frames,
+                    "ring_frames": camera.ring_frames,
+                    "ring_depth": camera.ring_depth,
+                    "ring_error": camera.ring_error,
+                    "os_sink_active": vcam_enabled && camera.active,
                     "os_loopback_device": vcam_dev,
                     "status": if !vcam_enabled {
                         "disabled".to_owned()
-                    } else if !vcam_status.is_empty() {
-                        vcam_status
-                    } else if vcam_dev.is_some() {
-                        "ready (OS V4L2 loopback detected)".to_owned()
+                    } else if !camera.detail.is_empty() {
+                        camera.detail
                     } else {
-                        "internal feed armed (no OS v4l2loopback kernel device present)".to_owned()
+                        "Armed for Studio capture".to_owned()
                     },
                 },
             },
@@ -3290,6 +3467,10 @@ impl Studio {
     }
 
     fn capture_start(&self, name: Option<&str>, scene: Option<&str>) -> R<V> {
+        self.start_recording(name, scene, None)
+    }
+
+    fn start_recording(&self, name: Option<&str>, scene: Option<&str>, desktop: Option<(&EngineSettings, &Path)>) -> R<V> {
         let (result, event) = {
             let mut st = self.lock();
             self.reap_finished_capture(&mut st);
@@ -3304,6 +3485,7 @@ impl Studio {
                 scenes.save()?;
             }
             let name = match name {
+                Some(name) if desktop.is_some() => name.to_owned(),
                 Some(name) => sanitize_name(name)?,
                 None => {
                     let tpl = st
@@ -3326,6 +3508,7 @@ impl Studio {
                 .filter(|text| !text.is_empty())
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home().join("captures"));
+            let out_dir = desktop.map_or(out_dir, |(_, path)| path.to_owned());
             fs::create_dir_all(&out_dir).s()?;
             let mut settings = st.settings.clone();
             settings.basic.focus = crate::screen_capture::config::MonitorFocus::AutoDetect;
@@ -3340,11 +3523,15 @@ impl Studio {
             settings.studio.video_codec = st.profile.codec.clone();
             crate::screen_capture::settings::apply_studio(&mut settings, &st.limits)?;
             crate::screen_capture::settings::apply_overrides(&mut settings);
+            if let Some((configured, _)) = desktop {
+                settings = configured.clone();
+            }
             st.settings.studio.fps = settings.studio.fps;
             st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
             // Scene changes made before start are already in the saved scene set.
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+                if scene.is_some() { ctrl.publish_scenes(st.scene_set()?, None); }
                 ctrl.transition_error = None;
                 ctrl.solo_tracks = st
                     .audio
@@ -3357,6 +3544,14 @@ impl Studio {
                 .get_bool("output.replay_buffer_enabled")
                 .unwrap_or(true);
             let replay_handle = replay_enabled.then(|| st.replay.clone());
+            // Preserve the explicit combined capture/stream CLI contract.
+            // A saved destination alone does not start a broadcast.
+            let role = if st.stream.is_none() && st.pending_stream.is_none() && std::env::var("DISC_CAPTURE_STREAM")
+                .is_ok_and(|s| !s.trim().is_empty()) {
+                crate::screen_capture::studio::recorder::Output::Combined
+            } else {
+                crate::screen_capture::studio::recorder::Output::Recording
+            };
             // Start the continuous byte-accounted replay tap drainer before
             // starting the recorder so every packet and observation is drained
             // immediately without waiting for client calls.
@@ -3372,13 +3567,8 @@ impl Studio {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 ctrl.replay_taps.push(tap);
             }
-            let handle = match capture_engine::start_capture_with_replay(
-                EngineMode::Studio,
-                &settings,
-                &out_dir,
-                &name,
-                replay_handle,
-                Some(st.control.clone()),
+            let handle = match capture_engine::CaptureHandle::studio_output(
+                &settings, &out_dir, &name, replay_handle, st.control.clone(), role, None,
             ) {
                 Ok(handle) => handle,
                 Err(err) => {
@@ -3668,7 +3858,7 @@ impl Studio {
                 };
                 self.log(&mut st, "stream_stopped", &detail);
             }
-            if st.stream.is_some() {
+            if st.stream.is_some() || st.pending_stream.is_some() {
                 return Err("A stream is already running".into());
             }
             st.scene_set()?;
@@ -3694,16 +3884,25 @@ impl Studio {
             crate::screen_capture::studio::stream::Endpoint::parse(&settings.studio.stream_endpoint)
                 .map_err(|_| "Invalid stream endpoint")?;
             let name = format!("stream-{}", now_ms());
-            let dir = home().join("captures");
-            fs::create_dir_all(&dir).s()?;
-            let handle = capture_engine::start_capture_with_replay(
-                EngineMode::Studio,
-                &settings,
-                &dir,
-                &name,
-                None,
-                Some(st.control.clone()),
-            )?;
+            let cancel = Arc::new(AtomicBool::new(false));
+            st.pending_stream = Some(cancel.clone());
+            let control = st.control.clone();
+            // Network setup and a source waiting for its first picture must
+            // leave the status, scene and recording controls responsive.
+            drop(st);
+            let opened = capture_engine::CaptureHandle::studio_output(
+                &settings, Path::new(""), &name, None, control,
+                crate::screen_capture::studio::recorder::Output::Stream,
+                Some(cancel.clone()),
+            );
+            let mut st = self.lock();
+            st.pending_stream = None;
+            let handle = opened?;
+            if cancel.load(Ordering::Acquire) {
+                drop(st);
+                let _ = handle.stop();
+                return Err("Stream start cancelled".into());
+            }
             let audio_source_count = st.source_count();
             let id = st.alloc_capture_id();
             st.stream = Some(RunningCapture {
@@ -3723,8 +3922,9 @@ impl Studio {
         };
         self.evaluate_event_playbooks(&event);
         if auto_record {
-            if let Ok(cap) = self.capture_start(None, None) {
-                result["recording"] = cap;
+            match self.capture_start(None, None) {
+                Ok(cap) => result["recording"] = cap,
+                Err(err) => result["recording_error"] = json!(err),
             }
         }
         Ok(result)
@@ -3733,6 +3933,10 @@ impl Studio {
     fn stream_stop(&self) -> R<V> {
         let (mut result, event, stop_rec) = {
             let mut st = self.lock();
+            if let Some(cancel) = &st.pending_stream {
+                cancel.store(true, Ordering::Release);
+                return Ok(json!({"running":false,"cancelling":true}));
+            }
             let running = st.stream.take().ok_or("No stream is running")?;
             let summary = running.handle.stop()?;
             let keep_rec = st
@@ -3742,20 +3946,27 @@ impl Studio {
             let stop_rec = !keep_rec && st.capture_running();
             let (mut receipt, detail) = Self::stop_receipt(&running.name, &summary);
             receipt["running"] = json!(false);
+            if summary.output.as_os_str().is_empty() {
+                receipt["output"] = V::Null;
+            }
             let event = self.log(&mut st, "stream_stopped", &detail);
             (receipt, event, stop_rec)
         };
         self.evaluate_event_playbooks(&event);
         if stop_rec {
-            if let Ok(stopped_cap) = self.capture_stop() {
-                result["recording_stopped"] = stopped_cap;
+            match self.capture_stop() {
+                Ok(stopped_cap) => result["recording_stopped"] = stopped_cap,
+                Err(err) => result["recording_error"] = json!(err),
             }
         }
         Ok(result)
     }
 
     fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
-        let running = self.lock().stream_running();
+        let running = {
+            let st = self.lock();
+            st.pending_stream.is_some() || st.stream_running()
+        };
         if running {
             self.stream_stop()
         } else {
@@ -3934,6 +4145,8 @@ impl Studio {
             scenes.scenes.push(scene);
             scenes.active = active;
             scenes.save()?;
+            let published = scenes.clone();
+            st.control.lock().unwrap_or_else(|e| e.into_inner()).publish_scenes(&published, None);
             crate::output_projector::notify_live_refresh();
             let event = self.log(
                 &mut st,
@@ -3956,30 +4169,58 @@ impl Studio {
         layer_name: Option<&str>,
         scene: Option<&str>,
     ) -> R<V> {
+        self.source_switch_with_options(kind, id, layer_name, scene, false)
+    }
+
+    fn source_switch_with_options(
+        &self,
+        kind: &str,
+        id: Option<&str>,
+        layer_name: Option<&str>,
+        scene: Option<&str>,
+        hide_existing_layers: bool,
+    ) -> R<V> {
         let kind = SourceKind::parse(kind).ok_or_else(|| {
             format!(
-                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, app_audio, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi or color"
+                "The source kind '{kind}' is not one of screen, window, game_capture, camera, microphone, audio_output, app_audio, media, image, text, browser, srt, rist, network_stream, whep_stream, sdi, color or web_page"
             )
         })?;
         let (result, event) = {
             let mut st = self.lock();
-            let scenes = st.scene_set_mut()?;
-            let index = match scene {
-                Some(target) => find_scene(scenes, target)
-                    .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
-                None => scenes.active,
+            let (index, canvas, scene_name, is_active) = {
+                let scenes = st.scene_set_mut()?;
+                let index = match scene {
+                    Some(target) => find_scene(scenes, target)
+                        .ok_or_else(|| format!("The scene '{target}' does not exist"))?,
+                    None => scenes.active,
+                };
+                let canvas = (scenes.scenes[index].width, scenes.scenes[index].height);
+                let scene_name = scenes.scenes[index].name.clone();
+                let is_active = index == scenes.active;
+                (index, canvas, scene_name, is_active)
             };
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
-                (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
-                (SourceKind::Image, Some(spec)) => {
+                (SourceKind::MediaFile, _) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Image | SourceKind::ImageSlideshow, Some(spec)) => {
                     let clean = spec.trim();
                     if clean.is_empty() {
                         return Err("Image source needs a file path or directory".into());
                     }
                     clean.to_string()
                 }
-                (SourceKind::Image, None) => return Err("Image source needs a file path or directory".into()),
+                (SourceKind::Image | SourceKind::ImageSlideshow, None) => return Err("Image source needs a file path or directory".into()),
+                (SourceKind::NetworkStream, Some(url)) => {
+                    disc_library::stream_ingest::StreamProtocol::detect(url.trim())?;
+                    url.trim().to_owned()
+                }
+                (SourceKind::WhepStream, Some(target)) => {
+                    crate::screen_capture::studio::whep::parse_source_target(target)?;
+                    target.trim().to_owned()
+                }
+                (SourceKind::NetworkStream | SourceKind::WhepStream, None) => {
+                    return Err("Stream source needs an endpoint".into());
+                }
                 (SourceKind::Text, Some(spec)) => spec.trim().to_string(),
                 (SourceKind::Text, None) => "text:Live".to_string(),
                 (SourceKind::Browser, Some(spec)) => {
@@ -3999,6 +4240,47 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::WebPage, Some(spec)) => {
+                    let trimmed = spec.trim();
+                    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("web_page") {
+                        let fallback = st.limits.get_text("web_page.url").unwrap_or_default();
+                        if fallback.trim().is_empty() {
+                            return Err(
+                                "Web page source requires a URL or local document path".into(),
+                            );
+                        }
+                        crate::web_page::scene_source_request(
+                            fallback.trim(),
+                            canvas.0,
+                            canvas.1,
+                            Some(&st.limits),
+                        )?;
+                        fallback.trim().to_string()
+                    } else {
+                        crate::web_page::scene_source_request(
+                            trimmed,
+                            canvas.0,
+                            canvas.1,
+                            Some(&st.limits),
+                        )?;
+                        trimmed.to_string()
+                    }
+                }
+                (SourceKind::WebPage, None) => {
+                    let fallback = st.limits.get_text("web_page.url").unwrap_or_default();
+                    if fallback.trim().is_empty() {
+                        return Err(
+                            "Web page source requires a URL or local document path".into(),
+                        );
+                    }
+                    crate::web_page::scene_source_request(
+                        fallback.trim(),
+                        canvas.0,
+                        canvas.1,
+                        Some(&st.limits),
+                    )?;
+                    fallback.trim().to_string()
+                }
                 (SourceKind::ApplicationAudio, None) => {
                     return Err("Application audio needs a process identifier or application name".into());
                 }
@@ -4026,23 +4308,33 @@ impl Studio {
                 Some(name) => sanitize_name(name)?,
                 None => kind.name().to_string(),
             };
-            let canvas = (scenes.scenes[index].width, scenes.scenes[index].height);
-            let scene_name = scenes.scenes[index].name.clone();
-            scenes.scenes[index].layers.push(Layer::full_canvas(
-                &layer_name,
-                SourceSpec {
-                    kind,
-                    id: id.clone(),
-                },
-                canvas.0,
-                canvas.1,
-            ));
-            scenes.save()?;
+            let published_scenes = {
+                let scenes = st.scene_set_mut()?;
+                if hide_existing_layers {
+                    for layer in &mut scenes.scenes[index].layers {
+                        layer.visible = false;
+                    }
+                }
+                scenes.scenes[index].layers.push(Layer::full_canvas(
+                    &layer_name,
+                    SourceSpec {
+                        kind,
+                        id: id.clone(),
+                    },
+                    canvas.0,
+                    canvas.1,
+                ));
+                scenes.save()?;
+                if is_active {
+                    Some(scenes.clone())
+                } else {
+                    None
+                }
+            };
             crate::output_projector::notify_live_refresh();
-            if index == scenes.active {
-                let published = scenes.clone();
-                st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
-            }
+            // Preview and pinned camera feeds can use a non-program scene.
+            let published = st.scene_set()?.clone();
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
             let event = self.log(
                 &mut st,
                 "source_switched",
@@ -4120,10 +4412,8 @@ impl Studio {
         scenes.scenes[index].validate()?;
         let scene_name = scenes.scenes[index].name.clone();
         scenes.save()?;
-        if index == scenes.active {
-            let published = scenes.clone();
-            st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
-        }
+        let published = scenes.clone();
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
         Ok(json!({
             "scene": scene_name,
             "layer": layer_name,
@@ -5322,19 +5612,9 @@ impl Studio {
                 .limits
                 .get_text("hotkeys.focus_behavior")
                 .unwrap_or_else(|_| "never_disable".to_owned());
-            let mut builtin: Vec<(&str, String)> = [
-                ("start_record", st.limits.get_text("hotkeys.start_record").unwrap_or_default()),
-                ("stop_record", st.limits.get_text("hotkeys.stop_record").unwrap_or_default()),
-                ("pause_record", st.limits.get_text("hotkeys.pause_record").unwrap_or_default()),
-                ("resume_record", st.limits.get_text("hotkeys.resume_record").unwrap_or_default()),
-                ("toggle_record_pause", st.limits.get_text("hotkeys.toggle_record_pause").unwrap_or_default()),
-                ("start_stream", st.limits.get_text("hotkeys.start_stream").unwrap_or_default()),
-                ("stop_stream", st.limits.get_text("hotkeys.stop_stream").unwrap_or_default()),
-                ("save_replay", st.limits.get_text("hotkeys.save_replay").unwrap_or_default()),
-                ("studio_transition", st.limits.get_text("hotkeys.studio_transition").unwrap_or_default()),
-                ("mute_master", st.limits.get_text("hotkeys.mute_master").unwrap_or_default()),
-            ]
-            .to_vec();
+            let mut builtin: Vec<(&str, String)> = crate::hotkey_macros::STUDIO_BINDINGS.iter()
+                .map(|&action| (action, st.limits.get_text(&format!("hotkeys.{action}")).unwrap_or_default()))
+                .collect();
             // The two live recording operations bind the settings the marker
             // module names, so the stroke a user edits and the operation the
             // stroke runs cannot drift apart.
@@ -5379,12 +5659,13 @@ impl Studio {
                 }));
             }
         }
-        if event.pressed && profile.is_none() {
+        if event.pressed && !profile.as_ref().is_some_and(|p| p.bindings.iter().any(|b| b.stroke == event.stroke)) {
             for (action_id, stroke_text) in &builtin_hotkeys {
                 if !stroke_text.trim().is_empty() {
                     if let Ok(parsed_stroke) = crate::hotkey_macros::KeyStroke::parse(stroke_text) {
                         if parsed_stroke == event.stroke {
                             let res = match *action_id {
+                                "studio_status" => self.status(0)?,
                                 "start_record" => self.capture_start(None, None)?,
                                 "stop_record" => self.capture_stop()?,
                                 "pause_record" => self.capture_pause()?,
@@ -5701,18 +5982,20 @@ impl Studio {
                 if origin != crate::settings_registry::Origin::BuiltInDefault {
                     if let Some(raw) = w_val.as_text() {
                         if let Ok(mut doc) = serde_json::from_str::<V>(raw) {
-                            if let Some(cs) = doc
-                                .get_mut("state")
-                                .and_then(|s| {
-                                    s.get_mut(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
-                                })
-                                .and_then(V::as_object_mut)
-                            {
-                                cs.insert("mode".into(), json!(normalized.as_str()));
-                                let _ = st.limits.set_user(
+                            if let Some(state) = doc.get_mut("state").and_then(V::as_object_mut) {
+                                use crate::capture_studio_widgets::{
+                                    legacy_compat::LEGACY_MACRO_PAD_WIDGET,
+                                    CAPTURE_STUDIO_WIDGET, MACRO_PAD_WIDGET,
+                                };
+                                for id in [CAPTURE_STUDIO_WIDGET, MACRO_PAD_WIDGET, LEGACY_MACRO_PAD_WIDGET] {
+                                    if let Some(widget) = state.get_mut(id).and_then(V::as_object_mut) {
+                                        widget.insert("mode".into(), json!(normalized.as_str()));
+                                    }
+                                }
+                                st.limits.set_user(
                                     "capture_studio_widgets",
                                     crate::settings_registry::SettingValue::Text(doc.to_string()),
-                                );
+                                ).map_err(|e| e.to_string())?;
                             }
                         }
                     }
@@ -5842,7 +6125,12 @@ impl Studio {
         Ok(json!({"count": sources.len(), "sources": sources}))
     }
 
-    fn select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+    fn select_widget_source_with_target(
+        &self,
+        kind: &str,
+        name: &str,
+        target: Option<&str>,
+    ) -> R<V> {
         let id_arg = if kind == "media" {
             if Path::new(name).is_file() {
                 Some(name.to_owned())
@@ -5851,22 +6139,19 @@ impl Studio {
             }
         } else if kind == "srt" || kind == "rist" {
             Some(name.to_owned())
+        } else if kind == "web_page" {
+            let chosen = target
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            chosen.or_else(|| Some(safe_source_token(name, kind)))
         } else {
             Some(safe_source_token(name, kind))
         };
         let layer_arg = Some(safe_source_token(name, kind));
-        {
-            // Hide previously active layers on the scene so cycling through
-            // widget sources (e.g. Screen -> Media -> Color) leaves only the
-            // newly selected source active for the studio capture session.
-            let mut st = self.lock();
-            if let Some(scene) = st.scene_set_mut()?.active_scene_mut() {
-                for layer in &mut scene.layers {
-                    layer.visible = false;
-                }
-            }
-        }
-        self.source_switch(kind, id_arg.as_deref(), layer_arg.as_deref(), None)
+        // Hide previously active layers only after source validation succeeds so a
+        // scoped failure (such as web_page without a URL) never mutates the scene.
+        self.source_switch_with_options(kind, id_arg.as_deref(), layer_arg.as_deref(), None, true)
     }
 
     fn select_playbook(&self, name: &str) -> R<V> {
@@ -6023,7 +6308,30 @@ impl Studio {
                 let (kind, id) = widget_source(state, source).ok_or_else(|| {
                     format!("the widget carries no source named {source:?}")
                 })?;
-                self.select_widget_source(&kind, &id)
+                let target = (kind == "web_page")
+                    .then(|| state.get("web_page_url").and_then(|v| v.as_str()))
+                    .flatten();
+                self.select_widget_source_with_target(&kind, &id, target)
+            }
+            "web_page_url_set" => {
+                let url = outcome["url"].as_str().unwrap_or_default();
+                if !url.trim().is_empty() {
+                    let source = state
+                        .get("source")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Web Page");
+                    if widget_source(state, source)
+                        .is_some_and(|(kind, _)| kind == "web_page")
+                    {
+                        return self.select_widget_source_with_target("web_page", source, Some(url));
+                    }
+                }
+                Ok(json!({"web_page_url": url}))
+            }
+            "web_page_configured" => {
+                let source = outcome["source"].as_str().unwrap_or("Web Page");
+                let url = outcome["url"].as_str().unwrap_or_default();
+                self.select_widget_source_with_target("web_page", source, Some(url))
             }
             "sources_rescanned" => self.rescan_sources(),
             "codec_selected" => {
@@ -6071,7 +6379,10 @@ impl Studio {
                         let (kind, id) = widget_source(state, source).ok_or_else(|| {
                             format!("the widget carries no source named {source:?}")
                         })?;
-                        self.select_widget_source(&kind, &id)
+                        let target = (kind == "web_page")
+                            .then(|| state.get("web_page_url").and_then(|v| v.as_str()))
+                            .flatten();
+                        self.select_widget_source_with_target(&kind, &id, target)
                     }
                     "rescan_sources" => self.rescan_sources(),
                     "select_codec" => {
@@ -6249,7 +6560,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         let frame = ctrl
             .lock()
             .ok()
-            .and_then(|guard| guard.latest_program_frame.clone());
+            .and_then(|guard| guard.latest_program_frame.as_deref().cloned());
         frame
     }
 
@@ -6261,15 +6572,13 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
         })
     }
 
-    fn record_vcam_publish(&self, status: String) {
-        let ctrl = {
-            let st = self.lock();
-            st.control.clone()
+    fn camera_status(&self) -> crate::program_camera::Status {
+        let ctrl = match self.state.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(st) => st.control.clone(),
+            None => return crate::program_camera::Status::default(),
         };
-        if let Ok(mut guard) = ctrl.lock() {
-            guard.virtual_camera_frames = guard.virtual_camera_frames.saturating_add(1);
-            guard.virtual_camera_status = status;
-        };
+        let status = ctrl.lock().unwrap_or_else(|e| e.into_inner()).camera.status();
+        status
     }
 
     fn dispatch_hotkey_live(
@@ -6303,11 +6612,19 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                                 .ok()
                                 .filter(|s| !s.trim().is_empty())
                         });
-                    (st.stream_running(), ep.is_some())
+                    (
+                        st.pending_stream.is_some() || st.stream_running(),
+                        ep.is_some(),
+                    )
                 };
                 if streaming {
                     let res = self.stream_stop()?;
-                    Ok(Some(("Live studio stream stopped".into(), res)))
+                    let message = if res["cancelling"] == true {
+                        "Cancelling stream startup"
+                    } else {
+                        "Live studio stream stopped"
+                    };
+                    Ok(Some((message.into(), res)))
                 } else if has_endpoint {
                     let res = self.stream_start(None)?;
                     Ok(Some(("Live studio stream started".into(), res)))
@@ -6331,7 +6648,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                         let res = self.scene_switch(&name)?;
                         Ok(Some((format!("Live studio switched scene to {name}"), res)))
                     }
-                    None => Ok(None),
+                    None => Err("No scene is available to switch to".into()),
                 }
             }
             HotkeyAction::ToggleSource => {
@@ -6363,7 +6680,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                     )?;
                     Ok(Some(("Live studio replay clip saved".into(), res)))
                 } else {
-                    Ok(None)
+                    Err("No replay packets are available to save".into())
                 }
             }
             HotkeyAction::PushToTalk => {
@@ -6397,6 +6714,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
 #[derive(Default)]
 pub struct State {
     pub key: String,
+    remote: Option<net::Server>,
     server: Option<net::Server>,
     shared: Arc<Desktop>,
     bind: String,
@@ -6411,18 +6729,168 @@ pub struct State {
     bound_configured_port: Option<u16>,
     /// Whether the running listener announces itself over mDNS.
     bound_advertise: bool,
+    /// Local runtime connection file (`runtime_server.connection`) written while
+    /// the MCP listener is running so one-shot CLI live commands can route here.
+    runtime_connection: Option<(PathBuf, String)>,
     /// Unattended background radio/podcast recording scheduler running with the server.
     radio_scheduler: Option<crate::radio_podcast::SchedulerGuard>,
 }
-#[derive(Default)]
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.clear_runtime_connection();
+    }
+}
 struct Desktop {
+    remote_port: std::sync::atomic::AtomicU16,
+    remote_max_connections: std::sync::atomic::AtomicU64,
+    remote_max_command_bytes: std::sync::atomic::AtomicU64,
     jobs: Mutex<Vec<Job>>,
     cfg: Mutex<Option<Config>>,
     tx: Mutex<Option<mpsc::Sender<Job>>>,
     changed: Mutex<Option<Config>>,
     studio: Studio,
 }
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Self {
+            remote_port: std::sync::atomic::AtomicU16::new(0),
+            remote_max_connections: std::sync::atomic::AtomicU64::new(24),
+            remote_max_command_bytes: std::sync::atomic::AtomicU64::new(
+                crate::studio_remote::DEFAULT_MAX_COMMAND_BYTES as u64,
+            ),
+            jobs: Mutex::new(Vec::new()),
+            cfg: Mutex::new(None),
+            tx: Mutex::new(None),
+            changed: Mutex::new(None),
+            studio: Studio::default(),
+        }
+    }
+}
 impl State {
+    fn bind_remote(&mut self, port: u16) -> R<u16> {
+        let key = load_or_create_server_key(&home())?;
+        let server = net::listen_with_endpoints(
+            self.shared.clone(),
+            &key,
+            port,
+            None,
+            false,
+            Arc::new(AtomicU8::new(net::ENDPOINT_STUDIO)),
+        )?;
+        let bound = server.port();
+        self.remote = Some(server);
+        self.shared.remote_port.store(bound, Ordering::Release);
+        Ok(bound)
+    }
+
+    pub(crate) fn sync_remote(
+        &mut self,
+        settings: &crate::settings_registry::SettingsRegistry,
+    ) -> R<()> {
+        let enabled = settings
+            .get_bool("studio.remote_enabled")
+            .map_err(|e| e.to_string())?;
+        let port = settings
+            .get_int("studio.remote_port")
+            .map_err(|e| e.to_string())? as u16;
+        let max_cmd = settings
+            .get_int("studio.remote_max_command_bytes")
+            .unwrap_or(crate::studio_remote::DEFAULT_MAX_COMMAND_BYTES as i64)
+            .max(0) as u64;
+        let connections = settings
+            .get_int("studio.remote_max_connections")
+            .map_err(|e| e.to_string())?;
+        if !enabled {
+            self.remote = None;
+            self.shared.remote_port.store(0, Ordering::Release);
+        } else if self.remote.as_ref().is_none_or(|s| s.port() != port) {
+            // Keep the previous authenticated endpoint alive if binding the
+            // requested replacement fails.
+            self.bind_remote(port)
+                .map_err(|e| format!("Studio control unavailable on port {port}. {e}"))?;
+        }
+        self.shared
+            .remote_max_connections
+            .store(connections as u64, Ordering::Release);
+        self.shared
+            .remote_max_command_bytes
+            .store(max_cmd, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn rotate_pairing_key(
+        &mut self,
+        settings: &crate::settings_registry::SettingsRegistry,
+    ) -> R<()> {
+        self.remote = None;
+        self.shared.remote_port.store(0, Ordering::Release);
+        rotate_server_key(&home())?;
+        self.sync_remote(settings)
+    }
+
+    pub(crate) fn validate_camera_settings(
+        &self,
+        settings: &crate::settings_registry::SettingsRegistry,
+    ) -> R<()> {
+        self.shared
+            .studio
+            .validate_camera_settings(settings, None)
+            .map(|_| ())
+    }
+
+    pub(crate) fn sync_camera(&self) -> R<()> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.configure_camera()
+    }
+
+    pub(crate) fn studio_camera(&self, request: V) -> R<V> {
+        self.shared.dispatch("studio_camera", &request)
+    }
+
+    pub(crate) fn set_preview_scene(&self, target: Option<&str>) -> R<()> {
+        self.shared.studio.refresh_settings()?;
+        self.shared.studio.set_preview_scene(target).map(|_| ())
+    }
+
+    pub(crate) fn preview_index(&self) -> Option<usize> {
+        let state = self.shared.studio.state.lock().ok()?;
+        let studio = state.as_ref()?;
+        crate::program_camera::FeedSource::Preview
+            .resolve_scene_index(studio.scene_set().ok()?, studio.preview_scene.as_deref())
+            .ok()
+    }
+
+    pub(crate) fn camera_status(&self) -> crate::program_camera::Status {
+        use crate::streaming_backend::LiveStudioBridge;
+        self.shared.studio.camera_status()
+    }
+
+    pub(crate) fn shutdown_studio(&mut self) -> R<()> {
+        self.remote = None;
+        self.shared.remote_port.store(0, Ordering::Release);
+        self.server = None;
+        self.finish_studio()
+    }
+
+    fn finish_studio(&self) -> R<()> {
+        let studio = &self.shared.studio;
+        let (stream, capture) = {
+            let state = studio.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(st) = state.as_ref() else {
+                return Ok(());
+            };
+            (
+                st.stream.is_some() || st.pending_stream.is_some(),
+                st.capture.is_some(),
+            )
+        };
+        let recording = capture.then(|| studio.capture_stop()).transpose();
+        let streaming = stream.then(|| studio.stream_stop()).transpose();
+        recording.and(streaming).map(|_| ())
+    }
+
     pub(crate) fn studio_capture_snapshot(&self) -> Option<CaptureSnapshot> {
         let guard = self
             .shared
@@ -6611,9 +7079,16 @@ impl State {
     ) -> R<()> {
         self.shared.studio.apply_widget_settings(studio)
     }
-    pub(crate) fn studio_select_widget_source(&self, kind: &str, name: &str) -> R<V> {
+    pub(crate) fn studio_select_widget_source_with_target(
+        &self,
+        kind: &str,
+        name: &str,
+        target: Option<&str>,
+    ) -> R<V> {
         self.shared.studio.refresh_settings()?;
-        self.shared.studio.select_widget_source(kind, name)
+        self.shared
+            .studio
+            .select_widget_source_with_target(kind, name, target)
     }
     pub(crate) fn studio_scenes_snapshot(
         &self,
@@ -6683,6 +7158,9 @@ impl State {
         layer.visible = !layer.visible;
         let now = layer.visible;
         scenes.save()?;
+        let published = scenes.clone();
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
+        crate::output_projector::notify_live_refresh();
         Ok(now)
     }
     pub(crate) fn studio_audio_snapshot(&self) -> (u64, Vec<(u64, bool, f64)>) {
@@ -6751,8 +7229,8 @@ impl State {
             sl,
             sc,
             sa,
-            ctrl.latest_program_frame.clone(),
-            ctrl.virtual_camera_status.clone(),
+            ctrl.latest_program_frame.as_deref().cloned(),
+            ctrl.camera.status().detail,
         )
     }
     pub(crate) fn studio_audio_mute(&self, track: u64, mute: Option<bool>) -> R<V> {
@@ -6936,6 +7414,65 @@ pub(crate) fn configured_broadcast_schedule_poll_ms() -> u64 {
         .and_then(|v| u64::try_from(v).ok())
         .filter(|&v| v >= 50)
         .unwrap_or(1_000)
+}
+
+/// Neutral local runtime connection file published while the MCP listener
+/// is running so one-shot CLI live commands route directly to this process.
+pub const RUNTIME_CONNECTION_FILE: &str = "runtime_server.connection";
+
+impl State {
+    fn publish_runtime_connection(&mut self, host: std::net::Ipv4Addr, port: u16, mcp_enabled: bool) {
+        if !mcp_enabled || self.key.is_empty() {
+            self.clear_runtime_connection();
+            return;
+        }
+        let dir = home();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join(RUNTIME_CONNECTION_FILE);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        let url = format!("http://{host}:{port}/mcp");
+        let body = format!("{url}\n{}\n", self.key);
+        let part = path.with_file_name(format!(
+            ".runtime-server-conn-{}-{}.part",
+            std::process::id(),
+            port
+        ));
+        let mut opts = fs::File::options();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&part) {
+            if std::io::Write::write_all(&mut file, body.as_bytes()).is_ok()
+                && file.sync_all().is_ok()
+                && fs::rename(&part, &path).is_ok()
+            {
+                self.runtime_connection = Some((path, url));
+                return;
+            }
+            let _ = fs::remove_file(&part);
+        }
+    }
+
+    fn clear_runtime_connection(&mut self) {
+        let Some((path, expected_url)) = self.runtime_connection.take() else {
+            return;
+        };
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            if text.lines().next().map(str::trim) == Some(expected_url.as_str()) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// Neutral server pairing key filename under the application data folder.
@@ -7123,6 +7660,7 @@ impl State {
             .unwrap_or_else(Config::load);
         if !any {
             self.endpoints.store(0, Ordering::Relaxed);
+            self.clear_runtime_connection();
             self.server = None;
             self.bind.clear();
             self.key.clear();
@@ -7136,6 +7674,7 @@ impl State {
                 Some(i) => Some(i),
                 None => {
                     self.endpoints.store(0, Ordering::Relaxed);
+                    self.clear_runtime_connection();
                     self.server = None;
                     self.bind.clear();
                     self.key.clear();
@@ -7173,6 +7712,7 @@ impl State {
                 && port_matches
             {
                 self.endpoints.store(mask, Ordering::Relaxed);
+                self.publish_runtime_connection(host, port, on[0]);
                 let urls = enabled_endpoint_urls(host, port, on);
                 let address = urls
                     .first()
@@ -7182,6 +7722,7 @@ impl State {
                 return address;
             }
         }
+        self.clear_runtime_connection();
         self.server = None;
         self.bind.clear();
         self.bound_host = None;
@@ -7203,16 +7744,18 @@ impl State {
             )
         }) {
             Ok(s) => {
-                let urls = enabled_endpoint_urls(host, s.port(), on);
+                let bound_port = s.port();
+                let urls = enabled_endpoint_urls(host, bound_port, on);
                 let address = urls
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| format!("http://{host}:{}{primary_path}", s.port()));
+                    .unwrap_or_else(|| format!("http://{host}:{bound_port}{primary_path}"));
                 self.server = Some(s);
                 self.bind = format!("{address} {}", cfg.advertise);
                 self.bound_host = Some(host);
                 self.bound_configured_port = configured_port;
                 self.bound_advertise = cfg.advertise;
+                self.publish_runtime_connection(host, bound_port, on[0]);
                 address
             }
             Err(e) => format!("Serve unavailable. {e}"),
@@ -7390,6 +7933,10 @@ impl Desktop {
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("guided_start","Save a DVD or tape, or arm a local screen recording. Use capture_stop to finish live inputs.","workflow:digitize|record source? directory?"),
  tool("capture_start","Start a studio capture. Optional name for the recording and scene to make live.","name? scene?"),
+ tool("stream_start","Start Studio streaming to the supplied or configured destination.","endpoint?"),
+ tool("stream_stop","Stop Studio streaming.",""),
+ tool("studio_hotkey","Dispatch a configured Studio key through the live shortcut engine.","stroke pressed?:b focused?:b"),
+ tool("studio_camera","Configure the virtual camera enabled state, source feed (program, preview, scene), pinned scene, preview scene, or read device status.","enabled?:b source?:s scene?:s preview_scene?:s"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("radio_capture","Capture dozens or 100+ internet radio streams simultaneously with automatic ICY/acoustic song segmentation, wanted-song wishlist matching, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n max_parallel_stations?:n write_tags?:b write_track_sheet?:b wishlist_only?:b wishlist_path?"),
  tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, Icecast XML, JSON), and favorite stations in the 100k+ radio station directory.","action?:search|add|import|favorite query? genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b limit?:n offset?:n file? url? text? id? name? bitrate_kbps?:n favorite?:b catalog_path?"),
@@ -7402,7 +7949,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|audio_output|app_audio|media|image|text|browser|srt|rist|network_stream|whep_stream|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture or audio source. A game layer follows the window its identity names. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|audio_output|app_audio|media|image|slideshow|text|browser|srt|rist|network_stream|whep_stream|sdi|color|web_page id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -8198,7 +8745,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                             "profiles_delete",
                             "profiles_export",
                             "profiles_import",
-                            "profiles_apply"
+                            "profiles_apply",
+                            "profiles_switch"
                         ]
                     },
                     "directory": {"type": "string", "minLength": 1},
@@ -8473,6 +9021,146 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "alpha".into(),
                     json!({"type": "string", "enum": ["preserve", "discard", "black"]}),
                 );
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "caption_burn_in" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "report", "preview", "burn", "inject", "decode_cea",
+                            "live_start", "live_ingest", "live_status", "live_stop"
+                        ]
+                    }),
+                );
+                for path_key in [
+                    "source",
+                    "video",
+                    "output",
+                    "embedded_output",
+                    "burned_output",
+                    "sidecar_dir",
+                    "connection",
+                ] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "cea_channel".into(),
+                    json!({"type": "string", "enum": ["cc1", "cc2", "cc3", "cc4", "708"]}),
+                );
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": ["srt", "vtt", "ass", "ttml", "mp4"]}),
+                );
+                props.insert(
+                    "sidecars".into(),
+                    json!({
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "array",
+                                "items": {"type": "string", "enum": ["srt", "vtt", "ass", "ttml"]}
+                            }
+                        ]
+                    }),
+                );
+                for text_key in ["packet_hex", "sei_hex", "text"] {
+                    props.insert(text_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "packets".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "timestamp_ms": {"type": "integer", "minimum": 0},
+                                "duration_ms": {"type": "integer", "minimum": 1},
+                                "cea_channel": {"type": "string", "enum": ["cc1", "cc2", "cc3", "cc4", "708"]},
+                                "service": {"type": "integer", "minimum": 1, "maximum": 63},
+                                "packet_hex": {"type": "string", "minLength": 1},
+                                "sei_hex": {"type": "string", "minLength": 1},
+                                "text": {"type": "string", "minLength": 1}
+                            }
+                        }
+                    }),
+                );
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("duration_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("service".into(), json!({"type": "integer", "minimum": 1, "maximum": 63}));
+                props.insert(
+                    "output_depth".into(),
+                    json!({
+                        "oneOf": [
+                            {"type": "string", "enum": ["source", "8", "10", "12", "16"]},
+                            {"type": "integer", "enum": [8, 10, 12, 16]}
+                        ]
+                    }),
+                );
+                props.insert(
+                    "codec".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::VIDEO_CODECS}),
+                );
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "rate_control".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::RATE_CONTROLS}),
+                );
+                props.insert("quality".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
+                props.insert("gop".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                for unsigned_key in [
+                    "width",
+                    "height",
+                    "font_size",
+                    "line_spacing",
+                    "margin_x",
+                    "margin_y",
+                    "wrap_chars",
+                    "edge_width",
+                    "box_padding_x",
+                    "box_padding_y",
+                ] {
+                    props.insert(unsigned_key.into(), json!({"type": "integer", "minimum": 0}));
+                }
+                for signed_key in ["offset_x", "offset_y"] {
+                    props.insert(signed_key.into(), json!({"type": "integer"}));
+                }
+                for opacity_key in ["fill_opacity", "edge_opacity", "background_opacity"] {
+                    props.insert(
+                        opacity_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 1}),
+                    );
+                }
+                for color_key in ["fill_color", "edge_color", "background_color", "canvas_color"] {
+                    props.insert(
+                        color_key.into(),
+                        json!({"type": "string", "pattern": "^#?[0-9A-Fa-f]{6}$"}),
+                    );
+                }
+                props.insert(
+                    "position".into(),
+                    json!({"type": "string", "enum": ["top", "middle", "bottom"]}),
+                );
+                props.insert(
+                    "anchor".into(),
+                    json!({"type": "string", "enum": ["left", "center", "right"]}),
+                );
+                for bool_key in [
+                    "background_box",
+                    "strip_metadata",
+                    "overwrite",
+                    "yolo",
+                    "embed_subtitle",
+                    "burn_in",
+                ] {
+                    props.insert(bool_key.into(), json!({"type": "boolean"}));
+                }
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "loudness_normalizer" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -8920,6 +9608,15 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else if name == "streaming_outputs" {
+                let streaming_limits = crate::engine_cli::active_streaming_limits();
+                let frames_schema = match streaming_limits.effective_max_fanout_frames() {
+                    Some(max) => json!({"type": "integer", "minimum": 1, "maximum": max}),
+                    None => json!({"type": "integer", "minimum": 1}),
+                };
+                let buffer_frames_schema = match streaming_limits.effective_max_buffer_frames() {
+                    Some(max) => json!({"type": "integer", "minimum": 1, "maximum": max}),
+                    None => json!({"type": "integer", "minimum": 1}),
+                };
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
@@ -8960,10 +9657,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "audio_tracks",
                         json!({"type": "integer", "minimum": 0, "maximum": crate::streaming_outputs::MAX_AUDIO_TRACKS}),
                     ),
-                    (
-                        "frames",
-                        json!({"type": "integer", "minimum": 1}),
-                    ),
+                    ("frames", frames_schema),
                     ("max_frames", json!({"type": "integer", "minimum": 0})),
                     ("yolo", json!({"type": "boolean"})),
                     ("source", json!({"type": "string", "minLength": 1})),
@@ -8986,10 +9680,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "ext",
                         json!({"type": "string", "enum": crate::streaming_outputs::RECORDING_EXTENSIONS}),
                     ),
-                    (
-                        "buffer_frames",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_BUFFER_FRAMES}),
-                    ),
+                    ("buffer_frames", buffer_frames_schema),
                     ("publish", json!({"type": "boolean"})),
                     ("chord", json!({"type": "string", "minLength": 1})),
                     (
@@ -9320,7 +10011,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                             "properties": {
                                 "source": {"type": "string", "minLength": 1},
                                 "role": {"type": "string", "enum": ["key", "ducked"]},
-                                "track": {"type": "integer", "minimum": 1, "maximum": 6},
+                                "track": {"type": "integer", "minimum": 1},
                                 "monitor": {"type": "boolean"},
                                 "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
                                 "mute": {"type": "boolean"},
@@ -9340,7 +10031,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "amount_db": {"type": "number", "minimum": 0.0, "maximum": 40.0},
                     "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
                     "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
-                    "hold_ms": {"type": "number", "minimum": 0.0, "maximum": 5000.0}
+                    "hold_ms": {"type": "number", "minimum": 0.0, "maximum": 5000.0},
+                    "max_output_tracks": {"type": "integer", "minimum": 1}
                 });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -9356,6 +10048,63 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "bind": {"type": "string", "minLength": 1},
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
+                });
+            } else if name == "sdi_input" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"]
+                    },
+                    "device": {"type": "string", "minLength": 0},
+                    "key_device": {"type": "string", "minLength": 0},
+                    "input_format": {"type": "string"},
+                    "key_fill_mode": {
+                        "type": "string",
+                        "enum": ["off", "internal_key", "external_key_fill", "external_key_inverted", "premultiplied_key_fill"]
+                    },
+                    "audio_channels": {"type": "string"},
+                    "timecode_source": {
+                        "type": "string",
+                        "enum": ["auto", "rp188_vitc", "rp188_ltc", "ltc", "free_run", "record_run", "off"]
+                    },
+                    "timecode_drop_frame": {
+                        "type": "string",
+                        "enum": ["auto", "drop_frame", "non_drop_frame"]
+                    },
+                    "start_timecode": {"type": "string"},
+                    "fixture_path": {"type": "string", "minLength": 0},
+                    "key_fixture_path": {"type": "string", "minLength": 0},
+                    "loop_fixture": {"type": "boolean"},
+                    "backdrop_color": {"type": "string"},
+                    "output": {"type": "string"},
+                    "key_output": {"type": "string"},
+                    "audio_output": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 2},
+                    "height": {"type": "integer", "minimum": 2},
+                    "fps_num": {"type": "integer", "minimum": 1},
+                    "fps_den": {"type": "integer", "minimum": 1},
+                    "frames": {"type": "integer", "minimum": 1},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "pixel_format": {
+                        "type": "string",
+                        "enum": ["bgra8", "uyvy8", "v210", "r210", "y210", "y212", "bgra16"]
+                    },
+                    "include_key": {"type": "boolean"},
+                    "embedded_audio_channels": {"type": "integer", "minimum": 1, "maximum": 16},
+                    "scene": {"type": "string"},
+                    "layer": {"type": "string"},
+                    "source_id": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "key_fill_max_skew_ms": {"type": "integer", "minimum": 0},
+                    "key_fill_sync_policy": {
+                        "type": "string",
+                        "enum": ["align", "strict", "nearest"]
+                    },
+                    "key_pts_offset_ms": {"type": "integer"},
+                    "key_pts_drift_ms_per_frame": {"type": "integer"}
                 });
             } else if name == crate::chroma_key::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -9645,6 +10394,20 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
             entry
 }
 impl App for Desktop {
+    fn studio_socket(&self, socket: std::net::TcpStream, nonce: &str, pending: &[u8], live: &AtomicBool) -> R<()> {
+        crate::studio_remote::serve(self, socket, nonce, pending, live)
+    }
+    fn remote_max_command_bytes(&self) -> u64 {
+        self.remote_max_command_bytes.load(Ordering::Acquire)
+    }
+    fn studio_connection_limit(&self) -> Option<usize> {
+        let configured = self.remote_max_connections.load(Ordering::Acquire);
+        if configured == 0 || crate::memory_budget::shared_config().mode.is_yolo() {
+            None
+        } else {
+            usize::try_from(configured).ok()
+        }
+    }
     fn name(&self) -> &str {
         "disc-library"
     }
@@ -9739,6 +10502,11 @@ impl App for Desktop {
         if k == "watch_folder_auto_convert" {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if k == "tiff_sequence_export" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::tiff_sequence::operation_with_cancel(&merged, Some(cancel));
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
@@ -9876,6 +10644,7 @@ impl App for Desktop {
                         | "rename"
                         | "relink"
                         | "profiles_apply"
+                        | "profiles_switch"
                         | "profiles_rename"
                         | "profiles_delete"
                 ) {
@@ -9886,6 +10655,9 @@ impl App for Desktop {
                     }
                 }
                 return Ok(result);
+            }
+            if k == "caption_burn_in" {
+                return crate::engine_cli::run_operation_in_server(k, merged, x, None);
             }
             let out = crate::engine_cli::run_operation(k, merged, x, None)?;
             if k == "memory_budget" {
@@ -9905,6 +10677,8 @@ impl App for Desktop {
             || matches!(
                 k,
                 "capture_start"
+                    | "stream_start"
+                    | "stream_stop"
                     | "capture_stop"
                     | "capture_pause"
                     | "capture_resume"
@@ -9949,13 +10723,47 @@ impl App for Desktop {
             }
             "settings.get" => crate::engine_cli::settings_rpc(k, x),
             "settings.set" => {
-                let changing_encode_device = x.get("key").and_then(V::as_str) == Some("enc.device");
+                let key = x.get("key").and_then(V::as_str);
+                let changing_encode_device = key == Some("enc.device");
                 if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
+                let changing_camera = key.is_some_and(|k| k.starts_with("output.virtual_camera_"));
+                let previous_reg = if changing_camera {
+                    Some(crate::engine_cli::runtime_settings()?)
+                } else {
+                    None
+                };
                 let result = crate::engine_cli::settings_rpc(k, x)?;
-                if x.get("key").and_then(V::as_str) == Some("memory_budget.mode") {
+                if key == Some("studio.remote_max_connections") {
+                    let limit = crate::engine_cli::runtime_settings()?
+                        .get_int("studio.remote_max_connections").map_err(|e| e.to_string())?;
+                    self.remote_max_connections.store(limit as u64, Ordering::Release);
+                }
+                if key == Some("studio.remote_max_command_bytes") {
+                    let limit = crate::engine_cli::runtime_settings()?
+                        .get_int("studio.remote_max_command_bytes").map_err(|e| e.to_string())?;
+                    self.remote_max_command_bytes.store(limit as u64, Ordering::Release);
+                }
+                if key == Some("memory_budget.mode") {
                     self.studio.clear_replay_mode_override();
+                }
+                if changing_camera {
+                    let apply_res = self
+                        .studio
+                        .refresh_settings()
+                        .and_then(|()| self.studio.configure_camera());
+                    if let Err(err) = apply_res {
+                        if let Some(prev) = previous_reg {
+                            let _ = crate::engine_cli::save_runtime_settings_and_encode_device(
+                                &prev, None,
+                            );
+                        }
+                        let _ = self.studio.refresh_settings();
+                        let _ = self.studio.configure_camera();
+                        return Err(err);
+                    }
+                    return Ok(result);
                 }
                 self.studio.refresh_settings()?;
                 if changing_encode_device {
@@ -10119,7 +10927,9 @@ impl App for Desktop {
                 if changing_encode_device && self.jobs.lock().unwrap().iter().any(Job::active) {
                     return Err("Settings unlock when all jobs finish or stop.".into());
                 }
+                let changing_camera = key.starts_with("output.virtual_camera_");
                 let mut reg = crate::engine_cli::runtime_settings()?;
+                let previous_reg = changing_camera.then(|| reg.clone());
                 if crate::capture_select::is_capture_setting_key(key) {
                     reg = crate::capture_select::apply_capture_updates_live(
                         &reg,
@@ -10230,6 +11040,9 @@ impl App for Desktop {
                 }
                 reg.set_user(key, parsed).map_err(|e| e.to_string())?;
                 }
+                if changing_camera {
+                    self.studio.validate_camera_settings(&reg, None)?;
+                }
                 let (applied, _) = reg.get_with_origin(key).map_err(|e| e.to_string())?;
                 let encode_device = changing_encode_device
                     .then(|| applied.as_text())
@@ -10264,6 +11077,11 @@ impl App for Desktop {
                 if key == "memory_budget.mode" {
                     crate::overrides::remove_cli_override("memory_budget_mode");
                 }
+                if key == "stream.max_fanout_frames" {
+                    crate::overrides::remove_cli_override("stream_max_fanout_frames");
+                } else if key == "stream.max_buffer_frames" {
+                    crate::overrides::remove_cli_override("stream_max_buffer_frames");
+                }
                 if key.starts_with("memory_budget.") {
                     crate::engine_cli::sync_memory_budget_settings()?;
                     if key == "memory_budget.mode" {
@@ -10287,7 +11105,36 @@ impl App for Desktop {
                     }
                     crate::engine_cli::sync_hardware_decode_settings()?;
                 }
-                self.studio.refresh_settings()?;
+                if changing_camera {
+                    let apply_res = self
+                        .studio
+                        .refresh_settings()
+                        .and_then(|()| self.studio.configure_camera());
+                    if let Err(err) = apply_res {
+                        if let Some(prev) = previous_reg {
+                            let _ = crate::engine_cli::save_runtime_settings_and_encode_device(
+                                &prev, None,
+                            );
+                        }
+                        let _ = self.studio.refresh_settings();
+                        let _ = self.studio.configure_camera();
+                        return Err(err);
+                    }
+                } else {
+                    self.studio.refresh_settings()?;
+                    if key == "studio.remote_max_connections" {
+                        let limit = reg.get_int(key).map_err(|e| e.to_string())?;
+                        self.remote_max_connections.store(limit as u64, Ordering::Release);
+                    }
+                    if key == "studio.remote_max_command_bytes" {
+                        let max_cmd = reg
+                            .get_int("studio.remote_max_command_bytes")
+                            .unwrap_or(crate::studio_remote::DEFAULT_MAX_COMMAND_BYTES as i64)
+                            .max(0) as u64;
+                        self.remote_max_command_bytes
+                            .store(max_cmd, Ordering::Release);
+                    }
+                }
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
                     let (retention_ms, _) = configured_replay_retention_ms(&reg)?;
                     self.studio.set_replay_retention_ms(retention_ms)?;
@@ -10390,7 +11237,136 @@ impl App for Desktop {
                 self.start(j, c, approved)
             }
             "guided_start" => self.studio.guided_start(x),
-            "studio_status" => self.studio.status(x["track_offset"].as_u64().unwrap_or(0)),
+            "studio_status" => {
+                let mut status = self.studio.status(x["track_offset"].as_u64().unwrap_or(0))?;
+                let port = self.remote_port.load(Ordering::Acquire);
+                let configured_max = self.remote_max_command_bytes.load(Ordering::Acquire);
+                let effective_max = crate::studio_remote::effective_max_command_bytes(
+                    configured_max,
+                    crate::memory_budget::shared_config().mode.is_yolo(),
+                );
+                status["remote"] = json!({
+                    "listening": port != 0,
+                    "port": port,
+                    "path": "/studio",
+                    "max_connections": self.remote_max_connections.load(Ordering::Acquire),
+                    "effective_max_connections": self.studio_connection_limit(),
+                    "max_command_bytes": configured_max,
+                    "effective_max_command_bytes": effective_max,
+                    "uncapped": effective_max.is_none(),
+                });
+                Ok(status)
+            }
+            "studio_camera" => {
+                let preview_override = match x.get("preview_scene") {
+                    Some(preview_scene) => Some(Some(
+                        preview_scene
+                            .as_str()
+                            .ok_or_else(|| "studio_camera.preview_scene expects a string".to_owned())?,
+                    )),
+                    None => None,
+                };
+                let scene_update = match x.get("scene") {
+                    Some(scene) => Some(crate::settings_registry::SettingValue::Text(
+                        scene
+                            .as_str()
+                            .ok_or_else(|| "studio_camera.scene expects a string".to_owned())?
+                            .to_owned(),
+                    )),
+                    None => None,
+                };
+                let source_update = match x.get("source") {
+                    Some(source) => Some(crate::settings_registry::SettingValue::Text(
+                        source
+                            .as_str()
+                            .ok_or_else(|| {
+                                "Setting 'output.virtual_camera_source' expects text".to_owned()
+                            })?
+                            .to_owned(),
+                    )),
+                    None => None,
+                };
+                let enabled_update = match x.get("enabled") {
+                    Some(V::Bool(b)) => Some(crate::settings_registry::SettingValue::Bool(*b)),
+                    Some(V::String(s)) => Some(crate::settings_registry::SettingValue::Bool(
+                        match s.trim() {
+                            "true" | "1" | "on" | "yes" => true,
+                            "false" | "0" | "off" | "no" => false,
+                            _ => {
+                                return Err(
+                                    "Setting 'output.virtual_camera_enabled' expects true or false"
+                                        .into(),
+                                );
+                            }
+                        },
+                    )),
+                    Some(_) => {
+                        return Err(
+                            "Setting 'output.virtual_camera_enabled' expects true or false".into(),
+                        );
+                    }
+                    None => None,
+                };
+                let mutating_settings =
+                    scene_update.is_some() || source_update.is_some() || enabled_update.is_some();
+                if preview_override.is_some() || mutating_settings {
+                    let previous_reg = crate::engine_cli::runtime_settings()?;
+                    let mut candidate_reg = previous_reg.clone();
+                    if let Some(val) = scene_update {
+                        candidate_reg
+                            .set_user("output.virtual_camera_scene", val)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(val) = source_update {
+                        candidate_reg
+                            .set_user("output.virtual_camera_source", val)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(val) = enabled_update {
+                        candidate_reg
+                            .set_user("output.virtual_camera_enabled", val)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    let resolved_preview = self
+                        .studio
+                        .validate_camera_settings(&candidate_reg, preview_override)?;
+                    let previous_preview = self.studio.preview_scene();
+                    if mutating_settings {
+                        crate::engine_cli::save_runtime_settings_and_encode_device(
+                            &candidate_reg,
+                            None,
+                        )?;
+                    }
+                    if let Some(next_preview) = resolved_preview {
+                        self.studio.apply_preview_scene(next_preview);
+                    }
+                    let apply_res = self
+                        .studio
+                        .refresh_settings()
+                        .and_then(|()| self.studio.configure_camera());
+                    if let Err(err) = apply_res {
+                        if preview_override.is_some() {
+                            self.studio.apply_preview_scene(previous_preview);
+                        }
+                        if mutating_settings {
+                            let _ = crate::engine_cli::save_runtime_settings_and_encode_device(
+                                &previous_reg,
+                                None,
+                            );
+                        }
+                        let _ = self.studio.refresh_settings();
+                        let _ = self.studio.configure_camera();
+                        return Err(err);
+                    }
+                }
+                Ok(self.studio.status(0)?["workspace"]["virtual_camera"].take())
+            }
+            "studio_hotkey" => self.studio.dispatch_key_event(&crate::hotkey_macros::KeyEvent {
+                pressed: x["pressed"].as_bool().unwrap_or(true),
+                stroke: crate::hotkey_macros::KeyStroke::parse(field(x, "stroke")?)?,
+            }, x),
+            "stream_start" => self.studio.stream_start(x["endpoint"].as_str()),
+            "stream_stop" => self.studio.stream_stop(),
             "capture_start" => self.studio.capture_start(
                 x["name"].as_str().filter(|v| !v.is_empty()),
                 x["scene"].as_str().filter(|v| !v.is_empty()),
@@ -10895,6 +11871,78 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
     studio.run_macro(name, profile, context)
 }
 
+pub fn studio_remote(args: &[String]) -> R<()> {
+    let mut port_override: Option<u16> = None;
+    let mut connections_override: Option<u64> = None;
+    let mut max_cmd_override: Option<u64> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--max-connections" || arg.starts_with("--max-connections=") {
+            let raw = if let Some(value) = arg.strip_prefix("--max-connections=") {
+                value
+            } else {
+                i += 1;
+                args.get(i).ok_or("Missing value for --max-connections")?
+            };
+            connections_override = Some(raw.trim().parse().map_err(|_| "Invalid --max-connections value")?);
+            i += 1;
+        } else if let Some(rest) = arg.strip_prefix("--max-command-bytes=") {
+            max_cmd_override = Some(
+                rest.trim()
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid --max-command-bytes value (expected non-negative integer)")?,
+            );
+            i += 1;
+        } else if arg == "--max-command-bytes" {
+            let val = args
+                .get(i + 1)
+                .ok_or("Missing value for --max-command-bytes")?;
+            max_cmd_override = Some(
+                val.trim()
+                    .parse::<u64>()
+                    .map_err(|_| "Invalid --max-command-bytes value (expected non-negative integer)")?,
+            );
+            i += 2;
+        } else if port_override.is_none() && !arg.starts_with("--") {
+            port_override = Some(arg.parse::<u16>().map_err(|_| "Invalid Studio control port")?);
+            i += 1;
+        } else {
+            return Err("Use --studio-remote [port] [--max-command-bytes BYTES] [--max-connections COUNT]".into());
+        }
+    }
+    let settings = crate::engine_cli::runtime_settings()?;
+    crate::engine_cli::sync_memory_budget_settings()?;
+    let port = match port_override {
+        Some(p) => p,
+        None => settings.get_int("studio.remote_port").map_err(|e| e.to_string())? as u16,
+    };
+    let max_cmd = match max_cmd_override {
+        Some(bytes) => bytes,
+        None => settings
+            .get_int("studio.remote_max_command_bytes")
+            .unwrap_or(crate::studio_remote::DEFAULT_MAX_COMMAND_BYTES as i64)
+            .max(0) as u64,
+    };
+    disc_os_ffi::fs::install_shutdown_handler();
+    let mut state = State::default();
+    let max_connections = connections_override.unwrap_or(
+        settings.get_int("studio.remote_max_connections").map_err(|e| e.to_string())? as u64
+    );
+    state.shared.remote_max_connections.store(max_connections, Ordering::Release);
+    state
+        .shared
+        .remote_max_command_bytes
+        .store(max_cmd, Ordering::Release);
+    let bound = state.bind_remote(port)?;
+    println!("ws://127.0.0.1:{bound}/studio");
+    while !disc_os_ffi::fs::shutdown_requested() {
+        thread::sleep(Duration::from_millis(100));
+    }
+    state.remote = None;
+    state.finish_studio()
+}
+
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
@@ -10911,7 +11959,12 @@ pub fn headless(port: Option<u64>) -> R<()> {
     } else {
         None
     };
-    let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let (mut s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let initial_stamp = crate::engine_cli::StudioSettingsStamp::current();
+    if let Err(e) = crate::engine_cli::runtime_settings().and_then(|reg| s.sync_remote(&reg)) {
+        eprintln!("{e}");
+    }
+    let mut stamp = Some(initial_stamp);
     let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
         "headless_server",
         crate::radio_podcast::default_schedule_poll_interval(),
@@ -10929,9 +11982,16 @@ pub fn headless(port: Option<u64>) -> R<()> {
     }
     let mut sync=Instant::now();
     while !disc_os_ffi::fs::shutdown_requested() {
-        if sync.elapsed()>=Duration::from_secs(2){
+        if stamp.is_none() || sync.elapsed()>=Duration::from_secs(2){
             sync=Instant::now();
             if crate::queue::sync_saved(&mut queue){s.update(&queue)}
+            let current = crate::engine_cli::StudioSettingsStamp::current();
+            if stamp.as_ref() != Some(&current) {
+                stamp = Some(current);
+                if let Err(e) = crate::engine_cli::runtime_settings().and_then(|reg| s.sync_remote(&reg)) {
+                    eprintln!("{e}");
+                }
+            }
         }
         if let Ok(j) = rx.recv_timeout(Duration::from_millis(100)) {
             if let Some(previous) = queue.iter_mut().find(|x| x.id == j.id) {
@@ -10943,7 +12003,9 @@ pub fn headless(port: Option<u64>) -> R<()> {
         }
     }
     disc_library::broadcast_capture::stop_all_schedule_runners();
-    Ok(())
+    s.remote = None;
+    s.server = None;
+    s.finish_studio()
 }
 
 fn civil_utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
@@ -13790,13 +14852,35 @@ audio_mute track=1 mute=false
             .encode_profile_select("hevc", Some("software"))
             .unwrap();
 
-        // 1. Repro path from Stream Deck RPC harness: unbound `"media"` slot
-        // alongside a live `"color"` layer on the active scene must start
-        // cleanly, keep `studio_status.capture.running == true`, block a second
-        // `capture_start`, and produce a real playable MP4 on stop.
-        studio
-            .source_switch("media", None, None, Some("Untitled"))
-            .unwrap();
+        // 1. Unbound `source_switch("media", None, ...)` is refused cleanly,
+        // while a persisted unbound `"media"` slot alongside a live `"color"`
+        // layer on the active scene still starts cleanly, keeps
+        // `studio_status.capture.running == true`, blocks a second
+        // `capture_start`, and produces a real playable MP4 on stop.
+        assert!(
+            studio
+                .source_switch("media", None, None, Some("Untitled"))
+                .unwrap_err()
+                .contains("file path")
+        );
+        {
+            let mut st = studio.lock();
+            let scenes = st.scene_set_mut().unwrap();
+            let w = scenes.scenes[0].width;
+            let h = scenes.scenes[0].height;
+            scenes.scenes[0].layers.push(
+                crate::screen_capture::studio::scene::Layer::full_canvas(
+                    "media",
+                    crate::screen_capture::studio::scene::SourceSpec {
+                        kind: SourceKind::MediaFile,
+                        id: "media".into(),
+                    },
+                    w,
+                    h,
+                ),
+            );
+            scenes.save().unwrap();
+        }
         studio
             .source_switch("color", Some("c1"), Some("backdrop"), Some("Untitled"))
             .unwrap();
