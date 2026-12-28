@@ -10367,11 +10367,25 @@ fn push_collection_item_layers(
     let effective_pos = [offset[0] + item.position[0], offset[1] + item.position[1]];
     let layer_width = if item.size[0] > 0.5 {
         item.size[0].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("width")
+            .and_then(Value::as_f64)
+            .filter(|w| *w > 0.5)
+            .map(|w| (w * item.scale[0]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_w) * item.scale[0]).round().max(1.0) as u32
     };
     let layer_height = if item.size[1] > 0.5 {
         item.size[1].round().max(1.0) as u32
+    } else if matches!(item.kind.as_str(), "browser" | "web_page") {
+        item.settings
+            .get("height")
+            .and_then(Value::as_f64)
+            .filter(|h| *h > 0.5)
+            .map(|h| (h * item.scale[1]).round().max(1.0) as u32)
+            .unwrap_or_else(|| (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32)
     } else {
         (f64::from(canvas_h) * item.scale[1]).round().max(1.0) as u32
     };
@@ -10462,6 +10476,8 @@ fn push_collection_item_layers(
         "color" => "color",
         "srt" => "srt",
         "network_stream" => "network_stream",
+        "browser" => "browser",
+        "web_page" => "web_page",
         _ => return Ok(()),
     };
     let setting_str = |keys: &[&str]| -> Option<String> {
@@ -10485,6 +10501,76 @@ fn push_collection_item_layers(
                     })
             })
             .unwrap_or_else(|| "network_stream:0".to_owned())
+    } else if matches!(kind, "browser" | "web_page") {
+        let is_local = item
+            .settings
+            .get("is_local_file")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let target = if is_local {
+            setting_str(&["local_file", "file", "path", "url"])
+        } else {
+            setting_str(&["url", "local_file", "file", "path"])
+        }
+        .or_else(|| {
+            item.source_id.clone().filter(|id| {
+                let t = id.trim();
+                !t.is_empty()
+                    && !matches!(
+                        t,
+                        "browser_source" | "linuxbrowser-source" | "browser" | "web_page" | "web-page"
+                    )
+            })
+        })
+        .unwrap_or_else(|| format!("{kind}:0"));
+        let mut descriptor = serde_json::Map::new();
+        descriptor.insert("url".to_owned(), Value::String(target.clone()));
+        let mut has_extra = false;
+        if let Some(w) = item.settings.get("width").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("width".to_owned(), serde_json::json!(w));
+            has_extra = true;
+        }
+        if let Some(h) = item.settings.get("height").and_then(Value::as_u64).filter(|v| *v > 0) {
+            descriptor.insert("height".to_owned(), serde_json::json!(h));
+            has_extra = true;
+        }
+        if let Some(css) = setting_str(&["css", "custom_css", "stylesheet"]) {
+            descriptor.insert("css".to_owned(), Value::String(css));
+            has_extra = true;
+        }
+        if let Some(fps) = item
+            .settings
+            .get("fps")
+            .or_else(|| item.settings.get("frame_rate"))
+            .and_then(Value::as_u64)
+            .filter(|v| *v > 0)
+        {
+            descriptor.insert("fps".to_owned(), serde_json::json!(fps));
+            has_extra = true;
+        }
+        if let Some(refresh_ms) = item
+            .settings
+            .get("refresh_ms")
+            .or_else(|| item.settings.get("refresh_interval_ms"))
+            .and_then(Value::as_u64)
+        {
+            descriptor.insert("refresh_ms".to_owned(), serde_json::json!(refresh_ms));
+            has_extra = true;
+        }
+        if let Some(transparent) = item
+            .settings
+            .get("transparent")
+            .or_else(|| item.settings.get("transparent_background"))
+            .and_then(Value::as_bool)
+        {
+            descriptor.insert("transparent".to_owned(), Value::Bool(transparent));
+            has_extra = true;
+        }
+        if has_extra {
+            Value::Object(descriptor).to_string()
+        } else {
+            target
+        }
     } else {
         item.source_id
             .clone()

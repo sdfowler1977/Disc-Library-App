@@ -56,7 +56,7 @@ pub fn normalize_export_format(raw: &str) -> Option<&'static str> {
 }
 
 /// The source kinds this product's studio layers carry.
-pub const STUDIO_SOURCE_KINDS: [&str; 9] = [
+pub const STUDIO_SOURCE_KINDS: [&str; 11] = [
     "screen",
     "window",
     "camera",
@@ -66,6 +66,8 @@ pub const STUDIO_SOURCE_KINDS: [&str; 9] = [
     "color",
     "srt",
     "network_stream",
+    "browser",
+    "web_page",
 ];
 
 /// The kind a source is recorded under when the document's source type has no
@@ -106,7 +108,7 @@ const COLLECTION_KEYS: [&str; 7] = [
 const SCENE_KEYS: [&str; 4] = ["name", "id", "settings", "items"];
 /// The source types a foreign scene collection names, mapped onto the source
 /// kinds this product's studio layers carry.
-const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
+const SOURCE_TYPE_KINDS: [(&str, &str); 41] = [
     ("monitor_capture", "screen"),
     ("display_capture", "screen"),
     ("screen_capture", "screen"),
@@ -141,13 +143,18 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 36] = [
     ("network_stream", "network_stream"),
     ("vlc_source", "network_stream"),
     ("net_stream", "network_stream"),
+    ("browser_source", "browser"),
+    ("linuxbrowser-source", "browser"),
+    ("browser", "browser"),
+    ("web_page", "web_page"),
+    ("web-page", "web_page"),
     ("scene", "scene"),
     ("group", "group"),
 ];
 
 /// The source type written back for a source kind that has no recorded
 /// original. A kind with no entry here keeps its own name, which round-trips.
-const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 9] = [
+const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 11] = [
     ("screen", "monitor_capture"),
     ("window", "window_capture"),
     ("camera", "video_capture_device"),
@@ -157,6 +164,8 @@ const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 9] = [
     ("sdi", "sdi_capture"),
     ("srt", "srt_stream"),
     ("network_stream", "network_stream"),
+    ("browser", "browser_source"),
+    ("web_page", "browser_source"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -5427,6 +5436,8 @@ Preset=veryfast\n";
     #[test]
     fn network_stream_source_is_studio_kind_and_roundtrips() {
         assert!(STUDIO_SOURCE_KINDS.contains(&"network_stream"));
+        assert!(STUDIO_SOURCE_KINDS.contains(&"browser"));
+        assert!(STUDIO_SOURCE_KINDS.contains(&"web_page"));
         let doc = json!({
             "name": "Live Feeds",
             "current_program_scene": "Main",
@@ -5437,7 +5448,8 @@ Preset=veryfast\n";
                     "name": "Main",
                     "settings": {
                         "items": [
-                            {"name": "HLS Feed", "visible": true, "pos": {"x": 0, "y": 0}}
+                            {"name": "HLS Feed", "visible": true, "pos": {"x": 0, "y": 0}},
+                            {"name": "Alert Overlay", "visible": true, "pos": {"x": 10, "y": 20}}
                         ]
                     }
                 },
@@ -5445,6 +5457,12 @@ Preset=veryfast\n";
                     "id": "network_stream",
                     "name": "HLS Feed",
                     "settings": {"url": "https://example.invalid/live/index.m3u8"}
+                },
+                {
+                    "id": "browser_source",
+                    "name": "Alert Overlay",
+                    "versioned_id": "browser_source",
+                    "settings": {"url": "https://example.invalid?overlay=1", "width": 800, "height": 200}
                 }
             ]
         });
@@ -5455,9 +5473,21 @@ Preset=veryfast\n";
             item.settings.get("url").and_then(Value::as_str),
             Some("https://example.invalid/live/index.m3u8")
         );
+        let browser_item = &parsed.collection.scenes[0].items[1];
+        assert_eq!(browser_item.kind, "browser");
+        assert_eq!(browser_item.source_id.as_deref(), Some("browser_source"));
+        assert_eq!(
+            browser_item.settings.get("url").and_then(Value::as_str),
+            Some("https://example.invalid?overlay=1")
+        );
         let exported = to_interchange_json(&parsed.collection);
         let reparsed = parse_collection(exported.to_string().as_bytes()).unwrap();
         assert_eq!(reparsed.collection.scenes[0].items[0].kind, "network_stream");
+        assert_eq!(reparsed.collection.scenes[0].items[1].kind, "browser");
+        assert_eq!(
+            reparsed.collection.scenes[0].items[1].source_id.as_deref(),
+            Some("browser_source")
+        );
     }
 
     #[cfg(unix)]

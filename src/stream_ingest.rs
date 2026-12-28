@@ -705,9 +705,16 @@ impl ParsedUrl {
             "udp" | "rtp" => 1234,
             _ => return Err(format!("Unsupported URL scheme: {scheme}")),
         };
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].to_owned()),
-            None => (rest, "/".to_owned()),
+        let without_frag = rest.split('#').next().unwrap_or(rest);
+        let (authority, path) = match without_frag.find(['/', '?']) {
+            Some(i) if without_frag.as_bytes()[i] == b'/' => {
+                (&without_frag[..i], without_frag[i..].to_owned())
+            }
+            Some(i) => (
+                &without_frag[..i],
+                format!("/{}", &without_frag[i..]),
+            ),
+            None => (without_frag, "/".to_owned()),
         };
         if authority.is_empty() {
             return Err(format!("URL missing host: {url}"));
@@ -726,6 +733,9 @@ impl ParsedUrl {
         } else {
             (authority.to_owned(), default_port)
         };
+        if host.is_empty() || host == "[]" {
+            return Err(format!("URL missing host: {url}"));
+        }
         Ok(Self {
             scheme,
             host,
@@ -746,10 +756,43 @@ impl ParsedUrl {
     }
 }
 
+fn normalize_url_path(path: &str) -> String {
+    let (path_only, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let trailing_slash = path_only.ends_with('/') && path_only.len() > 1;
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path_only.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut normalized = if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        let mut s = format!("/{}", segments.join("/"));
+        if trailing_slash {
+            s.push('/');
+        }
+        s
+    };
+    if let Some(q) = query {
+        normalized.push('?');
+        normalized.push_str(q);
+    }
+    normalized
+}
+
 /// Resolve a relative playlist/manifest segment URI against `base_url`.
 pub fn resolve_url(base_url: &str, relative: &str) -> R<String> {
     let rel = relative.trim();
-    if rel.starts_with("http://") || rel.starts_with("https://") || rel.starts_with("rtsp://") {
+    let lower = rel.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("rtsp://") {
         return Ok(rel.to_owned());
     }
     let base = ParsedUrl::parse(base_url)?;
@@ -757,14 +800,21 @@ pub fn resolve_url(base_url: &str, relative: &str) -> R<String> {
         return Ok(format!("{}:{rel}", base.scheme));
     }
     if rel.starts_with('/') {
-        return Ok(format!("{}{rel}", base.origin()));
+        return Ok(format!("{}{}", base.origin(), normalize_url_path(rel)));
     }
     let path_no_q = base.path.split('?').next().unwrap_or("/");
+    if rel.starts_with('?') {
+        return Ok(format!("{}{path_no_q}{rel}", base.origin()));
+    }
+    if rel.starts_with('#') {
+        return Ok(format!("{}{}{rel}", base.origin(), base.path));
+    }
     let dir = match path_no_q.rfind('/') {
         Some(idx) => &path_no_q[..=idx],
         None => "/",
     };
-    Ok(format!("{}{dir}{rel}", base.origin()))
+    let joined = format!("{dir}{rel}");
+    Ok(format!("{}{}", base.origin(), normalize_url_path(&joined)))
 }
 
 fn fetch_http_plain(
@@ -9638,5 +9688,43 @@ http://127.0.0.1:18080/jazz.mp3\n";
         drop(srv);
         let _ = fs::remove_dir_all(&out_off);
         let _ = fs::remove_dir_all(&out_on);
+    }
+
+    #[test]
+    fn parsed_url_splits_query_and_fragment_without_slash() {
+        let q = ParsedUrl::parse("https://host?x=1").unwrap();
+        assert_eq!(q.scheme, "https");
+        assert_eq!(q.host, "host");
+        assert_eq!(q.port, 443);
+        assert_eq!(q.path, "/?x=1");
+
+        let q_slash = ParsedUrl::parse("https://host?x=1&cb=a/b#frag").unwrap();
+        assert_eq!(q_slash.host, "host");
+        assert_eq!(q_slash.port, 443);
+        assert_eq!(q_slash.path, "/?x=1&cb=a/b");
+
+        let v6 = ParsedUrl::parse("http://[::1]:8080?mode=live#top").unwrap();
+        assert_eq!(v6.host, "[::1]");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.path, "/?mode=live");
+
+        let frag_only = ParsedUrl::parse("http://example.invalid#top").unwrap();
+        assert_eq!(frag_only.host, "example.invalid");
+        assert_eq!(frag_only.path, "/");
+
+        assert!(ParsedUrl::parse("https://?x=1").is_err());
+
+        assert_eq!(
+            resolve_url("https://host?x=1", "styles/app.css").unwrap(),
+            "https://host/styles/app.css"
+        );
+        assert_eq!(
+            resolve_url("https://host/styles/app.css", "../assets/logo.png").unwrap(),
+            "https://host/assets/logo.png"
+        );
+        assert_eq!(
+            resolve_url("https://host/overlay?a=1", "?b=2").unwrap(),
+            "https://host/overlay?b=2"
+        );
     }
 }
