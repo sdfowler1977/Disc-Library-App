@@ -9379,6 +9379,44 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "job_notifications" {
+            let mut lines = Vec::new();
+            let switch = |key: &str| if resp["settings"][key] == true { "on" } else { "off" };
+            match resp["action"].as_str() {
+                Some("clear") => lines.push(format!("{} notifications cleared", resp["cleared"])),
+                Some("configure") => {
+                    lines.push(format!("Saved   ·   Success {}   ·   Failure {}   ·   Desktop {}   ·   Sound {}",
+                        switch("success"), switch("failure"), switch("desktop"), switch("sound")));
+                    if resp["settings"]["quiet_enabled"] == true {
+                        lines.push(format!("Quiet hours   ·   {} to {} local time",
+                            resp["settings"]["quiet_start"].as_str().unwrap_or_default(),
+                            resp["settings"]["quiet_end"].as_str().unwrap_or_default()));
+                    }
+                }
+                _ => {
+                    lines.push(format!("{} notifications   ·   Newest first   ·   Desktop {}   ·   Sound {}",
+                        resp["total"], switch("desktop"), switch("sound")));
+                    if resp["unreadable"].as_u64().unwrap_or(0) > 0 {
+                        lines.push(format!("Warning: {} entries could not be read", resp["unreadable"]));
+                    }
+                    for item in resp["entries"].as_array().into_iter().flatten() {
+                        let kind = if item["kind"] == "disc" { "Disc" } else { "Conversion" };
+                        let result = if item["event"] == "success" { "finished" } else { "failed" };
+                        let delivery = match item["delivery"].as_str() {
+                            Some("quiet") => "Quiet hours",
+                            Some("submitted") if item["sound_requested"] == true => "Desktop with sound requested",
+                            Some("submitted") => "Desktop",
+                            Some("history_only") => "History only",
+                            Some("settings_unavailable") => "Settings unavailable",
+                            _ => "Desktop unavailable",
+                        };
+                        lines.push(format!("{}    ·    {kind} {result}    ·    {delivery}    ·    {}",
+                            item["local_time"].as_str().unwrap_or_default(), item["name"].as_str().unwrap_or_default()));
+                    }
+                }
+            }
+            return Some((lines, "Page"));
+        }
         if kind == "spherical_video" {
             let layout = if resp["effective"].is_object() { &resp["effective"] } else { resp };
             let projection = match resp["action"].as_str() {
@@ -10597,6 +10635,7 @@ struct OperationPanel {
     timeout: String,
     fields: BTreeMap<String, String>,
     remap_defaults: OperationValue,
+    notice_defaults: OperationValue,
     music_defaults: OperationValue,
     clip_defaults: OperationValue,
     library_defaults: OperationValue,
@@ -10686,6 +10725,7 @@ impl Default for OperationPanel {
             timeout: String::new(),
             fields: BTreeMap::new(),
             remap_defaults: OperationValue::Null,
+            notice_defaults: OperationValue::Null,
             music_defaults: OperationValue::Null,
             clip_defaults: OperationValue::Null,
             library_defaults: OperationValue::Null,
@@ -10752,6 +10792,14 @@ impl Default for OperationPanel {
 impl OperationPanel {
     fn visible_fields(&self) -> Vec<&'static str> {
         let mut fields = widget_list(self.kind, "fields");
+        if self.kind == "job_notifications" {
+            fields.retain(|spec| match spec.split(':').next().unwrap_or_default() {
+                "confirm_clear" => self.action == "clear",
+                "offset" | "limit" => self.action == "history",
+                "bus_timeout_ms" => self.action == "configure" && cfg!(target_os = "linux"),
+                _ => self.action == "configure",
+            });
+        }
         if self.kind == "photo_slideshow" {
             if self.field("controls") != "professional" {
                 fields.truncate(6);
@@ -11987,6 +12035,7 @@ impl OperationPanel {
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
                 | "contact_sheet"
+                | "job_notifications"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -13409,6 +13458,11 @@ impl App {
             self.operation.result = "An operation is running".into();
             return Ok(());
         }
+        if key == "op:notifications" {
+            self.operation_action_inner("operations_page")?;
+            self.operation_action_inner("op:kind:job_notifications")?;
+            return self.operation_action_inner("op:execute");
+        }
         if let Some(index) = key.strip_prefix("op:desktop-source:") {
             if self.operation.kind != "desktop_audio_loopback" || self.operation.action != "list" {
                 return Err("List desktop audio sources before choosing a device.".into());
@@ -13813,6 +13867,8 @@ impl App {
                 "track"
             } else if value == "scene_cut" {
                 "analyze"
+            } else if value == "job_notifications" {
+                "history"
             } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
             } else if value == "midi_control" {
@@ -14893,6 +14949,23 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:action:") {
+            if self.operation.kind == "job_notifications" {
+                self.operation.last_response = None;
+                self.operation.result.clear();
+                self.operation.fields.remove("confirm_clear");
+                if value == "configure" {
+                    let settings = crate::engine_cli::runtime_settings()?;
+                    let defaults = disc_library::job_notifications::Preferences::resolve(&settings)?;
+                    let values = serde_json::json!(defaults);
+                    for (name, value) in values.as_object().into_iter().flatten() {
+                        self.operation.fields.remove(name);
+                        if let Some(on) = value.as_bool() {
+                            self.operation.bool_defaults.insert(name.clone(), on);
+                        }
+                    }
+                    self.operation.notice_defaults = values;
+                }
+            }
             if self.operation.kind == "library_export" {
                 crate::library_export::allowed_fields_for_action(value)?;
                 if (self.operation.action == "embed_art") != (value == "embed_art") {
@@ -15055,6 +15128,9 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            if self.operation.kind == "job_notifications" && value == "history" {
+                return self.operation_action_inner("op:execute");
+            }
             return Ok(());
         }
         if let Some(cmd_rest) = key.strip_prefix("op:sdi_input:") {
@@ -15298,6 +15374,10 @@ impl App {
                 }
             };
             let name = self.operation.kind.to_string();
+            if name == "job_notifications" {
+                self.operation.fields.remove("confirm_clear");
+                self.operation.job_page = 0;
+            }
             if name == "per_app_audio" {
                 // A retry must never silently replace a completed recording.
                 self.operation.fields.remove("overwrite");
@@ -15553,6 +15633,13 @@ impl App {
                 OperationValue::Number(n) => format!("Default   {n}"),
                 OperationValue::String(s) => s.clone(),
                 _ => "Click to enter".to_owned(),
+            }
+        } else if self.operation.kind == "job_notifications" {
+            match &self.operation.notice_defaults[key] {
+                OperationValue::String(s) => s.clone(),
+                OperationValue::Number(n) => n.to_string(),
+                _ if key == "offset" => "0".into(),
+                _ => "All entries".into(),
             }
         } else if self.operation.kind == "spherical_video" {
             let saved = &self.operation.remap_defaults[key];
@@ -15973,6 +16060,10 @@ impl App {
                     }
                 };
                 self.operation.receiver = None;
+                if self.operation.kind == "job_notifications" && self.operation.action == "configure"
+                    && self.operation.last_response.is_some() {
+                    let _ = self.reload_studio_settings_from_disk();
+                }
                 if self.operation.kind == "scene_collections" {
                     let _ = self.mcp.studio_reload_scenes();
                     let _ = self.reload_studio_settings_from_disk();
@@ -16542,6 +16633,9 @@ impl App {
         // The declaration carries what the chosen operation does, so the panel
         // says it rather than repeating the chooser's own instruction.
         let hint = match (self.operation.kind, self.operation.action) {
+            ("job_notifications", "configure") => "Quiet hours use local time. Matching times mute the whole day. History stays available.",
+            ("job_notifications", "clear") => "Only notification history will be cleared. Queue entries and media files stay in place.",
+            ("job_notifications", _) => "Local disc and conversion results. Refresh to see recent jobs or choose Settings to change alerts.",
             ("autopilot", "status") => "Review active plans, pending proposals, verified outputs, and compute topology.",
             ("autopilot", "propose") => "Measure a source and stage a reviewable proposal without writing to the library.",
             ("autopilot", "accept") => "Accept or edit a pending proposal to authorize deterministic execution.",
@@ -16648,6 +16742,9 @@ impl App {
                 ("music_video_rip", "rip") => "Rip",
                 ("music_video_rip", "identify") => "Identify",
                 ("music_video_rip", "lyrics") => "Lyrics",
+                ("job_notifications", "history") => "History",
+                ("job_notifications", "configure") => "Settings",
+                ("job_notifications", "clear") => "Clear",
                 ("autopilot", "status") => "Status",
                 ("autopilot", "propose") => "Propose",
                 ("autopilot", "accept") => "Accept",
@@ -17016,7 +17113,18 @@ impl App {
                 );
             } else if kind == "bool" {
                 let enabled = self.operation.effective_bool(key);
-                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                let label = if self.operation.kind == "job_notifications" {
+                    let name = match key {
+                        "success" => "Successful jobs",
+                        "failure" => "Failed jobs",
+                        "desktop" => "Desktop banners",
+                        "sound" => "Desktop sound",
+                        "quiet_enabled" => "Quiet hours",
+                        "confirm_clear" => "Confirm clear history",
+                        _ => key,
+                    };
+                    format!("{name}   ·   {}", if enabled { "On" } else { "Off" })
+                } else if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
                     format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
                 } else if self.operation.kind == "live_voice_chain" {
                     let caption = match key {
@@ -17342,7 +17450,16 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "music_video_rip" {
+                let label = if self.operation.kind == "job_notifications" {
+                    match key {
+                        "quiet_start" => "Quiet from (HH:MM)",
+                        "quiet_end" => "Quiet until (HH:MM)",
+                        "bus_timeout_ms" => "Desktop bus timeout (ms)",
+                        "offset" => "Skip newest entries",
+                        "limit" => "Entries to show (0 for all)",
+                        other => other,
+                    }.to_owned()
+                } else if self.operation.kind == "music_video_rip" {
                     match key {
                         "input" => "Recording", "output_dir" => "Clip folder",
                         "output" => "Lyrics file (.lrc)", "catalog_dir" => "Catalog folder",
@@ -17633,6 +17750,12 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "job_notifications" {
+                match self.operation.action {
+                    "configure" => "Save settings",
+                    "clear" => "Clear history",
+                    _ => "Refresh history",
+                }
             } else if self.operation.kind == "autopilot" {
                 match self.operation.action {
                     "propose" => "Stage proposal",
@@ -19387,6 +19510,86 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn job_notifications_gui_controls_real_conversions_and_history() {
+        let _guard = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("notification-panel");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_NOTIFICATION_SNAPSHOTS") {
+                fs::write(PathBuf::from(dir).join(name),
+                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+            }
+        };
+        app.page = Page::Main;
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit|hit.action == "op:notifications"));
+        snapshot(&mut canvas, "queue.png");
+        app.action("op:notifications").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(app.page == Page::Operations);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["total"], 0);
+        app.action("op:action:configure").unwrap();
+        app.draw(&mut canvas);
+        for key in ["op:toggle:success","op:toggle:failure","op:toggle:desktop","op:toggle:sound",
+            "op:toggle:quiet_enabled","op:field:quiet_start","op:field:quiet_end","op:execute"] {
+            assert!(app.hits.iter().any(|h|h.action==key),"{key}");
+        }
+        for key in ["desktop", "sound", "quiet_enabled"] {
+            app.action(&format!("op:toggle:{key}")).unwrap();
+        }
+        for field in ["quiet_start","quiet_end"] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input("21:45");
+        }
+        #[cfg(target_os="linux")]
+        {
+            app.action("op:field:bus_timeout_ms").unwrap();
+            app.input("4500");
+        }
+        execute(&mut app,&mut canvas);
+        let prefs = disc_library::job_notifications::Preferences::resolve(&app.studio_settings).unwrap();
+        assert!(prefs.desktop && prefs.sound && prefs.quiet_enabled, "{}",app.operation.result);
+        assert_eq!(prefs.quiet_start,"21:45");
+        assert_eq!(prefs.quiet_end,"21:45");
+        #[cfg(target_os="linux")]
+        assert_eq!(prefs.bus_timeout_ms,4500);
+        snapshot(&mut canvas,"preferences.png");
+        let input = data.path.join("Lecture.wav");
+        let output = data.path.join("Lecture.flac");
+        let pcm: Vec<i32> = (0..4800).map(|i| (i * 119 % 30000) - 15000).collect();
+        crate::file_convert::write_wav(&input,48000,1,16,&pcm).unwrap();
+        let request = crate::file_convert::ConvertRequest::new(input,output.clone());
+        crate::file_convert::convert_file(&request, |_|Ok(())).unwrap();
+        let file = fs::read(&output).unwrap();
+        assert_eq!(file[4], 0x80, "only STREAMINFO precedes the audio");
+        assert_eq!(crate::file_convert::decode_flac(&file).unwrap().3,pcm);
+        let broken = data.path.join("Truncated.wav");
+        fs::write(&broken,b"RIFF").unwrap();
+        let bad = crate::file_convert::ConvertRequest::new(broken,data.path.join("bad.flac"));
+        assert!(crate::file_convert::convert_file(&bad, |_|Ok(())).is_err());
+        app.action("op:action:history").unwrap();
+        wait_for_operation(&mut app,&mut canvas);
+        let response = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(response["total"],2);
+        let lines = operation_result_lines("job_notifications",Some(response),"").unwrap().0;
+        assert!(lines[1].contains("failed") && lines[1].contains("Truncated.wav"));
+        assert!(lines[2].contains("Quiet hours") && lines[2].contains("Lecture.wav"));
+        snapshot(&mut canvas,"history.png");
+        app.action("op:action:clear").unwrap();
+        execute(&mut app,&mut canvas);
+        assert!(app.operation.result.contains("confirm_clear"));
+        app.action("op:toggle:confirm_clear").unwrap();
+        execute(&mut app,&mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["cleared"],2);
+        assert!(!app.operation.effective_bool("confirm_clear"));
+        assert!(output.is_file());
+        app.action("op:action:configure").unwrap();
+        assert!(app.operation.effective_bool("desktop"));
+        assert_eq!(app.operation.notice_defaults["quiet_start"],"21:45");
+    }
+
     #[test]
     fn music_video_rip_panel_runs_media_and_respects_saved_settings() {
         let _lock = crate::overrides::test_env_lock();

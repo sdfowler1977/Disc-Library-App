@@ -12,6 +12,7 @@ pub mod layout_scaling;
 pub mod memory_budget;
 pub mod parse_budget;
 pub mod settings_registry;
+pub mod job_notifications;
 pub mod sdi_config;
 pub mod sdi_widgets;
 pub mod projector_limits;

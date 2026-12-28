@@ -7056,6 +7056,9 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --dvd-remote press      '{"source":"disc","button":"next"}'
 --dvd-remote jump       '{"source":"disc","title":1,"chapter":2}'
 --dvd-remote keymap     '{"keymap":"apply","alias":"ok","button":"enter"}'
+--job-notifications history '{"offset":0,"limit":0}'
+--job-notifications configure '{"desktop":true,"sound":false,"success":true,"failure":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+--job-notifications clear '{"confirm_clear":true}'
 --disc-mastering list_burners
 --disc-mastering master_iso '{"sources":["movie.mp4"],"output":"archive.iso","volume_label":"ARCHIVE","filesystem":"iso9660_udf"}'
 --disc-mastering append_session '{"image":"archive.iso","sources":["notes.txt"]}'
@@ -7121,6 +7124,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "job_notifications"
             | "autopilot"
             | "transport_rist"
             | "render_queue"
@@ -7583,6 +7587,10 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "job_notifications" {
+        disc_library::job_notifications::Preferences::parse(Value::Object(values.clone()))?;
+        return Ok(values);
+    }
     if name == "autopilot" {
         crate::autopilot::validate_fields(&values, true)?;
         return Ok(values);
@@ -8234,6 +8242,12 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
 }
 
 pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
+    // Configuration is a patch. Keep absent fields absent so concurrent
+    // changes survive and saved preferences can never clear history.
+    if name == "job_notifications" {
+        crate::operation_contract::check(name, request, false)?;
+        return Ok(request.clone());
+    }
     merged_operation_fields(name, request, gui, false)
 }
 
@@ -9647,6 +9661,7 @@ fn run_operation_inner(
             }
         }
         "render_queue" => render::operation(&x),
+        "job_notifications" => notification_operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "iso_archive" => iso_archive::operation(&x),
@@ -10666,6 +10681,49 @@ pub(crate) fn streaming_outputs_operation_with_studio(
         persist_streaming_outputs_state_unlocked(&output.state, vcam_published)?;
     }
     Ok(output.response)
+}
+
+fn notification_operation(input: &Value) -> R<Value> {
+    use disc_library::job_notifications::{self, Preferences};
+    use crate::settings_registry::SettingValue;
+    let mut fields = input.as_object().ok_or("Expected notification fields")?.clone();
+    let action = fields.remove("action").unwrap_or_else(|| json!("history"));
+    let dir = crate::queue::home();
+    let mut report = match action.as_str() {
+        Some("configure") => {
+            Preferences::parse(Value::Object(fields.clone()))?;
+            let _lock = lock_studio_settings()?;
+            let mut settings = runtime_settings()?;
+            for (field, value) in fields {
+                let key = format!("job_notifications.{field}");
+                let kind = settings.descriptor(&key).ok_or("Unknown notification setting")?.kind;
+                let value = SettingValue::from_json(&value, kind).map_err(|e| e.to_string())?;
+                settings.set_user(&key, value).map_err(|e| e.to_string())?;
+            }
+            let effective = Preferences::resolve(&settings)?;
+            save_studio_settings_unlocked(&settings, &dir)?;
+            json!({"settings":effective})
+        }
+        Some("history") => {
+            let count = |key: &str| -> R<usize> {
+                fields.get(key).map_or(Ok(0), |v| v.as_u64().and_then(|n| n.try_into().ok())
+                    .ok_or_else(|| format!("Expected an unsigned count for {key}")))
+            };
+            if fields.keys().any(|k| !matches!(k.as_str(), "offset" | "limit")) {
+                return Err("History accepts only offset and limit".into());
+            }
+            let mut history = job_notifications::history(&dir, count("offset")?, count("limit")?)?;
+            history["settings"] = json!(Preferences::resolve(&runtime_settings()?)?);
+            history
+        }
+        Some("clear") if fields.len() == 1 && fields.get("confirm_clear") == Some(&Value::Bool(true)) =>
+            json!({"cleared":job_notifications::clear(&dir)?}),
+        Some("clear") => return Err("Clearing notification history requires confirm_clear=true".into()),
+        _ => return Err("Choose history, configure or clear".into()),
+    };
+    report["operation"] = json!("job_notifications");
+    report["action"] = action;
+    Ok(report)
 }
 
 fn lock_studio_settings() -> R<File> {

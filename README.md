@@ -15,6 +15,38 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
 
 
+## Job notifications
+
+Choose **Notifications** on the import queue to see recent disc and conversion
+results. **Settings** lets you choose successful jobs, failed jobs, or both.
+Turning off an event excludes it from new history entries and desktop alerts.
+Both events are recorded locally by default. Desktop banners and sound are off.
+The app sends no notification data to a remote service.
+
+Quiet hours use the computer's local clock, including overnight ranges.
+The start minute is quiet and the end minute resumes alerts. Matching times
+mute the full day. Quiet jobs stay in history. Desktop sound requires banners
+and is subject to the operating system's sound and focus settings.
+
+```sh
+disc-library --job-notifications configure '{"desktop":true,"sound":true,"quiet_enabled":true,"quiet_start":"22:00","quiet_end":"07:00"}'
+disc-library --settings-set job_notifications.success=false
+disc-library --job-notifications history '{"offset":0,"limit":20}'
+disc-library --job-notifications clear '{"confirm_clear":true}'
+```
+
+The `job_notifications` RPC/MCP operation accepts the same fields with
+`"action"` set to `"configure"`, `"history"` or `"clear"`. Configuration
+changes only the supplied fields. On Linux, `bus_timeout_ms` sets the local
+desktop bus timeout in milliseconds. Its default is 5000.
+
+History is newest first. A limit of zero returns all remaining entries.
+Each entry records the job name, local time, outcome and delivery status.
+`submitted` means the desktop service accepted the request. `unavailable`
+means desktop submission failed. Neither changes the saved job result.
+**Clear** requires confirmation and leaves queue status, eject settings and
+media files intact.
+
 ## Photo slideshow movies
 
 In **Operations → Photo slideshow**, choose a folder or add photos to a list in

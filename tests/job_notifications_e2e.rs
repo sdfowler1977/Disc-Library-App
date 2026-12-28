@@ -1,0 +1,380 @@
+//! Jobs run through the shipped binary, with an isolated local settings store.
+#[path = "support/movie_rpc.rs"]
+mod movie_rpc;
+
+use disc_library::audio_codecs::{flac, PcmTrack};
+use movie_rpc::{enable_mcp_settings, rpc_call, start_serve, tool_call};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+struct Library(PathBuf);
+
+impl Library {
+    fn new(label: &str) -> Self {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("notices-{label}-{}-{stamp}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn cli(&self, args: &[&str], success: bool) -> Output {
+        let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &self.0)
+            .env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                "unix:path=/nonexistent/disc-test-bus",
+            )
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.success(), success, "{args:?}: {result:?}");
+        result
+    }
+    fn json(&self, args: &[&str]) -> Value {
+        let result = self.cli(args, true);
+        serde_json::from_slice(&result.stdout).unwrap_or_else(|e| panic!("{e}: {result:?}"))
+    }
+    fn history(&self) -> Value {
+        self.json(&["--job-notifications", "history"])
+    }
+    fn sample(&self, filename: &str) -> PathBuf {
+        let track = PcmTrack::new(
+            48000,
+            1,
+            (0..4800)
+                .map(|i| ((i as f32) * 0.035).sin() * 0.5)
+                .collect(),
+        );
+        let path = self.0.join(filename);
+        fs::write(&path, flac::encode_flac(&track).unwrap()).unwrap();
+        path
+    }
+}
+impl Drop for Library {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn path(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn conversions_survive_desktop_and_history_failures_and_respect_quiet_hours() {
+    let lib = Library::new("conversion");
+    let source = lib.sample("Track & mix.flac");
+    let output = lib.0.join("track.wav");
+    let corrupt = lib.0.join("truncated.flac");
+    fs::write(&corrupt, &fs::read(&source).unwrap()[..16]).unwrap();
+    let failed = lib.0.join("failed.wav");
+    assert_eq!(lib.history()["total"], 0);
+    let set = lib.json(&["--job-notifications","configure",
+        r#"{"desktop":true,"sound":true,"quiet_enabled":true,"quiet_start":"13:30","quiet_end":"13:30"}"#]);
+    assert_eq!(set["settings"]["sound"], true);
+    lib.cli(&["--convert", path(&source), path(&output)], true);
+    let wave = fs::read(&output).unwrap();
+    assert_eq!(&wave[..4], b"RIFF");
+    assert_eq!(&wave[8..12], b"WAVE");
+    assert!(wave.len() >= 9600 && wave[44..].iter().any(|&s| s != 0));
+    lib.cli(&["--convert", path(&corrupt), path(&failed)], false);
+    assert!(!failed.exists());
+    let history = lib.history();
+    let entries = history["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0]["event"], "failure");
+    assert_eq!(entries[1]["event"], "success");
+    assert_eq!(entries[1]["name"], "Track & mix.flac");
+    assert!(!history.to_string().contains(path(&lib.0)));
+    for item in entries {
+        assert_eq!(item["delivery"], "quiet");
+        assert_eq!(item["kind"], "conversion");
+        assert_eq!(item["sound_requested"], false);
+        assert!(item["time_ms"].as_u64().unwrap() > 0);
+    }
+    lib.cli(
+        &[
+            "--job-notifications",
+            "configure",
+            r#"{"sound":false,"quiet_end":"27:00"}"#,
+        ],
+        false,
+    );
+    assert_eq!(lib.history()["settings"], set["settings"]);
+    lib.cli(
+        &["--settings-set", "job_notifications.quiet_start=9:30"],
+        false,
+    );
+    lib.cli(&["--settings-set", "job_notifications.failure=false"], true);
+    lib.cli(&["--convert", path(&corrupt), path(&failed)], false);
+    assert_eq!(lib.history()["total"], 2);
+    let page = lib.json(&[
+        "--job-notifications",
+        r#"{"action":"history","offset":1,"limit":1}"#,
+    ]);
+    assert_eq!(page["entries"], json!([entries[1]]));
+    #[cfg(target_os = "linux")]
+    {
+        lib.cli(
+            &["--settings-set", "job_notifications.quiet_enabled=false"],
+            true,
+        );
+        let next = lib.0.join("next.wav");
+        lib.cli(&["--convert", path(&source), path(&next)], true);
+        assert_eq!(fs::read(&next).unwrap(), wave);
+        let history = lib.history();
+        assert_eq!(history["entries"][0]["delivery"], "unavailable");
+        assert_eq!(history["entries"][0]["sound_requested"], true);
+    }
+    lib.cli(&["--job-notifications", "clear"], false);
+    lib.cli(
+        &["--job-notifications", "configure", r#"{"desktop":false}"#],
+        true,
+    );
+    let count = lib.history()["total"].clone();
+    let cleared = lib.json(&["--job-notifications", "clear", r#"{"confirm_clear":true}"#]);
+    assert_eq!(cleared["cleared"], count);
+    assert_eq!(lib.history()["total"], 0);
+    let folder = lib.0.join("notifications");
+    fs::remove_dir(&folder).unwrap();
+    fs::write(&folder, b"blocked").unwrap();
+    let last = lib.0.join("last.wav");
+    lib.cli(&["--convert", path(&source), path(&last)], true);
+    assert_eq!(fs::read(last).unwrap(), wave);
+    assert_eq!(fs::read(&folder).unwrap(), b"blocked");
+}
+
+#[test]
+fn served_disc_jobs_emit_once_and_refusals_stay_scoped() {
+    let lib = Library::new("served");
+    let source = lib.sample("Sound.flac");
+    let iso = lib.0.join("session.iso");
+    enable_mcp_settings(&lib.0);
+    let (_server, port, key) = start_serve(&lib.0);
+    let tools = rpc_call(port, &key, "tools/list", json!({}));
+    let tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "job_notifications")
+        .unwrap();
+    assert_eq!(
+        tool["inputSchema"]["properties"]["desktop"]["type"],
+        "boolean"
+    );
+    let settings = tool_call(
+        port,
+        &key,
+        "job_notifications",
+        json!({"input":{"action":"configure","desktop":false,"failure":true}}),
+    );
+    assert_eq!(settings["settings"]["failure"], true);
+    let master = json!({"action":"master_iso","source":source,"output":iso,"volume_label":"SOUND"});
+    let ok = tool_call(port, &key, "disc_mastering", master.clone());
+    assert_eq!(ok["verified"], true);
+    let image = fs::read(&iso).unwrap();
+    assert!(image.windows(5).any(|w| w == b"CD001"));
+    let refused = |name: &str, args: Value| {
+        let result = rpc_call(
+            port,
+            &key,
+            "tools/call",
+            json!({"name":name,"arguments":args}),
+        );
+        assert_eq!(result["isError"], true, "{result}");
+    };
+    refused("disc_mastering", master);
+    assert_eq!(fs::read(&iso).unwrap(), image);
+    let history = tool_call(port, &key, "job_notifications", json!({"action":"history"}));
+    assert_eq!(history["total"], 2, "{history}");
+    assert_eq!(history["entries"][0]["event"], "failure");
+    assert_eq!(history["entries"][1]["event"], "success");
+    assert_eq!(history["entries"][1]["kind"], "disc");
+    assert_eq!(history["entries"][0]["delivery"], "history_only");
+    refused(
+        "job_notifications",
+        json!({"action":"configure","quiet_start":"24:01"}),
+    );
+    refused(
+        "job_notifications",
+        json!({"action":"clear","confirm_clear":false}),
+    );
+    assert_eq!(lib.history(), history);
+    let verified = tool_call(
+        port,
+        &key,
+        "disc_mastering",
+        json!({"action":"verify","path":iso}),
+    );
+    assert_eq!(verified["verified"], true);
+    let page = tool_call(
+        port,
+        &key,
+        "job_notifications",
+        json!({"input":r#"{"action":"history","limit":1}"#}),
+    );
+    assert_eq!(page["entries"].as_array().unwrap().len(), 1);
+    assert_eq!(page["total"], 3);
+    assert_eq!(page["entries"][0]["phase"], "verify");
+    let cleared = tool_call(
+        port,
+        &key,
+        "job_notifications",
+        json!({"action":"clear","confirm_clear":true}),
+    );
+    assert_eq!(cleared["cleared"], 3);
+    assert_eq!(fs::read(iso).unwrap(), image);
+    assert_eq!(lib.history()["total"], 0);
+}
+
+#[test]
+fn queued_disc_failure_keeps_job_status_and_eject_setting() {
+    let lib = Library::new("queue");
+    let disc = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/book_of_life");
+    let dest = lib.0.join("movies");
+    fs::create_dir(&dest).unwrap();
+    lib.cli(&["--settings-set", "disc.eject_after=true"], true);
+    let settings = lib.0.join("settings");
+    let original = format!("{}\n1080\nfalse\ntrue\nfalse\nfalse\n", dest.display());
+    fs::write(&settings, &original).unwrap();
+    // Real IFOs with the video objects absent. This must finish in the
+    // queue's attention state without changing the saved drive preference.
+    lib.cli(
+        &[
+            "--import",
+            path(&disc),
+            path(&dest),
+            "source",
+            "--cpu",
+            "--name",
+            "Disc",
+            "--title",
+            "1",
+        ],
+        false,
+    );
+    let history = lib.history();
+    assert_eq!(history["total"], 1, "{history}");
+    let entry = &history["entries"][0];
+    assert_eq!(entry["kind"], "disc");
+    assert_eq!(entry["event"], "failure");
+    let job = lib
+        .0
+        .join("cache")
+        .join(entry["job_id"].as_str().unwrap())
+        .join("job");
+    let status = fs::read_to_string(&job).unwrap();
+    assert_eq!(status.lines().nth(5), Some("Attention"));
+    assert_eq!(entry["phase"], "Attention");
+    assert_eq!(
+        lib.json(&["--settings-get", "disc.eject_after"])["value"],
+        true
+    );
+    lib.cli(
+        &["--job-notifications", "clear", r#"{"confirm_clear":true}"#],
+        true,
+    );
+    assert_eq!(fs::read_to_string(job).unwrap(), status);
+    assert_eq!(fs::read_to_string(settings).unwrap(), original);
+}
+
+#[test]
+fn concurrent_batch_jobs_report_each_item_without_replaying_filtered_events() {
+    let lib = Library::new("batch");
+    let src = lib.0.join("input");
+    fs::create_dir(&src).unwrap();
+    for i in 0..4 {
+        lib.sample(&format!("input/{i}.flac"));
+    }
+    fs::write(src.join("bad.flac"), b"fLaC").unwrap();
+    let out = lib.0.join("output");
+    lib.cli(
+        &[
+            "--settings-set",
+            r#"job_notifications={"success":false,"desktop":false}"#,
+        ],
+        true,
+    );
+    let report = lib.json(&["--convert", path(&src), path(&out), "--format", "wav"]);
+    assert_eq!(report["converted"], 4);
+    assert_eq!(report["failed"], 1);
+    assert_eq!(lib.history()["total"], 1);
+    lib.cli(&["--settings-set", "job_notifications.success=true"], true);
+    let second = lib.0.join("second");
+    lib.cli(
+        &["--convert", path(&src), path(&second), "--format", "wav"],
+        true,
+    );
+    let items = lib.history();
+    let entries = items["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 6, "{items}");
+    assert_eq!(
+        entries.iter().filter(|v| v["event"] == "success").count(),
+        4
+    );
+    assert_eq!(
+        entries.iter().filter(|v| v["name"] == "bad.flac").count(),
+        2
+    );
+}
+
+#[test]
+fn render_retries_publish_only_the_terminal_result_and_honor_explicit_workers() {
+    let lib = Library::new("render");
+    lib.cli(&["--settings-set", "memory_budget.mode=yolo"], true);
+    let source = lib.sample("Session.flac");
+    let rendered = lib.0.join("Mix.wav");
+    let run = lib.json(&[
+        "--render-queue",
+        "render",
+        &json!({"source": source, "output": rendered, "workers":1,"max_attempts":1}).to_string(),
+    ]);
+    assert_eq!(run["workers"], 1);
+    assert_eq!(run["state"], "completed");
+    assert_eq!(run["frames"], 4800);
+    assert_eq!(&fs::read(rendered).unwrap()[..4], b"RIFF");
+    let failed = lib.0.join("Missing.wav");
+    let queued = lib.json(&[
+        "--render-queue",
+        "submit",
+        &json!({"source":source,"output":failed,"workers":1}).to_string(),
+    ]);
+    assert_eq!(queued["state"], "queued");
+    assert_eq!(lib.history()["total"], 1);
+    fs::rename(&source, lib.0.join("Moved.flac")).unwrap();
+    lib.cli(
+        &[
+            "--render-queue",
+            "run",
+            r#"{"workers":1,"max_attempts":2,"base_ms":1}"#,
+        ],
+        false,
+    );
+    assert!(!failed.exists());
+    let status = lib.json(&[
+        "--render-queue",
+        "status",
+        &json!({"id": queued["id"],"workers":1}).to_string(),
+    ]);
+    assert_eq!(status["state"], "dead-lettered");
+    assert_eq!(status["attempts"], 2);
+    let history = lib.history();
+    assert_eq!(history["total"], 2);
+    for (i, (job, event)) in [(&status, "failure"), (&run, "success")]
+        .into_iter()
+        .enumerate()
+    {
+        let record = &history["entries"][i];
+        assert_eq!(record["job_id"], job["id"].to_string());
+        assert_eq!(record["event"], event);
+        assert_eq!(record["phase"], job["state"]);
+    }
+}

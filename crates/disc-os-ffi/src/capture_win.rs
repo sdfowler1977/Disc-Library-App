@@ -606,8 +606,8 @@ extern "system" {
 #[link(name = "runtimeobject")]
 extern "system" {
     fn RoGetActivationFactory(class: P, iid: *const u8, factory: *mut P) -> i32;
-    fn WindowsCreateString(source: *const u16, length: u32, out: *mut P) -> i32;
-    fn WindowsDeleteString(s: P) -> i32;
+    pub(crate) fn WindowsCreateString(source: *const u16, length: u32, out: *mut P) -> i32;
+    pub(crate) fn WindowsDeleteString(s: P) -> i32;
 }
 #[link(name = "shcore")]
 extern "system" {
@@ -797,7 +797,7 @@ fn create_dxgi_factory() -> R<Com> {
 /// the canonical raw-C dispatch for both *Statics interfaces and IGraphicsCaptureItemInterop:
 /// the activation factory is QI'd for the requested interface. Requires a COM apartment on
 /// the calling thread (MfSession::start provides one); initialises one if absent.
-fn winrt_factory(class: &str, iid: &G) -> R<Com> {
+pub(crate) fn winrt_factory(class: &str, iid: &G) -> R<Com> {
     let wide: Vec<u16> = class.encode_utf16().chain(std::iter::once(0u16)).collect();
     let mut hstring: P = nil();
     // SAFETY: wide is a NUL-terminated UTF-16 buffer, length excludes the NUL, and

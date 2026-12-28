@@ -618,6 +618,22 @@ impl Job {
         }
         let _ = tx.send(self.clone());
     }
+    fn notify_outcome(&self) {
+        use disc_library::job_notifications::{finished, Event, Kind};
+        // A review, cancellation, duplicate or bonus disc is not a failed
+        // conversion. The parent owns the single result for multi-title jobs.
+        let event = match self.phase.as_str() {
+            "Saved" | "Archived" => Event::Success,
+            "Attention" | "Needs file" | "Needs selection" => Event::Failure,
+            _ => return,
+        };
+        let kind = if self.drive.is_some() || self.source.is_dir() {
+            Kind::Disc
+        } else {
+            Kind::Conversion
+        };
+        finished(kind, event, &self.title(), Some(&self.id), &self.phase);
+    }
     pub fn spawn(mut self, tx: Sender<Job>, cfg: Config, approve: bool) {
         thread::spawn(move || {
             let _owner = match self.own_job() {
@@ -640,6 +656,8 @@ impl Job {
             if let Err(e) = self.persist() {
                 self.event(&tx, "Attention", 0., &format!("Cannot write local job history. {e}"));
                 crate::reliability::finish(&self);
+                drop(_owner);
+                self.notify_outcome();
                 return;
             }
             let outcome = self.run(&tx, &cfg, approve);
@@ -671,6 +689,8 @@ impl Job {
             if self.drive.is_some() {
                 crate::reliability::finish(&self);
             }
+            drop(_owner);
+            self.notify_outcome();
         });
     }
     fn run(&mut self, tx: &Sender<Job>, cfg: &Config, approve: bool) -> R<()> {

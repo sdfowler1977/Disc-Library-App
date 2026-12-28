@@ -3154,6 +3154,8 @@ impl App {
             .jobs
             .iter()
             .any(|j| !j.active() && (!j.id.starts_with("folder:") || !self.hide_saved_in_all));
+        self.btn(c, left + wide - if has_clearable { 574 } else { 450 }, yy + 9,
+            122, 30, if self.operation.running { "" } else { "op:notifications" }, "Notifications", 0);
         if has_clearable {
             self.btn(
                 c,

@@ -4827,7 +4827,12 @@ pub fn operation(input: &Value) -> R<Value> {
             ))
         }
     };
-    single_operation(input, &settings, action, source_input(input)?)
+    let source = source_input(input)?;
+    let outcome = single_operation(input, &settings, action, source);
+    if matches!(action, "convert" | "remux") {
+        disc_library::job_notifications::conversion(Path::new(source), &outcome);
+    }
+    outcome
 }
 
 fn single_operation(input: &Value, settings: &LegacyIntakeSettings, action: &str, source: &str) -> R<Value> {

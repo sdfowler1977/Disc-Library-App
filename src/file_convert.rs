@@ -457,7 +457,7 @@ pub fn convert_batch(
                 let tmpl = template;
                 let next_ref = &next_idx;
                 let cancelled_ref = &cancelled;
-                scope.spawn(move || loop {
+                if let Err(error) = std::thread::Builder::new().spawn_scoped(scope, move || loop {
                     if cancelled_ref.load(Ordering::Acquire) {
                         break;
                     }
@@ -494,7 +494,11 @@ pub fn convert_batch(
                     .map(|_| out.clone())
                     .map_err(|err| format!("{file_label}: {err}"));
                     let _ = tx.send(Msg::Done(idx, res));
-                });
+                }) {
+                    cancelled.store(true, Ordering::Release);
+                    cancel_err = Some(format!("Could not start conversion worker: {error}"));
+                    break;
+                }
             }
             drop(tx);
 
@@ -551,7 +555,9 @@ pub fn convert_file(
     req: &ConvertRequest,
     progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
-    convert_file_with_receipt(req, progress).map(|receipt| receipt.summary)
+    let outcome = convert_file_with_receipt(req, progress).map(|receipt| receipt.summary);
+    disc_library::job_notifications::conversion(&req.source, &outcome);
+    outcome
 }
 
 /// Converts any supported local media file and returns a structured, truthful
@@ -2711,10 +2717,9 @@ fn build_vorbis_comment_payload(tags: &AudioTags) -> Vec<u8> {
     if fields.is_empty() {
         return Vec::new();
     }
-    let vendor = b"Disc Library";
     let mut payload = Vec::new();
-    payload.extend_from_slice(&(vendor.len() as u32).to_le_bytes());
-    payload.extend_from_slice(vendor);
+    // Vorbis comments require a vendor length. Leave the vendor empty.
+    payload.extend_from_slice(&0u32.to_le_bytes());
     payload.extend_from_slice(&(fields.len() as u32).to_le_bytes());
     for f in fields {
         let fb = f.as_bytes();
@@ -3576,19 +3581,6 @@ fn write_m4a_from_pcm(
     Ok((encoded.len(), out_sr, out_ch))
 }
 
-fn effective_tags(req: &ConvertRequest) -> AudioTags {
-    let mut t = req.tags.clone();
-    if t.title.trim().is_empty() {
-        t.title = req
-            .source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
-    }
-    t
-}
-
 fn convert_audio_only(
     req: &ConvertRequest,
     fmt: TargetFormat,
@@ -3597,7 +3589,7 @@ fn convert_audio_only(
     progress(0.1)?;
     let extracted = extract_audio_track(&req.source, req.audio_track)?;
     progress(0.35)?;
-    let base_tags = effective_tags(req);
+    let base_tags = req.tags.clone();
 
     // Chapter-split album export: split soundtrack into one tagged audio track per chapter!
     if req.split_chapters && matches!(fmt, TargetFormat::Flac | TargetFormat::Wav | TargetFormat::M4a)
@@ -3999,6 +3991,35 @@ mod tests {
     }
 
     #[test]
+    fn job_notifications_queue_success_follows_publication_and_is_not_replayed() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("notification-save");
+        let source = make_sample_mp4(&data.path, "Feature.mp4");
+        let mut cfg = crate::queue::Config::load();
+        cfg.dest = data.path.join("movies").to_string_lossy().into_owned();
+        cfg.height = 0;
+        cfg.hw = false;
+        cfg.eject = true;
+        let job = crate::queue::Job::new(source, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.clone().spawn(tx, cfg.clone(), true);
+        let saved = rx.into_iter().last().unwrap();
+        assert_eq!(saved.phase, "Saved", "{}", saved.note);
+        assert!(mp4::read_tracks(&saved.saved).unwrap().len() >= 3);
+        let history = || disc_library::job_notifications::history(&data.path, 0, 0).unwrap();
+        let first = history();
+        assert_eq!(first["total"], 1);
+        assert_eq!(first["entries"][0]["job_id"], job.id);
+        assert_eq!(first["entries"][0]["event"], "success");
+        let (tx, rx) = std::sync::mpsc::channel();
+        job.spawn(tx, cfg, true);
+        let events = rx.into_iter().collect::<Vec<_>>();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].saved, saved.saved);
+        assert_eq!(history(), first);
+    }
+
+    #[test]
     fn file_convert_is_pure_rust_with_no_external_process_calls() {
         let src = include_str!("file_convert.rs");
         let prod = src.split("#[cfg(test)]").next().unwrap_or(src);
@@ -4335,6 +4356,7 @@ mod tests {
         assert!(t1.is_file() && t2.is_file());
         let t1_bytes = fs::read(&t1).unwrap();
         assert!(t1_bytes.windows(14).any(|w| w == b"TITLE=Overture"));
+        assert!(!t1_bytes.windows(12).any(|w| w == b"Disc Library"));
         assert!(t1_bytes.windows(16).any(|w| w == b"ARTIST=Orchestra"));
         let (_, _, bps1, dec1) = decode_flac(&t1_bytes).expect("decode tagged 24-bit FLAC");
         assert_eq!(bps1, 24);
