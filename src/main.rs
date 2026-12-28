@@ -87,6 +87,7 @@ mod codec_widgets;
 mod jpeg2000_widgets;
 mod detail;
 mod detail_reconstruct;
+mod dlna;
 mod engine_cli;
 mod operation_contract;
 mod streaming_backend;
@@ -512,7 +513,11 @@ fn main() {
             output_projector::close_all_native_windows_on_exit();
         }
         match result {
-            Ok(s) => println!("{s}"),
+            Ok(s) => {
+                if !s.is_empty() {
+                    println!("{s}");
+                }
+            }
             Err(e) => {
                 eprintln!("{e}");
                 std::process::exit(1)

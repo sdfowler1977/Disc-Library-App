@@ -4220,7 +4220,7 @@ pub fn operation(request: &Value) -> R<Value> {
                 .map_err(|e| e.to_string())?;
             }
             if let Some(w) = request.get("workers").and_then(Value::as_u64) {
-                reg.set_user("cap.pro.sdi_workers", SettingValue::Int(w as i64))
+                reg.set_user("cap.pro.sdi_workers", SettingValue::Int(i128::from(w as i64)))
                     .map_err(|e| e.to_string())?;
             }
             if let Some(yolo) = request.get("yolo").and_then(Value::as_bool) {
@@ -4230,7 +4230,7 @@ pub fn operation(request: &Value) -> R<Value> {
             if let Some(skew) = request.get("key_fill_max_skew_ms").and_then(Value::as_u64) {
                 reg.set_user(
                     "cap.pro.sdi_key_fill_max_skew_ms",
-                    SettingValue::Int(skew as i64),
+                    SettingValue::Int(i128::from(skew as i64)),
                 )
                 .map_err(|e| e.to_string())?;
             }
