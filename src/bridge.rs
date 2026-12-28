@@ -9120,6 +9120,10 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
                 props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": ["render", "monitor"]}),
+                );
                 for path_key in [
                     "source",
                     "output",
@@ -9156,6 +9160,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("room_size".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
                 props.insert("decay_s".into(), json!({"type": "number", "minimum": 0.1, "maximum": 20}));
                 props.insert("damping".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("diffusion".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
                 props.insert(
                     "predelay_ms".into(),
                     json!({"type": "number", "minimum": 0, "maximum": 500}),
@@ -9179,7 +9184,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "number", "minimum": -60, "maximum": 0}),
                 );
                 props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
-                for flag_key in ["downmix", "overwrite", "strip_metadata"] {
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
                     props.insert(flag_key.into(), json!({"type": "boolean"}));
                 }
                 props.insert(

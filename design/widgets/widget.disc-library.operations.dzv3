@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:36a8fd3e0df06e933c4c63764070570c889aa3dd43190aad90966a66a1380cc3",
+  "content_digest": "sha256:d3d905ccbca0a4a1cddd91b1737d92c77a29554f3f29937f3c791f12a0640de4",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -939,6 +939,7 @@
     "audio_reverb": {
       "label": "Room acoustics and reverb",
       "fields": [
+        "action:choice:render|monitor",
         "source:path",
         "sources:list:source.path",
         "output:path",
@@ -950,6 +951,7 @@
         "room_size:float",
         "decay_s:float",
         "damping:float",
+        "diffusion:float",
         "predelay_ms:float",
         "mix:float",
         "reverb_gain_db:float",
@@ -964,6 +966,7 @@
         "bitrate_kbps:uint",
         "overwrite:bool",
         "strip_metadata:bool",
+        "hardware:bool",
         "workers:uint"
       ]
     },

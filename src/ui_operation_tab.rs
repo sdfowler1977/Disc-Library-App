@@ -4141,6 +4141,7 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let engine = response["engine"].as_str().unwrap_or("algorithmic");
     let room = response["room"].as_str().unwrap_or("hall");
+    let action = response["action"].as_str().unwrap_or("render");
     let processed = response["processed"].as_u64().unwrap_or(0);
     push_wrapped(
         &mut lines,
@@ -4148,7 +4149,10 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
     );
     for file in response["files"].as_array().into_iter().flatten() {
         let report = &file["report"];
-        let name = file["output"].as_str().unwrap_or("");
+        let name = file["output"]
+            .as_str()
+            .or_else(|| file["source"].as_str())
+            .unwrap_or("");
         let decay = report["decay_s"].as_f64().unwrap_or(0.0);
         let measured = report["measured_rt60_s"].as_f64();
         let mix = report["mix"].as_f64().unwrap_or(0.0);
@@ -4162,15 +4166,44 @@ fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
                 }
             ),
         );
-        let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
-        let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
-        let tail = report["tail_seconds"].as_f64().unwrap_or(0.0);
+        let diffusion = report["diffusion"].as_f64().unwrap_or(0.0);
+        let predelay = report["predelay_ms"].as_f64().unwrap_or(0.0);
+        let damping = report["damping"].as_f64().unwrap_or(0.0);
+        let width = report["stereo_width"].as_f64().unwrap_or(0.0);
         push_wrapped(
             &mut lines,
             format!(
-                "Output {output_peak:.1} dBFS  ·  tail {tail:.2} s  ·  trim {trim:.2} dB"
+                "Diffusion {diffusion:.2}  ·  pre-delay {predelay:.0} ms  ·  damping {damping:.2}  ·  width {width:.2}"
             ),
         );
+        if action == "monitor" {
+            let backend = report["backend"].as_str().unwrap_or("headless");
+            let hardware = report["hardware_active"].as_bool().unwrap_or(false);
+            let latency = report["latency_frames"].as_u64().unwrap_or(0);
+            let duration = report["duration_seconds"].as_f64().unwrap_or(0.0);
+            let peak = report["peak_dbfs"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Live room: {backend}  ·  {}  ·  latency {latency} frames  ·  {duration:.2} s  ·  {peak:.1} dBFS",
+                    if hardware {
+                        "hardware output"
+                    } else {
+                        "headless monitor"
+                    }
+                ),
+            );
+        } else {
+            let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+            let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
+            let tail = report["tail_seconds"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Output {output_peak:.1} dBFS  ·  tail {tail:.2} s  ·  trim {trim:.2} dB"
+                ),
+            );
+        }
     }
     lines
 }

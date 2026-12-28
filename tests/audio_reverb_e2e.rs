@@ -1094,3 +1094,164 @@ fn the_served_mcp_surface_publishes_the_room() {
     );
     assert!(output.exists(), "the served run writes its delivery");
 }
+
+// ---------------------------------------------------------------------------
+// The room's own parameters, and the live room.
+// ---------------------------------------------------------------------------
+
+/// The energy of a whole delivery, in full scale squared.
+fn delivery_energy(wav: &Wav) -> f64 {
+    wav.samples
+        .iter()
+        .map(|value| {
+            let value = f64::from(*value);
+            value * value
+        })
+        .sum()
+}
+
+#[test]
+fn the_diffusion_thins_the_room_from_the_command_line() {
+    let scratch = Scratch::new("diffusion");
+    let root = scratch.path();
+    let source = programme_wav(root);
+
+    let mut energies: Vec<(f64, f64)> = Vec::new();
+    for diffusion in [0.0, 1.0] {
+        let output = root.join(format!("diffusion-{diffusion}.wav"));
+        let result = reverb(
+            &scratch.data(),
+            &json!({
+                "source": source,
+                "output": output,
+                "room": "hall",
+                "decay_s": 1.0,
+                "mix": 1.0,
+                "diffusion": diffusion,
+                "peak_ceiling_db": 0.0,
+            }),
+        );
+        assert_eq!(
+            result["files"][0]["report"]["diffusion"],
+            json!(diffusion),
+            "the delivery reports the diffusion it was given"
+        );
+        let delivered = read_wav(&output);
+        energies.push((diffusion, delivery_energy(&delivered)));
+    }
+
+    let thin = energies[0].1;
+    let dense = energies[1].1;
+    assert!(
+        dense > thin,
+        "a diffuse room spreads the sound over more reflections: {dense} against {thin}"
+    );
+}
+
+#[test]
+fn an_out_of_range_diffusion_is_refused_and_named() {
+    let scratch = Scratch::new("diffusion-range");
+    let root = scratch.path();
+    let source = programme_wav(root);
+    let output = root.join("refused.wav");
+
+    let failure = cli_fails(
+        &scratch.data(),
+        &[
+            "--audio-reverb",
+            &json!({
+                "source": source,
+                "output": output,
+                "diffusion": 1.5,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        failure.contains("diffusion"),
+        "the failure names the field: {failure}"
+    );
+    assert!(
+        !output.exists(),
+        "the refused request writes no delivery"
+    );
+}
+
+#[test]
+fn the_live_room_plays_the_programme() {
+    let scratch = Scratch::new("monitor");
+    let root = scratch.path();
+    let source = programme_wav(root);
+    let output = root.join("monitored.wav");
+
+    let result = reverb(
+        &scratch.data(),
+        &json!({
+            "action": "monitor",
+            "source": source,
+            "output": output,
+            "hardware": false,
+            "room": "hall",
+            "decay_s": 1.0,
+            "mix": 0.5,
+        }),
+    );
+
+    assert_eq!(result["action"], json!("monitor"));
+    assert_eq!(result["processed"], json!(1));
+    let files = result["files"].as_array().expect("one file entry");
+    let report = &files[0]["report"];
+    assert!(
+        report["backend"]
+            .as_str()
+            .is_some_and(|backend| !backend.is_empty()),
+        "the receipt names the backend: {report}"
+    );
+    assert_eq!(report["hardware_active"], json!(false));
+    assert_eq!(
+        report["frames_in"],
+        json!(PROGRAMME_SECONDS as u64 * u64::from(RATE)),
+        "the room read the whole programme"
+    );
+    assert!(
+        report["samples_written"]
+            .as_u64()
+            .expect("the sink took the sound")
+            >= u64::from(RATE),
+        "the sink took the programme: {report}"
+    );
+    assert_eq!(
+        report["latency_frames"],
+        json!((18.0 / 1000.0 * f64::from(RATE)).round() as u64),
+        "the room holds the programme back by the pre-delay"
+    );
+    assert!(
+        !output.exists(),
+        "the live room writes no delivery"
+    );
+}
+
+#[test]
+fn an_unknown_action_is_refused_and_named() {
+    let scratch = Scratch::new("action");
+    let root = scratch.path();
+    let source = programme_wav(root);
+
+    let failure = cli_fails(
+        &scratch.data(),
+        &[
+            "--audio-reverb",
+            &json!({
+                "action": "play",
+                "source": source,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        failure.contains("action") && failure.contains("render"),
+        "the failure names the field and the actions it reads: {failure}"
+    );
+}

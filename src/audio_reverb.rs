@@ -27,7 +27,9 @@
 
 use crate::audio_io::{self, MediaProgram};
 use crate::audio_mastering::Soundtrack;
+use crate::memory_budget::BudgetLease;
 use disc_library::audio_codecs::AudioFormat;
+use disc_os_ffi::audio_out::AudioOutputSink;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 
@@ -66,6 +68,27 @@ const MEASURE_WINDOW_SECONDS: f64 = 0.02;
 
 /// The fall the reverberation-time measurement looks for, in decibels.
 const MEASURE_FALL_DB: f64 = 60.0;
+
+/// The diffusion a request gets when it names none.
+const DEFAULT_DIFFUSION: f64 = 0.6;
+
+/// The fewest early-reflection taps a request can ask for.
+const MIN_EARLY_TAPS: usize = 2;
+
+/// The most early-reflection taps a request can ask for.
+const MAX_EARLY_TAPS: usize = 8;
+
+/// The fewest feedback all-pass stages a request can ask for.
+const MIN_DIFFUSION_STAGES: usize = 1;
+
+/// The most feedback all-pass stages a request can ask for.
+const MAX_DIFFUSION_STAGES: usize = 4;
+
+/// The frames the streaming processor reads in one pass.
+const STREAM_CHUNK_FRAMES: usize = 4_096;
+
+/// The frames the live room writes to the sink in one pass.
+const MONITOR_CHUNK_FRAMES: usize = 16_384;
 
 // ---------------------------------------------------------------------------
 // The rooms
@@ -197,12 +220,42 @@ impl Engine {
     }
 }
 
+/// What the operation does with the programme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Write the reverberated programme to a delivery.
+    Render,
+    /// Play the reverberated programme through the sound card.
+    Monitor,
+}
+
+impl Action {
+    pub fn name(self) -> &'static str {
+        match self {
+            Action::Render => "render",
+            Action::Monitor => "monitor",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Action> {
+        match text {
+            "render" => Some(Action::Render),
+            "monitor" => Some(Action::Monitor),
+            _ => None,
+        }
+    }
+
+    /// Every action the operation reads.
+    pub const ALL: [Action; 2] = [Action::Render, Action::Monitor];
+}
+
 // ---------------------------------------------------------------------------
 // The fields the operation reads
 // ---------------------------------------------------------------------------
 
 /// Every field the operation reads.
 pub const FIELDS: &[&str] = &[
+    "action",
     "source",
     "sources",
     "output",
@@ -214,6 +267,7 @@ pub const FIELDS: &[&str] = &[
     "room_size",
     "decay_s",
     "damping",
+    "diffusion",
     "predelay_ms",
     "mix",
     "reverb_gain_db",
@@ -228,7 +282,25 @@ pub const FIELDS: &[&str] = &[
     "bitrate_kbps",
     "overwrite",
     "strip_metadata",
+    "hardware",
     "workers",
+];
+
+/// The fields that describe the room itself.
+const CONFIG_FIELDS: &[&str] = &[
+    "engine",
+    "room",
+    "room_size",
+    "decay_s",
+    "damping",
+    "diffusion",
+    "predelay_ms",
+    "mix",
+    "reverb_gain_db",
+    "low_cut_hz",
+    "stereo_width",
+    "early_reflections",
+    "peak_ceiling_db",
 ];
 
 /// The fields a saved settings document may carry.
@@ -238,6 +310,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "room_size",
     "decay_s",
     "damping",
+    "diffusion",
     "predelay_ms",
     "mix",
     "reverb_gain_db",
@@ -251,6 +324,7 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
     "downmix",
     "overwrite",
     "strip_metadata",
+    "hardware",
     "workers",
     "name_template",
 ];
@@ -260,13 +334,14 @@ pub const SAVED_DEFAULT_FIELDS: &[&str] = &[
 // ---------------------------------------------------------------------------
 
 /// The complete acoustics a request resolves to.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ReverbConfig {
     pub engine: Engine,
     pub room: Room,
     pub room_size: f64,
     pub decay_s: f64,
     pub damping: f64,
+    pub diffusion: f64,
     pub predelay_ms: f64,
     pub mix: f64,
     pub reverb_gain_db: f64,
@@ -285,6 +360,7 @@ impl Default for ReverbConfig {
             room_size: acoustics.size,
             decay_s: acoustics.decay_s,
             damping: acoustics.damping,
+            diffusion: DEFAULT_DIFFUSION,
             predelay_ms: acoustics.predelay_ms,
             mix: 0.25,
             reverb_gain_db: 0.0,
@@ -304,6 +380,7 @@ pub struct ReverbReport {
     pub room_size: f64,
     pub decay_s: f64,
     pub damping: f64,
+    pub diffusion: f64,
     pub predelay_ms: f64,
     pub mix: f64,
     pub reverb_gain_db: f64,
@@ -335,6 +412,7 @@ impl ReverbReport {
             "room_size": self.room_size,
             "decay_s": self.decay_s,
             "damping": self.damping,
+            "diffusion": self.diffusion,
             "predelay_ms": self.predelay_ms,
             "mix": self.mix,
             "reverb_gain_db": self.reverb_gain_db,
@@ -362,6 +440,7 @@ impl ReverbReport {
 /// The full request, read and checked.
 #[derive(Debug, Clone)]
 struct Request {
+    action: Action,
     sources: Vec<PathBuf>,
     output: Option<PathBuf>,
     output_directory: Option<PathBuf>,
@@ -376,6 +455,7 @@ struct Request {
     bitrate_kbps: u32,
     overwrite: bool,
     strip_metadata: bool,
+    hardware: bool,
     workers: usize,
 }
 
@@ -449,29 +529,64 @@ impl Allpass {
 struct Channel {
     combs: Vec<Comb>,
     allpasses: Vec<Allpass>,
+    stages: usize,
 }
 
 impl Channel {
     /// The network over one sample, returning the reverberated signal.
+    ///
+    /// Only the first `stages` all-pass filters run. Each one scatters the
+    /// comb sum a little further in time, so the number of stages is the
+    /// density of the late decay.
     fn process(&mut self, input: f64) -> f64 {
         let mut sum = 0.0;
         for comb in &mut self.combs {
             sum += comb.process(input);
         }
-        for allpass in &mut self.allpasses {
+        for allpass in self.allpasses.iter_mut().take(self.stages) {
             sum = allpass.process(sum);
         }
         sum
     }
+
+    /// The comb feedback the requested reverberation time asks for.
+    ///
+    /// A comb that delays by `d` seconds and repeats at `g` loses sixty
+    /// decibels after `-3 * log10(g) / d` seconds, so `g` is
+    /// `10^(-3 * d / rt60)`. Every comb then shares the same decay rate,
+    /// which is what makes the network decay at the rate the request asks
+    /// for.
+    fn set_feedback(&mut self, rate: u32, decay_s: f64) {
+        for comb in &mut self.combs {
+            let seconds = comb.buffer.len() as f64 / f64::from(rate);
+            comb.feedback = (10f64.powf(-3.0 * seconds / decay_s)).clamp(0.0, 0.995);
+        }
+    }
+
+    /// The damping the request asks for, applied to every comb.
+    fn set_damping(&mut self, damping: f64) {
+        for comb in &mut self.combs {
+            comb.damping = damping;
+        }
+    }
+}
+
+/// The number of feedback all-pass stages a diffusion asks for.
+fn diffusion_stages(diffusion: f64) -> usize {
+    let diffusion = diffusion.clamp(0.0, 1.0);
+    let stages = MIN_DIFFUSION_STAGES
+        + ((MAX_DIFFUSION_STAGES - MIN_DIFFUSION_STAGES) as f64 * diffusion).round() as usize;
+    stages.clamp(MIN_DIFFUSION_STAGES, MAX_DIFFUSION_STAGES)
+}
+
+/// The number of early-reflection taps a diffusion asks for.
+fn diffusion_taps(diffusion: f64) -> usize {
+    let diffusion = diffusion.clamp(0.0, 1.0);
+    let taps = MIN_EARLY_TAPS + ((MAX_EARLY_TAPS - MIN_EARLY_TAPS) as f64 * diffusion).round() as usize;
+    taps.clamp(MIN_EARLY_TAPS, MAX_EARLY_TAPS)
 }
 
 /// Build the filters of one channel of the network.
-///
-/// The comb feedback is solved from the requested reverberation time: a comb
-/// that delays by `d` seconds and repeats at `g` loses sixty decibels after
-/// `-3 * log10(g) / d` seconds, so `g` is `10^(-3 * d / rt60)`. Every comb
-/// then shares the same decay rate, which is what makes the network decay at
-/// the rate the request asks for.
 fn build_channel(rate: u32, config: &ReverbConfig, right: bool) -> Channel {
     let rate_scale = f64::from(rate) / 44_100.0;
     let size_scale = 0.7 + 0.5 * config.room_size;
@@ -495,10 +610,18 @@ fn build_channel(rate: u32, config: &ReverbConfig, right: bool) -> Channel {
         }
         allpasses.push(Allpass::new(delay.max(8)));
     }
-    Channel { combs, allpasses }
+    Channel {
+        combs,
+        allpasses,
+        stages: diffusion_stages(config.diffusion),
+    }
 }
 
 /// The early reflections of one channel, as tap delays in samples and gains.
+///
+/// Every tap is built; the diffusion decides how many of them run. A room
+/// with few taps answers with distinct echoes, a diffuse room with many
+/// answers with a dense cluster.
 fn build_early_reflections(rate: u32, config: &ReverbConfig, right: bool) -> Vec<(usize, f64)> {
     let size_scale = 0.6 + 0.8 * config.room_size;
     let stretch = if right { 1.06 } else { 1.0 };
@@ -513,17 +636,852 @@ fn build_early_reflections(rate: u32, config: &ReverbConfig, right: bool) -> Vec
         .collect()
 }
 
-/// The early reflections over one channel of the programme.
-fn early_reflections(signal: &[f64], taps: &[(usize, f64)]) -> Vec<f64> {
-    let mut out = signal.to_vec();
-    for (delay, gain) in taps {
-        for (index, value) in signal.iter().enumerate() {
-            if index >= *delay {
-                out[index] += value * gain;
+// ---------------------------------------------------------------------------
+// The streaming processor
+// ---------------------------------------------------------------------------
+
+/// A delay line of a fixed length, read one sample at a time.
+///
+/// The line returns the sample that went in `length` frames ago, so a line
+/// of length zero passes the signal straight through.
+#[derive(Debug, Clone)]
+struct DelayLine {
+    buffer: Vec<f64>,
+    index: usize,
+}
+
+impl DelayLine {
+    fn new(length: usize) -> Self {
+        Self {
+            buffer: vec![0.0; length],
+            index: 0,
+        }
+    }
+
+    fn process(&mut self, input: f64) -> f64 {
+        if self.buffer.is_empty() {
+            return input;
+        }
+        let output = self.buffer[self.index];
+        self.buffer[self.index] = input;
+        self.index += 1;
+        if self.index >= self.buffer.len() {
+            self.index = 0;
+        }
+        output
+    }
+}
+
+/// A one-pole high-pass that keeps its state between blocks.
+#[derive(Debug, Clone)]
+struct HighPass {
+    alpha: f64,
+    previous_input: f64,
+    previous_output: f64,
+}
+
+impl HighPass {
+    fn new(rate: u32, cutoff_hz: f64) -> Self {
+        let mut alpha = 0.0;
+        let nyquist = f64::from(rate) / 2.0;
+        if cutoff_hz > 0.0 && cutoff_hz < nyquist {
+            let dt = 1.0 / f64::from(rate);
+            let rc = 1.0 / (2.0 * PI * cutoff_hz);
+            alpha = rc / (rc + dt);
+        }
+        Self {
+            alpha,
+            previous_input: 0.0,
+            previous_output: 0.0,
+        }
+    }
+
+    fn process(&mut self, input: f64) -> f64 {
+        if self.alpha <= 0.0 {
+            return input;
+        }
+        let output = self.alpha * (self.previous_output + input - self.previous_input);
+        self.previous_input = input;
+        self.previous_output = output;
+        output
+    }
+}
+
+/// The convolution of a running signal with an impulse response, done in
+/// overlapping blocks so the response never has to be held twice.
+#[derive(Debug, Clone)]
+struct StreamConvolution {
+    impulse_re: Vec<f64>,
+    impulse_im: Vec<f64>,
+    /// The length of the impulse response, in frames.
+    length: usize,
+    size: usize,
+    block: usize,
+    /// The samples fed in but not yet transformed.
+    pending: Vec<f64>,
+    /// The tail of the last transform, still to come out.
+    carry: Vec<f64>,
+    scratch_re: Vec<f64>,
+    scratch_im: Vec<f64>,
+}
+
+impl StreamConvolution {
+    fn new(impulse: &[f64]) -> Self {
+        let length = impulse.len().max(1);
+        let mut size = 1usize;
+        while size < length * 2 {
+            size <<= 1;
+        }
+        let block = size - length + 1;
+        let mut impulse_re = vec![0.0f64; size];
+        let mut impulse_im = vec![0.0f64; size];
+        impulse_re[..length].copy_from_slice(impulse);
+        fft(&mut impulse_re, &mut impulse_im, false);
+        Self {
+            impulse_re,
+            impulse_im,
+            length,
+            size,
+            block,
+            pending: Vec::with_capacity(block),
+            carry: vec![0.0f64; length - 1],
+            scratch_re: vec![0.0f64; size],
+            scratch_im: vec![0.0f64; size],
+        }
+    }
+
+    /// The length of the impulse response, in frames.
+    fn frames(&self) -> usize {
+        self.length
+    }
+
+    /// The convolution of `input`, written into `output`.
+    ///
+    /// The output is the same length as the input; the tail of the response
+    /// comes out of the blocks that follow.
+    fn process(&mut self, input: &[f64], output: &mut [f64]) {
+        let mut read = 0usize;
+        let mut written = 0usize;
+        while read < input.len() {
+            let take = (self.block - self.pending.len()).min(input.len() - read);
+            self.pending.extend_from_slice(&input[read..read + take]);
+            read += take;
+            if self.pending.len() < self.block {
+                break;
+            }
+            self.transform();
+            for index in 0..self.block {
+                let value = self.scratch_re[index] + self.carry.get(index).copied().unwrap_or(0.0);
+                if written < output.len() {
+                    output[written] = value;
+                }
+                written += 1;
+            }
+            let carry = self.carry.len();
+            let next: Vec<f64> = (0..carry)
+                .map(|index| self.scratch_re[self.block + index])
+                .collect();
+            self.carry = next;
+            self.pending.clear();
+        }
+        // The last block is short. It is transformed now so that its own
+        // samples come out, and its tail becomes the carry.
+        if !self.pending.is_empty() {
+            let pending = self.pending.len();
+            self.transform();
+            for index in 0..pending {
+                let value = self.scratch_re[index] + self.carry.get(index).copied().unwrap_or(0.0);
+                if written < output.len() {
+                    output[written] = value;
+                }
+                written += 1;
+            }
+            let carry = self.carry.len();
+            let next: Vec<f64> = (0..carry)
+                .map(|index| self.scratch_re[pending + index])
+                .collect();
+            self.carry = next;
+            self.pending.clear();
+        }
+        for slot in output.iter_mut().skip(written) {
+            *slot = 0.0;
+        }
+    }
+
+    /// The tail of the response that is still to come out.
+    ///
+    /// The tail is drained as it is written, so a caller that takes the tail
+    /// in pieces gets all of it and none of it twice.
+    fn flush(&mut self, output: &mut [f64]) -> usize {
+        let written = self.carry.len().min(output.len());
+        for (index, slot) in output.iter_mut().enumerate().take(written) {
+            *slot = self.carry[index];
+        }
+        for slot in output.iter_mut().skip(written) {
+            *slot = 0.0;
+        }
+        self.carry.drain(0..written);
+        written
+    }
+
+    /// The transform of the pending block against the response.
+    fn transform(&mut self) {
+        for index in 0..self.size {
+            self.scratch_re[index] = 0.0;
+            self.scratch_im[index] = 0.0;
+        }
+        self.scratch_re[..self.pending.len()].copy_from_slice(&self.pending);
+        fft(&mut self.scratch_re, &mut self.scratch_im, false);
+        for index in 0..self.size {
+            let (a_re, a_im) = (self.scratch_re[index], self.scratch_im[index]);
+            let (b_re, b_im) = (self.impulse_re[index], self.impulse_im[index]);
+            self.scratch_re[index] = a_re * b_re - a_im * b_im;
+            self.scratch_im[index] = a_re * b_im + a_im * b_re;
+        }
+        fft(&mut self.scratch_re, &mut self.scratch_im, true);
+    }
+}
+
+/// One channel of the streaming room.
+#[derive(Debug, Clone)]
+struct StreamRoom {
+    pre_delay: DelayLine,
+    early: Vec<DelayLine>,
+    early_gains: Vec<f64>,
+    early_taps: usize,
+    network: Option<Channel>,
+    convolution: Option<StreamConvolution>,
+    high_pass: HighPass,
+}
+
+impl StreamRoom {
+    /// The room over one block of a channel, returning the signal the room
+    /// produced and the signal the measurement reads.
+    ///
+    /// The first is the room itself, the second is that signal after the low
+    /// cut. The measurement reads the first, so the low cut does not colour
+    /// the reverberation time.
+    fn process(&mut self, input: &[f64], output: &mut [f64], measured: &mut [f64]) {
+        let mut delayed = Vec::with_capacity(input.len());
+        for value in input {
+            delayed.push(self.pre_delay.process(*value));
+        }
+        if let Some(network) = self.network.as_mut() {
+            let mut source = delayed.clone();
+            for (line, gain) in self
+                .early
+                .iter_mut()
+                .zip(self.early_gains.iter())
+                .take(self.early_taps)
+            {
+                for (index, value) in delayed.iter().enumerate() {
+                    source[index] += line.process(*value) * gain;
+                }
+            }
+            for (index, value) in source.iter().enumerate() {
+                let room = network.process(*value);
+                measured[index] = room;
+                output[index] = self.high_pass.process(room);
+            }
+        } else if let Some(convolution) = self.convolution.as_mut() {
+            convolution.process(&delayed, output);
+            for index in 0..output.len() {
+                measured[index] = output[index];
+                output[index] = self.high_pass.process(output[index]);
+            }
+        } else {
+            for index in 0..input.len() {
+                measured[index] = input[index];
+                output[index] = input[index];
             }
         }
     }
-    out
+
+    /// The tail of the room, written into `output` and `measured`.
+    ///
+    /// The room owes nothing unless it is running the convolution engine, for
+    /// the response rings on past the programme.
+    fn flush(&mut self, output: &mut [f64], measured: &mut [f64]) -> usize {
+        let convolution = match self.convolution.as_mut() {
+            Some(convolution) => convolution,
+            None => return 0,
+        };
+        let written = convolution.flush(output);
+        for index in 0..written {
+            measured[index] = output[index];
+            output[index] = self.high_pass.process(output[index]);
+        }
+        written
+    }
+}
+
+/// The streaming reverb.
+///
+/// The chain holds the state of the room, so a host may feed it block after
+/// block and reconfigure it between blocks. The offline operation runs the
+/// same chain over a whole programme, so the live path and the file path are
+/// one implementation.
+#[derive(Debug, Clone)]
+pub struct ReverbChain {
+    rate: u32,
+    channels: usize,
+    config: ReverbConfig,
+    rooms: Vec<StreamRoom>,
+    /// The impulse response, kept so the engine can be changed later.
+    impulse: Option<Vec<Vec<f64>>>,
+    wet_gain: f64,
+    mix: f64,
+    width: f64,
+    frames_in: usize,
+    frames_out: usize,
+    peak_in: f64,
+    peak_out: f64,
+    peak_wet: f64,
+    /// Where the room's own signal is recorded for the measurement.
+    record: Option<Vec<Vec<f64>>>,
+    scratch_input: Vec<f64>,
+    scratch_output: Vec<f64>,
+    scratch_measured: Vec<f64>,
+}
+
+impl ReverbChain {
+    /// Build the chain.
+    ///
+    /// The convolution engine needs the impulse response; the algorithmic
+    /// engine does not.
+    pub fn new(
+        rate: u32,
+        channels: usize,
+        config: &ReverbConfig,
+        impulse: Option<&Soundtrack>,
+    ) -> R<Self> {
+        if rate == 0 {
+            return Err("The reverb chain needs a sample rate above zero".to_string());
+        }
+        let channels = channels.max(1);
+        if channels > 2 {
+            return Err(format!(
+                "The reverb chain works in mono or stereo, so it cannot carry {channels} channels"
+            ));
+        }
+        let mut response: Option<Vec<Vec<f64>>> = None;
+        if config.engine == Engine::Convolution {
+            let impulse = impulse.ok_or_else(|| {
+                "The convolution engine needs an impulse response".to_string()
+            })?;
+            response = Some(impulse_response_channels(impulse, rate)?);
+        }
+        let mut chain = Self {
+            rate,
+            channels,
+            config: config.clone(),
+            rooms: Vec::new(),
+            impulse: response,
+            wet_gain: 10f64.powf(config.reverb_gain_db / 20.0),
+            mix: config.mix.clamp(0.0, 1.0),
+            width: config.stereo_width.clamp(0.0, 1.0),
+            frames_in: 0,
+            frames_out: 0,
+            peak_in: 0.0,
+            peak_out: 0.0,
+            peak_wet: 0.0,
+            record: None,
+            scratch_input: Vec::new(),
+            scratch_output: Vec::new(),
+            scratch_measured: Vec::new(),
+        };
+        chain.build_rooms()?;
+        Ok(chain)
+    }
+
+    /// The configuration the chain runs.
+    pub fn config(&self) -> &ReverbConfig {
+        &self.config
+    }
+
+    /// The frames of delay the room holds the programme back by.
+    pub fn latency_frames(&self) -> usize {
+        ((self.config.predelay_ms / 1000.0) * f64::from(self.rate)).round() as usize
+    }
+
+    /// Ask the chain to record the room's own signal, so the reverberation
+    /// time can be measured from it.
+    pub fn record_wet(&mut self, on: bool) {
+        self.record = if on {
+            Some(vec![Vec::new(); self.channels])
+        } else {
+            None
+        };
+    }
+
+    /// The room's own signal, when it was recorded.
+    pub fn take_wet(&mut self) -> Option<Vec<Vec<f64>>> {
+        self.record.take()
+    }
+
+    /// The loudest sample the chain has seen on the way in.
+    pub fn input_peak(&self) -> f64 {
+        self.peak_in
+    }
+
+    /// The loudest sample the chain has written.
+    pub fn output_peak(&self) -> f64 {
+        self.peak_out
+    }
+
+    /// The loudest wet sample the chain has produced.
+    pub fn wet_peak(&self) -> f64 {
+        self.peak_wet
+    }
+
+    /// The frames the chain has read.
+    pub fn frames_in(&self) -> usize {
+        self.frames_in
+    }
+
+    /// The frames the chain has written.
+    pub fn frames_out(&self) -> usize {
+        self.frames_out
+    }
+
+    /// Reconfigure the chain between blocks.
+    ///
+    /// The decay, the damping, the diffusion, the pre-delay, the low cut and
+    /// the mix are all changed in place, so the room keeps ringing across the
+    /// change. A change of room size alters the length of the delay lines,
+    /// so the room is rebuilt and its tail starts again.
+    pub fn apply(&mut self, config: &ReverbConfig) -> R<()> {
+        if config.engine != self.config.engine {
+            if config.engine == Engine::Convolution && self.impulse.is_none() {
+                return Err(
+                    "The chain was built without an impulse response, so it cannot switch to the convolution engine"
+                        .to_string(),
+                );
+            }
+            self.config = config.clone();
+            self.build_rooms()?;
+        } else if (config.room_size - self.config.room_size).abs() > f64::EPSILON {
+            self.config = config.clone();
+            self.build_rooms()?;
+        } else {
+            self.config = config.clone();
+            self.refresh_rooms();
+        }
+        self.wet_gain = 10f64.powf(config.reverb_gain_db / 20.0);
+        self.mix = config.mix.clamp(0.0, 1.0);
+        self.width = config.stereo_width.clamp(0.0, 1.0);
+        Ok(())
+    }
+
+    /// Build the rooms of the chain from the configuration.
+    fn build_rooms(&mut self) -> R<()> {
+        let config = self.config.clone();
+        let mut rooms = Vec::with_capacity(self.channels);
+        for index in 0..self.channels {
+            let right = self.channels > 1 && index == 1;
+            let pre_delay = DelayLine::new(self.latency_frames());
+            let taps = build_early_reflections(self.rate, &config, right);
+            let early = taps
+                .iter()
+                .map(|(delay, _)| DelayLine::new(*delay))
+                .collect::<Vec<DelayLine>>();
+            let early_gains = taps.iter().map(|(_, gain)| *gain).collect::<Vec<f64>>();
+            let (network, convolution) = match config.engine {
+                Engine::Algorithmic => (
+                    Some(build_channel(self.rate, &config, right)),
+                    None,
+                ),
+                Engine::Convolution => {
+                    let response = self.impulse.as_ref().ok_or_else(|| {
+                        "The convolution engine needs an impulse response".to_string()
+                    })?;
+                    let source = if response.len() == 1 {
+                        &response[0]
+                    } else {
+                        &response[index.min(response.len() - 1)]
+                    };
+                    (None, Some(StreamConvolution::new(source)))
+                }
+            };
+            rooms.push(StreamRoom {
+                pre_delay,
+                early,
+                early_gains,
+                early_taps: if config.early_reflections {
+                    diffusion_taps(config.diffusion)
+                } else {
+                    0
+                },
+                network,
+                convolution,
+                high_pass: HighPass::new(self.rate, config.low_cut_hz),
+            });
+        }
+        self.rooms = rooms;
+        Ok(())
+    }
+
+    /// Change the room's shape in place, keeping the tail ringing.
+    fn refresh_rooms(&mut self) {
+        let config = self.config.clone();
+        let taps = diffusion_taps(config.diffusion);
+        let latency = self.latency_frames();
+        for room in &mut self.rooms {
+            if let Some(network) = room.network.as_mut() {
+                network.set_feedback(self.rate, config.decay_s);
+                network.set_damping(config.damping);
+                network.stages = diffusion_stages(config.diffusion);
+            }
+            room.early_taps = if config.early_reflections { taps } else { 0 };
+            room.pre_delay = DelayLine::new(latency);
+            room.high_pass = HighPass::new(self.rate, config.low_cut_hz);
+        }
+    }
+
+    /// The room over one block of interleaved samples, written back in place.
+    ///
+    /// The block holds `frames` frames of `channels` channels. The dry signal
+    /// is kept and mixed back against the wet one.
+    pub fn process(&mut self, block: &mut [f64]) -> R<()> {
+        let channels = self.channels;
+        if block.len() % channels != 0 {
+            return Err(format!(
+                "The block of {} samples does not divide into {channels} channel frames",
+                block.len()
+            ));
+        }
+        let frames = block.len() / channels;
+        self.scratch_input.clear();
+        self.scratch_input.extend_from_slice(block);
+        self.scratch_output.resize(block.len(), 0.0);
+        self.scratch_measured.resize(block.len(), 0.0);
+
+        for channel in 0..channels {
+            let input: Vec<f64> = (0..frames)
+                .map(|frame| self.scratch_input[frame * channels + channel])
+                .collect();
+            let mut output = vec![0.0f64; frames];
+            let mut measured = vec![0.0f64; frames];
+            self.rooms[channel].process(&input, &mut output, &mut measured);
+            for frame in 0..frames {
+                self.scratch_output[frame * channels + channel] = output[frame];
+                self.scratch_measured[frame * channels + channel] = measured[frame];
+            }
+            if let Some(record) = self.record.as_mut() {
+                record[channel].extend_from_slice(&measured);
+            }
+        }
+
+        // The width of the room, in mid and side.
+        if channels == 2 {
+            for frame in 0..frames {
+                let left = self.scratch_output[frame * channels];
+                let right = self.scratch_output[frame * channels + 1];
+                let mid = 0.5 * (left + right);
+                let side = 0.5 * (left - right);
+                self.scratch_output[frame * channels] = mid + self.width * side;
+                self.scratch_output[frame * channels + 1] = mid - self.width * side;
+            }
+        }
+
+        for frame in 0..frames {
+            for channel in 0..channels {
+                let index = frame * channels + channel;
+                let dry = self.scratch_input[index];
+                let wet = self.scratch_output[index] * self.wet_gain;
+                let magnitude = dry.abs();
+                if magnitude > self.peak_in {
+                    self.peak_in = magnitude;
+                }
+                let wet_magnitude = wet.abs();
+                if wet_magnitude > self.peak_wet {
+                    self.peak_wet = wet_magnitude;
+                }
+                let value = (1.0 - self.mix) * dry + self.mix * wet;
+                let out_magnitude = value.abs();
+                if out_magnitude > self.peak_out {
+                    self.peak_out = out_magnitude;
+                }
+                block[index] = value;
+            }
+        }
+        self.frames_in += frames;
+        self.frames_out += frames;
+        Ok(())
+    }
+
+    /// The frames the room still owes after the last block.
+    ///
+    /// The convolution engine rings on past the programme. The algorithmic
+    /// engine's tail is the silence the caller feeds it, so it owes nothing.
+    pub fn tail_frames(&self) -> usize {
+        self.rooms
+            .first()
+            .and_then(|room| room.convolution.as_ref())
+            .map(|convolution| convolution.frames() - 1)
+            .unwrap_or(0)
+    }
+
+    /// The tail the room still owes, written into `output`.
+    pub fn flush(&mut self, output: &mut [f64]) -> usize {
+        let channels = self.channels;
+        if output.len() % channels != 0 {
+            return 0;
+        }
+        let frames = output.len() / channels;
+        let mut wet = vec![0.0f64; output.len()];
+        let mut count = 0usize;
+        for channel in 0..channels {
+            let mut tail = vec![0.0f64; frames];
+            let mut tail_measured = vec![0.0f64; frames];
+            let written = self.rooms[channel].flush(&mut tail, &mut tail_measured);
+            for frame in 0..written {
+                wet[frame * channels + channel] = tail[frame];
+            }
+            count = count.max(written);
+            if let Some(record) = self.record.as_mut() {
+                record[channel].extend_from_slice(&tail_measured[..written]);
+            }
+        }
+        if channels == 2 {
+            for frame in 0..count {
+                let left = wet[frame * channels];
+                let right = wet[frame * channels + 1];
+                let mid = 0.5 * (left + right);
+                let side = 0.5 * (left - right);
+                wet[frame * channels] = mid + self.width * side;
+                wet[frame * channels + 1] = mid - self.width * side;
+            }
+        }
+        for frame in 0..count {
+            for channel in 0..channels {
+                let index = frame * channels + channel;
+                let value = self.mix * wet[index] * self.wet_gain;
+                let magnitude = value.abs();
+                if magnitude > self.peak_out {
+                    self.peak_out = magnitude;
+                }
+                let wet_magnitude = (wet[index] * self.wet_gain).abs();
+                if wet_magnitude > self.peak_wet {
+                    self.peak_wet = wet_magnitude;
+                }
+                output[index] = value;
+            }
+        }
+        count
+    }
+}
+
+/// The channels of an impulse response, read as the convolution needs them.
+fn impulse_response_channels(impulse: &Soundtrack, rate: u32) -> R<Vec<Vec<f64>>> {
+    let frames = impulse.frames();
+    if frames == 0 {
+        return Err("The impulse response carries no frames".to_string());
+    }
+    let longest = (MAX_IMPULSE_SECONDS * f64::from(rate)).round() as usize;
+    if frames > longest {
+        return Err(format!(
+            "The impulse response carries {frames} frames, which is longer than the {MAX_IMPULSE_SECONDS} second limit"
+        ));
+    }
+    let channels = impulse.channels.max(1);
+    Ok((0..channels)
+        .map(|index| {
+            impulse
+                .channel(index)
+                .into_iter()
+                .map(|value| value as f64)
+                .collect()
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// The live room
+// ---------------------------------------------------------------------------
+
+/// What the live room did.
+#[derive(Debug, Clone)]
+pub struct MonitorReport {
+    pub backend: String,
+    pub hardware_active: bool,
+    pub samples_written: u64,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub frames_in: u64,
+    pub frames_out: u64,
+    pub latency_frames: usize,
+    pub duration_seconds: f64,
+    pub peak_dbfs: f64,
+    pub config: ReverbConfig,
+}
+
+impl MonitorReport {
+    /// The report as the JSON document the operation writes.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "backend": self.backend,
+            "hardware_active": self.hardware_active,
+            "samples_written": self.samples_written,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "frames_in": self.frames_in,
+            "frames_out": self.frames_out,
+            "latency_frames": self.latency_frames,
+            "duration_seconds": self.duration_seconds,
+            "peak_dbfs": self.peak_dbfs,
+            "engine": self.config.engine.name(),
+            "room": self.config.room.name(),
+            "room_size": self.config.room_size,
+            "decay_s": self.config.decay_s,
+            "damping": self.config.damping,
+            "diffusion": self.config.diffusion,
+            "predelay_ms": self.config.predelay_ms,
+            "mix": self.config.mix,
+            "reverb_gain_db": self.config.reverb_gain_db,
+            "low_cut_hz": self.config.low_cut_hz,
+            "stereo_width": self.config.stereo_width,
+            "early_reflections": self.config.early_reflections,
+        })
+    }
+}
+
+/// The live room.
+///
+/// The monitor owns the chain and the product's native output sink, so a host
+/// may feed it the programme as it arrives and hear the room on it. The
+/// chain is the one the file path runs, so what is heard is what is written.
+///
+/// The room is reconfigured between blocks, so the decay, the damping, the
+/// diffusion, the pre-delay, the stereo width and the mix are all live.
+pub struct ReverbMonitor {
+    chain: ReverbChain,
+    sink: AudioOutputSink,
+    rate: u32,
+    channels: usize,
+    pcm: Vec<i16>,
+    _lease: BudgetLease,
+    peak: f64,
+}
+
+impl ReverbMonitor {
+    /// Open a live room.
+    ///
+    /// The sink opens the native device when hardware is available and falls
+    /// back to an honest headless monitor when it is not, so a live room
+    /// never fails for want of a sound card; the receipt reports which
+    /// backend took the sound.
+    pub fn new(
+        rate: u32,
+        channels: usize,
+        config: &ReverbConfig,
+        impulse: Option<&Soundtrack>,
+        allow_hardware: bool,
+    ) -> R<Self> {
+        let channels = channels.max(1);
+        let chain = ReverbChain::new(rate, channels, config, impulse)?;
+        let sink = AudioOutputSink::open(rate, allow_hardware);
+        let pcm_cap = MONITOR_CHUNK_FRAMES * channels;
+        let lease = BudgetLease::reserve(
+            "audio_reverb:monitor_pcm_chunk",
+            (pcm_cap as u64).saturating_mul(2),
+            false,
+        )?;
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(pcm_cap)
+            .map_err(|error| format!("Could not allocate the live room PCM chunk: {error}"))?;
+        Ok(Self {
+            chain,
+            sink,
+            rate,
+            channels,
+            pcm,
+            _lease: lease,
+            peak: 0.0,
+        })
+    }
+
+    /// The configuration the room runs at.
+    pub fn config(&self) -> &ReverbConfig {
+        self.chain.config()
+    }
+
+    /// Reconfigure the room between blocks, without stopping the tail.
+    pub fn apply(&mut self, config: &ReverbConfig) -> R<()> {
+        self.chain.apply(config)
+    }
+
+    /// Run one block of the programme through the room and write it out.
+    ///
+    /// The block holds interleaved samples, `channels` to a frame. The room's
+    /// output is written back into the block and on to the sink.
+    pub fn push(&mut self, block: &mut [f64]) -> R<usize> {
+        let channels = self.channels;
+        if block.len() % channels != 0 {
+            return Err(format!(
+                "The block of {} samples does not divide into {channels} channel frames",
+                block.len()
+            ));
+        }
+        let frames = block.len() / channels;
+        self.chain.process(block)?;
+        self.write(block, frames);
+        Ok(frames)
+    }
+
+    /// Flush the tail of the room and report what was heard.
+    pub fn finish(&mut self) -> R<MonitorReport> {
+        let tail = self.chain.tail_frames();
+        if tail > 0 {
+            let mut block = vec![0.0f64; tail * self.channels];
+            let mut written = 0usize;
+            while written < tail {
+                let flushed = self.chain.flush(&mut block[written * self.channels..]);
+                if flushed == 0 {
+                    break;
+                }
+                let start = written * self.channels;
+                self.write(&block[start..start + flushed * self.channels], flushed);
+                written += flushed;
+            }
+        }
+        let stats = self.sink.stats();
+        Ok(MonitorReport {
+            backend: stats.backend,
+            hardware_active: stats.hardware_active,
+            samples_written: stats.samples_written,
+            sample_rate: self.rate,
+            channels: self.channels,
+            frames_in: self.chain.frames_in() as u64,
+            frames_out: self.chain.frames_out() as u64,
+            latency_frames: self.chain.latency_frames(),
+            duration_seconds: self.chain.frames_in() as f64 / f64::from(self.rate).max(1.0),
+            peak_dbfs: peak_dbfs(self.peak),
+            config: self.chain.config().clone(),
+        })
+    }
+
+    /// Write a block of the room's output to the sink, in bounded chunks.
+    fn write(&mut self, block: &[f64], frames: usize) {
+        let channels = self.channels;
+        let mut start = 0usize;
+        while start < frames {
+            let end = (start + MONITOR_CHUNK_FRAMES).min(frames);
+            self.pcm.clear();
+            for frame in start..end {
+                for channel in 0..channels {
+                    let value = block[frame * channels + channel].clamp(-1.0, 1.0);
+                    if value.abs() > self.peak {
+                        self.peak = value.abs();
+                    }
+                    self.pcm.push((value * 32767.0).round() as i16);
+                }
+            }
+            self.sink
+                .write_pcm_i16(&self.pcm, self.rate, channels as u16);
+            start = end;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -590,110 +1548,9 @@ fn fft(re: &mut [f64], im: &mut [f64], inverse: bool) {
     }
 }
 
-/// Convolve a signal with an impulse response, through an overlap-add layout.
-///
-/// The transform size is the next power of two above twice the response, so
-/// one block of the signal can be convolved with the whole response without
-/// the block wrapping around inside the transform.
-fn convolve(signal: &[f64], impulse: &[f64]) -> Vec<f64> {
-    let m = impulse.len();
-    let n = signal.len();
-    if m == 0 || n == 0 {
-        return Vec::new();
-    }
-    let out_len = n + m - 1;
-    let mut size = 1usize;
-    while size < m * 2 {
-        size <<= 1;
-    }
-    let block = size - m + 1;
-
-    let mut impulse_re = vec![0.0f64; size];
-    let mut impulse_im = vec![0.0f64; size];
-    impulse_re[..m].copy_from_slice(impulse);
-    fft(&mut impulse_re, &mut impulse_im, false);
-
-    let mut out = vec![0.0f64; out_len];
-    let mut block_re = vec![0.0f64; size];
-    let mut block_im = vec![0.0f64; size];
-    let mut position = 0usize;
-    while position < n {
-        let count = block.min(n - position);
-        for index in 0..size {
-            block_re[index] = 0.0;
-            block_im[index] = 0.0;
-        }
-        block_re[..count].copy_from_slice(&signal[position..position + count]);
-        fft(&mut block_re, &mut block_im, false);
-        for index in 0..size {
-            let (a_re, a_im) = (block_re[index], block_im[index]);
-            let (b_re, b_im) = (impulse_re[index], impulse_im[index]);
-            block_re[index] = a_re * b_re - a_im * b_im;
-            block_im[index] = a_re * b_im + a_im * b_re;
-        }
-        fft(&mut block_re, &mut block_im, true);
-        for index in 0..count + m - 1 {
-            out[position + index] += block_re[index];
-        }
-        position += block;
-    }
-    out
-}
-
 // ---------------------------------------------------------------------------
 // The filters that shape the wet signal
 // ---------------------------------------------------------------------------
-
-/// A one-pole high-pass, applied in place.
-fn high_pass(signal: &mut [f64], rate: u32, cutoff_hz: f64) {
-    if cutoff_hz <= 0.0 || signal.is_empty() {
-        return;
-    }
-    let nyquist = f64::from(rate) / 2.0;
-    if cutoff_hz >= nyquist {
-        return;
-    }
-    let dt = 1.0 / f64::from(rate);
-    let rc = 1.0 / (2.0 * PI * cutoff_hz);
-    let alpha = rc / (rc + dt);
-    let mut previous_input = 0.0f64;
-    let mut previous_output = 0.0f64;
-    for value in signal.iter_mut() {
-        let input = *value;
-        let output = alpha * (previous_output + input - previous_input);
-        previous_input = input;
-        previous_output = output;
-        *value = output;
-    }
-}
-
-/// Hold a signal back by a delay, growing it by the delay so the decay that
-/// follows the programme is not lost off the end.
-fn pre_delay(signal: &[f64], delay: usize) -> Vec<f64> {
-    if delay == 0 {
-        return signal.to_vec();
-    }
-    let mut out = vec![0.0f64; delay];
-    out.extend_from_slice(signal);
-    out
-}
-
-/// Narrow or widen the stereo image of a wet pair.
-fn stereo_width(wet: &mut [Vec<f64>], width: f64) {
-    if wet.len() < 2 {
-        return;
-    }
-    let width = width.clamp(0.0, 1.0);
-    let frames = wet[0].len().min(wet[1].len());
-    for index in 0..frames {
-        let left = wet[0][index];
-        let right = wet[1][index];
-        let mid = 0.5 * (left + right);
-        let side = 0.5 * (left - right);
-        wet[0][index] = mid + width * side;
-        wet[1][index] = mid - width * side;
-    }
-}
 
 /// The peak of a set of channels.
 fn peak(channels: &[Vec<f64>]) -> f64 {
@@ -783,95 +1640,6 @@ fn measure_rt60(wet: &[Vec<f64>], rate: u32) -> Option<f64> {
 }
 
 // ---------------------------------------------------------------------------
-// The engines
-// ---------------------------------------------------------------------------
-
-/// The wet signal of the algorithmic engine, and the tail it added.
-fn algorithmic_wet(
-    dry: &[Vec<f64>],
-    rate: u32,
-    config: &ReverbConfig,
-) -> R<(Vec<Vec<f64>>, usize)> {
-    let channels = dry.len().max(1);
-    let frames = dry[0].len();
-    let tail = ((config.decay_s * 1.3 + 0.1) * f64::from(rate)).round() as usize;
-    let total = frames + tail;
-
-    let mut wet: Vec<Vec<f64>> = Vec::with_capacity(channels);
-    for channel in 0..channels {
-        let right = channels > 1 && channel == 1;
-        let mut network = build_channel(rate, config, right);
-        let taps = build_early_reflections(rate, config, right);
-        let mut input = vec![0.0f64; total];
-        input[..frames].copy_from_slice(&dry[channel]);
-        let input = if config.early_reflections {
-            early_reflections(&input, &taps)
-        } else {
-            input
-        };
-        let mut output = Vec::with_capacity(total);
-        for value in input {
-            output.push(network.process(value));
-        }
-        wet.push(output);
-    }
-    Ok((wet, tail))
-}
-
-/// The wet signal of the convolution engine, and the tail it added.
-fn convolution_wet(
-    dry: &[Vec<f64>],
-    rate: u32,
-    config: &ReverbConfig,
-    impulse: &Soundtrack,
-) -> R<(Vec<Vec<f64>>, usize)> {
-    let impulse_channels = impulse.channels.max(1);
-    let impulse_frames = impulse.frames();
-    if impulse_frames == 0 {
-        return Err("The impulse response carries no frames".to_string());
-    }
-    let longest = (MAX_IMPULSE_SECONDS * f64::from(rate)).round() as usize;
-    if impulse_frames > longest {
-        return Err(format!(
-            "The impulse response carries {} frames, which is longer than the {MAX_IMPULSE_SECONDS} second limit",
-            impulse_frames
-        ));
-    }
-    let channels = dry.len().max(1);
-    let frames = dry[0].len();
-    let predelay = ((config.predelay_ms / 1000.0) * f64::from(rate)).round() as usize;
-
-    let mut response: Vec<Vec<f64>> = Vec::with_capacity(impulse_channels);
-    for index in 0..impulse_channels {
-        let mut channel = impulse
-            .channel(index)
-            .into_iter()
-            .map(|value| value as f64)
-            .collect::<Vec<f64>>();
-        if predelay > 0 {
-            let mut padded = vec![0.0f64; predelay];
-            padded.append(&mut channel);
-            channel = padded;
-        }
-        response.push(channel);
-    }
-
-    let mut wet: Vec<Vec<f64>> = Vec::with_capacity(channels);
-    let mut tail = 0usize;
-    for index in 0..channels {
-        let response = if response.len() == 1 {
-            &response[0]
-        } else {
-            &response[index.min(response.len() - 1)]
-        };
-        let convolved = convolve(&dry[index], response);
-        tail = convolved.len().saturating_sub(frames);
-        wet.push(convolved);
-    }
-    Ok((wet, tail))
-}
-
-// ---------------------------------------------------------------------------
 // The engine the operation runs
 // ---------------------------------------------------------------------------
 
@@ -907,46 +1675,66 @@ pub fn apply(
         })
         .collect();
 
-    let (mut wet, tail) = match config.engine {
-        Engine::Algorithmic => algorithmic_wet(&dry, rate, config)?,
-        Engine::Convolution => {
-            let impulse = impulse.ok_or_else(|| {
-                "The convolution engine needs an impulse response".to_string()
-            })?;
-            convolution_wet(&dry, rate, config, impulse)?
-        }
+    // The room runs as a chain, block after block, so the file path and the
+    // live path are one implementation.
+    let mut chain = ReverbChain::new(rate, channels, config, impulse)?;
+    chain.record_wet(true);
+
+    let predelay = chain.latency_frames();
+    let decay_tail = ((config.decay_s * 1.3 + 0.1) * f64::from(rate)).round() as usize;
+    // The room is fed the programme, the pre-delay that holds it back, and
+    // the silence the decay runs on, so nothing of the tail is lost off the
+    // end of the delivery.
+    let fed = frames + predelay + match config.engine {
+        Engine::Algorithmic => decay_tail,
+        Engine::Convolution => 0,
     };
+    let tail = chain.tail_frames();
+    let out_frames = fed + tail;
 
-    let measured_rt60_s = measure_rt60(&wet, rate);
-
-    let predelay = ((config.predelay_ms / 1000.0) * f64::from(rate)).round() as usize;
-    wet = wet
-        .iter()
-        .map(|channel| pre_delay(channel, predelay))
-        .collect();
-    for channel in &mut wet {
-        high_pass(channel, rate, config.low_cut_hz);
-    }
-    stereo_width(&mut wet, config.stereo_width);
-
-    let wet_gain = 10f64.powf(config.reverb_gain_db / 20.0);
-    let wet_peak = peak(&wet) * wet_gain;
-    let mix = config.mix.clamp(0.0, 1.0);
-
-    let out_frames = wet[0].len();
-    let mut mixed: Vec<Vec<f64>> = Vec::with_capacity(channels);
-    for index in 0..channels {
-        let mut channel = vec![0.0f64; out_frames];
-        for frame in 0..out_frames {
-            let dry_value = dry[index].get(frame).copied().unwrap_or(0.0);
-            let wet_value = wet[index][frame] * wet_gain;
-            channel[frame] = (1.0 - mix) * dry_value + mix * wet_value;
+    let mut mixed: Vec<Vec<f64>> = vec![vec![0.0f64; out_frames]; channels];
+    let mut block = vec![0.0f64; STREAM_CHUNK_FRAMES * channels];
+    let mut position = 0usize;
+    while position < fed {
+        let count = STREAM_CHUNK_FRAMES.min(fed - position);
+        for frame in 0..count {
+            for channel in 0..channels {
+                let index = frame * channels + channel;
+                block[index] = dry[channel].get(position + frame).copied().unwrap_or(0.0);
+            }
         }
-        mixed.push(channel);
+        chain.process(&mut block[..count * channels])?;
+        for frame in 0..count {
+            for channel in 0..channels {
+                mixed[channel][position + frame] = block[frame * channels + channel];
+            }
+        }
+        position += count;
+    }
+    // The convolution engine still owes the tail of the response.
+    let mut written = 0usize;
+    if tail > 0 {
+        let mut tail_block = vec![0.0f64; tail * channels];
+        while written < tail {
+            let flushed = chain.flush(&mut tail_block[written * channels..]);
+            if flushed == 0 {
+                break;
+            }
+            for frame in 0..flushed {
+                for channel in 0..channels {
+                    mixed[channel][fed + written + frame] =
+                        tail_block[(written + frame) * channels + channel];
+                }
+            }
+            written += flushed;
+        }
     }
 
-    let output_peak = peak(&mixed);
+    let measured_rt60_s = measure_rt60(&chain.take_wet().unwrap_or_default(), rate);
+
+    let mix = config.mix.clamp(0.0, 1.0);
     let ceiling = 10f64.powf(config.peak_ceiling_db / 20.0);
+    let output_peak = chain.output_peak();
     let ceiling_trim_db = if output_peak > ceiling && output_peak > 0.0 {
         let trim = ceiling / output_peak;
         for channel in &mut mixed {
@@ -977,6 +1765,7 @@ pub fn apply(
         decay_s: config.decay_s,
         damping: config.damping,
         predelay_ms: config.predelay_ms,
+        diffusion: config.diffusion,
         mix,
         reverb_gain_db: config.reverb_gain_db,
         low_cut_hz: config.low_cut_hz,
@@ -989,10 +1778,10 @@ pub fn apply(
         output_frames: out_frames,
         tail_frames: out_frames.saturating_sub(frames),
         tail_seconds: out_frames.saturating_sub(frames) as f64 / f64::from(rate),
-        decay_tail_frames: tail,
-        input_peak_dbfs: peak_dbfs(peak(&dry)),
+        decay_tail_frames: decay_tail,
+        input_peak_dbfs: peak_dbfs(chain.input_peak()),
         output_peak_dbfs: peak_dbfs(peak(&mixed)),
-        wet_peak_dbfs: peak_dbfs(wet_peak),
+        wet_peak_dbfs: peak_dbfs(chain.wet_peak()),
         measured_rt60_s,
         ceiling_trim_db,
         impulse_response: None,
@@ -1111,10 +1900,8 @@ fn number_in_range(value: f64, key: &str, low: f64, high: f64) -> R<f64> {
     Ok(value)
 }
 
-/// Read the request into a complete configuration.
-fn request_of(input: &Value) -> R<Request> {
-    refuse_unknown_keys(input)?;
-
+/// Read the room a request names into a complete configuration.
+fn config_of(input: &Value) -> R<ReverbConfig> {
     let engine = match text_of(input, "engine")? {
         Some(text) => Engine::parse(&text).ok_or_else(|| {
             format!("Unknown engine {text:?}. It reads algorithmic, convolution.")
@@ -1154,6 +1941,9 @@ fn request_of(input: &Value) -> R<Request> {
     if let Some(value) = number_of(input, "damping")? {
         config.damping = number_in_range(value, "damping", 0.0, 1.0)?;
     }
+    if let Some(value) = number_of(input, "diffusion")? {
+        config.diffusion = number_in_range(value, "diffusion", 0.0, 1.0)?;
+    }
     if let Some(value) = number_of(input, "predelay_ms")? {
         config.predelay_ms = number_in_range(value, "predelay_ms", 0.0, 500.0)?;
     }
@@ -1173,6 +1963,77 @@ fn request_of(input: &Value) -> R<Request> {
         config.peak_ceiling_db = number_in_range(value, "peak_ceiling_db", -60.0, 0.0)?;
     }
     config.early_reflections = flag_of(input, "early_reflections", true)?;
+    Ok(config)
+}
+
+/// The room as the request fields that describe it.
+fn config_to_map(config: &ReverbConfig) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("engine".into(), json!(config.engine.name()));
+    map.insert("room".into(), json!(config.room.name()));
+    map.insert("room_size".into(), json!(config.room_size));
+    map.insert("decay_s".into(), json!(config.decay_s));
+    map.insert("damping".into(), json!(config.damping));
+    map.insert("diffusion".into(), json!(config.diffusion));
+    map.insert("predelay_ms".into(), json!(config.predelay_ms));
+    map.insert("mix".into(), json!(config.mix));
+    map.insert("reverb_gain_db".into(), json!(config.reverb_gain_db));
+    map.insert("low_cut_hz".into(), json!(config.low_cut_hz));
+    map.insert("stereo_width".into(), json!(config.stereo_width));
+    map.insert("early_reflections".into(), json!(config.early_reflections));
+    map.insert("peak_ceiling_db".into(), json!(config.peak_ceiling_db));
+    map
+}
+
+/// The room the settings panel holds, read over the room the request named.
+///
+/// The live room reads it between blocks, so a room changed in the panel
+/// while a programme plays takes effect at once and the tail keeps ringing.
+fn panel_room(base: &ReverbConfig) -> Option<ReverbConfig> {
+    let settings = crate::engine_cli::runtime_settings().ok()?;
+    let raw = settings.get_text("audio_reverb").ok()?;
+    let saved: Map<String, Value> = serde_json::from_str(&raw).ok()?;
+    if saved.is_empty() {
+        return None;
+    }
+    let mut input = config_to_map(base);
+    let room_changed = saved
+        .get("room")
+        .and_then(Value::as_str)
+        .is_some_and(|room| room != base.room.name());
+    for (key, value) in saved {
+        if CONFIG_FIELDS.contains(&key.as_str()) {
+            input.insert(key, value);
+        }
+    }
+    if room_changed {
+        // The new room brings its own figures, so the old room's are dropped.
+        for field in ["room_size", "decay_s", "damping", "predelay_ms"] {
+            input.remove(field);
+        }
+    }
+    config_of(&Value::Object(input)).ok()
+}
+
+/// Read the request into a complete configuration.
+fn request_of(input: &Value) -> R<Request> {
+    refuse_unknown_keys(input)?;
+
+    let action = match text_of(input, "action")? {
+        Some(text) => Action::parse(&text).ok_or_else(|| {
+            format!(
+                "Unknown action {text:?}. It reads {}.",
+                Action::ALL
+                    .iter()
+                    .map(|action| action.name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })?,
+        None => Action::Render,
+    };
+
+    let config = config_of(input)?;
 
     let impulse_response = path_of(input, "impulse_response")?;
     if config.engine == Engine::Convolution && impulse_response.is_none() {
@@ -1226,6 +2087,7 @@ fn request_of(input: &Value) -> R<Request> {
     };
 
     Ok(Request {
+        action,
         sources,
         output,
         output_directory,
@@ -1240,6 +2102,7 @@ fn request_of(input: &Value) -> R<Request> {
         bitrate_kbps,
         overwrite: flag_of(input, "overwrite", false)?,
         strip_metadata: flag_of(input, "strip_metadata", false)?,
+        hardware: flag_of(input, "hardware", true)?,
         workers,
     })
 }
@@ -1521,10 +2384,26 @@ pub fn operation(input: &Value) -> R<Value> {
         None => None,
     };
 
+    if request.action == Action::Monitor {
+        let documents = run_monitor(&request, impulse.as_ref())?;
+        let summary = json!({
+            "processed": documents.len(),
+            "action": request.action.name(),
+            "engine": request.config.engine.name(),
+            "room": request.config.room.name(),
+            "files": documents,
+        });
+        if let Some(path) = &request.report {
+            write_report(path, &summary)?;
+        }
+        return Ok(summary);
+    }
+
     let documents = run_batch(&request, impulse.as_ref())?;
 
     let summary = json!({
         "processed": documents.len(),
+        "action": request.action.name(),
         "engine": request.config.engine.name(),
         "room": request.config.room.name(),
         "files": documents.into_iter().map(|(document, _)| document).collect::<Vec<_>>(),
@@ -1533,6 +2412,89 @@ pub fn operation(input: &Value) -> R<Value> {
         write_report(path, &summary)?;
     }
     Ok(summary)
+}
+
+/// Play every source the request names through the live room.
+///
+/// The room streams the programme to the sound card as it is read, so the
+/// listener hears the room while the file is still being decoded.
+fn run_monitor(request: &Request, impulse: Option<&Soundtrack>) -> R<Vec<Value>> {
+    let mut documents = Vec::with_capacity(request.sources.len());
+    for source in &request.sources {
+        documents.push(monitor_source(source, request, impulse)?);
+    }
+    Ok(documents)
+}
+
+/// Stream one source through the live room and out to the sound card.
+fn monitor_source(source: &Path, request: &Request, impulse: Option<&Soundtrack>) -> R<Value> {
+    refuse_traversal(source, "source")?;
+    let program = audio_io::read_media(source)?;
+    if program.audio.is_empty() {
+        return Err(format!(
+            "{} carries no decodable audio track",
+            source.display()
+        ));
+    }
+    let index = request.track.unwrap_or(0);
+    let track = program.audio.get(index).ok_or_else(|| {
+        format!(
+            "{} carries {} audio tracks, so track {index} does not exist",
+            source.display(),
+            program.audio.len()
+        )
+    })?;
+    let track = if request.downmix {
+        fold_to_stereo(track)
+    } else {
+        track.clone()
+    };
+    let channels = track.channels.max(1);
+    if channels > 2 {
+        return Err(format!(
+            "The audio track carries {channels} channels; the reverb engine works in mono or stereo, so fold it down with `downmix`"
+        ));
+    }
+
+    let mut monitor = ReverbMonitor::new(
+        track.sample_rate,
+        channels,
+        &request.config,
+        impulse,
+        request.hardware,
+    )?;
+    let frames = track.frames();
+    let mut block = vec![0.0f64; MONITOR_CHUNK_FRAMES * channels];
+    let mut position = 0usize;
+    let mut panel_checked_at = 0u64;
+    while position < frames {
+        let count = MONITOR_CHUNK_FRAMES.min(frames - position);
+        for frame in 0..count {
+            for channel in 0..channels {
+                let index = frame * channels + channel;
+                let source_index = (position + frame) * track.channels + channel;
+                block[index] = track.samples.get(source_index).copied().unwrap_or(0.0) as f64;
+            }
+        }
+        monitor.push(&mut block[..count * channels])?;
+        position += count;
+        // The room is read from the settings panel between blocks, so a room
+        // changed while the programme plays takes effect at once.
+        let played = position as u64;
+        if played.saturating_sub(panel_checked_at) >= u64::from(track.sample_rate) {
+            panel_checked_at = played;
+            if let Some(room) = panel_room(monitor.config()) {
+                if room != *monitor.config() {
+                    let _ = monitor.apply(&room);
+                }
+            }
+        }
+    }
+    let report = monitor.finish()?;
+    Ok(json!({
+        "source": source.display().to_string(),
+        "report": report.to_json(),
+    }))
 }
 
 /// Refuse a saved settings document that names a field the operation does not
@@ -1594,7 +2556,13 @@ mod tests {
     fn the_convolution_matches_a_direct_sum() {
         let signal: Vec<f64> = (0..40).map(|index| (index as f64 * 0.2).sin()).collect();
         let impulse: Vec<f64> = (0..5).map(|index| 1.0 / (index + 1) as f64).collect();
-        let fast = convolve(&signal, &impulse);
+        let mut convolution = StreamConvolution::new(&impulse);
+        let mut fast = vec![0.0f64; signal.len()];
+        convolution.process(&signal, &mut fast);
+        let mut tail = vec![0.0f64; impulse.len() - 1];
+        let flushed = convolution.flush(&mut tail);
+        assert_eq!(flushed, impulse.len() - 1, "the tail is as long as the response");
+        fast.extend_from_slice(&tail);
         for index in 0..signal.len() + impulse.len() - 1 {
             let mut expected = 0.0;
             for (tap, value) in impulse.iter().enumerate() {
@@ -1814,5 +2782,184 @@ mod tests {
                 "the request table rejects {key}"
             );
         }
+    }
+
+    #[test]
+    fn the_diffusion_thins_the_reflections() {
+        assert_eq!(diffusion_taps(0.0), MIN_EARLY_TAPS);
+        assert_eq!(diffusion_taps(1.0), MAX_EARLY_TAPS);
+        assert_eq!(diffusion_stages(0.0), MIN_DIFFUSION_STAGES);
+        assert_eq!(diffusion_stages(1.0), MAX_DIFFUSION_STAGES);
+        assert!(
+            diffusion_taps(0.2) < diffusion_taps(0.8),
+            "the diffusion thins the reflections"
+        );
+        assert!(
+            diffusion_stages(0.2) <= diffusion_stages(0.8),
+            "the diffusion thins the late decay"
+        );
+    }
+
+    #[test]
+    fn a_diffuse_room_answers_with_more_reflections() {
+        let rate = 48_000u32;
+        let mut samples = vec![0.0f32; 4 * rate as usize];
+        samples[0] = 1.0;
+        let programme = Soundtrack::new(rate, 1, samples);
+        // The room's own answer to an impulse: a thin room gives back a few
+        // distinct echoes, a diffuse room gives back a dense cluster.
+        let answer = |diffusion: f64| -> f64 {
+            let config = ReverbConfig {
+                mix: 1.0,
+                diffusion,
+                ..ReverbConfig::default()
+            };
+            let (rendered, _) = apply(&programme, &config, None).unwrap();
+            let window = &rendered.samples[..(0.3 * f64::from(rate)) as usize];
+            let energy: f64 = window
+                .iter()
+                .map(|value| f64::from(*value) * f64::from(*value))
+                .sum();
+            (energy / window.len() as f64).sqrt()
+        };
+        let thin = answer(0.0);
+        let middle = answer(0.5);
+        let dense = answer(1.0);
+        assert!(
+            thin < middle && middle < dense,
+            "a diffuse room answers with more reflections: {thin}, {middle}, {dense}"
+        );
+    }
+
+    #[test]
+    fn the_streaming_chain_reads_a_whole_file_in_blocks() {
+        let rate = 48_000u32;
+        let config = ReverbConfig {
+            mix: 0.4,
+            decay_s: 1.2,
+            diffusion: 0.6,
+            ..ReverbConfig::default()
+        };
+        let programme = tone(0.25, rate, 2, 440.0);
+        let (rendered, report) = apply(&programme, &config, None).unwrap();
+        let fed = report.output_frames;
+
+        // The same programme through the chain, block after block.
+        let mut chain = ReverbChain::new(rate, 2, &config, None).unwrap();
+        let frames = programme.frames();
+        let mut produced = Vec::with_capacity(fed * 2);
+        let mut position = 0usize;
+        while position < fed {
+            let count = 512.min(fed - position);
+            let mut block = vec![0.0f64; count * 2];
+            for frame in 0..count {
+                for channel in 0..2 {
+                    let source = (position + frame) * 2 + channel;
+                    if source < programme.samples.len() {
+                        block[frame * 2 + channel] = f64::from(programme.samples[source]);
+                    }
+                }
+            }
+            chain.process(&mut block).unwrap();
+            produced.extend_from_slice(&block);
+            position += count;
+        }
+        assert_eq!(
+            produced.len(),
+            rendered.samples.len(),
+            "the chain and the file path deliver the same frames"
+        );
+        // The file path holds the sum inside the ceiling, so the delivery is
+        // the chain's signal trimmed.
+        let trim = 10f64.powf(report.ceiling_trim_db / 20.0);
+        for index in 0..produced.len() {
+            assert!(
+                (produced[index] * trim - f64::from(rendered.samples[index])).abs() < 1e-6,
+                "sample {index} reads {} against {}",
+                produced[index] * trim,
+                rendered.samples[index]
+            );
+        }
+    }
+
+    #[test]
+    fn the_room_is_reconfigured_while_it_rings() {
+        let rate = 48_000u32;
+        let config = ReverbConfig {
+            mix: 0.5,
+            decay_s: 2.0,
+            ..ReverbConfig::default()
+        };
+        // A burst, then silence: the level that is left tells how long the
+        // room rings for.
+        let ring = |chain: &mut ReverbChain| -> f64 {
+            let mut block = vec![0.0f64; 4_096];
+            for (index, value) in block.iter_mut().enumerate() {
+                *value = (2.0 * PI * 440.0 * index as f64 / f64::from(rate)).sin();
+            }
+            chain.process(&mut block).unwrap();
+            let mut silence = vec![0.0f64; 16_384];
+            chain.process(&mut silence).unwrap();
+            silence[8_192..]
+                .iter()
+                .fold(0.0f64, |peak, value| peak.max(value.abs()))
+        };
+
+        let mut long_chain = ReverbChain::new(rate, 1, &config, None).unwrap();
+        let long_ring = ring(&mut long_chain);
+        assert!(long_ring > 1e-4, "the room rings on");
+
+        // The decay is changed between blocks; the tail keeps ringing.
+        let mut chain = ReverbChain::new(rate, 1, &config, None).unwrap();
+        ring(&mut chain);
+        let mut shorter = config.clone();
+        shorter.decay_s = 0.3;
+        chain.apply(&shorter).unwrap();
+        assert_eq!(chain.config().decay_s, 0.3, "the room takes the new decay");
+        let mut tail = vec![0.0f64; 16_384];
+        chain.process(&mut tail).unwrap();
+        let short_ring = tail[8_192..]
+            .iter()
+            .fold(0.0f64, |peak, value| peak.max(value.abs()));
+        assert!(short_ring > 0.0, "the tail is still ringing after the change");
+        assert!(
+            short_ring < long_ring,
+            "the shorter decay rings down faster: {short_ring} against {long_ring}"
+        );
+
+        // The mix is changed too, and the room keeps its tail.
+        let mut drier = shorter.clone();
+        drier.mix = 0.05;
+        chain.apply(&drier).unwrap();
+        assert_eq!(chain.config().mix, 0.05, "the room takes the new mix");
+        assert_eq!(
+            chain.frames_in(),
+            36_864,
+            "the chain counts the frames it has read"
+        );
+    }
+
+    #[test]
+    fn the_live_room_streams_to_the_sink() {
+        let rate = 48_000u32;
+        let config = ReverbConfig {
+            mix: 0.5,
+            ..ReverbConfig::default()
+        };
+        let mut monitor = ReverbMonitor::new(rate, 1, &config, None, false).unwrap();
+        let mut block = vec![0.0f64; 1_024];
+        for (index, value) in block.iter_mut().enumerate() {
+            *value = (2.0 * PI * 220.0 * index as f64 / f64::from(rate)).sin();
+        }
+        monitor.push(&mut block).unwrap();
+        let report = monitor.finish().unwrap();
+        assert_eq!(report.frames_in, 1_024, "the room read the block");
+        assert!(!report.backend.is_empty(), "the receipt names the backend");
+        assert!(
+            report.samples_written >= 1_024,
+            "the sink took the block: {}",
+            report.samples_written
+        );
+        assert!(report.duration_seconds > 0.0, "the room measured the time");
     }
 }
