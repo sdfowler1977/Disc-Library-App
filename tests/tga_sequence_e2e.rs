@@ -948,6 +948,71 @@ fn a_cancelled_rpc_export_leaves_nothing_behind_and_a_later_export_succeeds() {
     assert_eq!(frame.height, 48);
 }
 
+/// A served RPC export whose `plan_frames` loop spans an enormous frame range
+/// responds promptly to `notifications/cancelled`, leaves the output folder
+/// empty, and leaves the server healthy for a subsequent export.
+#[test]
+fn a_cancelled_large_plan_rpc_export_stops_promptly_and_leaves_nothing_behind() {
+    let dir = scratch("rpc-cancel-plan");
+    let source = still(&dir);
+    let cancelled_folder = pictures(&dir, "cancelled-plan");
+    let (_server, rpc) = Rpc::start(&dir);
+
+    let request = json!({
+        "source": path_text(&source),
+        "output": path_text(&cancelled_folder.join("huge_%04d.tga")),
+        "frame_count": u32::MAX,
+        "bit_depth": "24"
+    });
+    let started = std::time::Instant::now();
+    thread::scope(|scope| {
+        let call = scope.spawn(|| {
+            rpc.rpc_with_id(
+                json!(9002),
+                "tools/call",
+                json!({"name": "tga_sequence_export", "arguments": request}),
+            )
+        });
+        thread::sleep(Duration::from_millis(250));
+        let code = rpc.notify("notifications/cancelled", json!({"requestId": 9002}));
+        assert_eq!(code, 202, "notifications/cancelled must return 202 Accepted");
+        let result = call.join().unwrap();
+        assert_eq!(
+            result["isError"],
+            json!(true),
+            "the cancelled large-plan export answers with an error: {result}"
+        );
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        assert!(
+            text.contains("cancelled"),
+            "the error is scoped to the cancellation: {text}"
+        );
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "large-plan cancellation stopped promptly in {:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        fs::read_dir(&cancelled_folder).unwrap().count(),
+        0,
+        "the cancelled planning run leaves nothing behind"
+    );
+
+    let later = pictures(&dir, "later-after-plan-cancel");
+    let receipt = rpc.call(
+        "tga_sequence_export",
+        json!({
+            "source": path_text(&source),
+            "output": path_text(&later.join("shot_%04d.tga")),
+            "bit_depth": "24"
+        }),
+    );
+    assert_ne!(receipt["isError"], json!(true), "the later export succeeds: {receipt}");
+    let frame = read_back(&later.join("shot_0000.tga"));
+    assert_eq!((frame.width, frame.height), (64, 48));
+}
+
 /// Overlapping per-export YOLO RPC calls on a real movie run concurrently
 /// without lifting the process-wide Standard memory ceiling for concurrent or
 /// subsequent Standard requests on the same server process.

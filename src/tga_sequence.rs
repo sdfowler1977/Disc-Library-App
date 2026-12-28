@@ -77,7 +77,7 @@ static STAGE_NONCE: AtomicUsize = AtomicUsize::new(0);
 /// True when the caller asked for cancellation or the process-wide shutdown
 /// flag was raised (the native GUI and CLI interruption signal).
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
-    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
         || disc_os_ffi::fs::shutdown_requested()
 }
 
@@ -777,6 +777,7 @@ fn timeline_spans(
     settings: &Settings,
     local_budget: Option<disc_library::memory_budget::BudgetConfig>,
     effective_mode: disc_library::memory_budget::ResourceMode,
+    cancel: Option<&AtomicBool>,
 ) -> Result<
     (
         Vec<TimelineSpan>,
@@ -787,6 +788,34 @@ fn timeline_spans(
     ),
     String,
 > {
+    timeline_spans_with_probe(settings, cancel, |reel_path| {
+        read_export_frame(
+            reel_path,
+            &disc_library::preview_media_io::FrameSelector::default(),
+            local_budget,
+            effective_mode,
+        )
+    })
+}
+
+fn timeline_spans_with_probe<F>(
+    settings: &Settings,
+    cancel: Option<&AtomicBool>,
+    mut probe_reel: F,
+) -> Result<
+    (
+        Vec<TimelineSpan>,
+        disc_library::timeline_edl::Rational,
+        disc_library::timeline_edl::Rational,
+        u32,
+        u32,
+    ),
+    String,
+>
+where
+    F: FnMut(&Path) -> Result<disc_library::preview_media_io::FrameData, String>,
+{
+    check_cancelled(cancel)?;
     let path = settings
         .timeline
         .as_deref()
@@ -806,6 +835,7 @@ fn timeline_spans(
             continue;
         }
         for clip in &track.clips {
+            check_cancelled(cancel)?;
             let reel = settings
                 .reels
                 .get(&clip.reel)
@@ -828,13 +858,10 @@ fn timeline_spans(
         (PathBuf, disc_library::timeline_edl::Rational, u64, u32, u32),
     > = BTreeMap::new();
     for (name, reel_path) in &reels {
-        let frame = read_export_frame(
-            reel_path,
-            &disc_library::preview_media_io::FrameSelector::default(),
-            local_budget,
-            effective_mode,
-        )
-        .map_err(|error| format!("{OPERATION_NAME}: reel {name}: {error}"))?;
+        check_cancelled(cancel)?;
+        let frame = probe_reel(reel_path)
+            .map_err(|error| format!("{OPERATION_NAME}: reel {name}: {error}"))?;
+        check_cancelled(cancel)?;
         reel_info.insert(
             name.clone(),
             (
@@ -856,6 +883,7 @@ fn timeline_spans(
             continue;
         }
         for clip in &track.clips {
+            check_cancelled(cancel)?;
             let (source, reel_rate, reel_frame_count, _, _) = reel_info
                 .get(&clip.reel)
                 .expect("every video clip reel was probed")
@@ -977,10 +1005,12 @@ fn plan_frames(
     settings: &Settings,
     local_budget: Option<disc_library::memory_budget::BudgetConfig>,
     effective_mode: disc_library::memory_budget::ResourceMode,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<PlannedFrame>, (i64, i64), (i64, i64), u32, u32), String> {
+    check_cancelled(cancel)?;
     let (spans, timeline_rate, reported_source_rate, width, height) =
         match settings.timeline.as_deref() {
-            Some(_) => timeline_spans(settings, local_budget, effective_mode)?,
+            Some(_) => timeline_spans(settings, local_budget, effective_mode, cancel)?,
             None => {
                 let source = settings
                     .source
@@ -993,6 +1023,7 @@ fn plan_frames(
                     effective_mode,
                 )
                 .map_err(|error| format!("{OPERATION_NAME}: {}: {error}", source.display()))?;
+                check_cancelled(cancel)?;
                 let rate = source_frame_rate(&frame);
                 let spans = vec![TimelineSpan {
                     source: source.to_path_buf(),
@@ -1023,7 +1054,7 @@ fn plan_frames(
     }
 
     let last = if settings.frame_count > 0 {
-        settings.frame_start + settings.frame_count - 1
+        settings.frame_start.saturating_add(settings.frame_count - 1)
     } else if settings.frame_end > 0 {
         settings.frame_end
     } else {
@@ -1048,6 +1079,7 @@ fn plan_frames(
 
     let mut planned = Vec::new();
     for index in settings.frame_start..=last {
+        check_cancelled(cancel)?;
         let position = retime(i128::from(index), &timeline_rate, &output_rate);
         if position < 0 {
             continue;
@@ -1419,33 +1451,63 @@ fn stage_frame(
 
 /// Atomically commit every staged picture to its final destination, backing up
 /// and restoring replaced pictures and rolling back cleanly if any rename
-/// fails, so a partial commit never leaves a mixed or corrupted sequence.
-fn commit_staged(staged: Vec<StagedFrame>) -> Result<Vec<WrittenFile>, String> {
+/// fails or cancellation arrives mid-commit, so a partial commit never leaves
+/// a mixed or corrupted sequence.
+fn commit_staged(
+    staged: Vec<StagedFrame>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<WrittenFile>, String> {
+    commit_staged_with_rename(staged, cancel, |from, to| std::fs::rename(from, to))
+}
+
+fn commit_staged_with_rename<F>(
+    staged: Vec<StagedFrame>,
+    cancel: Option<&AtomicBool>,
+    mut rename: F,
+) -> Result<Vec<WrittenFile>, String>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let mut committed: Vec<(PathBuf, Option<PathBuf>)> = Vec::with_capacity(staged.len());
     let mut files: Vec<WrittenFile> = Vec::with_capacity(staged.len());
     let mut remaining: Vec<PathBuf> = staged.iter().map(|item| item.staging.clone()).collect();
 
     let rollback = |committed: &[(PathBuf, Option<PathBuf>)], remaining: &[PathBuf]| {
         for (destination, backup) in committed.iter().rev() {
-            let _ = std::fs::remove_file(destination);
             if let Some(backup) = backup {
-                let _ = std::fs::rename(backup, destination);
+                if std::fs::rename(backup, destination).is_err() {
+                    let _ = std::fs::remove_file(destination);
+                    let _ = std::fs::rename(backup, destination);
+                }
+            } else {
+                let _ = std::fs::remove_file(destination);
             }
         }
         cleanup_staged_files(remaining);
     };
 
     for (position, item) in staged.into_iter().enumerate() {
+        if is_cancelled(cancel) {
+            rollback(&committed, &remaining[position..]);
+            return Err(format!("{OPERATION_NAME}: cancelled"));
+        }
         let mut backup: Option<PathBuf> = None;
         if item.destination.exists() {
             let bak = backup_path_for(&item.destination, position as u64);
-            if let Err(error) = std::fs::rename(&item.destination, &bak) {
+            if let Err(error) = rename(&item.destination, &bak) {
                 rollback(&committed, &remaining[position..]);
                 return Err(format!("{}: {error}", item.destination.display()));
             }
             backup = Some(bak);
+            if is_cancelled(cancel) {
+                if let Some(backup) = &backup {
+                    let _ = std::fs::rename(backup, &item.destination);
+                }
+                rollback(&committed, &remaining[position..]);
+                return Err(format!("{OPERATION_NAME}: cancelled"));
+            }
         }
-        if let Err(error) = std::fs::rename(&item.staging, &item.destination) {
+        if let Err(error) = rename(&item.staging, &item.destination) {
             if let Some(backup) = &backup {
                 let _ = std::fs::rename(backup, &item.destination);
             }
@@ -1455,6 +1517,11 @@ fn commit_staged(staged: Vec<StagedFrame>) -> Result<Vec<WrittenFile>, String> {
         remaining[position] = PathBuf::new();
         committed.push((item.destination.clone(), backup));
         files.push(item.file);
+    }
+
+    if is_cancelled(cancel) {
+        rollback(&committed, &[]);
+        return Err(format!("{OPERATION_NAME}: cancelled"));
     }
 
     for (_, backup) in committed {
@@ -1585,7 +1652,7 @@ pub fn export_with_cancel(
     let effective_mode = effective_budget_mode(settings);
     let local_budget = export_local_budget(settings);
     let (planned, frame_rate, source_frame_rate, width, height) =
-        plan_frames(settings, local_budget, effective_mode)?;
+        plan_frames(settings, local_budget, effective_mode, cancel)?;
     check_cancelled(cancel)?;
     let width = width as usize;
     let height = height as usize;
@@ -1695,10 +1762,11 @@ pub fn export_with_cancel(
         ));
     }
 
-    let files = match commit_staged(staged) {
+    let files = match commit_staged(staged, cancel) {
         Ok(files) => files,
         Err(error) => {
             drop(memory);
+            cleanup_staged_files(&all_staging);
             return Err(error);
         }
     };
@@ -2633,6 +2701,277 @@ mod tests {
             updated,
             "finishing a per-export YOLO run must never restore a stale shared budget config"
         );
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn plan_frames_honors_cancellation_inside_large_frame_range_loop() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-cancel-plan-loop");
+        let directory = std::env::temp_dir().join("tga-sequence-cancel-plan-loop");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let source = slate_still(&directory, "slate.png");
+        let out_dir = directory.join("out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let mut settings = base_settings(out_dir.join("shot_%04d.tga"));
+        settings.source = Some(source);
+        // Without an in-loop cancellation check, scanning 10^12 frames would
+        // keep planning busy for hours.
+        settings.frame_count = 1_000_000_000_000;
+
+        let cancel = AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let result = std::thread::scope(|scope| {
+            let trigger = scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                cancel.store(true, Ordering::Release);
+            });
+            let res = export_with_cancel(&settings, Some(&cancel));
+            trigger.join().unwrap();
+            res
+        });
+
+        let err = result.expect_err("large frame_count planning stops promptly when cancelled");
+        assert!(err.contains("cancelled"), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "planning cancellation returned promptly in {:?}",
+            started.elapsed()
+        );
+        let leftovers = std::fs::read_dir(&out_dir).unwrap().count();
+        assert_eq!(leftovers, 0, "cancelled planning writes nothing");
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn timeline_reel_probing_honors_cancellation_inside_loop() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-cancel-reel-probe");
+        let directory = std::env::temp_dir().join("tga-sequence-cancel-reel-probe");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let reel_one = slate_still(&directory, "reel_one.png");
+        let reel_two = slate_still(&directory, "reel_two.png");
+        let edit = directory.join("two_reels.xml");
+        std::fs::write(
+            &edit,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <timeline format=\"timeline.interchange\" title=\"Two Reels\" frame-rate=\"30/1\">\n\
+             <track kind=\"video\" name=\"Picture\" timebase=\"30/1\">\n\
+             <clip name=\"ShotA\" reel=\"REEL01\" source-in=\"0/1\" source-out=\"1/30\" timeline-in=\"0/1\"/>\n\
+             <clip name=\"ShotB\" reel=\"REEL02\" source-in=\"0/1\" source-out=\"1/30\" timeline-in=\"1/30\"/>\n\
+             </track>\n\
+             </timeline>\n",
+        )
+        .unwrap();
+
+        let mut settings = base_settings(directory.join("out").join("cut_%04d.tga"));
+        settings.timeline = Some(edit);
+        settings.reels.insert("REEL01".to_owned(), reel_one);
+        settings.reels.insert("REEL02".to_owned(), reel_two);
+
+        let cancel = AtomicBool::new(false);
+        let mut probed = 0usize;
+        let err = timeline_spans_with_probe(&settings, Some(&cancel), |reel_path| {
+            let frame = read_export_frame(
+                reel_path,
+                &disc_library::preview_media_io::FrameSelector::default(),
+                None,
+                disc_library::memory_budget::ResourceMode::Standard,
+            )?;
+            probed += 1;
+            cancel.store(true, Ordering::Release);
+            Ok(frame)
+        })
+        .err()
+        .expect("cancelling after the first reel stops probing before the second reel");
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(
+            probed, 1,
+            "reel probing stopped after the first reel instead of probing remaining reels"
+        );
+
+        // Without cancellation, the exact same timeline probes both reels and
+        // produces both spans.
+        let uncancelled = AtomicBool::new(false);
+        let mut uncancelled_probed = 0usize;
+        let (spans, _, _, width, height) =
+            timeline_spans_with_probe(&settings, Some(&uncancelled), |reel_path| {
+                uncancelled_probed += 1;
+                read_export_frame(
+                    reel_path,
+                    &disc_library::preview_media_io::FrameSelector::default(),
+                    None,
+                    disc_library::memory_budget::ResourceMode::Standard,
+                )
+            })
+            .unwrap();
+        assert_eq!(uncancelled_probed, 2);
+        assert_eq!(spans.len(), 2);
+        assert_eq!((width, height), (64, 48));
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn commit_staged_honors_cancellation_and_rolls_back_without_partial_output() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-cancel-commit");
+        let directory = std::env::temp_dir().join("tga-sequence-cancel-commit");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+
+        let width = 8usize;
+        let height = 6usize;
+        let settings = base_settings(directory.join("out").join("shot_%04d.tga"));
+        let make_tga = |r: u8, g: u8, b: u8| -> Vec<u8> {
+            let mut pixels = vec![0u8; width * height * 4];
+            for pixel in 0..(width * height) {
+                let base = pixel * 4;
+                pixels[base] = r;
+                pixels[base + 1] = g;
+                pixels[base + 2] = b;
+                pixels[base + 3] = 255;
+            }
+            encode_picture(&pixels, width, height, &settings).unwrap()
+        };
+
+        let stage_batch = |folder: &Path, count: usize, r: u8, g: u8, b: u8| -> Vec<StagedFrame> {
+            std::fs::create_dir_all(folder).unwrap();
+            let encoded = make_tga(r, g, b);
+            (0..count)
+                .map(|index| {
+                    let destination = folder.join(format!("shot_{index:04}.tga"));
+                    let staging = staging_path_for(&destination, index as u64);
+                    std::fs::write(&staging, &encoded).unwrap();
+                    StagedFrame {
+                        file: WrittenFile {
+                            path: destination.clone(),
+                            number: index as i64,
+                            source_frame: index as u64,
+                            bytes: encoded.len() as u64,
+                        },
+                        staging,
+                        destination,
+                    }
+                })
+                .collect()
+        };
+
+        let dir_entries = |folder: &Path| -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(folder)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        // 1. Fresh destination: cancellation mid-rename rolls back already
+        // renamed files and removes all remaining staged files.
+        let fresh_dir = directory.join("fresh");
+        let staged = stage_batch(&fresh_dir, 4, 200, 40, 20);
+        let cancel = AtomicBool::new(false);
+        let mut rename_calls = 0usize;
+        let err = commit_staged_with_rename(staged, Some(&cancel), |from, to| {
+            std::fs::rename(from, to)?;
+            rename_calls += 1;
+            if rename_calls == 2 {
+                cancel.store(true, Ordering::Release);
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(err.contains("cancelled"), "{err}");
+        assert_eq!(
+            rename_calls, 2,
+            "commit stopped immediately after cancellation instead of renaming remaining frames"
+        );
+        assert!(
+            dir_entries(&fresh_dir).is_empty(),
+            "fresh commit cancellation leaves no partial published or staging files: {:?}",
+            dir_entries(&fresh_dir)
+        );
+
+        // 2. Overwriting an existing published sequence: test cancellation
+        // (a) after a frame rename, (b) right after backing up a destination
+        // before placing its replacement, and (c) right after the final rename
+        // before backup deletion. Every case must restore the exact original
+        // sequence and leave zero staging or backup files behind.
+        let overwrite_dir = directory.join("overwrite");
+        std::fs::create_dir_all(&overwrite_dir).unwrap();
+        let original_bytes: Vec<Vec<u8>> = (0..3)
+            .map(|index| {
+                let bytes = make_tga(10 + index as u8 * 20, 120, 220);
+                std::fs::write(overwrite_dir.join(format!("shot_{index:04}.tga")), &bytes).unwrap();
+                bytes
+            })
+            .collect();
+
+        // Each overwritten frame does 2 renames (dest->bak, stage->dest), so
+        // 3 frames perform 6 renames total: trigger at rename 2 (between frames),
+        // rename 3 (after backup, before staging rename), and rename 6 (final rename).
+        for trigger_at in [2usize, 3, 6] {
+            let staged = stage_batch(&overwrite_dir, 3, 250, 15, 15);
+            let cancel = AtomicBool::new(false);
+            let mut renames = 0usize;
+            let err = commit_staged_with_rename(staged, Some(&cancel), |from, to| {
+                std::fs::rename(from, to)?;
+                renames += 1;
+                if renames == trigger_at {
+                    cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            })
+            .unwrap_err();
+            assert!(err.contains("cancelled"), "trigger_at={trigger_at}: {err}");
+            assert_eq!(
+                renames, trigger_at,
+                "commit stopped immediately at rename {trigger_at}"
+            );
+            assert_eq!(
+                dir_entries(&overwrite_dir),
+                vec!["shot_0000.tga", "shot_0001.tga", "shot_0002.tga"],
+                "no staging or backup files remain after rollback at trigger_at={trigger_at}"
+            );
+            for (index, expected) in original_bytes.iter().enumerate() {
+                let path = overwrite_dir.join(format!("shot_{index:04}.tga"));
+                let actual = std::fs::read(&path).unwrap();
+                assert_eq!(
+                    actual, *expected,
+                    "original frame {index} was restored verbatim at trigger_at={trigger_at}"
+                );
+                let frame = read_back(&path);
+                assert_eq!((frame.width as usize, frame.height as usize), (width, height));
+            }
+        }
+
+        // 3. Control: without cancellation, the new sequence commits cleanly
+        // and replaces all three frames with zero leftover backups.
+        let staged = stage_batch(&overwrite_dir, 3, 40, 210, 90);
+        let uncancelled = AtomicBool::new(false);
+        let committed = commit_staged(staged, Some(&uncancelled)).unwrap();
+        assert_eq!(committed.len(), 3);
+        assert_eq!(
+            dir_entries(&overwrite_dir),
+            vec!["shot_0000.tga", "shot_0001.tga", "shot_0002.tga"]
+        );
+        let expected_new = make_tga(40, 210, 90);
+        for index in 0..3 {
+            let path = overwrite_dir.join(format!("shot_{index:04}.tga"));
+            assert_eq!(std::fs::read(&path).unwrap(), expected_new);
+            let frame = read_back(&path);
+            assert_eq!(frame.rgba16[0], u16::from(40u8) * 257);
+            assert_eq!(frame.rgba16[1], u16::from(210u8) * 257);
+            assert_eq!(frame.rgba16[2], u16::from(90u8) * 257);
+        }
 
         std::fs::remove_dir_all(&directory).ok();
     }
