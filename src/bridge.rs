@@ -11350,13 +11350,13 @@ impl App for Desktop {
                                 let v = n.as_i64().ok_or_else(|| {
                                     format!("Setting '{key}' expects an integer")
                                 })?;
-                                crate::settings_registry::SettingValue::Int(v)
+                                crate::settings_registry::SettingValue::Int(i128::from(v))
                             }
                             V::String(s) => {
                                 let v = s.trim().parse::<i64>().map_err(|_| {
                                     format!("Setting '{key}' expects an integer")
                                 })?;
-                                crate::settings_registry::SettingValue::Int(v)
+                                crate::settings_registry::SettingValue::Int(i128::from(v))
                             }
                             _ => return Err(format!("Setting '{key}' expects an integer")),
                         },
