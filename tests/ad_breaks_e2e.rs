@@ -2322,3 +2322,148 @@ fn mp4_sample_copy_strips_non_playback_h264_sei_rebuilds_sizes_and_keeps_user_ch
     let l2pic = l2dec.decode_avcc_sample(&l2sample).unwrap();
     assert_eq!((l2pic.width, l2pic.height), (w, h));
 }
+
+#[test]
+fn snap_ms_above_30000_is_accepted_and_applied_to_long_gop_mp4() {
+    let job = Job::new("snap-uncapped");
+    let source = job.0.join("long_gop.mp4");
+    let (w, h) = (32usize, 32usize);
+    let cpu = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = disc_library::media_pipeline::h264::H264EncoderConfig::new(w, h, 1, 200);
+    cfg.keyframe_interval = 45;
+    let mut enc = RealH264Encoder::with_config(cfg);
+    let mut writer = Mp4Writer::create(
+        &source,
+        w as u32,
+        h as u32,
+        1,
+        &MediaTags::default(),
+        &[],
+    )
+    .unwrap();
+    writer.set_video_config(enc.avcc_record());
+    let y = vec![120u8; w * h];
+    let uv = vec![128u8; w * h / 4];
+    let mut keyframes = Vec::new();
+    for i in 0..90u64 {
+        let (sample, _) = enc.encode_yuv420p(&cpu, &y, &uv, &uv, i * 1_000_000, i == 0 || i == 45);
+        if sample.keyframe {
+            keyframes.push(i * 1000);
+        }
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    assert_eq!(
+        keyframes,
+        vec![0, 45_000],
+        "long-GOP fixture must place sync samples 45,000 ms apart"
+    );
+
+    // 1. Live ad skipping and post-capture clean copy remain opt-in (default false).
+    for opt_in_key in ["capture.auto_skip_ads", "capture.clean_copy"] {
+        let got = job.ok(&["--settings-get", opt_in_key]);
+        assert_eq!(got["value"], json!(false), "{opt_in_key} must default to false");
+        assert_eq!(got["default"], json!(false), "{opt_in_key} default must be false");
+    }
+
+    // 2. CLI settings accept snap_ms > 30,000 with no fixed ceiling and reject negative values.
+    let described = job.ok(&["--settings-describe"]);
+    let snap_desc = described
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["key"] == "ad_breaks.snap_ms")
+        .expect("ad_breaks.snap_ms descriptor must exist");
+    assert_eq!(snap_desc["default"], json!(2000), "{snap_desc}");
+    assert!(
+        snap_desc.get("max").is_none_or(Value::is_null),
+        "ad_breaks.snap_ms must not advertise a fixed maximum: {snap_desc}"
+    );
+    assert!(
+        !job.run(&["--settings-set", "ad_breaks.snap_ms=-1"])
+            .status
+            .success(),
+        "negative snap_ms must still be rejected"
+    );
+    let set_large = job.ok(&["--settings-set", "ad_breaks.snap_ms=400000"]);
+    assert_eq!(set_large["value"], json!(400_000));
+    let set_40k = job.ok(&["--settings-set", "ad_breaks.snap_ms=40000"]);
+    assert_eq!(set_40k["value"], json!(40_000));
+    let got_40k = job.ok(&["--settings-get", "ad_breaks.snap_ms"]);
+    assert_eq!(got_40k["value"], json!(40_000));
+
+    // 3. A cut ending at 80,000 ms needs a 35,000 ms snap back to the 45,000 ms keyframe:
+    //    explicit snap_ms=30000 refuses without creating output, while snap_ms=40000 succeeds.
+    let refused_out = job.0.join("refused_30k.mp4");
+    let refused = job.run(&[
+        "--ad-breaks",
+        "export",
+        &json!({
+            "source": source,
+            "output": refused_out,
+            "snap_ms": 30_000,
+            "cuts": [{"start_ms": 5_000, "end_ms": 80_000}]
+        })
+        .to_string(),
+    ]);
+    assert!(
+        !refused.status.success(),
+        "snap_ms=30000 must refuse a 35,000 ms sync distance"
+    );
+    assert!(
+        !refused_out.exists(),
+        "refused export must not leave an output file"
+    );
+
+    let explicit_out = job.0.join("snapped_explicit_40k.mp4");
+    let explicit = job.operation(
+        "export",
+        json!({
+            "source": source,
+            "output": explicit_out,
+            "snap_ms": 40_000,
+            "cuts": [{"start_ms": 5_000, "end_ms": 80_000}]
+        }),
+    );
+    assert_eq!(explicit["thresholds"]["snap_ms"], json!(40_000), "{explicit}");
+    assert_eq!(
+        explicit["cuts"],
+        json!([{"start_ms": 5_000, "end_ms": 45_000}]),
+        "cut end must snap 35,000 ms to the 45,000 ms keyframe: {explicit}"
+    );
+    assert_eq!(explicit["duration_ms"], json!(50_000));
+    let explicit_tracks = mp4::read_tracks(&explicit_out).unwrap();
+    assert_eq!(explicit_tracks[0].sizes.len(), 50);
+    let mut reader = File::open(&explicit_out).unwrap();
+    let mut dec = BaselineH264Decoder::from_avcc(&explicit_tracks[0].avcc_record).unwrap();
+    for idx in 0..explicit_tracks[0].sizes.len() {
+        let sample = mp4::read_sample(&mut reader, &explicit_tracks[0], idx).unwrap();
+        let pic = dec.decode_avcc_sample(&sample).unwrap();
+        assert_eq!((pic.width, pic.height), (w, h));
+    }
+
+    // 4. Omitting snap_ms from the operation request inherits the saved 40,000 ms setting.
+    let saved_out = job.0.join("snapped_from_settings_40k.mp4");
+    let from_settings = job.operation(
+        "export",
+        json!({
+            "source": source,
+            "output": saved_out,
+            "cuts": [{"start_ms": 5_000, "end_ms": 80_000}]
+        }),
+    );
+    assert_eq!(
+        from_settings["thresholds"]["snap_ms"],
+        json!(40_000),
+        "{from_settings}"
+    );
+    assert_eq!(
+        from_settings["cuts"],
+        json!([{"start_ms": 5_000, "end_ms": 45_000}]),
+        "{from_settings}"
+    );
+    assert!(saved_out.is_file());
+    assert_eq!(mp4::read_tracks(&saved_out).unwrap()[0].sizes.len(), 50);
+}

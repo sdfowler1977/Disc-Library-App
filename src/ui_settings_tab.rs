@@ -409,6 +409,9 @@ impl App {
         ) {
             self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
         }
+        if key == "ab_compare" || key.starts_with("ab_compare.") {
+            self.sync_ab_compare_bool_defaults();
+        }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
         Ok(())
@@ -1207,7 +1210,9 @@ impl App {
                 _ => MUTED,
             };
             let label_w = (iw - 340).max(150);
-            c.txt(ix + 8, ry + 3, label_w, view.label, 12, true, if view.visible { WHITE } else { MUTED });
+            let peer_setting = view.key == "autopilot" && !is_json_tab;
+            let label = if peer_setting { "Autopilot peer access" } else { view.label };
+            c.txt(ix + 8, ry + 3, label_w, label, 12, true, if view.visible { WHITE } else { MUTED });
             c.txt(
                 ix + 8,
                 ry + 17,
@@ -1246,6 +1251,15 @@ impl App {
                     .map(|d| d.rule)
                     .unwrap_or(crate::settings_registry::Rule::Text);
                 match rule {
+                    crate::settings_registry::Rule::Text if peer_setting => {
+                        let saved = view.value.as_text()
+                            .and_then(|raw| crate::engine_cli::operation_defaults("autopilot", raw).ok())
+                            .map(|fields| fields.get("peer_access").and_then(serde_json::Value::as_bool).unwrap_or(true));
+                        self.seg_row(c, ctrl_x, ry + 3, 250, 26, &[
+                            (r#"cfg:set:autopilot:{"peer_access":false}"#, "Off", saved == Some(false)),
+                            (r#"cfg:set:autopilot:{"peer_access":true}"#, "On", saved == Some(true)),
+                        ]);
+                    }
                     crate::settings_registry::Rule::Boolean => {
                         let on = view.value.as_bool().unwrap_or(false);
                         self.btn(
@@ -1322,12 +1336,14 @@ impl App {
                         );
                     }
                     crate::settings_registry::Rule::Positive
+                    | crate::settings_registry::Rule::AtLeastOne
                     | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegativeU32
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::ZeroOrAtLeast(_)
                     | crate::settings_registry::Rule::AnyInt
+                    | crate::settings_registry::Rule::AnyFloat
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
@@ -1399,6 +1415,8 @@ impl App {
                     | crate::settings_registry::Rule::WhipAudioTracks
                     | crate::settings_registry::Rule::EqBandsJson
                     | crate::settings_registry::Rule::SourceFiltersJson
+                    | crate::settings_registry::Rule::RenderDelaySourcesJson
+                    | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
@@ -1705,6 +1723,7 @@ impl App {
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.sync_ab_compare_bool_defaults();
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
@@ -1741,6 +1760,7 @@ impl App {
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.enforce_preview_cache_budget();
                     self.sync_window_scale();
+                    self.sync_ab_compare_bool_defaults();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
                 }));
@@ -1840,6 +1860,7 @@ impl App {
                     let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
                     let floor = match rule {
                         crate::settings_registry::Rule::Positive
+                        | crate::settings_registry::Rule::AtLeastOne
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
@@ -1897,6 +1918,8 @@ impl App {
                 ) => {
                     let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
                         if f < 2.0 { 0.1 } else { 0.5 }
+                    } else if setting_key == "watch_folder_auto_convert.backoff_growth" {
+                        0.25
                     } else {
                         match rule {
                             crate::settings_registry::Rule::Fraction => 0.05,
@@ -1921,6 +1944,8 @@ impl App {
                         next = next.clamp(0.5, 5000.0);
                     } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
                         next = next.clamp(0.0, 250.0);
+                    } else if rule == crate::settings_registry::Rule::AtLeastOne && next < 1.0 {
+                        next = 1.0;
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }
@@ -2011,6 +2036,9 @@ impl App {
                     "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
                 ) {
                     self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
+                }
+                if setting_key == "ab_compare" || setting_key.starts_with("ab_compare.") {
+                    self.sync_ab_compare_bool_defaults();
                 }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");
