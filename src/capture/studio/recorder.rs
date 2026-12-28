@@ -1315,7 +1315,14 @@ fn run(
     if let Some((id, source)) = media {
         session.registry_mut().register(&id, source);
     }
-    register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+    let mut scene_notes = register_scene_sources(
+        &mut session,
+        settings,
+        &clock,
+        pre_resolved_display,
+        &stop,
+        Some(&registry),
+    )?;
     let runtime_reg = Some(registry);
     let _ = crate::engine_cli::sync_memory_budget_settings();
     // The delay each source carries. The control is published so a command
@@ -1591,28 +1598,141 @@ fn run(
         video_codec: active_rtmp_codec,
     };
     let whip_feedback = Arc::new(Mutex::new(super::whip::WhipEncoderFeedback::default()));
+    let backup_endpoint_text = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("stream.backup_endpoint").ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let default_failover_policy = {
+        let mut policy = disc_library::simulcast_failover::FailoverPolicy::default();
+        if let Some(reg) = runtime_reg.as_ref() {
+            if let Ok(promote) = reg.get_int("stream.failover_promote_after_failures") {
+                if let Ok(v) = u32::try_from(promote) {
+                    if v >= 1 {
+                        policy.promote_after_failures = v;
+                    }
+                }
+            }
+            if let Ok(hold) = reg.get_int("stream.failover_hold_ms") {
+                if let Ok(v) = u64::try_from(hold) {
+                    policy.hold_ms = v;
+                }
+            }
+            if let Ok(fb) = reg.get_text("stream.failover_failback") {
+                if let Some(parsed) =
+                    disc_library::simulcast_failover::FailbackPolicy::parse(&fb.trim().to_ascii_lowercase())
+                {
+                    policy.failback = parsed;
+                }
+            }
+        }
+        policy
+    };
+    let configured_failover_targets: Vec<disc_library::streaming_outputs::TargetRecord> =
+        runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_text("streaming_outputs").ok())
+            .and_then(|raw| disc_library::streaming_outputs::OperationState::from_text(&raw).ok())
+            .map(|mut state| {
+                if let Ok(secrets) = crate::engine_cli::load_streaming_outputs_secrets_snapshot() {
+                    state.hydrate_secrets(&secrets);
+                }
+                state.targets
+            })
+            .unwrap_or_default();
     let mut live_dests = 0usize;
-    for target_url in &endpoints {
+    for (dest_idx, target_url) in endpoints.iter().enumerate() {
         let dest_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let matched_record = configured_failover_targets.iter().find(|t| {
+            let norm = t.url.trim();
+            !norm.is_empty()
+                && (target_url.trim().eq_ignore_ascii_case(norm)
+                    || target_url.trim().starts_with(norm))
+        });
+        let backup_url_for_dest = matched_record
+            .filter(|t| t.has_backup())
+            .map(|t| {
+                let base = t.backup_url.trim().to_string();
+                let key = if t.backup_stream_key.is_empty() {
+                    t.stream_key.as_str()
+                } else {
+                    t.backup_stream_key.as_str()
+                };
+                if matches!(
+                    t.protocol,
+                    disc_library::streaming_outputs::StreamProtocol::Rtmp
+                        | disc_library::streaming_outputs::StreamProtocol::Rtmps
+                ) && !key.is_empty()
+                    && !base.ends_with(key)
+                {
+                    format!("{}/{}", base.trim_end_matches('/'), key)
+                } else {
+                    base
+                }
+            })
+            .or_else(|| {
+                (dest_idx == 0 && !backup_endpoint_text.is_empty())
+                    .then(|| backup_endpoint_text.clone())
+            });
+        let backup_passphrase_for_dest = matched_record
+            .filter(|t| t.has_backup())
+            .map(|t| {
+                if t.backup_stream_key.is_empty() {
+                    t.stream_key.clone()
+                } else {
+                    t.backup_stream_key.clone()
+                }
+            })
+            .unwrap_or_default();
+        let dest_policy = matched_record
+            .map(|t| t.failover_policy.clone())
+            .unwrap_or_else(|| default_failover_policy.clone());
+        let dest_record = matched_record
+            .map(|t| t.failover.clone())
+            .unwrap_or_default();
         let connected = (|| -> R<Box<dyn PacketSink>> {
             let endpoint = Endpoint::parse(target_url)?;
+            let backup_ep = match backup_url_for_dest.as_deref() {
+                Some(b_url) => Some(Endpoint::parse(b_url)?),
+                None => None,
+            };
             let sink: Box<dyn PacketSink> = match &endpoint {
-                Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
-                    &endpoint,
-                    StreamTracks::BOTH,
-                    Duration::from_secs(20),
-                )?),
+                Endpoint::Srt { .. } => {
+                    let primary_pass = matched_record
+                        .map(|t| t.stream_key.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| crate::engine_cli::stream_passphrase().ok().flatten())
+                        .unwrap_or_default();
+                    let backup_pass = if backup_passphrase_for_dest.is_empty() {
+                        primary_pass.as_str()
+                    } else {
+                        backup_passphrase_for_dest.as_str()
+                    };
+                    Box::new(SrtStreamSink::connect_with_failover(
+                        &endpoint,
+                        &primary_pass,
+                        backup_ep.as_ref().map(|b| (b, backup_pass)),
+                        dest_policy,
+                        dest_record,
+                        StreamTracks::BOTH,
+                        Duration::from_secs(20),
+                    )?)
+                }
                 Endpoint::Rist { .. } => Box::new(RistStreamSink::connect(
                     &endpoint,
                     StreamTracks::BOTH,
                     Duration::from_secs(20),
                 )?),
                 Endpoint::Rtmp { .. } | Endpoint::Rtmps { .. } => {
-                    Box::new(RtmpStreamSink::connect_with_metadata(
+                    Box::new(RtmpStreamSink::connect_with_failover(
                         &endpoint,
+                        backup_ep.as_ref(),
+                        dest_policy,
+                        dest_record,
                         StreamTracks::BOTH,
                         rtmp_meta,
                         RtmpAudioMode::AacLc,
+                        1,
                         Duration::from_secs(10),
                     )?)
                 }
@@ -1904,7 +2024,14 @@ fn run(
             }
             *session.scenes_mut() = scenes;
             resize_active_scene_canvas(session.scenes_mut(), pinned_canvas.0, pinned_canvas.1);
-            register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+            scene_notes.extend(register_scene_sources(
+                &mut session,
+                settings,
+                &clock,
+                pre_resolved_display,
+                &stop,
+                runtime_reg.as_ref(),
+            )?);
             delay_applied = None;
             if auto_chapter_markers {
                 chapter_markers.push(CaptureChapterMarker {
@@ -2575,6 +2702,7 @@ fn run(
             }
         })
         .collect();
+    warnings.extend(scene_notes);
     let stream_failure = (!failed_notes.is_empty()).then(|| failed_notes.join(" | "));
     if let Some(reason) = &stream_failure {
         backend.push_str(&format!("; the stream stopped: {reason}"));
@@ -5167,6 +5295,7 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
             }
         }
     }
+    let runtime_reg = crate::engine_cli::runtime_settings().ok();
     for (kind, id) in target_layers {
         match kind {
             SourceKind::Color => {
@@ -5198,7 +5327,12 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     .register_browser(&id, &id, w, h, stop_preview);
             }
             SourceKind::GameCapture => {
-                session.registry_mut().register_game_capture(&id, &id);
+                let _ = session.registry_mut().register_game_capture_with_settings(
+                    &id,
+                    &id,
+                    clock.clone(),
+                    runtime_reg.as_ref(),
+                );
             }
             _ => {}
         }
@@ -5249,7 +5383,9 @@ fn register_scene_sources(
     clock: &Clock,
     pre_resolved: Option<CaptureRect>,
     stop: &Arc<AtomicBool>,
-) -> R<()> {
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+) -> R<Vec<String>> {
+    let mut game_capture_notes = Vec::new();
     let active_idx = session.scenes().active;
     let all_visible: Vec<_> = session
         .scenes()
@@ -5345,9 +5481,18 @@ fn register_scene_sources(
                         .register_browser(&id, &id, width, height, stop.clone())?;
                 }
             }
-            SourceKind::GameCapture => {
-                if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register_game_capture(&id, &id);
+            SourceKind::GameCapture if !session.registry_mut().contains(&id) => {
+                // The layer's identity names the window to follow, layered over
+                // the saved game-capture settings. A desktop that reports no
+                // window falls back only when `fallback` is enabled, and the
+                // studio summary carries the reason instead of hiding it.
+                if let Some(note) = session.registry_mut().register_game_capture_with_settings(
+                    &id,
+                    &id,
+                    clock.clone(),
+                    registry,
+                )? {
+                    game_capture_notes.push(format!("game capture '{id}': {note}"));
                 }
             }
             SourceKind::Srt if is_active => {
@@ -5419,7 +5564,7 @@ fn register_scene_sources(
         }
     }
 
-    Ok(())
+    Ok(game_capture_notes)
 }
 
 struct MediaFileSource { clip: crate::footage::Clip, clock: Clock, audio_at: u64 }
@@ -5520,6 +5665,9 @@ impl PacketSink for ProgramOutputs {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+    fn wants_keyframe(&self) -> bool {
+        self.0.iter().any(|sink| sink.wants_keyframe())
     }
 }
 
@@ -6534,7 +6682,8 @@ impl PacketSink for EncodedStreamSink {
                 if packet.bytes.len() != self.width * self.height * 4 {
                     return Err("Stream picture size differs from canvas".into());
                 }
-                let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame);
+                let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame)
+                    || self.inner.wants_keyframe();
                 if let Some(ref fb_arc) = self.whip_feedback {
                     if let Ok(mut fb) = fb_arc.lock() {
                         if fb.take_keyframe_request() {
@@ -6978,6 +7127,10 @@ impl PacketSink for ResilientSink {
 
     fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
         self.inner.telemetry_counters()
+    }
+
+    fn wants_keyframe(&self) -> bool {
+        self.inner.wants_keyframe()
     }
 }
 

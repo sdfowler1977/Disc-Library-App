@@ -1638,6 +1638,56 @@ fn validate_strict_operation_fields(
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "game_capture" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The game capture action must be text")?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed: &[&str] = match action {
+                "list_targets" => &[
+                    "action",
+                    "target",
+                    "method",
+                    "cursor",
+                    "fallback",
+                    "follow",
+                    "poll_ms",
+                ],
+                "status" => &[
+                    "action",
+                    "target",
+                    "method",
+                    "cursor",
+                    "fallback",
+                    "follow",
+                    "poll_ms",
+                ],
+                "capture" => &[
+                    "action",
+                    "target",
+                    "method",
+                    "cursor",
+                    "fallback",
+                    "follow",
+                    "poll_ms",
+                    "output",
+                    "width",
+                    "height",
+                ],
+                other => return Err(format!("Unknown game_capture action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown game_capture field {key:?}"));
+                }
+            }
+        }
         "render_delay" => {
             use disc_library::render_delay_filter::RenderDelayAction;
             let action = match fields.get("action") {
@@ -1729,6 +1779,21 @@ fn validate_strict_operation_fields(
         }
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
+        }
+        "bmp_sequence" => {
+            let action = match fields.get("action") {
+                None => "export",
+                Some(v) => v.as_str().ok_or("The bitmap sequence action must be text")?,
+            };
+            let allowed = crate::bmp_sequence::allowed_fields_for_action(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown bmp_sequence field {key:?}"));
+                }
+            }
+        }
+        "scene_cut" => {
+            crate::scene_cut::validate_request_fields(fields)?;
         }
         "midi_control" => {
             // The list below is the mapping module's own per-action field
@@ -6184,6 +6249,10 @@ pub fn help() -> String {
         ));
     }
     lines.push_str(r#"
+--conversion-profiles list
+--conversion-profiles save '{"name":"editorial","profile":"edit","overrides":{"codec":"dnxhr_hq"}}'
+--convert INPUT OUTPUT --profile edit [--overrides JSON] [--markers JSON] [--reference FILE]
+--conversion-profiles export '{"source":"movie.mov","markers":[{"kind":"cut","frame":42,"label":"Take"}]}'
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
@@ -6241,6 +6310,12 @@ Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_di
 --disc-mastering verify '{"path":"archive.iso"}'
 --disc-mastering burn_disc '{"image":"archive.iso","device":"/dev/sr0"}'
 --disc-mastering burn_audio_cd '{"image":"album.cue","device":"/dev/sr0"}'
+--iso-archive dump      '{"source":"/dev/sr0","output_dir":"archive"}'
+--iso-archive dump      '{"source":"disc.img","output":"archive/disc.bin"}'
+--iso-archive manifest  '{"source":"disc.img","output_dir":"archive","sector_stride":4}'
+--iso-archive verify    '{"source":"disc.img","manifest":"archive/disc.manifest.json"}'
+--iso-archive browse    '{"source":"disc.iso"}'
+--iso-archive extract   '{"source":"disc.iso","destination":"files","paths":["/NOTES.TXT"]}'
 --broadcast-capture radio_discover '{"directory_url":"https://example.org/stations.json","genre":"jazz"}'
 --broadcast-capture radio_record '{"stream_url":"https://example.org/stream","output_dir":"captures","duration_seconds":30,"auto_split":true,"write_tags":true}'
 --broadcast-capture radio_record_parallel '{"station_ids":["rad-1","rad-2"],"output_dir":"captures","duration_seconds":30}'
@@ -6252,7 +6327,7 @@ Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, iso_archive.layout, iso_archive.sector_stride, iso_archive.retry_count, iso_archive.retry_backoff_ms, iso_archive.fill_policy, iso_archive.fill_pattern, iso_archive.workers, iso_archive.chunk_sectors, iso_archive.overwrite, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -6319,14 +6394,18 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_delay"
             | "streaming_outputs"
             | "stream_health"
+            | "conversion_profiles"
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "scene_cut"
             | "disc_mastering"
             | "whep_studio"
+            | "iso_archive"
             | "midi_control"
             | "premiere_ingest"
             | "per_app_audio"
+            | "game_capture"
             | "broadcast_capture"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
@@ -6732,6 +6811,10 @@ fn operation_defaults_inner(
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
         return Ok(values);
     }
+    if name == "conversion_profiles" {
+        crate::conversion_profiles::validate_defaults(&values)?;
+        return Ok(values);
+    }
     for field in [
         "source",
         "source_path",
@@ -6924,6 +7007,9 @@ fn operation_defaults_inner(
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
+    if name == "scene_cut" {
+        crate::scene_cut::validate_defaults(&values)?;
+    }
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
     }
@@ -6959,6 +7045,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("scene_cut.") {
+        crate::scene_cut::validate_default_field(field, value.to_json())?;
     }
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
@@ -7191,6 +7280,14 @@ pub fn gui_disc_mastering(
     crate::disc_mastering::operation_with_progress(&x, on_progress)
 }
 
+pub fn gui_iso_archive(
+    input: &str,
+    on_progress: &mut dyn FnMut(crate::iso_archive::Progress),
+) -> R<Value> {
+    let x = operation_input("iso_archive", input, true)?;
+    crate::iso_archive::operation_with_progress(&x, on_progress)
+}
+
 fn request_value(name: &str, input: &str) -> R<Value> {
     reject_duplicate_json_keys(input)?;
     let request = serde_json::from_str(input).map_err(|e| e.to_string())?;
@@ -7388,6 +7485,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "scene_cut"
             | "whep_studio"
             | "radio_podcast"
             | "chroma_key"
@@ -7395,11 +7493,13 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "game_capture"
             | "video_stabilizer"
             | "live_voice_chain"
             | "spectral_audio_editor"
             | "midi_control"
             | "premiere_ingest"
+            | "bmp_sequence"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -7439,6 +7539,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if let Some(allowed) = action_allowed {
         fields.retain(|key, _| allowed.contains(&key.as_str()));
     }
+    // The scene-cut detector reads a different field set per action, and a
+    // saved default is a standing threshold document that never names the
+    // picture, the destination or the replace switch.
+    let scene_cut_allowed = if name == "scene_cut" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("analyze");
+        let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     let library_export_allowed = if name == "library_export" {
         let action = explicit
             .get("action")
@@ -7566,9 +7680,16 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "conversion_profiles"
+                | "scene_cut"
                 | "radio_recorder"
                 | "podcast_manager"
+                | "bmp_sequence"
         ) {
+            // Keep the panel's request alongside the built fields instead of
+            // moving it into them, so the saved settings below only fill what
+            // the panel left out and the panel's own values are re-applied
+            // over them at the end of the merge.
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -7650,6 +7771,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(allowed) = action_allowed.or(library_export_allowed) {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(allowed) = scene_cut_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if let Some(ref allowed) = timecode_slate_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
@@ -7708,6 +7832,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "webp_sequence" => Some("webp_sequence."),
+        "qoi_sequence" => Some("qoi_sequence."),
+        "bmp_sequence" => Some("bmp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
@@ -7723,6 +7849,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "timecode_slate" => Some("timecode_slate."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
+        "scene_cut" => Some("scene_cut."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
         // surface starts on.
@@ -7734,6 +7861,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
         "disc_mastering" => Some("burn."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
+        "iso_archive" => Some("iso_archive."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
@@ -7820,6 +7948,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if let Some(sc_action) = scene_collections_action {
                 if !crate::scene_collections::allowed_fields_for_action(sc_action).contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(allowed) = scene_cut_allowed {
+                if !allowed.contains(&field) {
                     continue;
                 }
             }
@@ -8384,6 +8517,7 @@ pub(crate) fn run_operation(
         "render_queue" => render::operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
+        "iso_archive" => iso_archive::operation(&x),
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
@@ -8392,6 +8526,8 @@ pub(crate) fn run_operation(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
+        "qoi_sequence" => crate::qoi_sequence::operation(&x),
+        "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -8402,11 +8538,13 @@ pub(crate) fn run_operation(
         "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
+        crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
+        "scene_cut" => crate::scene_cut::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
@@ -8488,6 +8626,7 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
+        "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
@@ -9170,6 +9309,13 @@ pub(crate) fn streaming_outputs_operation_with_studio(
     input: &Value,
     live_studio: Option<&dyn crate::streaming_backend::LiveStudioBridge>,
 ) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let global_yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    let configured_max_frames = runtime_settings()
+        .ok()
+        .and_then(|reg| reg.get_int("stream.fanout_max_frames").ok())
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0);
     let action = input
         .as_object()
         .and_then(|obj| obj.get("action"))
@@ -9185,16 +9331,28 @@ pub(crate) fn streaming_outputs_operation_with_studio(
             state.hydrate_secrets(&secrets);
             let mut health = load_stream_health_state_unlocked()?;
             apply_stream_health_settings(&mut health)?;
-            crate::streaming_outputs::prepare_fanout_with_health(input, &state, &health)?
+            crate::streaming_outputs::prepare_fanout_with_policy(
+                input,
+                &state,
+                &health,
+                configured_max_frames,
+                global_yolo,
+            )?
         };
         // 2. Execute parallel network connects + parallel multicore encode/send
         //    with live transport telemetry -> ABR ladder -> live encoder bitrate
-        //    adaptation without holding studio.lock.
-        let runtime =
-            crate::streaming_backend::ProductStreamingRuntime::new(live_studio, plan.targets.len());
-        let execution = crate::streaming_outputs::execute_fanout(&plan, &runtime)?;
+        //    adaptation without holding studio.lock. Always collect per-target
+        //    failover refusal counts even when 0 frames deliver.
+        let runtime = crate::streaming_backend::ProductStreamingRuntime::new_with_yolo(
+            live_studio,
+            plan.targets.len(),
+            plan.yolo,
+        );
+        let execution = crate::streaming_outputs::execute_fanout_all(&plan, &runtime)?;
         // 3. Re-acquire studio.lock, reload latest studio.json, merge streaming
-        //    outputs AND stream_health telemetry/ABR deltas atomically.
+        //    outputs AND stream_health telemetry/ABR deltas atomically BEFORE
+        //    surfacing any zero-frame delivery error so refusal counts persist
+        //    on every path.
         let _lock = lock_studio_settings()?;
         let mut latest = load_streaming_outputs_state_unlocked()?;
         let secrets = load_streaming_outputs_secrets()?;
@@ -9205,6 +9363,9 @@ pub(crate) fn streaming_outputs_operation_with_studio(
         let response = crate::streaming_outputs::commit_fanout(&mut latest, &execution);
         persist_streaming_outputs_state_unlocked(&latest, false)?;
         persist_stream_health_state_unlocked(&latest_health)?;
+        if let Some(err) = execution.delivery_error {
+            return Err(err);
+        }
         return Ok(response);
     }
 
@@ -9214,7 +9375,16 @@ pub(crate) fn streaming_outputs_operation_with_studio(
     let mut state = load_streaming_outputs_state_unlocked()?;
     let mut secrets = load_streaming_outputs_secrets()?;
     state.hydrate_secrets(&secrets);
-    let runtime = crate::streaming_backend::ProductStreamingRuntime::new(live_studio, 1);
+    let request_yolo = input
+        .as_object()
+        .and_then(|obj| obj.get("yolo"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let runtime = crate::streaming_backend::ProductStreamingRuntime::new_with_yolo(
+        live_studio,
+        1,
+        request_yolo || global_yolo,
+    );
     let output = crate::streaming_outputs::operation_with_runtime(input, &state, &runtime)?;
     let vcam_published = action == Some("vcam")
         && input
@@ -9626,6 +9796,11 @@ fn apply_stream_health_settings(state: &mut crate::stream_health::StreamHealthSt
 
 fn streaming_outputs_secrets_path() -> PathBuf {
     streaming_outputs_secrets_dir().join("streaming_outputs.keys")
+}
+
+pub(crate) fn load_streaming_outputs_secrets_snapshot(
+) -> R<std::collections::BTreeMap<String, String>> {
+    load_streaming_outputs_secrets()
 }
 
 fn load_streaming_outputs_secrets() -> R<std::collections::BTreeMap<String, String>> {

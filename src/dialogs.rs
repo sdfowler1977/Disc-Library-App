@@ -1421,6 +1421,7 @@ impl App {
             let target = match self.lib.field.as_str() {
                 "convert-src" => Some(&mut self.lib.convert_src),
                 "convert-out" => Some(&mut self.lib.convert_out),
+                key if key.starts_with("profile-") => self.lib.profiles.fields.get_mut(key),
                 _ => None,
             };
             if let Some(field) = target {

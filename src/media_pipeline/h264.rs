@@ -499,7 +499,7 @@ pub enum RateControlMode {
     Vbr2Pass,
     /// Constant bitrate with tight 1-second VBV window and filler stuffing.
     Cbr,
-    /// Constant quantizer (fixed QP 0..=51; no motion/complexity adaptation).
+    /// Constant quantizer (fixed QP 0..=51 for every picture and macroblock; no motion/complexity adaptation).
     Cqp { qp: u8 },
     /// True psychovisual Constant Rate Factor (complexity- and motion-adaptive QP around `crf`,
     /// distinct from fixed-QP CQP, with optional max-bitrate VBV clamping).
@@ -6711,7 +6711,7 @@ impl RealH264Encoder {
         {
             vec![qp; mb_w * mb_h]
         } else {
-            compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, self.rate_ctrl.qp_min)
+            compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
         };
         // Keep at least 8 macroblock rows (128 px) per slice so vertical intra
         // prediction, motion-vector prediction, and CABAC probability adaptation
@@ -7406,7 +7406,7 @@ impl RealH264Encoder {
         {
             vec![qp; self.mb_w * self.mb_h]
         } else {
-            compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min)
+            compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
         };
         let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
 
@@ -8179,6 +8179,7 @@ impl RealH264Encoder {
             self.mb_h,
             qp,
             self.rate_ctrl.qp_min,
+            &self.rate_ctrl,
         );
 
         // The picture before it is the first reference list and the picture
@@ -10413,8 +10414,11 @@ impl CabacSliceState {
 /// Compute zero-mean per-frame Variance-based Adaptive Quantization (VAQ) QP map.
 /// Lowers QP on smooth/flat macroblocks and raises QP slightly on high-variance textures
 /// while keeping frame-average QP equal to slice_qp (no rate-control bias).
-fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize, slice_qp: u8, qp_min: u8) -> Vec<u8> {
+fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize, slice_qp: u8, vaq_floor: u8, control: &RateController) -> Vec<u8> {
     let total = mb_w * mb_h;
+    if matches!(control.mode, RateControlMode::Cqp { .. }) {
+        return vec![slice_qp; total];
+    }
     let mut log_vars = vec![0.0_f64; total];
     let mut row_sums = vec![0.0_f64; mb_h];
     let lv_ptr = SyncPtr(log_vars.as_mut_ptr());
@@ -10448,7 +10452,7 @@ fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize,
     });
     let sum_lv: f64 = row_sums.iter().sum();
     let mean_lv = sum_lv / (total.max(1) as f64);
-    let qlo = i32::from(qp_min.min(51));
+    let qlo = i32::from(vaq_floor.min(51));
     log_vars
         .into_iter()
         .map(|lv| {
@@ -18604,10 +18608,27 @@ impl BaselineH264Decoder {
         DecodedYuvFrame::from_8bit_420(w, h, out_y, out_u, out_v, H264FieldOrder::Unknown)
     }
 
+    fn crop_luma(&self, sps: &SpsData, y: &[u8]) -> (Vec<u8>, usize, usize) {
+        let coded_w = sps.mb_w * 16;
+        let coded_h = sps.frame_mb_h * 16;
+        if sps.crop_x == 0 && sps.crop_y == 0 && sps.width == coded_w && sps.height == coded_h {
+            return (y.to_vec(), sps.width, sps.height);
+        }
+        let w = sps.width;
+        let h = sps.height;
+        let mut out_y = Vec::with_capacity(w * h);
+        for r in 0..h {
+            let src = (sps.crop_y + r) * coded_w + sps.crop_x;
+            out_y.extend_from_slice(&y[src..src + w]);
+        }
+        (out_y, w, h)
+    }
+
     fn decode_nal_list_impl(
         &mut self,
         nals: &[&[u8]],
         materialize: bool,
+        luma_only: bool,
     ) -> Result<(Option<DecodedYuvFrame>, i32, bool), String> {
         let mut slice_nals = Vec::new();
         let mut sei_nals = Vec::new();
@@ -18848,7 +18869,17 @@ impl BaselineH264Decoder {
         } else {
             H264FieldOrder::Progressive
         };
-        let cropped = if materialize {
+        let cropped = if materialize && luma_only {
+            let (y, width, height) = self.crop_luma(&sps, &buf.y);
+            Some(DecodedYuvFrame::from_8bit_420(
+                width,
+                height,
+                y,
+                Vec::new(),
+                Vec::new(),
+                frame_field_order,
+            ))
+        } else if materialize {
             let mut cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
             cropped.field_order = frame_field_order;
             Some(cropped)
@@ -18871,7 +18902,7 @@ impl BaselineH264Decoder {
     }
 
     fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
-        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true)?;
+        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true, false)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame, poc, idr))
     }
@@ -18909,6 +18940,15 @@ impl BaselineH264Decoder {
     pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
         let nals = self.sample_nals(sample)?;
         self.decode_nal_list(&nals).map(|(f, _, _)| f)
+    }
+
+    /// Decode an AVCC sample and materialize only its cropped 8-bit luma plane,
+    /// avoiding chroma plane allocation and copy work for luma-only analysis.
+    pub fn decode_avcc_sample_luma(&mut self, sample: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+        let nals = self.sample_nals(sample)?;
+        let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true)?;
+        let frame = frame.ok_or("H.264 decode produced no picture")?;
+        Ok((frame.y, frame.width, frame.height))
     }
 
     /// Decode one AVCC sample and return `(frame, poc, is_idr)` so container
@@ -18994,7 +19034,7 @@ impl BaselineH264Decoder {
     /// moving megabytes per frame without changing decode work or errors.
     pub fn decode_avcc_sample_checked(&mut self, sample: &[u8]) -> Result<(), String> {
         let nals = self.sample_nals(sample)?;
-        self.decode_nal_list_impl(&nals, false).map(|_| ())
+        self.decode_nal_list_impl(&nals, false, false).map(|_| ())
     }
 
     /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.
@@ -19629,6 +19669,23 @@ mod tests {
         let clean_filler = rbsp_to_ebsp(0x0C, &[0xFF, 0xFF, 0x80]);
         let clean_sample = build_avcc_sample(&[clean_filler]);
         verify_avcc_sample_clean(&clean_sample).expect("strict 0xFF CBR filler is playback-safe");
+    }
+
+    #[test]
+    fn conversion_profiles_cqp_is_fixed_on_idr_motion_and_detail() {
+        let mut luma = vec![0; 32 * 16];
+        for row in luma.chunks_exact_mut(32) {
+            row[16..].fill(235);
+            row[17..].iter_mut().step_by(2).for_each(|v| *v = 16);
+        }
+        for qp in [0, 22, 51] {
+            let mut rc = RateController::with_mode(1500, None, 30, RateControlMode::Cqp { qp }, 0, 51);
+            for key in [true, false] {
+                assert_eq!(rc.select_qp(key), qp);
+                assert_eq!(rc.select_qp_for_picture(key, 200., 36.), qp);
+                assert_eq!(compute_frame_vaq_qps(&luma, 32, 16, 2, 1, qp, rc.qp_min, &rc), vec![qp; 2]);
+            }
+        }
     }
 
     /// Build one source picture of a pattern that moves across the frame.

@@ -111,6 +111,8 @@ mod media_pipeline {
     mod h264_deblock;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]
@@ -3720,8 +3722,12 @@ mod per_app_audio {
     }
 }
 
+#[cfg(windows)]
+#[path = "../src/game_capture.rs"]
+mod game_capture;
+
 mod engine_cli {
-    pub(crate) fn sync_memory_budget_settings() -> Result<(), String> {
+    pub fn sync_memory_budget_settings() -> Result<(), String> {
         Ok(())
     }
 
@@ -3735,6 +3741,11 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    pub(crate) fn load_streaming_outputs_secrets_snapshot(
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Ok(std::collections::BTreeMap::new())
     }
 
     #[cfg(windows)]

@@ -200,7 +200,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "preview_viewport" | "autopilot"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export") {
+            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
@@ -424,6 +424,118 @@ pub fn cli(a: &[String]) -> R<String> {
  "--convert"=>{
      let src=std::path::absolute(arg(2)?).msg()?;
      let dst=std::path::absolute(arg(3)?).msg()?;
+     const PROFILE_FLAGS: [&str; 27] = [
+         "--profile", "--overrides", "--markers", "--reference", "--start-frame", "--workers",
+         "--codec", "--container", "--rate-control", "--target-kbps", "--max-kbps",
+         "--buffer-size-kbps", "--multipass", "--quantizer", "--keyframe-interval",
+         "--cfr", "--drop-frame", "--sidecars", "--detect-scenes", "--scene-threshold",
+         "--audio-codec", "--audio-bit-depth", "--audio-bitrate-kbps", "--audio-sample-rate",
+         "--audio-offset-ms", "--drift-ppm", "--stems",
+     ];
+     if a[4..].iter().any(|v| PROFILE_FLAGS.contains(&v.as_str())) {
+         let mut request=serde_json::json!({"action":"apply","source":src,"output":dst});
+         let mut cli_overrides = serde_json::Map::new();
+         for pair in a[4..].chunks(2) {
+             let key=pair[0].strip_prefix("--").ok_or("Expected a profile option")?;
+             let value=pair.get(1).ok_or_else(||format!("Missing value for --{key}"))?;
+             let norm = key.replace('-', "_");
+             match norm.as_str() {
+                 "profile"|"reference"=>{
+                     if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
+                     request[norm]=serde_json::json!(value);
+                 }
+                 "start_frame"|"workers"=>{
+                     if request.get(&norm).is_some() {return Err(format!("Duplicate --{key}"));}
+                     let n = value.parse::<u64>().map_err(|_|format!("--{key}: expected whole number"))?;
+                     request[norm]=serde_json::json!(n);
+                 }
+                 "markers"=>{
+                     if request.get("markers").is_some() {return Err("Duplicate --markers".into());}
+                     crate::engine_cli::reject_duplicate_json_keys(value)?;
+                     request["markers"]=serde_json::from_str(value).map_err(|e|format!("--markers: {e}"))?;
+                 }
+                 "overrides"=>{
+                     if request.get("overrides").is_some() {return Err("Duplicate --overrides".into());}
+                     crate::engine_cli::reject_duplicate_json_keys(value)?;
+                     request["overrides"]=serde_json::from_str(value).map_err(|e|format!("--overrides: {e}"))?;
+                 }
+                 "codec"|"container"|"rate_control"|"multipass"|"audio_codec"=>{
+                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                     let v = if norm == "multipass" && value.eq_ignore_ascii_case("auto") {
+                         serde_json::Value::Null
+                     } else {
+                         serde_json::json!(value)
+                     };
+                     cli_overrides.insert(norm, v);
+                 }
+                 "target_kbps"|"max_kbps"|"buffer_size_kbps"|"quantizer"|"keyframe_interval"
+                 |"scene_threshold"|"audio_bit_depth"|"audio_bitrate_kbps"|"audio_sample_rate"=>{
+                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                     let n = value.parse::<u64>().map_err(|_|format!("--{key}: expected whole number"))?;
+                     cli_overrides.insert(norm, serde_json::json!(n));
+                 }
+                 "audio_offset_ms"|"drift_ppm"=>{
+                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                     let n = value.parse::<i64>().map_err(|_|format!("--{key}: expected integer"))?;
+                     cli_overrides.insert(norm, serde_json::json!(n));
+                 }
+                 "drop_frame"=>{
+                     if cli_overrides.contains_key(&norm) {return Err("Duplicate --drop-frame".into());}
+                     let v = match value.to_ascii_lowercase().as_str() {
+                         "auto"|"null" => serde_json::Value::Null,
+                         "true"|"1"|"yes" => serde_json::json!(true),
+                         "false"|"0"|"no" => serde_json::json!(false),
+                         _ => return Err("--drop-frame: expected auto, true, or false".into()),
+                     };
+                     cli_overrides.insert(norm, v);
+                 }
+                 "sidecars"|"detect_scenes"=>{
+                     if cli_overrides.contains_key(&norm) {return Err(format!("Duplicate --{key}"));}
+                     let b = match value.to_ascii_lowercase().as_str() {
+                         "true"|"1"|"yes" => true,
+                         "false"|"0"|"no" => false,
+                         _ => return Err(format!("--{key}: expected true or false")),
+                     };
+                     cli_overrides.insert(norm, serde_json::json!(b));
+                 }
+                 "cfr"=>{
+                     if cli_overrides.contains_key("cfr") {return Err("Duplicate --cfr".into());}
+                     let v = if value.eq_ignore_ascii_case("auto") || value.eq_ignore_ascii_case("null") {
+                         serde_json::Value::Null
+                     } else {
+                         let (n, d) = value.split_once('/').unwrap_or((value, "1"));
+                         let num = n.trim().parse::<u32>().map_err(|_|"--cfr: invalid numerator")?;
+                         let den = d.trim().parse::<u32>().map_err(|_|"--cfr: invalid denominator")?;
+                         serde_json::json!([num, den])
+                     };
+                     cli_overrides.insert("cfr".into(), v);
+                 }
+                 "stems"=>{
+                     if cli_overrides.contains_key("stems") {return Err("Duplicate --stems".into());}
+                     crate::engine_cli::reject_duplicate_json_keys(value)?;
+                     let parsed: serde_json::Value = serde_json::from_str(value).map_err(|e|format!("--stems: {e}"))?;
+                     cli_overrides.insert("stems".into(), parsed);
+                 }
+                 _=>return Err(format!("Unknown profile option --{key}")),
+             }
+         }
+         if !cli_overrides.is_empty() {
+             let map = request
+                 .as_object_mut()
+                 .unwrap()
+                 .entry("overrides")
+                 .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()))
+                 .as_object_mut()
+                 .ok_or("--overrides must be a JSON object")?;
+             for (k, v) in cli_overrides {
+                 if map.contains_key(&k) {
+                     return Err(format!("Duplicate profile override {k}"));
+                 }
+                 map.insert(k, v);
+             }
+         }
+         return crate::engine_cli::operation("conversion_profiles",&request.to_string()).map(|v|v.to_string());
+     }
      let mut req=crate::file_convert::ConvertRequest::new(src.clone(),dst.clone());
      req.lossless=a.iter().any(|s|s=="--lossless");
      req.detail=a.iter().any(|s|s=="--detail");

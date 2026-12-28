@@ -592,7 +592,7 @@ fn spawn_srt_binary_listener(
     (port, child)
 }
 
-const ACTIONS: [&str; 10] = [
+const ACTIONS: [&str; 11] = [
     "add",
     "remove",
     "list",
@@ -603,15 +603,18 @@ const ACTIONS: [&str; 10] = [
     "record_template",
     "vcam",
     "hotkey",
+    "failover",
 ];
 
-const ACTION_FIELDS: [&[&str]; 10] = [
+const ACTION_FIELDS: [&[&str]; 11] = [
     &[
         "id",
         "name",
         "url",
         "protocol",
         "stream_key",
+        "backup_url",
+        "backup_stream_key",
         "enabled",
         "bitrate_kbps",
         "width",
@@ -624,7 +627,15 @@ const ACTION_FIELDS: [&[&str]; 10] = [
     &["id", "name"],
     &[],
     &["id"],
-    &["targets", "frames", "source", "test_pattern"],
+    &[
+        "targets",
+        "frames",
+        "max_frames",
+        "yolo",
+        "source",
+        "test_pattern",
+        "media_source",
+    ],
     &[
         "direction",
         "rung",
@@ -655,6 +666,8 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "publish",
         "source",
         "test_pattern",
+        "media_source",
+        "yolo",
     ],
     &[
         "chord",
@@ -665,6 +678,7 @@ const ACTION_FIELDS: [&[&str]; 10] = [
         "focused",
         "pressed",
     ],
+    &["id", "command", "failback", "promote_after_failures", "hold_ms"],
 ];
 
 #[test]
@@ -1077,7 +1091,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     let status = cli_ok(&data, json!({"action": "status"}));
     assert_eq!(status["count"], json!(5));
     assert_eq!(status["ladder"]["rungs"], json!([1000, 2000, 4000, 8000]));
-    assert_eq!(status["ladder"]["rung"], json!(1));
+    // The dead destination's refusal marked the last fan-out congested, so
+    // the automatic adaptation already walked the ladder down to the bottom
+    // rung before any manual rate_step runs.
+    assert_eq!(status["ladder"]["rung"], json!(0));
     assert_eq!(status["reconnect"]["max_attempts"], json!(null));
     assert_eq!(status["reconnect"]["initial_delay_ms"], json!(1000));
     assert_eq!(status["reconnect"]["growth"], json!(2.0));
@@ -1087,10 +1104,10 @@ fn cli_drives_real_loopback_rtmp_srt_and_whip_fanout_and_redacts_secrets() {
     assert_eq!(one["target"]["frames_sent"], json!(3));
 
     let down = cli_ok(&data, json!({"action": "rate_step", "direction": "down"}));
-    assert_eq!(down["previous_rung"], json!(1));
+    assert_eq!(down["previous_rung"], json!(0));
     assert_eq!(down["rung"], json!(0));
     assert_eq!(down["bitrate_kbps"], json!(1000));
-    assert_eq!(down["decision"]["decision"], json!("stepped_down"));
+    assert_eq!(down["decision"]["decision"], json!("unchanged"));
 
     let up = cli_ok(&data, json!({"action": "rate_step", "direction": "up"}));
     assert_eq!(up["rung"], json!(1));
@@ -1368,10 +1385,7 @@ fn the_rtmps_transport_opens_a_tls_session_with_the_peer() {
         }),
     );
 
-    let err = cli_err(
-        &data,
-        json!({"action": "fanout", "targets": ["secure"], "frames": 1, "test_pattern": true}),
-    );
+    let err = cli_err(&data, json!({"action": "fanout", "targets": ["secure"], "frames": 1, "test_pattern": true}));
     assert!(
         err.contains("delivered 0 frames"),
         "a peer that is not a TLS server cannot take the picture: {err}"
@@ -1507,10 +1521,7 @@ fn the_served_surface_and_the_studio_client_drive_real_loopback_streams() {
     assert_eq!(vc1["published"], json!(true));
     assert_eq!(vc1["ring_depth"], json!(1));
     thread::sleep(Duration::from_millis(50));
-    let vc2 = server.call(
-        "streaming_outputs",
-        json!({"action": "vcam", "publish": true, "test_pattern": true}),
-    );
+    let vc2 = server.call("streaming_outputs", json!({"action": "vcam", "publish": true, "test_pattern": true}));
     assert_eq!(vc2["published"], json!(true));
     assert_eq!(vc2["ring_depth"], json!(2), "persistent vcam ring must retain frames across calls");
     assert_eq!(vc2["frames_published"], json!(2));

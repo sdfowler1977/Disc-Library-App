@@ -2019,6 +2019,60 @@ fn format_jpeg2000_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a bitmap sequence result into the lines the operations page shows.
+fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let depth = response["bit_depth"].as_u64().unwrap_or(24);
+    let row_order = response["row_order"].as_str().unwrap_or("bottom_up");
+    let alpha = response["alpha"].as_str().unwrap_or("source");
+    if response["action"].as_str() == Some("status") {
+        push_wrapped(
+            &mut lines,
+            format!("Bitmap sequence ready  ·  {depth} bit  ·  rows {row_order}  ·  alpha {alpha}"),
+        );
+        if let Some(prefix) = response["prefix"].as_str() {
+            let digits = response["digits"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Names {prefix}{:01$}.bmp  ·  first number {}  ·  {digits} digits",
+                    response["start_number"].as_u64().unwrap_or(0),
+                    digits as usize
+                ),
+            );
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{} written  ·  {width} × {height}  ·  {depth} bit  ·  rows {row_order}  ·  alpha {alpha}",
+            if frames == 1 { "" } else { "s" }
+        ),
+    );
+    if let Some(fps) = response["fps"].as_str() {
+        push_wrapped(&mut lines, format!("Frame rate {fps}"));
+    }
+    if let Some(first) = response["first_file"].as_str() {
+        let last = response["last_file"].as_str().unwrap_or(first);
+        if first == last {
+            push_wrapped(&mut lines, format!("File {first}"));
+        } else {
+            push_wrapped(&mut lines, format!("Files {first} to {last}"));
+        }
+    }
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Folder {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -3305,6 +3359,100 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The panel lines of one scene-cut scan: what was measured, every cut with
+/// the evidence behind it, the chapters, the black and freeze runs, and the
+/// files one export wrote.
+fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = response["source"].as_str().unwrap_or("");
+    if !source.is_empty() {
+        push_wrapped(&mut lines, format!("Analyzed: {source}"));
+    }
+    let rate = response["frame_rate"].as_array();
+    let numerator = rate.and_then(|rate| rate.first()).and_then(OperationValue::as_u64);
+    let denominator = rate.and_then(|rate| rate.get(1)).and_then(OperationValue::as_u64);
+    let summary = format!(
+        "{} frames  ·  {}x{}  ·  {}/{} fps",
+        response["frames"].as_u64().unwrap_or(0),
+        response["width"].as_u64().unwrap_or(0),
+        response["height"].as_u64().unwrap_or(0),
+        numerator.unwrap_or(0),
+        denominator.unwrap_or(0),
+    );
+    push_wrapped(&mut lines, summary);
+    if let Some(cuts) = response["cuts"].as_array() {
+        for cut in cuts {
+            let index = cut["index"].as_u64().unwrap_or(0);
+            let frame = cut["frame"].as_u64().unwrap_or(0);
+            let timecode = cut["timecode"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Cut {index}: frame {frame}  ·  {timecode}"),
+            );
+            let luma_delta = cut["luma_delta_hundredths"].as_i64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Cut {index} evidence: distance {}  ·  luma delta {:.2}  ·  changed blocks {}%",
+                    cut["histogram_distance"].as_u64().unwrap_or(0),
+                    luma_delta as f64 / 100.0,
+                    cut["block_change_percent"].as_f64().unwrap_or(0.0),
+                ),
+            );
+        }
+    }
+    for (key, label) in [
+        ("chapters", "Chapter"),
+        ("black_runs", "Black"),
+        ("freeze_runs", "Freeze"),
+    ] {
+        let Some(runs) = response[key].as_array() else {
+            continue;
+        };
+        for run in runs {
+            let index = run["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{label} {index}: frames {}-{}  ·  {} - {}",
+                    run["first_frame"].as_u64().unwrap_or(0),
+                    run["last_frame"].as_u64().unwrap_or(0),
+                    run["start_timecode"].as_str().unwrap_or(""),
+                    run["end_timecode"].as_str().unwrap_or(""),
+                ),
+            );
+        }
+    }
+    if let Some(segments) = response["segments"].as_array() {
+        for seg in segments {
+            let index = seg["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Segment {index}: {}  ·  frames {}-{}  ·  {} ({} bytes)",
+                    seg["file"].as_str().unwrap_or(""),
+                    seg["first_frame"].as_u64().unwrap_or(0),
+                    seg["last_frame"].as_u64().unwrap_or(0),
+                    seg["method"].as_str().unwrap_or(""),
+                    seg["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    } else if let Some(exports) = response["exports"].as_array() {
+        for file in exports {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Wrote {}  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
 fn spectral_selection_text(selection: &OperationValue) -> String {
     let start = selection["start_ms"].as_f64().unwrap_or(0.0);
     let end = selection["end_ms"].as_f64().unwrap_or(0.0);
@@ -4158,6 +4306,36 @@ fn format_webp_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_qoi_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames_written"].as_u64().unwrap_or(0);
+    let channels = response["channels"].as_u64().unwrap_or(0);
+    let colorspace = response["colorspace"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {channels} channels · {colorspace}"
+    ));
+    let alpha = response["alpha"].as_str().unwrap_or("keep");
+    lines.push(format!("Colour against alpha: {alpha}"));
+    if let Some(detected) = response["source_alpha"].as_str() {
+        lines.push(format!("Source association: {detected}"));
+    }
+    let numerator = response["fps"].as_u64().unwrap_or(0);
+    let denominator = response["fps_denominator"].as_u64().unwrap_or(1);
+    lines.push(format!("Rate {numerator}/{denominator}"));
+    if let Some(first) = response["first_file"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("First file: {first}"));
+    }
+    if let Some(last) = response["last_file"].as_str().filter(|s| !s.is_empty()) {
+        lines.push(format!("Last file: {last}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -4869,7 +5047,87 @@ fn streaming_target_line(target: &OperationValue) -> String {
     } else {
         "  ·  no stream key"
     };
-    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}")
+    let endpoint = match target["failover"]["active"].as_str() {
+        Some("backup") => "  ·  on backup endpoint",
+        _ => "",
+    };
+    let dropped = target["dropped_frames"].as_u64().unwrap_or(0);
+    let dropped = if dropped > 0 {
+        format!("  ·  {dropped} frames dropped")
+    } else {
+        String::new()
+    };
+    let rtt = target["rtt_ms"].as_u64().unwrap_or(0);
+    let rtt = if rtt > 0 {
+        format!("  ·  {rtt} ms round trip")
+    } else {
+        String::new()
+    };
+    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}{endpoint}{dropped}{rtt}")
+}
+
+/// The encoder-sharing plan as one or two lines.
+fn encoder_sharing_lines(plan: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let destinations = plan["destinations"].as_u64().unwrap_or(0);
+    let encoders = plan["encoders"].as_u64().unwrap_or(0);
+    let saved = plan["saved_encoders"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Encoder sharing: {encoders} encoder{} for {destinations} destination{} {}",
+            if encoders == 1 { "" } else { "s" },
+            if destinations == 1 { "" } else { "s" },
+            saved_note(saved),
+        ),
+    );
+    if let Some(opened) = plan["actual_encoders_opened"].as_u64() {
+        let actual_saved = plan["actual_saved_encoders"].as_u64().unwrap_or(0);
+        let calls = plan["actual_encode_calls"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "  Measured encoders: {opened} opened{}  ·  {calls} encode call{}",
+                saved_note(actual_saved),
+                if calls == 1 { "" } else { "s" },
+            ),
+        );
+    }
+    if let Some(groups) = plan["groups"].as_array() {
+        for group in groups {
+            let members = group["members"]
+                .as_array()
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter_map(|member| member.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| "?".to_string());
+            let signature = &group["signature"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  Shared picture {}x{} at {} fps {} {} kbps: {members}",
+                    signature["width"].as_u64().unwrap_or(0),
+                    signature["height"].as_u64().unwrap_or(0),
+                    signature["frame_rate"].as_u64().unwrap_or(0),
+                    signature["codec"].as_str().unwrap_or("?"),
+                    signature["bitrate_kbps"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
+fn saved_note(saved: u64) -> String {
+    if saved > 0 {
+        format!("  ·  {saved} encoder{} saved", if saved == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    }
 }
 
 fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
@@ -5049,6 +5307,11 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                         format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
                     ),
                 );
+                if let Some(reason) =
+                    target["failover"]["last_reason"].as_str().filter(|s| !s.is_empty())
+                {
+                    push_wrapped(&mut lines, format!("Failover reason: {reason}"));
+                }
                 return lines;
             }
             push_wrapped(
@@ -5127,6 +5390,62 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                     format_byte_count(fanout["wire_bytes_published"].as_u64().unwrap_or(0))
                 ),
             );
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
+            }
+        }
+        "failover" => {
+            let endpoint = response["endpoint_label"]
+                .as_str()
+                .or_else(|| response["endpoint"].as_str())
+                .unwrap_or("?");
+            let changed = response["changed"].as_bool().unwrap_or(false);
+            let mut head = format!(
+                "Failover {}: now on the {endpoint} endpoint",
+                response["id"].as_str().unwrap_or("?")
+            );
+            if let Some(event) = response["event"].as_str().filter(|s| !s.is_empty()) {
+                head.push_str(&format!("  ·  {event}"));
+            } else if changed {
+                head.push_str("  ·  the endpoint moved");
+            } else {
+                head.push_str("  ·  no move");
+            }
+            push_wrapped(&mut lines, head);
+            if let Some(reason) = response["last_reason"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Reason: {reason}"));
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Failovers: {}  ·  failbacks: {}  ·  primary refusals in a row: {}",
+                    response["failovers"].as_u64().unwrap_or(0),
+                    response["failbacks"].as_u64().unwrap_or(0),
+                    response["primary_failures"].as_u64().unwrap_or(0)
+                ),
+            );
+            let policy = &response["policy"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Policy: promote after {} refusal{}  ·  failback {}  ·  hold {} ms",
+                    policy["promote_after_failures"].as_u64().unwrap_or(0),
+                    if policy["promote_after_failures"].as_u64().unwrap_or(0) == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    policy["failback"].as_str().unwrap_or("?"),
+                    policy["hold_ms"].as_u64().unwrap_or(0)
+                ),
+            );
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
+            }
         }
         "fanout" => {
             push_wrapped(
@@ -5146,18 +5465,44 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                     format_byte_count(response["wire_bytes"].as_u64().unwrap_or(0))
                 ),
             );
+            if let Some(source) = response["video_source"].as_str().filter(|s| !s.is_empty()) {
+                let audio = response["audio_source"].as_str().unwrap_or("disabled");
+                push_wrapped(
+                    &mut lines,
+                    format!("Media source: video {source}  ·  audio {audio}"),
+                );
+            }
             for target in targets {
-                lines.push(format!(
-                    "  {}  ·  {}  ·  {} frames  ·  {}  ·  {} on the wire",
-                    target["name"].as_str().unwrap_or("?"),
-                    target["state_label"]
-                        .as_str()
-                        .or_else(|| target["state"].as_str())
-                        .unwrap_or("?"),
-                    target["frames_sent"].as_u64().unwrap_or(0),
-                    format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0)),
-                    format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
-                ));
+                let endpoint = match target["endpoint"].as_str() {
+                    Some("backup") => "  ·  on backup",
+                    Some(_) => "  ·  on primary",
+                    None => "",
+                };
+                let rtt = target["rtt_ms"].as_u64().unwrap_or(0);
+                let rtt = if rtt > 0 {
+                    format!("  ·  {rtt} ms round trip")
+                } else {
+                    String::new()
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "  {}  ·  {}  ·  {} frames  ·  {}  ·  {} on the wire{endpoint}{rtt}",
+                        target["name"].as_str().unwrap_or("?"),
+                        target["state_label"]
+                            .as_str()
+                            .or_else(|| target["state"].as_str())
+                            .unwrap_or("?"),
+                        target["frames_sent"].as_u64().unwrap_or(0),
+                        format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0)),
+                        format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
+                    ),
+                );
+            }
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
             }
             let refused = response["refused"]
                 .as_array()
@@ -6634,6 +6979,146 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_iso_archive_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("dump");
+    match action {
+        "dump" => {
+            let sectors = response["sector_count"].as_u64().unwrap_or(0);
+            let sector_size = response["sector_size"].as_u64().unwrap_or(2048);
+            let layout = response["layout"].as_str().unwrap_or("logical2048");
+            let readers = response["workers"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Disc image: {sectors} sector(s) of {sector_size} bytes  ·  Framing: {layout}  ·  Readers: {readers}"
+                ),
+            );
+            let filled = response["filled_sectors"].as_u64().unwrap_or(0);
+            if filled > 0 {
+                push_wrapped(&mut lines, format!("Filled sectors: {filled}"));
+            }
+            if let Some(outputs) = response["outputs"].as_object() {
+                for key in ["bin", "iso", "cue", "manifest"] {
+                    if let Some(path) = outputs.get(key).and_then(OperationValue::as_str) {
+                        push_wrapped(&mut lines, format!("{}: {path}", key.to_uppercase()));
+                    }
+                }
+            }
+            if let Some(sha) = response["image_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Image SHA-256: {sha}"));
+            }
+            if let Some(crc) = response["image_crc32"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Image CRC-32: {crc}"));
+            }
+        }
+        "manifest" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Sector manifest: {} group(s) over {} sector(s)  ·  Framing: {}",
+                    response["group_count"].as_u64().unwrap_or(0),
+                    response["sector_count"].as_u64().unwrap_or(0),
+                    response["layout"].as_str().unwrap_or("logical2048"),
+                ),
+            );
+            if let Some(path) = response["manifest"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Manifest: {path}"));
+            }
+            if let Some(sha) = response["image_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Image SHA-256: {sha}"));
+            }
+        }
+        "verify" => {
+            let label = if response["matched"].as_bool().unwrap_or(false) {
+                "verified"
+            } else {
+                "mismatched"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Disc verification: {label}  ·  Groups checked: {}  ·  Mismatched: {}",
+                    response["groups_checked"].as_u64().unwrap_or(0),
+                    response["mismatched_groups"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                ),
+            );
+            if let Some(path) = response["manifest"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Manifest: {path}"));
+            }
+            if let Some(sha) = response["expected_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Expected SHA-256: {sha}"));
+            }
+            if let Some(sha) = response["actual_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Actual SHA-256: {sha}"));
+            }
+        }
+        "browse" => {
+            let files = response["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Image browser ({}): {} file(s)  ·  {}",
+                    response["filesystem"].as_str().unwrap_or("iso9660"),
+                    response["file_count"].as_u64().unwrap_or(0),
+                    format_byte_count(response["total_bytes"].as_u64().unwrap_or(0)),
+                ),
+            );
+            for file in files.iter().take(24) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}",
+                        file["path"].as_str().unwrap_or(""),
+                        format_byte_count(file["size"].as_u64().unwrap_or(0))
+                    ),
+                );
+            }
+            if files.len() > 24 {
+                push_wrapped(
+                    &mut lines,
+                    format!("... and {} more file(s)", files.len() - 24),
+                );
+            }
+        }
+        "extract" => {
+            let files = response["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Extracted {} file(s) from {} to {}",
+                    response["file_count"].as_u64().unwrap_or(0),
+                    response["source"].as_str().unwrap_or("the image"),
+                    response["destination"].as_str().unwrap_or(""),
+                ),
+            );
+            for file in files.iter().take(24) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}",
+                        file["path"].as_str().unwrap_or(""),
+                        format_byte_count(file["bytes"].as_u64().unwrap_or(0))
+                    ),
+                );
+            }
+            if files.len() > 24 {
+                push_wrapped(
+                    &mut lines,
+                    format!("... and {} more file(s)", files.len() - 24),
+                );
+            }
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Disc archive ({other})"));
+        }
+    }
+    lines
+}
+
 fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response["mode"].as_str().unwrap_or("");
@@ -7209,6 +7694,15 @@ fn operation_result_lines(
                 return Some((lines, "Pictures"));
             }
         }
+        if kind == "qoi_sequence" {
+            let lines = format_qoi_sequence_lines(resp);
+        }
+        if kind == "bmp_sequence" {
+            let lines = format_bmp_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -7232,6 +7726,12 @@ fn operation_result_lines(
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "iso_archive" {
+            let lines = format_iso_archive_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -7464,6 +7964,29 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "conversion_profiles" {
+            let mut lines = vec![];
+            for goal in resp["goals"].as_array().into_iter().flatten() {
+                lines.push(format!("{} · {}", goal["id"].as_str()?, goal["label"].as_str()?));
+            }
+            for id in resp["saved"].as_array().into_iter().flatten() {
+                lines.push(format!("Saved · {}", id.as_str()?));
+            }
+            if let Some(profile) = resp.get("profile") {
+                lines.push(format!("{} · {} · {}",profile["codec"].as_str()?,
+                    profile["container"].as_str()?,profile["rate_control"].as_str()?));
+            }
+            if let Some(count) = resp.get("converted") {
+                lines.push(format!("{count} converted · {} failed",resp["failed"]));
+                for err in resp["errors"].as_array().into_iter().flatten() {
+                    push_wrapped(&mut lines,format!("{} · {}",err["source"].as_str()?,err["error"].as_str()?));
+                }
+            }
+            for key in ["media","xml","manifest"] {
+                if let Some(path) = resp[key].as_str() { push_wrapped(&mut lines,path.to_owned()); }
+            }
+            return Some((lines, "Conversion profiles"));
+        }
         if kind == "transport_rist" {
             let lines = format_transport_rist_lines(resp);
             if !lines.is_empty() {
@@ -7492,6 +8015,12 @@ fn operation_result_lines(
             let lines = format_scene_collections_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Results"));
+            }
+        }
+        if kind == "scene_cut" {
+            let lines = format_scene_cut_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Cut list"));
             }
         }
         if kind == "watch_folder_auto_convert" {
@@ -7880,6 +8409,8 @@ struct OperationPanel {
     receiver: Option<Receiver<Result<OperationValue, String>>>,
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
     progress: Option<crate::disc_mastering::MasteringProgress>,
+    archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
+    archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
@@ -7968,6 +8499,8 @@ impl Default for OperationPanel {
             receiver: None,
             progress_rx: None,
             progress: None,
+            archive_progress_rx: None,
+            archive_progress: None,
             movie: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
@@ -8043,6 +8576,15 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "game_capture" {
+            if self.action != "capture" {
+                fields.retain(|field| {
+                    !matches!(
+                        field.split(':').next().unwrap_or(""),
+                        "output" | "width" | "height"
+                    )
+                });
+            }
         } else if self.kind == "recording_recovery_prompt" {
             // The list action scans everything; the decision actions name one
             // recording.
@@ -8375,6 +8917,52 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 allowed.contains(&key)
             });
+        } else if self.kind == "conversion_profiles" {
+            const OVERRIDE_KEYS: [&str; 21] = [
+                "codec",
+                "container",
+                "rate_control",
+                "target_kbps",
+                "max_kbps",
+                "buffer_size_kbps",
+                "multipass",
+                "quantizer",
+                "keyframe_interval",
+                "cfr",
+                "drop_frame",
+                "sidecars",
+                "detect_scenes",
+                "scene_threshold",
+                "audio_codec",
+                "audio_bit_depth",
+                "audio_bitrate_kbps",
+                "audio_sample_rate",
+                "audio_offset_ms",
+                "drift_ppm",
+                "stems",
+            ];
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "save" => matches!(key, "profile" | "name") || OVERRIDE_KEYS.contains(&key),
+                    "validate" => key == "profile" || OVERRIDE_KEYS.contains(&key),
+                    "load" => key == "profile",
+                    "apply" => key != "name",
+                    "export" => matches!(
+                        key,
+                        "profile"
+                            | "source"
+                            | "output"
+                            | "start_frame"
+                            | "markers"
+                            | "drop_frame"
+                            | "sidecars"
+                            | "detect_scenes"
+                            | "scene_threshold"
+                    ),
+                    _ => false,
+                }
+            });
         } else if self.kind == "stream_health" {
             // Each stream health action reads its own fields, and the engine
             // refuses a field the action does not accept. The panel shows and
@@ -8691,6 +9279,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "scene_cut" {
+            if let Ok(allowed) = crate::scene_cut::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "library_export" {
             if let Ok(allowed) = crate::library_export::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -8699,8 +9295,93 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "iso_archive" {
+            // Every archive action carries its own field set, so the panel
+            // shows and sends exactly the fields the action honours.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "dump" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "output_dir"
+                            | "layout"
+                            | "sector_stride"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                            | "overwrite"
+                            | "write_bin"
+                            | "write_iso"
+                            | "write_cue"
+                            | "write_manifest"
+                    ),
+                    "manifest" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "manifest"
+                            | "layout"
+                            | "sector_stride"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                            | "overwrite"
+                    ),
+                    "verify" => matches!(
+                        key,
+                        "source"
+                            | "manifest"
+                            | "layout"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                    ),
+                    "browse" => matches!(key, "source" | "layout" | "include" | "exclude"),
+                    "extract" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "output_dir"
+                            | "destination"
+                            | "layout"
+                            | "paths"
+                            | "all"
+                            | "track"
+                            | "include"
+                            | "exclude"
+                            | "overwrite"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                    ),
+                    _ => false,
+                }
+            });
+        }
         if self.kind == "timecode_slate" {
             if let Ok(allowed) = crate::timecode_slate::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
+        if self.kind == "bmp_sequence" {
+            if let Ok(allowed) = crate::bmp_sequence::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
                     let key = spec.split(':').next().unwrap_or("");
                     allowed.contains(&key)
@@ -8813,6 +9494,7 @@ impl OperationPanel {
                 | "library_catalog"
                 | "preview_viewport"
                 | "per_app_audio"
+                | "game_capture"
                 | "output_projector"
                 | "audio_track_splitter"
                 | "spectral_audio_editor"
@@ -8833,16 +9515,19 @@ impl OperationPanel {
                 | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
+                | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
                 | "radio_podcast"
+                | "iso_archive"
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
                 | "watch_folder_auto_convert"
+                | "bmp_sequence"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -8940,7 +9625,39 @@ impl OperationPanel {
                         OperationValue::String(raw.to_owned())
                     }
                 }
-                "list" => continue,
+                "list" => {
+                    if self.kind == "bmp_sequence" && key == "sources" {
+                        // The reel map is typed as one reel and its file on
+                        // each line, so the panel can name the source every
+                        // reel of a timeline draws from.
+                        let mut map = serde_json::Map::new();
+                        for line in raw.lines() {
+                            let line = line.trim();
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let Some((reel, path)) = line.split_once('=') else {
+                                return Err(format!(
+                                    "sources needs a reel and its file on each line, got {line}"
+                                ));
+                            };
+                            let reel = reel.trim();
+                            let path = path.trim();
+                            if reel.is_empty() || path.is_empty() {
+                                return Err(format!(
+                                    "sources needs a reel and its file on each line, got {line}"
+                                ));
+                            }
+                            map.insert(reel.to_owned(), OperationValue::String(path.to_owned()));
+                        }
+                        if map.is_empty() {
+                            continue;
+                        }
+                        OperationValue::Object(map)
+                    } else {
+                        continue;
+                    }
+                }
                 _ => {
                     if self.kind == "vhs_restore" && key == "head_switch" {
                         crate::vhs_restore::HeadSwitch::parse(raw)?;
@@ -9248,9 +9965,25 @@ impl OperationPanel {
             crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
+            if self.kind == "conversion_profiles" {
+                let keep = match key.as_str() {
+                    "markers" => matches!(self.action, "apply" | "export"),
+                    "stems" => matches!(self.action, "validate" | "save" | "apply"),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "color_scopes"
                 && !crate::color_scopes::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
+            if self.kind == "scene_cut"
+                && !crate::scene_cut::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
             {
                 continue;
@@ -9279,7 +10012,7 @@ impl OperationPanel {
                 continue;
             }
             if !rows.is_empty() {
-                if self.kind == "timeline_edl" && key == "sources" {
+                if (self.kind == "timeline_edl" || self.kind == "qoi_sequence") && key == "sources" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
@@ -9322,6 +10055,109 @@ impl OperationPanel {
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(colours));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
+            }
+        }
+        if self.kind == "conversion_profiles" {
+            let mut overrides = serde_json::Map::new();
+            for key in ["codec", "container", "rate_control", "multipass", "audio_codec"] {
+                if let Some(val) = values.remove(key) {
+                    if let Some(s) = val.as_str() {
+                        if !s.eq_ignore_ascii_case("auto") && !s.is_empty() {
+                            overrides.insert(key.into(), OperationValue::String(s.to_owned()));
+                        }
+                    }
+                }
+            }
+            if let Some(val) = values.remove("audio_bit_depth") {
+                if let Some(s) = val.as_str() {
+                    if let Ok(bits) = s.parse::<u16>() {
+                        overrides.insert("audio_bit_depth".into(), OperationValue::from(bits));
+                    }
+                }
+            }
+            for key in ["drop_frame", "sidecars", "detect_scenes"] {
+                if let Some(val) = values.remove(key) {
+                    if let Some(s) = val.as_str() {
+                        match s {
+                            "true" => {
+                                overrides.insert(key.into(), OperationValue::Bool(true));
+                            }
+                            "false" => {
+                                overrides.insert(key.into(), OperationValue::Bool(false));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(val) = values.remove("cfr") {
+                if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let (n, d) = raw.split_once('/').unwrap_or((raw, "1"));
+                    let num = n.trim().parse::<u32>().map_err(|_| "Enter a valid CFR numerator")?;
+                    let den = d.trim().parse::<u32>().map_err(|_| "Enter a valid CFR denominator")?;
+                    overrides.insert("cfr".into(), serde_json::json!([num, den]));
+                }
+            }
+            for key in [
+                "target_kbps",
+                "max_kbps",
+                "buffer_size_kbps",
+                "quantizer",
+                "keyframe_interval",
+                "scene_threshold",
+                "audio_bitrate_kbps",
+                "audio_sample_rate",
+                "audio_offset_ms",
+                "drift_ppm",
+            ] {
+                if let Some(val) = values.remove(key) {
+                    overrides.insert(key.into(), val);
+                }
+            }
+            if let Some(OperationValue::Array(rows)) = values.remove("stems") {
+                let mut stems = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let name = row["name"].as_str().ok_or("Enter stem name")?.to_owned();
+                    let track = row["track"].as_u64().ok_or("Enter stem track")?;
+                    let channels: Vec<usize> = match row.get("channels").and_then(OperationValue::as_str) {
+                        Some(raw) if !raw.trim().is_empty() => raw
+                            .split(',')
+                            .map(|c| {
+                                c.trim()
+                                    .parse::<usize>()
+                                    .map_err(|_| "Enter comma-separated channel numbers".to_owned())
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                        _ => Vec::new(),
+                    };
+                    let offset_ms = row.get("offset_ms").and_then(OperationValue::as_i64).unwrap_or(0);
+                    stems.push(serde_json::json!({
+                        "name": name,
+                        "track": track,
+                        "channels": channels,
+                        "offset_ms": offset_ms
+                    }));
+                }
+                if !stems.is_empty() {
+                    overrides.insert("stems".into(), OperationValue::Array(stems));
+                }
+            }
+            if let Some(OperationValue::Array(rows)) = values.get_mut("markers") {
+                for row in rows.iter_mut() {
+                    if let Some(obj) = row.as_object_mut() {
+                        if obj.get("end_frame").and_then(OperationValue::as_u64) == Some(0) {
+                            obj.remove("end_frame");
+                        }
+                    }
+                }
+            }
+            if !overrides.is_empty()
+                && matches!(self.action, "validate" | "save" | "apply" | "export")
+            {
+                values.insert("overrides".into(), OperationValue::Object(overrides));
+            }
+            if self.action != "apply" {
+                values.remove("workers");
             }
         }
         if self.kind == "cd_rip" {
@@ -10268,6 +11104,7 @@ impl App {
                 || value == "autopilot"
                 || value == "library_catalog"
                 || value == "per_app_audio"
+                || value == "game_capture"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
                 || value == "cd_rip"
@@ -10295,6 +11132,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "iso_archive" {
+                "dump"
             } else if value == "spherical_video" {
                 "preview"
             } else if value == "clip_color_match" {
@@ -10305,12 +11144,22 @@ impl App {
                 "report"
             } else if value == "render_delay" {
                 "set"
+            } else if value == "bmp_sequence" {
+                "export"
             } else if value == "legacy_intake" {
                 "probe"
-            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
+            } else if matches!(
+                value,
+                "streaming_outputs"
+                    | "restore_presets"
+                    | "scene_collections"
+                    | "conversion_profiles"
+            ) {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "scene_cut" {
+                "analyze"
             } else if value == "midi_control" {
                 "devices"
             } else {
@@ -10379,6 +11228,34 @@ impl App {
             if value == "autopilot" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 self.operation.bool_defaults.insert("peer_access".into(), defaults["peer_access"] == true);
+            }
+            if value == "iso_archive" {
+                // The archive's own saved defaults carry the switches, so the
+                // panel shows what a run will do rather than a bare false.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                let saved = settings.get_text("iso_archive").unwrap_or_default();
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).unwrap_or(OperationValue::Null);
+                let origin = settings
+                    .get_with_origin("iso_archive")
+                    .map(|(_, origin)| origin)
+                    .unwrap_or(crate::settings_registry::Origin::BuiltInDefault);
+                for (key, default_on) in [
+                    ("write_bin", true),
+                    ("write_iso", false),
+                    ("write_cue", true),
+                    ("write_manifest", true),
+                    ("all", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
+                }
             }
             if matches!(
                 value,
@@ -10798,6 +11675,36 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 self.operation.bool_defaults.insert("mute_speakers".into(), mute);
             }
+            if value == "game_capture" {
+                // Clear shared output/height fields so values typed in another
+                // operation never leak into game_capture.
+                self.operation.output.clear();
+                self.operation.height.clear();
+                // The panel opens with the saved capture preferences, so what
+                // the operator sees is what the engine will use, and every
+                // setting stays runtime-configurable from here.
+                let settings = crate::engine_cli::runtime_settings()?;
+                let method = settings
+                    .get_text("capture.game_capture_method")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("method".into(), method);
+                let target = settings
+                    .get_text("capture.game_capture_target")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("target".into(), target);
+                let poll_ms = settings
+                    .get_int("capture.game_capture_poll_ms")
+                    .map_err(|e| e.to_string())?;
+                self.operation.fields.insert("poll_ms".into(), poll_ms.to_string());
+                for (field, key) in [
+                    ("cursor", "capture.game_capture_cursor"),
+                    ("fallback", "capture.game_capture_fallback"),
+                    ("follow", "capture.game_capture_follow"),
+                ] {
+                    let saved = settings.get_bool(key).map_err(|e| e.to_string())?;
+                    self.operation.bool_defaults.insert(field.into(), saved);
+                }
+            }
             if value == "dvd_nav" { self.operation.fields.insert("title".into(), "1".into()); }
             if value == "dvd_remote" {
                 self.operation.last_remote_key = None;
@@ -10906,6 +11813,8 @@ impl App {
             self.operation.progress_rx = None;
             self.operation.watch_folder_stop = None;
             self.operation.watch_folder_progress_rx = None;
+            self.operation.archive_progress = None;
+            self.operation.archive_progress_rx = None;
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
@@ -11308,6 +12217,8 @@ impl App {
             self.operation.progress_rx = None;
             self.operation.watch_folder_stop = None;
             self.operation.watch_folder_progress_rx = None;
+            self.operation.archive_progress = None;
+            self.operation.archive_progress_rx = None;
             self.operation.picture_frame = None;
             self.operation.picture_open = false;
             self.operation.menu_frame = None;
@@ -11369,6 +12280,15 @@ impl App {
                             let _ = prog_tx.send(snapshot);
                         },
                     );
+                    let _ = tx.send(result);
+                });
+            } else if name == "iso_archive" {
+                let (prog_tx, prog_rx) = mpsc::channel();
+                self.operation.archive_progress_rx = Some(prog_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::gui_iso_archive(&payload, &mut |p| {
+                        let _ = prog_tx.send(p);
+                    });
                     let _ = tx.send(result);
                 });
             } else if name == "preview_viewport" {
@@ -11855,6 +12775,11 @@ impl App {
                 self.operation.last_response = Some(snapshot);
             }
         }
+        if let Some(prx) = &self.operation.archive_progress_rx {
+            while let Ok(update) = prx.try_recv() {
+                self.operation.archive_progress = Some(update);
+            }
+        }
         if let Some(rx) = &self.operation.receiver {
             let result = match rx.try_recv() {
                 Ok(value) => Some(value),
@@ -11918,6 +12843,8 @@ impl App {
                             format_stream_health_lines(&v).join("\n")
                         } else if self.operation.kind == "jpeg2000" {
                             format_jpeg2000_lines(&v).join("\n")
+                        } else if self.operation.kind == "bmp_sequence" {
+                            format_bmp_sequence_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -12669,6 +13596,8 @@ impl App {
                 ("clip_color_match", "match") => "Match",
                 ("clip_color_match", "export_lut") => "Export LUT",
                 ("captions", "report") => "Report",
+                ("bmp_sequence", "export") => "Export frames",
+                ("bmp_sequence", "export_timeline") => "Export timeline",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
                 ("legacy_intake", "demux") => "Demux",
@@ -12771,6 +13700,11 @@ impl App {
                 ("disc_mastering", "list_burners") => "Burners",
                 ("disc_mastering", "burn_disc") => "Burn disc",
                 ("disc_mastering", "burn_audio_cd") => "Burn Audio CD",
+                ("iso_archive", "dump") => "Dump image",
+                ("iso_archive", "manifest") => "Write manifest",
+                ("iso_archive", "verify") => "Verify",
+                ("iso_archive", "browse") => "Browse",
+                ("iso_archive", "extract") => "Extract",
                 ("jpeg2000", "probe") => "Probe",
                 ("jpeg2000", "encode_image") => "Encode img",
                 ("jpeg2000", "decode_image") => "Decode img",
@@ -13176,6 +14110,16 @@ impl App {
                             "gentle" => "Gentle", "manual" => "Manual",
                             "prores" => "ProRes", "h264" => "H.264",
                             "mp4" => "MP4", "mov" => "MOV", other => other,
+                        }
+                    } else if self.operation.kind == "timecode_slate" && key == "codec" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "h264" => "H.264",
+                            "prores" => "ProRes 422 HQ",
+                            "prores_4444" => "ProRes 4444",
+                            "prores_4444_xq" => "ProRes 4444 XQ",
+                            "png" => "PNG",
+                            other => other,
                         }
                     } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
@@ -13932,7 +14876,49 @@ impl App {
                 } else {
                     0
                 };
-                let lines_y = result_y + 24 + status_offset + queue_offset + progress_offset;
+                let archive_progress_offset = if self.operation.kind == "iso_archive"
+                    && self.operation.archive_progress.is_some()
+                {
+                    if let Some(ref prog) = self.operation.archive_progress {
+                        let frac = prog.fraction();
+                        c.txt(
+                            x + 24,
+                            result_y + 20 + progress_offset,
+                            width - 48,
+                            &format!("{}  ·  {:.0}%", prog.detail, frac * 100.0),
+                            13,
+                            true,
+                            CYAN,
+                        );
+                        let bar_w = (width - 48).max(120);
+                        c.panel(
+                            x + 24,
+                            result_y + 40 + progress_offset,
+                            bar_w,
+                            10,
+                            4,
+                            FIELD,
+                            LINE,
+                        );
+                        let fill_w = ((bar_w as f64) * frac).round() as i32;
+                        if fill_w > 0 {
+                            c.panel(
+                                x + 24,
+                                result_y + 40 + progress_offset,
+                                fill_w.min(bar_w),
+                                10,
+                                4,
+                                CYAN,
+                                CYAN,
+                            );
+                        }
+                    }
+                    36
+                } else {
+                    0
+                };
+                let lines_y =
+                    result_y + 24 + status_offset + queue_offset + progress_offset + archive_progress_offset;
                 let rendered = operation_result_lines(
                     self.operation.kind,
                     self.operation.last_response.as_ref(),
@@ -21153,17 +22139,23 @@ mod operation_tests {
         assert!(add_lines.iter().all(|l| !l.contains(secret)));
         assert!(!app.operation.result.contains(secret));
 
-        // 4. Fan-out 2 frames over the real loopback WHIP socket.
+        // 4. Fan-out 2 frames over the real loopback WHIP socket with explicit
+        //    test_pattern toggle (no silent synthetic substitution).
         app.action("op:action:fanout").unwrap();
         app.draw(&mut canvas);
         app.action("op:field:frames").unwrap();
         app.input("2");
+        app.action("op:toggle:test_pattern").unwrap();
         execute(&mut app, &mut canvas);
         let fanout_lines = assert_clean_lines(&app, "fanout");
         assert!(
             fanout_lines[0].starts_with("Fan-out: 2 pictures  ·  2 delivered"),
             "fan-out lines {fanout_lines:?} from {}",
             app.operation.result
+        );
+        assert!(
+            fanout_lines.iter().any(|l| l.contains("video test_pattern")),
+            "fan-out lines must identify actual media source: {fanout_lines:?}"
         );
         let (whip_auth, whip_rtp_count, whip_deleted) = server_thread.join().unwrap();
         assert_eq!(whip_auth, format!("Bearer {secret}"));
@@ -21210,6 +22202,40 @@ mod operation_tests {
         );
         let err_lines = assert_clean_lines(&app, "invalid rtt_ms");
         assert_eq!(err_lines[0], "Error: rtt_ms must be a non-negative integer");
+
+        // 7. Regression for Finding #6: long fan-out target lines carrying
+        //    backup endpoint and round-trip time wrap cleanly inside the panel.
+        let long_fanout = serde_json::json!({
+            "action": "fanout",
+            "frames": 120,
+            "published": 120,
+            "bytes": 12_345_678,
+            "wire_bytes": 4_567_890,
+            "coverage_percent": 100.0,
+            "video_source": "media_file",
+            "audio_source": "media_file",
+            "frames_published": 120,
+            "targets": [{
+                "name": "primary-regional-broadcast-simulcast-destination-with-long-name",
+                "state": "live",
+                "state_label": "Live",
+                "frames_sent": 120,
+                "bytes_sent": 12_345_678,
+                "wire_bytes": 4_567_890,
+                "endpoint": "backup",
+                "rtt_ms": 187
+            }],
+            "refused": []
+        });
+        let wrapped_lines = format_streaming_outputs_lines(&long_fanout);
+        assert!(
+            wrapped_lines.iter().all(|l| l.chars().count() <= 108),
+            "long fan-out target line must wrap cleanly: {wrapped_lines:?}"
+        );
+        let joined = wrapped_lines.join(" ");
+        assert!(joined.contains("on backup"), "{wrapped_lines:?}");
+        assert!(joined.contains("187 ms round trip"), "{wrapped_lines:?}");
+        assert!(joined.contains("video media_file"), "{wrapped_lines:?}");
     }
 
     #[test]
@@ -22843,6 +23869,85 @@ mod operation_tests {
                 operation_result_lines("disc_mastering", Some(&sample_resp), "").unwrap();
             assert_eq!(tab, "Details");
             assert_labeled_no_braces(&lines, prefix);
+        }
+    }
+
+    #[test]
+    fn the_iso_archive_gui_dumps_a_disc_and_formats_its_result() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("iso-archive-gui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let archive_idx = operation_names()
+            .iter()
+            .position(|&name| name == "iso_archive")
+            .expect("iso_archive in operations");
+        app.action(&format!("op:page:{}", archive_idx / 4)).unwrap();
+        app.action("op:kind:iso_archive").unwrap();
+        assert_eq!(
+            app.operation.action, "dump",
+            "the archive dumps the disc by default"
+        );
+
+        // The panel offers the fields the dump action honours and none of the
+        // fields that belong to another action.
+        let fields = app.operation.visible_fields();
+        assert!(
+            fields.iter().any(|field| field.starts_with("source:")),
+            "{fields:?}"
+        );
+        assert!(
+            fields.iter().any(|field| field.starts_with("output_dir:")),
+            "{fields:?}"
+        );
+        assert!(
+            !fields.iter().any(|field| field.starts_with("destination:")),
+            "the dump action does not ask for an extraction destination: {fields:?}"
+        );
+
+        // A plain image of two sectors is dumped through the panel.
+        let source = data.path.join("disc.img");
+        let mut bytes = Vec::new();
+        for sector in 0..2u32 {
+            let mut block = vec![0u8; 2048];
+            block[..5].copy_from_slice(format!("S{sector:04}").as_bytes());
+            bytes.extend_from_slice(&block);
+        }
+        fs::write(&source, &bytes).unwrap();
+        let out = data.path.join("archive");
+        fs::create_dir_all(&out).unwrap();
+        for (key, value) in [
+            ("source", source.display().to_string()),
+            ("output_dir", out.display().to_string()),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(&value);
+        }
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            fs::read(out.join("disc.bin")).unwrap(),
+            bytes,
+            "the panel dumped the image byte for byte"
+        );
+
+        let (lines, tab) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the archive returns formatted lines");
+        assert_eq!(tab, "Details");
+        assert!(
+            lines.iter().any(|line| line.starts_with("Disc image:")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.starts_with("BIN:")), "{lines:?}");
+        for line in &lines {
+            assert!(
+                !line.contains('{') && !line.contains('}'),
+                "the archive lines hold no raw JSON braces: {line:?}"
+            );
         }
     }
 
@@ -25411,5 +26516,388 @@ mod operation_tests {
 
         app.action("op:spectral-close").unwrap();
         assert!(!app.operation.spectral_open);
+    }
+
+    #[test]
+    fn qoi_sequence_gui_writes_a_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("qoi-sequence-export-gui");
+        let source = data.path.join("qoi-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for frame in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16.wrapping_add((frame * 512) as u16),
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:qoi_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the QOI sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the QOI sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:channels:rgba"),
+            "the QOI sequence panel exposes the channel layout choice"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:colorspace:srgb"),
+            "the QOI sequence panel exposes the colour space choice"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:frame_count"),
+            "the QOI sequence panel exposes the frame count field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:frame_rate"),
+            "the QOI sequence panel exposes the frame rate field"
+        );
+
+        let output = data.path.join("gui-frames");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:channels:rgba").unwrap();
+        app.action("op:choice:colorspace:srgb").unwrap();
+        execute(&mut app, &mut canvas);
+
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the QOI sequence response");
+        assert_eq!(response["frames_written"], 3);
+        assert_eq!(response["width"], 8);
+        assert_eq!(response["height"], 4);
+        assert_eq!(response["channels"], 4);
+        assert_eq!(response["colorspace"], "srgb");
+        assert_eq!(response["first_file"], "frame0001.qoi");
+
+        let written: Vec<String> = fs::read_dir(&output)
+            .expect("the GUI export folder is read")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(written.len(), 3, "the GUI export wrote every frame");
+        for name in &written {
+            let bytes = fs::read(output.join(name)).expect("the written file is read");
+            let decoded = disc_library::preview_stills::decode_qoi_bytes(&bytes, 1 << 20)
+                .expect("the GUI export decodes with the product's decoder");
+            assert_eq!(decoded.width, 8);
+            assert_eq!(decoded.height, 4);
+        }
+
+        let (lines, label) = operation_result_lines("qoi_sequence", Some(response), "")
+            .expect("the QOI sequence details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(lines[0].contains("3 pictures"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("4 channels")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("First file: frame0001.qoi")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn bmp_sequence_gui_scopes_the_fields_of_the_action_and_writes_the_bitmaps() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("bmp-sequence-gui");
+        let source = data.path.join("bmp-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for frame in 0..3u16 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16 + frame * 256,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        // A saved depth that the panel does not choose must not overrule the
+        // depth the panel does choose.
+        fs::write(
+            data.path.join("studio.json"),
+            r#"{"overrides":{"bmp_sequence.bit_depth":24}}"#,
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:bmp_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the bitmap sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the bitmap sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:row_order:bottom_up"),
+            "the bitmap sequence panel exposes the row order"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the export action does not offer the field of the timeline export"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the export action does not offer the reel list of the timeline export"
+        );
+
+        // The timeline export offers the timeline and the reels it draws from.
+        app.action("op:action:export_timeline").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the timeline export offers the timeline field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "the timeline export offers the reel list"
+        );
+
+        // The status action asks for no path at all.
+        app.action("op:action:status").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the status action offers no source"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:field:timeline"),
+            "the status action offers no timeline"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:bit_depth"),
+            "the status action still offers the shape of the sequence"
+        );
+
+        // Back to the export, and run it on the mezzanine master.
+        app.action("op:action:export").unwrap();
+        let output = data.path.join("gui-bitmap-sequence");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:bit_depth").unwrap();
+        app.input("32");
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(response["action"], "export");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 8);
+        assert_eq!(response["height"], 4);
+        assert_eq!(response["bit_depth"], 32);
+        assert_eq!(response["row_order"], "bottom_up");
+        assert!(
+            output.join("frame0001.bmp").is_file(),
+            "the GUI bitmap sequence export must write the bitmaps"
+        );
+
+        let (lines, label) = operation_result_lines("bmp_sequence", Some(response), "")
+            .expect("the bitmap sequence details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("3 frames written"), "{lines:?}");
+        assert!(lines[0].contains("32 bit"), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn game_capture_form_serializes_selected_action_and_capture_fields() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("game-capture-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:game_capture").unwrap();
+        app.draw(&mut canvas);
+
+        assert_eq!(app.operation.action, "status");
+        let status_payload = app.operation.payload().unwrap();
+        let status_json: OperationValue = serde_json::from_str(&status_payload).unwrap();
+        assert_eq!(
+            status_json.get("action").and_then(OperationValue::as_str),
+            Some("status"),
+            "game_capture status action must be serialized: {status_payload}"
+        );
+        crate::engine_cli::operation_input("game_capture", &status_payload, true)
+            .expect("status payload must pass CLI validation");
+
+        app.action("op:action:list_targets").unwrap();
+        app.draw(&mut canvas);
+        let list_payload = app.operation.payload().unwrap();
+        let list_json: OperationValue = serde_json::from_str(&list_payload).unwrap();
+        assert_eq!(
+            list_json.get("action").and_then(OperationValue::as_str),
+            Some("list_targets"),
+            "game_capture list_targets action must be serialized: {list_payload}"
+        );
+        crate::engine_cli::operation_input("game_capture", &list_payload, true)
+            .expect("list_targets payload must pass CLI validation");
+
+        app.action("op:action:capture").unwrap();
+        app.draw(&mut canvas);
+        // Navigate to the fields page carrying output/width/height if paginated.
+        let mut saw_output = app.hits.iter().any(|h| h.action == "op:field:output");
+        if !saw_output {
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            saw_output = app.hits.iter().any(|h| h.action == "op:field:output");
+        }
+        assert!(saw_output, "capture action must expose the output field");
+
+        let out_path = data.path.join("ui-game-capture.png");
+        let out_str = out_path.to_string_lossy().into_owned();
+        app.action("op:field:output").unwrap();
+        app.input(&out_str);
+        app.action("op:field:width").unwrap();
+        app.input("320");
+        app.action("op:field:height").unwrap();
+        app.input("240");
+        app.draw(&mut canvas);
+
+        let capture_payload = app.operation.payload().unwrap();
+        let capture_json: OperationValue = serde_json::from_str(&capture_payload).unwrap();
+        assert_eq!(
+            capture_json.get("action").and_then(OperationValue::as_str),
+            Some("capture"),
+            "game_capture capture action must be serialized: {capture_payload}"
+        );
+        assert_eq!(
+            capture_json.get("output").and_then(OperationValue::as_str),
+            Some(out_str.as_str()),
+            "capture payload must carry output path: {capture_payload}"
+        );
+        assert_eq!(capture_json.get("width").and_then(OperationValue::as_u64), Some(320));
+        assert_eq!(capture_json.get("height").and_then(OperationValue::as_u64), Some(240));
+
+        let validated = crate::engine_cli::operation_input("game_capture", &capture_payload, true)
+            .expect("capture payload with output, width, and height must pass CLI validation");
+        assert_eq!(validated["action"], "capture");
+        assert_eq!(validated["output"], out_str);
+        assert_eq!(validated["width"], 320);
+        assert_eq!(validated["height"], 240);
+
+        // Execute through the real Operations UI run path.
+        execute(&mut app, &mut canvas);
+        assert!(
+            !app.operation.result.contains("Unknown game_capture field"),
+            "UI execution must never fail with unknown field error: {}",
+            app.operation.result
+        );
+        if let Some(resp) = app.operation.last_response.as_ref() {
+            if resp.get("output").is_some() {
+                assert_eq!(resp["output"], out_str);
+                assert_eq!(resp["width"], 320);
+                assert_eq!(resp["height"], 240);
+                assert!(out_path.exists(), "captured PNG must exist on disk");
+            }
+        }
+
+        // Switching back from capture to status/list_targets must drop capture-only
+        // fields so previously typed output/width/height do not fail validation.
+        for non_capture in ["status", "list_targets"] {
+            app.action(&format!("op:action:{non_capture}")).unwrap();
+            app.draw(&mut canvas);
+            let payload = app.operation.payload().unwrap();
+            let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
+            assert_eq!(parsed.get("action").and_then(OperationValue::as_str), Some(non_capture));
+            assert!(parsed.get("output").is_none(), "{non_capture} must omit output: {payload}");
+            assert!(parsed.get("width").is_none(), "{non_capture} must omit width: {payload}");
+            assert!(parsed.get("height").is_none(), "{non_capture} must omit height: {payload}");
+            crate::engine_cli::operation_input("game_capture", &payload, true)
+                .expect("switching back from capture must remain valid");
+        }
     }
 }
