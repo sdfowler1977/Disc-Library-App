@@ -521,6 +521,61 @@ impl DecodedProResFrame {
     }
 }
 
+/// Precomputed orthonormal 8x8 DCT-II cosine matrix (`c[k][n]`).
+pub(super) fn dct_cos_table() -> [[f64; 8]; 8] {
+    build_dct_cos_table()
+}
+
+/// Forward 8x8 DCT scaled by 8 (orthonormal 2D DCT * 8).
+pub(super) fn fdct8x8(block: &[i16; 64], cos: &[[f64; 8]; 8]) -> [i32; 64] {
+    let mut tmp = [0.0f64; 64];
+    for r in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0;
+            for c in 0..8 {
+                sum += f64::from(block[r * 8 + c]) * cos[u][c];
+            }
+            tmp[r * 8 + u] = sum;
+        }
+    }
+    let mut out = [0i32; 64];
+    for v in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0;
+            for r in 0..8 {
+                sum += tmp[r * 8 + u] * cos[v][r];
+            }
+            out[v * 8 + u] = (sum * 8.0).round() as i32;
+        }
+    }
+    out
+}
+
+/// Inverse 8x8 DCT from the 8x-scaled coefficient domain back to centered samples.
+pub(super) fn idct8x8(coeffs: &[i32; 64], cos: &[[f64; 8]; 8]) -> [i16; 64] {
+    let mut tmp = [0.0f64; 64];
+    for r in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0;
+            for v in 0..8 {
+                sum += f64::from(coeffs[v * 8 + u]) * cos[v][r];
+            }
+            tmp[r * 8 + u] = sum;
+        }
+    }
+    let mut out = [0i16; 64];
+    for r in 0..8 {
+        for c in 0..8 {
+            let mut sum = 0.0;
+            for u in 0..8 {
+                sum += tmp[r * 8 + u] * cos[u][c];
+            }
+            out[r * 8 + c] = (sum / 8.0).round().clamp(-512.0, 511.0) as i16;
+        }
+    }
+    out
+}
+
 /// SMPTE RDD 36 4:2:2 intraframe mezzanine encoder.
 #[derive(Clone, Debug)]
 pub struct ProResEncoder {
@@ -840,6 +895,13 @@ impl ProResEncoder {
         let frame = self.encode_yuv420p_checked(y, u, v).unwrap_or_default();
         self.last_frame_bytes = Some(frame.clone());
         frame
+    }
+
+    /// Encode one 10-bit 4:2:2 frame and retain it for duplicate-frame holds.
+    pub fn encode_and_retain_422(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) -> R<Vec<u8>> {
+        let frame = self.encode_yuv422p10(y, cb, cr)?;
+        self.last_frame_bytes = Some(frame.clone());
+        Ok(frame)
     }
 
     /// Encode one 8-bit planar YUV420p frame by upsampling cleanly to 10-bit
@@ -2941,4 +3003,91 @@ mod tests {
             }
         }
     }
+}
+
+/// Convert a decoded SMPTE RDD 36 frame into interleaved 16-bit RGBA samples
+/// (`w * h * 4`), copying a coded lossless alpha plane when the frame carries one.
+pub fn decoded_to_rgba16(decoded: &DecodedProResFrame) -> R<Vec<u16>> {
+    let w = decoded.width;
+    let h = decoded.height;
+    if w == 0 || h == 0 {
+        return Err("Decoded ProRes frame has zero dimensions".into());
+    }
+    let cw = if decoded.chroma_format == 3 { w } else { w / 2 };
+    if decoded.y10.len() < w * h
+        || decoded.cb10.len() < cw * h
+        || decoded.cr10.len() < cw * h
+    {
+        return Err("Decoded ProRes frame planes are truncated".into());
+    }
+    let (kr, kb) = match decoded.color.matrix {
+        9 => (0.2627f64, 0.0593f64),
+        5 | 6 => (0.2990f64, 0.1140f64),
+        _ => (0.2126f64, 0.0722f64),
+    };
+    let kg = 1.0 - kr - kb;
+    let r_v = 2.0 * (1.0 - kr);
+    let b_u = 2.0 * (1.0 - kb);
+    let g_u = -2.0 * kb * (1.0 - kb) / kg;
+    let g_v = -2.0 * kr * (1.0 - kr) / kg;
+    let alpha16 = decoded.alpha16.as_deref();
+    if let Some(a) = alpha16 {
+        if a.len() < w * h {
+            return Err("Decoded ProRes alpha plane is truncated".into());
+        }
+    }
+    let mut out = vec![0u16; w * h * 4];
+    for row in 0..h {
+        for col in 0..w {
+            let y_val = (f64::from(decoded.y10[row * w + col]) - 64.0) / 876.0;
+            let cx = if decoded.chroma_format == 3 { col } else { col / 2 };
+            let u_val = (f64::from(decoded.cb10[row * cw + cx]) - 512.0) / 896.0;
+            let v_val = (f64::from(decoded.cr10[row * cw + cx]) - 512.0) / 896.0;
+            let r = (y_val + r_v * v_val).clamp(0.0, 1.0);
+            let g = (y_val + g_u * u_val + g_v * v_val).clamp(0.0, 1.0);
+            let b = (y_val + b_u * u_val).clamp(0.0, 1.0);
+            let i = row * w + col;
+            out[i * 4] = (r * 65_535.0).round() as u16;
+            out[i * 4 + 1] = (g * 65_535.0).round() as u16;
+            out[i * 4 + 2] = (b * 65_535.0).round() as u16;
+            out[i * 4 + 3] = alpha16.map_or(65_535, |a| a[i]);
+        }
+    }
+    Ok(out)
+}
+
+/// picture header.
+pub fn first_slice_header_size(frame: &[u8]) -> Option<usize> {
+    if frame.len() < 16 || &frame[4..8] != b"icpf" {
+        return None;
+    }
+    let declared_size = u32::from_be_bytes(frame[0..4].try_into().ok()?) as usize;
+    if declared_size < 28 || declared_size > frame.len() {
+        return None;
+    }
+    let hdr = &frame[8..declared_size];
+    let hdr_size = u16::from_be_bytes([hdr[0], hdr[1]]) as usize;
+    if hdr_size < 20 || hdr_size > hdr.len() {
+        return None;
+    }
+    let pic = &hdr[hdr_size..];
+    if pic.len() < 8 {
+        return None;
+    }
+    let pic_hdr_size = usize::from(pic[0] >> 3);
+    let pic_size = u32::from_be_bytes(pic[1..5].try_into().ok()?) as usize;
+    let slice_count = u16::from_be_bytes([pic[5], pic[6]]) as usize;
+    if pic_hdr_size < 8 || pic_size > pic.len() || slice_count == 0 {
+        return None;
+    }
+    let table_end = pic_hdr_size + slice_count * 2;
+    if table_end + 2 > pic.len() {
+        return None;
+    }
+    let first_slice_len =
+        u16::from_be_bytes([pic[pic_hdr_size], pic[pic_hdr_size + 1]]) as usize;
+    if first_slice_len < 2 || table_end + first_slice_len > pic.len() {
+        return None;
+    }
+    Some(usize::from(pic[table_end] >> 3))
 }

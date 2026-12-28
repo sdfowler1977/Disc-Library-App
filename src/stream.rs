@@ -85,7 +85,9 @@ impl LiveLink {
     pub fn send(&mut self, packet: &LivePacket) -> Result<usize, String> {
         // Pump acknowledgements and loss requests even on a one-way output
         // without blocking or starving behind heavy retransmission flushes.
-        self.socket.pump()?;
+        // Surface ICMP peer-unreachable resets before sending the next packet
+        // so established live streams fail over immediately when the peer closes.
+        self.socket.pump_live()?;
         let mut bytes = Vec::with_capacity(9 + packet.payload.len());
         bytes.push(packet.kind);
         bytes.extend_from_slice(&packet.pts_ms.to_be_bytes());
@@ -100,7 +102,7 @@ impl LiveLink {
         );
         self.socket.wait_for_send_room(needed, wait)?;
         let sent = self.socket.send_message(&bytes)?;
-        self.socket.pump()?;
+        self.socket.pump_live()?;
         Ok(sent)
     }
 
@@ -132,6 +134,20 @@ impl LiveLink {
     pub fn peer_is_idle(&self) -> bool {
         self.socket.peer_is_idle()
     }
+
+    /// Drain immediately available control/data datagrams without blocking,
+    /// updating peer activity timestamps and surfacing ICMP peer-unreachable
+    /// resets promptly.
+    pub fn pump_live(&mut self) -> Result<(), String> {
+        self.socket.pump_live()
+    }
+
+    /// The round-trip time the last acknowledgement on this link measured,
+    /// in milliseconds. `None` until an acknowledgement has arrived.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.socket.network_rtt_ms()
+    }
+
     pub fn wire_telemetry(&self) -> (Option<f64>, Option<f64>, Option<f64>, f64) {
         self.socket.wire_telemetry()
     }

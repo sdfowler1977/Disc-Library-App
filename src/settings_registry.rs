@@ -3182,7 +3182,14 @@ pub const TIMECODE_SLATE_BACKGROUNDS: [&str; 3] = ["black", "white", "grey"];
 pub const TIMECODE_SLATE_OUTPUT_DEPTHS: [&str; 5] = ["source", "8", "10", "12", "16"];
 
 /// The output video codecs the timecode burn-in supports.
-pub const TIMECODE_SLATE_CODECS: [&str; 4] = ["auto", "h264", "prores", "png"];
+pub const TIMECODE_SLATE_CODECS: [&str; 6] = [
+    "auto",
+    "h264",
+    "prores",
+    "prores_4444",
+    "prores_4444_xq",
+    "png",
+];
 
 /// The H.264 video rate-control modes the timecode burn-in supports.
 pub const TIMECODE_SLATE_RATE_CONTROLS: [&str; 5] = ["auto", "crf", "cqp", "vbr", "cbr"];
@@ -4900,6 +4907,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "qoi_sequence",
+        "QOI image sequence export (source, output, text, fps, denominator, sources, name, number_start, number_width, channels, colorspace, alpha, source_alpha, frame_start, frame_count, frame_rate)",
+        r#"{"channels":"rgb","colorspace":"srgb","alpha":"keep","source_alpha":"auto","frame_rate":"source","name":"frame","number_start":1,"number_width":4,"frame_start":0,"frame_count":0,"fps":0,"denominator":1}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -5147,7 +5159,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "streaming_outputs",
-        "Manage live streaming destinations, fan-out, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
+        "Manage live streaming destinations, multi-destination fan-out with backup failover, bitrate ladders, reconnect backoff, recording templates, the virtual camera and stream hotkeys",
         "{}",
     ),
     (
@@ -5176,6 +5188,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
+        "conversion_profiles",
+        "Batch conversion profiles and NLE XML (list, load, save, validate, apply, export; profile, name, overrides, markers, source, output, reference). CFR, VBR 1/2-pass, CQP/CRF/CBR, intra-frame mezzanine codecs, lossless FFV1 and routed stems",
+        "{}",
+    ),
+    (
         "radio_recorder",
         "Internet radio station recording, multi-station capture, ICY track splitting, wishlist matching, history, and scheduled radio recordings (status, stations_list, station_add, station_remove, record_station, record_multi, wishlist_list, wishlist_add, wishlist_remove, schedule_list, schedule_add, schedule_remove, schedule_run_due, history)",
         "{}",
@@ -5189,6 +5206,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "color_scopes",
         "Colour grading, cube look up tables and picture scopes across MP4/MOV/MKV video and PNG/JPEG/BMP/PPM pictures (measure, grade or export_lut; source, output, report, frame, timestamp_ms, timestamp_seconds, alpha, output_depth, lut, lut_edge, lut_intensity, workers, scopes, vectorscope_cells, histogram_bins, the shadow, midtone and highlight wheels, pivot, curve_points, keys)",
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
+    ),
+    (
+        "iso_archive",
+        "Bit-exact optical disc archive and verification (dump, manifest, verify, browse, extract; source, output, output_dir, destination, manifest, layout, sector_stride, retry_count, retry_backoff_ms, fill_policy, fill_pattern, workers, chunk_sectors, overwrite, write_bin, write_iso, write_cue, write_manifest, paths, all, track, include, exclude)",
+        r#"{"sector_stride":1,"retry_count":3,"retry_backoff_ms":0,"fill_policy":"fail","workers":0,"chunk_sectors":32,"overwrite":"refuse","write_bin":true,"write_iso":false,"write_cue":true,"write_manifest":true}"#,
     ),
     (
         "spherical_video",
@@ -5306,6 +5328,94 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    // The archive: how a disc is read, what a sector that stays unreadable
+    // receives, and where the outputs of a run are written.
+    for (key, label, value, unit, rule) in [
+        (
+            "iso_archive.sector_stride",
+            "Sectors in one manifest group",
+            1,
+            Unit::Count,
+            Rule::PositiveU32,
+        ),
+        (
+            "iso_archive.retry_count",
+            "Read attempts before a sector is filled",
+            3,
+            Unit::Count,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.retry_backoff_ms",
+            "Wait between read attempts in milliseconds",
+            0,
+            Unit::Milliseconds,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.fill_pattern",
+            "Byte the pattern fill policy writes",
+            0,
+            Unit::Count,
+            Rule::BoundedInt { min: 0, max: 255 },
+        ),
+        (
+            "iso_archive.workers",
+            "Reader workers (zero for every core)",
+            0,
+            Unit::Count,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.chunk_sectors",
+            "Sectors in one read chunk",
+            32,
+            Unit::Count,
+            Rule::PositiveU32,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        (
+            "iso_archive.layout",
+            "Disc image framing",
+            "auto",
+            Rule::Choice(&["auto", "logical2048", "raw2352", "mode2_2336"]),
+        ),
+        (
+            "iso_archive.fill_policy",
+            "What an unreadable sector receives",
+            "fail",
+            Rule::Choice(&["fail", "zero", "repeat", "pattern"]),
+        ),
+        (
+            "iso_archive.overwrite",
+            "What an output that already exists receives",
+            "refuse",
+            Rule::Choice(&["refuse", "replace", "unique"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(value.to_owned()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     entries.push(descriptor(
         "time_remap.speed", "Output duration ratio", ValueType::Float, Unit::Ratio,
         SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
@@ -5630,6 +5740,51 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "webp_sequence.digits", "Digits the written WebP file names carry", ValueType::Int, Unit::None,
         SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
     ));
+    entries.push(descriptor(
+        "qoi_sequence.channels", "QOI sequence channel layout", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb".into()),
+        Rule::Choice(&["rgb", "rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.colorspace", "QOI sequence colour space", ValueType::Text, Unit::Choice,
+        SettingValue::Text("srgb".into()),
+        Rule::Choice(&["srgb", "linear"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.alpha", "QOI sequence colour against the alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.source_alpha", "How the QOI sequence source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.frame_rate", "QOI sequence frame rate", ValueType::Text, Unit::None,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.name", "QOI sequence file name", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    for (key, label, value) in [
+        ("qoi_sequence.number_start", "Number of the first QOI sequence file", 1),
+        ("qoi_sequence.number_width", "Digits the QOI sequence file numbers carry", 4),
+        ("qoi_sequence.frame_start", "First source frame the QOI sequence writes", 0),
+        ("qoi_sequence.frame_count", "Source frames the QOI sequence writes, zero for every frame", 0),
+        ("qoi_sequence.fps", "Rate the QOI sequence timeline is measured on, zero for the source's own rate", 0),
+        ("qoi_sequence.denominator", "Denominator of the QOI sequence timeline rate", 1),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::None,
+            SettingValue::Int(value), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
         ("time_remap.window_radius", "Motion window radius (automatic by default)"),
@@ -7595,6 +7750,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "prores_422_hq",
                 "prores_hq",
                 "prores_4444",
+                "prores_4444_xq",
                 "dnxhr_lb",
                 "dnxhr_sq",
                 "dnxhr_hq",
@@ -8039,6 +8195,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "auto",
             &["auto", "rfc7587_stereo", "multiopus"],
         ),
+        (
+            "stream.failover_failback",
+            "Simulcast failover return policy after backup promotion",
+            "auto",
+            &["auto", "manual"],
+        ),
     ];
     for &(key, label, default_val, choices) in studio_choices {
         entries.push(descriptor(
@@ -8148,6 +8310,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("studio.snap_distance_px", "Source snap distance", 10, Unit::Pixels, Rule::NonNegative),
         ("stream.reconnect_delay_sec", "Stream reconnect delay", 2, Unit::Seconds, Rule::Positive),
         ("stream.reconnect_max_retries", "Stream reconnect attempts", 20, Unit::Count, Rule::NonNegative),
+        ("stream.failover_promote_after_failures", "Consecutive primary refusals before promoting backup", 1, Unit::Count, Rule::Positive),
+        ("stream.failover_hold_ms", "Hold time on backup before automatic failback", 5000, Unit::Milliseconds, Rule::NonNegative),
+        ("stream.fanout_max_frames", "Maximum frames per streaming fan-out request (zero uncapped)", 0, Unit::Count, Rule::NonNegative),
         ("stream.video_bitrate_kbps", "Stream video bitrate", 6000, Unit::KilobitsPerSecond, Rule::Positive),
         ("stream.video_max_bitrate_kbps", "Stream peak video bitrate (zero auto)", 0, Unit::KilobitsPerSecond, Rule::NonNegative),
         ("stream.audio_bitrate_kbps", "Stream audio bitrate", 160, Unit::KilobitsPerSecond, Rule::Positive),
@@ -8306,6 +8471,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     let studio_texts: &[(&str, &str, &str)] = &[
         ("stream.service", "Streaming service preset", "Custom"),
         ("stream.server", "Stream ingest URL", ""),
+        ("stream.backup_endpoint", "Backup stream ingest URL for automatic failover", ""),
         ("stream.extra_endpoints", "Additional simulcast endpoints (semicolon-separated RTMP/RTMPS/SRT/WHIP URLs)", ""),
         ("stream.whip_bearer_token", "WHIP ingest bearer token (RFC 9725 Authorization)", ""),
         ("stream.key_ref", "Stream key secret reference", ""),
@@ -8787,6 +8953,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("alpha_channel_export.")
         || key == "webp_sequence"
         || key.starts_with("webp_sequence.")
+        || key == "qoi_sequence"
+        || key.starts_with("qoi_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

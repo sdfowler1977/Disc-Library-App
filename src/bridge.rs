@@ -8307,8 +8307,10 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     ),
                     (
                         "frames",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FANOUT_FRAMES}),
+                        json!({"type": "integer", "minimum": 1}),
                     ),
+                    ("max_frames", json!({"type": "integer", "minimum": 0})),
+                    ("yolo", json!({"type": "boolean"})),
                     ("source", json!({"type": "string", "minLength": 1})),
                     ("test_pattern", json!({"type": "boolean"})),
                     ("rung", json!({"type": "integer", "minimum": 0})),
@@ -8371,6 +8373,48 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert(
                     "focus".into(),
                     json!({"type": "string", "enum": ["always", "focused", "unfocused"]}),
+                );
+                props.insert(
+                    "backup_url".into(),
+                    json!({"type": "string", "minLength": 1}),
+                );
+                props.insert(
+                    "backup_stream_key".into(),
+                    json!({"type": "string", "writeOnly": true, "minLength": 0}),
+                );
+                props.insert(
+                    "failback".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILBACK_POLICIES}),
+                );
+                props.insert(
+                    "promote_after_failures".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1
+                    }),
+                );
+                props.insert(
+                    "hold_ms".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 0
+                    }),
+                );
+                props.insert(
+                    "command".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILOVER_COMMANDS}),
+                );
+                props.insert(
+                    "source".into(),
+                    json!({"type": "string", "minLength": 1}),
+                );
+                props.insert(
+                    "test_pattern".into(),
+                    json!({"type": "boolean"}),
+                );
+                props.insert(
+                    "media_source".into(),
+                    json!({"type": "string", "enum": ["live_studio", "media_file", "test_pattern"]}),
                 );
                 props.insert(
                     "targets".into(),
@@ -8463,6 +8507,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] =
                     crate::disc_mastering::mcp_input_properties();
+            } else if name == crate::iso_archive::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
+            } else if name == "conversion_profiles" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::conversion_profiles::properties();
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -10562,6 +10612,48 @@ fn finalize_recording_deliverables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_iso_archive_tool_carries_a_closed_schema() {
+        let desktop = Desktop::default();
+        let tools = desktop.build_tools(false, None);
+        let entry = tools
+            .iter()
+            .find(|entry| entry["name"] == crate::iso_archive::OPERATION)
+            .expect("the archive is offered as a tool");
+        assert_eq!(
+            entry["inputSchema"]["additionalProperties"],
+            json!(false),
+            "the archive schema admits no field it does not name"
+        );
+        let properties = entry["inputSchema"]["properties"]
+            .as_object()
+            .expect("the archive schema carries properties");
+        assert!(
+            properties.contains_key("input"),
+            "the wrapped operation contract exposes the input envelope"
+        );
+        assert_eq!(
+            properties.len(),
+            crate::iso_archive::REQUEST_FIELDS.len() + 1,
+            "the schema names every field the archive accepts plus the input envelope"
+        );
+        let direct = entry["inputSchema"]["oneOf"][1]["properties"]["input"]["anyOf"][0]
+            ["properties"]
+            .as_object()
+            .expect("the direct archive schema carries properties");
+        assert_eq!(
+            direct.len(),
+            crate::iso_archive::REQUEST_FIELDS.len(),
+            "the direct schema names every field the archive accepts and nothing else"
+        );
+        for field in crate::iso_archive::REQUEST_FIELDS {
+            assert!(
+                properties.contains_key(*field) && direct.contains_key(*field),
+                "the archive schema carries the field {field}"
+            );
+        }
+    }
 
     #[test]
     fn nle_all_discrete_audio_layout_is_uncapped_without_channel_collisions() {

@@ -7,8 +7,8 @@
 
 use std::path::Path;
 
-use disc_library::media_pipeline::vc3::{
-    self, decode_vc3_frame, probe_vc3_frame, read_vc3_stream, vc3_access_unit_length,
+use disc_library::media_pipeline::vc3_mezzanine::{
+    self as vc3, decode_vc3_frame, probe_vc3_frame, read_vc3_stream, vc3_access_unit_length,
     write_vc3_access_units, DecodedVc3Frame, Vc3Chroma, Vc3Encoder, Vc3Family, Vc3FrameInfo,
     Vc3Picture, Vc3PlaneComponent, Vc3ProfileSpec, Vc3Settings,
 };

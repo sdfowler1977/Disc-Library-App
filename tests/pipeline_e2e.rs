@@ -90,8 +90,8 @@ mod media_pipeline {
     pub mod containers;
     #[path = "../../src/media_pipeline/deinterlace.rs"]
     pub mod deinterlace;
-    #[path = "../../src/media_pipeline/vc3.rs"]
-    pub mod vc3;
+    #[path = "../../src/media_pipeline/vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
     #[path = "../../src/media_pipeline/vc3_tables.rs"]
     pub mod vc3_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
@@ -115,6 +115,8 @@ mod media_pipeline {
     mod h264_deblock;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]
@@ -3735,6 +3737,11 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    pub(crate) fn load_streaming_outputs_secrets_snapshot(
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Ok(std::collections::BTreeMap::new())
     }
 
     #[cfg(windows)]

@@ -46,8 +46,8 @@ pub mod media_pipeline {
     pub mod compute;
     #[path = "../../src/media_pipeline/containers.rs"]
     pub mod containers;
-    #[path = "../../src/media_pipeline/vc3.rs"]
-    pub mod vc3;
+    #[path = "../../src/media_pipeline/vc3_mezzanine.rs"]
+    pub mod vc3_mezzanine;
     #[path = "../../src/media_pipeline/vc3_tables.rs"]
     pub mod vc3_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
@@ -85,6 +85,8 @@ pub mod media_pipeline {
     pub mod profile;
     #[path = "../../src/media_pipeline/prores.rs"]
     pub mod prores;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/source.rs"]
