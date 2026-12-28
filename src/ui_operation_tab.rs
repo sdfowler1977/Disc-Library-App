@@ -5987,6 +5987,28 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                     format_byte_count(fanout["wire_bytes_published"].as_u64().unwrap_or(0))
                 ),
             );
+            let limits = &response["limits"];
+            if limits.is_object() {
+                let fanout_cap = match limits["effective_max_fanout_frames"].as_u64() {
+                    Some(max) => format!("{max} frames"),
+                    None => "uncapped".to_string(),
+                };
+                let buffer_cap = match limits["effective_max_buffer_frames"].as_u64() {
+                    Some(max) => format!("{max} frames"),
+                    None => "uncapped".to_string(),
+                };
+                let mode_note = if limits["yolo"].as_bool().unwrap_or(false) {
+                    "  ·  YOLO"
+                } else {
+                    ""
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Limits: fan-out max {fanout_cap}  ·  camera ring max {buffer_cap}{mode_note}"
+                    ),
+                );
+            }
             if let Some(plan) = response["encoder_sharing"].as_object() {
                 lines.extend(encoder_sharing_lines(&OperationValue::Object(
                     plan.clone(),
@@ -9831,7 +9853,7 @@ impl OperationPanel {
                         key,
                         "directory" | "collection" | "search_folder" | "dry_run" | "replacements"
                     ),
-                    "profiles_create" | "profiles_delete" => {
+                    "profiles_create" | "profiles_delete" | "profiles_switch" => {
                         matches!(key, "directory" | "profile")
                     }
                     "profiles_duplicate" | "profiles_rename" => {
@@ -14581,6 +14603,7 @@ impl App {
                 ("scene_collections", "profiles_export") => "Exp prof",
                 ("scene_collections", "profiles_import") => "Imp prof",
                 ("scene_collections", "profiles_apply") => "Apply prof",
+                ("scene_collections", "profiles_switch") => "Switch prof",
                 ("disc_mastering", "master_iso") => "ISO / UDF",
                 ("disc_mastering", "append_session") => "Add session",
                 ("disc_mastering", "author_dvd") => "DVD-Video",
@@ -16587,7 +16610,7 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Saved: {saved}"));
             }
         }
-        "profiles_apply" => {
+        "profiles_apply" | "profiles_switch" => {
             let profile = value["profile"].as_str().unwrap_or("—");
             if let Some(col) = value["collection"].as_str() {
                 push_wrapped(&mut lines, format!("Applied profile {profile} to {col}"));

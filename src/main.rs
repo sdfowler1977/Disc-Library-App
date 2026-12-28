@@ -85,6 +85,8 @@ mod detail_reconstruct;
 mod engine_cli;
 mod operation_contract;
 mod streaming_backend;
+mod studio_remote;
+use screen_capture::studio::program_camera;
 mod disc;
 mod bdmv_reader;
 mod disc_identity;
@@ -168,6 +170,10 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
+    a = match engine_cli::configure_and_strip_streaming_limits_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
     a = match engine_cli::configure_and_strip_hardware_decode_cli(&a) {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
@@ -187,6 +193,13 @@ fn main() {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };
+    if a.get(1).is_some_and(|s| s == "--studio-remote") {
+        if let Err(error) = bridge::studio_remote(&a[2..]) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if a.get(1).is_some_and(|s| s == "--serve") {
         let cli_port = a.get(2).and_then(|s| s.parse::<u16>().ok());
         if let Some(p) = cli_port {
@@ -247,9 +260,26 @@ fn main() {
             "provider_clsid": disc_os_ffi::vcam_com::VCAM_PROVIDER_CLSID_STR,
             "registered_source_clsid": caps.registered_source_clsid,
             "registered_provider_dll": caps.registered_provider_dll,
+            "service_registration": caps.shared_mapping_name == disc_os_ffi::vcam_win::VCAM_SERVICE_MAPPING,
             "shared_mapping_name": caps.shared_mapping_name,
         });
         println!("{}", serde_json::to_string_pretty(&json).unwrap_or_default());
+        return;
+    }
+    #[cfg(windows)]
+    if a.get(1).is_some_and(|s| s == "--vcam-register-machine" || s == "--vcam-unregister-machine") {
+        let result = if a[1] == "--vcam-register-machine" {
+            std::env::current_exe().map_err(|e| e.to_string()).and_then(|exe| {
+                disc_os_ffi::vcam_com::register_camera_service(&exe.with_file_name("disc_vcam_source.dll"))
+            })
+        } else {
+            disc_os_ffi::vcam_com::unregister_camera_service()
+        };
+        if let Err(e) = result {
+            eprintln!("Camera service registration unavailable. {e}");
+            std::process::exit(1)
+        }
+        println!("Camera provider registration updated.");
         return;
     }
     if a.get(1).is_some_and(|s| s == "--vcam-register") {

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b49259ef784c70470d2d9ffc5af62c1ea4164d373efdd0753b162eea0bec3561",
+  "content_digest": "sha256:d6b5f04db2e06041ac0f448299318b3f985e88e5711445cd9c29cfc6120b5ef6",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1401,7 +1401,8 @@
         "profiles_delete",
         "profiles_export",
         "profiles_import",
-        "profiles_apply"
+        "profiles_apply",
+        "profiles_switch"
       ],
       "fields": [
         "directory:path",
