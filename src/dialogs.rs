@@ -4166,8 +4166,27 @@ fn capture_engine_settings_from(
             "cap.adv.camera_effects" => out.studio.camera_effects = capture_row_truthy(v),
             "cap.adv.mic_effects" => out.studio.mic_effects = capture_row_truthy(v),
             "cap.adv.sdi_device" => out.studio.sdi_device = v.to_owned(),
+            "cap.adv.sdi_key_device" => out.studio.sdi_key_device = v.to_owned(),
+            "cap.adv.sdi_input_format" => out.studio.sdi_input_format = v.to_owned(),
             "cap.adv.sdi_timecode" => out.studio.sdi_timecode = capture_row_truthy(v),
+            "cap.adv.sdi_timecode_source" => out.studio.sdi_timecode_source = v.to_owned(),
+            "cap.adv.sdi_timecode_drop_frame" => out.studio.sdi_timecode_drop_frame = v.to_owned(),
             "cap.adv.sdi_key_fill" => out.studio.sdi_key_fill = capture_row_truthy(v),
+            "cap.adv.sdi_key_fill_mode" => out.studio.sdi_key_fill_mode = v.to_owned(),
+            "cap.adv.sdi_audio_channels" => out.studio.sdi_audio_channels = v.to_owned(),
+            "cap.adv.sdi_fixture_path" => out.studio.sdi_fixture_path = v.to_owned(),
+            "cap.adv.sdi_key_fixture_path" => out.studio.sdi_key_fixture_path = v.to_owned(),
+            "cap.adv.sdi_workers" => {
+                out.studio.sdi_workers = v.parse().unwrap_or(out.studio.sdi_workers)
+            }
+            "cap.adv.sdi_yolo" => out.studio.sdi_yolo = capture_row_truthy(v),
+            "cap.adv.sdi_key_fill_max_skew_ms" => {
+                out.studio.sdi_key_fill_max_skew_ms =
+                    v.parse().unwrap_or(out.studio.sdi_key_fill_max_skew_ms)
+            }
+            "cap.adv.sdi_key_fill_sync_policy" => {
+                out.studio.sdi_key_fill_sync_policy = v.to_owned()
+            }
             _ => {}
         }
     }
