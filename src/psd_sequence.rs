@@ -183,6 +183,10 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<&'static str>, Stri
         "status" => {
             let mut all = vec!["action"];
             all.extend_from_slice(CONFIG_FIELDS);
+            // The status answers with the bit rate of the movie the import
+            // writes, so it reads the setting that carries it rather than
+            // reporting the default under a saved value.
+            all.push("bitrate_kbps");
             all
         }
         other => {

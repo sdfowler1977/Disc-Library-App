@@ -1149,6 +1149,47 @@ fn the_settings_carry_the_shape_of_the_sequence() {
 }
 
 #[test]
+fn the_status_answers_with_the_settings_that_are_saved() {
+    let scratch = Scratch::new("status");
+    let data = scratch.data();
+
+    // The status is the view of the saved settings, so a saved bit rate
+    // has to reach the answer rather than the default standing in for it.
+    let answer = cli_ok(&data, &["--settings-set", "psd_sequence.bitrate_kbps=4500"]);
+    assert_eq!(answer["value"], json!(4500));
+
+    let answer = cli_ok(&data, &["--psd-sequence", &json!({"action": "status"}).to_string()]);
+    assert_eq!(
+        answer["bitrate_kbps"],
+        json!(4500),
+        "the status answers with the saved bit rate"
+    );
+    assert_eq!(
+        answer["compression"],
+        json!("rle"),
+        "the status answers with the saved way of storing the picture"
+    );
+
+    // A bit rate the status does not read is still refused by an export.
+    let root = scratch.path();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let out = root.join("out");
+    let request = json!({
+        "action": "export",
+        "source": source.to_string_lossy(),
+        "output": out.to_string_lossy(),
+        "bitrate_kbps": 4500,
+    })
+    .to_string();
+    let fault = cli_fails(&data, &["--psd-sequence", &request]);
+    assert!(
+        fault.contains("bitrate_kbps"),
+        "the export names the field it does not read: {fault}"
+    );
+}
+
+#[test]
 fn a_refused_export_writes_nothing_and_leaves_the_product_working() {
     let scratch = Scratch::new("refused");
     let root = scratch.path();
