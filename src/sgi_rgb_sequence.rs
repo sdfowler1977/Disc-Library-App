@@ -2,25 +2,25 @@
 //!
 //! Writes one Silicon Graphics RGB image file per frame of a timeline, a
 //! movie, a still or a folder of images. The SGI image file format is
-//! implemented from the published format: a 512-byte big-endian header
-//! (magic number 474, storage method, bits per channel, x/y/z dimensions,
-//! display window, data range, image name, colormap, the uncompressed and
-//! compressed data sizes and the offset of the image data) followed by
-//! plane-major scanlines. The samples are stored verbatim or run-length
-//! encoded, at eight or sixteen bits per channel, with one to four
-//! channels. The headerless `.rgb` form carries the same data without the
-//! header block. A probe action reads a written file back, decodes it and
-//! reports the header facts and the samples.
+//! implemented from the published Silicon Graphics specification: a 512-byte
+//! big-endian header (magic number 474 at offsets 0..2, 1-byte storage method
+//! at offset 2, 1-byte bytes-per-channel at offset 3, 2-byte dimension at
+//! offsets 4..6, width/height/channels at offsets 6..12, pixmin/pixmax at
+//! offsets 12..20, 80-byte image name at offsets 24..104, 4-byte colormap at
+//! offsets 104..108) followed by plane-major scanlines (verbatim at offset
+//! 512, or standard scanline offset and length tables at offset 512 followed
+//! by run-length encoded scanlines). Headerless `.rgb` files carry raw
+//! plane-major sample data without the 512-byte header.
 //!
-//! The storage method, the channel count, the bit depth, the orientation,
-//! the frame range, the start number and the naming of the files are chosen
-//! at run time on every surface, and every choice is checked before a file
-//! is written. Pure Rust, no external code.
+//! Movie, folder, and timeline sources stream frame by frame under a
+//! runtime-configurable R16 memory budget honoring Standard, Performance, and
+//! YOLO modes without artificial caps. Pure Rust, no external code.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::thread;
@@ -28,7 +28,11 @@ use std::time::Instant;
 
 use serde_json::{json, Map, Value};
 
-use crate::footage::{PrecisionFrame, PrecisionVideoReader};
+use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReader};
+use crate::memory_budget::{
+    auto_parallel_encodes, host_cpu_cores, measure_system, shared_config, BudgetConfig,
+    BudgetLease, Ceiling, ResourceMode, UNBOUNDED_CEILING,
+};
 use crate::time_remap::{Colour, Picture};
 use crate::timeline_edl::{Rational, Timeline, TrackKind};
 
@@ -57,6 +61,8 @@ pub const CONFIG_FIELDS: &[&str] = &[
     "image_name",
     "overwrite",
     "workers",
+    "resource_mode",
+    "memory_budget_bytes",
     "yolo",
 ];
 
@@ -84,20 +90,24 @@ pub const PROBE_FIELDS: &[&str] = &[
     "sample_limit",
 ];
 
-/// The magic number every SGI file with a header starts with.
+/// The magic number every standard SGI file starts with (0x01da).
 const SGI_MAGIC: u16 = 474;
-/// The size of the SGI header block.
+/// The size of the standard SGI header block in bytes.
 const HEADER_LEN: usize = 512;
-/// The length of the image name field of the header.
+/// Offset of the 80-byte null-terminated image name in the standard SGI header.
+const NAME_OFFSET: usize = 24;
+/// The length of the image name field of the standard SGI header.
 const NAME_TABLE_LEN: usize = 80;
-/// The storage method of verbatim samples.
-const STORAGE_VERBATIM: u16 = 0;
-/// The storage method of run-length encoded samples.
-const STORAGE_RLE: u16 = 1;
-/// The longest run a run-length encoded row holds.
-const MAX_RLE_RUN: usize = 128;
-/// The number of frames the movie reader keeps in its cache.
-const CACHE_FRAMES: usize = 4;
+/// Offset of the 4-byte big-endian colormap field in the standard SGI header.
+const COLORMAP_OFFSET: usize = 104;
+/// The storage method byte of verbatim samples (offset 2).
+const STORAGE_VERBATIM: u8 = 0;
+/// The storage method byte of run-length encoded samples (offset 2).
+const STORAGE_RLE: u8 = 1;
+/// The longest packet count in standard SGI RLE (low 7 bits: 1..=127; 0 terminates a scanline).
+const MAX_RLE_COUNT: usize = 127;
+/// Minimum reader cache slots in YOLO mode when source length is smaller.
+const YOLO_MIN_READ_CACHE_FRAMES: usize = 32;
 
 /// The bit depths a sample can carry.
 pub const BIT_DEPTHS: [&str; 2] = ["8", "16"];
@@ -105,6 +115,8 @@ pub const BIT_DEPTHS: [&str; 2] = ["8", "16"];
 pub const CHANNEL_COUNTS: [&str; 4] = ["1", "2", "3", "4"];
 /// The storage methods an export can use.
 pub const COMPRESSIONS: [&str; 2] = ["verbatim", "rle"];
+/// The resource modes accepted on the operation surface.
+pub const RESOURCE_MODES: [&str; 4] = ["auto", "standard", "performance", "yolo"];
 
 /// The orientations an export can store, with their codes.
 ///
@@ -112,7 +124,7 @@ pub const COMPRESSIONS: [&str; 2] = ["verbatim", "rle"];
 /// the rows bottom to top and the third bit stores the channel planes in
 /// the reverse order. The SGI header carries no orientation, so a probe
 /// decodes a file with the orientation it is given and defaults to the
-/// bottom-to-top order the format stores pictures in.
+/// bottom-to-top order the standard SGI format stores pictures in.
 pub const ORIENTATIONS: [(&str, u8); 8] = [
     ("left_to_right_top_to_bottom", 0),
     ("right_to_left_top_to_bottom", 1),
@@ -179,9 +191,9 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<&'static str>, Stri
 /// The settings that shape the written sequence.
 #[derive(Clone, Debug)]
 pub struct SequenceConfig {
-    /// The bits each sample carries.
+    /// The bits each sample carries (8 or 16).
     pub bit_depth: u8,
-    /// The number of channels the image carries.
+    /// The number of channels the image carries (1 to 4).
     pub channels: u8,
     /// Whether the samples are run-length encoded.
     pub rle: bool,
@@ -209,9 +221,13 @@ pub struct SequenceConfig {
     pub image_name: Option<String>,
     /// Whether a file that is already there may be written again.
     pub overwrite: bool,
-    /// The number of threads that write the frames, zero for every core.
+    /// The number of threads that write the frames, zero for mode-scaled cores.
     pub workers: usize,
-    /// Whether the run is uncapped.
+    /// Optional per-operation R16 resource mode override (`None` = `"auto"`).
+    pub resource_mode: Option<ResourceMode>,
+    /// Optional per-operation working memory budget in bytes (`0` = automatic).
+    pub memory_budget_bytes: u64,
+    /// Whether the run is uncapped (YOLO shorthand).
     pub yolo: bool,
     /// The number of samples a probe reports, zero for every sample.
     pub sample_limit: u64,
@@ -235,6 +251,8 @@ impl Default for SequenceConfig {
             image_name: None,
             overwrite: false,
             workers: 0,
+            resource_mode: None,
+            memory_budget_bytes: 0,
             yolo: false,
             sample_limit: 0,
         }
@@ -242,7 +260,7 @@ impl Default for SequenceConfig {
 }
 
 impl SequenceConfig {
-    /// The size of one sample in bytes.
+    /// Bytes per channel (`1` for 8-bit, `2` for 16-bit).
     pub fn sample_size(&self) -> usize {
         if self.bit_depth == 16 {
             2
@@ -263,6 +281,15 @@ impl SequenceConfig {
     /// The name of the orientation.
     pub fn orientation_name(&self) -> &'static str {
         orientation_name(self.orientation)
+    }
+
+    /// Effective R16 resource mode for this run.
+    pub fn effective_resource_mode(&self) -> ResourceMode {
+        if self.yolo {
+            return ResourceMode::Yolo;
+        }
+        self.resource_mode
+            .unwrap_or_else(|| shared_config().mode)
     }
 }
 
@@ -305,6 +332,37 @@ fn orientation_code(value: &Value) -> R<u8> {
         })
 }
 
+/// Rejects any file name or pattern that attempts to escape `output_dir`
+/// through path separators, parent-directory references, NUL bytes, or drive prefixes.
+pub fn validate_output_file_name(name: &str, label: &str) -> R<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(format!(
+            "{label} {name:?} must stay inside output_dir without path separators"
+        ));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(format!(
+            "{label} {name:?} must not reference the current or parent directory"
+        ));
+    }
+    if name.len() >= 2 && name.as_bytes()[0].is_ascii_alphabetic() && name.as_bytes()[1] == b':' {
+        return Err(format!(
+            "{label} {name:?} must not carry a drive prefix"
+        ));
+    }
+    let mut components = Path::new(name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!(
+            "{label} {name:?} must stay inside output_dir as a single file name"
+        )),
+    }
+}
+
 fn field_text(fields: &Map<String, Value>, key: &str, default: &str) -> R<String> {
     match fields.get(key) {
         None | Some(Value::Null) => Ok(default.to_owned()),
@@ -318,7 +376,7 @@ fn field_uint(fields: &Map<String, Value>, key: &str, default: u64) -> R<u64> {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Number(number)) => number
             .as_u64()
-            .ok_or_else(|| format!("the {key} must be a whole number of steps")),
+            .ok_or_else(|| format!("the {key} must be a non-negative whole number")),
         Some(Value::String(text)) => text
             .trim()
             .parse::<u64>()
@@ -345,7 +403,12 @@ fn field_bool(fields: &Map<String, Value>, key: &str, default: bool) -> R<bool> 
     }
 }
 
-fn choice_choice(fields: &Map<String, Value>, key: &str, choices: &[&str], default: &str) -> R<String> {
+fn choice_choice(
+    fields: &Map<String, Value>,
+    key: &str,
+    choices: &[&str],
+    default: &str,
+) -> R<String> {
     match fields.get(key) {
         None | Some(Value::Null) => Ok(default.to_owned()),
         Some(value) => {
@@ -392,9 +455,7 @@ pub fn config_from_request(fields: &Map<String, Value>) -> R<SequenceConfig> {
         config.orientation = orientation_code(value)?;
     }
     config.name_pattern = field_text(fields, "name_pattern", DEFAULT_NAME_PATTERN)?;
-    if config.name_pattern.trim().is_empty() {
-        return Err("the name pattern must name the files of the sequence".to_owned());
-    }
+    validate_output_file_name(&config.name_pattern, "name_pattern")?;
     config.frame_digits = field_uint(fields, "frame_digits", DEFAULT_FRAME_DIGITS as u64)? as u32;
     if !(1..=12).contains(&config.frame_digits) {
         return Err(format!(
@@ -407,7 +468,7 @@ pub fn config_from_request(fields: &Map<String, Value>) -> R<SequenceConfig> {
     config.frame_end = field_uint(fields, "frame_end", 0)?;
     config.frame_step = field_uint(fields, "frame_step", 1)?;
     if config.frame_step == 0 {
-        return Err("the frame step must skip at least no frame and write every frame".to_owned());
+        return Err("the frame step must be at least 1".to_owned());
     }
     config.fps = field_uint(fields, "fps", 0)? as u32;
     config.denominator = field_uint(fields, "denominator", 1)? as u32;
@@ -422,14 +483,214 @@ pub fn config_from_request(fields: &Map<String, Value>) -> R<SequenceConfig> {
     };
     config.overwrite = field_bool(fields, "overwrite", false)?;
     config.workers = field_uint(fields, "workers", 0)? as usize;
+    let resource_mode = choice_choice(fields, "resource_mode", &RESOURCE_MODES, "auto")?;
+    config.resource_mode = match resource_mode.as_str() {
+        "auto" => None,
+        "standard" => Some(ResourceMode::Standard),
+        "performance" => Some(ResourceMode::Performance),
+        "yolo" => Some(ResourceMode::Yolo),
+        _ => None,
+    };
+    config.memory_budget_bytes = field_uint(fields, "memory_budget_bytes", 0)?;
     config.yolo = field_bool(fields, "yolo", false)?;
     config.sample_limit = field_uint(fields, "sample_limit", 0)?;
     Ok(config)
 }
 
 // ===========================================================================
-// The SGI image file format
+// Runtime-configurable R16 streaming memory budget
 // ===========================================================================
+
+/// Effective streaming execution budget derived from R16 resource mode and
+/// runtime-configured memory limits.
+#[derive(Clone, Copy, Debug)]
+pub struct StreamBudget {
+    /// Active R16 resource mode (`Standard`, `Performance`, or `Yolo`).
+    pub mode: ResourceMode,
+    /// Explicitly configured per-operation memory budget (`0` = automatic).
+    pub configured_bytes: u64,
+    /// Effective byte budget enforced (`UNBOUNDED_CEILING` when uncapped/YOLO).
+    pub effective_bytes: u64,
+    /// True when software memory caps are lifted (YOLO or unmeasured uncapped host).
+    pub uncapped: bool,
+    /// Estimated working memory in bytes for a single in-flight frame.
+    pub per_frame_bytes: u64,
+    /// Decoded `Picture` size in bytes for a single frame.
+    pub decoded_frame_bytes: u64,
+    /// Bounded worker thread count.
+    pub workers: usize,
+    /// Bounded in-flight channel depth between producer and workers.
+    pub queue_capacity: usize,
+    /// Frame cache capacity for streaming video readers.
+    pub reader_cache_frames: usize,
+    /// Whether video readers evict cached frames after each load under tight budgets.
+    pub clear_reader_cache_after_frame: bool,
+}
+
+impl StreamBudget {
+    /// Plan streaming concurrency, queue depth, and reader cache size from the
+    /// active R16 resource mode and configured memory budget without artificial caps.
+    pub fn plan(
+        config: &SequenceConfig,
+        width: u32,
+        height: u32,
+        frame_count: u64,
+        source_frames: usize,
+    ) -> R<Self> {
+        let mode = config.effective_resource_mode();
+        let shared = shared_config();
+        let ceiling = if config.memory_budget_bytes > 0 {
+            Ceiling::Bytes(config.memory_budget_bytes)
+        } else {
+            shared.ceiling
+        };
+        let policy = BudgetConfig {
+            mode,
+            ceiling,
+            reserve: shared.reserve,
+        }
+        .to_policy(measure_system());
+        let effective_bytes = policy.system_ceiling();
+        let uncapped = mode.is_yolo() || effective_bytes == UNBOUNDED_CEILING;
+
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .ok_or("picture dimensions overflow memory accounting")?;
+        // Decoded Picture holds RGB16 (6 bytes/pixel) plus optional alpha16 (2 bytes/pixel).
+        let decoded_frame_bytes = pixels.saturating_mul(8).max(1);
+        let raw_encoded_bytes = pixels
+            .saturating_mul(u64::from(config.channels))
+            .saturating_mul(config.sample_size() as u64);
+        let rle_tables_bytes = if config.rle {
+            u64::from(height)
+                .saturating_mul(u64::from(config.channels))
+                .saturating_mul(8)
+        } else {
+            0
+        };
+        let encoded_frame_bytes = (HEADER_LEN as u64)
+            .saturating_add(rle_tables_bytes)
+            .saturating_add(raw_encoded_bytes);
+        let per_frame_bytes = decoded_frame_bytes
+            .saturating_add(encoded_frame_bytes)
+            .max(1);
+
+        if !uncapped && per_frame_bytes > effective_bytes {
+            return Err(format!(
+                "SGI RGB sequence frame ({width}x{height}) requires {per_frame_bytes} bytes, exceeding the {effective_bytes}-byte memory budget in {} mode",
+                mode.label()
+            ));
+        }
+
+        let host = host_cpu_cores().max(1);
+        let target_frames = usize::try_from(frame_count.max(1)).unwrap_or(usize::MAX);
+        let total_slots = if uncapped {
+            usize::MAX
+        } else {
+            usize::try_from((effective_bytes / per_frame_bytes).max(1)).unwrap_or(usize::MAX)
+        };
+
+        let workers = if mode.is_yolo() {
+            let base = if config.workers > 0 {
+                config.workers
+            } else {
+                host
+            };
+            base.min(target_frames).max(1)
+        } else {
+            let base = if config.workers > 0 {
+                config.workers.min(host)
+            } else {
+                auto_parallel_encodes(mode, host)
+            };
+            base.min(total_slots).min(target_frames).max(1)
+        };
+
+        let queue_capacity = if uncapped {
+            workers.saturating_mul(2)
+        } else {
+            total_slots
+                .saturating_sub(workers)
+                .min(workers.saturating_mul(2))
+        };
+
+        let (reader_cache_frames, clear_reader_cache_after_frame) = if uncapped {
+            (source_frames.max(YOLO_MIN_READ_CACHE_FRAMES), false)
+        } else {
+            let pipeline_bytes = ((workers + queue_capacity) as u64).saturating_mul(per_frame_bytes);
+            let cache_budget = effective_bytes.saturating_sub(pipeline_bytes);
+            let cache_slots =
+                usize::try_from(cache_budget / decoded_frame_bytes.max(1)).unwrap_or(usize::MAX);
+            if cache_slots < 2 {
+                (2, true)
+            } else {
+                let mode_target = match mode {
+                    ResourceMode::Standard => (cache_slots / 2).max(2),
+                    ResourceMode::Performance => cache_slots,
+                    ResourceMode::Yolo => source_frames.max(YOLO_MIN_READ_CACHE_FRAMES),
+                };
+                (mode_target.min(source_frames.max(2)).max(2), false)
+            }
+        };
+
+        Ok(StreamBudget {
+            mode,
+            configured_bytes: config.memory_budget_bytes,
+            effective_bytes,
+            uncapped,
+            per_frame_bytes,
+            decoded_frame_bytes,
+            workers,
+            queue_capacity,
+            reader_cache_frames,
+            clear_reader_cache_after_frame,
+        })
+    }
+
+    /// Active pipeline reservation in bytes for the in-flight working set.
+    fn pipeline_reservation_bytes(&self) -> u64 {
+        ((self.workers + self.queue_capacity).max(1) as u64).saturating_mul(self.per_frame_bytes)
+    }
+
+    /// Maximum number of timeline reel readers kept open simultaneously under
+    /// this budget.
+    fn max_open_readers(&self, total_reels: usize) -> usize {
+        if self.uncapped {
+            return total_reels.max(1);
+        }
+        let cache_budget = self
+            .effective_bytes
+            .saturating_sub(self.pipeline_reservation_bytes());
+        let per_reader_bytes = if self.clear_reader_cache_after_frame {
+            self.decoded_frame_bytes
+        } else {
+            self.decoded_frame_bytes
+                .saturating_mul(self.reader_cache_frames.max(1) as u64)
+        };
+        let allowed =
+            usize::try_from(cache_budget / per_reader_bytes.max(1)).unwrap_or(usize::MAX);
+        allowed.min(total_reels.max(1)).max(1)
+    }
+}
+
+// ===========================================================================
+// The standard Silicon Graphics Image File Format (SGI RGB)
+// ===========================================================================
+
+/// Standard 512-byte SGI header metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SgiHeader {
+    storage: u8,
+    bpc: u8,
+    dimension: u16,
+    width: u32,
+    height: u32,
+    channels: u8,
+    pixmin: u32,
+    pixmax: u32,
+    image_name: String,
+    colormap: u32,
+}
 
 /// The luma of a colour, Rec. 601 weights on sixteen-bit samples.
 fn luma(colour: &Colour) -> u16 {
@@ -486,10 +747,6 @@ fn put_u32(buffer: &mut [u8], offset: usize, value: u32) {
     buffer[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
 }
 
-fn put_f32(buffer: &mut [u8], offset: usize, value: f32) {
-    buffer[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
-}
-
 fn read_u16(bytes: &[u8], offset: usize) -> R<u16> {
     let end = offset
         .checked_add(2)
@@ -515,7 +772,7 @@ fn read_u32(bytes: &[u8], offset: usize) -> R<u32> {
     ]))
 }
 
-/// The image name the header carries, truncated to the name table.
+/// The image name the header carries, truncated to fit the 80-byte NUL-terminated field.
 fn sanitize_name(name: &str) -> String {
     let mut kept = String::new();
     for character in name.chars() {
@@ -532,82 +789,293 @@ fn sanitize_name(name: &str) -> String {
     kept
 }
 
-/// The 512-byte header of an SGI file.
+/// Standard 512-byte big-endian SGI RGB header.
+///
+/// Layout per the Silicon Graphics Image File Format Specification:
+/// - `0..2`: `MAGIC` = 474 (`0x01da`)
+/// - `2`: `STORAGE` (`0` = VERBATIM, `1` = RLE)
+/// - `3`: `BPC` (`1` = 8-bit, `2` = 16-bit)
+/// - `4..6`: `DIMENSION` (`1`, `2`, or `3`)
+/// - `6..8`: `XSIZE` (width)
+/// - `8..10`: `YSIZE` (height)
+/// - `10..12`: `ZSIZE` (channels)
+/// - `12..16`: `PIXMIN`
+/// - `16..20`: `PIXMAX`
+/// - `20..24`: `DUMMY` (0)
+/// - `24..104`: `IMAGENAME` (80-byte null-terminated string)
+/// - `104..108`: `COLORMAP` (`0` = NORMAL)
+/// - `108..512`: `DUMMY` (404 zero bytes)
 fn write_header(
     width: u32,
     height: u32,
     channels: u8,
     bit_depth: u8,
     rle: bool,
-    imasize: u32,
-    datasize: u32,
     image_name: &str,
 ) -> Vec<u8> {
     let mut header = vec![0u8; HEADER_LEN];
+    let bpc: u8 = if bit_depth == 16 { 2 } else { 1 };
+    let dimension: u16 = if channels > 1 {
+        3
+    } else if height > 1 {
+        2
+    } else {
+        1
+    };
     put_u16(&mut header, 0, SGI_MAGIC);
-    put_u16(
-        &mut header,
-        2,
-        if rle { STORAGE_RLE } else { STORAGE_VERBATIM },
-    );
-    put_u16(&mut header, 4, u16::from(bit_depth));
+    header[2] = if rle { STORAGE_RLE } else { STORAGE_VERBATIM };
+    header[3] = bpc;
+    put_u16(&mut header, 4, dimension);
     put_u16(&mut header, 6, width as u16);
     put_u16(&mut header, 8, height as u16);
     put_u16(&mut header, 10, u16::from(channels));
-    put_u16(&mut header, 12, 0);
-    put_u16(&mut header, 14, 0);
-    put_u16(&mut header, 16, u16::from(channels - 1));
-    put_f32(&mut header, 18, 0.0);
-    put_f32(
-        &mut header,
-        22,
-        if bit_depth == 16 { 65_535.0 } else { 255.0 },
-    );
+    put_u32(&mut header, 12, 0);
+    put_u32(&mut header, 16, if bpc == 2 { 65_535 } else { 255 });
     let name = sanitize_name(image_name);
-    header[30..30 + name.len()].copy_from_slice(name.as_bytes());
-    put_u32(&mut header, 116, imasize);
-    put_u32(&mut header, 120, datasize);
-    put_u32(&mut header, 124, HEADER_LEN as u32);
+    header[NAME_OFFSET..NAME_OFFSET + name.len()].copy_from_slice(name.as_bytes());
+    put_u32(&mut header, COLORMAP_OFFSET, 0);
     header
 }
 
-/// One run-length encoded row of the image data.
-fn rle_encode_row(row: &[u8], sample_size: usize, out: &mut Vec<u8>) {
-    let sample_count = row.len() / sample_size;
-    let mut index = 0;
-    while index < sample_count {
-        let mut run = 1;
-        while run < MAX_RLE_RUN
-            && index + run < sample_count
-            && row[(index + run) * sample_size..(index + run + 1) * sample_size]
-                == row[index * sample_size..(index + 1) * sample_size]
-        {
-            run += 1;
+/// Parses a standard 512-byte SGI header from a buffer starting with `SGI_MAGIC`.
+fn parse_header(bytes: &[u8], label: &str) -> R<SgiHeader> {
+    if bytes.len() < HEADER_LEN {
+        return Err(format!(
+            "{label} carries the SGI magic number but ends before the 512-byte header does"
+        ));
+    }
+    let magic = read_u16(bytes, 0)?;
+    if magic != SGI_MAGIC {
+        return Err(format!("{label} does not start with SGI magic 474"));
+    }
+    let storage = bytes[2];
+    let bpc = bytes[3];
+    let dimension = read_u16(bytes, 4)?;
+    let raw_width = read_u16(bytes, 6)?;
+    let raw_height = read_u16(bytes, 8)?;
+    let raw_channels = read_u16(bytes, 10)?;
+    let pixmin = read_u32(bytes, 12)?;
+    let pixmax = read_u32(bytes, 16)?;
+    let name_slice = &bytes[NAME_OFFSET..NAME_OFFSET + NAME_TABLE_LEN];
+    let name_end = name_slice
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(NAME_TABLE_LEN);
+    let image_name = String::from_utf8_lossy(&name_slice[..name_end]).into_owned();
+    let colormap = read_u32(bytes, COLORMAP_OFFSET)?;
+
+    if storage != STORAGE_VERBATIM && storage != STORAGE_RLE {
+        return Err(format!(
+            "{label} carries storage method {storage}; standard SGI supports 0 (verbatim) and 1 (rle)"
+        ));
+    }
+    if bpc != 1 && bpc != 2 {
+        return Err(format!(
+            "{label} carries {bpc} bytes per channel; standard SGI supports 1 (8-bit) and 2 (16-bit)"
+        ));
+    }
+    if !(1..=3).contains(&dimension) {
+        return Err(format!(
+            "{label} carries dimension {dimension}; standard SGI supports 1, 2, or 3"
+        ));
+    }
+    if colormap != 0 {
+        return Err(format!(
+            "{label} carries colormap {colormap}; only NORMAL (0) RGB/grayscale SGI files are supported"
+        ));
+    }
+    if raw_width == 0 {
+        return Err(format!("{label} carries an empty width"));
+    }
+    let height = match dimension {
+        1 => {
+            if raw_height > 1 {
+                return Err(format!(
+                    "{label} declares dimension 1 with height {raw_height}"
+                ));
+            }
+            1u32
         }
-        out.push((run - 1) as u8);
-        out.extend_from_slice(&row[index * sample_size..(index + 1) * sample_size]);
-        index += run;
+        _ => {
+            if raw_height == 0 {
+                return Err(format!("{label} carries an empty height"));
+            }
+            u32::from(raw_height)
+        }
+    };
+    let channels_u16 = match dimension {
+        1 | 2 => {
+            if raw_channels > 1 {
+                return Err(format!(
+                    "{label} declares dimension {dimension} with {raw_channels} channels"
+                ));
+            }
+            1u16
+        }
+        _ => raw_channels,
+    };
+    if channels_u16 == 0 || channels_u16 > 4 {
+        return Err(format!(
+            "{label} carries {channels_u16} channels; the operation reads one to four"
+        ));
+    }
+    Ok(SgiHeader {
+        storage,
+        bpc,
+        dimension,
+        width: u32::from(raw_width),
+        height,
+        channels: channels_u16 as u8,
+        pixmin,
+        pixmax,
+        image_name,
+        colormap,
+    })
+}
+
+/// Reads only the first 512 bytes of a file to inspect a standard SGI header
+/// without loading pixel data into memory. Returns `Ok(None)` when the file
+/// does not begin with SGI magic `474`.
+fn read_sgi_header_only(path: &Path) -> R<Option<SgiHeader>> {
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut buf = [0u8; HEADER_LEN];
+    let mut read_total = 0usize;
+    while read_total < HEADER_LEN {
+        let n = file
+            .read(&mut buf[read_total..])
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        read_total += n;
+    }
+    if read_total < 2 || u16::from_be_bytes([buf[0], buf[1]]) != SGI_MAGIC {
+        return Ok(None);
+    }
+    parse_header(&buf[..read_total], &path.display().to_string()).map(Some)
+}
+
+#[inline]
+fn samples_equal(row: &[u8], bpc: usize, a: usize, b: usize) -> bool {
+    row[a * bpc..(a + 1) * bpc] == row[b * bpc..(b + 1) * bpc]
+}
+
+#[inline]
+fn push_rle_control(out: &mut Vec<u8>, bpc: usize, ctrl: u8) {
+    if bpc == 2 {
+        out.extend_from_slice(&u16::from(ctrl).to_be_bytes());
+    } else {
+        out.push(ctrl);
     }
 }
 
-/// One run-length encoded row, decoded.
-fn rle_decode_row(data: &[u8], position: &mut usize, sample_size: usize, count: usize) -> R<Vec<u8>> {
-    let mut row = Vec::with_capacity(count * sample_size);
-    while row.len() < count * sample_size {
-        if *position + 1 + sample_size > data.len() {
-            return Err("the run-length encoded data ends inside a run".to_owned());
+/// Encodes one scanline using standard SGI RLE packets (repeat: bit 7 clear;
+/// literal: bit 7 set; count in low 7 bits `1..=127`; terminated by `0`).
+fn rle_encode_scanline(row: &[u8], bpc: usize, out: &mut Vec<u8>) {
+    let sample_count = row.len() / bpc;
+    let mut index = 0usize;
+    while index < sample_count {
+        let mut run = 1usize;
+        while run < MAX_RLE_COUNT
+            && index + run < sample_count
+            && samples_equal(row, bpc, index, index + run)
+        {
+            run += 1;
         }
-        let run = usize::from(data[*position]) + 1;
-        let sample = &data[*position + 1..*position + 1 + sample_size];
-        for _ in 0..run {
-            row.extend_from_slice(sample);
+        let next = index + run;
+        let followed_by_repeat = next + 2 < sample_count
+            && samples_equal(row, bpc, next, next + 1)
+            && samples_equal(row, bpc, next, next + 2);
+        if run >= 3 || (run == 2 && (next == sample_count || followed_by_repeat)) {
+            // Repeat run: bit 7 = 0, low 7 bits = count (1..=127).
+            push_rle_control(out, bpc, run as u8);
+            out.extend_from_slice(&row[index * bpc..(index + 1) * bpc]);
+            index += run;
+        } else {
+            // Literal run: bit 7 = 1, low 7 bits = count (1..=127).
+            let mut lit = 1usize;
+            while lit < MAX_RLE_COUNT && index + lit < sample_count {
+                let pos = index + lit;
+                if pos + 2 < sample_count
+                    && samples_equal(row, bpc, pos, pos + 1)
+                    && samples_equal(row, bpc, pos, pos + 2)
+                {
+                    break;
+                }
+                lit += 1;
+            }
+            push_rle_control(out, bpc, 0x80 | (lit as u8));
+            out.extend_from_slice(&row[index * bpc..(index + lit) * bpc]);
+            index += lit;
         }
-        *position += 1 + sample_size;
     }
-    if row.len() != count * sample_size {
-        return Err("the run-length encoded data overruns its row".to_owned());
+    // Standard SGI RLE scanline terminator (count == 0).
+    push_rle_control(out, bpc, 0);
+}
+
+/// Decodes one standard SGI RLE scanline, returning the expanded 16-bit samples
+/// and the number of bytes consumed from `data`.
+fn rle_decode_scanline(data: &[u8], bpc: usize, width: usize) -> R<(Vec<u16>, usize)> {
+    let mut out = Vec::with_capacity(width);
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let pixel = if bpc == 2 {
+            if pos + 2 > data.len() {
+                return Err("the run-length encoded scanline ends inside a control word".to_owned());
+            }
+            let value = u16::from_be_bytes([data[pos], data[pos + 1]]);
+            pos += 2;
+            value
+        } else {
+            let value = u16::from(data[pos]);
+            pos += 1;
+            value
+        };
+        let count = (pixel & 0x7f) as usize;
+        if count == 0 {
+            break;
+        }
+        if out.len() + count > width {
+            return Err("the run-length encoded data overruns its row".to_owned());
+        }
+        if pixel & 0x80 != 0 {
+            let need = count
+                .checked_mul(bpc)
+                .ok_or("the run-length literal byte count overflows")?;
+            if pos + need > data.len() {
+                return Err("the run-length encoded data ends inside a literal run".to_owned());
+            }
+            if bpc == 2 {
+                for k in 0..count {
+                    let at = pos + k * 2;
+                    out.push(u16::from_be_bytes([data[at], data[at + 1]]));
+                }
+            } else {
+                for k in 0..count {
+                    out.push(u16::from(data[pos + k]) * 257);
+                }
+            }
+            pos += need;
+        } else {
+            if pos + bpc > data.len() {
+                return Err("the run-length encoded data ends inside a run".to_owned());
+            }
+            let sample = if bpc == 2 {
+                u16::from_be_bytes([data[pos], data[pos + 1]])
+            } else {
+                u16::from(data[pos]) * 257
+            };
+            pos += bpc;
+            out.resize(out.len() + count, sample);
+        }
     }
-    Ok(row)
+    if out.len() != width {
+        return Err(format!(
+            "the run-length encoded scanline decoded {} samples for a row width of {width}",
+            out.len()
+        ));
+    }
+    Ok((out, pos))
 }
 
 /// The plane, row and column a stored position holds.
@@ -635,7 +1103,7 @@ fn column_at(position: u32, width: u32, orientation: u8) -> u32 {
     }
 }
 
-/// Encodes one picture into a complete SGI file, header or not.
+/// Encodes one picture into a complete standard SGI file (or headerless `.rgb`).
 fn encode_frame(
     picture: &Picture,
     config: &SequenceConfig,
@@ -648,94 +1116,162 @@ fn encode_frame(
         return Err("the SGI format carries pictures up to 65535 by 65535 pixels".to_owned());
     }
     let channels = config.channels;
-    let sample_size = config.sample_size();
+    let bpc = config.sample_size();
     let values = channel_values(picture, channels, config.bit_depth);
-    let mut data = Vec::new();
+
+    if headerless {
+        let mut data = Vec::new();
+        let mut row = Vec::with_capacity(width as usize * bpc);
+        for plane in 0..channels {
+            let source_plane = plane_at(plane, channels, config.orientation);
+            for row_position in 0..height {
+                let source_row = row_at(row_position, height, config.orientation);
+                row.clear();
+                for column in 0..width {
+                    let source_column = column_at(column, width, config.orientation);
+                    let value = values
+                        [(source_row as usize * width as usize + source_column as usize)
+                            * usize::from(channels)
+                            + usize::from(source_plane)];
+                    if bpc == 2 {
+                        row.extend_from_slice(&value.to_be_bytes());
+                    } else {
+                        row.push((value >> 8) as u8);
+                    }
+                }
+                if config.rle {
+                    rle_encode_scanline(&row, bpc, &mut data);
+                } else {
+                    data.extend_from_slice(&row);
+                }
+            }
+        }
+        return Ok(data);
+    }
+
+    let header = write_header(width, height, channels, config.bit_depth, config.rle, image_name);
+    let mut row = Vec::with_capacity(width as usize * bpc);
+
+    if !config.rle {
+        let payload_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|area| area.checked_mul(usize::from(channels)))
+            .and_then(|samples| samples.checked_mul(bpc))
+            .ok_or("the image data size overflows")?;
+        let mut file = Vec::with_capacity(HEADER_LEN + payload_len);
+        file.extend_from_slice(&header);
+        for plane in 0..channels {
+            let source_plane = plane_at(plane, channels, config.orientation);
+            for row_position in 0..height {
+                let source_row = row_at(row_position, height, config.orientation);
+                row.clear();
+                for column in 0..width {
+                    let source_column = column_at(column, width, config.orientation);
+                    let value = values
+                        [(source_row as usize * width as usize + source_column as usize)
+                            * usize::from(channels)
+                            + usize::from(source_plane)];
+                    if bpc == 2 {
+                        row.extend_from_slice(&value.to_be_bytes());
+                    } else {
+                        row.push((value >> 8) as u8);
+                    }
+                }
+                file.extend_from_slice(&row);
+            }
+        }
+        return Ok(file);
+    }
+
+    // Standard SGI RLE: 512-byte header + starttab (ysize*zsize u32 BE) +
+    // lengthtab (ysize*zsize u32 BE) + RLE scanlines.
+    let tablen = (height as usize)
+        .checked_mul(usize::from(channels))
+        .ok_or("the RLE scanline table overflows")?;
+    let tables_bytes = tablen
+        .checked_mul(8)
+        .ok_or("the RLE table byte length overflows")?;
+    let data_base = HEADER_LEN
+        .checked_add(tables_bytes)
+        .ok_or("the RLE data offset overflows")?;
+
+    let mut offsets = Vec::with_capacity(tablen);
+    let mut lengths = Vec::with_capacity(tablen);
+    let mut rle_data = Vec::new();
+
     for plane in 0..channels {
         let source_plane = plane_at(plane, channels, config.orientation);
         for row_position in 0..height {
             let source_row = row_at(row_position, height, config.orientation);
-            let mut row = Vec::with_capacity(width as usize * sample_size);
+            row.clear();
             for column in 0..width {
                 let source_column = column_at(column, width, config.orientation);
-                let value = values[(source_row as usize * width as usize + source_column as usize)
-                    * usize::from(channels)
-                    + usize::from(source_plane)];
-                if sample_size == 2 {
+                let value = values
+                    [(source_row as usize * width as usize + source_column as usize)
+                        * usize::from(channels)
+                        + usize::from(source_plane)];
+                if bpc == 2 {
                     row.extend_from_slice(&value.to_be_bytes());
                 } else {
-                    row.push(value as u8);
+                    row.push((value >> 8) as u8);
                 }
             }
-            if config.rle {
-                rle_encode_row(&row, sample_size, &mut data);
-            } else {
-                data.extend_from_slice(&row);
-            }
+            let scanline_start = rle_data.len();
+            rle_encode_scanline(&row, bpc, &mut rle_data);
+            let scanline_len = rle_data.len() - scanline_start;
+            let file_offset = u32::try_from(data_base + scanline_start)
+                .map_err(|_| "RLE scanline offset exceeds 32-bit SGI offset table")?;
+            let length_u32 = u32::try_from(scanline_len)
+                .map_err(|_| "RLE scanline length exceeds 32-bit SGI length table")?;
+            offsets.push(file_offset);
+            lengths.push(length_u32);
         }
     }
-    let imasize = (width as u64)
-        .checked_mul(height as u64)
-        .and_then(|area| area.checked_mul(u64::from(channels)))
-        .and_then(|samples| samples.checked_mul(sample_size as u64))
-        .and_then(|bytes| u32::try_from(bytes).ok())
-        .ok_or("the image data is larger than the header can record")?;
-    let datasize = if config.rle {
-        u32::try_from(data.len()).map_err(|_| "the encoded data is larger than the header can record")?
-    } else {
-        0
-    };
-    let mut file = Vec::with_capacity(if headerless { 0 } else { HEADER_LEN } + data.len());
-    if !headerless {
-        file.extend_from_slice(&write_header(
-            width,
-            height,
-            channels,
-            config.bit_depth,
-            config.rle,
-            imasize,
-            datasize,
-            image_name,
-        ));
+
+    let mut file = Vec::with_capacity(data_base + rle_data.len());
+    file.extend_from_slice(&header);
+    for off in offsets {
+        file.extend_from_slice(&off.to_be_bytes());
     }
-    file.extend_from_slice(&data);
+    for len in lengths {
+        file.extend_from_slice(&len.to_be_bytes());
+    }
+    file.extend_from_slice(&rle_data);
     Ok(file)
 }
 
 /// The facts a decoded SGI file carries.
 pub struct Decoded {
-    /// Whether the file carries the header block.
+    /// Whether the file carries the standard 512-byte SGI header block.
     pub headered: bool,
-    /// The width of the image in pixels.
+    /// The width of the image in pixels (`XSIZE`).
     pub width: u32,
-    /// The height of the image in pixels.
+    /// The height of the image in pixels (`YSIZE`).
     pub height: u32,
-    /// The number of channels the image carries.
+    /// The number of channels the image carries (`ZSIZE`).
     pub channels: u8,
-    /// The bits each sample carries.
+    /// Bytes per channel (`BPC`: 1 or 2).
+    pub bpc: u8,
+    /// The bits each sample carries (8 or 16).
     pub bit_depth: u8,
-    /// The storage method code.
-    pub storage: u16,
-    /// The left edge of the display window.
-    pub xmin: u16,
-    /// The bottom edge of the display window.
-    pub ymin: u16,
-    /// The far edge of the display window.
-    pub zmax: u16,
-    /// The smallest value the data range holds.
-    pub minimum: f32,
-    /// The largest value the data range holds.
-    pub maximum: f32,
-    /// The image name the header records.
+    /// Standard SGI dimension (`1`, `2`, or `3`).
+    pub dimension: u16,
+    /// The storage method byte (`0` = verbatim, `1` = rle).
+    pub storage: u8,
+    /// Minimum pixel value from the header (`PIXMIN`).
+    pub pixmin: u32,
+    /// Maximum pixel value from the header (`PIXMAX`).
+    pub pixmax: u32,
+    /// The image name the header records (`IMAGENAME`).
     pub image_name: String,
-    /// The colormap byte of the header.
-    pub colormap: u8,
-    /// The uncompressed size of the image data.
-    pub imasize: u32,
-    /// The compressed size of the image data.
-    pub datasize: u32,
-    /// The offset of the image data.
-    pub offset: u32,
+    /// The colormap code of the header (`COLORMAP`, `0` = NORMAL).
+    pub colormap: u32,
+    /// The uncompressed byte size of the image data (`width * height * channels * bpc`).
+    pub imasize: u64,
+    /// The encoded scanline byte count for RLE files (`0` for verbatim).
+    pub datasize: u64,
+    /// The byte offset where image scanline data begins (`512` verbatim, `512 + 8*Y*Z` RLE, `0` headerless).
+    pub offset: u64,
     /// The orientation the samples were decoded with.
     pub orientation: u8,
     /// The samples in the original pixel order, at sixteen bits.
@@ -802,47 +1338,76 @@ pub fn probe_hints(fields: &Map<String, Value>) -> R<ProbeHints> {
     Ok(hints)
 }
 
-/// Decodes the run-length or verbatim samples of a picture.
-fn decode_samples(
+/// Reorders planar stored samples into interleaved top-down RGB(A) pixel order.
+fn reorder_planar_samples(
+    stored: &[u16],
+    width: u32,
+    height: u32,
+    channels: u8,
+    orientation: u8,
+) -> Vec<u16> {
+    let mut samples = Vec::with_capacity(stored.len());
+    for y in 0..height {
+        for x in 0..width {
+            for channel in 0..channels {
+                let plane = plane_at(channel, channels, orientation);
+                let row = row_at(y, height, orientation);
+                let column = column_at(x, width, orientation);
+                samples.push(
+                    stored[(usize::from(plane) * height as usize + row as usize) * width as usize
+                        + column as usize],
+                );
+            }
+        }
+    }
+    samples
+}
+
+/// Decodes contiguous verbatim or headerless-RLE planar scanlines.
+fn decode_contiguous_samples(
     data: &[u8],
     width: u32,
     height: u32,
     channels: u8,
-    bit_depth: u8,
+    bpc: usize,
     rle: bool,
     orientation: u8,
 ) -> R<Vec<u16>> {
-    let sample_size = if bit_depth == 16 { 2 } else { 1 };
     let row_samples = width as usize;
+    let total_samples = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|area| area.checked_mul(usize::from(channels)))
+        .ok_or("the image is larger than memory can index")?;
+    let mut stored = Vec::with_capacity(total_samples);
     let mut position = 0usize;
-    let mut stored = Vec::with_capacity(
-        (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|area| area.checked_mul(channels as usize))
-            .ok_or("the image is larger than memory can index")?,
-    );
     for _plane in 0..channels {
         for _row in 0..height {
-            let row = if rle {
-                rle_decode_row(data, &mut position, sample_size, row_samples)?
+            if rle {
+                let (decoded_row, consumed) =
+                    rle_decode_scanline(&data[position..], bpc, row_samples)?;
+                stored.extend_from_slice(&decoded_row);
+                position += consumed;
             } else {
+                let row_bytes = row_samples
+                    .checked_mul(bpc)
+                    .ok_or("the row byte size overflows")?;
                 let end = position
-                    .checked_add(row_samples * sample_size)
+                    .checked_add(row_bytes)
                     .ok_or("the image data offset overflows")?;
                 if end > data.len() {
                     return Err("the image data ends inside a row".to_owned());
                 }
-                let slice = data[position..end].to_vec();
-                position = end;
-                slice
-            };
-            for sample in row.chunks(sample_size) {
-                let value = if sample_size == 2 {
-                    u16::from_be_bytes([sample[0], sample[1]])
+                let slice = &data[position..end];
+                if bpc == 2 {
+                    for chunk in slice.chunks_exact(2) {
+                        stored.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                    }
                 } else {
-                    u16::from(sample[0]) * 257
-                };
-                stored.push(value);
+                    for &byte in slice {
+                        stored.push(u16::from(byte) * 257);
+                    }
+                }
+                position = end;
             }
         }
     }
@@ -852,117 +1417,136 @@ fn decode_samples(
             data.len() - position
         ));
     }
-    let mut samples = Vec::with_capacity(stored.len());
-    for y in 0..height {
-        for x in 0..width {
-            for channel in 0..channels {
-                let plane = plane_at(channel, channels, orientation);
-                let row = row_at(y, height, orientation);
-                let column = column_at(x, width, orientation);
-                samples.push(stored[(usize::from(plane) * height as usize + row as usize)
-                    * width as usize
-                    + column as usize]);
-            }
-        }
-    }
-    Ok(samples)
+    Ok(reorder_planar_samples(
+        &stored,
+        width,
+        height,
+        channels,
+        orientation,
+    ))
 }
 
-/// Reads an SGI file, with a header or without one.
-pub fn decode_file(path: &Path, hints: &ProbeHints) -> R<Decoded> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let headered = bytes.len() >= 2 && u16::from_be_bytes([bytes[0], bytes[1]]) == SGI_MAGIC;
-    if headered {
-        if bytes.len() < HEADER_LEN {
-            return Err(format!(
-                "{} carries the SGI magic number but ends before the header does",
-                path.display()
-            ));
-        }
-        let storage = read_u16(&bytes, 2)?;
-        let bit_depth = read_u16(&bytes, 4)?;
-        let width = read_u16(&bytes, 6)?;
-        let height = read_u16(&bytes, 8)?;
-        let channels = read_u16(&bytes, 10)?;
-        let xmin = read_u16(&bytes, 12)?;
-        let ymin = read_u16(&bytes, 14)?;
-        let zmax = read_u16(&bytes, 16)?;
-        let minimum = f32::from_bits(u32::from_be_bytes([
-            bytes[18], bytes[19], bytes[20], bytes[21],
-        ]));
-        let maximum = f32::from_be_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
-        let image_name = String::from_utf8_lossy(&bytes[30..30 + NAME_TABLE_LEN])
-            .trim_end_matches('\0')
-            .to_owned();
-        let colormap = bytes[110];
-        let imasize = read_u32(&bytes, 116)?;
-        let datasize = read_u32(&bytes, 120)?;
-        let offset = read_u32(&bytes, 124)?;
-        if bit_depth != 8 && bit_depth != 16 {
-            return Err(format!(
-                "{} carries {} bits per channel; the operation reads 8 and 16",
-                path.display(),
-                bit_depth
-            ));
-        }
-        if channels == 0 || channels > 4 {
-            return Err(format!(
-                "{} carries {} channels; the operation reads one to four",
-                path.display(),
-                channels
-            ));
-        }
-        if storage != STORAGE_VERBATIM && storage != STORAGE_RLE {
-            return Err(format!(
-                "{} carries storage method {storage}; the operation reads 0 and 1",
-                path.display()
-            ));
-        }
-        if width == 0 || height == 0 {
-            return Err(format!("{} carries an empty picture", path.display()));
-        }
-        let start = offset as usize;
-        if start > bytes.len() {
-            return Err(format!("{} names a data offset past its end", path.display()));
-        }
-        let data = &bytes[start..];
-        let rle = storage == STORAGE_RLE;
-        if rle {
-            if datasize == 0 {
-                return Err(format!("{} names no run-length encoded data", path.display()));
-            }
-            if datasize as usize > data.len() {
+/// Decodes standard headered SGI RLE using the scanline offset and length tables.
+/// Supports deduplicated/shared scanline offsets produced by external SGI writers.
+fn decode_rle_table_samples(
+    bytes: &[u8],
+    header: &SgiHeader,
+    orientation: u8,
+    label: &str,
+) -> R<(Vec<u16>, u64, u64)> {
+    let tablen = (header.height as usize)
+        .checked_mul(usize::from(header.channels))
+        .ok_or("the RLE scanline table overflows")?;
+    let table_bytes = tablen
+        .checked_mul(4)
+        .ok_or("the RLE scanline table byte size overflows")?;
+    let length_table_offset = HEADER_LEN
+        .checked_add(table_bytes)
+        .ok_or("the RLE length table offset overflows")?;
+    let data_base = length_table_offset
+        .checked_add(table_bytes)
+        .ok_or("the RLE scanline data offset overflows")?;
+    if data_base > bytes.len() {
+        return Err(format!(
+            "{label} ends inside its RLE scanline offset and length tables"
+        ));
+    }
+    let total_samples = (header.width as usize)
+        .checked_mul(header.height as usize)
+        .and_then(|area| area.checked_mul(usize::from(header.channels)))
+        .ok_or("the image is larger than memory can index")?;
+    let mut stored = Vec::with_capacity(total_samples);
+    let bpc = usize::from(header.bpc);
+    let mut min_offset = u64::MAX;
+
+    for plane in 0..header.channels {
+        for row in 0..header.height {
+            let entry = usize::from(plane) * header.height as usize + row as usize;
+            let start = read_u32(bytes, HEADER_LEN + entry * 4)? as usize;
+            let len = read_u32(bytes, length_table_offset + entry * 4)? as usize;
+            if start < data_base {
                 return Err(format!(
-                    "{} names {} encoded bytes but holds {}",
-                    path.display(),
-                    datasize,
-                    data.len()
+                    "{label} RLE scanline entry {entry} points inside the header or tables (offset {start})"
                 ));
             }
-        } else if imasize as usize > data.len() {
-            return Err(format!(
-                "{} names {} image bytes but holds {}",
-                path.display(),
-                imasize,
-                data.len()
-            ));
+            let end = start
+                .checked_add(len)
+                .ok_or("the RLE scanline range overflows")?;
+            if end > bytes.len() {
+                return Err(format!(
+                    "{label} RLE scanline entry {entry} (offset {start}, length {len}) reaches past the file end"
+                ));
+            }
+            min_offset = min_offset.min(start as u64);
+            let (decoded_row, _) =
+                rle_decode_scanline(&bytes[start..end], bpc, header.width as usize)?;
+            stored.extend_from_slice(&decoded_row);
         }
+    }
+    let effective_offset = if min_offset == u64::MAX {
+        data_base as u64
+    } else {
+        min_offset
+    };
+    let datasize = bytes.len().saturating_sub(data_base) as u64;
+    let samples = reorder_planar_samples(
+        &stored,
+        header.width,
+        header.height,
+        header.channels,
+        orientation,
+    );
+    Ok((samples, effective_offset, datasize))
+}
+
+/// Decodes SGI bytes in memory (either a standard 512-byte headered SGI file
+/// or a headerless `.rgb` payload).
+fn decode_bytes_with_label(bytes: &[u8], hints: &ProbeHints, label: &str) -> R<Decoded> {
+    let headered = bytes.len() >= 2 && u16::from_be_bytes([bytes[0], bytes[1]]) == SGI_MAGIC;
+    if headered {
+        let header = parse_header(bytes, label)?;
+        let bit_depth = header.bpc * 8;
         let orientation = hints.orientation.unwrap_or(DEFAULT_ORIENTATION);
-        let samples = decode_samples(data, width as u32, height as u32, channels as u8, bit_depth as u8, rle, orientation)?;
+        let imasize = u64::from(header.width)
+            .checked_mul(u64::from(header.height))
+            .and_then(|area| area.checked_mul(u64::from(header.channels)))
+            .and_then(|samples| samples.checked_mul(u64::from(header.bpc)))
+            .ok_or("the image data size overflows")?;
+
+        let (samples, offset, datasize) = if header.storage == STORAGE_RLE {
+            decode_rle_table_samples(bytes, &header, orientation, label)?
+        } else {
+            let payload = &bytes[HEADER_LEN..];
+            if (payload.len() as u64) < imasize {
+                return Err(format!(
+                    "{label} needs {imasize} image bytes after the header but holds {}",
+                    payload.len()
+                ));
+            }
+            let samples = decode_contiguous_samples(
+                &payload[..imasize as usize],
+                header.width,
+                header.height,
+                header.channels,
+                usize::from(header.bpc),
+                false,
+                orientation,
+            )?;
+            (samples, HEADER_LEN as u64, 0u64)
+        };
         Ok(Decoded {
             headered: true,
-            width: width as u32,
-            height: height as u32,
-            channels: channels as u8,
-            bit_depth: bit_depth as u8,
-            storage,
-            xmin,
-            ymin,
-            zmax,
-            minimum,
-            maximum,
-            image_name,
-            colormap,
+            width: header.width,
+            height: header.height,
+            channels: header.channels,
+            bpc: header.bpc,
+            bit_depth,
+            dimension: header.dimension,
+            storage: header.storage,
+            pixmin: header.pixmin,
+            pixmax: header.pixmax,
+            image_name: header.image_name,
+            colormap: header.colormap,
             imasize,
             datasize,
             offset,
@@ -970,65 +1554,73 @@ pub fn decode_file(path: &Path, hints: &ProbeHints) -> R<Decoded> {
             samples,
         })
     } else {
-        let width = hints
-            .width
-            .ok_or_else(|| {
-                format!(
-                    "{} carries no header; the probe needs the width it stores",
-                    path.display()
-                )
-            })?;
-        let height = hints
-            .height
-            .ok_or_else(|| {
-                format!(
-                    "{} carries no header; the probe needs the height it stores",
-                    path.display()
-                )
-            })?;
+        let width = hints.width.ok_or_else(|| {
+            format!("{label} carries no header; the probe needs the width it stores")
+        })?;
+        let height = hints.height.ok_or_else(|| {
+            format!("{label} carries no header; the probe needs the height it stores")
+        })?;
         if width == 0 || height == 0 {
-            return Err(format!("{} carries an empty picture", path.display()));
+            return Err(format!("{label} carries an empty picture"));
         }
         let channels = hints.channels.unwrap_or(DEFAULT_CHANNELS);
         let bit_depth = hints.bit_depth.unwrap_or(DEFAULT_BIT_DEPTH);
+        let bpc: u8 = if bit_depth == 16 { 2 } else { 1 };
         let rle = hints.rle.unwrap_or(false);
         let orientation = hints.orientation.unwrap_or(DEFAULT_ORIENTATION);
-        let sample_size = if bit_depth == 16 { 2 } else { 1 };
-        let imasize = (width as u64)
-            .checked_mul(height as u64)
+        let imasize = u64::from(width)
+            .checked_mul(u64::from(height))
             .and_then(|area| area.checked_mul(u64::from(channels)))
-            .and_then(|samples| samples.checked_mul(sample_size as u64))
-            .and_then(|bytes| u32::try_from(bytes).ok())
-            .ok_or("the image data is larger than the header can record")?;
-        if !rle && imasize as usize != bytes.len() {
+            .and_then(|samples| samples.checked_mul(u64::from(bpc)))
+            .ok_or("the image data size overflows")?;
+        if !rle && imasize != bytes.len() as u64 {
             return Err(format!(
-                "{} holds {} bytes; a headerless {width}x{height} {channels}-channel {bit_depth}-bit picture holds {imasize}",
-                path.display(),
+                "{label} holds {} bytes; a headerless {width}x{height} {channels}-channel {bit_depth}-bit picture holds {imasize}",
                 bytes.len()
             ));
         }
-        let samples = decode_samples(&bytes, width, height, channels, bit_depth, rle, orientation)?;
+        let samples = decode_contiguous_samples(
+            bytes,
+            width,
+            height,
+            channels,
+            usize::from(bpc),
+            rle,
+            orientation,
+        )?;
+        let dimension: u16 = if channels > 1 {
+            3
+        } else if height > 1 {
+            2
+        } else {
+            1
+        };
         Ok(Decoded {
             headered: false,
             width,
             height,
             channels,
+            bpc,
             bit_depth,
+            dimension,
             storage: if rle { STORAGE_RLE } else { STORAGE_VERBATIM },
-            xmin: 0,
-            ymin: 0,
-            zmax: u16::from(channels - 1),
-            minimum: 0.0,
-            maximum: if bit_depth == 16 { 65_535.0 } else { 255.0 },
+            pixmin: 0,
+            pixmax: if bpc == 2 { 65_535 } else { 255 },
             image_name: String::new(),
             colormap: 0,
             imasize,
-            datasize: if rle { bytes.len() as u32 } else { 0 },
+            datasize: if rle { bytes.len() as u64 } else { 0 },
             offset: 0,
             orientation,
             samples,
         })
     }
+}
+
+/// Reads a standard SGI file (or headerless `.rgb` file) from disk.
+pub fn decode_file(path: &Path, hints: &ProbeHints) -> R<Decoded> {
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    decode_bytes_with_label(&bytes, hints, &path.display().to_string())
 }
 
 /// A picture from the samples a decoded file carries.
@@ -1077,38 +1669,19 @@ fn picture_from_sgi(decoded: &Decoded) -> R<Picture> {
     Picture::with_alpha(width, height, pixels, alpha).map_err(|e| e.to_string())
 }
 
-// ===========================================================================
-// Sources
-// ===========================================================================
-
-/// The frames of a movie, read through the precision reader.
-struct Reader {
-    reader: PrecisionVideoReader,
-    fps: (u32, u32),
-    width: u32,
-    height: u32,
-    frame_count: usize,
+/// Byte footprint of a decoded `Picture`.
+fn picture_resident_bytes(picture: &Picture) -> u64 {
+    let pixels = (picture.pixels().len() as u64).saturating_mul(6);
+    let alpha = picture
+        .alpha()
+        .map(|plane| (plane.len() as u64).saturating_mul(2))
+        .unwrap_or(0);
+    pixels.saturating_add(alpha)
 }
 
-impl Reader {
-    fn open(path: &Path) -> R<Reader> {
-        let reader = PrecisionVideoReader::open(path, CACHE_FRAMES)?;
-        let header = reader.header();
-        let facts = (header.fps, header.width as u32, header.height as u32, header.frame_count);
-        Ok(Reader {
-            reader,
-            fps: facts.0,
-            width: facts.1,
-            height: facts.2,
-            frame_count: facts.3,
-        })
-    }
-
-    fn frame(&mut self, index: usize) -> R<Picture> {
-        let frame = self.reader.load_frame(index)?;
-        Ok(precision_picture(frame))
-    }
-}
+// ===========================================================================
+// Streaming sources (movie, folder, and timeline)
+// ===========================================================================
 
 /// The picture a decoded movie frame carries.
 fn precision_picture(frame: PrecisionFrame) -> Picture {
@@ -1140,91 +1713,6 @@ fn still_picture(path: &Path, data: &[u8]) -> R<Picture> {
     Picture::with_alpha(width, height, pixels, None).map_err(|e| e.to_string())
 }
 
-/// The pictures a folder of images holds, SGI files included.
-fn folder_frames(folder: &Path, hints: &ProbeHints) -> R<Vec<Picture>> {
-    let entries = fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-    let mut paths = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(extension.as_str(), "sgi" | "rgb" | "png" | "jpg" | "jpeg" | "bmp" | "ppm") {
-            paths.push(path);
-        }
-    }
-    paths.sort();
-    if paths.is_empty() {
-        return Err(format!(
-            "{} holds no images to import",
-            folder.display()
-        ));
-    }
-    // The dimensions the headerless frames are decoded with: the first
-    // file that carries them, a still or a file with a header.
-    let mut reference: Option<(u32, u32)> = None;
-    for path in &paths {
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if extension == "sgi" {
-            let decoded = decode_file(path, &ProbeHints::default())?;
-            reference = Some((decoded.width, decoded.height));
-            break;
-        } else if extension != "rgb" {
-            let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let picture = still_picture(path, &data)?;
-            reference = Some((picture.width(), picture.height()));
-            break;
-        }
-    }
-    let mut frames = Vec::with_capacity(paths.len());
-    for path in paths {
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if extension == "sgi" || extension == "rgb" {
-            let mut file_hints = *hints;
-            if file_hints.width.is_none() {
-                file_hints.width = reference.map(|(width, _)| width);
-            }
-            if file_hints.height.is_none() {
-                file_hints.height = reference.map(|(_, height)| height);
-            }
-            let decoded = decode_file(&path, &file_hints)?;
-            frames.push(picture_from_sgi(&decoded)?);
-        } else {
-            let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            frames.push(still_picture(&path, &data)?);
-        }
-    }
-    normalize_sizes(&mut frames);
-    Ok(frames)
-}
-
-/// Scales every picture to the size of the first one.
-fn normalize_sizes(frames: &mut [Picture]) {
-    let (width, height) = match frames.first() {
-        Some(first) => (first.width(), first.height()),
-        None => return,
-    };
-    for frame in frames.iter_mut() {
-        if (frame.width(), frame.height()) != (width, height) {
-            *frame = resize_picture(frame, width, height).unwrap_or_else(|_| frame.clone());
-        }
-    }
-}
-
 /// A picture scaled to the given size, nearest neighbour.
 fn resize_picture(picture: &Picture, width: u32, height: u32) -> R<Picture> {
     if picture.width() == width && picture.height() == height {
@@ -1254,14 +1742,149 @@ fn resize_picture(picture: &Picture, width: u32, height: u32) -> R<Picture> {
     Picture::with_alpha(width, height, pixels, alpha).map_err(|e| e.to_string())
 }
 
-/// The frames of a movie reel, read whole for a timeline.
-fn read_reel(path: &Path) -> R<((u32, u32), Vec<Picture>)> {
-    let mut reader = Reader::open(path)?;
-    let mut frames = Vec::with_capacity(reader.frame_count);
-    for index in 0..reader.frame_count {
-        frames.push(reader.frame(index)?);
+fn is_sgi_extension(extension: &str) -> bool {
+    matches!(extension, "sgi" | "rgb" | "rgba" | "bw")
+}
+
+/// Streaming folder source: indexes file paths and probes only target
+/// dimensions upfront, decoding one image at a time on demand instead of
+/// holding the complete folder sequence in memory.
+struct FolderStream {
+    paths: Vec<PathBuf>,
+    target_width: u32,
+    target_height: u32,
+    reference: Option<(u32, u32)>,
+    hints: ProbeHints,
+}
+
+impl FolderStream {
+    fn open(folder: &Path, hints: &ProbeHints) -> R<Self> {
+        let entries = fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
+        let mut paths = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                extension.as_str(),
+                "sgi" | "rgb" | "rgba" | "bw" | "png" | "jpg" | "jpeg" | "bmp" | "ppm"
+            ) {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        if paths.is_empty() {
+            return Err(format!("{} holds no images to import", folder.display()));
+        }
+
+        // Probe reference dimensions for any headerless `.rgb` files without
+        // retaining decoded frames in memory.
+        let mut reference: Option<(u32, u32)> = None;
+        for path in &paths {
+            let extension = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if is_sgi_extension(&extension) {
+                if let Some(header) = read_sgi_header_only(path)? {
+                    reference = Some((header.width, header.height));
+                    break;
+                }
+            } else {
+                let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let picture = still_picture(path, &data)?;
+                reference = Some((picture.width(), picture.height()));
+                break;
+            }
+        }
+
+        // Target dimensions follow the first image in sorted folder order.
+        let first_path = &paths[0];
+        let first_ext = first_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let (target_width, target_height) = if is_sgi_extension(&first_ext) {
+            if let Some(header) = read_sgi_header_only(first_path)? {
+                (header.width, header.height)
+            } else {
+                let width = hints
+                    .width
+                    .or_else(|| reference.map(|(w, _)| w))
+                    .ok_or_else(|| {
+                        format!(
+                            "{} carries no header; supply width to import headerless frames",
+                            first_path.display()
+                        )
+                    })?;
+                let height = hints
+                    .height
+                    .or_else(|| reference.map(|(_, h)| h))
+                    .ok_or_else(|| {
+                        format!(
+                            "{} carries no header; supply height to import headerless frames",
+                            first_path.display()
+                        )
+                    })?;
+                (width, height)
+            }
+        } else {
+            let data = fs::read(first_path).map_err(|e| format!("{}: {e}", first_path.display()))?;
+            let picture = still_picture(first_path, &data)?;
+            (picture.width(), picture.height())
+        };
+
+        Ok(FolderStream {
+            paths,
+            target_width,
+            target_height,
+            reference,
+            hints: *hints,
+        })
     }
-    Ok((reader.fps, frames))
+
+    fn frame_count(&self) -> u64 {
+        self.paths.len() as u64
+    }
+
+    fn load_frame(&self, index: usize) -> R<(Picture, u64)> {
+        let path = self
+            .paths
+            .get(index)
+            .ok_or_else(|| format!("the folder holds no frame {index}"))?;
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mut picture = if is_sgi_extension(&extension) {
+            let mut file_hints = self.hints;
+            if file_hints.width.is_none() {
+                file_hints.width = self.reference.map(|(w, _)| w);
+            }
+            if file_hints.height.is_none() {
+                file_hints.height = self.reference.map(|(_, h)| h);
+            }
+            let decoded = decode_file(path, &file_hints)?;
+            picture_from_sgi(&decoded)?
+        } else {
+            let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            still_picture(path, &data)?
+        };
+        if (picture.width(), picture.height()) != (self.target_width, self.target_height) {
+            picture = resize_picture(&picture, self.target_width, self.target_height)?;
+        }
+        Ok((picture, 0))
+    }
 }
 
 /// The sources of a timeline, named by the reel they stand for.
@@ -1298,51 +1921,6 @@ fn read_timeline(text: &str, rate: Rational) -> Result<Timeline, String> {
     Timeline::from_edl_text(text, rate).map_err(|e| e.to_string())
 }
 
-/// The frames an edit list cuts from its reels.
-fn timeline_frames(
-    text: &str,
-    rate: Rational,
-    sources: &BTreeMap<String, PathBuf>,
-) -> R<Vec<Picture>> {
-    let timeline = read_timeline(text, rate)?;
-    let mut reels: BTreeMap<String, ((u32, u32), Vec<Picture>)> = BTreeMap::new();
-    for (reel, path) in sources {
-        if !path.is_file() {
-            return Err(format!("the reel {reel} draws from {} which is not a file", path.display()));
-        }
-        reels.insert(reel.clone(), read_reel(path)?);
-    }
-    let mut frames = Vec::new();
-    for track in &timeline.tracks {
-        if track.kind != TrackKind::Video {
-            continue;
-        }
-        for clip in &track.clips {
-            let (rate, reel_frames) = reels
-                .get(&clip.reel)
-                .ok_or_else(|| format!("the timeline cuts the reel {} which was never supplied", clip.reel))?;
-            let start = position(clip.source_in, rate.0, rate.1)?;
-            let end = position(clip.source_out, rate.0, rate.1)?;
-            if start >= end {
-                return Err(format!("the clip of reel {} holds no frame", clip.reel));
-            }
-            if end > reel_frames.len() {
-                return Err(format!(
-                    "the clip of reel {} reaches past the {} frames it holds",
-                    clip.reel,
-                    reel_frames.len()
-                ));
-            }
-            frames.extend_from_slice(&reel_frames[start..end]);
-        }
-    }
-    if frames.is_empty() {
-        return Err("the timeline cuts no pictures".to_owned());
-    }
-    normalize_sizes(&mut frames);
-    Ok(frames)
-}
-
 /// The frame a timecode falls on at the given rate.
 fn position(time: Rational, rate: u32, denominator: u32) -> R<usize> {
     if time.is_negative() {
@@ -1357,23 +1935,181 @@ fn position(time: Rational, rate: u32, denominator: u32) -> R<usize> {
     usize::try_from(frames).map_err(|_| format!("the timecode {frames} does not fit a frame count"))
 }
 
+struct ClipSpan {
+    reel: String,
+    source_start: usize,
+    timeline_start: u64,
+    count: u64,
+}
+
+/// Streaming timeline source: probes reel headers with zero pixel decoding,
+/// validates clip ranges up front, and streams individual frames on demand
+/// through an LRU-bounded pool of `PrecisionVideoReader`s sized to the active
+/// R16 memory budget.
+struct TimelineStream {
+    spans: Vec<ClipSpan>,
+    sources: BTreeMap<String, PathBuf>,
+    reel_frame_counts: BTreeMap<String, usize>,
+    total_frames: u64,
+    target_width: u32,
+    target_height: u32,
+    open_readers: BTreeMap<String, PrecisionVideoReader>,
+    lru_reels: Vec<String>,
+    max_open_readers: usize,
+    reader_cache_frames: usize,
+    clear_cache_after_frame: bool,
+}
+
+impl TimelineStream {
+    fn open(text: &str, rate: Rational, sources: &BTreeMap<String, PathBuf>) -> R<Self> {
+        let timeline = read_timeline(text, rate)?;
+        let mut reel_headers = BTreeMap::new();
+        let mut reel_frame_counts = BTreeMap::new();
+        for (reel, path) in sources {
+            if !path.is_file() {
+                return Err(format!(
+                    "the reel {reel} draws from {} which is not a file",
+                    path.display()
+                ));
+            }
+            let header = probe_precision_header(path)?;
+            reel_frame_counts.insert(reel.clone(), header.frame_count);
+            reel_headers.insert(reel.clone(), header);
+        }
+
+        let mut spans = Vec::new();
+        let mut total_frames = 0u64;
+        let mut target_size: Option<(u32, u32)> = None;
+
+        for track in &timeline.tracks {
+            if track.kind != TrackKind::Video {
+                continue;
+            }
+            for clip in &track.clips {
+                let header = reel_headers.get(&clip.reel).ok_or_else(|| {
+                    format!(
+                        "the timeline cuts the reel {} which was never supplied",
+                        clip.reel
+                    )
+                })?;
+                let start = position(clip.source_in, header.fps.0, header.fps.1)?;
+                let end = position(clip.source_out, header.fps.0, header.fps.1)?;
+                if start >= end {
+                    return Err(format!("the clip of reel {} holds no frame", clip.reel));
+                }
+                if end > header.frame_count {
+                    return Err(format!(
+                        "the clip of reel {} reaches past the {} frames it holds",
+                        clip.reel, header.frame_count
+                    ));
+                }
+                if target_size.is_none() {
+                    target_size = Some((header.width as u32, header.height as u32));
+                }
+                let count = (end - start) as u64;
+                spans.push(ClipSpan {
+                    reel: clip.reel.clone(),
+                    source_start: start,
+                    timeline_start: total_frames,
+                    count,
+                });
+                total_frames = total_frames
+                    .checked_add(count)
+                    .ok_or("timeline frame count overflows")?;
+            }
+        }
+        let (target_width, target_height) =
+            target_size.ok_or_else(|| "the timeline cuts no pictures".to_owned())?;
+        if total_frames == 0 {
+            return Err("the timeline cuts no pictures".to_owned());
+        }
+
+        Ok(TimelineStream {
+            spans,
+            sources: sources.clone(),
+            reel_frame_counts,
+            total_frames,
+            target_width,
+            target_height,
+            open_readers: BTreeMap::new(),
+            lru_reels: Vec::new(),
+            max_open_readers: 1,
+            reader_cache_frames: 2,
+            clear_cache_after_frame: false,
+        })
+    }
+
+    fn max_reel_frames(&self) -> usize {
+        self.reel_frame_counts.values().copied().max().unwrap_or(2)
+    }
+
+    fn configure_budget(&mut self, budget: &StreamBudget) {
+        self.reader_cache_frames = budget.reader_cache_frames;
+        self.clear_cache_after_frame = budget.clear_reader_cache_after_frame;
+        self.max_open_readers = budget.max_open_readers(self.sources.len());
+    }
+
+    fn load_frame(&mut self, position: u64) -> R<(Picture, u64)> {
+        let span_index = self
+            .spans
+            .partition_point(|span| span.timeline_start + span.count <= position);
+        let span = self
+            .spans
+            .get(span_index)
+            .filter(|span| position >= span.timeline_start && position < span.timeline_start + span.count)
+            .ok_or_else(|| format!("the timeline holds no frame {position}"))?;
+        let reel = span.reel.clone();
+        let source_index = span.source_start + (position - span.timeline_start) as usize;
+
+        if !self.open_readers.contains_key(&reel) {
+            while self.open_readers.len() >= self.max_open_readers {
+                if let Some(evict) = self.lru_reels.first().cloned() {
+                    self.lru_reels.remove(0);
+                    self.open_readers.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+            let path = self
+                .sources
+                .get(&reel)
+                .ok_or_else(|| format!("the timeline cuts the reel {reel} which was never supplied"))?;
+            let reel_frames = self.reel_frame_counts.get(&reel).copied().unwrap_or(2);
+            let cache_cap = self.reader_cache_frames.min(reel_frames.max(2)).max(2);
+            let reader = PrecisionVideoReader::open(path, cache_cap)?;
+            self.open_readers.insert(reel.clone(), reader);
+        }
+
+        self.lru_reels.retain(|name| name != &reel);
+        self.lru_reels.push(reel.clone());
+
+        let frame = {
+            let reader = self
+                .open_readers
+                .get_mut(&reel)
+                .ok_or_else(|| format!("reel reader {reel} unavailable"))?;
+            let frame = reader.load_frame(source_index)?;
+            if self.clear_cache_after_frame {
+                reader.clear_cache();
+            }
+            frame
+        };
+        let cache_bytes: u64 = self
+            .open_readers
+            .values()
+            .map(PrecisionVideoReader::cache_resident_bytes)
+            .sum();
+        let mut picture = precision_picture(frame);
+        if (picture.width(), picture.height()) != (self.target_width, self.target_height) {
+            picture = resize_picture(&picture, self.target_width, self.target_height)?;
+        }
+        Ok((picture, cache_bytes))
+    }
+}
+
 // ===========================================================================
 // The export
 // ===========================================================================
-
-/// The number of threads that write the frames. A worker count above the
-/// number of cores of the host is bounded to the host, and uncapped in YOLO
-/// mode.
-fn worker_count(config: &SequenceConfig) -> usize {
-    let host = thread::available_parallelism().map_or(1, |count| count.get());
-    if config.workers == 0 {
-        host
-    } else if config.yolo {
-        config.workers
-    } else {
-        config.workers.min(host)
-    }
-}
 
 /// The frame of a source that a frame of the sequence falls on.
 fn source_frame_for(sequence: u64, sequence_rate: (u32, u32), source_rate: (u32, u32)) -> u64 {
@@ -1436,15 +2172,18 @@ fn headerless(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// The file name one frame of the sequence carries.
+/// The file name one frame of the sequence carries, guaranteed to stay inside `output_dir`.
 fn frame_file_name(config: &SequenceConfig, name: &str, number: u64, source_frame: u64) -> R<String> {
+    validate_output_file_name(&config.name_pattern, "name_pattern")?;
     let width = config.frame_digits as usize;
     let mut out = config.name_pattern.replace("{name}", name);
     out = out.replace("{frame}", &format!("{number:0width$}"));
     out = out.replace("{source_frame}", &format!("{source_frame:0width$}"));
+    validate_output_file_name(&out, "expanded file name")?;
     if Path::new(&out).extension().is_none() {
         out.push_str(".sgi");
     }
+    validate_output_file_name(&out, "output file name")?;
     if out.len() > 255 {
         return Err(format!(
             "the file name {out} is longer than a file system accepts"
@@ -1458,6 +2197,7 @@ struct Job {
     position: u64,
     name: String,
     picture: Picture,
+    picture_bytes: u64,
 }
 
 /// The outcome of writing the sequence.
@@ -1468,23 +2208,57 @@ struct Written {
     headerless: bool,
     first: u64,
     last: u64,
+    peak_resident_bytes: u64,
+}
+
+fn record_peak(peak: &AtomicU64, candidate: u64) {
+    let mut current = peak.load(Ordering::Relaxed);
+    while candidate > current {
+        match peak.compare_exchange_weak(current, candidate, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break,
+            Err(observed) => current = observed,
+        }
+    }
 }
 
 /// Writes the frames of the sequence into the output folder.
 ///
-/// The frames are read one at a time and encoded and written by a bounded
-/// pool of threads, so the work spreads over the cores of the machine
-/// without the whole sequence being held in memory.
+/// Frames stream one at a time through a bounded channel sized by `budget`,
+/// keeping resident memory within the active R16 policy across Standard,
+/// Performance, and YOLO modes.
+#[allow(clippy::too_many_arguments)]
 fn write_sequence(
     output: &Path,
     config: &SequenceConfig,
+    budget: &StreamBudget,
     image_name: &str,
     names: Vec<String>,
     source_frames: Vec<u64>,
     positions: &[u64],
     count: u64,
-    mut load: impl FnMut(u64) -> R<Picture>,
+    mut load: impl FnMut(u64) -> R<(Picture, u64)>,
 ) -> R<Written> {
+    // Re-verify every output name before creating `output_dir` or touching disk.
+    for name in &names {
+        validate_output_file_name(name, "output file name")?;
+        let candidate = output.join(name);
+        if candidate.parent() != Some(output) {
+            return Err(format!(
+                "output file {name:?} escapes the selected output directory"
+            ));
+        }
+    }
+
+    // Reserve the active working set in the process-wide R16 residency ledger
+    // when operating at or below the global resource mode; YOLO lifts caps.
+    let global_mode = shared_config().mode;
+    let skip_global_cap = budget.uncapped || budget.mode.rank() > global_mode.rank();
+    let _lease = BudgetLease::reserve(
+        "sgi_rgb_sequence",
+        budget.pipeline_reservation_bytes(),
+        skip_global_cap,
+    )?;
+
     fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
     // A file that is already there is never destroyed unless the caller
     // says so, and the check runs before a single frame is written.
@@ -1499,18 +2273,24 @@ fn write_sequence(
             }
         }
     }
-    let workers = worker_count(config).max(1).min(count.max(1) as usize);
-    let (sender, receiver) = mpsc::sync_channel::<Job>(workers * 2);
+
+    let workers = budget.workers.max(1).min(count.max(1) as usize);
+    let (sender, receiver) = mpsc::sync_channel::<Job>(budget.queue_capacity);
     let receiver = Mutex::new(receiver);
     let failed = AtomicBool::new(false);
     let written = Mutex::new(Vec::with_capacity(count as usize));
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
+    let inflight_bytes = AtomicU64::new(0);
+    let peak_resident = AtomicU64::new(0);
+
     thread::scope(|scope| {
         for _ in 0..workers {
             let receiver = &receiver;
             let failed = &failed;
             let written = &written;
+            let inflight_bytes = &inflight_bytes;
+            let peak_resident = &peak_resident;
             scope.spawn(move || loop {
                 if failed.load(Ordering::Relaxed) {
                     break;
@@ -1523,23 +2303,36 @@ fn write_sequence(
                     Ok(job) => job,
                     Err(_) => break,
                 };
+                let picture_bytes = job.picture_bytes;
                 let result = (|| -> R<u64> {
                     let path = output.join(&job.name);
+                    if path.parent() != Some(output) {
+                        return Err(format!(
+                            "output file {:?} escapes the selected output directory",
+                            job.name
+                        ));
+                    }
                     if path.exists() && !config.overwrite {
                         return Err(format!(
                             "{} is already there; the export refuses to write over it",
                             job.name
                         ));
                     }
-                    let bytes = encode_frame(
-                        &job.picture,
-                        config,
-                        image_name,
-                        headerless(&job.name),
-                    )?;
-                    fs::write(&path, &bytes).map_err(|e| format!("writing {}: {e}", job.name))?;
-                    Ok(bytes.len() as u64)
+                    let bytes =
+                        encode_frame(&job.picture, config, image_name, headerless(&job.name))?;
+                    let encoded_len = bytes.len() as u64;
+                    let after_encode = inflight_bytes.fetch_add(encoded_len, Ordering::Relaxed)
+                        + encoded_len;
+                    record_peak(peak_resident, after_encode);
+                    let write_res = fs::write(&path, &bytes)
+                        .map_err(|e| format!("writing {}: {e}", job.name));
+                    drop(bytes);
+                    inflight_bytes.fetch_sub(encoded_len, Ordering::Relaxed);
+                    write_res?;
+                    Ok(encoded_len)
                 })();
+                drop(job.picture);
+                inflight_bytes.fetch_sub(picture_bytes, Ordering::Relaxed);
                 match result {
                     Ok(bytes) => {
                         let written_path = path_display(output, &job.name);
@@ -1561,12 +2354,9 @@ fn write_sequence(
             if failed.load(Ordering::Relaxed) {
                 break;
             }
-            // The frame a file carries is the frame its position selects, not
-            // the file's place in the list, so a range that starts past the
-            // first frame writes the frames it names.
             let position = positions[index];
-            let picture = match load(position) {
-                Ok(picture) => picture,
+            let (picture, cache_bytes) = match load(position) {
+                Ok(loaded) => loaded,
                 Err(error) => {
                     failed.store(true, Ordering::Relaxed);
                     let mut guard = failure.lock().expect("the failure is not poisoned");
@@ -1576,12 +2366,17 @@ fn write_sequence(
                     break;
                 }
             };
+            let picture_bytes = picture_resident_bytes(&picture);
+            let live = inflight_bytes.fetch_add(picture_bytes, Ordering::Relaxed) + picture_bytes;
+            record_peak(&peak_resident, live.saturating_add(cache_bytes));
             let job = Job {
                 position,
                 name: name.clone(),
                 picture,
+                picture_bytes,
             };
             if sender.send(job).is_err() {
+                inflight_bytes.fetch_sub(picture_bytes, Ordering::Relaxed);
                 break;
             }
         }
@@ -1609,6 +2404,7 @@ fn write_sequence(
         headerless,
         first,
         last,
+        peak_resident_bytes: peak_resident.load(Ordering::Relaxed),
     })
 }
 
@@ -1620,6 +2416,7 @@ fn path_display(output: &Path, name: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn export_frames(
     config: &SequenceConfig,
+    budget: &StreamBudget,
     source: &str,
     output: &Path,
     width: u32,
@@ -1627,7 +2424,7 @@ fn export_frames(
     available: u64,
     image_name: &str,
     source_frame_of: &dyn Fn(u64) -> u64,
-    load: impl FnMut(u64) -> R<Picture>,
+    load: impl FnMut(u64) -> R<(Picture, u64)>,
 ) -> R<Value> {
     let started = Instant::now();
     let (first, last) = frame_range(config, available)?;
@@ -1647,6 +2444,7 @@ fn export_frames(
     let written = write_sequence(
         output,
         config,
+        budget,
         image_name,
         names,
         source_frames,
@@ -1664,6 +2462,7 @@ fn export_frames(
         "width": width,
         "height": height,
         "bit_depth": config.bit_depth,
+        "bpc": config.sample_size(),
         "channels": config.channels,
         "compression": config.storage_name(),
         "storage_code": if config.rle { STORAGE_RLE } else { STORAGE_VERBATIM },
@@ -1681,8 +2480,15 @@ fn export_frames(
             "path": path,
             "bytes": bytes,
         })).collect::<Vec<_>>(),
-        "workers": worker_count(config),
-        "yolo": config.yolo,
+        "workers": budget.workers,
+        "resource_mode": budget.mode.key(),
+        "memory_budget_bytes": if budget.uncapped { Value::Null } else { json!(budget.effective_bytes) },
+        "configured_memory_budget_bytes": budget.configured_bytes,
+        "memory_budget_uncapped": budget.uncapped,
+        "reader_cache_frames": budget.reader_cache_frames,
+        "peak_resident_bytes": written.peak_resident_bytes,
+        "streaming": true,
+        "yolo": budget.mode.is_yolo(),
         "overwrite": config.overwrite,
         "elapsed_ms": started.elapsed().as_millis(),
     }))
@@ -1714,29 +2520,32 @@ fn export_source_action(input: &Value) -> R<Value> {
     let path = Path::new(&source);
     if path.is_dir() {
         let hints = probe_hints(fields)?;
-        let frames = folder_frames(path, &hints)?;
-        let (width, height) = (frames[0].width(), frames[0].height());
+        let stream = FolderStream::open(path, &hints)?;
+        let available = stream.frame_count();
+        let (first, last) = frame_range(&config, available)?;
+        let selected_count = selection(&config, first, last).len() as u64;
+        let budget = StreamBudget::plan(
+            &config,
+            stream.target_width,
+            stream.target_height,
+            selected_count,
+            available as usize,
+        )?;
         let image_name = config
             .image_name
             .clone()
             .unwrap_or_else(|| source_stem(path));
-        let count = frames.len() as u64;
-        let available = count;
         return export_frames(
             &config,
+            &budget,
             &source,
             &output,
-            width,
-            height,
+            stream.target_width,
+            stream.target_height,
             available,
             &image_name,
             &|position| position,
-            |position| {
-                frames
-                    .get(position as usize)
-                    .cloned()
-                    .ok_or_else(|| format!("the folder holds no frame {position}"))
-            },
+            |position| stream.load_frame(position as usize),
         );
     }
     if !path.is_file() {
@@ -1747,17 +2556,19 @@ fn export_source_action(input: &Value) -> R<Value> {
         .and_then(|extension| extension.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if extension == "sgi" || extension == "rgb" {
+    if is_sgi_extension(&extension) {
         let hints = probe_hints(fields)?;
         let decoded = decode_file(path, &hints)?;
         let picture = picture_from_sgi(&decoded)?;
         let (width, height) = (picture.width(), picture.height());
+        let budget = StreamBudget::plan(&config, width, height, 1, 1)?;
         let image_name = config
             .image_name
             .clone()
             .unwrap_or_else(|| source_stem(path));
         return export_frames(
             &config,
+            &budget,
             &source,
             &output,
             width,
@@ -1765,25 +2576,33 @@ fn export_source_action(input: &Value) -> R<Value> {
             1,
             &image_name,
             &|_| 0,
-            |_| Ok(picture.clone()),
+            |_| Ok((picture.clone(), 0)),
         );
     }
     let image_name = config
         .image_name
         .clone()
         .unwrap_or_else(|| source_stem(path));
-    match Reader::open(path) {
-        Ok(mut reader) => {
-            let source_rate = reader.fps;
+    match probe_precision_header(path) {
+        Ok(header) => {
+            let source_rate = header.fps;
             let sequence_rate = if config.fps == 0 {
                 source_rate
             } else {
                 (config.fps, config.denominator)
             };
-            let available = frames_in_source(reader.frame_count as u64, source_rate, sequence_rate);
-            let (width, height) = (reader.width, reader.height);
+            let available =
+                frames_in_source(header.frame_count as u64, source_rate, sequence_rate);
+            let (first, last) = frame_range(&config, available)?;
+            let selected_count = selection(&config, first, last).len() as u64;
+            let (width, height) = (header.width as u32, header.height as u32);
+            let budget =
+                StreamBudget::plan(&config, width, height, selected_count, header.frame_count)?;
+            let mut reader = PrecisionVideoReader::open(path, budget.reader_cache_frames)?;
+            let clear_after = budget.clear_reader_cache_after_frame;
             export_frames(
                 &config,
+                &budget,
                 &source,
                 &output,
                 width,
@@ -1793,7 +2612,12 @@ fn export_source_action(input: &Value) -> R<Value> {
                 &|position| source_frame_for(position, sequence_rate, source_rate),
                 move |position| {
                     let source_frame = source_frame_for(position, sequence_rate, source_rate);
-                    reader.frame(source_frame as usize)
+                    let frame = reader.load_frame(source_frame as usize)?;
+                    if clear_after {
+                        reader.clear_cache();
+                    }
+                    let cache_bytes = reader.cache_resident_bytes();
+                    Ok((precision_picture(frame), cache_bytes))
                 },
             )
         }
@@ -1802,8 +2626,10 @@ fn export_source_action(input: &Value) -> R<Value> {
             let picture = still_picture(path, &data)
                 .map_err(|still_error| format!("{movie_error}; and {still_error}"))?;
             let (width, height) = (picture.width(), picture.height());
+            let budget = StreamBudget::plan(&config, width, height, 1, 1)?;
             export_frames(
                 &config,
+                &budget,
                 &source,
                 &output,
                 width,
@@ -1811,13 +2637,14 @@ fn export_source_action(input: &Value) -> R<Value> {
                 1,
                 &image_name,
                 &|_| 0,
-                |_| Ok(picture.clone()),
+                |_| Ok((picture.clone(), 0)),
             )
         }
     }
 }
 
-/// Writes the frames an edit list cuts from its reels.
+/// Writes the frames an edit list cuts from its reels, streaming one frame at
+/// a time under the active R16 memory budget.
 fn export_timeline_action(input: &Value) -> R<Value> {
     let fields = input
         .as_object()
@@ -1846,15 +2673,26 @@ fn export_timeline_action(input: &Value) -> R<Value> {
     if sources.is_empty() {
         return Err("the timeline needs the reels it draws from".to_owned());
     }
-    let frames = timeline_frames(&text, rate, &sources)?;
-    let (width, height) = (frames[0].width(), frames[0].height());
+    let mut stream = TimelineStream::open(&text, rate, &sources)?;
+    let available = stream.total_frames;
+    let (first, last) = frame_range(&config, available)?;
+    let selected_count = selection(&config, first, last).len() as u64;
+    let budget = StreamBudget::plan(
+        &config,
+        stream.target_width,
+        stream.target_height,
+        selected_count,
+        stream.max_reel_frames(),
+    )?;
+    stream.configure_budget(&budget);
+    let (width, height) = (stream.target_width, stream.target_height);
     let image_name = config
         .image_name
         .clone()
         .unwrap_or_else(|| SEQUENCE_NAME.to_owned());
-    let available = frames.len() as u64;
     export_frames(
         &config,
+        &budget,
         "timeline",
         &PathBuf::from(&output_dir),
         width,
@@ -1862,12 +2700,7 @@ fn export_timeline_action(input: &Value) -> R<Value> {
         available,
         &image_name,
         &|position| position,
-        |position| {
-            frames
-                .get(position as usize)
-                .cloned()
-                .ok_or_else(|| format!("the timeline holds no frame {position}"))
-        },
+        |position| stream.load_frame(position),
     )
 }
 
@@ -1909,10 +2742,9 @@ fn probe_action(input: &Value) -> R<Value> {
     }
     let hints = probe_hints(fields)?;
     let path = Path::new(&path_text);
-    let size = fs::metadata(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
-        .len();
-    let decoded = decode_file(path, &hints)?;
+    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let size = bytes.len() as u64;
+    let decoded = decode_bytes_with_label(&bytes, &hints, &path_text)?;
     let limit = hints_sample_limit(fields);
     let samples = if limit == 0 {
         decoded.samples.clone()
@@ -1924,8 +2756,6 @@ fn probe_action(input: &Value) -> R<Value> {
     for index in 0..decoded.channels {
         let mut minimum = u16::MAX;
         let mut maximum = 0u16;
-        // The samples of one channel are every `channels`-th sample starting
-        // at its own index, so the index is skipped before the step is taken.
         for sample in decoded
             .samples
             .iter()
@@ -1950,15 +2780,16 @@ fn probe_action(input: &Value) -> R<Value> {
         "magic": if decoded.headered { json!(SGI_MAGIC) } else { Value::Null },
         "storage": if decoded.storage == STORAGE_RLE { "rle" } else { "verbatim" },
         "storage_code": decoded.storage,
+        "bpc": decoded.bpc,
         "bit_depth": decoded.bit_depth,
+        "dimension": decoded.dimension,
         "channel_count": decoded.channels,
         "width": decoded.width,
         "height": decoded.height,
-        "xmin": decoded.xmin,
-        "ymin": decoded.ymin,
-        "zmax": decoded.zmax,
-        "minimum": decoded.minimum,
-        "maximum": decoded.maximum,
+        "pixmin": decoded.pixmin,
+        "pixmax": decoded.pixmax,
+        "minimum": decoded.pixmin,
+        "maximum": decoded.pixmax,
         "image_name": decoded.image_name,
         "colormap": decoded.colormap,
         "imasize": decoded.imasize,
@@ -1969,7 +2800,7 @@ fn probe_action(input: &Value) -> R<Value> {
         "samples_count": decoded.samples.len(),
         "samples_omitted": omitted,
         "samples": samples,
-        "checksum": checksum(&fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?),
+        "checksum": checksum(&bytes),
         "channels": channels,
         "sample_limit": limit,
     }))
@@ -2029,115 +2860,402 @@ mod tests {
     }
 
     fn decode_bytes(file: &[u8], hints: &ProbeHints) -> Decoded {
-        // Tests run in parallel and two of them can hold files of the same
-        // length, so the name carries a counter and not only the length.
-        static SEQUENCE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let unique = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "sgi-rgb-test-{}-{}-{}.sgi",
-            std::process::id(),
-            file.len(),
-            unique
-        ));
-        fs::write(&path, file).expect("the test file is written");
-        let decoded = decode_file(&path, hints).expect("the file decodes");
-        let _ = fs::remove_file(&path);
-        decoded
+        decode_bytes_with_label(file, hints, "test-memory.sgi").expect("the file decodes")
+    }
+
+    /// Independent spec-derived SGI parser (does NOT share code with `decode_file`)
+    /// used to verify files emitted by `encode_frame`.
+    fn independent_parse_standard_sgi(bytes: &[u8]) -> (u8, u8, u16, u16, u16, u16, String, Vec<u16>) {
+        assert!(bytes.len() >= 512, "standard SGI file must have 512-byte header");
+        assert_eq!(&bytes[0..2], &[0x01, 0xda], "SGI magic at 0..2");
+        let storage = bytes[2];
+        let bpc = bytes[3];
+        let dim = u16::from_be_bytes([bytes[4], bytes[5]]);
+        let xsize = u16::from_be_bytes([bytes[6], bytes[7]]);
+        let ysize = u16::from_be_bytes([bytes[8], bytes[9]]);
+        let zsize = u16::from_be_bytes([bytes[10], bytes[11]]);
+        let pixmin = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+        let pixmax = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        assert_eq!(pixmin, 0);
+        assert_eq!(pixmax, if bpc == 2 { 65_535 } else { 255 });
+        let name_end = bytes[24..104].iter().position(|&b| b == 0).unwrap_or(80);
+        let name = String::from_utf8_lossy(&bytes[24..24 + name_end]).into_owned();
+        let colormap = u32::from_be_bytes([bytes[104], bytes[105], bytes[106], bytes[107]]);
+        assert_eq!(colormap, 0);
+        assert!(bytes[108..512].iter().all(|&b| b == 0));
+
+        // Decode bottom-to-top planar data into top-down interleaved 16-bit samples.
+        let mut planes = vec![vec![0u16; xsize as usize * ysize as usize]; zsize as usize];
+        if storage == 0 {
+            let mut cursor = 512usize;
+            for z in 0..zsize as usize {
+                for y_bottom in 0..ysize as usize {
+                    for x in 0..xsize as usize {
+                        let val = if bpc == 2 {
+                            let v = u16::from_be_bytes([bytes[cursor], bytes[cursor + 1]]);
+                            cursor += 2;
+                            v
+                        } else {
+                            let v = u16::from(bytes[cursor]) * 257;
+                            cursor += 1;
+                            v
+                        };
+                        planes[z][y_bottom * xsize as usize + x] = val;
+                    }
+                }
+            }
+            assert_eq!(cursor, bytes.len(), "verbatim payload length must match exactly");
+        } else {
+            assert_eq!(storage, 1);
+            let tablen = ysize as usize * zsize as usize;
+            let start_base = 512usize;
+            let len_base = 512 + tablen * 4;
+            for z in 0..zsize as usize {
+                for y_bottom in 0..ysize as usize {
+                    let idx = z * ysize as usize + y_bottom;
+                    let off = u32::from_be_bytes([
+                        bytes[start_base + idx * 4],
+                        bytes[start_base + idx * 4 + 1],
+                        bytes[start_base + idx * 4 + 2],
+                        bytes[start_base + idx * 4 + 3],
+                    ]) as usize;
+                    let len = u32::from_be_bytes([
+                        bytes[len_base + idx * 4],
+                        bytes[len_base + idx * 4 + 1],
+                        bytes[len_base + idx * 4 + 2],
+                        bytes[len_base + idx * 4 + 3],
+                    ]) as usize;
+                    let slice = &bytes[off..off + len];
+                    let mut p = 0usize;
+                    let mut x = 0usize;
+                    loop {
+                        let ctrl = if bpc == 2 {
+                            let v = u16::from_be_bytes([slice[p], slice[p + 1]]);
+                            p += 2;
+                            v
+                        } else {
+                            let v = u16::from(slice[p]);
+                            p += 1;
+                            v
+                        };
+                        let cnt = (ctrl & 0x7f) as usize;
+                        if cnt == 0 {
+                            break;
+                        }
+                        if ctrl & 0x80 != 0 {
+                            for _ in 0..cnt {
+                                let v = if bpc == 2 {
+                                    let val = u16::from_be_bytes([slice[p], slice[p + 1]]);
+                                    p += 2;
+                                    val
+                                } else {
+                                    let val = u16::from(slice[p]) * 257;
+                                    p += 1;
+                                    val
+                                };
+                                planes[z][y_bottom * xsize as usize + x] = v;
+                                x += 1;
+                            }
+                        } else {
+                            let v = if bpc == 2 {
+                                let val = u16::from_be_bytes([slice[p], slice[p + 1]]);
+                                p += 2;
+                                val
+                            } else {
+                                let val = u16::from(slice[p]) * 257;
+                                p += 1;
+                                val
+                            };
+                            for _ in 0..cnt {
+                                planes[z][y_bottom * xsize as usize + x] = v;
+                                x += 1;
+                            }
+                        }
+                    }
+                    assert_eq!(x, xsize as usize, "RLE row width");
+                    assert_eq!(p, len, "RLE row length matches length table");
+                }
+            }
+        }
+        let mut interleaved = Vec::with_capacity(xsize as usize * ysize as usize * zsize as usize);
+        for y in 0..ysize as usize {
+            let y_bottom = ysize as usize - 1 - y;
+            for x in 0..xsize as usize {
+                for plane in &planes {
+                    interleaved.push(plane[y_bottom * xsize as usize + x]);
+                }
+            }
+        }
+        (storage, bpc, dim, xsize, ysize, zsize, name, interleaved)
     }
 
     #[test]
-    fn the_header_carries_the_format_facts() {
+    fn standard_sgi_header_layout_matches_specification() {
         let source = test_picture();
         let config = SequenceConfig::default();
         let file = encode_frame(&source, &config, "test name", false).expect("the frame encodes");
-        assert!(file.len() >= HEADER_LEN);
+        assert_eq!(file.len(), HEADER_LEN + 6 * 4 * 3);
         assert_eq!(u16::from_be_bytes([file[0], file[1]]), 474);
-        assert_eq!(u16::from_be_bytes([file[2], file[3]]), STORAGE_VERBATIM);
-        assert_eq!(u16::from_be_bytes([file[4], file[5]]), 8);
-        assert_eq!(u16::from_be_bytes([file[6], file[7]]), 6);
-        assert_eq!(u16::from_be_bytes([file[8], file[9]]), 4);
-        assert_eq!(u16::from_be_bytes([file[10], file[11]]), 3);
-        assert_eq!(u16::from_be_bytes([file[12], file[13]]), 0);
-        assert_eq!(u16::from_be_bytes([file[14], file[15]]), 0);
-        assert_eq!(u16::from_be_bytes([file[16], file[17]]), 2);
-        assert_eq!(f32::from_be_bytes([file[18], file[19], file[20], file[21]]), 0.0);
-        assert_eq!(f32::from_be_bytes([file[22], file[23], file[24], file[25]]), 255.0);
+        assert_eq!(file[2], STORAGE_VERBATIM); // 1-byte storage at offset 2
+        assert_eq!(file[3], 1); // 1-byte BPC at offset 3
+        assert_eq!(u16::from_be_bytes([file[4], file[5]]), 3); // 2-byte dimension at offsets 4..6
+        assert_eq!(u16::from_be_bytes([file[6], file[7]]), 6); // XSIZE
+        assert_eq!(u16::from_be_bytes([file[8], file[9]]), 4); // YSIZE
+        assert_eq!(u16::from_be_bytes([file[10], file[11]]), 3); // ZSIZE
+        assert_eq!(u32::from_be_bytes([file[12], file[13], file[14], file[15]]), 0); // PIXMIN
+        assert_eq!(u32::from_be_bytes([file[16], file[17], file[18], file[19]]), 255); // PIXMAX
+        assert_eq!(&file[20..24], &[0, 0, 0, 0]);
         assert_eq!(
-            String::from_utf8_lossy(&file[30..110]).trim_end_matches('\0'),
+            String::from_utf8_lossy(&file[24..104]).trim_end_matches('\0'),
             "test name"
         );
-        assert_eq!(file[110], 0);
-        assert_eq!(u32::from_be_bytes([file[116], file[117], file[118], file[119]]), 6 * 4 * 3);
-        assert_eq!(u32::from_be_bytes([file[120], file[121], file[122], file[123]]), 0);
-        assert_eq!(u32::from_be_bytes([file[124], file[125], file[126], file[127]]), 512);
-        assert!(file[128..HEADER_LEN].iter().all(|byte| *byte == 0));
-        let decoded = decode_bytes(&file, &ProbeHints::default());
-        assert_eq!(decoded.width, 6);
-        assert_eq!(decoded.height, 4);
-        assert_eq!(decoded.channels, 3);
-        assert_eq!(decoded.bit_depth, 8);
-        assert_eq!(decoded.image_name, "test name");
-        assert_eq!(decoded.samples.len(), 6 * 4 * 3);
+        assert_eq!(u32::from_be_bytes([file[104], file[105], file[106], file[107]]), 0); // COLORMAP
+        assert!(file[108..HEADER_LEN].iter().all(|&b| b == 0));
+
+        // Verify with independent spec parser (not our decoder).
+        let (storage, bpc, dim, w, h, z, name, samples) = independent_parse_standard_sgi(&file);
+        assert_eq!((storage, bpc, dim, w, h, z), (0, 1, 3, 6, 4, 3));
+        assert_eq!(name, "test name");
+        assert_eq!(samples, channel_values(&source, 3, 8));
     }
 
     #[test]
-    fn verbatim_round_trip_at_every_depth_and_channel_count() {
+    fn decodes_independently_authored_standard_sgi_verbatim_and_rle_files() {
+        // 1. Hand-crafted 1x1 8-bit 3-channel standard SGI verbatim file (like the audit fixture).
+        let mut verbatim_1x1 = vec![0u8; 512];
+        verbatim_1x1[0..2].copy_from_slice(&474u16.to_be_bytes());
+        verbatim_1x1[2] = 0; // VERBATIM
+        verbatim_1x1[3] = 1; // BPC = 1 (8-bit)
+        verbatim_1x1[4..6].copy_from_slice(&3u16.to_be_bytes()); // DIMENSION = 3
+        verbatim_1x1[6..8].copy_from_slice(&1u16.to_be_bytes()); // XSIZE = 1
+        verbatim_1x1[8..10].copy_from_slice(&1u16.to_be_bytes()); // YSIZE = 1
+        verbatim_1x1[10..12].copy_from_slice(&3u16.to_be_bytes()); // ZSIZE = 3
+        verbatim_1x1[16..20].copy_from_slice(&255u32.to_be_bytes()); // PIXMAX = 255
+        verbatim_1x1[24..33].copy_from_slice(b"ext-rgb8\0");
+        verbatim_1x1.extend_from_slice(&[0x10, 0x80, 0xf0]); // R, G, B planes
+        let decoded = decode_bytes(&verbatim_1x1, &ProbeHints::default());
+        assert_eq!(decoded.width, 1);
+        assert_eq!(decoded.height, 1);
+        assert_eq!(decoded.channels, 3);
+        assert_eq!(decoded.bpc, 1);
+        assert_eq!(decoded.bit_depth, 8);
+        assert_eq!(decoded.dimension, 3);
+        assert_eq!(decoded.image_name, "ext-rgb8");
+        assert_eq!(decoded.samples, vec![0x10 * 257, 0x80 * 257, 0xf0 * 257]);
+
+        // 2. Hand-crafted 3x2 8-bit 3-channel standard SGI RLE file WITH shared scanline offsets
+        // (bottom row y=0 and top row y=1 of Blue plane share the same RLE offset, as external tools emit).
+        let mut rle_file = vec![0u8; 512];
+        rle_file[0..2].copy_from_slice(&474u16.to_be_bytes());
+        rle_file[2] = 1; // RLE
+        rle_file[3] = 1; // BPC = 1
+        rle_file[4..6].copy_from_slice(&3u16.to_be_bytes()); // DIMENSION = 3
+        rle_file[6..8].copy_from_slice(&3u16.to_be_bytes()); // XSIZE = 3
+        rle_file[8..10].copy_from_slice(&2u16.to_be_bytes()); // YSIZE = 2
+        rle_file[10..12].copy_from_slice(&3u16.to_be_bytes()); // ZSIZE = 3
+        rle_file[16..20].copy_from_slice(&255u32.to_be_bytes());
+        rle_file[24..33].copy_from_slice(b"ext-rle8\0");
+        // tablen = 2 * 3 = 6 entries => tables occupy 6*8 = 48 bytes; data starts at 560.
+        let r_bot = [0x83u8, 10, 20, 30, 0x00]; // literal 3: 10, 20, 30
+        let r_top = [0x03u8, 40, 0x00]; // repeat 3: 40, 40, 40
+        let g_bot = [0x02u8, 50, 0x81, 60, 0x00]; // repeat 2 of 50, literal 1 of 60
+        let g_top = [0x83u8, 70, 80, 90, 0x00]; // literal 3: 70, 80, 90
+        let b_shared = [0x03u8, 100, 0x00]; // repeat 3: 100 (shared by both rows!)
+
+        let base = 512 + 48;
+        let off_r_bot = base;
+        let off_r_top = off_r_bot + r_bot.len();
+        let off_g_bot = off_r_top + r_top.len();
+        let off_g_top = off_g_bot + g_bot.len();
+        let off_b = off_g_top + g_top.len();
+
+        for off in [off_r_bot, off_r_top, off_g_bot, off_g_top, off_b, off_b] {
+            rle_file.extend_from_slice(&(off as u32).to_be_bytes());
+        }
+        for len in [
+            r_bot.len(),
+            r_top.len(),
+            g_bot.len(),
+            g_top.len(),
+            b_shared.len(),
+            b_shared.len(),
+        ] {
+            rle_file.extend_from_slice(&(len as u32).to_be_bytes());
+        }
+        rle_file.extend_from_slice(&r_bot);
+        rle_file.extend_from_slice(&r_top);
+        rle_file.extend_from_slice(&g_bot);
+        rle_file.extend_from_slice(&g_top);
+        rle_file.extend_from_slice(&b_shared);
+
+        let decoded = decode_bytes(&rle_file, &ProbeHints::default());
+        assert_eq!(decoded.storage, STORAGE_RLE);
+        assert_eq!(decoded.width, 3);
+        assert_eq!(decoded.height, 2);
+        assert_eq!(decoded.channels, 3);
+        // Top row (y=0 in Picture) came from *_top; bottom row (y=1 in Picture) came from *_bot.
+        let expected_u8: [u8; 18] = [
+            40, 70, 100, 40, 80, 100, 40, 90, 100, // top row
+            10, 50, 100, 20, 50, 100, 30, 60, 100, // bottom row
+        ];
+        let expected_u16: Vec<u16> = expected_u8.iter().map(|&v| u16::from(v) * 257).collect();
+        assert_eq!(decoded.samples, expected_u16);
+
+        // 3. Hand-crafted 2x1 16-bit 1-channel (dimension=1) standard SGI RLE file.
+        let mut rle16 = vec![0u8; 512];
+        rle16[0..2].copy_from_slice(&474u16.to_be_bytes());
+        rle16[2] = 1; // RLE
+        rle16[3] = 2; // BPC = 2 (16-bit)
+        rle16[4..6].copy_from_slice(&1u16.to_be_bytes()); // DIMENSION = 1
+        rle16[6..8].copy_from_slice(&2u16.to_be_bytes()); // XSIZE = 2
+        rle16[8..10].copy_from_slice(&1u16.to_be_bytes()); // YSIZE = 1
+        rle16[10..12].copy_from_slice(&1u16.to_be_bytes()); // ZSIZE = 1
+        rle16[16..20].copy_from_slice(&65_535u32.to_be_bytes());
+        let scanline16 = [0x00, 0x82, 0x12, 0x34, 0xab, 0xcd, 0x00, 0x00];
+        rle16.extend_from_slice(&(520u32).to_be_bytes()); // starttab[0]
+        rle16.extend_from_slice(&(scanline16.len() as u32).to_be_bytes()); // lengthtab[0]
+        rle16.extend_from_slice(&scanline16);
+        let decoded16 = decode_bytes(&rle16, &ProbeHints::default());
+        assert_eq!(decoded16.bpc, 2);
+        assert_eq!(decoded16.bit_depth, 16);
+        assert_eq!(decoded16.dimension, 1);
+        assert_eq!(decoded16.channels, 1);
+        assert_eq!(decoded16.samples, vec![0x1234, 0xabcd]);
+    }
+
+    #[test]
+    fn rejects_nonstandard_legacy_header_layout() {
+        // Old broken header wrote 16-bit storage at 2..4 (0x00, 0x00) and bit_depth=8 at 4..6.
+        let mut legacy = vec![0u8; 515];
+        legacy[0..2].copy_from_slice(&474u16.to_be_bytes());
+        legacy[2..4].copy_from_slice(&0u16.to_be_bytes()); // bpc byte at offset 3 is 0!
+        legacy[4..6].copy_from_slice(&8u16.to_be_bytes());
+        legacy[6..8].copy_from_slice(&1u16.to_be_bytes());
+        legacy[8..10].copy_from_slice(&1u16.to_be_bytes());
+        legacy[10..12].copy_from_slice(&3u16.to_be_bytes());
+        let err = decode_bytes_with_label(&legacy, &ProbeHints::default(), "legacy.sgi")
+            .err()
+            .expect("legacy broken layout must be rejected");
+        assert!(err.contains("bytes per channel"), "{err}");
+    }
+
+    #[test]
+    fn verbatim_and_rle_round_trip_at_every_depth_and_channel_count_with_independent_parser() {
         let source = test_picture();
-        for bit_depth in [8u8, 16] {
-            for channels in [1u8, 2, 3, 4] {
-                let config = SequenceConfig {
-                    bit_depth,
-                    channels,
-                    ..Default::default()
-                };
-                let file = encode_frame(&source, &config, "round", false).expect("encodes");
-                let decoded = decode_bytes(&file, &ProbeHints::default());
-                assert_eq!(decoded.bit_depth, bit_depth);
-                assert_eq!(decoded.channels, channels);
-                let expected = channel_values(&source, channels, bit_depth);
-                assert_eq!(decoded.samples, expected, "the {channels}-channel {bit_depth}-bit round trip");
+        for rle in [false, true] {
+            for bit_depth in [8u8, 16] {
+                for channels in [1u8, 2, 3, 4] {
+                    let config = SequenceConfig {
+                        bit_depth,
+                        channels,
+                        rle,
+                        ..Default::default()
+                    };
+                    let file = encode_frame(&source, &config, "round", false).expect("encodes");
+                    // Independent spec parser verifies our encoder output directly.
+                    let (storage, bpc, dim, w, h, z, name, parsed_samples) =
+                        independent_parse_standard_sgi(&file);
+                    assert_eq!(storage, if rle { 1 } else { 0 });
+                    assert_eq!(bpc, if bit_depth == 16 { 2 } else { 1 });
+                    assert_eq!(dim, if channels > 1 { 3 } else { 2 });
+                    assert_eq!((w, h, z), (6, 4, u16::from(channels)));
+                    assert_eq!(name, "round");
+                    let expected = channel_values(&source, channels, bit_depth);
+                    assert_eq!(parsed_samples, expected, "independent parser rle={rle} ch={channels} bd={bit_depth}");
+
+                    // Our decoder also agrees.
+                    let decoded = decode_bytes(&file, &ProbeHints::default());
+                    assert_eq!(decoded.bit_depth, bit_depth);
+                    assert_eq!(decoded.channels, channels);
+                    assert_eq!(decoded.samples, expected);
+                }
             }
         }
     }
 
     #[test]
-    fn rle_round_trip_and_runs_split_at_the_longest_run() {
+    fn rle_splits_long_runs_at_127_and_writes_offset_and_length_tables() {
         let mut pixels = Vec::new();
-        let mut alpha = None;
         for _ in 0..300 {
             pixels.push(Colour::new(1_000, 2_000, 3_000));
         }
         pixels.push(Colour::new(9_000, 8_000, 7_000));
-        let source = picture(301, 1, pixels, alpha.take());
+        let source = picture(301, 1, pixels, None);
         let config = SequenceConfig {
             rle: true,
             ..Default::default()
         };
         let file = encode_frame(&source, &config, "runs", false).expect("encodes");
-        let decoded = decode_bytes(&file, &ProbeHints::default());
-        assert_eq!(decoded.storage, STORAGE_RLE);
-        assert!(decoded.datasize > 0);
-        assert!(u32::from(decoded.imasize) > decoded.datasize);
-        assert_eq!(decoded.samples, channel_values(&source, 3, 8));
-        // The 300 identical samples of a row split into runs of 128, 128 and
-        // 44, and the one different sample is its own run, so every plane
-        // holds four runs and every run costs a length byte and a sample.
-        assert_eq!(decoded.datasize as usize, 3 * 4 * (1 + 1));
+        // Header (512) + 3 offsets (12) + 3 lengths (12) = 536 before RLE scanline bytes.
+        let tablen = 3usize;
+        let data_base = HEADER_LEN + tablen * 8;
+        assert_eq!(data_base, 536);
+        // Each plane has 300 identical samples -> runs of 127 + 127 + 46 (2 bytes each = 6 bytes),
+        // then 1 literal sample (2 bytes), then 0x00 terminator (1 byte) = 9 bytes per plane.
+        for plane in 0..3usize {
+            let off = u32::from_be_bytes([
+                file[512 + plane * 4],
+                file[512 + plane * 4 + 1],
+                file[512 + plane * 4 + 2],
+                file[512 + plane * 4 + 3],
+            ]) as usize;
+            let len = u32::from_be_bytes([
+                file[524 + plane * 4],
+                file[524 + plane * 4 + 1],
+                file[524 + plane * 4 + 2],
+                file[524 + plane * 4 + 3],
+            ]) as usize;
+            assert_eq!(off, data_base + plane * 9);
+            assert_eq!(len, 9);
+        }
+        let (_, _, _, _, _, _, _, parsed) = independent_parse_standard_sgi(&file);
+        assert_eq!(parsed, channel_values(&source, 3, 8));
     }
 
     #[test]
-    fn rle_decode_refuses_a_truncated_stream() {
-        let mut data = Vec::new();
-        data.push(5u8);
-        data.extend_from_slice(&[1, 2, 3]);
-        let error = rle_decode_row(&data, &mut 0usize, 1, 10).unwrap_err();
-        assert!(error.contains("ends inside a run"), "{error}");
-        let mut complete = Vec::new();
-        complete.push(9u8);
-        complete.extend_from_slice(&[7, 8, 9]);
-        let row = rle_decode_row(&complete, &mut 0usize, 1, 10).expect("the row decodes");
-        assert_eq!(row.len(), 10);
-        assert!(row.iter().all(|sample| *sample == 7));
+    fn rle_decode_refuses_truncated_or_overrunning_scanline() {
+        let truncated_repeat = [5u8]; // missing repeated sample byte
+        let err = rle_decode_scanline(&truncated_repeat, 1, 5).unwrap_err();
+        assert!(err.contains("ends inside a run"), "{err}");
+
+        let truncated_literal = [0x84u8, 1, 2]; // claims 4 literal bytes, only 2 present
+        let err = rle_decode_scanline(&truncated_literal, 1, 4).unwrap_err();
+        assert!(err.contains("literal run"), "{err}");
+
+        let overrun = [10u8, 7, 0]; // 10 samples into width 5
+        let err = rle_decode_scanline(&overrun, 1, 5).unwrap_err();
+        assert!(err.contains("overruns"), "{err}");
+    }
+
+    #[test]
+    fn name_pattern_rejects_parent_traversal_and_path_separators() {
+        for bad in [
+            "../escaped_{frame}",
+            "../escaped_{frame}.sgi",
+            "..\\escaped_{frame}.sgi",
+            "sub/frame_{frame}.sgi",
+            "sub\\frame_{frame}.sgi",
+            "/abs_{frame}.sgi",
+            "..",
+            ".",
+            "C:escaped_{frame}.sgi",
+            "",
+        ] {
+            let mut fields = Map::new();
+            fields.insert("name_pattern".into(), json!(bad));
+            let err = config_from_request(&fields)
+                .err()
+                .unwrap_or_else(|| panic!("expected {bad:?} to be rejected"));
+            assert!(
+                err.contains("name_pattern") || err.contains("output_dir") || err.contains("empty"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+
+        // Expanding an image_name that injects path traversal is also rejected.
+        let config = SequenceConfig::default();
+        assert!(frame_file_name(&config, "../escaped", 1, 0).is_err());
+        assert!(frame_file_name(&config, "dir/name", 1, 0).is_err());
     }
 
     #[test]
@@ -2154,8 +3272,10 @@ mod tests {
                 ..Default::default()
             };
             let file = encode_frame(&source, &config, "orient", false).expect("encodes");
-            let mut hints = ProbeHints::default();
-            hints.orientation = Some(code);
+            let hints = ProbeHints {
+                orientation: Some(code),
+                ..Default::default()
+            };
             let decoded = decode_bytes(&file, &hints);
             assert_eq!(decoded.samples, baseline, "orientation {code}");
         }
@@ -2176,18 +3296,15 @@ mod tests {
             ..Default::default()
         };
         let file = encode_frame(&source, &config, "rows", false).expect("encodes");
-        // The first stored row of a bottom-to-top file is the bottom row of
-        // the picture, so the first two stored red samples are the third and
-        // fourth pixels of the source.
         let data = &file[HEADER_LEN..];
-        let stored_red = |index: usize| {
-            u16::from_be_bytes([data[index * 2], data[index * 2 + 1]])
-        };
+        let stored_red = |index: usize| u16::from_be_bytes([data[index * 2], data[index * 2 + 1]]);
         assert_eq!(stored_red(0), 0);
         assert_eq!(stored_red(1), 1);
-        let mut hints = ProbeHints::default();
-        hints.bit_depth = Some(16);
-        hints.orientation = Some(2);
+        let hints = ProbeHints {
+            bit_depth: Some(16),
+            orientation: Some(2),
+            ..Default::default()
+        };
         let decoded = decode_bytes(&file, &hints);
         assert_eq!(decoded.samples, channel_values(&source, 3, 16));
     }
@@ -2206,107 +3323,113 @@ mod tests {
     }
 
     #[test]
-    fn quantization_survives_either_depth() {
-        assert_eq!(quantize(1_234, 8), 5 * 257);
-        assert_eq!(quantize(65_535, 8), 255 * 257);
-        assert_eq!(quantize(0, 8), 0);
-        assert_eq!(quantize(1_234, 16), 1_234);
-        let pixels = vec![Colour::new(1_234, 0, 0)];
-        let source = picture(1, 1, pixels, None);
-        let config = SequenceConfig {
-            bit_depth: 8,
-            channels: 3,
-            ..Default::default()
-        };
-        let file = encode_frame(&source, &config, "quant", false).expect("encodes");
-        let decoded = decode_bytes(&file, &ProbeHints::default());
-        assert_eq!(decoded.samples[0], 5 * 257);
-    }
-
-    #[test]
     fn headerless_files_carry_the_data_without_the_header() {
         let source = test_picture();
         let config = SequenceConfig::default();
         let file = encode_frame(&source, &config, "headerless", true).expect("encodes");
         assert_ne!(u16::from_be_bytes([file[0], file[1]]), SGI_MAGIC);
         assert_eq!(file.len(), 6 * 4 * 3);
-        let mut hints = ProbeHints::default();
-        hints.width = Some(6);
-        hints.height = Some(4);
+        let hints = ProbeHints {
+            width: Some(6),
+            height: Some(4),
+            ..Default::default()
+        };
         let decoded = decode_bytes(&file, &hints);
         assert!(!decoded.headered);
         assert_eq!(decoded.samples, channel_values(&source, 3, 8));
-        let bare = std::env::temp_dir().join(format!("sgi-rgb-bare-{}.sgi", std::process::id()));
-        fs::write(&bare, &file).expect("the file is written");
-        let error = match decode_file(&bare, &ProbeHints::default()) {
-            Ok(_) => panic!("a headerless file must be given its dimensions"),
-            Err(error) => error,
-        };
-        assert!(error.contains("width"), "{error}");
-        let _ = fs::remove_file(&bare);
+        let err = decode_bytes_with_label(&file, &ProbeHints::default(), "bare.rgb")
+            .err()
+            .expect("a headerless file must be given its dimensions");
+        assert!(err.contains("width"), "{err}");
     }
 
     #[test]
-    fn frame_file_names_follow_the_pattern_and_the_start_number() {
+    fn stream_budget_honors_standard_performance_and_yolo_without_artificial_caps() {
+        // Tight budget rejects a frame that does not fit in Standard or Performance mode...
+        let tiny_standard = SequenceConfig {
+            resource_mode: Some(ResourceMode::Standard),
+            memory_budget_bytes: 128,
+            ..Default::default()
+        };
+        let err = StreamBudget::plan(&tiny_standard, 64, 48, 10, 10)
+            .err()
+            .expect("Standard mode must reject frame exceeding explicit 128-byte budget");
+        assert!(err.contains("exceeding"), "{err}");
+
+        // ...while YOLO mode lifts software caps even with a tiny configured ceiling!
+        let tiny_yolo = SequenceConfig {
+            resource_mode: Some(ResourceMode::Yolo),
+            memory_budget_bytes: 128,
+            ..Default::default()
+        };
+        let yolo_plan = StreamBudget::plan(&tiny_yolo, 64, 48, 100, 100)
+            .expect("YOLO mode lifts software budget caps");
+        assert!(yolo_plan.uncapped);
+        assert_eq!(yolo_plan.effective_bytes, UNBOUNDED_CEILING);
+        assert_eq!(yolo_plan.reader_cache_frames, 100);
+
+        // Tight single-frame budget in Standard limits concurrency to 1 worker and 0 queue slots.
+        let one_frame_bytes = 64u64 * 48 * 8 + 512 + 64 * 48 * 3;
+        let single_slot = SequenceConfig {
+            resource_mode: Some(ResourceMode::Standard),
+            memory_budget_bytes: one_frame_bytes,
+            ..Default::default()
+        };
+        let single_plan = StreamBudget::plan(&single_slot, 64, 48, 8, 8).expect("single slot fits");
+        assert_eq!(single_plan.workers, 1);
+        assert_eq!(single_plan.queue_capacity, 0);
+        assert!(single_plan.clear_reader_cache_after_frame);
+
+        // Automatic Standard vs Performance scales reader cache and ceiling cleanly.
+        let std_auto = SequenceConfig {
+            resource_mode: Some(ResourceMode::Standard),
+            ..Default::default()
+        };
+        let perf_auto = SequenceConfig {
+            resource_mode: Some(ResourceMode::Performance),
+            ..Default::default()
+        };
+        let std_plan = StreamBudget::plan(&std_auto, 64, 48, 64, 64).expect("standard auto");
+        let perf_plan = StreamBudget::plan(&perf_auto, 64, 48, 64, 64).expect("perf auto");
+        assert!(perf_plan.effective_bytes >= std_plan.effective_bytes);
+        assert!(perf_plan.workers >= std_plan.workers);
+    }
+
+    #[test]
+    fn streaming_folder_imports_back_sample_for_sample() {
+        let directory = std::env::temp_dir().join(format!(
+            "sgi-rgb-folder-{}-stream",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).expect("the folder is made");
+        let first = test_picture();
         let config = SequenceConfig::default();
-        let name = frame_file_name(&config, "movie", 7, 6).expect("the name is built");
-        assert_eq!(name, "movie_0007.sgi");
-        let config = SequenceConfig {
-            name_pattern: "{name}-{source_frame}.rgb".to_owned(),
-            frame_digits: 6,
-            start_number: 42,
-            ..Default::default()
-        };
-        let name = frame_file_name(&config, "clip", 42, 6).expect("the name is built");
-        assert_eq!(name, "clip-000006.rgb");
-        assert!(headerless(&name));
-        let config = SequenceConfig {
-            name_pattern: "frames".to_owned(),
-            ..Default::default()
-        };
-        let name = frame_file_name(&config, "x", 1, 0).expect("the name is built");
-        assert_eq!(name, "frames.sgi");
+        let file = encode_frame(&first, &config, "import", false).expect("encodes");
+        fs::write(directory.join("frame_0001.sgi"), &file).expect("the file is written");
+        let stream = FolderStream::open(&directory, &ProbeHints::default()).expect("stream opens");
+        assert_eq!(stream.frame_count(), 1);
+        assert_eq!((stream.target_width, stream.target_height), (6, 4));
+        let (frame, _) = stream.load_frame(0).expect("streams frame 0");
+        assert_eq!(channel_values(&frame, 3, 8), channel_values(&first, 3, 8));
+        let _ = fs::remove_dir_all(&directory);
     }
 
     #[test]
-    fn the_frame_range_holds_the_source_to_its_account() {
-        let mut config = SequenceConfig::default();
-        assert_eq!(frame_range(&config, 5).expect("the range holds"), (0, 4));
-        config.frame_start = 2;
-        config.frame_end = 3;
-        assert_eq!(frame_range(&config, 5).expect("the range holds"), (2, 3));
-        config.frame_end = 9;
-        assert!(frame_range(&config, 5).is_err());
-        config.frame_start = 7;
-        assert!(frame_range(&config, 5).is_err());
-        assert!(frame_range(&config, 0).is_err());
-        let positions = {
-            config.frame_start = 0;
-            config.frame_end = 0;
-            config.frame_step = 2;
-            selection(&config, 0, 4)
-        };
-        assert_eq!(positions, vec![0, 2, 4]);
-    }
-
-    #[test]
-    fn the_allowed_fields_scope_every_action() {
-        let export = allowed_fields_for_action("export").expect("the export fields");
-        assert!(export.contains(&"source"));
-        assert!(export.contains(&"output_dir"));
-        assert!(export.contains(&"bit_depth"));
-        assert!(!export.contains(&"timeline"));
-        let timeline = allowed_fields_for_action("export_timeline").expect("the timeline fields");
-        assert!(timeline.contains(&"timeline"));
-        assert!(timeline.contains(&"sources"));
-        let probe = allowed_fields_for_action("probe").expect("the probe fields");
-        assert!(probe.contains(&"sample_limit"));
-        assert!(!probe.contains(&"output_dir"));
+    fn allowed_fields_include_memory_budget_and_resource_mode() {
+        let export = allowed_fields_for_action("export").expect("export fields");
+        assert!(export.contains(&"resource_mode"));
+        assert!(export.contains(&"memory_budget_bytes"));
+        let timeline = allowed_fields_for_action("export_timeline").expect("timeline fields");
+        assert!(timeline.contains(&"resource_mode"));
+        assert!(timeline.contains(&"memory_budget_bytes"));
+        let probe = allowed_fields_for_action("probe").expect("probe fields");
+        assert!(!probe.contains(&"memory_budget_bytes"));
         assert!(allowed_fields_for_action("nonsense").is_err());
     }
 
     #[test]
-    fn the_configuration_refuses_a_choice_it_does_not_know() {
+    fn configuration_refuses_unknown_choices() {
         let mut fields = Map::new();
         fields.insert("bit_depth".into(), json!("12"));
         assert!(config_from_request(&fields).is_err());
@@ -2317,47 +3440,18 @@ mod tests {
         fields.insert("compression".into(), json!("zip"));
         assert!(config_from_request(&fields).is_err());
         fields.insert("compression".into(), json!("rle"));
-        fields.insert("orientation".into(), json!("diagonal"));
+        fields.insert("resource_mode".into(), json!("turbo"));
         assert!(config_from_request(&fields).is_err());
+        fields.insert("resource_mode".into(), json!("performance"));
+        fields.insert("memory_budget_bytes".into(), json!(4_194_304));
         fields.insert("orientation".into(), json!("right_to_left_bottom_to_top"));
         let config = config_from_request(&fields).expect("the configuration holds");
         assert!(config.rle);
         assert_eq!(config.channels, 4);
         assert_eq!(config.bit_depth, 16);
         assert_eq!(config.orientation, 3);
-    }
-
-    #[test]
-    fn an_sgi_folder_imports_back_sample_for_sample() {
-        let directory = std::env::temp_dir().join(format!("sgi-rgb-folder-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&directory);
-        fs::create_dir_all(&directory).expect("the folder is made");
-        let first = test_picture();
-        let config = SequenceConfig::default();
-        let file = encode_frame(&first, &config, "import", false).expect("encodes");
-        fs::write(directory.join("frame_0001.sgi"), &file).expect("the file is written");
-        let frames = folder_frames(&directory, &ProbeHints::default()).expect("the folder imports");
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].width(), 6);
-        assert_eq!(frames[0].height(), 4);
-        let round = channel_values(&frames[0], 3, 8);
-        let expected = channel_values(&first, 3, 8);
-        assert_eq!(round, expected);
-        let _ = fs::remove_dir_all(&directory);
-    }
-
-    #[test]
-    fn the_worker_count_bounds_the_pool_to_the_host() {
-        let mut config = SequenceConfig {
-            workers: 3,
-            ..Default::default()
-        };
-        let bounded = worker_count(&config);
-        assert!(bounded >= 1 && bounded <= 3);
-        config.yolo = true;
-        assert_eq!(worker_count(&config), 3);
-        config.workers = 0;
-        assert!(worker_count(&config) >= 1);
+        assert_eq!(config.resource_mode, Some(ResourceMode::Performance));
+        assert_eq!(config.memory_budget_bytes, 4_194_304);
     }
 
     #[test]

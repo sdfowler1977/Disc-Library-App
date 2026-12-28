@@ -3085,6 +3085,24 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "universal_auto_capture" => {
+            let action = match fields.get("action") {
+                None => "plan",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The universal auto capture action must be text")?,
+            };
+            // The allowlist is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed = crate::universal_auto_capture::allowed_fields(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown universal_auto_capture field {key:?}"));
+                }
+            }
+        }
         "speech_boost" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -3128,6 +3146,66 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !ALLOWED.contains(&key.as_str()) {
                     return Err(format!("Unknown speech_boost field {key:?}"));
+                }
+            }
+        }
+        "audio_ducking" => {
+            const ALLOWED: &[&str] = &[
+                "action",
+                "sources",
+                "output",
+                "tracks_dir",
+                "monitor",
+                "format",
+                "bitrate_kbps",
+                "threshold_db",
+                "ratio",
+                "amount_db",
+                "attack_ms",
+                "release_ms",
+                "hold_ms",
+                "max_output_tracks",
+            ];
+            const ALLOWED_SOURCE: &[&str] = &[
+                "source",
+                "role",
+                "track",
+                "monitor",
+                "gain_db",
+                "mute",
+                "audio_track",
+            ];
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audio_ducking action must be text")?,
+            };
+            if !matches!(action, "duck" | "route" | "status") {
+                return Err(format!(
+                    "Unknown audio_ducking action {action:?}: expected duck, route or status"
+                ));
+            }
+            for key in fields.keys() {
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_ducking field {key:?}"));
+                }
+            }
+            if let Some(sources) = fields.get("sources") {
+                let items = sources
+                    .as_array()
+                    .ok_or("audio_ducking sources must be an array")?;
+                for (index, item) in items.iter().enumerate() {
+                    let obj = item.as_object().ok_or_else(|| {
+                        format!("audio_ducking sources[{index}] must be a JSON object")
+                    })?;
+                    for key in obj.keys() {
+                        if !ALLOWED_SOURCE.contains(&key.as_str()) {
+                            return Err(format!(
+                                "Unknown audio_ducking sources[{index}] field {key:?}"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -7049,6 +7127,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "output_projector"
             | "audio_track_splitter"
             | "music_video_rip"
+            | "audio_ducking"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -7591,6 +7670,9 @@ fn operation_defaults_inner(
     if name == "music_video_rip" {
         crate::music_video_rip::validate_defaults(&values)?;
     }
+    if name == "audio_ducking" {
+        crate::audio_ducking::validate_defaults(&values)?;
+    }
     if name == "motion_tracking_masks" {
         crate::motion_tracking_masks::validate_defaults(&values)?;
     }
@@ -7772,6 +7854,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audio_ducking.") {
+        crate::audio_ducking::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("caption_burn_in.") {
         crate::caption_burn_in::validate_default_field(field, value.to_json())?;
@@ -8249,7 +8334,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "universal_auto_capture"
             | "speech_boost"
+            | "audio_ducking"
             | "web_page"
             | "motion_tracking_masks"
             | "game_capture"
@@ -8525,6 +8612,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "per_app_audio"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "audio_ducking"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "spectral_audio_editor"
@@ -8549,6 +8637,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
                 "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
+                "audio_ducking" => crate::audio_ducking::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
@@ -8567,6 +8656,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "music_video_rip" {
                 crate::music_video_rip::validate_defaults(&saved_map)?;
+            } else if name == "audio_ducking" {
+                crate::audio_ducking::validate_defaults(&saved_map)?;
             }
             if name == "motion_tracking_masks" {
                 crate::motion_tracking_masks::validate_defaults(&saved_map)?;
@@ -8682,6 +8773,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
+        "audio_ducking" => Some("audio_ducking."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -9588,7 +9680,7 @@ fn run_operation_inner(
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" | "speech_boost" | "live_voice_chain" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" | "audio_ducking" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
@@ -9596,6 +9688,7 @@ fn run_operation_inner(
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => capture_studio_widgets::operation(&x),
+        "universal_auto_capture" => crate::universal_auto_capture::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {

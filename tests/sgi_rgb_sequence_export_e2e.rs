@@ -200,7 +200,7 @@ fn assert_samples(probe: &Value, expected: &[u16], label: &str) {
     }
 }
 
-/// Read the fixed part of an SGI header straight off the file.
+/// Read the standard 512-byte big-endian SGI header straight off the file.
 fn read_header(path: &Path) -> Value {
     let bytes = fs::read(path).expect("the written file is read");
     let short = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]) as u64;
@@ -211,23 +211,164 @@ fn read_header(path: &Path) -> Value {
         bytes.len() >= SGI_HEADER_LEN as usize,
         "the file carries a 512 byte header"
     );
+    let storage = u64::from(bytes[2]);
+    let bpc = u64::from(bytes[3]);
+    let dimension = short(4);
+    let width = short(6);
+    let height = short(8);
+    let channels = short(10);
+    let pixmin = long(12);
+    let pixmax = long(16);
+    let name_slice = &bytes[24..104];
+    let name_end = name_slice.iter().position(|&b| b == 0).unwrap_or(80);
+    let image_name = String::from_utf8_lossy(&name_slice[..name_end]).into_owned();
+    let colormap = long(104);
+    let imasize = width * height * channels * bpc;
+    let tablen = height * channels;
+    let offset = if storage == 1 {
+        SGI_HEADER_LEN + tablen * 8
+    } else {
+        SGI_HEADER_LEN
+    };
+    let datasize = if storage == 1 {
+        (bytes.len() as u64).saturating_sub(offset)
+    } else {
+        0
+    };
     json!({
         "magic": short(0),
-        "storage": short(2),
-        "bit_depth": short(4),
-        "width": short(6),
-        "height": short(8),
-        "channels": short(10),
-        "zmax": short(16),
-        "image_name": String::from_utf8_lossy(&bytes[30..110])
-            .trim_end_matches('\0')
-            .to_owned(),
-        "colormap": bytes[110],
-        "imasize": long(116),
-        "datasize": long(120),
-        "offset": long(124),
+        "storage": storage,
+        "bpc": bpc,
+        "bit_depth": bpc * 8,
+        "dimension": dimension,
+        "width": width,
+        "height": height,
+        "channels": channels,
+        "pixmin": pixmin,
+        "pixmax": pixmax,
+        "image_name": image_name,
+        "colormap": colormap,
+        "imasize": imasize,
+        "datasize": datasize,
+        "offset": offset,
         "file_size": bytes.len() as u64,
     })
+}
+
+/// Independent spec-derived standard SGI decoder (does not call the product probe).
+fn independent_decode_standard_sgi(path: &Path) -> Vec<u16> {
+    let bytes = fs::read(path).expect("read standard SGI file");
+    assert!(bytes.len() >= 512);
+    assert_eq!(&bytes[0..2], &[0x01, 0xda]);
+    let storage = bytes[2];
+    let bpc = usize::from(bytes[3]);
+    assert!(bpc == 1 || bpc == 2);
+    let width = u16::from_be_bytes([bytes[6], bytes[7]]) as usize;
+    let height = u16::from_be_bytes([bytes[8], bytes[9]]) as usize;
+    let channels = u16::from_be_bytes([bytes[10], bytes[11]]) as usize;
+    assert_eq!(u32::from_be_bytes([bytes[104], bytes[105], bytes[106], bytes[107]]), 0);
+
+    let mut planes = vec![vec![0u16; width * height]; channels];
+    if storage == 0 {
+        let mut cursor = 512usize;
+        for z in 0..channels {
+            for y_bot in 0..height {
+                for x in 0..width {
+                    let v = if bpc == 2 {
+                        let s = u16::from_be_bytes([bytes[cursor], bytes[cursor + 1]]);
+                        cursor += 2;
+                        s
+                    } else {
+                        let s = u16::from(bytes[cursor]) * 257;
+                        cursor += 1;
+                        s
+                    };
+                    planes[z][y_bot * width + x] = v;
+                }
+            }
+        }
+        assert_eq!(cursor, bytes.len());
+    } else {
+        assert_eq!(storage, 1);
+        let tablen = height * channels;
+        let start_base = 512usize;
+        let len_base = 512 + tablen * 4;
+        for z in 0..channels {
+            for y_bot in 0..height {
+                let idx = z * height + y_bot;
+                let off = u32::from_be_bytes([
+                    bytes[start_base + idx * 4],
+                    bytes[start_base + idx * 4 + 1],
+                    bytes[start_base + idx * 4 + 2],
+                    bytes[start_base + idx * 4 + 3],
+                ]) as usize;
+                let len = u32::from_be_bytes([
+                    bytes[len_base + idx * 4],
+                    bytes[len_base + idx * 4 + 1],
+                    bytes[len_base + idx * 4 + 2],
+                    bytes[len_base + idx * 4 + 3],
+                ]) as usize;
+                let slice = &bytes[off..off + len];
+                let mut p = 0usize;
+                let mut x = 0usize;
+                loop {
+                    let ctrl = if bpc == 2 {
+                        let v = u16::from_be_bytes([slice[p], slice[p + 1]]);
+                        p += 2;
+                        v
+                    } else {
+                        let v = u16::from(slice[p]);
+                        p += 1;
+                        v
+                    };
+                    let cnt = (ctrl & 0x7f) as usize;
+                    if cnt == 0 {
+                        break;
+                    }
+                    if ctrl & 0x80 != 0 {
+                        for _ in 0..cnt {
+                            let v = if bpc == 2 {
+                                let s = u16::from_be_bytes([slice[p], slice[p + 1]]);
+                                p += 2;
+                                s
+                            } else {
+                                let s = u16::from(slice[p]) * 257;
+                                p += 1;
+                                s
+                            };
+                            planes[z][y_bot * width + x] = v;
+                            x += 1;
+                        }
+                    } else {
+                        let v = if bpc == 2 {
+                            let s = u16::from_be_bytes([slice[p], slice[p + 1]]);
+                            p += 2;
+                            s
+                        } else {
+                            let s = u16::from(slice[p]) * 257;
+                            p += 1;
+                            s
+                        };
+                        for _ in 0..cnt {
+                            planes[z][y_bot * width + x] = v;
+                            x += 1;
+                        }
+                    }
+                }
+                assert_eq!(x, width);
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(width * height * channels);
+    for y in 0..height {
+        let y_bot = height - 1 - y;
+        for x in 0..width {
+            for plane in &planes {
+                out.push(plane[y_bot * width + x]);
+            }
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -344,16 +485,19 @@ fn an_eight_bit_sgi_sequence_round_trips_sample_for_sample() {
     let sgi = Path::new(answer["files"][0]["path"].as_str().expect("a file path"));
     assert!(sgi.exists(), "the export wrote its SGI file");
 
-    // The 512 byte header carries the magic, the storage method, the depth,
-    // the dimensions, the channel count and an empty colour map.
+    // The 512 byte standard SGI header carries the magic, 1-byte storage, 1-byte BPC,
+    // 2-byte dimension, x/y/z sizes, pixmin/pixmax, 80-byte image name, and colormap.
     let header = read_header(sgi);
     assert_eq!(header["magic"], json!(SGI_MAGIC), "the header carries the SGI magic");
     assert_eq!(header["storage"], json!(0), "verbatim is storage method zero");
+    assert_eq!(header["bpc"], json!(1), "8-bit is 1 byte per channel");
     assert_eq!(header["bit_depth"], json!(8));
+    assert_eq!(header["dimension"], json!(3), "3-channel 2D image has dimension 3");
     assert_eq!(header["width"], json!(WIDTH));
     assert_eq!(header["height"], json!(HEIGHT));
     assert_eq!(header["channels"], json!(3));
-    assert_eq!(header["zmax"], json!(2), "the last plane is the third one");
+    assert_eq!(header["pixmin"], json!(0));
+    assert_eq!(header["pixmax"], json!(255));
     assert_eq!(header["colormap"], json!(0), "an SGI RGB file carries no colour map");
     assert_eq!(header["offset"], json!(SGI_HEADER_LEN));
     assert_eq!(header["image_name"], json!("source"));
@@ -366,6 +510,11 @@ fn an_eight_bit_sgi_sequence_round_trips_sample_for_sample() {
         header["file_size"],
         header["offset"].as_u64().unwrap() + header["imasize"].as_u64().unwrap(),
         "the file is the header followed by the samples"
+    );
+    assert_eq!(
+        independent_decode_standard_sgi(sgi),
+        expected_samples(1, 3, 8),
+        "independent spec decoder reads exported 8-bit verbatim SGI exactly"
     );
 
     let probed = probe(&data, sgi);
@@ -464,7 +613,11 @@ fn every_channel_count_round_trips() {
         let sgi = Path::new(answer["files"][0]["path"].as_str().expect("a file path"));
         let header = read_header(sgi);
         assert_eq!(header["channels"], json!(count), "{channels} channels are recorded");
-        assert_eq!(header["zmax"], json!(u64::from(count) - 1));
+        assert_eq!(
+            header["dimension"],
+            json!(if count > 1 { 3 } else { 2 }),
+            "dimension matches standard SGI channel count"
+        );
 
         let probed = probe(&data, sgi);
         assert_eq!(probed["channel_count"], json!(count));
@@ -507,9 +660,20 @@ fn run_length_encoded_files_read_back_the_same_samples() {
     let sgi = Path::new(answer["files"][0]["path"].as_str().expect("a file path"));
     let header = read_header(sgi);
     assert_eq!(header["storage"], json!(1), "run length is storage method one");
+    assert_eq!(header["bpc"], json!(1), "8-bit RLE is 1 byte per channel");
+    assert_eq!(
+        header["offset"],
+        json!(SGI_HEADER_LEN + (HEIGHT * 3 * 8) as u64),
+        "RLE scanline data follows the standard offset and length tables"
+    );
     assert!(
         header["datasize"].as_u64().expect("a data size") > 0,
         "the run-length data is recorded"
+    );
+    assert_eq!(
+        independent_decode_standard_sgi(sgi),
+        expected_samples(1, 3, 8),
+        "independent spec decoder reads exported RLE SGI with offset/length tables"
     );
 
     let probed = probe(&data, sgi);
@@ -1013,6 +1177,8 @@ fn the_served_surface_exports_and_probes_an_sgi_sequence() {
         "image_name",
         "overwrite",
         "workers",
+        "resource_mode",
+        "memory_budget_bytes",
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
     }
@@ -1022,6 +1188,11 @@ fn the_served_surface_exports_and_probes_an_sgi_sequence() {
         properties["compression"]["enum"],
         json!(["verbatim", "rle"])
     );
+    assert_eq!(
+        properties["resource_mode"]["enum"],
+        json!(["auto", "standard", "performance", "yolo"])
+    );
+    assert_eq!(properties["memory_budget_bytes"]["type"], json!("integer"));
     assert_eq!(properties["sources"]["type"], json!("object"));
 
     let answer = server.call(
@@ -1065,4 +1236,326 @@ fn the_served_surface_exports_and_probes_an_sgi_sequence() {
         .unwrap_or_else(|e| panic!("the answer is JSON: {e}: {text}"));
     assert_eq!(result["action"], json!("probe"));
     assert_samples(&result, &expected_samples(1, 3, 16), "the served export");
+}
+
+#[test]
+fn probes_and_reexports_externally_crafted_standard_sgi_verbatim_and_rle_files() {
+    let scratch = Scratch::new("external-standard-sgi");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1. Standard 1x1 8-bit 3-channel SGI verbatim file authored directly from spec bytes.
+    let std_rgb = root.join("external-verbatim.sgi");
+    let mut raw = vec![0u8; 512];
+    raw[0..2].copy_from_slice(&474u16.to_be_bytes());
+    raw[2] = 0; // storage = VERBATIM (1 byte at offset 2)
+    raw[3] = 1; // bpc = 1 (1 byte at offset 3)
+    raw[4..6].copy_from_slice(&3u16.to_be_bytes()); // dimension = 3 (offsets 4..6)
+    raw[6..8].copy_from_slice(&1u16.to_be_bytes()); // xsize = 1
+    raw[8..10].copy_from_slice(&1u16.to_be_bytes()); // ysize = 1
+    raw[10..12].copy_from_slice(&3u16.to_be_bytes()); // zsize = 3
+    raw[16..20].copy_from_slice(&255u32.to_be_bytes());
+    raw[24..34].copy_from_slice(b"spec-1x1\0\0");
+    raw.extend_from_slice(&[0x22, 0x77, 0xee]);
+    fs::write(&std_rgb, &raw).expect("write standard verbatim SGI");
+
+    let probed = probe(&data, &std_rgb);
+    assert_eq!(probed["headered"], json!(true));
+    assert_eq!(probed["storage"], json!("verbatim"));
+    assert_eq!(probed["bpc"], json!(1));
+    assert_eq!(probed["bit_depth"], json!(8));
+    assert_eq!(probed["dimension"], json!(3));
+    assert_eq!(probed["width"], json!(1));
+    assert_eq!(probed["height"], json!(1));
+    assert_eq!(probed["channel_count"], json!(3));
+    assert_eq!(probed["image_name"], json!("spec-1x1"));
+    assert_samples(&probed, &[0x22 * 257, 0x77 * 257, 0xee * 257], "external standard verbatim");
+
+    // 2. Standard 2x2 8-bit 3-channel SGI RLE file with offset & length tables and shared scanline.
+    let std_rle = root.join("external-rle.sgi");
+    let mut rle = vec![0u8; 512];
+    rle[0..2].copy_from_slice(&474u16.to_be_bytes());
+    rle[2] = 1; // RLE
+    rle[3] = 1; // BPC = 1
+    rle[4..6].copy_from_slice(&3u16.to_be_bytes());
+    rle[6..8].copy_from_slice(&2u16.to_be_bytes());
+    rle[8..10].copy_from_slice(&2u16.to_be_bytes());
+    rle[10..12].copy_from_slice(&3u16.to_be_bytes());
+    rle[16..20].copy_from_slice(&255u32.to_be_bytes());
+    rle[24..33].copy_from_slice(b"spec-rle\0");
+    let row_r_bot = [0x82u8, 10, 20, 0x00];
+    let row_r_top = [0x02u8, 30, 0x00];
+    let row_g_shared = [0x82u8, 40, 50, 0x00];
+    let row_b_shared = [0x02u8, 60, 0x00];
+    let base = 512 + 2 * 3 * 8;
+    let off0 = base;
+    let off1 = off0 + row_r_bot.len();
+    let off2 = off1 + row_r_top.len();
+    let off3 = off2 + row_g_shared.len();
+    for off in [off0, off1, off2, off2, off3, off3] {
+        rle.extend_from_slice(&(off as u32).to_be_bytes());
+    }
+    for len in [
+        row_r_bot.len(),
+        row_r_top.len(),
+        row_g_shared.len(),
+        row_g_shared.len(),
+        row_b_shared.len(),
+        row_b_shared.len(),
+    ] {
+        rle.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    rle.extend_from_slice(&row_r_bot);
+    rle.extend_from_slice(&row_r_top);
+    rle.extend_from_slice(&row_g_shared);
+    rle.extend_from_slice(&row_b_shared);
+    fs::write(&std_rle, &rle).expect("write standard RLE SGI");
+
+    let probed_rle = probe(&data, &std_rle);
+    assert_eq!(probed_rle["storage"], json!("rle"));
+    assert_eq!(probed_rle["width"], json!(2));
+    assert_eq!(probed_rle["height"], json!(2));
+    let want: Vec<u16> = [30u8, 40, 60, 30, 50, 60, 10, 40, 60, 20, 50, 60]
+        .iter()
+        .map(|&v| u16::from(v) * 257)
+        .collect();
+    assert_samples(&probed_rle, &want, "external standard RLE");
+
+    // Re-export the external RLE file to 16-bit RLE and verify with independent spec parser.
+    let out = root.join("reexported");
+    let re = export(
+        &data,
+        json!({
+            "source": std_rle.to_string_lossy(),
+            "output_dir": out.to_string_lossy(),
+            "bit_depth": "16",
+            "channels": "3",
+            "compression": "rle",
+        }),
+    );
+    let out_file = Path::new(re["files"][0]["path"].as_str().expect("file path"));
+    assert_eq!(independent_decode_standard_sgi(out_file), want);
+}
+
+#[test]
+fn name_pattern_traversal_is_rejected_without_writing_outside_output_dir() {
+    let scratch = Scratch::new("path-boundary");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let selected = root.join("selected-out");
+
+    for bad_pattern in [
+        "../escaped_{frame}",
+        "../escaped_{frame}.sgi",
+        "..\\escaped_{frame}.sgi",
+        "nested/frame_{frame}.sgi",
+    ] {
+        let err = cli_fails(
+            &data,
+            &[
+                "--sgi-rgb-sequence",
+                &json!({
+                    "source": source.to_string_lossy(),
+                    "output_dir": selected.to_string_lossy(),
+                    "name_pattern": bad_pattern,
+                    "frame_start": 0,
+                    "frame_end": 0,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            err.contains("name_pattern") || err.contains("output_dir"),
+            "scoped error for {bad_pattern}: {err}"
+        );
+        assert!(!selected.exists(), "output_dir must not be created on rejected pattern");
+        assert!(
+            !root.join("escaped_0001.sgi").exists(),
+            "no file may be written outside selected output_dir for {bad_pattern}"
+        );
+    }
+
+    // Settings registry also rejects path-escaping name_pattern.
+    let err = cli_fails(
+        &data,
+        &["--settings-set", "sgi_rgb_sequence.name_pattern=../escaped_{frame}"],
+    );
+    assert!(err.contains("name_pattern") || err.contains("output_dir"), "{err}");
+
+    // Served RPC rejects "../escaped_{frame}" with a scoped error and stays healthy afterward.
+    let server = Server::start(&data);
+    let (status, bad_resp) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "sgi_rgb_sequence",
+            "arguments": {
+                "source": source.to_string_lossy(),
+                "output_dir": selected.to_string_lossy(),
+                "name_pattern": "../escaped_{frame}",
+                "frame_start": 0,
+                "frame_end": 0,
+            }
+        }
+    }));
+    assert_eq!(status, 200);
+    let is_scoped_error = bad_resp.get("error").is_some()
+        || bad_resp["result"]["isError"] == json!(true);
+    assert!(is_scoped_error, "served RPC must return a scoped error: {bad_resp}");
+    assert!(!root.join("escaped_0001.sgi").exists(), "RPC must not write outside output_dir");
+    assert!(!selected.exists(), "RPC must not create output_dir on rejected pattern");
+
+    // Server remains healthy for subsequent tools/list and valid export.
+    let tools = server.tools_list();
+    assert!(tools["tools"].as_array().is_some());
+    let ok = server.call(
+        "sgi_rgb_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": root.join("valid-out").to_string_lossy(),
+            "name_pattern": "clean_{frame}.sgi",
+            "frame_start": 1,
+            "frame_end": 1,
+        }),
+    );
+    let text = ok["content"][0]["text"].as_str().expect("valid RPC text");
+    let parsed: Value = serde_json::from_str(text).expect("valid RPC JSON");
+    assert_eq!(parsed["frames"], json!(1));
+    assert!(root.join("valid-out").join("clean_0001.sgi").exists());
+}
+
+#[test]
+fn streaming_folder_and_timeline_honor_standard_performance_and_yolo_memory_budgets() {
+    let scratch = Scratch::new("memory-budget-streaming");
+    let root = scratch.path();
+    let data = scratch.data();
+    let reel_a = root.join("reel_a.mov");
+    write_uncompressed_rgba(&reel_a, &fixture_pictures());
+
+    // Prepare a folder of 3 real standard SGI frames.
+    let folder = root.join("folder-input");
+    let seed = export(
+        &data,
+        json!({
+            "source": reel_a.to_string_lossy(),
+            "output_dir": folder.to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+        }),
+    );
+    assert_eq!(seed["frames"], json!(FRAMES as u64));
+
+    // 1. Folder streaming with a tight Standard budget (fits 1 frame at a time).
+    let one_frame_budget = (WIDTH as u64 * HEIGHT as u64 * 8) + 512 + (WIDTH as u64 * HEIGHT as u64 * 3);
+    let folder_std = export(
+        &data,
+        json!({
+            "source": folder.to_string_lossy(),
+            "output_dir": root.join("folder-std").to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+            "resource_mode": "standard",
+            "memory_budget_bytes": one_frame_budget,
+        }),
+    );
+    assert_eq!(folder_std["streaming"], json!(true));
+    assert_eq!(folder_std["resource_mode"], json!("standard"));
+    assert_eq!(folder_std["memory_budget_bytes"], json!(one_frame_budget));
+    assert_eq!(folder_std["workers"], json!(1));
+    assert_eq!(folder_std["frames"], json!(FRAMES as u64));
+    let f0 = Path::new(folder_std["files"][0]["path"].as_str().unwrap());
+    assert_eq!(independent_decode_standard_sgi(f0), expected_samples(0, 3, 8));
+
+    // 2. Budget smaller than one frame is refused in Standard and Performance modes...
+    let too_small = 1024u64;
+    for mode in ["standard", "performance"] {
+        let out_refused = root.join(format!("refused-{mode}"));
+        let err = cli_fails(
+            &data,
+            &[
+                "--sgi-rgb-sequence",
+                &json!({
+                    "source": folder.to_string_lossy(),
+                    "output_dir": out_refused.to_string_lossy(),
+                    "resource_mode": mode,
+                    "memory_budget_bytes": too_small,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(err.contains("memory budget") || err.contains("exceeding"), "{mode}: {err}");
+        assert!(!out_refused.exists(), "no folder written when budget refused in {mode}");
+    }
+
+    // ...and YOLO mode lifts the software memory budget cap and succeeds!
+    let folder_yolo = export(
+        &data,
+        json!({
+            "source": folder.to_string_lossy(),
+            "output_dir": root.join("folder-yolo").to_string_lossy(),
+            "resource_mode": "yolo",
+            "memory_budget_bytes": too_small,
+        }),
+    );
+    assert_eq!(folder_yolo["resource_mode"], json!("yolo"));
+    assert_eq!(folder_yolo["memory_budget_uncapped"], json!(true));
+    assert_eq!(folder_yolo["yolo"], json!(true));
+    assert_eq!(folder_yolo["frames"], json!(FRAMES as u64));
+
+    // 3. Timeline streaming (`export_timeline`) under Performance mode and explicit budget
+    //    (CMX 3600 EDL uses 01:00:00:00 as frame 0 origin; test two reels to verify LRU reader eviction).
+    let reel_b = root.join("reel_b.mov");
+    write_uncompressed_rgba(&reel_b, &fixture_pictures());
+    let edl = "TITLE: STREAM_TEST\nFCM: NON-DROP FRAME\n001  AX       V     C        01:00:00:00 01:00:00:02 01:00:00:00 01:00:00:02\n002  BX       V     C        01:00:00:01 01:00:00:03 01:00:00:02 01:00:00:04\n";
+    let tl_out = root.join("timeline-perf");
+    let tl = export(
+        &data,
+        json!({
+            "action": "export_timeline",
+            "timeline_text": edl,
+            "sources": { "AX": reel_a.to_string_lossy(), "BX": reel_b.to_string_lossy() },
+            "output_dir": tl_out.to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+            "resource_mode": "performance",
+            "memory_budget_bytes": one_frame_budget * 2,
+        }),
+    );
+    assert_eq!(tl["streaming"], json!(true));
+    assert_eq!(tl["resource_mode"], json!("performance"));
+    assert_eq!(tl["frames"], json!(4));
+    // Verify timeline cut order: source frames 0, 1, 1, 2!
+    for (idx, expected_src_frame) in [0usize, 1, 1, 2].iter().enumerate() {
+        let p = Path::new(tl["files"][idx]["path"].as_str().unwrap());
+        assert_eq!(
+            independent_decode_standard_sgi(p),
+            expected_samples(*expected_src_frame, 3, 8),
+            "timeline streamed frame {idx}"
+        );
+    }
+
+    // 4. Settings registry drives resource_mode and memory_budget_bytes.
+    cli_ok(&data, &["--settings-set", "sgi_rgb_sequence.resource_mode=performance"]);
+    cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            &format!("sgi_rgb_sequence.memory_budget_bytes={}", one_frame_budget * 2),
+        ],
+    );
+    let from_settings = export(
+        &data,
+        json!({
+            "source": folder.to_string_lossy(),
+            "output_dir": root.join("folder-from-settings").to_string_lossy(),
+        }),
+    );
+    assert_eq!(from_settings["resource_mode"], json!("performance"));
+    assert_eq!(
+        from_settings["configured_memory_budget_bytes"],
+        json!(one_frame_budget * 2)
+    );
 }

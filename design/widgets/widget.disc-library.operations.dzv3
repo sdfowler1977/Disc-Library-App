@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3ab84cf6056a904e362365c118d10dc3092b1fb6bd5bc95bf395c1dda737484f",
+  "content_digest": "sha256:7e6042ecc0c8ff6d3e3212dc73744681d475b326007056aae92f22706110498d",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -517,6 +517,8 @@
         "image_name:text",
         "overwrite:bool",
         "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo",
+        "memory_budget_bytes:uint",
         "yolo:bool",
         "width:uint",
         "height:uint",
@@ -749,6 +751,51 @@
       "label": "Capture studio widgets",
       "fields": [
         "commands:list:widget.text|command.text|parameter.text|rows.uint|columns.uint|index.uint|label.text|runs.text"
+      ]
+    },
+    "universal_auto_capture": {
+      "label": "Universal auto capture",
+      "actions": [
+        "plan",
+        "capture"
+      ],
+      "fields": [
+        "mode:choice:standard_auto|professional",
+        "source:path",
+        "monitor:text",
+        "window:text",
+        "region:text",
+        "fps:uint",
+        "output_height:uint",
+        "bitrate_kbps:uint",
+        "codec:choice:h264|hevc|av1",
+        "container:choice:mp4|mkv|mov",
+        "rate_control:choice:cbr|vbr|crf|cqp|lossless",
+        "keyframe_interval_seconds:uint",
+        "audio_bitrate_kbps:uint",
+        "resource_profile:choice:standard|performance|yolo",
+        "accelerators:choice:auto|cpu|gpu|npu|media",
+        "workers:uint",
+        "queue_depth:uint",
+        "lookahead:uint",
+        "black_luma:uint",
+        "min_area_fraction:float",
+        "motion_threshold:float",
+        "silence_threshold_db:float",
+        "content_start_streak:uint",
+        "content_end_streak:uint",
+        "stop_after_seconds:uint",
+        "auto_start:bool",
+        "auto_stop:bool",
+        "auto_crop:bool",
+        "auto_upscale:bool",
+        "output:path",
+        "duration_seconds:uint",
+        "max_frames:uint",
+        "crop_top:uint",
+        "crop_bottom:uint",
+        "crop_left:uint",
+        "crop_right:uint"
       ]
     },
     "hw_encoder_tuning": {
@@ -1757,6 +1804,30 @@
       "label": "Music video rip",
       "actions": ["status", "detect", "rip", "identify", "lyrics"],
       "fields": ["input:path", "output_dir:path", "output:path", "catalog_dir:path", "cover_path:path", "container:choice:source|mp4|mkv", "cut_mode:choice:stream_copy|reencode", "name_template:text", "lyrics_source:choice:auto|embedded|sidecar|none", "write_tags:bool", "write_cover:bool", "write_lyrics_sidecar:bool", "overwrite:bool", "video_bitrate_kbps:uint", "audio_bitrate_kbps:uint", "workers:uint", "sensitivity:float", "min_clip_ms:uint", "max_clip_ms:uint", "silence_db:float", "min_silence_ms:uint", "boundary_window_ms:uint", "confidence_floor:float", "confidence_span:float", "level_window_ms:uint", "level_hop_ms:uint", "fft_size:uint", "frame_hop_ms:uint", "peak_floor_percent:uint", "peaks_per_frame:uint", "peak_tolerance:uint", "spectral_change_percent:uint", "onset_match_ms:uint", "tempo_min_bpm:float", "tempo_max_bpm:float", "grid_size:uint", "black_luma:uint", "shot_change_level:uint", "still_level:uint", "title_card_frames:uint", "title_card_extreme_percent:uint", "overlay_change_level:uint", "silence_weight:float", "spectral_weight:float", "onset_weight:float", "shot_weight:float", "title_card_weight:float", "letterbox_weight:float", "overlay_weight:float"]
+    },
+    "audio_ducking": {
+      "label": "Audio ducking",
+      "actions": [
+        "duck",
+        "route",
+        "status"
+      ],
+      "fields": [
+        "action:choice:duck|route|status",
+        "sources:list:source.path|role.choice:key,ducked|track.uint|monitor.bool|gain_db.float|mute.bool|audio_track.uint",
+        "output:path",
+        "tracks_dir:path",
+        "monitor:path",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "threshold_db:float",
+        "ratio:float",
+        "amount_db:float",
+        "attack_ms:float",
+        "release_ms:float",
+        "hold_ms:float",
+        "max_output_tracks:uint"
+      ]
     },
     "restore_presets": {
       "label": "Restoration presets",

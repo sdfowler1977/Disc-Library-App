@@ -458,6 +458,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "audio_ducking"
                 | "auto_reframe"
                 | "speech_boost"
                 | "motion_tracking_masks"
@@ -599,6 +600,9 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["bit_depth"] = json!({"type":"string","enum":["8","16"]});
                 props["channels"] = json!({"type":"string","enum":["1","2","3","4"]});
                 props["compression"] = json!({"type":"string","enum":["verbatim","rle"]});
+                props["resource_mode"] =
+                    json!({"type":"string","enum":["auto","standard","performance","yolo"]});
+                props["memory_budget_bytes"] = json!({"type":"integer","minimum":0});
                 props["sources"] =
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});

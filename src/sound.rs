@@ -838,6 +838,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         "audio_mastering" => return audio_mastering_operation(x),
         "audio_route" => return audio_route_operation(x),
         "speech_boost" => return speech_boost_operation(x),
+        "audio_ducking" => return audio_ducking_operation(x),
         "live_voice_chain" => return live_voice_chain_operation(x),
         _ => {}
     }
@@ -2043,6 +2044,462 @@ fn audio_route_operation(x: &Value) -> Result<Value, String> {
         Err(err) => {
             for p in &written_stem_paths {
                 let _ = std::fs::remove_file(p);
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Broadcast sidechain ducking and per-source routing over real files. The
+/// `duck` action lowers every `ducked` source by the summed `key` sources
+/// with the validated threshold, ratio, amount, attack, release and hold
+/// controls, then routes every source to the configured recording output
+/// tracks (default 6, runtime-configurable via `max_output_tracks`) and to
+/// the monitoring bus. The `route` action performs the same
+/// routing without ducking. The `status` action answers with the effective
+/// controls and needs no files at all. No sample is ever dropped: a source
+/// shorter than the program keeps its frames on its own track.
+pub fn audio_ducking_operation(x: &Value) -> Result<Value, String> {
+    let action = optional_str(x, "action")?.unwrap_or("status");
+    match action {
+        "status" => {
+            let settings = disc_library::audio_ducking::DuckSettings::from_values(x)?;
+            Ok(disc_library::audio_ducking::status_report(&settings))
+        }
+        "duck" | "route" => audio_ducking_files(x, action == "duck"),
+        other => Err(format!(
+            "Invalid audio_ducking action {other:?}: expected duck, route or status"
+        )),
+    }
+}
+
+#[derive(Clone)]
+struct DuckingSource {
+    path: String,
+    role: disc_library::audio_ducking::Role,
+    track: Option<usize>,
+    monitor: bool,
+    gain_db: f64,
+    mute: bool,
+    audio_track: Option<usize>,
+}
+
+fn parse_ducking_sources(x: &Value, max_output_tracks: usize) -> Result<Vec<DuckingSource>, String> {
+    use disc_library::audio_ducking::GAIN_MAX_DB;
+    let items = match x.get("sources") {
+        None => return Err("audio_ducking needs a sources list".into()),
+        Some(Value::Array(items)) if items.is_empty() => {
+            return Err("audio_ducking needs a non-empty sources list".into())
+        }
+        Some(Value::Array(items)) => items.clone(),
+        Some(_) => return Err("Invalid audio_ducking sources: expected an array".into()),
+    };
+    let known = [
+        "source",
+        "role",
+        "track",
+        "monitor",
+        "gain_db",
+        "mute",
+        "audio_track",
+    ];
+    let mut sources = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let object = item
+            .as_object()
+            .ok_or_else(|| format!("Invalid audio_ducking sources[{index}]: expected an object"))?;
+        for key in object.keys() {
+            if !known.contains(&key.as_str()) {
+                return Err(format!(
+                    "Invalid audio_ducking sources[{index}]: unknown field {key:?}"
+                ));
+            }
+        }
+        let path = field(item, "source")?.to_owned();
+        let role = match optional_str(item, "role")? {
+            Some(raw) => disc_library::audio_ducking::Role::parse(raw)?,
+            None => disc_library::audio_ducking::Role::Ducked,
+        };
+        let track = optional_usize(item, "track", &format!("audio_ducking sources[{index}]"))?;
+        if let Some(track) = track {
+            if track < 1 || track > max_output_tracks {
+                return Err(format!(
+                    "Invalid audio_ducking sources[{index}] track {track}: must be 1..={max_output_tracks}"
+                ));
+            }
+        }
+        let gain_db = optional_f64(
+            item,
+            "gain_db",
+            0.0,
+            &format!("audio_ducking sources[{index}]"),
+        )?;
+        if !gain_db.is_finite() || gain_db.abs() > GAIN_MAX_DB {
+            return Err(format!(
+                "Invalid audio_ducking sources[{index}] gain_db {gain_db}: must be within +-{GAIN_MAX_DB} dB"
+            ));
+        }
+        sources.push(DuckingSource {
+            path,
+            role,
+            track,
+            monitor: optional_bool(item, "monitor", false)?,
+            gain_db,
+            mute: optional_bool(item, "mute", false)?,
+            audio_track: optional_usize(
+                item,
+                "audio_track",
+                &format!("audio_ducking sources[{index}]"),
+            )?,
+        });
+    }
+    Ok(sources)
+}
+
+fn audio_ducking_files(x: &Value, duck: bool) -> Result<Value, String> {
+    use disc_library::audio_ducking::{
+        route_and_duck, DuckSettings, SourceInput, SourceRoute,
+    };
+    let settings = DuckSettings::from_values(x)?;
+    let output = field(x, "output")?.to_owned();
+    let tracks_dir = optional_str(x, "tracks_dir")?;
+    let monitor_out = optional_str(x, "monitor")?;
+    let format = optional_str(x, "format")?;
+    let bitrate = bitrate_from_input(x)?;
+
+    let parsed = parse_ducking_sources(x, settings.max_output_tracks)?;
+    let source_paths: Vec<&str> = parsed.iter().map(|source| source.path.as_str()).collect();
+    validate_new_output_path(&output, &source_paths)?;
+    if let Some(dir) = tracks_dir {
+        refuse_parent_dir_segments(dir, "tracks_dir")?;
+        if normalize_collision_path(Path::new(dir)) == normalize_collision_path(Path::new(&output))
+        {
+            return Err(
+                "Invalid audio_ducking tracks_dir: must differ from the program output".into()
+            );
+        }
+    }
+    let norm_output = normalize_collision_path(Path::new(&output));
+    if let Some(monitor) = monitor_out {
+        refuse_parent_dir_segments(monitor, "monitor")?;
+        validate_new_output_path(monitor, &source_paths)?;
+        if normalize_collision_path(Path::new(monitor)) == norm_output {
+            return Err(
+                "Invalid audio_ducking monitor: must differ from the program output".into()
+            );
+        }
+    }
+
+    // Read every source, then conform mixed sample rates and channel counts in
+    // parallel to the highest rate and channel width present so no source loses
+    // bandwidth or spatial layout before sidechain detection and routing.
+    let mut loaded: Vec<(DuckingSource, Soundtrack)> = Vec::with_capacity(parsed.len());
+    for (index, source) in parsed.iter().enumerate() {
+        let program = read_media(Path::new(&source.path))
+            .map_err(|e| format!("sources[{index}]: {e}"))?;
+        let audio_tracks = program.audio;
+        if audio_tracks.is_empty() {
+            return Err(format!("sources[{index}] has no audio"));
+        }
+        let track = match source.audio_track {
+            Some(idx) if idx < audio_tracks.len() => audio_tracks[idx].clone(),
+            Some(idx) => {
+                return Err(format!("sources[{index}] does not have audio track {idx}"))
+            }
+            None => audio_tracks.into_iter().next().unwrap(),
+        };
+        if track.frames() == 0 || track.samples.iter().any(|value| !value.is_finite()) {
+            return Err(format!("sources[{index}] is empty or nonfinite"));
+        }
+        loaded.push((source.clone(), track));
+    }
+    let sample_rate = loaded
+        .iter()
+        .map(|(_, track)| track.sample_rate)
+        .max()
+        .unwrap_or(48_000);
+    let channels = loaded
+        .iter()
+        .map(|(_, track)| track.channels)
+        .max()
+        .unwrap_or(1);
+    let source_shapes: Vec<(u32, usize)> = loaded
+        .iter()
+        .map(|(_, track)| (track.sample_rate, track.channels))
+        .collect();
+
+    let topology = active_topology(crate::overrides::accelerators_enabled());
+    let needs_conform = source_shapes
+        .iter()
+        .any(|&(rate, ch)| rate != sample_rate || ch != channels);
+    let (conformed_tracks, conform_receipt) = if needs_conform {
+        let (results, receipt) = parallel_map(
+            &topology,
+            "audio_ducking_conform",
+            &loaded,
+            |(_, track)| -> Result<Soundtrack, String> {
+                let samples = disc_library::audio_ducking::conform_source(
+                    &track.samples,
+                    track.sample_rate,
+                    track.channels,
+                    sample_rate,
+                    channels,
+                )?;
+                if samples.iter().any(|v| !v.is_finite()) {
+                    return Err("Conformed audio contains nonfinite samples".into());
+                }
+                Ok(Soundtrack::new(sample_rate, channels, samples))
+            },
+        );
+        let mut tracks = Vec::with_capacity(results.len());
+        for (index, item) in results.into_iter().enumerate() {
+            tracks.push(item.map_err(|e| format!("sources[{index}]: {e}"))?);
+        }
+        (tracks, Some(receipt))
+    } else {
+        (loaded.iter().map(|(_, track)| track.clone()).collect(), None)
+    };
+
+    // Sources without an explicit track are assigned in order across the
+    // configured recording tracks; explicit tracks may share a track, which sums them.
+    let mut next_auto = 1usize;
+    let mut routes: Vec<SourceRoute> = Vec::with_capacity(parsed.len());
+    for (index, source) in parsed.iter().enumerate() {
+        let track = match source.track {
+            Some(track) => track,
+            None => {
+                let track = next_auto;
+                next_auto = if next_auto >= settings.max_output_tracks {
+                    1
+                } else {
+                    next_auto + 1
+                };
+                track
+            }
+        };
+        routes.push(SourceRoute {
+            source: index,
+            track,
+            monitor: source.monitor,
+            gain_db: source.gain_db,
+            mute: source.mute,
+        });
+    }
+
+    let inputs: Vec<SourceInput> = loaded
+        .iter()
+        .zip(conformed_tracks.iter())
+        .map(|((source, _), track)| SourceInput {
+            samples: &track.samples,
+            role: source.role,
+            label: source.path.clone(),
+        })
+        .collect();
+    let routed = route_and_duck(&inputs, &routes, &settings, sample_rate, channels, duck)
+        .map_err(|e| format!("sources: {e}"))?;
+
+    // Measure every output track in parallel once (true peak and ITU BS.1770
+    // integrated loudness) and reuse those measurements for stems and report.
+    let track_positions: Vec<usize> = (0..routed.tracks.len()).collect();
+    let (measured_results, measure_receipt) = parallel_map(
+        &topology,
+        "audio_ducking_measure_tracks",
+        &track_positions,
+        |&position| -> Result<(f64, Option<f64>), String> {
+            let samples = &routed.track_samples[position];
+            let peak = crate::studio_audio_mixer::true_peak(
+                &crate::studio_audio_mixer::Block::new(channels, samples.clone())
+                    .map_err(|e| e.to_string())?,
+            );
+            let peak_db = if peak > 0.0 {
+                20.0 * peak.log10()
+            } else {
+                -120.0
+            };
+            let loudness = crate::audio_mastering::measure(&Soundtrack::new(
+                sample_rate,
+                channels,
+                samples.clone(),
+            ));
+            Ok((peak_db, loudness.integrated))
+        },
+    );
+    let mut track_metrics: Vec<(f64, Option<f64>)> = Vec::with_capacity(measured_results.len());
+    for item in measured_results {
+        track_metrics.push(item?);
+    }
+
+    // Write the program first so a failure never leaves stems behind without
+    // the mix they belong to; the stems and the monitor mix clean up after it.
+    let program_samples = routed.program();
+    let program_finite = program_samples.iter().all(|v| v.is_finite());
+    let program_sound = Soundtrack::new(sample_rate, channels, program_samples);
+    let out_format = AudioFormat::resolve_output(Path::new(&output), format)?;
+    let out_bitrate = bitrate.unwrap_or(0);
+    let receipt = write_media(
+        &norm_output,
+        &MediaProgram::audio_only(vec![program_sound]),
+        Some(out_format.extension()),
+        out_bitrate,
+    )?;
+
+    let mut written: Vec<std::path::PathBuf> = vec![norm_output.clone()];
+    let result = (|| -> Result<Value, String> {
+        let mut stems: Vec<Value> = Vec::new();
+        if let Some(dir) = tracks_dir {
+            let dir_path = normalize_collision_path(Path::new(dir));
+            std::fs::create_dir_all(&dir_path)
+                .map_err(|e| format!("Cannot create tracks directory {dir}: {e}"))?;
+            for (position, plan) in routed.tracks.iter().enumerate() {
+                let stem_path = dir_path.join(format!("track_{:02}.wav", plan.track));
+                if stem_path.exists() || stem_path.symlink_metadata().is_ok() {
+                    return Err(format!(
+                        "Stem output '{}' already exists; stem paths must be new files",
+                        stem_path.display()
+                    ));
+                }
+                let stem = Soundtrack::new(
+                    sample_rate,
+                    channels,
+                    routed.track_samples[position].clone(),
+                );
+                let (_, integrated_lufs) = track_metrics[position];
+                write_media(&stem_path, &MediaProgram::audio_only(vec![stem]), Some("wav"), 0)?;
+                stems.push(json!({
+                    "track": plan.track,
+                    "output": stem_path.display().to_string(),
+                    "format": "wav",
+                    "sources": plan.sources,
+                    "frames": routed.frames,
+                    "channels": channels,
+                    "loudness_lufs": integrated_lufs,
+                }));
+                written.push(stem_path);
+            }
+        }
+        let monitor = match monitor_out {
+            Some(monitor) => {
+                let monitor_path = normalize_collision_path(Path::new(monitor));
+                if monitor_path.exists() || monitor_path.symlink_metadata().is_ok() {
+                    return Err(format!(
+                        "Monitor output '{}' already exists; monitor paths must be new files",
+                        monitor_path.display()
+                    ));
+                }
+                let monitor_sound =
+                    Soundtrack::new(sample_rate, channels, routed.monitor.clone());
+                write_media(
+                    &monitor_path,
+                    &MediaProgram::audio_only(vec![monitor_sound]),
+                    Some("wav"),
+                    0,
+                )?;
+                written.push(monitor_path.clone());
+                json!({
+                    "written": true,
+                    "path": monitor_path.display().to_string(),
+                    "format": "wav",
+                    "frames": routed.frames,
+                })
+            }
+            None => json!({"written": false}),
+        };
+
+        let mut tracks: Vec<Value> = Vec::with_capacity(routed.tracks.len());
+        for (position, plan) in routed.tracks.iter().enumerate() {
+            let (peak_db, integrated_lufs) = track_metrics[position];
+            let ducked_frames = plan
+                .sources
+                .iter()
+                .filter_map(|index| routed.stats.get(*index))
+                .map(|stat| stat.ducked_frames)
+                .max()
+                .unwrap_or(0);
+            let max_reduction_db = plan
+                .sources
+                .iter()
+                .filter_map(|index| routed.stats.get(*index))
+                .map(|stat| stat.max_reduction_db)
+                .fold(0.0_f64, f64::max);
+            tracks.push(json!({
+                "track": plan.track,
+                "sources": plan.sources,
+                "frames": routed.frames,
+                "peak_db": (peak_db * 10.0).round() / 10.0,
+                "loudness_lufs": integrated_lufs,
+                "ducked_frames": ducked_frames,
+                "max_reduction_db": (max_reduction_db * 10.0).round() / 10.0,
+            }));
+        }
+        let sources: Vec<Value> = routed
+            .stats
+            .iter()
+            .enumerate()
+            .map(|(index, stat)| {
+                let (orig_rate, orig_channels) = source_shapes[index];
+                json!({
+                    "index": stat.index,
+                    "path": stat.label,
+                    "role": stat.role,
+                    "track": stat.track,
+                    "frames": stat.frames,
+                    "original_sample_rate": orig_rate,
+                    "original_channels": orig_channels,
+                    "resampled": orig_rate != sample_rate,
+                    "remixed": orig_channels != channels,
+                    "gain_db": stat.gain_db,
+                    "muted": stat.muted,
+                    "ducked_frames": stat.ducked_frames,
+                    "max_reduction_db": (stat.max_reduction_db * 10.0).round() / 10.0,
+                })
+            })
+            .collect();
+        let output_written_bytes = std::fs::metadata(&norm_output).map(|m| m.len()).unwrap_or(0);
+        let preserved = program_finite
+            && output_written_bytes > 0
+            && routed.frames > 0
+            && routed.stats.iter().all(|stat| stat.frames <= routed.frames)
+            && routed.tracks.iter().map(|plan| plan.sources.len()).sum::<usize>()
+                == routed.stats.len();
+        let compute_threads = conform_receipt
+            .as_ref()
+            .map_or(measure_receipt.threads, |r| r.threads.max(measure_receipt.threads));
+        Ok(json!({
+            "operation": "audio_ducking",
+            "action": if duck { "duck" } else { "route" },
+            "max_output_tracks": settings.max_output_tracks,
+            "output": norm_output.display().to_string(),
+            "format": receipt.format.extension(),
+            "channels": channels,
+            "sample_rate": sample_rate,
+            "frames": routed.frames,
+            "duration_ms": ((routed.frames as f64 / sample_rate as f64) * 1000.0).round() as u64,
+            "audio_preserved": preserved,
+            "compute": {
+                "engine": measure_receipt.engine,
+                "threads": compute_threads,
+                "fallback_used": measure_receipt.fallback_used,
+            },
+            "ducking": {
+                "applied": duck,
+                "threshold_db": settings.threshold_db,
+                "ratio": settings.ratio,
+                "amount_db": settings.amount_db,
+                "attack_ms": settings.attack_ms,
+                "release_ms": settings.release_ms,
+                "hold_ms": settings.hold_ms,
+            },
+            "sources": sources,
+            "tracks": tracks,
+            "monitor": monitor,
+            "stems": stems,
+        }))
+    })();
+    match result {
+        Ok(report) => Ok(report),
+        Err(err) => {
+            for path in &written {
+                let _ = std::fs::remove_file(path);
             }
             Err(err)
         }

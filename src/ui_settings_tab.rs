@@ -1485,6 +1485,7 @@ impl App {
                     | crate::settings_registry::Rule::RenderDelaySourcesJson
                     | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::SgiSourcesJson
+                    | crate::settings_registry::Rule::SgiNamePattern
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate
                     | crate::settings_registry::Rule::TiffChannelBits
@@ -1820,6 +1821,8 @@ impl App {
                     crate::capture_select::REGION_KEY,
                     crate::capture_select::REGION_MODE_KEY,
                     crate::capture_select::DPI_FRAMING_KEY,
+                    crate::capture_select::WINDOW_METHOD_KEY,
+                    crate::capture_select::CAPTURE_CURSOR_KEY,
                 ] {
                     self.studio_settings
                         .clear_layer(crate::settings_registry::Origin::Profile, cap_key);

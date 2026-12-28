@@ -2363,6 +2363,23 @@ fn format_sgi_rgb_sequence_lines(response: &OperationValue) -> Vec<String> {
     if let Some(bytes) = response["bytes"].as_u64() {
         push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
     }
+    if let Some(mode) = response["resource_mode"].as_str() {
+        let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+            "uncapped".to_owned()
+        } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
+            format_byte_count(budget)
+        } else {
+            "auto".to_owned()
+        };
+        let peak = response["peak_resident_bytes"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Mode {mode}  ·  budget {budget_label}  ·  peak {}",
+                format_byte_count(peak)
+            ),
+        );
+    }
     lines
 }
 
@@ -4142,6 +4159,80 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let ducking = &response["ducking"];
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Ducking: threshold {:.1} dB  ·  ratio {}  ·  amount {:.1} dB  ·  attack {:.0} ms  ·  release {:.0} ms  ·  hold {:.0} ms",
+                    ducking["threshold_db"].as_f64().unwrap_or(0.0),
+                    ducking["ratio"].as_f64().unwrap_or(0.0),
+                    ducking["amount_db"].as_f64().unwrap_or(0.0),
+                    ducking["attack_ms"].as_f64().unwrap_or(0.0),
+                    ducking["release_ms"].as_f64().unwrap_or(0.0),
+                    ducking["hold_ms"].as_f64().unwrap_or(0.0),
+                ),
+            );
+            let tracks = response["max_output_tracks"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Recording tracks: 1..={tracks}  ·  roles: key, ducked"),
+            );
+        }
+        "duck" | "route" => {
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            let preserved = if response["audio_preserved"].as_bool().unwrap_or(false) {
+                "  ·  audio preserved"
+            } else {
+                ""
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} ch @ {} Hz  ·  {:.1}s{preserved}",
+                    response["format"]
+                        .as_str()
+                        .unwrap_or("wav")
+                        .to_ascii_uppercase(),
+                    response["channels"].as_u64().unwrap_or(0),
+                    response["sample_rate"].as_u64().unwrap_or(0),
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                ),
+            );
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let number = track["track"].as_u64().unwrap_or(0);
+                    let sources = track["sources"].as_array().map(|s| s.len()).unwrap_or(0);
+                    let ducked = track["ducked_frames"].as_u64().unwrap_or(0);
+                    let reduction = track["max_reduction_db"].as_f64().unwrap_or(0.0);
+                    let lufs = track["loudness_lufs"].as_f64().unwrap_or(-70.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Track {number}: {sources} source(s)  ·  {lufs:.1} LUFS  ·  ducked {ducked} frames  ·  max reduction {reduction:.1} dB"
+                        ),
+                    );
+                }
+            }
+            if response["monitor"]["written"].as_bool() == Some(true) {
+                if let Some(path) = response["monitor"]["path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    push_wrapped(&mut lines, format!("Monitor: {path}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 /// The panel lines of one scene-cut scan: what was measured, every cut with
 /// the evidence behind it, the chapters, the black and freeze runs, and the
 /// files one export wrote.
@@ -5591,6 +5682,22 @@ fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
         response["cuts"].as_u64().unwrap_or(0),
         response["average_tightness"].as_f64().unwrap_or(0.0),
     ));
+    if let Some(cues) = response.get("cue_weights") {
+        let motion = cues["motion"].as_f64().unwrap_or(0.0);
+        let saliency = cues["saliency"].as_f64().unwrap_or(0.0);
+        let person = cues["person"].as_f64().unwrap_or(0.0);
+        let peak = cues["peak"].as_f64().unwrap_or(0.0);
+        // A weight written at the edge of a double is written in the short
+        // form, so the line stays readable.
+        let largest = if peak >= 1000.0 || (peak > 0.0 && peak < 0.001) {
+            format!("{peak:e}")
+        } else {
+            format!("{peak}")
+        };
+        lines.push(format!(
+            "Cue weights: motion {motion:.3}  ·  saliency {saliency:.3}  ·  person {person:.3}  (shares of {largest})"
+        ));
+    }
     let sound = response["audio_tracks"].as_u64();
     let markers = response["chapters"].as_u64();
     if sound.is_some() || markers.is_some() {
@@ -9464,6 +9571,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "audio_ducking" {
+            let lines = format_audio_ducking_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "loudness_normalizer" {
             let lines = format_loudness_normalizer_lines(resp);
             if !lines.is_empty() {
@@ -9802,6 +9915,7 @@ fn operation_result_lines(
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "cd_rip"
                 | "radio_hub"
@@ -10657,6 +10771,40 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 music_video_rip_allows(self.action, key)
             });
+        } else if self.kind == "audio_ducking" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "action"
+                            | "threshold_db"
+                            | "ratio"
+                            | "amount_db"
+                            | "attack_ms"
+                            | "release_ms"
+                            | "hold_ms"
+                            | "max_output_tracks"
+                    ),
+                    _ => matches!(
+                        key,
+                        "action"
+                            | "sources"
+                            | "output"
+                            | "tracks_dir"
+                            | "monitor"
+                            | "format"
+                            | "bitrate_kbps"
+                            | "threshold_db"
+                            | "ratio"
+                            | "amount_db"
+                            | "attack_ms"
+                            | "release_ms"
+                            | "hold_ms"
+                            | "max_output_tracks"
+                    ),
+                }
+            });
         } else if self.kind == "desktop_audio_loopback" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -11498,6 +11646,7 @@ impl OperationPanel {
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
                 | "cd_rip"
@@ -11527,6 +11676,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "universal_auto_capture"
                 | "sdi_input"
                 | "web_page"
                 | "radio_podcast"
@@ -13287,6 +13437,7 @@ impl App {
                 || value == "game_capture"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "audio_ducking"
                 || value == "cd_rip"
                 || value == "radio_recorder"
                 || value == "podcast_manager"
@@ -13349,6 +13500,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "universal_auto_capture" {
+                "plan"
             } else if value == "music_video_rip" {
                 // The one-click action: find the music videos in the
                 // recording, cut each one out and write what is known of
@@ -13623,6 +13776,49 @@ impl App {
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
                 }
+            }
+            if value == "audio_ducking" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in [
+                    "threshold_db",
+                    "ratio",
+                    "amount_db",
+                    "attack_ms",
+                    "release_ms",
+                    "hold_ms",
+                ] {
+                    let mut effective = configured[key].as_f64().unwrap_or(0.0);
+                    let dotted_key = format!("audio_ducking.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(number) = dotted_val.as_float() {
+                                effective = number;
+                            }
+                        }
+                    }
+                    self.operation
+                        .fields
+                        .insert(key.into(), format!("{effective}"));
+                }
+                let mut effective_tracks = configured["max_output_tracks"]
+                    .as_u64()
+                    .unwrap_or(crate::audio_ducking::DEFAULT_OUTPUT_TRACKS as u64);
+                if let Ok((dotted_val, dotted_origin)) =
+                    settings.get_with_origin("audio_ducking.max_output_tracks")
+                {
+                    if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(number) = dotted_val.as_int().and_then(|v| u64::try_from(v).ok())
+                        {
+                            effective_tracks = number;
+                        }
+                    }
+                }
+                self.operation
+                    .fields
+                    .insert("max_output_tracks".into(), format!("{effective_tracks}"));
             }
             if value == "web_page" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -14184,6 +14380,54 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("aspect_locked".into(), aspect_locked);
+            }
+            if value == "universal_auto_capture" {
+                // Seed the automation toggles and saved choice/numeric defaults
+                // from the settings registry so the panel reflects persisted
+                // operator configuration on open.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for (key, dotted) in [
+                    ("auto_start", crate::universal_auto_capture::AUTO_START_KEY),
+                    ("auto_stop", crate::universal_auto_capture::AUTO_STOP_KEY),
+                    ("auto_crop", crate::universal_auto_capture::AUTO_CROP_KEY),
+                    ("auto_upscale", crate::universal_auto_capture::AUTO_UPSCALE_KEY),
+                ] {
+                    let saved = settings.get_bool(dotted).unwrap_or(true);
+                    self.operation.bool_defaults.insert(key.into(), saved);
+                }
+                for (key, dotted) in [
+                    ("resource_profile", crate::universal_auto_capture::RESOURCE_PROFILE_KEY),
+                    ("accelerators", crate::universal_auto_capture::ACCELERATORS_KEY),
+                    ("codec", crate::universal_auto_capture::CODEC_KEY),
+                    ("container", crate::universal_auto_capture::CONTAINER_KEY),
+                    ("rate_control", crate::universal_auto_capture::RATE_CONTROL_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_text(dotted) {
+                        if !saved.trim().is_empty() {
+                            self.operation.fields.insert(key.into(), saved);
+                        }
+                    }
+                }
+                for (key, dotted) in [
+                    ("content_start_streak", crate::universal_auto_capture::CONTENT_START_STREAK_KEY),
+                    ("content_end_streak", crate::universal_auto_capture::CONTENT_END_STREAK_KEY),
+                    ("stop_after_seconds", crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY),
+                    ("duration_seconds", crate::universal_auto_capture::DURATION_SECONDS_KEY),
+                    ("keyframe_interval_seconds", crate::universal_auto_capture::KEYFRAME_INTERVAL_SECONDS_KEY),
+                    ("audio_bitrate_kbps", crate::universal_auto_capture::AUDIO_BITRATE_KBPS_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_int(dotted) {
+                        self.operation.fields.insert(key.into(), saved.to_string());
+                    }
+                }
+                for (key, dotted) in [
+                    ("motion_threshold", crate::universal_auto_capture::MOTION_THRESHOLD_KEY),
+                    ("silence_threshold_db", crate::universal_auto_capture::SILENCE_THRESHOLD_DB_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_float(dotted) {
+                        self.operation.fields.insert(key.into(), saved.to_string());
+                    }
+                }
             }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             if value == "pcx_sequence" { self.operation.fields.insert("action".into(), "export".into()); }
@@ -16135,6 +16379,8 @@ impl App {
                 (_, "resume") => "Resume",
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
+                ("audio_ducking", "duck") => "Duck",
+                ("audio_ducking", "route") => "Route",
                 ("library_export", "scan") => "Scan",
                 ("library_export", "read") => "Read",
                 ("library_export", "export") => "Export",
@@ -16197,6 +16443,8 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("universal_auto_capture", "plan") => "Plan",
+                ("universal_auto_capture", "capture") => "Capture",
                 ("web_page", "negotiate") => "Negotiate",
                 ("web_page", "migrate") => "Migrate",
                 ("web_page", "inspect") => "Inspect",
@@ -27555,6 +27803,106 @@ mod operation_tests {
     }
 
     #[test]
+    fn audio_ducking_configures_max_output_tracks_above_six_through_operations_panel() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-audio-ducking-max-tracks");
+        let voice_flac = data.path.join("voice.flac");
+        let music_flac = data.path.join("music.flac");
+        let make_track = |hz: f64, amp: f32| disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: (0..48_000usize)
+                .map(|i| {
+                    (2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() as f32 * amp
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &voice_flac,
+            disc_library::audio_codecs::flac::encode_flac(&make_track(440.0, 0.4)).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &music_flac,
+            disc_library::audio_codecs::flac::encode_flac(&make_track(220.0, 0.35)).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_ducking").unwrap();
+        assert_eq!(
+            app.operation.fields.get("max_output_tracks").map(String::as_str),
+            Some("6")
+        );
+
+        // Configure max_output_tracks=12 directly in the Operations UI and check status.
+        app.operation.fields.insert("max_output_tracks".into(), "12".into());
+        execute(&mut app, &mut canvas);
+        let status_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(status_json["action"], "status");
+        assert_eq!(status_json["max_output_tracks"], 12);
+        let (status_lines, _) = operation_result_lines(
+            "audio_ducking",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_ducking status formats human-readable lines");
+        assert!(
+            status_lines.iter().any(|l| l.contains("1..=12")),
+            "status UI lines should reflect max_output_tracks=12: {status_lines:?}"
+        );
+
+        // Switch to duck action, route music to track 10 (> 6), and prove the stem is written.
+        app.action("op:action:duck").unwrap();
+        app.operation.fields.insert("max_output_tracks".into(), "12".into());
+        app.action("op:list:sources").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(voice_flac.to_str().unwrap());
+        app.action("op:cell:role").unwrap();
+        app.input("key");
+        app.action("op:cell:track").unwrap();
+        app.input("1");
+        app.action("op:row").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(music_flac.to_str().unwrap());
+        app.action("op:cell:role").unwrap();
+        app.input("ducked");
+        app.action("op:cell:track").unwrap();
+        app.input("10");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        let out_wav = data.path.join("ducked_10.wav");
+        let stems_dir = data.path.join("stems_10");
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(out_wav.to_str().unwrap());
+        app.action("op:field:tracks_dir").unwrap();
+        app.input(stems_dir.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+
+        let duck_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(duck_json["action"], "duck");
+        assert_eq!(duck_json["max_output_tracks"], 12);
+        assert_eq!(duck_json["audio_preserved"], true);
+        assert!(out_wav.is_file(), "program output wav must be written");
+        assert!(
+            stems_dir.join("track_01.wav").is_file(),
+            "track 1 stem must be written"
+        );
+        assert!(
+            stems_dir.join("track_10.wav").is_file(),
+            "track 10 stem (> 6) must be written through GUI"
+        );
+    }
+
+    #[test]
     fn payload_validation_error_after_success_clears_stale_response_and_shows_error() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("ops-payload-error-after-success");
@@ -28413,6 +28761,91 @@ mod operation_tests {
         assert_eq!(parsed["output_width"], 10000);
         assert_eq!(parsed["tightest_share"], 0.35);
         assert_eq!(parsed["motion_weight"], 2.0);
+    }
+
+    #[test]
+    fn the_reframe_panel_carries_a_cue_weight_of_any_size_and_shows_the_shares() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("auto-reframe-weights");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:auto_reframe").unwrap();
+        app.draw(&mut canvas);
+
+        let source = _data.path.join("in.mp4");
+        std::fs::write(&source, b"placeholder").unwrap();
+        let output = _data.path.join("out.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(&source.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&output.to_string_lossy());
+
+        // A weight of any size is carried by the panel as it was written.
+        app.operation
+            .fields
+            .insert("motion_weight".into(), "1e308".into());
+        app.operation
+            .fields
+            .insert("person_weight".into(), "1.8".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let parsed = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect("the panel must carry a weight of any size");
+        assert_eq!(parsed["motion_weight"], 1e308);
+        assert_eq!(parsed["person_weight"], 1.8);
+
+        // A weight that cannot be used is refused by name, and the panel
+        // carries on.
+        app.operation
+            .fields
+            .insert("saliency_weight".into(), "-1".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let error = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect_err("a weight that cannot be used is refused");
+        assert!(error.contains("saliency_weight"), "{error}");
+        app.operation
+            .fields
+            .insert("saliency_weight".into(), "0.7".into());
+        let raw_payload = app.operation.payload().unwrap();
+        assert!(
+            crate::engine_cli::operation_input("auto_reframe", &raw_payload, true).is_ok(),
+            "the panel carries on after a weight that cannot be used"
+        );
+
+        // The panel shows the shares the scoring used, so the operator reads
+        // the same numbers the command line and the served tool answer with.
+        let response = serde_json::json!({
+            "width": 134,
+            "height": 240,
+            "shape": "Vertical",
+            "aspect": "9:16",
+            "container": "mp4",
+            "frames": 12,
+            "cuts": 1,
+            "average_tightness": 0.75,
+            "audio_tracks": 1,
+            "chapters": 2,
+            "cue_weights": {
+                "motion": 1.0,
+                "saliency": 0.3888888888888889,
+                "person": 0.5555555555555556,
+                "peak": 1e308,
+            },
+        });
+        let lines = format_auto_reframe_lines(&response);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Cue weights:"),
+            "the panel must show the cue weights: {joined}"
+        );
+        assert!(
+            joined.contains("motion 1.000") && joined.contains("person 0.556"),
+            "the panel must show the shares: {joined}"
+        );
+        assert!(
+            joined.contains("e308"),
+            "the panel must show the largest weight: {joined}"
+        );
     }
 
     #[test]
@@ -31126,5 +31559,294 @@ mod operation_tests {
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+    }
+
+    #[test]
+    fn universal_auto_capture_gui_controls_seed_settings_run_and_isolate_scoped_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("universal-auto-capture-gui");
+
+        // Persist operator settings before opening the native UI.
+        let mut reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+        reg.set_user(
+            crate::universal_auto_capture::MOTION_THRESHOLD_KEY,
+            crate::settings_registry::SettingValue::Float(0.06),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CONTENT_START_STREAK_KEY,
+            crate::settings_registry::SettingValue::Int(2),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CODEC_KEY,
+            crate::settings_registry::SettingValue::Text("hevc".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CONTAINER_KEY,
+            crate::settings_registry::SettingValue::Text("mkv".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::RATE_CONTROL_KEY,
+            crate::settings_registry::SettingValue::Text("vbr".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::DURATION_SECONDS_KEY,
+            crate::settings_registry::SettingValue::Int(120),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY,
+            crate::settings_registry::SettingValue::Int(7200),
+        )
+        .unwrap();
+        crate::engine_cli::save_runtime_settings(&reg).unwrap();
+
+        // Build a real 8-frame letterboxed MP4 fixture on disk.
+        let source_path = data.path.join("gui-source.mp4");
+        let output_path = data.path.join("gui-output.mkv");
+        {
+            let (w, h, bars, fps) = (320usize, 240usize, 24usize, 30u32);
+            let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+                crate::media_pipeline::types::MemoryPolicy::Standard,
+                false,
+            );
+            let mut cfg = crate::media_pipeline::h264::H264EncoderConfig::new(w, h, fps, 2_000);
+            cfg.rate_control = crate::media_pipeline::h264::RateControlMode::Cqp { qp: 20 };
+            cfg.use_cabac = false;
+            let mut enc = crate::media_pipeline::h264::RealH264Encoder::with_config(cfg);
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source_path,
+                w as u32,
+                h as u32,
+                fps,
+                &crate::media_pipeline::types::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_video_config(enc.avcc_record());
+            for i in 0..8usize {
+                let mut y = vec![0u8; w * h];
+                let u = vec![128u8; w * h / 4];
+                let v = vec![128u8; w * h / 4];
+                for r in bars..h - bars {
+                    for c in bars..w - bars {
+                        y[r * w + c] = (140 + ((c + i * 7) % 80)) as u8;
+                    }
+                }
+                let (coded, _) =
+                    enc.encode_yuv420p(&topo, &y, &u, &v, i as u64 * 33_333, i == 0);
+                writer
+                    .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:universal_auto_capture").unwrap();
+        app.draw(&mut canvas);
+
+        // Verify persisted settings seeded directly into the native UI controls.
+        assert_eq!(app.operation.field("codec"), "hevc");
+        assert_eq!(app.operation.field("container"), "mkv");
+        assert_eq!(app.operation.field("rate_control"), "vbr");
+        assert_eq!(app.operation.field("content_start_streak"), "2");
+        assert_eq!(app.operation.field("motion_threshold"), "0.06");
+        assert_eq!(app.operation.field("accelerators"), "auto");
+        assert_eq!(app.operation.field("duration_seconds"), "120");
+        assert_eq!(app.operation.field("stop_after_seconds"), "7200");
+
+        // Exercise interactive GUI choices across controls and verify rendering.
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:choice:accelerators:cpu").unwrap();
+        app.action("op:choice:resource_profile:standard").unwrap();
+        assert_eq!(app.operation.field("codec"), "h264");
+        assert_eq!(app.operation.field("accelerators"), "cpu");
+        app.draw(&mut canvas);
+
+        // 1. Trigger a scoped failure through the GUI `op:execute` action
+        //    (overflowing fps=4294967326).
+        *app.operation.field_mut("source").unwrap() = source_path.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("fps".into(), "4294967326".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("fps"),
+            "GUI overflow fps must fail cleanly via op:execute, got {:?}",
+            app.operation.result
+        );
+
+        // 2. Recover immediately: clear bad fps, run a real plan via GUI `op:execute`,
+        //    including YOLO + duration_seconds=0 unbounded duration.
+        app.operation.fields.remove("fps");
+        app.action("op:choice:resource_profile:yolo").unwrap();
+        app.operation
+            .fields
+            .insert("duration_seconds".into(), "0".into());
+        app.operation
+            .fields
+            .insert("stop_after_seconds".into(), "0".into());
+        execute(&mut app, &mut canvas);
+        let plan_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute plan must populate last_response");
+        assert_eq!(plan_out["action"], serde_json::json!("plan"));
+        assert_eq!(plan_out["output"]["container"], serde_json::json!("mkv"));
+        assert_eq!(plan_out["output"]["rate_control"], serde_json::json!("vbr"));
+        assert_eq!(plan_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert_eq!(
+            plan_out["duration_limit"]["source"],
+            serde_json::json!("yolo_unbounded")
+        );
+
+        // 3. Switch to capture and execute real MKV write through GUI `op:execute`.
+        app.action("op:action:capture").unwrap();
+        *app.operation.field_mut("output").unwrap() = output_path.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("auto_start".into(), "false".into());
+        app.operation
+            .fields
+            .insert("auto_stop".into(), "false".into());
+        app.operation
+            .fields
+            .insert("auto_upscale".into(), "false".into());
+        execute(&mut app, &mut canvas);
+        let cap_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute capture must write real MKV output");
+        assert_eq!(cap_out["frames"], serde_json::json!(8));
+        assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert!(output_path.is_file());
+    }
+
+    #[test]
+    fn sgi_rgb_sequence_gui_exposes_budget_controls_and_exports_standard_sgi() {
+        let _lock = crate::overrides::test_env_lock();
+        let data_dir = crate::overrides::TestDataDir::new("sgi-rgb-sequence-gui");
+        let work_root = data_dir.path.join("sgi-work");
+        std::fs::create_dir_all(&work_root).unwrap();
+        let ppm_path = work_root.join("frame.ppm");
+        // Real 2x2 binary PPM image.
+        let mut ppm = b"P6\n2 2\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128]);
+        std::fs::write(&ppm_path, &ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:sgi_rgb_sequence").unwrap();
+        app.draw(&mut canvas);
+
+        // Collect hit targets across the non-scrolling operation field pages and verify
+        // resource_mode and memory_budget_bytes controls are rendered and interactive.
+        let mut all_hits = std::collections::BTreeSet::new();
+        let mut resource_mode_page = None;
+        for page in 0..8usize {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if hit.action.starts_with("op:choice:resource_mode:") {
+                    resource_mode_page = Some(page);
+                }
+                all_hits.insert(hit.action.clone());
+            }
+        }
+        let rm_page = resource_mode_page
+            .expect("GUI must expose interactive resource_mode control on an operation field page");
+        assert!(
+            all_hits.contains("op:field:memory_budget_bytes"),
+            "GUI must expose memory_budget_bytes control"
+        );
+        // Step through the rendered resource_mode control to prove all modes are reachable in GUI.
+        let _ = app.action(&format!("op:fields:{rm_page}"));
+        let mut seen_modes = std::collections::BTreeSet::new();
+        for _ in 0..5 {
+            app.draw(&mut canvas);
+            let next_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action.starts_with("op:choice:resource_mode:"))
+                .expect("resource_mode control visible on its page")
+                .action
+                .clone();
+            app.action(&next_hit).unwrap();
+            seen_modes.insert(app.operation.field("resource_mode").to_owned());
+        }
+        for expected_mode in ["auto", "standard", "performance", "yolo"] {
+            assert!(
+                seen_modes.contains(expected_mode),
+                "GUI resource_mode control must reach {expected_mode}, saw {seen_modes:?}"
+            );
+        }
+        let _ = app.action("op:fields:0");
+        app.draw(&mut canvas);
+
+        // Configure controls via GUI actions and verify payload carries them.
+        app.action("op:choice:resource_mode:performance").unwrap();
+        app.action("op:choice:compression:rle").unwrap();
+        app.operation
+            .fields
+            .insert("memory_budget_bytes".into(), "1048576".into());
+        let selected_out = work_root.join("out");
+        *app.operation.field_mut("source").unwrap() = ppm_path.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            selected_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "../escaped_{frame}".into());
+
+        // Scoped failure: path-escaping name_pattern fails cleanly with zero writes outside.
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && (app.operation.result.contains("name_pattern")
+                    || app.operation.result.contains("output_dir")),
+            "GUI must reject escaping name_pattern, got {:?}",
+            app.operation.result
+        );
+        assert!(!work_root.join("escaped_0001.sgi").exists());
+        assert!(!selected_out.exists());
+
+        // Recover immediately in GUI with clean pattern and export real standard SGI RLE file.
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "{name}_{frame}.sgi".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute must return response");
+        assert_eq!(resp["frames"], serde_json::json!(1));
+        assert_eq!(resp["resource_mode"], serde_json::json!("performance"));
+        assert_eq!(
+            resp["configured_memory_budget_bytes"],
+            serde_json::json!(1_048_576)
+        );
+        assert_eq!(resp["streaming"], serde_json::json!(true));
+        let written_path = std::path::Path::new(resp["files"][0]["path"].as_str().unwrap());
+        let raw = std::fs::read(written_path).unwrap();
+        assert_eq!(&raw[0..2], &[0x01, 0xda]);
+        assert_eq!(raw[2], 1); // standard 1-byte RLE storage at offset 2
+        assert_eq!(raw[3], 1); // standard 1-byte BPC=1 at offset 3
+        assert_eq!(u16::from_be_bytes([raw[4], raw[5]]), 3); // dimension=3 at offsets 4..6
+        assert!(
+            app.operation.result.contains("Mode performance"),
+            "GUI result should show active resource mode: {}",
+            app.operation.result
+        );
     }
 }
