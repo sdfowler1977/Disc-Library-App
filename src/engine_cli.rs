@@ -927,14 +927,16 @@ fn target_report_json(report: &crate::network_delivery::TargetReport) -> Value {
 }
 
 /// Strip global memory-budget CLI flags (`--memory-budget-mode MODE`,
-/// `--memory-budget-mode=MODE`, and the `--yolo` shorthand) from `args`,
-/// validate them strictly, and record the chosen mode as a CLI override.
+/// `--memory-budget-mode=MODE`, `--yolo`, and `--parallel-encodes N` /
+/// `--parallel-encodes=N`) from `args`, validate them strictly, and record the
+/// chosen values as CLI overrides.
 pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> {
     let mut clean = Vec::with_capacity(args.len());
     if let Some(first) = args.first() {
         clean.push(first.clone());
     }
     let mut chosen: Option<(String, crate::memory_budget::ResourceMode)> = None;
+    let mut chosen_parallel: Option<u32> = None;
     let mut record = |flag: &str, mode: crate::memory_budget::ResourceMode| -> R<()> {
         if let Some((prev_flag, prev_mode)) = &chosen {
             if *prev_mode != mode {
@@ -946,6 +948,15 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         }
         chosen = Some((flag.to_owned(), mode));
         Ok(())
+    };
+    let parse_parallel = |raw: &str| -> R<u32> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Missing --parallel-encodes value (expected a non-negative integer)".into());
+        }
+        trimmed.parse::<u32>().map_err(|_| {
+            format!("Invalid --parallel-encodes value {raw:?} (expected a non-negative integer)")
+        })
     };
     let mut i = 1usize;
     while i < args.len() {
@@ -970,13 +981,32 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
         } else if token == "--yolo" {
             record("--yolo", crate::memory_budget::ResourceMode::Yolo)?;
             i += 1;
+        } else if token == "--parallel-encodes" {
+            let value = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --parallel-encodes value (expected a non-negative integer)")?;
+            chosen_parallel = Some(parse_parallel(value)?);
+            i += 2;
+        } else if let Some(value) = token.strip_prefix("--parallel-encodes=") {
+            chosen_parallel = Some(parse_parallel(value)?);
+            i += 1;
         } else {
             clean.push(token.clone());
             i += 1;
         }
     }
-    if let Some((flag, mode)) = chosen {
-        crate::overrides::set_cli_override("memory_budget_mode", &flag, mode.key());
+    if let Some((ref flag, mode)) = chosen {
+        crate::overrides::set_cli_override("memory_budget_mode", flag, mode.key());
+    }
+    if let Some(count) = chosen_parallel {
+        crate::overrides::set_cli_override(
+            "parallel_encodes",
+            "--parallel-encodes",
+            &count.to_string(),
+        );
+    }
+    if chosen.is_some() || chosen_parallel.is_some() {
         let _ = sync_memory_budget_settings();
     }
     Ok(clean)
@@ -2171,6 +2201,118 @@ fn validate_strict_operation_fields(
             for key in fields.keys() {
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown audio_track_splitter field {key:?}"));
+                }
+            }
+        }
+        "music_video_rip" => {
+            let action = match fields.get("action") {
+                None => "rip",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The music video rip action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "status" => &["action"],
+                "detect" => &[
+                    "action",
+                    "input",
+                    "workers",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "rip" => &[
+                    "action",
+                    "input",
+                    "output_dir",
+                    "container",
+                    "cut_mode",
+                    "name_template",
+                    "lyrics_source",
+                    "catalog_dir",
+                    "cover_path",
+                    "write_tags",
+                    "write_cover",
+                    "write_lyrics_sidecar",
+                    "overwrite",
+                    "video_bitrate_kbps",
+                    "audio_bitrate_kbps",
+                    "workers",
+                    "sensitivity",
+                    "min_clip_ms",
+                    "max_clip_ms",
+                    "silence_db",
+                    "min_silence_ms",
+                    "boundary_window_ms",
+                    "confidence_floor",
+                    "confidence_span",
+                    "level_window_ms",
+                    "level_hop_ms",
+                    "fft_size",
+                    "frame_hop_ms",
+                    "peak_floor_percent",
+                    "peaks_per_frame",
+                    "peak_tolerance",
+                    "spectral_change_percent",
+                    "onset_match_ms",
+                    "tempo_min_bpm",
+                    "tempo_max_bpm",
+                    "grid_size",
+                    "black_luma",
+                    "shot_change_level",
+                    "still_level",
+                    "title_card_frames",
+                    "title_card_extreme_percent",
+                    "overlay_change_level",
+                    "silence_weight",
+                    "spectral_weight",
+                    "onset_weight",
+                    "shot_weight",
+                    "title_card_weight",
+                    "letterbox_weight",
+                    "overlay_weight",
+                ],
+                "identify" => &["action", "input", "catalog_dir"],
+                "lyrics" => &["action", "input", "output", "lyrics_source", "overwrite"],
+                other => {
+                    return Err(format!(
+                        "Unknown music video rip action {other}; expected status, detect, rip, identify or lyrics"
+                    ))
+                }
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown music_video_rip field {key:?}"));
                 }
             }
         }
@@ -3614,12 +3756,60 @@ fn sync_preview_decode_chunk_setting() {
     );
 }
 
+/// Sync runtime `compute.parallel_encodes` from CLI, environment, studio.json
+/// registry, or legacy settings file into [`crate::memory_budget`].
+fn sync_parallel_encodes_setting() {
+    let parse_positive = |raw: &str| -> Option<Option<usize>> {
+        raw.trim()
+            .parse::<usize>()
+            .ok()
+            .map(|n| (n > 0).then_some(n))
+    };
+    if let Some((_, raw)) = crate::overrides::get_cli_override("parallel_encodes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_parallel_encodes(parsed);
+            return;
+        }
+    }
+    if let Ok(raw) = std::env::var("DISC_PARALLEL_ENCODES") {
+        if !raw.trim().is_empty() {
+            if let Some(parsed) = parse_positive(&raw) {
+                crate::memory_budget::set_shared_parallel_encodes(parsed);
+                return;
+            }
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("compute.parallel_encodes") {
+        if let Some(parsed) = parse_positive(&raw) {
+            crate::memory_budget::set_shared_parallel_encodes(parsed);
+            return;
+        }
+    }
+    if let Ok(settings) = runtime_settings() {
+        if let Ok((val, origin)) = settings.get_with_origin("compute.parallel_encodes") {
+            if origin != crate::settings_registry::Origin::BuiltInDefault {
+                if let Some(n) = val.as_int() {
+                    let parsed = (n > 0).then_some(n as usize);
+                    crate::memory_budget::set_shared_parallel_encodes(parsed);
+                    return;
+                }
+            }
+        }
+    }
+    if let Some(n) = crate::overrides::load_extra_settings().parallel_encodes {
+        crate::memory_budget::set_shared_parallel_encodes((n > 0).then_some(n as usize));
+        return;
+    }
+    crate::memory_budget::set_shared_parallel_encodes(None);
+}
+
 /// Applies the saved and environment memory budget preferences to the
 /// running budget when they changed since the last apply. Unchanged
 /// preferences are not re-applied, so a mode configured through the served
 /// operation stays in force until the saved settings themselves change.
 pub(crate) fn sync_memory_budget_settings() -> R<()> {
     sync_preview_decode_chunk_setting();
+    sync_parallel_encodes_setting();
     let parsed = read_memory_budget_settings()?;
     let mut last = LAST_MEMORY_BUDGET_SYNC
         .lock()
@@ -6807,6 +6997,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "music_video_rip"
             | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
@@ -7345,6 +7536,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "music_video_rip" {
+        crate::music_video_rip::validate_defaults(&values)?;
+    }
     if name == "motion_tracking_masks" {
         crate::motion_tracking_masks::validate_defaults(&values)?;
     }
@@ -7526,6 +7720,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("caption_burn_in.") {
         crate::caption_burn_in::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("music_video_rip.") {
+        crate::music_video_rip::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("scene_cut.") {
         crate::scene_cut::validate_default_field(field, value.to_json())?;
@@ -7963,6 +8160,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "per_app_audio"
             | "output_projector"
             | "audio_track_splitter"
+            | "music_video_rip"
             | "radio_recorder"
             | "radio_hub"
             | "audials_autotag"
@@ -8201,6 +8399,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             "scene_collections"
                 | "ab_compare"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "conversion_profiles"
                 | "scene_cut"
                 | "radio_recorder"
@@ -8244,6 +8443,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "audio_reverb"
@@ -8268,6 +8468,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "music_video_rip" => crate::music_video_rip::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
@@ -8284,6 +8485,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "music_video_rip" {
+                crate::music_video_rip::validate_defaults(&saved_map)?;
             }
             if name == "motion_tracking_masks" {
                 crate::motion_tracking_masks::validate_defaults(&saved_map)?;
@@ -8383,6 +8587,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "music_video_rip" => Some("music_video_rip."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
@@ -8406,6 +8611,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // surface starts on.
         "midi_control" => Some("midi."),
         "broadcast_capture" => Some("broadcast_capture."),
+        "video_capture_device" => Some("video_capture_device."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
@@ -9285,6 +9491,10 @@ fn run_operation_inner(
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "music_video_rip" => {
+            sync_memory_budget_settings()?;
+            crate::music_video_rip::operation(&x)
+        }
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
@@ -9425,6 +9635,7 @@ fn run_operation_inner(
         }
         "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "video_capture_device" => crate::video_capture_device::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();
