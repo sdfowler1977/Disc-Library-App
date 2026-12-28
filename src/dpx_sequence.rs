@@ -5,10 +5,13 @@
 //! characteristic, frame range and output naming all chosen at runtime
 //! through the CLI, the RPC surface, saved settings and the GUI.
 //!
-//! The header layout is the product's own DPX decoder contract
-//! (`preview_stills::decode_dpx_bytes`): a 1024-byte file header whose
-//! u32/u16 fields carry the file's endianness behind an SDPX/XPDS magic, and
-//! a raster the same decoder reads back at 8, 10, 12 and 16 bits.
+//! The header and raster follow SMPTE 268M-2003 (DPX V2.0): a 1664-byte
+//! generic header (file information, image information, and image source
+//! information) whose u32/u16 fields carry the file's endianness behind an
+//! SDPX/XPDS magic, B,G,R,(A) on-disk sample ordering for descriptors 50 and
+//! 51 (and A,B,G,R for descriptor 52), ITU-R BT.709 luma matching
+//! colorimetric code 6, packing 0 for 8- and 16-bit rasters, and packing 1
+//! (Method A, leading padding) for 10- and 12-bit rasters.
 
 use std::collections::HashMap;
 use std::fs;
@@ -33,8 +36,16 @@ const DESCRIPTORS: [&str; 5] = ["auto", "luma", "rgb", "rgba", "abgr"];
 /// The transfer characteristic names the request accepts.
 const TRANSFERS: [&str; 2] = ["linear", "bt709"];
 
-/// The DPX file header is one kilobyte.
-const HEADER_SIZE: usize = 1024;
+/// The SMPTE 268M-2003 generic DPX header occupies bytes 0 through 1663.
+const HEADER_SIZE: usize = 1664;
+/// The 8-byte ASCII version identifier at header offset 8.
+const HEADER_VERSION: &[u8; 8] = b"V2.0\0\0\0\0";
+/// SMPTE 268M-2003 sentinel for an unencrypted file (offset 764).
+const ENCRYPTION_NONE: u32 = 0xFFFF_FFFF;
+/// SMPTE 268M-2003 Table 3B packing code: packed into 32-bit words.
+const PACKING_PACKED: u16 = 0;
+/// SMPTE 268M-2003 Table 3B packing code: filled to word boundaries, Method A.
+const PACKING_METHOD_A: u16 = 1;
 /// The transfer characteristic code for linear data.
 const TRANSFER_LINEAR: u8 = 2;
 /// The transfer characteristic code for BT.709 data.
@@ -701,13 +712,46 @@ fn scale_sample(sample: u16, bit_depth: u8) -> u32 {
     }
 }
 
-/// Rec. 601 luma of one 16-bit colour, matching the product's own luma.
-fn luma601(red: u16, green: u16, blue: u16) -> u16 {
-    let luma = u32::from(red) * 2_990 + u32::from(green) * 5_870 + u32::from(blue) * 1_140;
-    (luma / 10_000).min(u32::from(u16::MAX)) as u16
+/// ITU-R BT.709 luma of one 16-bit colour, matching colorimetric code 6.
+fn luma709(red: u16, green: u16, blue: u16) -> u16 {
+    let luma = u32::from(red) * 2_126 + u32::from(green) * 7_152 + u32::from(blue) * 722;
+    ((luma + 5_000) / 10_000).min(u32::from(u16::MAX)) as u16
 }
 
-/// Write the 1024-byte DPX file header.
+/// The SMPTE 268M-2003 Table 3B packing code declared for `bit_depth`.
+fn packing_for_bit_depth(bit_depth: u8) -> u16 {
+    match bit_depth {
+        10 | 12 => PACKING_METHOD_A,
+        _ => PACKING_PACKED,
+    }
+}
+
+/// Number of component datums stored per pixel for `descriptor`.
+fn channel_count(descriptor: Descriptor) -> usize {
+    match descriptor {
+        Descriptor::Luma => 1,
+        Descriptor::Rgb => 3,
+        Descriptor::Rgba | Descriptor::Abgr => 4,
+    }
+}
+
+/// Byte length of one encoded raster scanline.
+fn scanline_bytes(width: u32, descriptor: Descriptor, bit_depth: u8) -> usize {
+    let datums = (width as usize) * channel_count(descriptor);
+    match bit_depth {
+        8 => datums.div_ceil(4) * 4,
+        10 => datums.div_ceil(3) * 4,
+        12 | 16 => datums * 2,
+        _ => datums * 2,
+    }
+}
+
+/// Byte length of the full encoded raster.
+fn raster_byte_len(width: u32, height: u32, descriptor: Descriptor, bit_depth: u8) -> usize {
+    (height as usize) * scanline_bytes(width, descriptor, bit_depth)
+}
+
+/// Write the complete 1664-byte SMPTE 268M-2003 generic DPX header.
 fn write_header(
     out: &mut Vec<u8>,
     width: u32,
@@ -716,6 +760,7 @@ fn write_header(
     transfer: Transfer,
     endianness: Endianness,
     bit_depth: u8,
+    raster_bytes: usize,
 ) {
     let mut header = [0u8; HEADER_SIZE];
     let big = endianness.big_endian();
@@ -736,55 +781,75 @@ fn write_header(
         };
         header[offset..offset + 2].copy_from_slice(&bytes);
     };
+    let total_size = u32::try_from(HEADER_SIZE + raster_bytes).unwrap_or(u32::MAX);
+    let ref_high = if bit_depth >= 16 {
+        u32::from(u16::MAX)
+    } else {
+        (1u32 << bit_depth) - 1
+    };
+
+    // File Information Header (bytes 0..767).
     put_u32(&mut header, 4, HEADER_SIZE as u32);
-    put_u32(&mut header, 8, HEADER_SIZE as u32);
+    header[8..16].copy_from_slice(HEADER_VERSION);
+    put_u32(&mut header, 16, total_size);
+    put_u32(&mut header, 20, 1); // ditto key: new header
+    put_u32(&mut header, 24, HEADER_SIZE as u32); // generic section header length
+    put_u32(&mut header, 28, 0); // industry-specific header length
+    put_u32(&mut header, 32, 0); // user-defined header length
+    put_u32(&mut header, 764, ENCRYPTION_NONE);
+
+    // Image Information Header (bytes 768..1407).
+    put_u16(&mut header, 768, 0); // orientation: left-to-right, top-to-bottom
+    put_u16(&mut header, 770, 1); // number of image elements
     put_u32(&mut header, 772, width);
     put_u32(&mut header, 776, height);
+
+    // Image Element 1 (bytes 780..851).
+    put_u32(&mut header, 780, 0); // data sign: unsigned
+    put_u32(&mut header, 784, 0); // reference low data code
+    put_u32(&mut header, 788, 0.0_f32.to_bits()); // reference low quantity
+    put_u32(&mut header, 792, ref_high); // reference high data code
+    put_u32(&mut header, 796, 1.0_f32.to_bits()); // reference high quantity
     header[800] = descriptor.code();
     header[801] = transfer.code();
     header[802] = COLORIMETRIC_BT709;
     header[803] = bit_depth;
-    put_u16(&mut header, 804, 1);
-    put_u32(&mut header, 808, 0);
+    put_u16(&mut header, 804, packing_for_bit_depth(bit_depth));
+    put_u16(&mut header, 806, 0); // encoding: uncompressed
+    put_u32(&mut header, 808, HEADER_SIZE as u32); // image-element data offset
+    put_u32(&mut header, 812, 0); // end-of-line padding
+    put_u32(&mut header, 816, 0); // end-of-image padding
+
+    // Image Source Information Header (bytes 1408..1663).
+    put_u32(&mut header, 1408, 0); // X offset
+    put_u32(&mut header, 1412, 0); // Y offset
+    put_u32(&mut header, 1628, 1); // pixel aspect ratio X
+    put_u32(&mut header, 1632, 1); // pixel aspect ratio Y
+
     out.extend_from_slice(&header);
 }
 
-/// The bytes-per-pixel a configuration produces.
-fn bytes_per_pixel(descriptor: Descriptor, bit_depth: u8) -> usize {
-    match bit_depth {
-        10 => match descriptor {
-            Descriptor::Luma | Descriptor::Rgb => 4,
-            Descriptor::Rgba | Descriptor::Abgr => 5,
-        },
-        8 => match descriptor {
-            Descriptor::Luma => 1,
-            Descriptor::Rgb => 3,
-            Descriptor::Rgba | Descriptor::Abgr => 4,
-        },
-        _ => match descriptor {
-            Descriptor::Luma => 2,
-            Descriptor::Rgb => 6,
-            Descriptor::Rgba | Descriptor::Abgr => 8,
-        },
-    }
-}
-
-/// Encode one decoded picture as the bytes of a DPX file.
+/// Encode one decoded picture as the bytes of a SMPTE 268M-2003 DPX file.
 ///
-/// The 8-, 16-bit and 12-bit rasters carry one container per sample in the
-/// descriptor's channel order; 10-bit colour packs one pixel per 32-bit word
-/// (method A), 10-bit luma keeps the same word with the luma in the red slot,
-/// and 10-bit four-channel pictures pack one pixel per five-byte group. Every
-/// multi-byte container follows the file's endianness.
+/// Descriptors 50 (RGB) and 51 (RGBA) emit components in on-disk B, G, R, (A)
+/// order per SMPTE 268M-2003 Table 1, Note 2; descriptor 52 (ABGR) emits
+/// A, B, G, R; descriptor 6 (Luma) emits ITU-R BT.709 luma matching
+/// colorimetric code 6. 8-bit and 16-bit rasters declare packing 0 (packed),
+/// with 8-bit scanlines zero-padded to 32-bit word boundaries. 10-bit rasters
+/// declare packing 1 (Method A) and fill 3 datums per 32-bit word with 2
+/// leading padding bits (bits 31..30). 12-bit rasters declare packing 1
+/// (Method A) and store each 12-bit datum in bits 11..0 of a 16-bit word with
+/// 4 leading padding bits (bits 15..12).
 fn encode_frame(
     samples: &FrameSamples,
     options: &ExportOptions,
     descriptor: Descriptor,
 ) -> Vec<u8> {
-    let pixels = (samples.width as usize) * (samples.height as usize);
-    let mut out = Vec::with_capacity(
-        HEADER_SIZE + pixels * bytes_per_pixel(descriptor, options.bit_depth),
-    );
+    let width = samples.width as usize;
+    let height = samples.height as usize;
+    let channels_per_pixel = channel_count(descriptor);
+    let raster_bytes = raster_byte_len(samples.width, samples.height, descriptor, options.bit_depth);
+    let mut out = Vec::with_capacity(HEADER_SIZE + raster_bytes);
     write_header(
         &mut out,
         samples.width,
@@ -793,6 +858,7 @@ fn encode_frame(
         options.transfer,
         options.endianness,
         options.bit_depth,
+        raster_bytes,
     );
     let big = options.endianness.big_endian();
     let write_u16 = |out: &mut Vec<u8>, value: u16| {
@@ -811,8 +877,8 @@ fn encode_frame(
         };
         out.extend_from_slice(&bytes);
     };
-    for index in 0..pixels {
-        let base = index * 4;
+    let pixel_datums = |pixel_index: usize| -> [u16; 4] {
+        let base = pixel_index * 4;
         let red = samples.rgba16[base];
         let green = samples.rgba16[base + 1];
         let blue = samples.rgba16[base + 2];
@@ -821,67 +887,70 @@ fn encode_frame(
         } else {
             u16::MAX
         };
-        let channels: [u16; 4] = match descriptor {
-            Descriptor::Luma => [luma601(red, green, blue), 0, 0, 0],
-            Descriptor::Rgb => [red, green, blue, 0],
-            Descriptor::Rgba => [red, green, blue, alpha],
+        match descriptor {
+            Descriptor::Luma => [luma709(red, green, blue), 0, 0, 0],
+            Descriptor::Rgb => [blue, green, red, 0],
+            Descriptor::Rgba => [blue, green, red, alpha],
             Descriptor::Abgr => [alpha, blue, green, red],
-        };
-        let channel_count = match descriptor {
-            Descriptor::Luma => 1,
-            Descriptor::Rgb => 3,
-            Descriptor::Rgba | Descriptor::Abgr => 4,
-        };
+        }
+    };
+
+    for row in 0..height {
+        let row_start = row * width;
         match options.bit_depth {
             8 => {
-                for channel in 0..channel_count {
-                    out.push(scale_sample(channels[channel], 8) as u8);
+                let raw_bytes = width * channels_per_pixel;
+                for col in 0..width {
+                    let datums = pixel_datums(row_start + col);
+                    for channel in 0..channels_per_pixel {
+                        out.push(scale_sample(datums[channel], 8) as u8);
+                    }
+                }
+                let pad = (4 - (raw_bytes % 4)) % 4;
+                for _ in 0..pad {
+                    out.push(0);
                 }
             }
             16 => {
-                for channel in 0..channel_count {
-                    write_u16(&mut out, channels[channel]);
+                for col in 0..width {
+                    let datums = pixel_datums(row_start + col);
+                    for channel in 0..channels_per_pixel {
+                        write_u16(&mut out, datums[channel]);
+                    }
                 }
             }
             12 => {
-                for channel in 0..channel_count {
-                    write_u16(&mut out, (scale_sample(channels[channel], 12) << 4) as u16);
-                }
-            }
-            _ => match descriptor {
-                Descriptor::Luma => {
-                    let luma = scale_sample(channels[0], 10);
-                    write_u32(&mut out, luma << 22);
-                }
-                Descriptor::Rgb => {
-                    let r = scale_sample(channels[0], 10);
-                    let g = scale_sample(channels[1], 10);
-                    let b = scale_sample(channels[2], 10);
-                    write_u32(&mut out, (r << 22) | (g << 12) | (b << 2));
-                }
-                Descriptor::Rgba | Descriptor::Abgr => {
-                    let s0 = scale_sample(channels[0], 10);
-                    let s1 = scale_sample(channels[1], 10);
-                    let s2 = scale_sample(channels[2], 10);
-                    let s3 = scale_sample(channels[3], 10);
-                    let group = (u64::from(s0) << 30)
-                        | (u64::from(s1) << 20)
-                        | (u64::from(s2) << 10)
-                        | u64::from(s3);
-                    let bytes = [
-                        (group >> 32) as u8,
-                        (group >> 24) as u8,
-                        (group >> 16) as u8,
-                        (group >> 8) as u8,
-                        group as u8,
-                    ];
-                    if big {
-                        out.extend_from_slice(&bytes);
-                    } else {
-                        out.extend_from_slice(&[bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]]);
+                // Method A: 4 leading zero padding bits (bits 15..12), 12-bit value in bits 11..0.
+                for col in 0..width {
+                    let datums = pixel_datums(row_start + col);
+                    for channel in 0..channels_per_pixel {
+                        write_u16(&mut out, (scale_sample(datums[channel], 12) & 0x0FFF) as u16);
                     }
                 }
-            },
+            }
+            _ => {
+                // 10-bit Method A: 3 datums per 32-bit word with 2 leading zero padding bits
+                // (bits 31..30), datum 0 in bits 29..20, datum 1 in bits 19..10, datum 2 in bits 9..0.
+                let mut slot = 0usize;
+                let mut word = 0u32;
+                for col in 0..width {
+                    let datums = pixel_datums(row_start + col);
+                    for channel in 0..channels_per_pixel {
+                        let sample = scale_sample(datums[channel], 10) & 0x3FF;
+                        let shift = 20 - slot * 10;
+                        word |= sample << shift;
+                        slot += 1;
+                        if slot == 3 {
+                            write_u32(&mut out, word);
+                            word = 0;
+                            slot = 0;
+                        }
+                    }
+                }
+                if slot > 0 {
+                    write_u32(&mut out, word);
+                }
+            }
         }
     }
     out

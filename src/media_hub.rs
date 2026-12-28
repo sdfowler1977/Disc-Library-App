@@ -962,21 +962,14 @@ pub fn record_radio_stream(
         let out_path = req.output_dir.join(format!("{file_stem}.{out_ext}"));
 
         let final_bytes = if out_ext != src_ext {
-            // Transcode through owned Rust audio codecs when caller asks for a different format.
-            if let Some(in_fmt) = detect_format(&audio_bytes) {
-                let virtual_src = PathBuf::from(format!("track.{src_ext}"));
-                if let Ok(pcm) = decode_input(in_fmt, &audio_bytes, &virtual_src) {
-                    if let Ok(target_fmt) = OutputFormat::from_option(out_ext) {
-                        render_output(target_fmt, &pcm, &tags, 0)?
-                    } else {
-                        audio_bytes
-                    }
-                } else {
-                    audio_bytes
-                }
-            } else {
-                audio_bytes
-            }
+            // Only publish a converted track after decoding and encoding it.
+            // Passing source bytes through here would mislabel them as the requested format.
+            let target = OutputFormat::from_option(out_ext)?;
+            let input = detect_format(&audio_bytes)
+                .ok_or_else(|| format!("Cannot identify radio audio for {out_ext} conversion"))?;
+            let virtual_src = PathBuf::from(format!("track.{src_ext}"));
+            let pcm = decode_input(input, &audio_bytes, &virtual_src)?;
+            render_output(target, &pcm, &tags, 0)?
         } else if out_ext == "mp3" {
             let id3 = build_id3v23_playback_tag(&tags);
             let mut tagged = Vec::with_capacity(id3.len() + audio_bytes.len());
@@ -1608,11 +1601,11 @@ pub fn package_m4b_bytes(
     tags: &TrackTags,
     chapters: &[MediaChapter],
 ) -> R<Vec<u8>> {
-    let base_m4a = render_output(OutputFormat::M4a, pcm, tags, 128)?;
+    let base_m4b = render_output(OutputFormat::M4b, pcm, tags, 128)?;
     if chapters.is_empty() {
-        return Ok(base_m4a);
+        return Ok(base_m4b);
     }
-    inject_chpl_into_mp4(&base_m4a, chapters)
+    inject_chpl_into_mp4(&base_m4b, chapters)
 }
 
 /// Append a Nero/QuickTime `chpl` chapter atom inside `moov/udta` of an ISO BMFF `.m4a`/`.m4b`

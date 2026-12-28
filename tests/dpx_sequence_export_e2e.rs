@@ -44,8 +44,7 @@ struct Scratch {
 impl Scratch {
     fn new(label: &str) -> Self {
         let id = SCRATCH_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let root = std::env::temp_dir()
             .join("dpx-sequence-export-scratch")
             .join(format!("{label}-{}-{id}", std::process::id()));
         let data = root.join("data");
@@ -149,10 +148,10 @@ fn source_frame(path: &Path, index: u64) -> FrameData {
 // The product's own sample scalings, mirrored for the expected values.
 // ---------------------------------------------------------------------------
 
-/// The Rec. 601 luma the exporter writes for a pixel, on 16-bit samples.
-fn luma601(r: u16, g: u16, b: u16) -> u16 {
-    let weighted = u32::from(r) * 2_990 + u32::from(g) * 5_870 + u32::from(b) * 1_140;
-    (weighted / 10_000).min(65_535) as u16
+/// The ITU-R BT.709 luma matching colorimetric code 6, on 16-bit samples.
+fn luma709(r: u16, g: u16, b: u16) -> u16 {
+    let weighted = u32::from(r) * 2_126 + u32::from(g) * 7_152 + u32::from(b) * 722;
+    ((weighted + 5_000) / 10_000).min(65_535) as u16
 }
 
 /// The sample the exporter writes for a 16-bit sample at one bit depth,
@@ -189,22 +188,233 @@ fn tolerance(depth: u8) -> u16 {
     }
 }
 
-/// The bytes per pixel the exporter writes for one descriptor at one depth.
-fn bytes_per_pixel(depth: u8, descriptor_code: u8) -> usize {
-    match (depth, descriptor_code) {
-        (8, 6) => 1,
-        (8, 50) => 3,
-        (8, 51) | (8, 52) => 4,
-        (10, 6) | (10, 50) => 4,
-        (10, 51) | (10, 52) => 5,
-        (12, 6) => 2,
-        (12, 50) => 6,
-        (12, 51) | (12, 52) => 8,
-        (16, 6) => 2,
-        (16, 50) => 6,
-        (16, 51) | (16, 52) => 8,
-        other => panic!("the depth/descriptor pair {other:?} is not published"),
+/// The SMPTE 268M-2003 generic header size in bytes.
+const DPX_HEADER_SIZE: usize = 1_664;
+
+/// Number of components per pixel for one DPX descriptor code.
+fn descriptor_channels(descriptor_code: u8) -> usize {
+    match descriptor_code {
+        6 => 1,
+        50 => 3,
+        51 | 52 => 4,
+        other => panic!("the descriptor code {other} is not published"),
     }
+}
+
+/// The raster byte length per SMPTE 268M-2003 for one frame shape, depth and descriptor.
+fn raster_bytes(width: u32, height: u32, depth: u8, descriptor_code: u8) -> usize {
+    let datums_per_line = (width as usize) * descriptor_channels(descriptor_code);
+    let line_bytes = match depth {
+        8 => datums_per_line.div_ceil(4) * 4,
+        10 => datums_per_line.div_ceil(3) * 4,
+        12 | 16 => datums_per_line * 2,
+        other => panic!("the bit depth {other} is not published"),
+    };
+    (height as usize) * line_bytes
+}
+
+/// Independent SMPTE 268M-2003 raw-byte header check (does not call the product decoder).
+fn assert_smpte_header(
+    bytes: &[u8],
+    big_endian: bool,
+    width: u32,
+    height: u32,
+    descriptor_code: u8,
+    transfer_code: u8,
+    bit_depth: u8,
+) {
+    assert!(
+        bytes.len() >= DPX_HEADER_SIZE,
+        "DPX file must hold at least the 1664-byte generic header, got {} bytes",
+        bytes.len()
+    );
+    let expected_magic = if big_endian { b"SDPX" } else { b"XPDS" };
+    assert_eq!(&bytes[0..4], expected_magic, "DPX magic must match endianness");
+    let r16 = |offset: usize| -> u16 {
+        if big_endian {
+            u16::from_be_bytes([bytes[offset], bytes[offset + 1]])
+        } else {
+            u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+        }
+    };
+    let r32 = |offset: usize| -> u32 {
+        if big_endian {
+            u32::from_be_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ])
+        } else {
+            u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ])
+        }
+    };
+    let data_offset = r32(4) as usize;
+    assert_eq!(data_offset, DPX_HEADER_SIZE, "offset 4 must point past the 1664-byte generic header");
+    assert_eq!(&bytes[8..16], b"V2.0\0\0\0\0", "offset 8 must hold the 8-byte ASCII V2.0 version");
+    assert_eq!(r32(16) as usize, bytes.len(), "offset 16 must equal total file size");
+    assert_eq!(r32(24) as usize, DPX_HEADER_SIZE, "offset 24 must report 1664-byte generic header");
+    assert_eq!(r32(764), 0xFFFF_FFFF, "offset 764 must declare unencrypted (0xFFFFFFFF)");
+    assert_eq!(r16(768), 0, "offset 768 orientation must be left-to-right, top-to-bottom (0)");
+    assert_eq!(r16(770), 1, "offset 770 image-element count must be 1");
+    assert_eq!(r32(772), width, "offset 772 must hold width");
+    assert_eq!(r32(776), height, "offset 776 must hold height");
+    assert_eq!(bytes[800], descriptor_code, "offset 800 must hold descriptor code");
+    assert_eq!(bytes[801], transfer_code, "offset 801 must hold transfer code");
+    assert_eq!(bytes[802], 6, "offset 802 must declare ITU-R BT.709 colorimetric (6)");
+    assert_eq!(bytes[803], bit_depth, "offset 803 must hold bit depth");
+    let expected_packing = match bit_depth {
+        10 | 12 => 1,
+        _ => 0,
+    };
+    assert_eq!(r16(804), expected_packing, "offset 804 packing must match bit depth layout");
+    assert_eq!(r16(806), 0, "offset 806 encoding must be uncompressed (0)");
+    assert_eq!(r32(808) as usize, DPX_HEADER_SIZE, "offset 808 image-element offset must equal 1664");
+    assert_eq!(r32(812), 0, "offset 812 end-of-line padding must be 0");
+    assert_eq!(r32(816), 0, "offset 816 end-of-image padding must be 0");
+    assert_eq!(
+        bytes.len(),
+        DPX_HEADER_SIZE + raster_bytes(width, height, bit_depth, descriptor_code),
+        "file length must equal 1664-byte header plus SMPTE raster length"
+    );
+}
+
+/// Independent SMPTE 268M-2003 pixel reader that verifies padding bits and
+/// Table 1 Note 2 channel order directly from raw bytes.
+fn independent_smpte_read_rgba16(bytes: &[u8]) -> Vec<u16> {
+    assert!(bytes.len() >= DPX_HEADER_SIZE, "DPX header must be at least 1664 bytes");
+    let big = match &bytes[0..4] {
+        b"SDPX" => true,
+        b"XPDS" => false,
+        other => panic!("unexpected DPX magic {other:?}"),
+    };
+    let r16 = |o: usize| -> u16 {
+        if big {
+            u16::from_be_bytes([bytes[o], bytes[o + 1]])
+        } else {
+            u16::from_le_bytes([bytes[o], bytes[o + 1]])
+        }
+    };
+    let r32 = |o: usize| -> u32 {
+        if big {
+            u32::from_be_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        } else {
+            u32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+        }
+    };
+    let start = r32(808) as usize;
+    assert!(start >= DPX_HEADER_SIZE, "raster must not start inside generic header");
+    let width = r32(772) as usize;
+    let height = r32(776) as usize;
+    let descriptor = bytes[800];
+    let bit_depth = bytes[803];
+    let packing = r16(804);
+    let channels = descriptor_channels(descriptor);
+    let raster = &bytes[start..];
+    let mut out = Vec::with_capacity(width * height * 4);
+
+    let push_pixel = |out: &mut Vec<u16>, datums: &[u16]| match descriptor {
+        6 => out.extend_from_slice(&[datums[0], datums[0], datums[0], 65_535]),
+        50 => out.extend_from_slice(&[datums[2], datums[1], datums[0], 65_535]), // B,G,R -> R,G,B
+        51 => out.extend_from_slice(&[datums[2], datums[1], datums[0], datums[3]]), // B,G,R,A -> R,G,B,A
+        52 => out.extend_from_slice(&[datums[3], datums[2], datums[1], datums[0]]), // A,B,G,R -> R,G,B,A
+        other => panic!("unexpected descriptor {other}"),
+    };
+
+    for row in 0..height {
+        match bit_depth {
+            8 => {
+                assert_eq!(packing, 0, "8-bit must declare packing 0");
+                let raw_line = width * channels;
+                let stride = raw_line.div_ceil(4) * 4;
+                let line = &raster[row * stride..(row + 1) * stride];
+                for &pad in &line[raw_line..] {
+                    assert_eq!(pad, 0, "8-bit end-of-line word padding must be zero");
+                }
+                for col in 0..width {
+                    let mut d = [0u16; 4];
+                    for c in 0..channels {
+                        d[c] = u16::from(line[col * channels + c]) * 257;
+                    }
+                    push_pixel(&mut out, &d);
+                }
+            }
+            16 => {
+                assert_eq!(packing, 0, "16-bit must declare packing 0");
+                let stride = width * channels * 2;
+                let line = &raster[row * stride..(row + 1) * stride];
+                for col in 0..width {
+                    let mut d = [0u16; 4];
+                    for c in 0..channels {
+                        let o = (col * channels + c) * 2;
+                        d[c] = if big {
+                            u16::from_be_bytes([line[o], line[o + 1]])
+                        } else {
+                            u16::from_le_bytes([line[o], line[o + 1]])
+                        };
+                    }
+                    push_pixel(&mut out, &d);
+                }
+            }
+            12 => {
+                assert_eq!(packing, 1, "12-bit must declare packing 1 (Method A)");
+                let stride = width * channels * 2;
+                let line = &raster[row * stride..(row + 1) * stride];
+                for col in 0..width {
+                    let mut d = [0u16; 4];
+                    for c in 0..channels {
+                        let o = (col * channels + c) * 2;
+                        let container = if big {
+                            u16::from_be_bytes([line[o], line[o + 1]])
+                        } else {
+                            u16::from_le_bytes([line[o], line[o + 1]])
+                        };
+                        assert_eq!(
+                            container >> 12,
+                            0,
+                            "12-bit Method A must place 4 zero padding bits before the sample (bits 15..12)"
+                        );
+                        d[c] = decode_sample(u32::from(container & 0x0FFF), 12);
+                    }
+                    push_pixel(&mut out, &d);
+                }
+            }
+            10 => {
+                assert_eq!(packing, 1, "10-bit must declare packing 1 (Method A)");
+                let datums_per_line = width * channels;
+                let words_per_line = datums_per_line.div_ceil(3);
+                let stride = words_per_line * 4;
+                let line = &raster[row * stride..(row + 1) * stride];
+                let mut datums = Vec::with_capacity(words_per_line * 3);
+                for word_idx in 0..words_per_line {
+                    let o = word_idx * 4;
+                    let w = if big {
+                        u32::from_be_bytes([line[o], line[o + 1], line[o + 2], line[o + 3]])
+                    } else {
+                        u32::from_le_bytes([line[o], line[o + 1], line[o + 2], line[o + 3]])
+                    };
+                    assert_eq!(
+                        w >> 30,
+                        0,
+                        "10-bit Method A must place 2 leading zero padding bits in bits 31..30"
+                    );
+                    datums.push(decode_sample((w >> 20) & 0x3FF, 10));
+                    datums.push(decode_sample((w >> 10) & 0x3FF, 10));
+                    datums.push(decode_sample(w & 0x3FF, 10));
+                }
+                for col in 0..width {
+                    push_pixel(&mut out, &datums[col * channels..(col + 1) * channels]);
+                }
+            }
+            other => panic!("unexpected bit depth {other}"),
+        }
+    }
+    out
 }
 
 /// Decode one written DPX file with the product's own decoder.
@@ -240,7 +450,7 @@ fn expected_samples(source: &FrameData, depth: u8, descriptor_code: u8) -> Vec<u
         let (r, g, b, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
         match descriptor_code {
             6 => {
-                let luma = luma601(r, g, b);
+                let luma = luma709(r, g, b);
                 let value = decode_sample(scale_sample(luma, depth), depth);
                 expected.extend_from_slice(&[value, value, value, 65_535]);
             }
@@ -348,19 +558,21 @@ fn a_prores_sequence_exports_and_reads_back_at_sixteen_bits() {
     assert_eq!(report["last"], json!(FRAMES as i64 - 1));
     assert_eq!(
         report["bytes_written"],
-        json!((1_024 + PIXELS * 8) * FRAMES as usize)
+        json!((DPX_HEADER_SIZE + raster_bytes(WIDTH, HEIGHT, 16, 51)) * FRAMES as usize)
     );
 
     for frame in 0..FRAMES {
         let file = output.with_file_name(format!("dpx-out_{frame:04}.dpx"));
         assert!(file.is_file(), "the export wrote frame {frame}");
         let bytes = fs::read(&file).expect("the frame reads");
-        assert_eq!(&bytes[0..4], b"SDPX", "a big-endian file opens with the SDPX magic");
+        assert_smpte_header(&bytes, true, WIDTH, HEIGHT, 51, 6, 16);
+        let independent = independent_smpte_read_rgba16(&bytes);
         let decoded = decode_dpx(&file);
         assert_eq!(decoded.width, WIDTH);
         assert_eq!(decoded.height, HEIGHT);
         assert!(decoded.has_alpha, "an RGBA descriptor keeps its alpha flag");
         let expected = source_frame(&source, frame as u64);
+        assert_eq!(independent, expected.rgba16, "independent SMPTE reader matches frame {frame}");
         assert_round_trip(&decoded, &expected.rgba16, 0, &format!("frame {frame}"));
     }
 }
@@ -399,15 +611,25 @@ fn every_bit_depth_endianness_and_descriptor_round_trips() {
                     "matrix-{depth}-{endianness}-{descriptor}_0000.dpx"
                 ));
                 let bytes = fs::read(&file).expect("the frame reads");
-                let expected_size = 1_024 + PIXELS * bytes_per_pixel(depth, descriptor_code);
-                assert_eq!(bytes.len(), expected_size, "the file carries exactly one raster");
-                let magic = if endianness == "big" { &b"SDPX"[..] } else { &b"XPDS"[..] };
-                assert_eq!(&bytes[0..4], magic, "the magic names the byte order");
+                assert_smpte_header(
+                    &bytes,
+                    endianness == "big",
+                    WIDTH,
+                    HEIGHT,
+                    descriptor_code,
+                    6,
+                    depth,
+                );
+                let independent = independent_smpte_read_rgba16(&bytes);
 
                 let decoded = decode_dpx(&file);
                 assert_eq!(decoded.width, WIDTH);
                 assert_eq!(decoded.height, HEIGHT);
                 let expected = expected_samples(&source, depth, descriptor_code);
+                assert_eq!(
+                    independent, expected,
+                    "independent SMPTE reader matches {depth}-bit {endianness} {descriptor}"
+                );
                 assert_round_trip(
                     &decoded,
                     &expected,
@@ -1086,4 +1308,353 @@ fn the_alpha_channel_export_still_works() {
     );
     assert_eq!(answer["alpha_written"], json!(true), "the alpha export still carries its plane");
     assert!(output.is_file(), "the alpha export wrote its still");
+}
+
+// ---------------------------------------------------------------------------
+// SMPTE 268M-2003 conformance regression tests (header, channel order,
+// packing Method A, BT.709 luma, and small 2x1 frame interoperability).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn small_2x1_frame_emits_full_smpte_header_and_round_trips_as_source() {
+    let scratch = Scratch::new("small-2x1");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real 2x1 PPM: pixel 0 = pure red (255, 0, 0), pixel 1 = pure green (0, 255, 0).
+    let ppm = root.join("two_by_one.ppm");
+    fs::write(&ppm, b"P6\n2 1\n255\n\xff\x00\x00\x00\xff\x00").expect("the 2x1 PPM writes");
+
+    let out16 = root.join("small16");
+    let report = export(
+        &data,
+        json!({
+            "source": ppm.to_string_lossy(),
+            "output": out16.to_string_lossy(),
+            "bit_depth": "16",
+            "endianness": "big",
+            "descriptor": "rgb",
+        }),
+    );
+    assert_eq!(report["frames"], json!(1));
+    assert_eq!(report["width"], json!(2));
+    assert_eq!(report["height"], json!(1));
+    assert_eq!(report["bytes_written"], json!(1_664 + 12));
+
+    let file16 = out16.with_file_name("small16_0000.dpx");
+    let bytes = fs::read(&file16).expect("the 2x1 DPX reads");
+    assert_smpte_header(&bytes, true, 2, 1, 50, 6, 16);
+
+    // Exact on-disk B,G,R order for descriptor 50:
+    // pixel 0 = pure red  -> B=0x0000, G=0x0000, R=0xFFFF
+    // pixel 1 = pure green -> B=0x0000, G=0xFFFF, R=0x0000
+    assert_eq!(
+        &bytes[DPX_HEADER_SIZE..],
+        &[
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF,
+            0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00,
+        ],
+        "descriptor 50 16-bit big-endian must store B,G,R on disk per SMPTE 268M-2003 Table 1 Note 2"
+    );
+
+    // Product's own DPX reader must decode the 2x1 file cleanly.
+    let decoded = decode_dpx(&file16);
+    assert_eq!((decoded.width, decoded.height), (2, 1));
+    assert_eq!(
+        decoded.rgba16,
+        vec![65_535, 0, 0, 65_535, 0, 65_535, 0, 65_535]
+    );
+
+    // Independent SMPTE byte reader must agree.
+    assert_eq!(
+        independent_smpte_read_rgba16(&bytes),
+        vec![65_535, 0, 0, 65_535, 0, 65_535, 0, 65_535]
+    );
+
+    // Passing that 2x1 DPX back into the CLI as a source must succeed (regression for F1).
+    let reexport = root.join("small16-reexport");
+    let re_report = export(
+        &data,
+        json!({
+            "source": file16.to_string_lossy(),
+            "output": reexport.to_string_lossy(),
+            "bit_depth": "16",
+            "endianness": "little",
+            "descriptor": "rgb",
+        }),
+    );
+    assert_eq!(re_report["frames"], json!(1));
+    assert_eq!(re_report["bytes_written"], json!(1_664 + 12));
+    let re_file = reexport.with_file_name("small16-reexport_0000.dpx");
+    let re_bytes = fs::read(&re_file).expect("the re-exported 2x1 DPX reads");
+    assert_smpte_header(&re_bytes, false, 2, 1, 50, 6, 16);
+    assert_eq!(
+        independent_smpte_read_rgba16(&re_bytes),
+        vec![65_535, 0, 0, 65_535, 0, 65_535, 0, 65_535]
+    );
+
+    // A truncated 1024-byte-header 2x1 file (1036 bytes) must be rejected by the DPX decoder.
+    let mut legacy_bad = vec![0u8; 1036];
+    legacy_bad[0..4].copy_from_slice(b"SDPX");
+    legacy_bad[4..8].copy_from_slice(&1024u32.to_be_bytes());
+    legacy_bad[772..776].copy_from_slice(&2u32.to_be_bytes());
+    legacy_bad[776..780].copy_from_slice(&1u32.to_be_bytes());
+    legacy_bad[800] = 50;
+    legacy_bad[803] = 16;
+    assert!(
+        decode_dpx_bytes(&legacy_bad, 0).is_err(),
+        "a 1024-byte-header 2x1 file (1036 bytes) must be rejected"
+    );
+}
+
+#[test]
+fn raw_bytes_match_smpte_channel_order_and_method_a_packing() {
+    let scratch = Scratch::new("smpte-packing");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real 2x1 16-bit RGBA PNG with well-separated channels:
+    // pixel 0: R=65535, G=16384, B=0,     A=32768
+    // pixel 1: R=0,     G=65535, B=49152, A=16384
+    let png = root.join("two_rgba.png");
+    let src_rgba = vec![
+        65_535u16, 16_384, 0, 32_768,
+        0, 65_535, 49_152, 16_384,
+    ];
+    let frame = FrameData::from_rgba16(
+        2,
+        1,
+        src_rgba.clone(),
+        16,
+        true,
+        ColorMetadata::default(),
+        MediaMetadata {
+            container: "png".into(),
+            bit_depth: 16,
+            channels: 4,
+            has_alpha: true,
+            ..Default::default()
+        },
+    )
+    .expect("the 2x1 RGBA fixture builds");
+    fs::write(&png, encode_png_rgba(&frame, 16)).expect("the 2x1 PNG writes");
+
+    // 1. 16-bit RGBA (descriptor 51) -> B, G, R, A on disk, packing = 0.
+    let rgba16 = root.join("rgba16");
+    export(
+        &data,
+        json!({
+            "source": png.to_string_lossy(),
+            "output": rgba16.to_string_lossy(),
+            "bit_depth": "16",
+            "endianness": "big",
+            "descriptor": "rgba",
+        }),
+    );
+    let b = fs::read(rgba16.with_file_name("rgba16_0000.dpx")).unwrap();
+    assert_smpte_header(&b, true, 2, 1, 51, 6, 16);
+    assert_eq!(
+        &b[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 8],
+        &[
+            0x00, 0x00, // B = 0
+            0x40, 0x00, // G = 16384
+            0xFF, 0xFF, // R = 65535
+            0x80, 0x00, // A = 32768
+        ],
+        "descriptor 51 must store B,G,R,A on disk"
+    );
+
+    // 2. 16-bit ABGR (descriptor 52) -> A, B, G, R on disk, packing = 0.
+    let abgr16 = root.join("abgr16");
+    export(
+        &data,
+        json!({
+            "source": png.to_string_lossy(),
+            "output": abgr16.to_string_lossy(),
+            "bit_depth": "16",
+            "endianness": "big",
+            "descriptor": "abgr",
+        }),
+    );
+    let b = fs::read(abgr16.with_file_name("abgr16_0000.dpx")).unwrap();
+    assert_smpte_header(&b, true, 2, 1, 52, 6, 16);
+    assert_eq!(
+        &b[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 8],
+        &[
+            0x80, 0x00, // A = 32768
+            0x00, 0x00, // B = 0
+            0x40, 0x00, // G = 16384
+            0xFF, 0xFF, // R = 65535
+        ],
+        "descriptor 52 must store A,B,G,R on disk"
+    );
+
+    // 3. 10-bit RGB (descriptor 50) -> packing = 1 (Method A), leading 2 padding bits (bits 31..30 = 0),
+    //    datums in B (29..20), G (19..10), R (9..0).
+    let rgb10 = root.join("rgb10");
+    export(
+        &data,
+        json!({
+            "source": png.to_string_lossy(),
+            "output": rgb10.to_string_lossy(),
+            "bit_depth": "10",
+            "endianness": "big",
+            "descriptor": "rgb",
+        }),
+    );
+    let b = fs::read(rgb10.with_file_name("rgb10_0000.dpx")).unwrap();
+    assert_smpte_header(&b, true, 2, 1, 50, 6, 10);
+    let w0 = u32::from_be_bytes(b[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
+    assert_eq!(w0 >> 30, 0, "10-bit Method A must have 2 leading zero padding bits");
+    assert_eq!((w0 >> 20) & 0x3FF, scale_sample(0, 10), "datum 0 in bits 29..20 is B");
+    assert_eq!((w0 >> 10) & 0x3FF, scale_sample(16_384, 10), "datum 1 in bits 19..10 is G");
+    assert_eq!(w0 & 0x3FF, scale_sample(65_535, 10), "datum 2 in bits 9..0 is R");
+
+    // 4. 10-bit RGBA (descriptor 51) -> packing = 1 (Method A): 8 datums across 3 32-bit words (12 bytes),
+    //    NOT two 5-byte groups (10 bytes). Every 32-bit word carries 2 leading zero padding bits.
+    let rgba10 = root.join("rgba10");
+    export(
+        &data,
+        json!({
+            "source": png.to_string_lossy(),
+            "output": rgba10.to_string_lossy(),
+            "bit_depth": "10",
+            "endianness": "big",
+            "descriptor": "rgba",
+        }),
+    );
+    let b = fs::read(rgba10.with_file_name("rgba10_0000.dpx")).unwrap();
+    assert_smpte_header(&b, true, 2, 1, 51, 6, 10);
+    assert_eq!(
+        b.len() - DPX_HEADER_SIZE,
+        12,
+        "2x1 10-bit Method A RGBA must occupy 3 32-bit words (12 bytes), not two 5-byte groups"
+    );
+    let words: Vec<u32> = b[DPX_HEADER_SIZE..]
+        .chunks_exact(4)
+        .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
+        .collect();
+    assert!(words.iter().all(|w| (w >> 30) == 0), "every 10-bit Method A word has leading 00");
+    // Word 0 = (B0, G0, R0), Word 1 = (A0, B1, G1), Word 2 = (R1, A1, 0)
+    assert_eq!((words[0] >> 20) & 0x3FF, scale_sample(0, 10));
+    assert_eq!((words[0] >> 10) & 0x3FF, scale_sample(16_384, 10));
+    assert_eq!(words[0] & 0x3FF, scale_sample(65_535, 10));
+    assert_eq!((words[1] >> 20) & 0x3FF, scale_sample(32_768, 10));
+    assert_eq!((words[1] >> 10) & 0x3FF, scale_sample(49_152, 10));
+    assert_eq!(words[1] & 0x3FF, scale_sample(65_535, 10));
+    assert_eq!((words[2] >> 20) & 0x3FF, scale_sample(0, 10));
+    assert_eq!((words[2] >> 10) & 0x3FF, scale_sample(16_384, 10));
+    assert_eq!(words[2] & 0x3FF, 0);
+
+    // 5. 12-bit RGB (descriptor 50) -> packing = 1 (Method A): leading 4 zero padding bits (bits 15..12),
+    //    NOT left-shifted by 4 with trailing padding.
+    let rgb12 = root.join("rgb12");
+    export(
+        &data,
+        json!({
+            "source": png.to_string_lossy(),
+            "output": rgb12.to_string_lossy(),
+            "bit_depth": "12",
+            "endianness": "big",
+            "descriptor": "rgb",
+        }),
+    );
+    let b = fs::read(rgb12.with_file_name("rgb12_0000.dpx")).unwrap();
+    assert_smpte_header(&b, true, 2, 1, 50, 6, 12);
+    let s_b = u16::from_be_bytes([b[DPX_HEADER_SIZE], b[DPX_HEADER_SIZE + 1]]);
+    let s_g = u16::from_be_bytes([b[DPX_HEADER_SIZE + 2], b[DPX_HEADER_SIZE + 3]]);
+    let s_r = u16::from_be_bytes([b[DPX_HEADER_SIZE + 4], b[DPX_HEADER_SIZE + 5]]);
+    assert_eq!(s_b, scale_sample(0, 12) as u16);
+    assert_eq!(s_g, scale_sample(16_384, 12) as u16);
+    assert_eq!(s_r, 0x0FFF, "12-bit Method A max red must be 0x0FFF (leading padding), not 0xFFF0");
+    assert_eq!(s_g >> 12, 0, "12-bit Method A leading 4 padding bits must be zero");
+
+    // 6. 8-bit RGB (descriptor 50) -> packing = 0, B,G,R order, 2x1 line (6 bytes) padded to 8 bytes.
+    let rgb8 = root.join("rgb8");
+    export(
+        &data,
+        json!({
+            "source": png.to_string_lossy(),
+            "output": rgb8.to_string_lossy(),
+            "bit_depth": "8",
+            "endianness": "big",
+            "descriptor": "rgb",
+        }),
+    );
+    let b = fs::read(rgb8.with_file_name("rgb8_0000.dpx")).unwrap();
+    assert_smpte_header(&b, true, 2, 1, 50, 6, 8);
+    assert_eq!(
+        &b[DPX_HEADER_SIZE..],
+        &[
+            scale_sample(0, 8) as u8,
+            scale_sample(16_384, 8) as u8,
+            scale_sample(65_535, 8) as u8,
+            scale_sample(49_152, 8) as u8,
+            scale_sample(65_535, 8) as u8,
+            scale_sample(0, 8) as u8,
+            0,
+            0,
+        ],
+        "8-bit descriptor 50 must store B,G,R with 32-bit scanline padding"
+    );
+}
+
+#[test]
+fn luma_samples_match_declared_bt709_colorimetric_specification() {
+    let scratch = Scratch::new("bt709-luma");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Real 3x1 PPM with pure primaries: Red, Green, Blue.
+    // BT.709 (0.2126, 0.7152, 0.0722) vs Rec. 601 (0.299, 0.587, 0.114) differ by >2700 codes at 16-bit.
+    let ppm = root.join("primaries.ppm");
+    fs::write(&ppm, b"P6\n3 1\n255\n\xff\x00\x00\x00\xff\x00\x00\x00\xff")
+        .expect("the 3x1 PPM writes");
+
+    let out16 = root.join("luma16");
+    export(
+        &data,
+        json!({
+            "source": ppm.to_string_lossy(),
+            "output": out16.to_string_lossy(),
+            "bit_depth": "16",
+            "endianness": "big",
+            "descriptor": "luma",
+        }),
+    );
+    let b16 = fs::read(out16.with_file_name("luma16_0000.dpx")).unwrap();
+    assert_smpte_header(&b16, true, 3, 1, 6, 6, 16);
+    assert_eq!(b16[802], 6, "header colorimetric specification must be ITU-R BT.709 (6)");
+
+    let y_red = u16::from_be_bytes([b16[DPX_HEADER_SIZE], b16[DPX_HEADER_SIZE + 1]]);
+    let y_green = u16::from_be_bytes([b16[DPX_HEADER_SIZE + 2], b16[DPX_HEADER_SIZE + 3]]);
+    let y_blue = u16::from_be_bytes([b16[DPX_HEADER_SIZE + 4], b16[DPX_HEADER_SIZE + 5]]);
+
+    assert_eq!(y_red, 13_933, "pure red BT.709 luma must be round(65535 * 0.2126) = 13933 (not Rec. 601 19594)");
+    assert_eq!(y_green, 46_871, "pure green BT.709 luma must be round(65535 * 0.7152) = 46871 (not Rec. 601 38469)");
+    assert_eq!(y_blue, 4_732, "pure blue BT.709 luma must be round(65535 * 0.0722) = 4732 (not Rec. 601 7470)");
+
+    // Also verify 10-bit Method A luma packs all 3 pixels into a single 32-bit word with leading 00 padding.
+    let out10 = root.join("luma10");
+    export(
+        &data,
+        json!({
+            "source": ppm.to_string_lossy(),
+            "output": out10.to_string_lossy(),
+            "bit_depth": "10",
+            "endianness": "big",
+            "descriptor": "luma",
+        }),
+    );
+    let b10 = fs::read(out10.with_file_name("luma10_0000.dpx")).unwrap();
+    assert_smpte_header(&b10, true, 3, 1, 6, 6, 10);
+    assert_eq!(b10.len() - DPX_HEADER_SIZE, 4, "3 luma pixels at 10-bit Method A fit in 1 32-bit word");
+    let w = u32::from_be_bytes(b10[DPX_HEADER_SIZE..DPX_HEADER_SIZE + 4].try_into().unwrap());
+    assert_eq!(w >> 30, 0, "10-bit Method A luma must carry 2 leading zero padding bits");
+    assert_eq!((w >> 20) & 0x3FF, scale_sample(13_933, 10));
+    assert_eq!((w >> 10) & 0x3FF, scale_sample(46_871, 10));
+    assert_eq!(w & 0x3FF, scale_sample(4_732, 10));
+
+    let decoded10 = decode_dpx(&out10.with_file_name("luma10_0000.dpx"));
+    assert_eq!(decoded10.rgba16, independent_smpte_read_rgba16(&b10));
 }
