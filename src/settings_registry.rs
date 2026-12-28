@@ -5368,7 +5368,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "caption_burn_in",
-        "Live closed-caption and subtitle burn-in: live capture packet burn-in, CEA-608/708 capture decoding, timed-text MP4 muxing, simultaneous sidecar generation and styled glyph burn-in (report, preview, burn, inject, decode_cea, live_start, live_ingest, live_status, live_stop; source, video, output, embedded_output, burned_output, sidecars, sidecar_dir, connection, format, embed_subtitle, burn_in, cea_channel, packet_hex, sei_hex, text, packets, frame, timestamp_ms, duration_ms, service, bitrate_kbps, font size, line spacing, position, anchor, margins, offsets, wrap width, fill and edge colour and opacity, background box colour, opacity and padding, canvas colour, strip_metadata, overwrite, yolo)",
+        "Live closed-caption and subtitle burn-in: live capture packet burn-in, CEA-608/708 capture decoding, timed-text MP4 muxing, simultaneous sidecar generation and styled glyph burn-in (report, preview, burn, inject, decode_cea, live_start, live_ingest, live_status, live_stop; source, video, output, embedded_output, burned_output, sidecars, sidecar_dir, connection, format, embed_subtitle, burn_in, cea_channel, packet_hex, sei_hex, text, packets, frame, timestamp_ms, duration_ms, service, output_depth, codec, bitrate_kbps, rate_control, quality, gop, workers, font size, line spacing, position, anchor, margins, offsets, wrap width, fill and edge colour and opacity, background box colour, opacity and padding, canvas colour, strip_metadata, overwrite, yolo)",
         r#"{}"#,
     ),
     (

@@ -66,6 +66,94 @@ pub const ACTIONS: &[&str] = &[
 /// The output formats the muxing actions write.
 pub const FORMATS: &[&str] = &["srt", "vtt", "ass", "ttml", "mp4"];
 
+/// The video output codecs accepted for caption burn-in.
+pub const VIDEO_CODECS: &[&str] = &[
+    "auto",
+    "h264",
+    "hevc",
+    "prores",
+    "prores_4444",
+    "prores_4444_xq",
+    "png",
+];
+
+/// The output bit depths accepted for caption burn-in (`"source"` preserves the
+/// input bit depth end to end without narrowing).
+pub const OUTPUT_DEPTHS: &[&str] = &["source", "8", "10", "12", "16"];
+
+/// The encoder rate-control modes accepted for caption burn-in.
+pub const RATE_CONTROLS: &[&str] = &["auto", "crf", "cqp", "vbr", "cbr", "lossless"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BurnVideoCodec {
+    #[default]
+    Auto,
+    H264,
+    Hevc,
+    ProRes,
+    ProRes4444,
+    ProRes4444Xq,
+    Png,
+}
+
+impl BurnVideoCodec {
+    fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "h264" => Ok(Self::H264),
+            "hevc" => Ok(Self::Hevc),
+            "prores" => Ok(Self::ProRes),
+            "prores_4444" => Ok(Self::ProRes4444),
+            "prores_4444_xq" => Ok(Self::ProRes4444Xq),
+            "png" => Ok(Self::Png),
+            other => Err(format!(
+                "Unknown codec {other:?}; the choices are {}",
+                VIDEO_CODECS.join(", ")
+            )),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BurnRateControl {
+    #[default]
+    Auto,
+    Crf,
+    Cqp,
+    Vbr,
+    Cbr,
+    Lossless,
+}
+
+impl BurnRateControl {
+    fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "crf" => Ok(Self::Crf),
+            "cqp" => Ok(Self::Cqp),
+            "vbr" => Ok(Self::Vbr),
+            "cbr" => Ok(Self::Cbr),
+            "lossless" => Ok(Self::Lossless),
+            other => Err(format!(
+                "Unknown rate_control {other:?}; the choices are {}",
+                RATE_CONTROLS.join(", ")
+            )),
+        }
+    }
+}
+
+/// Runtime-configurable video encoding parameters for caption burn-in.
+#[derive(Clone, Debug, Default)]
+struct BurnVideoOptions {
+    codec: BurnVideoCodec,
+    output_depth: Option<u8>,
+    rate_control: BurnRateControl,
+    quality: Option<u8>,
+    bitrate_kbps: Option<u32>,
+    gop: Option<u32>,
+    workers: usize,
+}
+
 /// The sidecar formats that can be requested as simultaneous companion outputs.
 pub const SIDECAR_FORMATS: &[&str] = &["srt", "vtt", "ass", "ttml"];
 
@@ -334,6 +422,7 @@ const BURN_FIELDS: &[&str] = &[
     "box_padding_y",
     "canvas_color",
     "cea_channel",
+    "codec",
     "edge_color",
     "edge_opacity",
     "edge_width",
@@ -343,6 +432,7 @@ const BURN_FIELDS: &[&str] = &[
     "fill_opacity",
     "font_size",
     "frame",
+    "gop",
     "height",
     "line_spacing",
     "margin_x",
@@ -350,8 +440,11 @@ const BURN_FIELDS: &[&str] = &[
     "offset_x",
     "offset_y",
     "output",
+    "output_depth",
     "overwrite",
     "position",
+    "quality",
+    "rate_control",
     "sidecar_dir",
     "sidecars",
     "source",
@@ -359,6 +452,7 @@ const BURN_FIELDS: &[&str] = &[
     "timestamp_ms",
     "video",
     "width",
+    "workers",
     "wrap_chars",
     "yolo",
 ];
@@ -376,6 +470,7 @@ const INJECT_FIELDS: &[&str] = &[
     "burned_output",
     "canvas_color",
     "cea_channel",
+    "codec",
     "edge_color",
     "edge_opacity",
     "edge_width",
@@ -383,6 +478,7 @@ const INJECT_FIELDS: &[&str] = &[
     "fill_opacity",
     "font_size",
     "format",
+    "gop",
     "height",
     "line_spacing",
     "margin_x",
@@ -390,14 +486,18 @@ const INJECT_FIELDS: &[&str] = &[
     "offset_x",
     "offset_y",
     "output",
+    "output_depth",
     "overwrite",
     "position",
+    "quality",
+    "rate_control",
     "sidecar_dir",
     "sidecars",
     "source",
     "strip_metadata",
     "video",
     "width",
+    "workers",
     "wrap_chars",
     "yolo",
 ];
@@ -449,6 +549,7 @@ const LIVE_START_FIELDS: &[&str] = &[
     "burn_in",
     "canvas_color",
     "cea_channel",
+    "codec",
     "connection",
     "edge_color",
     "edge_opacity",
@@ -458,6 +559,7 @@ const LIVE_START_FIELDS: &[&str] = &[
     "fill_color",
     "fill_opacity",
     "font_size",
+    "gop",
     "height",
     "line_spacing",
     "margin_x",
@@ -465,14 +567,18 @@ const LIVE_START_FIELDS: &[&str] = &[
     "offset_x",
     "offset_y",
     "output",
+    "output_depth",
     "overwrite",
     "position",
+    "quality",
+    "rate_control",
     "sidecar_dir",
     "sidecars",
     "source",
     "strip_metadata",
     "video",
     "width",
+    "workers",
     "wrap_chars",
     "yolo",
 ];
@@ -805,6 +911,79 @@ fn default_embedded_mp4_path(output: &Path) -> PathBuf {
     output.with_extension("mp4")
 }
 
+fn parse_output_depth(input: &Value) -> R<Option<u8>> {
+    match input.get("output_depth") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "source" => Ok(None),
+            "8" => Ok(Some(8)),
+            "10" => Ok(Some(10)),
+            "12" => Ok(Some(12)),
+            "16" => Ok(Some(16)),
+            other => Err(format!(
+                "Unknown output_depth {other:?}; the choices are {}",
+                OUTPUT_DEPTHS.join(", ")
+            )),
+        },
+        Some(Value::Number(num)) => match num.as_u64() {
+            Some(8) => Ok(Some(8)),
+            Some(10) => Ok(Some(10)),
+            Some(12) => Ok(Some(12)),
+            Some(16) => Ok(Some(16)),
+            _ => Err(format!(
+                "Unknown output_depth {num}; the choices are {}",
+                OUTPUT_DEPTHS.join(", ")
+            )),
+        },
+        Some(_) => Err(format!(
+            "The output_depth field must be one of {}",
+            OUTPUT_DEPTHS.join(", ")
+        )),
+    }
+}
+
+fn resolve_burn_video_options(input: &Value) -> R<BurnVideoOptions> {
+    let codec = match choice_field(input, "codec", VIDEO_CODECS)? {
+        Some(text) => BurnVideoCodec::parse(&text)?,
+        None => BurnVideoCodec::Auto,
+    };
+    let output_depth = parse_output_depth(input)?;
+    let rate_control = match choice_field(input, "rate_control", RATE_CONTROLS)? {
+        Some(text) => BurnRateControl::parse(&text)?,
+        None => BurnRateControl::Auto,
+    };
+    let quality = match uint_field(input, "quality")? {
+        Some(value) if value <= 51 => Some(value as u8),
+        Some(value) => {
+            return Err(format!(
+                "The quality field ({value}) must be between 0 and 51"
+            ));
+        }
+        None => None,
+    };
+    let bitrate_kbps = uint_field(input, "bitrate_kbps")?
+        .map(|value| clamp_u64_to_u32(value, "bitrate_kbps"))
+        .transpose()?
+        .filter(|&v| v > 0);
+    let gop = uint_field(input, "gop")?
+        .map(|value| clamp_u64_to_u32(value, "gop"))
+        .transpose()?
+        .filter(|&v| v > 0);
+    let workers = uint_field(input, "workers")?
+        .map(|value| clamp_u64_to_usize(value, "workers"))
+        .transpose()?
+        .unwrap_or(0);
+    Ok(BurnVideoOptions {
+        codec,
+        output_depth,
+        rate_control,
+        quality,
+        bitrate_kbps,
+        gop,
+        workers,
+    })
+}
+
 /// Read the whole presentation style out of a request, one field at a time,
 /// starting from the shipped defaults.
 pub fn resolve_style(input: &Value) -> R<Style> {
@@ -1091,7 +1270,16 @@ pub fn validate_request(input: &Value) -> R<String> {
     // will not read it, so a malformed persisted value fails here instead of
     // somewhere deeper.
     let _ = resolve_style(input)?;
-    for key in ["timestamp_ms", "frame", "bitrate_kbps", "duration_ms", "service"] {
+    let _ = resolve_burn_video_options(input)?;
+    for key in [
+        "timestamp_ms",
+        "frame",
+        "bitrate_kbps",
+        "gop",
+        "workers",
+        "duration_ms",
+        "service",
+    ] {
         let _ = uint_field(input, key)?;
     }
     for key in [
@@ -1111,7 +1299,16 @@ pub fn validate_request(input: &Value) -> R<String> {
 pub fn validate_saved_defaults(values: &Map<String, Value>) -> R<()> {
     let synthetic = Value::Object(values.clone());
     let _ = resolve_style(&synthetic)?;
-    for key in ["timestamp_ms", "frame", "bitrate_kbps", "duration_ms", "service"] {
+    let _ = resolve_burn_video_options(&synthetic)?;
+    for key in [
+        "timestamp_ms",
+        "frame",
+        "bitrate_kbps",
+        "gop",
+        "workers",
+        "duration_ms",
+        "service",
+    ] {
         let _ = uint_field(&synthetic, key)?;
     }
     for key in [
@@ -1147,8 +1344,12 @@ pub fn validate_default_field(field: &str, value: Value) -> R<()> {
         | "box_padding_y" => {
             let _ = resolve_style(&synthetic)?;
         }
-        "timestamp_ms" | "frame" | "bitrate_kbps" | "duration_ms" | "service" => {
+        "timestamp_ms" | "frame" | "bitrate_kbps" | "gop" | "workers" | "duration_ms"
+        | "service" => {
             let _ = uint_field(&synthetic, field)?;
+        }
+        "quality" | "codec" | "output_depth" | "rate_control" => {
+            let _ = resolve_burn_video_options(&synthetic)?;
         }
         "fill_opacity" | "edge_opacity" | "background_opacity" => {
             let _ = opacity_field(&synthetic, field)?;
@@ -1663,6 +1864,226 @@ impl Canvas {
     }
 }
 
+/// A full-precision 16-bit RGB picture the caption is composited onto without
+/// narrowing 10-, 12-, or 16-bit video sources to 8-bit.
+pub struct Canvas16 {
+    /// The picture width in pixels.
+    pub width: u32,
+    /// The picture height in pixels.
+    pub height: u32,
+    /// Active sample bit depth (`8`, `10`, `12`, or `16`).
+    pub depth: u8,
+    /// Interleaved 16-bit RGB samples (`0..=65535`), three per pixel.
+    pub rgb: Vec<u16>,
+    /// Per-pixel mask tracking which pixels were modified by caption rendering
+    /// so untouched pixels in native high-bit-depth YUV paths remain bit-exact.
+    touched: Vec<bool>,
+}
+
+impl Canvas16 {
+    /// Build a 16-bit canvas from planar 16-bit RGB buffers.
+    pub fn from_planar_rgb16(
+        width: u32,
+        height: u32,
+        depth: u8,
+        red: &[u16],
+        green: &[u16],
+        blue: &[u16],
+    ) -> R<Canvas16> {
+        let pixels = usize::try_from(width)
+            .map_err(|_| "Picture width overflow".to_string())?
+            .checked_mul(usize::try_from(height).map_err(|_| "Picture height overflow".to_string())?)
+            .ok_or_else(|| "Picture dimensions overflow".to_string())?;
+        if red.len() < pixels || green.len() < pixels || blue.len() < pixels {
+            return Err("Decoded 16-bit RGB planes are shorter than picture dimensions".into());
+        }
+        let mut rgb = Vec::with_capacity(pixels.saturating_mul(3));
+        for i in 0..pixels {
+            rgb.push(red[i]);
+            rgb.push(green[i]);
+            rgb.push(blue[i]);
+        }
+        Ok(Canvas16 {
+            width,
+            height,
+            depth: depth.clamp(8, 16),
+            rgb,
+            touched: vec![false; pixels],
+        })
+    }
+
+    /// Build a 16-bit canvas directly from a `color_scopes::Frame` without
+    /// narrowing its bit depth.
+    pub fn from_video_frame(frame: &color_scopes::Frame) -> R<Canvas16> {
+        let width = u32::try_from(frame.width).map_err(|_| "Picture width overflow".to_string())?;
+        let height =
+            u32::try_from(frame.height).map_err(|_| "Picture height overflow".to_string())?;
+        Self::from_planar_rgb16(
+            width,
+            height,
+            frame.depth,
+            &frame.red,
+            &frame.green,
+            &frame.blue,
+        )
+    }
+
+    fn blend(&mut self, x: usize, y: usize, color: Rgb, opacity: f32) {
+        let pixel_index = y * self.width as usize + x;
+        let index = pixel_index * 3;
+        let alpha = f64::from(opacity).clamp(0.0, 1.0);
+        for channel in 0..3 {
+            let source = f64::from(color[channel]) * 257.0;
+            let destination = f64::from(self.rgb[index + channel]);
+            self.rgb[index + channel] = (source * alpha + destination * (1.0 - alpha))
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+        }
+        self.touched[pixel_index] = true;
+    }
+
+    /// Fill one rectangle, clipped to the picture, blended at `opacity` in
+    /// full 16-bit precision.
+    pub fn fill_rect(&mut self, x: i64, y: i64, width: u32, height: u32, color: Rgb, opacity: f32) {
+        if opacity <= 0.0 || width == 0 || height == 0 {
+            return;
+        }
+        for row in 0..height {
+            let py = y + row as i64;
+            if py < 0 || py >= self.height as i64 {
+                continue;
+            }
+            for column in 0..width {
+                let px = x + column as i64;
+                if px < 0 || px >= self.width as i64 {
+                    continue;
+                }
+                self.blend(px as usize, py as usize, color, opacity);
+            }
+        }
+    }
+
+    /// Draw one glyph at one scale, blended at `opacity` in 16-bit precision.
+    pub fn draw_glyph(
+        &mut self,
+        glyph: &Glyph,
+        x: i64,
+        y: i64,
+        scale: u32,
+        color: Rgb,
+        opacity: f32,
+    ) {
+        let scale = scale as i64;
+        match &glyph.coverage {
+            GlyphCoverage::Bitmap {
+                width,
+                height,
+                data,
+            } => {
+                for row in 0..*height {
+                    for column in 0..*width {
+                        let coverage = data[(row * width + column) as usize];
+                        if coverage <= 0.0 {
+                            continue;
+                        }
+                        let alpha = (opacity * coverage as f32).clamp(0.0, 1.0);
+                        self.fill_rect(
+                            x + column as i64 * scale,
+                            y + row as i64 * scale,
+                            scale as u32,
+                            scale as u32,
+                            color,
+                            alpha,
+                        );
+                    }
+                }
+            }
+            GlyphCoverage::Distance {
+                width,
+                height,
+                data,
+                spread,
+            } => {
+                let spread = if *spread > 0.0 { *spread } else { 1.0 };
+                for row in 0..*height {
+                    for column in 0..*width {
+                        let distance = data[(row * width + column) as usize];
+                        let coverage = ((distance / spread) + 0.5).clamp(0.0, 1.0) as f32;
+                        if coverage <= 0.0 {
+                            continue;
+                        }
+                        let alpha = (opacity * coverage).clamp(0.0, 1.0);
+                        self.fill_rect(
+                            x + column as i64 * scale,
+                            y + row as i64 * scale,
+                            scale as u32,
+                            scale as u32,
+                            color,
+                            alpha,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn draw_missing_glyph(&mut self, x: i64, y: i64, scale: u32, color: Rgb, opacity: f32) {
+        let scale = scale as i64;
+        let width = 5 * scale;
+        let height = CELL_ROWS as i64 * scale;
+        let thickness = scale.max(1);
+        self.fill_rect(x, y, width as u32, thickness as u32, color, opacity);
+        self.fill_rect(
+            x,
+            y + height - thickness,
+            width as u32,
+            thickness as u32,
+            color,
+            opacity,
+        );
+        self.fill_rect(x, y, thickness as u32, height as u32, color, opacity);
+        self.fill_rect(
+            x + width - thickness,
+            y,
+            thickness as u32,
+            height as u32,
+            color,
+            opacity,
+        );
+    }
+
+    /// Convert back into a `color_scopes::Frame` preserving `depth` and colour tags.
+    fn to_video_frame(
+        &self,
+        alpha: Option<Vec<u16>>,
+        primaries: Option<u16>,
+        transfer: Option<u16>,
+        matrix: Option<u16>,
+    ) -> color_scopes::Frame {
+        let pixels = (self.width as usize) * (self.height as usize);
+        let mut red = Vec::with_capacity(pixels);
+        let mut green = Vec::with_capacity(pixels);
+        let mut blue = Vec::with_capacity(pixels);
+        for px in self.rgb.chunks_exact(3) {
+            red.push(px[0]);
+            green.push(px[1]);
+            blue.push(px[2]);
+        }
+        color_scopes::Frame {
+            width: self.width as usize,
+            height: self.height as usize,
+            red,
+            green,
+            blue,
+            depth: self.depth,
+            alpha,
+            primaries,
+            transfer,
+            matrix,
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Lettering, wrapping and layout
 // ---------------------------------------------------------------------------
@@ -1932,6 +2353,99 @@ pub fn render_cues(canvas: &mut Canvas, style: &Style, cues: &[&LoadedCue]) -> R
     Ok(report)
 }
 
+/// Composite the visible caption texts onto a full-precision 16-bit picture.
+pub fn render_cues_16(canvas: &mut Canvas16, style: &Style, cues: &[&LoadedCue]) -> R<RenderReport> {
+    let texts: Vec<String> = cues.iter().map(|cue| cue.text.clone()).collect();
+    let blocks = layout_blocks(style, canvas.width, canvas.height, &texts);
+    let scale = style.glyph_scale();
+    let cell = CELL_ROWS * scale;
+    let mut report = RenderReport::default();
+    if style.background_box && (style.background_opacity > 0.0) {
+        for block in &blocks {
+            let x = block.x - i64::from(style.box_padding_x);
+            let y = block.y - i64::from(style.box_padding_y);
+            let width = block.width.saturating_add(style.box_padding_x.saturating_mul(2));
+            let height = block.height.saturating_add(style.box_padding_y.saturating_mul(2));
+            canvas.fill_rect(
+                x,
+                y,
+                width.max(1),
+                height.max(1),
+                style.background_color,
+                style.background_opacity,
+            );
+        }
+    }
+    for block in &blocks {
+        report.lines += block.lines.len();
+        for (index, line) in block.lines.iter().enumerate() {
+            let line_width = measure_line(line, scale);
+            let line_x = match style.anchor {
+                Anchor::Left => block.x,
+                Anchor::Center => block.x + i64::from(block.width.saturating_sub(line_width) / 2),
+                Anchor::Right => block.x + i64::from(block.width.saturating_sub(line_width)),
+            };
+            let line_y =
+                block.y + index as i64 * (i64::from(cell) + i64::from(style.line_spacing));
+            let mut pen = line_x;
+            for ch in line.chars() {
+                let glyph = glyph_for(ch);
+                let advance = char_width(ch, scale);
+                if style.edge_width > 0 && style.edge_opacity > 0.0 {
+                    let edge = i64::from(style.edge_width);
+                    for dy in -edge..=edge {
+                        for dx in -edge..=edge {
+                            if dx == 0 && dy == 0 {
+                                continue;
+                            }
+                            match glyph {
+                                Some(glyph) => canvas.draw_glyph(
+                                    glyph,
+                                    pen + dx,
+                                    line_y + dy,
+                                    scale,
+                                    style.edge_color,
+                                    style.edge_opacity,
+                                ),
+                                None => canvas.draw_missing_glyph(
+                                    pen + dx,
+                                    line_y + dy,
+                                    scale,
+                                    style.edge_color,
+                                    style.edge_opacity,
+                                ),
+                            }
+                        }
+                    }
+                }
+                if style.fill_opacity > 0.0 {
+                    match glyph {
+                        Some(glyph) => canvas.draw_glyph(
+                            glyph,
+                            pen,
+                            line_y,
+                            scale,
+                            style.fill_color,
+                            style.fill_opacity,
+                        ),
+                        None => canvas.draw_missing_glyph(
+                            pen,
+                            line_y,
+                            scale,
+                            style.fill_color,
+                            style.fill_opacity,
+                        ),
+                    }
+                    report.glyphs += 1;
+                }
+                pen += i64::from(advance);
+            }
+        }
+    }
+    report.blocks = blocks;
+    Ok(report)
+}
+
 // ---------------------------------------------------------------------------
 // Video pictures
 // ---------------------------------------------------------------------------
@@ -1986,44 +2500,360 @@ fn presentation_timestamps_ms(path: &Path) -> R<Vec<u64>> {
 /// The movie writer is the product's own picture renderer, registered by the
 /// command line front end; it hands over the pictures in display order, and
 /// the caption of each picture is the caption that is on screen at its
-/// presentation time.
+/// presentation time. High-bit-depth sources (10/12/16-bit) preserve their
+/// full 16-bit precision end to end.
 fn burn_movie(
     source: &Path,
     output: &Path,
     out: &mut std::fs::File,
     style: &Style,
     track: &LoadedTrack,
+    output_depth: Option<u8>,
     yolo: bool,
     cancelled: &dyn Fn() -> bool,
-) -> R<usize> {
+) -> R<(usize, u8, u8)> {
     let writer = *crate::color_scopes::MOVIE_WRITER
         .get()
         .ok_or("Video burn-in requires the movie runtime")?;
     let timestamps = presentation_timestamps_ms(source)?;
     let counter = std::cell::Cell::new(0usize);
     let mut written = 0usize;
-    writer(source, output, out, false, cancelled, &mut |picture| {
+    let mut observed_source_depth = 8u8;
+    let mut observed_output_depth = output_depth.unwrap_or(8);
+    writer(source, output, out, true, cancelled, &mut |picture| {
         let index = counter.get();
         counter.set(index + 1);
         let timestamp_ms = timestamps.get(index).copied().unwrap_or(0);
         let visible = track.visible_at(timestamp_ms);
-        let mut canvas = Canvas::from_video_frame(&picture)?;
-        let _lease = reserve_budget(canvas.rgb.len() as u64 * 4, "caption burn-in picture", yolo)?;
-        let _report = render_cues(&mut canvas, style, &visible)?;
-        let mut argb = Vec::with_capacity(canvas.rgb.len() / 3);
-        for pixel in canvas.rgb.chunks_exact(3) {
-            argb.push(
-                (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2]),
-            );
-        }
+        let src_depth = picture.depth.clamp(8, 16);
+        observed_source_depth = observed_source_depth.max(src_depth);
+        let target_depth = output_depth.unwrap_or(src_depth);
+        observed_output_depth = target_depth;
+        let mut canvas = Canvas16::from_video_frame(&picture)?;
+        canvas.depth = target_depth;
+        let _lease = reserve_budget(
+            (canvas.rgb.len() * std::mem::size_of::<u16>()) as u64 * 4,
+            "caption burn-in picture",
+            yolo,
+        )?;
+        let _report = render_cues_16(&mut canvas, style, &visible)?;
+        let out_frame = canvas.to_video_frame(
+            picture.alpha.clone(),
+            picture.primaries,
+            picture.transfer,
+            picture.matrix,
+        );
         written += 1;
-        Ok(crate::snapshot_png::encode(
-            canvas.width as usize,
-            canvas.height as usize,
-            &argb,
-            &[],
-        ))
-    })
+        crate::color_scopes::media::encode_png(&out_frame)
+    })?;
+    Ok((written, observed_source_depth, observed_output_depth))
+}
+
+fn resolve_burn_colour(
+    width: u32,
+    height: u32,
+    vui: (Option<u16>, Option<u16>, Option<u16>, Option<bool>),
+    container: Option<(u16, u16, u16, Option<bool>)>,
+) -> (Option<u16>, Option<u16>, u16, bool) {
+    let pick = |a: Option<u16>, b: Option<u16>| a.filter(|&v| v != 2).or(b.filter(|&v| v != 2));
+    let c_p = container.map(|c| c.0);
+    let c_t = container.map(|c| c.1);
+    let c_m = container.map(|c| c.2);
+    let c_f = container.and_then(|c| c.3);
+    let primaries = pick(vui.0, c_p);
+    let transfer = pick(vui.1, c_t);
+    let matrix = pick(vui.2, c_m)
+        .filter(|&m| m != 0 || matches!(vui.2, Some(0)) || matches!(c_m, Some(0)))
+        .unwrap_or_else(|| {
+            if primaries == Some(9) {
+                9
+            } else if width >= 1280 || height >= 720 {
+                1
+            } else {
+                6
+            }
+        });
+    let full_range = vui.3.or(c_f).unwrap_or(false);
+    (primaries, transfer, matrix, full_range)
+}
+
+fn hevc_track_info(hvcc: &[u8]) -> (u8, disc_library::time_remap::ChromaSubsampling) {
+    match crate::hevc_av1::parse_hvcc(hvcc) {
+        Ok(cfg) => {
+            let depth = cfg.bit_depth_luma.max(cfg.bit_depth_chroma).clamp(8, 16);
+            let chroma = match cfg.chroma_format {
+                2 => disc_library::time_remap::ChromaSubsampling::Yuv422,
+                3 => disc_library::time_remap::ChromaSubsampling::Yuv444,
+                _ => disc_library::time_remap::ChromaSubsampling::Yuv420,
+            };
+            (depth, chroma)
+        }
+        Err(_) => (8, disc_library::time_remap::ChromaSubsampling::Yuv420),
+    }
+}
+
+fn h273_luma_weights(matrix: u16) -> (f64, f64, f64) {
+    let (kr, kb) = match matrix {
+        1 => (0.2126, 0.0722),
+        4 => (0.30, 0.11),
+        5 | 6 => (0.299, 0.114),
+        7 => (0.212, 0.087),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    (kr, 1.0 - kr - kb, kb)
+}
+
+fn rgb16_to_yuv420p_8bit(
+    rgb: &[u16],
+    width: usize,
+    height: usize,
+    matrix: u16,
+    full_range: bool,
+    workers: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
+        return Err("8-bit YUV420 encoding requires positive even dimensions".into());
+    }
+    let count = width
+        .checked_mul(height)
+        .ok_or("YUV420 dimensions overflow")?;
+    let chroma = count / 4;
+    let mut y = vec![0u8; count];
+    let mut cb = vec![0u8; chroma];
+    let mut cr = vec![0u8; chroma];
+    let (kr, kg, kb) = h273_luma_weights(matrix);
+    let y_min = if full_range { 0.0 } else { 16.0 };
+    let y_span = if full_range { 255.0 } else { 219.0 };
+    let y_hi = if full_range { 255.0 } else { 235.0 };
+    let c_span = if full_range { 255.0 } else { 224.0 };
+    let c_lo = if full_range { 0.0 } else { 16.0 };
+    let c_hi = if full_range { 255.0 } else { 240.0 };
+    let cb_div = 2.0 * (1.0 - kb);
+    let cr_div = 2.0 * (1.0 - kr);
+    let cw = width / 2;
+
+    let convert_band = |cy0: usize, y_band: &mut [u8], cb_band: &mut [u8], cr_band: &mut [u8]| {
+        for (local_cy, (u_row, v_row)) in cb_band
+            .chunks_exact_mut(cw)
+            .zip(cr_band.chunks_exact_mut(cw))
+            .enumerate()
+        {
+            let cy = cy0 + local_cy;
+            let y_rows = &mut y_band[local_cy * width * 2..(local_cy + 1) * width * 2];
+            for cx in 0..cw {
+                let mut cb_sum = 0.0;
+                let mut cr_sum = 0.0;
+                for px in [2 * cx, 2 * cx + 1, width + 2 * cx, width + 2 * cx + 1] {
+                    let at = (cy * width * 2 + px) * 3;
+                    let r = f64::from(rgb[at]) / 65535.0;
+                    let g = f64::from(rgb[at + 1]) / 65535.0;
+                    let b = f64::from(rgb[at + 2]) / 65535.0;
+                    let luma = kr * r + kg * g + kb * b;
+                    y_rows[px] = (y_min + y_span * luma).round().clamp(y_min, y_hi) as u8;
+                    cb_sum += (b - luma) / cb_div;
+                    cr_sum += (r - luma) / cr_div;
+                }
+                u_row[cx] = (128.0 + c_span * (cb_sum * 0.25))
+                    .round()
+                    .clamp(c_lo, c_hi) as u8;
+                v_row[cx] = (128.0 + c_span * (cr_sum * 0.25))
+                    .round()
+                    .clamp(c_lo, c_hi) as u8;
+            }
+        }
+    };
+
+    let threads = workers.max(1).min((height / 2).max(1));
+    if height >= 32 && threads > 1 {
+        let rows = (height / 2).div_ceil(threads).max(4);
+        std::thread::scope(|scope| {
+            for (i, ((y_band, cb_band), cr_band)) in y
+                .chunks_mut(rows * width * 2)
+                .zip(cb.chunks_mut(rows * cw))
+                .zip(cr.chunks_mut(rows * cw))
+                .enumerate()
+            {
+                scope.spawn(move || convert_band(i * rows, y_band, cb_band, cr_band));
+            }
+        });
+    } else {
+        convert_band(0, &mut y, &mut cb, &mut cr);
+    }
+    Ok((y, cb, cr))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rgb16_to_yuv_planar_u16(
+    rgb: &[u16],
+    touched: &[bool],
+    orig: Option<(&[u16], &[u16], &[u16])>,
+    width: usize,
+    height: usize,
+    bit_depth: u8,
+    chroma: disc_library::time_remap::ChromaSubsampling,
+    matrix: u16,
+    full_range: bool,
+    workers: usize,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    if !matches!(bit_depth, 8 | 10 | 12 | 16) {
+        return Err(format!("Unsupported YUV target bit depth {bit_depth}"));
+    }
+    let (cw_u32, ch_u32) = chroma.chroma_dimensions(
+        u32::try_from(width).map_err(|_| "Picture width overflow".to_string())?,
+        u32::try_from(height).map_err(|_| "Picture height overflow".to_string())?,
+    );
+    let cw = cw_u32 as usize;
+    let ch = ch_u32 as usize;
+    let (sub_x, sub_y) = match chroma {
+        disc_library::time_remap::ChromaSubsampling::Yuv420 => (2usize, 2usize),
+        disc_library::time_remap::ChromaSubsampling::Yuv422 => (2usize, 1usize),
+        disc_library::time_remap::ChromaSubsampling::Yuv444 => (1usize, 1usize),
+    };
+    let pixels = width
+        .checked_mul(height)
+        .ok_or("YUV luma dimensions overflow")?;
+    let chroma_pixels = cw
+        .checked_mul(ch)
+        .ok_or("YUV chroma dimensions overflow")?;
+
+    let mut y_out = if let Some((oy, _, _)) = orig {
+        if oy.len() == pixels {
+            oy.to_vec()
+        } else {
+            vec![0u16; pixels]
+        }
+    } else {
+        vec![0u16; pixels]
+    };
+    let mut cb_out = if let Some((_, ocb, _)) = orig {
+        if ocb.len() == chroma_pixels {
+            ocb.to_vec()
+        } else {
+            vec![0u16; chroma_pixels]
+        }
+    } else {
+        vec![0u16; chroma_pixels]
+    };
+    let mut cr_out = if let Some((_, _, ocr)) = orig {
+        if ocr.len() == chroma_pixels {
+            ocr.to_vec()
+        } else {
+            vec![0u16; chroma_pixels]
+        }
+    } else {
+        vec![0u16; chroma_pixels]
+    };
+
+    let has_exact_orig = orig.is_some_and(|(oy, ocb, ocr)| {
+        oy.len() == pixels && ocb.len() == chroma_pixels && ocr.len() == chroma_pixels
+    });
+
+    let (kr, kg, kb) = h273_luma_weights(matrix);
+    let max_val = f64::from((1u32 << u32::from(bit_depth)) - 1);
+    let scale = f64::from(1u32 << u32::from(bit_depth - 8));
+    let y_lo = if full_range { 0.0 } else { 16.0 * scale };
+    let y_hi = if full_range { max_val } else { 235.0 * scale };
+    let y_span = y_hi - y_lo;
+    let c_lo = if full_range { 0.0 } else { 16.0 * scale };
+    let c_hi = if full_range { max_val } else { 240.0 * scale };
+    let c_span = c_hi - c_lo;
+    let c_mid = if full_range {
+        f64::from(1u32 << (u32::from(bit_depth) - 1))
+    } else {
+        128.0 * scale
+    };
+    let cb_div = 2.0 * (1.0 - kb);
+    let cr_div = 2.0 * (1.0 - kr);
+
+    let convert_band = |cy0: usize, y_band: &mut [u16], cb_band: &mut [u16], cr_band: &mut [u16]| {
+        for (local_cy, (u_row, v_row)) in cb_band
+            .chunks_exact_mut(cw)
+            .zip(cr_band.chunks_exact_mut(cw))
+            .enumerate()
+        {
+            let cy = cy0 + local_cy;
+            let y0 = cy * sub_y;
+            for cx in 0..cw {
+                let x0 = cx * sub_x;
+                let mut cell_touched = !has_exact_orig;
+                if !cell_touched {
+                    for dy in 0..sub_y {
+                        let py = (y0 + dy).min(height - 1);
+                        for dx in 0..sub_x {
+                            let px = (x0 + dx).min(width - 1);
+                            if touched[py * width + px] {
+                                cell_touched = true;
+                                break;
+                            }
+                        }
+                        if cell_touched {
+                            break;
+                        }
+                    }
+                }
+                if !cell_touched {
+                    continue;
+                }
+                let mut cb_sum = 0.0;
+                let mut cr_sum = 0.0;
+                let mut count = 0.0;
+                for dy in 0..sub_y {
+                    let py = y0 + dy;
+                    if py >= height {
+                        continue;
+                    }
+                    let local_y_row = (local_cy * sub_y + dy) * width;
+                    for dx in 0..sub_x {
+                        let px = x0 + dx;
+                        if px >= width {
+                            continue;
+                        }
+                        let pidx = py * width + px;
+                        let at = pidx * 3;
+                        let r = f64::from(rgb[at]) / 65535.0;
+                        let g = f64::from(rgb[at + 1]) / 65535.0;
+                        let b = f64::from(rgb[at + 2]) / 65535.0;
+                        let luma = kr * r + kg * g + kb * b;
+                        if !has_exact_orig || touched[pidx] {
+                            y_band[local_y_row + px] =
+                                (y_lo + y_span * luma).round().clamp(y_lo, y_hi) as u16;
+                        }
+                        cb_sum += (b - luma) / cb_div;
+                        cr_sum += (r - luma) / cr_div;
+                        count += 1.0;
+                    }
+                }
+                if count > 0.0 {
+                    u_row[cx] = (c_mid + c_span * (cb_sum / count))
+                        .round()
+                        .clamp(c_lo, c_hi) as u16;
+                    v_row[cx] = (c_mid + c_span * (cr_sum / count))
+                        .round()
+                        .clamp(c_lo, c_hi) as u16;
+                }
+            }
+        }
+    };
+
+    let threads = workers.max(1).min(ch.max(1));
+    if ch >= 16 && threads > 1 {
+        let rows = ch.div_ceil(threads).max(4);
+        std::thread::scope(|scope| {
+            for (i, ((y_band, cb_band), cr_band)) in y_out
+                .chunks_mut(rows * sub_y * width)
+                .zip(cb_out.chunks_mut(rows * cw))
+                .zip(cr_out.chunks_mut(rows * cw))
+                .enumerate()
+            {
+                scope.spawn(move || convert_band(i * rows, y_band, cb_band, cr_band));
+            }
+        });
+    } else {
+        convert_band(0, &mut y_out, &mut cb_out, &mut cr_out);
+    }
+
+    Ok((y_out, cb_out, cr_out))
 }
 
 fn burn_mp4_encoder_config(
@@ -2046,26 +2876,150 @@ fn burn_mp4_encoder_config(
     )
 }
 
-/// Burn captions into every decoded frame of a recording, encode to H.264 MP4
-/// using the product's in-house encoder, carry supported source audio tracks
-/// through unchanged, and optionally embed the MP4 `sbtl`/`tx3g` timed-text
-/// subtitle track into the exact same container.
+#[allow(clippy::too_many_arguments)]
+fn burn_mp4_encoder_config_with_options(
+    width: u32,
+    height: u32,
+    fps: u32,
+    options: &BurnVideoOptions,
+    total_bytes: u64,
+    total_frames: usize,
+    primaries: Option<u16>,
+    transfer: Option<u16>,
+    matrix: u16,
+    full_range: bool,
+) -> (
+    crate::media_pipeline::h264::H264EncoderConfig,
+    &'static str,
+    Option<u32>,
+    Option<u8>,
+    u32,
+) {
+    use crate::media_pipeline::h264::RateControlMode;
+
+    let mut cfg = burn_mp4_encoder_config(
+        width,
+        height,
+        fps,
+        options.bitrate_kbps,
+        total_bytes,
+        total_frames,
+    );
+    let effective_gop = options.gop.filter(|&g| g > 0).unwrap_or_else(|| fps.max(1));
+    cfg.keyframe_interval = effective_gop;
+    if effective_gop == 1 {
+        cfg.all_intra = true;
+    }
+
+    let resolved_quality = options.quality.unwrap_or(20);
+    let (rc_mode, rc_label, effective_bitrate, effective_quality) = match options.rate_control {
+        BurnRateControl::Crf => {
+            cfg.qp_min = 0;
+            cfg.qp_max = 51;
+            if let Some(kbps) = options.bitrate_kbps {
+                cfg.max_bitrate_kbps = Some(kbps);
+            }
+            (
+                RateControlMode::Crf {
+                    crf: resolved_quality,
+                },
+                "crf",
+                options.bitrate_kbps,
+                Some(resolved_quality),
+            )
+        }
+        BurnRateControl::Cqp => {
+            cfg.qp_min = 0;
+            cfg.qp_max = 51;
+            (
+                RateControlMode::Cqp {
+                    qp: resolved_quality,
+                },
+                "cqp",
+                None,
+                Some(resolved_quality),
+            )
+        }
+        BurnRateControl::Vbr => {
+            cfg.qp_max = 51;
+            (RateControlMode::Vbr, "vbr", Some(cfg.bitrate_kbps), None)
+        }
+        BurnRateControl::Cbr => {
+            cfg.qp_max = 51;
+            (RateControlMode::Cbr, "cbr", Some(cfg.bitrate_kbps), None)
+        }
+        BurnRateControl::Lossless => (RateControlMode::Lossless, "lossless", None, None),
+        BurnRateControl::Auto => {
+            if let Some(explicit_q) = options.quality {
+                cfg.qp_min = 0;
+                cfg.qp_max = 51;
+                if let Some(kbps) = options.bitrate_kbps {
+                    cfg.max_bitrate_kbps = Some(kbps);
+                }
+                (
+                    RateControlMode::Crf { crf: explicit_q },
+                    "crf",
+                    options.bitrate_kbps,
+                    Some(explicit_q),
+                )
+            } else {
+                cfg.qp_max = 51;
+                (RateControlMode::Vbr, "vbr", Some(cfg.bitrate_kbps), None)
+            }
+        }
+    };
+    cfg.rate_control = rc_mode;
+    cfg.color_primaries = primaries.and_then(|v| u8::try_from(v).ok());
+    cfg.transfer_characteristics = transfer.and_then(|v| u8::try_from(v).ok());
+    cfg.matrix_coefficients = u8::try_from(matrix).ok();
+    cfg.full_range = full_range;
+    (cfg, rc_label, effective_bitrate, effective_quality, effective_gop)
+}
+
+/// Decoded source picture preserving full native precision (8/10/12/16-bit)
+/// and colourimetry before caption compositing.
+struct DecodedBurnFrame {
+    canvas: Canvas16,
+    native_yuv: Option<(
+        Vec<u16>,
+        Vec<u16>,
+        Vec<u16>,
+        u8,
+        disc_library::time_remap::ChromaSubsampling,
+        u16,
+        bool,
+    )>,
+    alpha: Option<Vec<u16>>,
+}
+
+/// Burn captions into every decoded frame of a recording, encode to MP4/MOV
+/// using the product's in-house encoders while preserving high-bit-depth
+/// precision (10/12-bit HEVC, 10-bit ProRes, 16-bit PNG) and honoring runtime
+/// GOP, rate control, quality, bitrate, and multicore worker settings, carry
+/// supported source audio tracks through unchanged, and optionally embed the
+/// MP4 `sbtl`/`tx3g` timed-text subtitle track into the exact same container.
+#[allow(clippy::too_many_arguments)]
 fn burn_mp4(
     track: &LoadedTrack,
     video_path: &Path,
     staged_output: &Path,
+    container_ext: &str,
     style: &Style,
     embed_subtitle: bool,
-    bitrate_kbps: Option<u32>,
+    options: &BurnVideoOptions,
     yolo: bool,
 ) -> R<InjectReport> {
     if same_path(video_path, staged_output) {
         return Err("The video and the output are the same file".into());
     }
-    use crate::legacy_footage::hevc::dec::HvccStreamDecoder;
+    use crate::legacy_footage::hevc::{
+        self, dec::HvccStreamDecoder, HevcPrecisionFrame, HevcPrecisionIntraEncoder,
+    };
     use crate::media_pipeline::color;
-    use crate::media_pipeline::h264::{BaselineH264Decoder, RealH264Encoder};
-    use crate::media_pipeline::mp4;
+    use crate::media_pipeline::h264::{BaselineH264Decoder, RateControlMode, RealH264Encoder};
+    use crate::media_pipeline::mp4::{self, Mp4Brand};
+    use crate::media_pipeline::prores;
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
 
     let tracks = mp4::read_tracks(video_path)?;
     let video_track = tracks
@@ -2074,11 +3028,6 @@ fn burn_mp4(
         .ok_or("The video carries no picture track")?;
     let width = video_track.width.max(1);
     let height = video_track.height.max(1);
-    if width % 2 != 0 || height % 2 != 0 {
-        return Err(format!(
-            "H.264 burned MP4 output requires even picture dimensions, got {width}x{height}"
-        ));
-    }
     let rate = modal_sample_duration(video_track)
         .map(|duration| (video_track.timescale.max(1), duration.max(1)))
         .unwrap_or((30, 1));
@@ -2088,24 +3037,184 @@ fn burn_mp4(
         return Err("The video carries no frames".into());
     }
     let total_bytes: u64 = video_track.sizes.iter().map(|&s| u64::from(s)).sum();
-    let enc_cfg = burn_mp4_encoder_config(width, height, fps, bitrate_kbps, total_bytes, total_frames);
 
-    let mut avc = None;
-    let mut hevc = None;
-    match video_track.codec.as_str() {
-        "avc1" | "avc3" => avc = Some(BaselineH264Decoder::from_avcc(&video_track.avcc_record)?),
-        "hvc1" | "hev1" => hevc = Some(HvccStreamDecoder::from_hvcc(&video_track.avcc_record)?),
-        "png " | "jpeg" | "mjpg" => {}
-        other => {
-            return Err(format!(
-                "The video codec {other} cannot be decoded for burned MP4 output"
-            ));
-        }
+    enum BurnDecoder {
+        Avc(BaselineH264Decoder),
+        HevcStream(HvccStreamDecoder),
+        HevcPrecision(Vec<HevcPrecisionFrame>),
+        ProRes,
+        Still,
     }
 
-    let bt709 = video_track
-        .color_description
-        .is_some_and(|(_, _, matrix, _)| matrix == 1);
+    let (mut decoder, source_depth, source_chroma) = match video_track.codec.as_str() {
+        "avc1" | "avc3" => (
+            BurnDecoder::Avc(BaselineH264Decoder::from_avcc(&video_track.avcc_record)?),
+            8u8,
+            ChromaSubsampling::Yuv420,
+        ),
+        "hvc1" | "hev1" => {
+            let (depth, chroma) = hevc_track_info(&video_track.avcc_record);
+            let mut input_file = std::fs::File::open(video_path).map_err(|error| {
+                format!("Cannot read video {}: {error}", video_path.display())
+            })?;
+            let first_sample = mp4::read_sample(&mut input_file, video_track, 0)?;
+            let is_precision_exact = hevc::try_decode_hvcc_precision_exact(
+                &video_track.avcc_record,
+                &[first_sample],
+            )?
+            .is_some();
+            if is_precision_exact || chroma != ChromaSubsampling::Yuv420 || depth > 10 {
+                let mut samples = Vec::with_capacity(total_frames);
+                for idx in 0..total_frames {
+                    samples.push(mp4::read_sample(&mut input_file, video_track, idx)?);
+                }
+                let frames = hevc::try_decode_hvcc_precision_exact(
+                    &video_track.avcc_record,
+                    &samples,
+                )?
+                .ok_or_else(|| {
+                    format!(
+                        "HEVC {depth}-bit {:?} bitstream could not be decoded at native precision",
+                        chroma
+                    )
+                })?;
+                let actual_depth = frames.first().map_or(depth, |f| f.bit_depth);
+                let actual_chroma = frames.first().map_or(chroma, |f| f.chroma);
+                (
+                    BurnDecoder::HevcPrecision(frames),
+                    actual_depth,
+                    actual_chroma,
+                )
+            } else {
+                (
+                    BurnDecoder::HevcStream(HvccStreamDecoder::from_hvcc(
+                        &video_track.avcc_record,
+                    )?),
+                    depth,
+                    chroma,
+                )
+            }
+        }
+        "apch" | "apcn" | "apcs" | "apco" => (BurnDecoder::ProRes, 10u8, ChromaSubsampling::Yuv422),
+        "ap4h" | "ap4x" => (BurnDecoder::ProRes, 10u8, ChromaSubsampling::Yuv444),
+        "png " => {
+            let mut input_file = std::fs::File::open(video_path)
+                .map_err(|error| format!("Cannot read video {}: {error}", video_path.display()))?;
+            let sample0 = mp4::read_sample(&mut input_file, video_track, 0)?;
+            let depth = if sample0.len() >= 25
+                && &sample0[0..8] == b"\x89PNG\r\n\x1a\n"
+                && &sample0[12..16] == b"IHDR"
+            {
+                sample0[24].clamp(8, 16)
+            } else {
+                8
+            };
+            (BurnDecoder::Still, depth, ChromaSubsampling::Yuv444)
+        }
+        "jpeg" | "mjpg" => (BurnDecoder::Still, 8u8, ChromaSubsampling::Yuv420),
+        other => {
+            return Err(format!(
+                "The video codec {other} cannot be decoded for burned video output"
+            ));
+        }
+    };
+
+    let requested_depth = options.output_depth.unwrap_or(source_depth);
+    let is_mov = matches!(container_ext, "mov" | "qt");
+    let resolved_codec = match options.codec {
+        BurnVideoCodec::Auto => {
+            if is_mov {
+                BurnVideoCodec::Png
+            } else if requested_depth > 8 {
+                BurnVideoCodec::Hevc
+            } else {
+                BurnVideoCodec::H264
+            }
+        }
+        explicit => explicit,
+    };
+
+    let output_depth = match resolved_codec {
+        BurnVideoCodec::H264 => {
+            if requested_depth > 8 {
+                return Err(format!(
+                    "H.264 encoding supports 8-bit video only (resolved {requested_depth}-bit); use codec \"hevc\" for 10/12-bit MP4, \"prores\" or \"png\" for .mov, or set output_depth to 8"
+                ));
+            }
+            if width % 2 != 0 || height % 2 != 0 {
+                return Err(format!(
+                    "H.264 burned MP4 output requires even picture dimensions, got {width}x{height}"
+                ));
+            }
+            8u8
+        }
+        BurnVideoCodec::Hevc => {
+            if !matches!(requested_depth, 8 | 10 | 12) {
+                return Err(format!(
+                    "HEVC burned output supports 8-, 10-, or 12-bit precision (got {requested_depth}-bit); choose output_depth 12 or codec \"png\" in .mov for 16-bit"
+                ));
+            }
+            if width < 2 || height < 2 {
+                return Err(format!(
+                    "HEVC burned output requires dimensions of at least 2x2, got {width}x{height}"
+                ));
+            }
+            requested_depth
+        }
+        BurnVideoCodec::ProRes | BurnVideoCodec::ProRes4444 | BurnVideoCodec::ProRes4444Xq => {
+            if !is_mov {
+                return Err(
+                    "ProRes burned output requires a .mov output path; choose .mov or use codec \"hevc\" / \"h264\""
+                        .into(),
+                );
+            }
+            if let Some(explicit_depth @ (12 | 16)) = options.output_depth {
+                return Err(format!(
+                    "ProRes encodes 10-bit video and cannot preserve {explicit_depth}-bit output_depth; choose output_depth 10 or \"source\", or use codec \"png\""
+                ));
+            }
+            if width < 16 || height < 16 || width % 2 != 0 || height % 2 != 0 {
+                return Err(format!(
+                    "ProRes burned output requires even dimensions of at least 16x16 (got {width}x{height})"
+                ));
+            }
+            10u8
+        }
+        BurnVideoCodec::Png => {
+            if !is_mov {
+                return Err(
+                    "QuickTime PNG burned output requires a .mov output path; choose .mov or use codec \"hevc\" / \"h264\""
+                        .into(),
+                );
+            }
+            requested_depth
+        }
+        BurnVideoCodec::Auto => unreachable!(),
+    };
+
+    let initial_vui = match &decoder {
+        BurnDecoder::Avc(avc) => (
+            avc.vui_primaries().map(u16::from),
+            avc.vui_transfer().map(u16::from),
+            avc.vui_matrix_coefficients().map(u16::from),
+            avc.vui_full_range(),
+        ),
+        BurnDecoder::HevcPrecision(frames) => frames
+            .first()
+            .map(|f| {
+                (
+                    Some(f.color.primaries),
+                    Some(f.color.transfer_characteristics),
+                    Some(f.color.matrix_coefficients),
+                    Some(f.color.full_range),
+                )
+            })
+            .unwrap_or((None, None, None, None)),
+        _ => (None, None, None, None),
+    };
+    let (base_primaries, base_transfer, base_matrix, base_full_range) =
+        resolve_burn_colour(width, height, initial_vui, video_track.color_description);
+
     let timescale = i128::from(video_track.timescale.max(1));
     let mut tick: i128 = 0;
     let mut order: Vec<(i128, usize)> = video_track
@@ -2121,16 +3230,219 @@ fn burn_mp4(
         .collect();
     order.sort_by_key(|&(pts, _)| pts);
 
-    let topology = crate::media_pipeline::active_topology(yolo);
-    let mut encoder = RealH264Encoder::with_config(enc_cfg);
+    let mut topology = crate::media_pipeline::active_topology(yolo);
+    if options.workers > 0 {
+        topology.default_workers = options.workers;
+    }
+    let effective_workers = topology.default_workers.max(1);
 
     let tags = crate::media_pipeline::MediaTags::default();
     let mut writer = mp4::Mp4Writer::create_exclusive(staged_output, width, height, fps, &tags, &[])?;
     let _ = writer.set_picture_rate(rate.0, rate.1);
-    writer.set_video_config(encoder.avcc_record());
-    if let Some((primaries, transfer, matrix, full_range)) = video_track.color_description {
-        let _ = writer.set_color_info(primaries, transfer, matrix, full_range.unwrap_or(true));
+
+    enum BurnEncoder {
+        H264(Box<RealH264Encoder>),
+        Hevc(Box<HevcPrecisionIntraEncoder>, ChromaSubsampling, ColorMetadata),
+        ProRes(Box<prores::ProResEncoder>),
+        Png,
     }
+
+    let (
+        mut encoder,
+        codec_name,
+        effective_rc,
+        effective_bitrate,
+        effective_quality,
+        effective_gop,
+        mut exec_device,
+        mut exec_engine,
+    ) = match resolved_codec {
+        BurnVideoCodec::H264 => {
+            let (enc_cfg, rc_label, eff_br, eff_q, eff_gop) = burn_mp4_encoder_config_with_options(
+                width,
+                height,
+                fps,
+                options,
+                total_bytes,
+                total_frames,
+                base_primaries,
+                base_transfer,
+                base_matrix,
+                base_full_range,
+            );
+            let enc = RealH264Encoder::with_config(enc_cfg);
+            writer.set_video_config(enc.avcc_record());
+            writer.set_color_info(
+                base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
+                base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 }),
+                base_matrix,
+                base_full_range,
+            );
+            (
+                BurnEncoder::H264(Box::new(enc)),
+                "h264",
+                rc_label,
+                eff_br,
+                eff_q,
+                eff_gop,
+                "cpu:0".to_string(),
+                "owned-h264-cpu".to_string(),
+            )
+        }
+        BurnVideoCodec::Hevc => {
+            let target_chroma = match source_chroma {
+                ChromaSubsampling::Yuv422 if width % 2 == 0 => ChromaSubsampling::Yuv422,
+                ChromaSubsampling::Yuv444 => ChromaSubsampling::Yuv444,
+                _ => {
+                    if width % 2 == 0 && height % 2 == 0 {
+                        ChromaSubsampling::Yuv420
+                    } else {
+                        ChromaSubsampling::Yuv444
+                    }
+                }
+            };
+            let color_meta = ColorMetadata {
+                primaries: base_primaries.unwrap_or(if base_matrix == 9 {
+                    9
+                } else if base_matrix == 1 {
+                    1
+                } else {
+                    6
+                }),
+                transfer_characteristics: base_transfer.unwrap_or(if base_matrix == 1 {
+                    1
+                } else {
+                    6
+                }),
+                matrix_coefficients: base_matrix,
+                full_range: base_full_range,
+            };
+            let auto_bitrate = {
+                let secs = (total_frames as f64 / f64::from(fps.max(1))).max(0.1);
+                (((total_bytes as f64 * 8.0) / secs / 1000.0).round() as u32).max(1_000)
+            };
+            let target_bitrate = options.bitrate_kbps.unwrap_or(auto_bitrate);
+            let resolved_q = options.quality.unwrap_or(18);
+            let (rc_mode, rc_label, eff_br, eff_q) = match options.rate_control {
+                BurnRateControl::Lossless => (RateControlMode::Lossless, "lossless", None, None),
+                BurnRateControl::Crf => (
+                    RateControlMode::Crf { crf: resolved_q },
+                    "crf",
+                    options.bitrate_kbps,
+                    Some(resolved_q),
+                ),
+                BurnRateControl::Cqp => (
+                    RateControlMode::Cqp { qp: resolved_q },
+                    "cqp",
+                    None,
+                    Some(resolved_q),
+                ),
+                BurnRateControl::Vbr => (RateControlMode::Vbr, "vbr", Some(target_bitrate), None),
+                BurnRateControl::Cbr => (RateControlMode::Cbr, "cbr", Some(target_bitrate), None),
+                BurnRateControl::Auto => {
+                    if let Some(q) = options.quality {
+                        (
+                            RateControlMode::Crf { crf: q },
+                            "crf",
+                            options.bitrate_kbps,
+                            Some(q),
+                        )
+                    } else if let Some(kbps) = options.bitrate_kbps {
+                        (RateControlMode::Vbr, "vbr", Some(kbps), None)
+                    } else {
+                        (RateControlMode::Lossless, "lossless", None, None)
+                    }
+                }
+            };
+            let enc = HevcPrecisionIntraEncoder::with_rate_control(
+                width as usize,
+                height as usize,
+                rate,
+                output_depth,
+                target_chroma,
+                color_meta,
+                target_bitrate,
+                options.bitrate_kbps,
+                rc_mode,
+            )?;
+            if is_mov {
+                writer.set_brand(Mp4Brand::QuickTime);
+            }
+            writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+            writer.set_color_info(
+                color_meta.primaries,
+                color_meta.transfer_characteristics,
+                color_meta.matrix_coefficients,
+                color_meta.full_range,
+            );
+            (
+                BurnEncoder::Hevc(Box::new(enc), target_chroma, color_meta),
+                "hevc",
+                rc_label,
+                eff_br,
+                eff_q,
+                1u32,
+                "cpu:0".to_string(),
+                "owned-hevc-precision-cpu".to_string(),
+            )
+        }
+        BurnVideoCodec::ProRes | BurnVideoCodec::ProRes4444 | BurnVideoCodec::ProRes4444Xq => {
+            writer.set_brand(Mp4Brand::QuickTime);
+            let primaries = base_primaries.unwrap_or(if base_matrix == 1 { 1 } else { 6 });
+            let transfer = base_transfer.unwrap_or(if base_matrix == 1 { 1 } else { 6 });
+            writer.set_color_info(primaries, transfer, base_matrix, base_full_range);
+            let (profile, name) = match resolved_codec {
+                BurnVideoCodec::ProRes4444 => (prores::ProResProfile::ProRes4444, "prores_4444"),
+                BurnVideoCodec::ProRes4444Xq => {
+                    (prores::ProResProfile::ProRes4444Xq, "prores_4444_xq")
+                }
+                _ => (prores::ProResProfile::Hq, "prores"),
+            };
+            let enc = prores::ProResEncoder::new(width as usize, height as usize, profile)
+                .with_color(prores::ProResColorInfo {
+                    primaries: u8::try_from(primaries).unwrap_or(1),
+                    transfer: u8::try_from(transfer).unwrap_or(1),
+                    matrix: u8::try_from(base_matrix).unwrap_or(1),
+                    interlace_mode: 0,
+                })
+                .with_fps(rate);
+            writer.set_video_codec(enc.fourcc(), [0; 4], Vec::new());
+            (
+                BurnEncoder::ProRes(Box::new(enc)),
+                name,
+                "intra",
+                None,
+                None,
+                1u32,
+                "cpu:0".to_string(),
+                "owned-prores-cpu".to_string(),
+            )
+        }
+        BurnVideoCodec::Png => {
+            writer.set_brand(Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"png ", [0; 4], Vec::new());
+            writer.set_video_sample_depth(if output_depth > 8 { 48 } else { 24 });
+            if base_primaries.is_some() || base_transfer.is_some() {
+                writer.set_color_info(
+                    base_primaries.unwrap_or(2),
+                    base_transfer.unwrap_or(2),
+                    0,
+                    true,
+                );
+            }
+            (
+                BurnEncoder::Png,
+                "png",
+                "lossless",
+                None,
+                None,
+                1u32,
+                "cpu:0".to_string(),
+                "owned-png-cpu".to_string(),
+            )
+        }
+        BurnVideoCodec::Auto => unreachable!(),
+    };
 
     let mut report = InjectReport::default();
     copy_audio_tracks_to_mp4(&tracks, video_path, &mut writer, yolo, &mut report)?;
@@ -2141,9 +3453,9 @@ fn burn_mp4(
     let mut input_file = std::fs::File::open(video_path)
         .map_err(|error| format!("Cannot read video {}: {error}", video_path.display()))?;
     let mut next = 0usize;
-    let mut pending: BTreeMap<usize, Canvas> = BTreeMap::new();
-    let mut ready: std::collections::VecDeque<Canvas> = std::collections::VecDeque::new();
-    let gop = usize::try_from(fps.max(1)).unwrap_or(30);
+    let mut pending: BTreeMap<usize, DecodedBurnFrame> = BTreeMap::new();
+    let mut ready: std::collections::VecDeque<DecodedBurnFrame> = std::collections::VecDeque::new();
+    let gop_frames = usize::try_from(effective_gop).unwrap_or(1).max(1);
 
     for (display_idx, (pts_ticks, target)) in order.into_iter().enumerate() {
         let timestamp_ms = if pts_ticks <= 0 {
@@ -2152,111 +3464,384 @@ fn burn_mp4(
             let ms = (pts_ticks * 1000 + timescale / 2) / timescale;
             u64::try_from(ms).unwrap_or(u64::MAX)
         };
-        let mut canvas = if let Some(decoder) = &mut avc {
-            while next <= target {
-                let sample = mp4::read_sample(&mut input_file, video_track, next)?;
-                let decoded = decoder.decode_avcc_sample(&sample)?;
-                let rgb = if bt709 {
-                    color::yuv420p_bt709_to_rgb24(
+        let mut decoded_frame = match &mut decoder {
+            BurnDecoder::Avc(avc) => {
+                while next <= target {
+                    let sample = mp4::read_sample(&mut input_file, video_track, next)?;
+                    let decoded = avc.decode_avcc_sample(&sample)?;
+                    let vui = (
+                        avc.vui_primaries().map(u16::from),
+                        avc.vui_transfer().map(u16::from),
+                        avc.vui_matrix_coefficients().map(u16::from),
+                        avc.vui_full_range(),
+                    );
+                    let (_p, transfer, matrix, full_range) = resolve_burn_colour(
+                        decoded.width as u32,
+                        decoded.height as u32,
+                        vui,
+                        video_track.color_description,
+                    );
+                    let (r16, g16, b16) = color::yuv420p_matrix_to_rgb16(
                         &decoded.y,
                         &decoded.u,
                         &decoded.v,
                         decoded.width,
                         decoded.height,
-                    )?
-                } else {
-                    color::yuv420p_to_rgb24(
-                        &decoded.y,
-                        &decoded.u,
-                        &decoded.v,
-                        decoded.width,
-                        decoded.height,
-                    )?
+                        8,
+                        matrix,
+                        full_range,
+                        transfer,
+                    )?;
+                    let canvas = Canvas16::from_planar_rgb16(
+                        u32::try_from(decoded.width)
+                            .map_err(|_| "Picture width overflow".to_string())?,
+                        u32::try_from(decoded.height)
+                            .map_err(|_| "Picture height overflow".to_string())?,
+                        output_depth,
+                        &r16,
+                        &g16,
+                        &b16,
+                    )?;
+                    let _lease = reserve_budget(
+                        (canvas.rgb.len() * std::mem::size_of::<u16>()) as u64 * 2,
+                        "caption burn-in decode frame",
+                        yolo,
+                    )?;
+                    pending.insert(
+                        next,
+                        DecodedBurnFrame {
+                            canvas,
+                            native_yuv: None,
+                            alpha: None,
+                        },
+                    );
+                    next += 1;
+                }
+                pending
+                    .remove(&target)
+                    .ok_or("Missing AVC presentation picture")?
+            }
+            BurnDecoder::HevcStream(hevc_dec) => {
+                let convert_signal =
+                    |pic: crate::legacy_footage::hevc::SignalPicture| -> R<DecodedBurnFrame> {
+                        if pic.depth > 8
+                            && output_depth <= 8
+                            && options.output_depth.is_none()
+                        {
+                            return Err(format!(
+                                "Decoded HEVC picture carries {}-bit samples, which exceeds the 8-bit output depth",
+                                pic.depth
+                            ));
+                        }
+                        let (_p, transfer, matrix, full_range) = resolve_burn_colour(
+                            pic.width as u32,
+                            pic.height as u32,
+                            pic.color,
+                            video_track.color_description,
+                        );
+                        let (r16, g16, b16) = color::yuv420p_matrix_to_rgb16(
+                            &pic.y,
+                            &pic.u,
+                            &pic.v,
+                            pic.width,
+                            pic.height,
+                            pic.depth,
+                            matrix,
+                            full_range,
+                            transfer,
+                        )?;
+                        let canvas = Canvas16::from_planar_rgb16(
+                            u32::try_from(pic.width)
+                                .map_err(|_| "Picture width overflow".to_string())?,
+                            u32::try_from(pic.height)
+                                .map_err(|_| "Picture height overflow".to_string())?,
+                            output_depth,
+                            &r16,
+                            &g16,
+                            &b16,
+                        )?;
+                        Ok(DecodedBurnFrame {
+                            canvas,
+                            native_yuv: Some((
+                                pic.y,
+                                pic.u,
+                                pic.v,
+                                pic.depth,
+                                ChromaSubsampling::Yuv420,
+                                matrix,
+                                full_range,
+                            )),
+                            alpha: None,
+                        })
+                    };
+                while ready.is_empty() && next < total_frames {
+                    let sample = mp4::read_sample(&mut input_file, video_track, next)?;
+                    for pic in hevc_dec.push_signal(&sample)? {
+                        ready.push_back(convert_signal(pic)?);
+                    }
+                    next += 1;
+                }
+                if ready.is_empty() {
+                    for pic in hevc_dec.flush_signal() {
+                        ready.push_back(convert_signal(pic)?);
+                    }
+                }
+                ready
+                    .pop_front()
+                    .ok_or("Missing HEVC presentation picture")?
+            }
+            BurnDecoder::HevcPrecision(frames) => {
+                let frame = frames
+                    .get(target)
+                    .ok_or("Missing precision HEVC presentation picture")?;
+                let (sub_x, sub_y) = match frame.chroma {
+                    ChromaSubsampling::Yuv420 => (true, true),
+                    ChromaSubsampling::Yuv422 => (true, false),
+                    ChromaSubsampling::Yuv444 => (false, false),
                 };
-                let _lease =
-                    reserve_budget(rgb.len() as u64 * 2, "caption burn-in decode frame", yolo)?;
-                pending.insert(
-                    next,
-                    Canvas {
-                        width: u32::try_from(decoded.width)
-                            .map_err(|_| "Picture width overflow".to_string())?,
-                        height: u32::try_from(decoded.height)
-                            .map_err(|_| "Picture height overflow".to_string())?,
-                        rgb,
-                    },
+                let (r16, g16, b16) = color::yuv_planar_matrix_to_rgb16(
+                    &frame.y,
+                    &frame.cb,
+                    &frame.cr,
+                    frame.width,
+                    frame.height,
+                    sub_x,
+                    sub_y,
+                    false,
+                    frame.bit_depth,
+                    frame.color.matrix_coefficients,
+                    frame.color.full_range,
+                    Some(frame.color.transfer_characteristics),
+                )?;
+                let canvas = Canvas16::from_planar_rgb16(
+                    u32::try_from(frame.width)
+                        .map_err(|_| "Picture width overflow".to_string())?,
+                    u32::try_from(frame.height)
+                        .map_err(|_| "Picture height overflow".to_string())?,
+                    output_depth,
+                    &r16,
+                    &g16,
+                    &b16,
+                )?;
+                DecodedBurnFrame {
+                    canvas,
+                    native_yuv: Some((
+                        frame.y.clone(),
+                        frame.cb.clone(),
+                        frame.cr.clone(),
+                        frame.bit_depth,
+                        frame.chroma,
+                        frame.color.matrix_coefficients,
+                        frame.color.full_range,
+                    )),
+                    alpha: None,
+                }
+            }
+            BurnDecoder::ProRes => {
+                let sample = mp4::read_sample(&mut input_file, video_track, target)?;
+                let decoded = prores::decode_prores_frame(&sample)?;
+                let vui = (
+                    Some(u16::from(decoded.color.primaries)),
+                    Some(u16::from(decoded.color.transfer)),
+                    Some(u16::from(decoded.color.matrix)),
+                    Some(false),
                 );
-                next += 1;
-            }
-            pending
-                .remove(&target)
-                .ok_or("Missing AVC presentation picture")?
-        } else if let Some(decoder) = &mut hevc {
-            while ready.is_empty() && next < total_frames {
-                let sample = mp4::read_sample(&mut input_file, video_track, next)?;
-                for pic in decoder.push_signal(&sample)? {
-                    let shift = pic.depth.saturating_sub(8);
-                    let y8: Vec<u8> = pic.y.iter().map(|&v| (v >> shift).min(255) as u8).collect();
-                    let u8p: Vec<u8> = pic.u.iter().map(|&v| (v >> shift).min(255) as u8).collect();
-                    let v8p: Vec<u8> = pic.v.iter().map(|&v| (v >> shift).min(255) as u8).collect();
-                    let rgb = if bt709 {
-                        color::yuv420p_bt709_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
-                    } else {
-                        color::yuv420p_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
-                    };
-                    ready.push_back(Canvas {
-                        width: u32::try_from(pic.width)
-                            .map_err(|_| "Picture width overflow".to_string())?,
-                        height: u32::try_from(pic.height)
-                            .map_err(|_| "Picture height overflow".to_string())?,
-                        rgb,
-                    });
+                let (_p, transfer, matrix, full_range) = resolve_burn_colour(
+                    decoded.width as u32,
+                    decoded.height as u32,
+                    vui,
+                    video_track.color_description,
+                );
+                let is_444 = decoded.chroma_format == 3;
+                let (r16, g16, b16) = color::yuv_planar_matrix_to_rgb16(
+                    &decoded.y10,
+                    &decoded.cb10,
+                    &decoded.cr10,
+                    decoded.width,
+                    decoded.height,
+                    !is_444,
+                    false,
+                    false,
+                    10,
+                    matrix,
+                    full_range,
+                    transfer,
+                )?;
+                let canvas = Canvas16::from_planar_rgb16(
+                    u32::try_from(decoded.width)
+                        .map_err(|_| "Picture width overflow".to_string())?,
+                    u32::try_from(decoded.height)
+                        .map_err(|_| "Picture height overflow".to_string())?,
+                    output_depth,
+                    &r16,
+                    &g16,
+                    &b16,
+                )?;
+                DecodedBurnFrame {
+                    canvas,
+                    native_yuv: Some((
+                        decoded.y10,
+                        decoded.cb10,
+                        decoded.cr10,
+                        10,
+                        if is_444 {
+                            ChromaSubsampling::Yuv444
+                        } else {
+                            ChromaSubsampling::Yuv422
+                        },
+                        matrix,
+                        full_range,
+                    )),
+                    alpha: decoded.alpha16,
                 }
-                next += 1;
             }
-            if ready.is_empty() {
-                for pic in decoder.flush_signal() {
-                    let shift = pic.depth.saturating_sub(8);
-                    let y8: Vec<u8> = pic.y.iter().map(|&v| (v >> shift).min(255) as u8).collect();
-                    let u8p: Vec<u8> = pic.u.iter().map(|&v| (v >> shift).min(255) as u8).collect();
-                    let v8p: Vec<u8> = pic.v.iter().map(|&v| (v >> shift).min(255) as u8).collect();
-                    let rgb = if bt709 {
-                        color::yuv420p_bt709_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
-                    } else {
-                        color::yuv420p_to_rgb24(&y8, &u8p, &v8p, pic.width, pic.height)?
-                    };
-                    ready.push_back(Canvas {
-                        width: u32::try_from(pic.width)
-                            .map_err(|_| "Picture width overflow".to_string())?,
-                        height: u32::try_from(pic.height)
-                            .map_err(|_| "Picture height overflow".to_string())?,
-                        rgb,
-                    });
+            BurnDecoder::Still => {
+                let sample = mp4::read_sample(&mut input_file, video_track, target)?;
+                let frame = crate::color_scopes::decode_still_picture(video_path, &sample, true)?.0;
+                let mut canvas = Canvas16::from_video_frame(&frame)?;
+                canvas.depth = output_depth;
+                DecodedBurnFrame {
+                    canvas,
+                    native_yuv: None,
+                    alpha: frame.alpha,
                 }
             }
-            ready.pop_front().ok_or("Missing HEVC presentation picture")?
-        } else {
-            let sample = mp4::read_sample(&mut input_file, video_track, target)?;
-            let frame = crate::color_scopes::decode_still_picture(video_path, &sample, false)?.0;
-            Canvas::from_video_frame(&frame)?
         };
 
-        let _lease = reserve_budget(canvas.rgb.len() as u64 * 4, "caption burn-in frame", yolo)?;
+        let _lease = reserve_budget(
+            (decoded_frame.canvas.rgb.len() * std::mem::size_of::<u16>()) as u64 * 4,
+            "caption burn-in frame",
+            yolo,
+        )?;
         let visible = track.visible_at(timestamp_ms);
-        let _ = render_cues(&mut canvas, style, &visible)?;
-        let (y, u, v) = if bt709 {
-            color::rgb24_to_yuv420p_bt709(&canvas.rgb, canvas.width as usize, canvas.height as usize)?
-        } else {
-            color::rgb24_to_yuv420p(&canvas.rgb, canvas.width as usize, canvas.height as usize)?
-        };
-        let is_key = display_idx == 0 || display_idx % gop == 0;
-        let pts_us = timestamp_ms.saturating_mul(1_000);
-        let (encoded, _) = encoder.try_encode_yuv420p(&topology, &y, &u, &v, pts_us, is_key)?;
-        writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+        let _ = render_cues_16(&mut decoded_frame.canvas, style, &visible)?;
+
+        match &mut encoder {
+            BurnEncoder::H264(enc) => {
+                let (y, u, v) = rgb16_to_yuv420p_8bit(
+                    &decoded_frame.canvas.rgb,
+                    decoded_frame.canvas.width as usize,
+                    decoded_frame.canvas.height as usize,
+                    base_matrix,
+                    base_full_range,
+                    effective_workers,
+                )?;
+                let is_key = display_idx == 0 || display_idx % gop_frames == 0;
+                let pts_us = timestamp_ms.saturating_mul(1_000);
+                let (encoded, exec_receipt) =
+                    enc.try_encode_yuv420p(&topology, &y, &u, &v, pts_us, is_key)?;
+                exec_device = exec_receipt.device_id;
+                exec_engine = exec_receipt.engine;
+                writer.write_video_sample(&encoded.avcc_sample, encoded.keyframe)?;
+            }
+            BurnEncoder::Hevc(enc, target_chroma, color_meta) => {
+                let exact_orig = decoded_frame.native_yuv.as_ref().and_then(
+                    |(oy, ocb, ocr, odepth, ochroma, omatrix, ofull)| {
+                        if *odepth == output_depth
+                            && *ochroma == *target_chroma
+                            && *omatrix == color_meta.matrix_coefficients
+                            && *ofull == color_meta.full_range
+                        {
+                            Some((oy.as_slice(), ocb.as_slice(), ocr.as_slice()))
+                        } else {
+                            None
+                        }
+                    },
+                );
+                let (y_u16, cb_u16, cr_u16) = rgb16_to_yuv_planar_u16(
+                    &decoded_frame.canvas.rgb,
+                    &decoded_frame.canvas.touched,
+                    exact_orig,
+                    decoded_frame.canvas.width as usize,
+                    decoded_frame.canvas.height as usize,
+                    output_depth,
+                    *target_chroma,
+                    color_meta.matrix_coefficients,
+                    color_meta.full_range,
+                    effective_workers,
+                )?;
+                let yuv_pic = YuvPicture::new(
+                    decoded_frame.canvas.width,
+                    decoded_frame.canvas.height,
+                    output_depth,
+                    *target_chroma,
+                    *color_meta,
+                    y_u16,
+                    cb_u16,
+                    cr_u16,
+                    None,
+                )
+                .map_err(|error| error.to_string())?;
+                let (sample, _qp) = enc.encode_idr_hvcc_rc(&yuv_pic)?;
+                writer.write_video_sample(&sample, true)?;
+            }
+            BurnEncoder::ProRes(enc) => {
+                if enc.profile.is_444() {
+                    let (y10, cb10, cr10) = rgb16_to_yuv_planar_u16(
+                        &decoded_frame.canvas.rgb,
+                        &decoded_frame.canvas.touched,
+                        None,
+                        decoded_frame.canvas.width as usize,
+                        decoded_frame.canvas.height as usize,
+                        10,
+                        ChromaSubsampling::Yuv444,
+                        base_matrix,
+                        base_full_range,
+                        effective_workers,
+                    )?;
+                    let y12: Vec<u16> = y10.iter().map(|&v| v << 2).collect();
+                    let cb12: Vec<u16> = cb10.iter().map(|&v| v << 2).collect();
+                    let cr12: Vec<u16> = cr10.iter().map(|&v| v << 2).collect();
+                    let sample = match decoded_frame.alpha.as_deref() {
+                        Some(alpha16) => {
+                            enc.encode_yuv444p12_alpha(&y12, &cb12, &cr12, Some(alpha16), 2)?
+                        }
+                        None => enc.encode_yuv444p12_alpha(&y12, &cb12, &cr12, None, 0)?,
+                    };
+                    writer.write_video_sample(&sample, true)?;
+                } else {
+                    let (y10, cb10, cr10) = rgb16_to_yuv_planar_u16(
+                        &decoded_frame.canvas.rgb,
+                        &decoded_frame.canvas.touched,
+                        None,
+                        decoded_frame.canvas.width as usize,
+                        decoded_frame.canvas.height as usize,
+                        10,
+                        ChromaSubsampling::Yuv422,
+                        base_matrix,
+                        base_full_range,
+                        effective_workers,
+                    )?;
+                    let sample = enc.encode_yuv422p10(&y10, &cb10, &cr10)?;
+                    writer.write_video_sample(&sample, true)?;
+                }
+            }
+            BurnEncoder::Png => {
+                let frame = decoded_frame.canvas.to_video_frame(
+                    decoded_frame.alpha,
+                    base_primaries,
+                    base_transfer,
+                    Some(base_matrix),
+                );
+                let png = crate::color_scopes::media::encode_png(&frame)?;
+                writer.write_video_sample(&png, true)?;
+            }
+        }
         report.video_samples += 1;
     }
 
     writer.finish()?;
     report.picture_rate = Some(rate);
+    report.codec = Some(codec_name);
+    report.source_bit_depth = Some(source_depth);
+    report.bit_depth = Some(output_depth);
+    report.rate_control = Some(effective_rc);
+    report.bitrate_kbps = effective_bitrate;
+    report.quality = effective_quality;
+    report.gop = Some(effective_gop);
+    report.workers = Some(effective_workers);
+    report.execution_device = Some(exec_device);
+    report.execution_engine = Some(exec_engine);
     Ok(report)
 }
 
@@ -4353,6 +5938,16 @@ struct InjectReport {
     audio_skipped: usize,
     subtitle_samples: usize,
     picture_rate: Option<(u32, u32)>,
+    codec: Option<&'static str>,
+    source_bit_depth: Option<u8>,
+    bit_depth: Option<u8>,
+    rate_control: Option<&'static str>,
+    bitrate_kbps: Option<u32>,
+    quality: Option<u8>,
+    gop: Option<u32>,
+    workers: Option<usize>,
+    execution_device: Option<String>,
+    execution_engine: Option<String>,
 }
 
 /// Copy supported audio tracks (`mp4a`, `ac-3`) sample for sample into `writer`.
@@ -4590,15 +6185,17 @@ fn staged_inject_mp4(
     Ok((report, written))
 }
 
-/// Stage and atomically publish a burned H.264 MP4 (optionally embedding the
-/// MP4 `sbtl`/`tx3g` timed-text subtitle track in the same container).
+/// Stage and atomically publish a burned MP4/MOV video (optionally embedding
+/// the MP4 `sbtl`/`tx3g` timed-text subtitle track in the same container).
+#[allow(clippy::too_many_arguments)]
 fn staged_burn_mp4(
     track: &LoadedTrack,
     video_path: &Path,
     output: &Path,
+    container_ext: &str,
     style: &Style,
     embed_subtitle: bool,
-    bitrate_kbps: Option<u32>,
+    options: &BurnVideoOptions,
     overwrite: bool,
     yolo: bool,
 ) -> R<(InjectReport, u64)> {
@@ -4606,14 +6203,15 @@ fn staged_burn_mp4(
         return Err("The video and the output are the same file".into());
     }
     refuse_existing(output, "output", overwrite)?;
-    let staged = unique_staged_path(output, "burn-mp4")?;
+    let staged = unique_staged_path(output, "burn-video")?;
     let report = match burn_mp4(
         track,
         video_path,
         &staged,
+        container_ext,
         style,
         embed_subtitle,
-        bitrate_kbps,
+        options,
         yolo,
     ) {
         Ok(report) => report,
@@ -4622,7 +6220,7 @@ fn staged_burn_mp4(
             return Err(error);
         }
     };
-    let written = publish_staged_file(&staged, output, "burned caption mp4", overwrite)?;
+    let written = publish_staged_file(&staged, output, "burned caption video", overwrite)?;
     Ok((report, written))
 }
 
@@ -4632,9 +6230,10 @@ fn staged_burn_mov(
     video_path: &Path,
     output: &Path,
     style: &Style,
+    output_depth: Option<u8>,
     overwrite: bool,
     yolo: bool,
-) -> R<(usize, u64)> {
+) -> R<(usize, u8, u8, u64)> {
     if same_path(video_path, output) {
         return Err("The video and the output are the same file".into());
     }
@@ -4652,12 +6251,21 @@ fn staged_burn_mov(
         "caption movie",
         yolo,
     )?;
-    let render = burn_movie(video_path, output, &mut staged_file, style, track, yolo, &|| false);
+    let render = burn_movie(
+        video_path,
+        output,
+        &mut staged_file,
+        style,
+        track,
+        output_depth,
+        yolo,
+        &|| false,
+    );
     drop(staged_file);
     match render {
-        Ok(frames) => {
+        Ok((frames, src_depth, out_depth)) => {
             let written = publish_staged_file(&staged, output, "caption movie", overwrite)?;
-            Ok((frames, written))
+            Ok((frames, src_depth, out_depth, written))
         }
         Err(error) => {
             let _ = std::fs::remove_file(&staged);
@@ -4868,9 +6476,7 @@ fn burn_action(input: &Value) -> R<Value> {
     let explicit_embedded_output = path_field(input, "embedded_output")?;
     let sidecar_dir = path_field(input, "sidecar_dir")?;
     let sidecar_formats = sidecar_formats_field(input, "sidecars")?;
-    let bitrate_kbps = uint_field(input, "bitrate_kbps")?
-        .map(|value| clamp_u64_to_u32(value, "bitrate_kbps"))
-        .transpose()?;
+    let video_options = resolve_burn_video_options(input)?;
     let video = path_field(input, "video")?;
 
     let extension = output
@@ -4902,15 +6508,25 @@ fn burn_action(input: &Value) -> R<Value> {
         let video_path = video.as_ref().ok_or_else(|| {
             "The burn action writes a movie; the video names the recording to burn into".to_string()
         })?;
-        let mut receipt = if extension == "mp4" {
-            let embed_in_primary = embed_subtitle;
+        let use_direct_container = extension == "mp4"
+            || matches!(
+                video_options.codec,
+                BurnVideoCodec::Hevc
+                    | BurnVideoCodec::ProRes
+                    | BurnVideoCodec::ProRes4444
+                    | BurnVideoCodec::ProRes4444Xq
+                    | BurnVideoCodec::H264
+            );
+        let mut receipt = if use_direct_container {
+            let embed_in_primary = embed_subtitle && extension == "mp4";
             let (report, written) = staged_burn_mp4(
                 &track,
                 video_path,
                 &output,
+                &extension,
                 &style,
                 embed_in_primary,
-                bitrate_kbps,
+                &video_options,
                 overwrite,
                 yolo,
             )?;
@@ -4921,9 +6537,19 @@ fn burn_action(input: &Value) -> R<Value> {
                 "source_kind": track.kind.word(),
                 "video": video_path.display().to_string(),
                 "output": output.display().to_string(),
-                "output_format": "mp4",
+                "output_format": extension,
+                "codec": report.codec,
+                "source_bit_depth": report.source_bit_depth,
+                "bit_depth": report.bit_depth,
+                "rate_control": report.rate_control,
+                "bitrate_kbps": report.bitrate_kbps,
+                "quality": report.quality,
+                "gop": report.gop,
+                "workers": report.workers,
+                "execution_device": report.execution_device,
+                "execution_engine": report.execution_engine,
                 "burned": true,
-                "embedded_subtitle": embed_in_primary,
+                "embedded_subtitle": embed_in_primary || separate_embedded_output.is_some(),
                 "frames": report.video_samples,
                 "video_samples": report.video_samples,
                 "audio_tracks": report.audio_tracks,
@@ -4941,8 +6567,15 @@ fn burn_action(input: &Value) -> R<Value> {
                 "budget": if budget_unbounded(yolo) { "unbounded" } else { "charged" },
             })
         } else {
-            let (frames, written) =
-                staged_burn_mov(&track, video_path, &output, &style, overwrite, yolo)?;
+            let (frames, src_depth, out_depth, written) = staged_burn_mov(
+                &track,
+                video_path,
+                &output,
+                &style,
+                video_options.output_depth,
+                overwrite,
+                yolo,
+            )?;
             json!({
                 "operation": "caption_burn_in",
                 "action": "burn",
@@ -4951,6 +6584,11 @@ fn burn_action(input: &Value) -> R<Value> {
                 "video": video_path.display().to_string(),
                 "output": output.display().to_string(),
                 "output_format": "mov",
+                "codec": "png",
+                "source_bit_depth": src_depth,
+                "bit_depth": out_depth,
+                "rate_control": "lossless",
+                "gop": 1,
                 "burned": true,
                 "embedded_subtitle": separate_embedded_output.is_some(),
                 "frames": frames,
@@ -5069,9 +6707,7 @@ fn inject_action(input: &Value) -> R<Value> {
     let burned_output = path_field(input, "burned_output")?;
     let sidecar_dir = path_field(input, "sidecar_dir")?;
     let sidecar_formats = sidecar_formats_field(input, "sidecars")?;
-    let bitrate_kbps = uint_field(input, "bitrate_kbps")?
-        .map(|value| clamp_u64_to_u32(value, "bitrate_kbps"))
-        .transpose()?;
+    let video_options = resolve_burn_video_options(input)?;
     let video = path_field(input, "video")?;
 
     let sidecar_paths =
@@ -5098,9 +6734,10 @@ fn inject_action(input: &Value) -> R<Value> {
                 &track,
                 video_path,
                 &output,
+                "mp4",
                 &style,
                 true,
-                bitrate_kbps,
+                &video_options,
                 overwrite,
                 yolo,
             )?
@@ -5115,6 +6752,16 @@ fn inject_action(input: &Value) -> R<Value> {
             "video": video.as_ref().map(|path| path.display().to_string()),
             "output": output.display().to_string(),
             "output_format": "mp4",
+            "codec": report.codec,
+            "source_bit_depth": report.source_bit_depth,
+            "bit_depth": report.bit_depth,
+            "rate_control": report.rate_control,
+            "bitrate_kbps": report.bitrate_kbps,
+            "quality": report.quality,
+            "gop": report.gop,
+            "workers": report.workers,
+            "execution_device": report.execution_device,
+            "execution_engine": report.execution_engine,
             "burned": burn_into_primary || burned_output.is_some(),
             "embedded_subtitle": true,
             "cue_count": track.cues.len(),
@@ -5140,30 +6787,54 @@ fn inject_action(input: &Value) -> R<Value> {
                 .and_then(|v| v.to_str())
                 .map(|v| v.to_ascii_lowercase())
                 .unwrap_or_default();
-            if b_ext == "mp4" {
+            if b_ext == "mp4"
+                || (matches!(b_ext.as_str(), "mov" | "qt")
+                    && matches!(
+                        video_options.codec,
+                        BurnVideoCodec::Hevc
+                            | BurnVideoCodec::ProRes
+                            | BurnVideoCodec::ProRes4444
+                            | BurnVideoCodec::ProRes4444Xq
+                            | BurnVideoCodec::H264
+                    ))
+            {
                 let (b_report, b_written) = staged_burn_mp4(
                     &track,
                     video_path,
                     b_out,
+                    &b_ext,
                     &style,
                     false,
-                    bitrate_kbps,
+                    &video_options,
                     overwrite,
                     yolo,
                 )?;
                 receipt["burned_output"] = json!({
                     "output": b_out.display().to_string(),
-                    "output_format": "mp4",
+                    "output_format": b_ext,
+                    "codec": b_report.codec,
+                    "bit_depth": b_report.bit_depth,
+                    "gop": b_report.gop,
                     "frames": b_report.video_samples,
                     "bytes": b_written,
                     "sha256": sha256_file(b_out)?,
                 });
             } else if matches!(b_ext.as_str(), "mov" | "qt") {
-                let (frames, b_written) =
-                    staged_burn_mov(&track, video_path, b_out, &style, overwrite, yolo)?;
+                let (frames, _src_depth, out_depth, b_written) = staged_burn_mov(
+                    &track,
+                    video_path,
+                    b_out,
+                    &style,
+                    video_options.output_depth,
+                    overwrite,
+                    yolo,
+                )?;
                 receipt["burned_output"] = json!({
                     "output": b_out.display().to_string(),
                     "output_format": "mov",
+                    "codec": "png",
+                    "bit_depth": out_depth,
+                    "gop": 1,
                     "frames": frames,
                     "bytes": b_written,
                     "sha256": sha256_file(b_out)?,
@@ -6323,9 +7994,9 @@ mod tests {
     }
 
     /// Encode an ASCII caption string into ATSC A/53 Field-1 CEA-608 pop-on
-    /// `cc_data()` 3-byte triplets (RCL -> text pairs -> EOC).
+    /// `cc_data()` 3-byte triplets (RCL -> ENM -> text pairs -> EOC).
     fn cea608_pop_on_triplets(text: &str) -> Vec<[u8; 3]> {
-        let mut triplets = vec![[0xFC, 0x14, 0x20]];
+        let mut triplets = vec![[0xFC, 0x14, 0x20], [0xFC, 0x14, 0x2E]];
         let bytes = text.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -6571,12 +8242,15 @@ mod tests {
         }
 
         // 5. Lossless mid-cue CEA-608 state across automatic geometric compaction
-        //    and cold-process reload: send RCL + "HO" (no EOC yet), feed padding
+        //    and cold-process reload: send RCL + ENM + "HO" (no EOC yet), feed padding
         //    triplets until geometric compaction rewrites the checkpoint and
         //    truncates the journal, drop the in-memory session to simulate a
         //    fresh process, hydrate purely from the checkpoint, then send "LD" + EOC.
         let writes_before_mid_cue = hydrated.lock().unwrap().test_checkpoint_writes;
-        ingest_active_live_sei_triplets(&[[0xFC, 0x14, 0x20], [0xFC, 0x48, 0x4F]], 25_000);
+        ingest_active_live_sei_triplets(
+            &[[0xFC, 0x14, 0x20], [0xFC, 0x14, 0x2E], [0xFC, 0x48, 0x4F]],
+            25_000,
+        );
         for pad_i in 0u64..200 {
             ingest_active_live_sei_triplets(
                 &[[0xFC, 0x80, 0x80], [0xFC, 0x80, 0x80]],
@@ -6659,5 +8333,359 @@ mod tests {
         assert_eq!(status["live"]["visible"][0]["text"], json!("OK"));
         assert_eq!(status["live"]["frames_processed"], json!(5));
         assert_eq!(status["live"]["frames_burned"], json!(2));
+    }
+
+    #[test]
+    fn persisted_cea608_cold_reload_preserves_non_displayed_buffer_with_and_without_enm() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data = ScopedDataDir::new("cea608-enm-cold-reload");
+
+        operation_with_runtime(
+            &json!({
+                "action": "live_start",
+                "cea_channel": "cc1",
+                "burn_in": true,
+            }),
+            LiveRuntimeMode::PersistentServer,
+        )
+        .expect("live_start succeeds");
+
+        // Populate both screens with 6-character cues so non-displayed memory
+        // initially holds "CUE008" when "CUE009" is visible.
+        ingest_active_live_sei_triplets(&cea608_pop_on_triplets("CUE008"), 1_000);
+        ingest_active_live_sei_triplets(&cea608_pop_on_triplets("CUE009"), 2_000);
+
+        // Case A: Standard RCL + ENM + "HO" -> force checkpoint -> cold reload -> "LD" + EOC => "HOLD".
+        ingest_active_live_sei_triplets(
+            &[[0xFC, 0x14, 0x20], [0xFC, 0x14, 0x2E], [0xFC, 0x48, 0x4F]],
+            3_000,
+        );
+        {
+            let store = lock_live_session_store().unwrap();
+            let s = active_live_session().unwrap();
+            let mut g = s.lock().unwrap();
+            let next_seq = g.checkpoint_seq.saturating_add(1);
+            let snap = g.build_checkpoint_snapshot(next_seq);
+            let (_, bytes) = write_checkpoint_snapshot_locked(&store, &snap, false).unwrap();
+            g.checkpoint_seq = next_seq;
+            g.checkpoint_bytes = bytes;
+            g.journal_offset = 0;
+        }
+        set_active_live_session(None);
+        let reloaded_a = hydrate_live_session_from_disk().unwrap().unwrap();
+        ingest_active_live_sei_triplets(&[[0xFC, 0x4C, 0x44], [0xFC, 0x14, 0x2F]], 3_500);
+        let vis_a = reloaded_a.lock().unwrap().visible_at(3_600);
+        assert!(
+            vis_a.iter().any(|c| c.text == "HOLD"),
+            "RCL+ENM mid-cue reload must yield exact HOLD without leftover bytes: {vis_a:?}"
+        );
+
+        // Case B: Omitting ENM preserves existing non-displayed memory ("CUE009")
+        // across checkpoint and cold reload per ANSI/CTA-608-E: "XY" + reload + "ZW" -> "XYZW09".
+        ingest_active_live_sei_triplets(&[[0xFC, 0x14, 0x20], [0xFC, 0x58, 0x59]], 4_000);
+        {
+            let store = lock_live_session_store().unwrap();
+            let s = active_live_session().unwrap();
+            let mut g = s.lock().unwrap();
+            let next_seq = g.checkpoint_seq.saturating_add(1);
+            let snap = g.build_checkpoint_snapshot(next_seq);
+            let (_, bytes) = write_checkpoint_snapshot_locked(&store, &snap, false).unwrap();
+            g.checkpoint_seq = next_seq;
+            g.checkpoint_bytes = bytes;
+            g.journal_offset = 0;
+        }
+        set_active_live_session(None);
+        let reloaded_b = hydrate_live_session_from_disk().unwrap().unwrap();
+        ingest_active_live_sei_triplets(&[[0xFC, 0x5A, 0x57], [0xFC, 0x14, 0x2F]], 4_500);
+        let vis_b = reloaded_b.lock().unwrap().visible_at(4_600);
+        assert!(
+            vis_b.iter().any(|c| c.text == "XYZW09"),
+            "omitting ENM must preserve non-displayed memory cells across cold reload: {vis_b:?}"
+        );
+
+        let _ = operation_with_runtime(
+            &json!({ "action": "live_stop", "timestamp_ms": 5_000 }),
+            LiveRuntimeMode::PersistentServer,
+        );
+    }
+
+    #[test]
+    fn burn_mp4_encoder_config_honors_runtime_gop_rate_control_and_quality() {
+        use crate::media_pipeline::h264::RateControlMode;
+
+        for requested_gop in [1u32, 3, 12, 60, 240] {
+            let opts = BurnVideoOptions {
+                gop: Some(requested_gop),
+                rate_control: BurnRateControl::Crf,
+                quality: Some(24),
+                bitrate_kbps: Some(1_500),
+                ..BurnVideoOptions::default()
+            };
+            let (cfg, rc_label, eff_br, eff_q, eff_gop) = burn_mp4_encoder_config_with_options(
+                320,
+                180,
+                25,
+                &opts,
+                50_000,
+                25,
+                Some(1),
+                Some(1),
+                1,
+                false,
+            );
+            assert_eq!(eff_gop, requested_gop);
+            assert_eq!(cfg.keyframe_interval, requested_gop);
+            assert_eq!(cfg.all_intra, requested_gop == 1);
+            assert_eq!(rc_label, "crf");
+            assert_eq!(cfg.rate_control, RateControlMode::Crf { crf: 24 });
+            assert_eq!(cfg.max_bitrate_kbps, Some(1_500));
+            assert_eq!(eff_br, Some(1_500));
+            assert_eq!(eff_q, Some(24));
+        }
+
+        let default_opts = BurnVideoOptions::default();
+        let (cfg_default, _, _, _, gop_default) = burn_mp4_encoder_config_with_options(
+            320,
+            180,
+            24,
+            &default_opts,
+            50_000,
+            24,
+            None,
+            None,
+            6,
+            false,
+        );
+        assert_eq!(gop_default, 24);
+        assert_eq!(cfg_default.keyframe_interval, 24);
+    }
+
+    #[test]
+    fn burn_mp4_honors_runtime_gop_keyframe_cadence_on_real_video() {
+        use crate::media_pipeline::{
+            h264::{H264EncoderConfig, RealH264Encoder},
+            mp4, MediaTags,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "caption-burn-in-gop-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_mp4 = dir.join("source.mp4");
+        let srt = dir.join("captions.srt");
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:02,000\nGOP TEST\n\n").unwrap();
+
+        let (w, h, fps) = (64usize, 64usize, 24u32);
+        let topo = crate::media_pipeline::active_topology(false);
+        let mut enc = RealH264Encoder::with_config(H264EncoderConfig::new(w, h, fps, 400));
+        let mut writer =
+            mp4::Mp4Writer::create_exclusive(&src_mp4, w as u32, h as u32, fps, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(enc.avcc_record());
+        let y = vec![32u8; w * h];
+        let u = vec![128u8; (w / 2) * (h / 2)];
+        let v = vec![128u8; (w / 2) * (h / 2)];
+        for idx in 0..7usize {
+            let (coded, _) = enc
+                .try_encode_yuv420p(&topo, &y, &u, &v, (idx as u64) * 41_666, idx == 0)
+                .unwrap();
+            writer
+                .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                .unwrap();
+        }
+        writer.finish().unwrap();
+
+        let out_gop3 = dir.join("burned_gop3.mp4");
+        let resp3 = operation_with_runtime(
+            &json!({
+                "action": "burn",
+                "source": srt.display().to_string(),
+                "video": src_mp4.display().to_string(),
+                "output": out_gop3.display().to_string(),
+                "gop": 3,
+                "rate_control": "cqp",
+                "quality": 22,
+            }),
+            LiveRuntimeMode::InProcess,
+        )
+        .expect("burn with gop=3 succeeds");
+        assert_eq!(resp3["gop"], json!(3));
+        assert_eq!(resp3["codec"], json!("h264"));
+        assert_eq!(resp3["rate_control"], json!("cqp"));
+        assert_eq!(resp3["quality"], json!(22));
+        let tracks3 = mp4::read_tracks(&out_gop3).unwrap();
+        let v3 = tracks3.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(v3.sizes.len(), 7);
+        assert_eq!(
+            v3.sync_samples,
+            vec![1, 4, 7],
+            "gop=3 must place keyframes on frames 1, 4, 7"
+        );
+
+        let out_gop1 = dir.join("burned_gop1.mp4");
+        let resp1 = operation_with_runtime(
+            &json!({
+                "action": "burn",
+                "source": srt.display().to_string(),
+                "video": src_mp4.display().to_string(),
+                "output": out_gop1.display().to_string(),
+                "gop": 1,
+            }),
+            LiveRuntimeMode::InProcess,
+        )
+        .expect("burn with gop=1 succeeds");
+        assert_eq!(resp1["gop"], json!(1));
+        let tracks1 = mp4::read_tracks(&out_gop1).unwrap();
+        let v1 = tracks1.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(
+            v1.sync_samples,
+            vec![1, 2, 3, 4, 5, 6, 7],
+            "gop=1 must make every frame a keyframe"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn burn_mp4_preserves_10bit_hevc_precision_end_to_end() {
+        use crate::legacy_footage::hevc::{decode_hvcc_precision, HevcPrecisionIntraEncoder};
+        use crate::media_pipeline::{h264::RateControlMode, mp4, MediaTags};
+        use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+
+        let dir = std::env::temp_dir().join(format!(
+            "caption-burn-in-hevc10-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let src_mp4 = dir.join("source_hevc10.mp4");
+        let srt = dir.join("captions.srt");
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:02,000\nHI\n\n").unwrap();
+
+        // Build a real 10-bit Main 10 HEVC MP4 where the top half carries four
+        // adjacent 10-bit luma values (512, 513, 514, 515) that all collapse to
+        // a single 8-bit value (128) if truncated to 8-bit.
+        let (w, h, fps) = (64usize, 64usize, 24u32);
+        let mut y = vec![64u16; w * h];
+        for row in 0..16 {
+            for col in 0..w {
+                y[row * w + col] = 512 + (col as u16 % 4);
+            }
+        }
+        let cb = vec![512u16; (w / 2) * (h / 2)];
+        let cr = vec![512u16; (w / 2) * (h / 2)];
+        let pic = YuvPicture::new(
+            w as u32,
+            h as u32,
+            10,
+            ChromaSubsampling::Yuv420,
+            ColorMetadata::bt709(),
+            y.clone(),
+            cb,
+            cr,
+            None,
+        )
+        .unwrap();
+
+        let mut hevc_enc = HevcPrecisionIntraEncoder::with_rate_control(
+            w,
+            h,
+            (fps, 1),
+            10,
+            ChromaSubsampling::Yuv420,
+            ColorMetadata::bt709(),
+            4_000,
+            None,
+            RateControlMode::Lossless,
+        )
+        .unwrap();
+        let (sample0, _) = hevc_enc.encode_idr_hvcc_rc(&pic).unwrap();
+        let (sample1, _) = hevc_enc.encode_idr_hvcc_rc(&pic).unwrap();
+
+        let mut writer =
+            mp4::Mp4Writer::create_exclusive(&src_mp4, w as u32, h as u32, fps, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_codec(*b"hvc1", *b"hvcC", hevc_enc.hvcc());
+        writer.set_color_info(1, 1, 1, false);
+        writer.write_video_sample(&sample0, true).unwrap();
+        writer.write_video_sample(&sample1, true).unwrap();
+        writer.finish().unwrap();
+
+        let out_mp4 = dir.join("burned_hevc10.mp4");
+        let resp = operation_with_runtime(
+            &json!({
+                "action": "burn",
+                "source": srt.display().to_string(),
+                "video": src_mp4.display().to_string(),
+                "output": out_mp4.display().to_string(),
+                "font_size": 7,
+                "position": "bottom",
+                "fill_color": "#FFFFFF",
+            }),
+            LiveRuntimeMode::InProcess,
+        )
+        .expect("10-bit HEVC MP4 caption burn succeeds");
+
+        assert_eq!(resp["codec"], json!("hevc"));
+        assert_eq!(resp["source_bit_depth"], json!(10));
+        assert_eq!(resp["bit_depth"], json!(10));
+
+        // Verify output MP4 carries a genuine 10-bit hvc1/hvcC track.
+        let out_tracks = mp4::read_tracks(&out_mp4).unwrap();
+        let out_video = out_tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(out_video.codec, "hvc1");
+        let hvcc_cfg = crate::hevc_av1::parse_hvcc(&out_video.avcc_record).unwrap();
+        assert_eq!(hvcc_cfg.bit_depth_luma, 10);
+        assert_eq!(hvcc_cfg.bit_depth_chroma, 10);
+
+        let mut file = std::fs::File::open(&out_mp4).unwrap();
+        let out_sample0 = mp4::read_sample(&mut file, out_video, 0).unwrap();
+        let (_, _, decoded) =
+            decode_hvcc_precision(&out_video.avcc_record, &[out_sample0]).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].bit_depth, 10);
+
+        // Top untouched band must preserve all 4 distinct 10-bit luma steps bit-exactly.
+        for col in 0..w {
+            assert_eq!(
+                decoded[0].y[4 * w + col],
+                512 + (col as u16 % 4),
+                "10-bit HEVC luma sample at col {col} must survive without 8-bit truncation"
+            );
+        }
+        // Bottom caption band must show bright burned-in glyph pixels (> 800 in 10-bit).
+        let bright_caption_pixels = decoded[0].y[(h - 12) * w..]
+            .iter()
+            .filter(|&&v| v > 800)
+            .count();
+        assert!(
+            bright_caption_pixels > 10,
+            "bottom caption region must contain burned-in 10-bit white glyph pixels (got {bright_caption_pixels})"
+        );
+
+        // Confirm explicit codec=h264 on 10-bit source refuses silent downconversion
+        // unless output_depth=8 is explicitly requested.
+        let out_refused = dir.join("refused_h264.mp4");
+        let err = operation_with_runtime(
+            &json!({
+                "action": "burn",
+                "source": srt.display().to_string(),
+                "video": src_mp4.display().to_string(),
+                "output": out_refused.display().to_string(),
+                "codec": "h264",
+            }),
+            LiveRuntimeMode::InProcess,
+        )
+        .expect_err("explicit h264 on 10-bit source must refuse silent narrowing");
+        assert!(
+            err.contains("8-bit") && err.contains("hevc"),
+            "refusal should explain precision options: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

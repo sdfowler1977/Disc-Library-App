@@ -6713,6 +6713,28 @@ fn format_caption_burn_in_lines(response: &OperationValue) -> Vec<String> {
             .collect();
         push_wrapped(&mut lines, format!("Sidecars: {}", names.join(", ")));
     }
+    let mut enc_parts = Vec::new();
+    if let Some(codec) = response["codec"].as_str().filter(|s| !s.is_empty()) {
+        enc_parts.push(format!("Codec: {codec}"));
+    }
+    if let Some(depth) = response["bit_depth"].as_u64() {
+        enc_parts.push(format!("Depth: {depth}-bit"));
+    }
+    if let Some(rc) = response["rate_control"].as_str().filter(|s| !s.is_empty()) {
+        enc_parts.push(format!("Rate control: {rc}"));
+    }
+    if let Some(q) = response["quality"].as_u64() {
+        enc_parts.push(format!("Quality: {q}"));
+    }
+    if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+        enc_parts.push(format!("Bitrate: {kbps} kbps"));
+    }
+    if let Some(gop) = response["gop"].as_u64() {
+        enc_parts.push(format!("GOP: {gop} frames"));
+    }
+    if !enc_parts.is_empty() {
+        push_wrapped(&mut lines, enc_parts.join("  ·  "));
+    }
     if action == "report" {
         if let (Some(first), Some(last)) = (
             response["first_cue_ms"].as_u64(),
@@ -14531,6 +14553,9 @@ impl App {
                         ("clip_color_match", "alpha") => "Alpha".into(),
                         ("clip_color_match", "output_depth") => "Output depth (bits)".into(),
                         ("clip_color_match", "consistency") => "Consistency".into(),
+                        ("caption_burn_in", "output_depth") => "Output depth (bits)".into(),
+                        ("caption_burn_in", "codec") => "Video codec".into(),
+                        ("caption_burn_in", "rate_control") => "Rate control".into(),
                         ("library_export", "target") => "Library layout".into(),
                         ("library_export", "kinds") => "Media types (blank includes all)".into(),
                         ("library_export", "collision") => "Existing files".into(),
@@ -26573,6 +26598,146 @@ mod operation_tests {
         assert_eq!(vresp["quality"], 28);
         assert_eq!(vresp["bitrate_kbps"], 180);
         assert_eq!(vresp["gop"], 2);
+    }
+
+    #[test]
+    fn caption_burn_in_gui_panel_exposes_gop_and_precision_controls_and_burns_real_mp4() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("caption-burn-in-gui-gop");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:caption_burn_in").unwrap();
+        app.action("op:action:burn").unwrap();
+        app.draw(&mut canvas);
+
+        let burn_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|s| s.split(':').next().unwrap_or(""))
+            .collect();
+        for key in [
+            "output_depth",
+            "codec",
+            "bitrate_kbps",
+            "rate_control",
+            "quality",
+            "gop",
+            "workers",
+        ] {
+            assert!(
+                burn_keys.contains(&key),
+                "caption_burn_in burn action must expose {key}: {burn_keys:?}"
+            );
+        }
+
+        app.action("op:action:report").unwrap();
+        let report_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|s| s.split(':').next().unwrap_or(""))
+            .collect();
+        for key in ["codec", "rate_control", "quality", "gop"] {
+            assert!(
+                !report_keys.contains(&key),
+                "caption_burn_in report action must hide encoder control {key}: {report_keys:?}"
+            );
+        }
+
+        app.action("op:action:burn").unwrap();
+        let srt = data.path.join("gui-captions.srt");
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:02,000\nGUI GOP\n\n").unwrap();
+        let src_mp4 = data.path.join("gui-caption-src.mp4");
+        {
+            let topo = crate::media_pipeline::active_topology(false);
+            let cfg = crate::media_pipeline::h264::H264EncoderConfig::new(160, 128, 25, 800);
+            let mut enc = crate::media_pipeline::h264::RealH264Encoder::with_config(cfg);
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &src_mp4,
+                160,
+                128,
+                25,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_picture_rate(1000, 40).unwrap();
+            writer.set_video_config(enc.avcc_record());
+            let y = vec![48u8; 160 * 128];
+            let u = vec![128u8; 80 * 64];
+            let v = vec![128u8; 80 * 64];
+            for idx in 0..4u64 {
+                let (sample, _) = enc.encode_yuv420p(&topo, &y, &u, &v, idx * 40_000, idx == 0);
+                writer
+                    .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let gui_out = data.path.join("gui-caption-burned.mp4");
+        app.operation.source.clear();
+        app.action("op:field:source").unwrap();
+        app.input(srt.to_str().unwrap());
+        app.action("op:field:video").unwrap();
+        app.input(src_mp4.to_str().unwrap());
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(gui_out.to_str().unwrap());
+        app.action("op:choice:output_depth:source").unwrap();
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:choice:rate_control:cqp").unwrap();
+        app.action("op:field:quality").unwrap();
+        app.input("24");
+        app.action("op:field:gop").unwrap();
+        app.input("2");
+        if let Ok(snap_dir) = std::env::var("DISC_CAPTION_BURN_IN_GUI_SNAPSHOT_DIR") {
+            let _ = std::fs::create_dir_all(&snap_dir);
+            let dir = std::path::PathBuf::from(&snap_dir);
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            canvas.save_snapshot(
+                dir.join("caption-burn-in-encoder-controls.png").to_str().unwrap(),
+                "Caption burn-in encoder controls",
+            );
+            app.action("op:fields:0").unwrap();
+            app.draw(&mut canvas);
+        }
+        execute(&mut app, &mut canvas);
+        if let Ok(snap_dir) = std::env::var("DISC_CAPTION_BURN_IN_GUI_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(&snap_dir);
+            app.draw(&mut canvas);
+            canvas.save_snapshot(
+                dir.join("caption-burn-in-burn-result.png").to_str().unwrap(),
+                "Caption burn-in result",
+            );
+        }
+
+        assert!(gui_out.is_file(), "GUI caption burn must write MP4 output");
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI caption burn records structured response");
+        assert_eq!(resp["codec"], "h264");
+        assert_eq!(resp["bit_depth"], 8);
+        assert_eq!(resp["rate_control"], "cqp");
+        assert_eq!(resp["quality"], 24);
+        assert_eq!(resp["gop"], 2);
+        let tracks = crate::media_pipeline::mp4::read_tracks(&gui_out).unwrap();
+        let v = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(v.sync_samples, vec![1, 3]);
+
+        let lines = format_caption_burn_in_lines(resp);
+        assert!(
+            lines.iter().any(|l| l.contains("Codec: h264")
+                && l.contains("Depth: 8-bit")
+                && l.contains("Rate control: cqp")
+                && l.contains("Quality: 24")
+                && l.contains("GOP: 2 frames")),
+            "GUI details must render encoder parameters: {lines:?}"
+        );
     }
 
     #[test]

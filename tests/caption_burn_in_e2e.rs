@@ -100,8 +100,10 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SCRATCH_SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let path = base
             .join("caption-burn-in-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -1156,6 +1158,13 @@ fn the_operations_widget_carries_the_operation() {
         "embed_subtitle",
         "burn_in",
         "cea_channel",
+        "output_depth",
+        "codec",
+        "bitrate_kbps",
+        "rate_control",
+        "quality",
+        "gop",
+        "workers",
         "font_size",
         "position",
         "anchor",
@@ -2290,4 +2299,89 @@ fn live_persisted_sei_stream_compacts_incrementally_and_survives_concurrent_rpc_
     assert!(!dir.join("live_caption_session.json").exists());
     assert!(!dir.join("live_caption_session.journal").exists());
     assert!(!dir.join("live_caption_session.meta").exists());
+}
+
+#[test]
+fn burn_cli_and_rpc_honor_runtime_gop_rate_control_and_quality_with_scoped_refusal() {
+    let dir = scratch("runtime-gop-cli-rpc");
+    let source = write_sidecar(dir.path());
+    let video = write_recording(dir.path());
+
+    // 1. CLI ordinary burn with runtime-configured gop=10, rate_control=cqp, quality=24.
+    let out_cli = dir.join("burned_gop10.mp4");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": out_cli.to_str().unwrap(),
+            "gop": 10,
+            "rate_control": "cqp",
+            "quality": 24,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(receipt["output_format"], json!("mp4"));
+    assert_eq!(receipt["codec"], json!("h264"));
+    assert_eq!(receipt["bit_depth"], json!(8));
+    assert_eq!(receipt["gop"], json!(10));
+    assert_eq!(receipt["rate_control"], json!("cqp"));
+    assert_eq!(receipt["quality"], json!(24));
+    assert_eq!(receipt["workers"], json!(2));
+
+    let tracks = mp4::read_tracks(&out_cli).unwrap();
+    let v = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(v.sizes.len(), VIDEO_FRAMES);
+    assert_eq!(
+        v.sync_samples,
+        vec![1, 11, 21, 31, 41],
+        "CLI gop=10 must produce exact 10-frame keyframe cadence across 50 frames"
+    );
+
+    // 2. Scoped failure: out-of-range quality refuses locally without disturbing subsequent runs.
+    let out_bad = dir.join("bad_quality.mp4");
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "burn",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": out_bad.to_str().unwrap(),
+            "quality": 99,
+        }),
+    );
+    assert!(
+        err.contains("quality") && err.contains("51"),
+        "out-of-range quality must produce a clear scoped error: {err}"
+    );
+    assert!(!out_bad.exists(), "refused burn must leave no output file");
+
+    // 3. RPC ordinary burn with gop=5 succeeds cleanly right after scoped failure.
+    let server = Serve::start_in(dir.path());
+    let out_rpc = dir.join("rpc_gop5.mp4");
+    let rpc_resp = server.structured(
+        "caption_burn_in",
+        json!({
+            "action": "burn",
+            "source": source.to_str().unwrap(),
+            "video": video.to_str().unwrap(),
+            "output": out_rpc.to_str().unwrap(),
+            "gop": 5,
+            "rate_control": "crf",
+            "quality": 22,
+            "bitrate_kbps": 900,
+        }),
+    );
+    assert_eq!(rpc_resp["gop"], json!(5));
+    assert_eq!(rpc_resp["rate_control"], json!("crf"));
+    assert_eq!(rpc_resp["quality"], json!(22));
+    assert_eq!(rpc_resp["bitrate_kbps"], json!(900));
+    let tracks_rpc = mp4::read_tracks(&out_rpc).unwrap();
+    let v_rpc = tracks_rpc.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(
+        v_rpc.sync_samples,
+        vec![1, 6, 11, 16, 21, 26, 31, 36, 41, 46],
+        "RPC gop=5 must produce exact 5-frame keyframe cadence"
+    );
 }

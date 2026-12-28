@@ -8560,7 +8560,27 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
                 props.insert("duration_ms".into(), json!({"type": "integer", "minimum": 1}));
                 props.insert("service".into(), json!({"type": "integer", "minimum": 1, "maximum": 63}));
-                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert(
+                    "output_depth".into(),
+                    json!({
+                        "oneOf": [
+                            {"type": "string", "enum": ["source", "8", "10", "12", "16"]},
+                            {"type": "integer", "enum": [8, 10, 12, 16]}
+                        ]
+                    }),
+                );
+                props.insert(
+                    "codec".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::VIDEO_CODECS}),
+                );
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "rate_control".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::RATE_CONTROLS}),
+                );
+                props.insert("quality".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
+                props.insert("gop".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
                 for unsigned_key in [
                     "width",
                     "height",
