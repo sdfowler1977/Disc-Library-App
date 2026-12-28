@@ -1979,6 +1979,15 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "dlna" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The media server action must be text")?,
+            };
+            crate::dlna::validate_request(action, fields)?;
+        }
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
@@ -2966,6 +2975,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
                 if !allowed.contains(&key.as_str()) {
                     return Err(format!("Unknown loudness_normalizer field {key:?}"));
+                }
+            }
+        }
+        "audio_reverb" => {
+            let allowed = crate::audio_reverb::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown audio_reverb action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audio_reverb field {key:?}"));
                 }
             }
         }
@@ -7106,6 +7126,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "render_queue"
             | "dvd_remote"
             | "network_delivery"
+            | "dlna"
             | "memory_budget"
             | "legacy_intake"
             | "radio_podcast"
@@ -7623,6 +7644,9 @@ fn operation_defaults_inner(
     if name == "loudness_normalizer" {
         crate::loudness_normalizer::validate_defaults(&values)?;
     }
+    if name == "audio_reverb" {
+        crate::audio_reverb::validate_defaults(&values)?;
+    }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
@@ -7818,6 +7842,9 @@ fn operation_defaults_inner(
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
+    if name == "radiance_hdr_export" {
+        crate::radiance_hdr::validate_defaults(&values)?;
+    }
     if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
         | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
         | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
@@ -7895,6 +7922,11 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::radiance_hdr::validate_defaults(&map)?;
     }
     if let Some(field) = key.strip_prefix("spherical_video.") {
         crate::spherical_video::validate_default_field(field, value.to_json())?;
@@ -8291,6 +8323,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if matches!(
         name,
         "network_delivery"
+            | "dlna"
             | "memory_budget"
             | "library_catalog"
             | "per_app_audio"
@@ -8606,6 +8639,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "audio_ducking"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "audio_reverb"
                 | "spectral_audio_editor"
                 | "cd_rip"
                 | "audials_autotag"
@@ -8631,6 +8665,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "audio_ducking" => crate::audio_ducking::SAVED_DEFAULT_FIELDS,
                 "motion_tracking_masks" => crate::motion_tracking_masks::SAVED_DEFAULT_FIELDS,
                 "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
+                "audio_reverb" => crate::audio_reverb::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -8655,6 +8690,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "loudness_normalizer" {
                 crate::loudness_normalizer::validate_defaults(&saved_map)?;
+            }
+            if name == "audio_reverb" {
+                crate::audio_reverb::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -8744,6 +8782,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "dpx_sequence_export" => Some("dpx_sequence_export."),
+        "radiance_hdr_export" => Some("radiance_hdr_export."),
         "png_sequence" => Some("png_sequence."),
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
@@ -9624,6 +9664,8 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
+        "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
@@ -9681,6 +9723,10 @@ fn run_operation_inner(
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
+        }
+        "audio_reverb" => {
+            sync_memory_budget_settings()?;
+            crate::audio_reverb::operation(&x)
         }
         "desktop_audio_loopback" => {
             use crate::desktop_audio_loopback as desktop;
@@ -9886,6 +9932,15 @@ fn run_operation_inner(
                 }
             }
             crate::live_chapter_markers::operation(&x, live)
+        }
+        "dlna" => {
+            let action = x
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let fields = x.as_object().cloned().unwrap_or_default();
+            crate::dlna::validate_request(action, &fields)?;
+            crate::dlna::operation(&x)
         }
         _ => Err("Unknown operation".into()),
     };
