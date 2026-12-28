@@ -229,7 +229,7 @@ fn read_keyframes(
 ) -> Result<Vec<projection::ViewKeyframe>, String> {
     let entries = match container.get("view_keyframes") {
         None | Some(Value::Null) => return Ok(Vec::new()),
-        Some(Value::Array(entries)) => entries.clone(),
+        Some(Value::Array(entries)) => entries,
         Some(other) => {
             return Err(format!(
                 "spherical_video: view_keyframes is not a list ({other})"
@@ -238,10 +238,27 @@ fn read_keyframes(
     };
     let mut keyframes = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
-        if !entry.is_object() {
-            return Err(format!(
-                "spherical_video: view keyframe {index} is not an object"
-            ));
+        let fields = entry
+            .as_object()
+            .ok_or_else(|| format!("spherical_video: view keyframe {index} is not an object"))?;
+        for name in fields.keys() {
+            if !matches!(
+                name.as_str(),
+                "millis"
+                    | "yaw"
+                    | "pitch"
+                    | "roll"
+                    | "fov"
+                    | "easing"
+                    | "bezier_x1"
+                    | "bezier_y1"
+                    | "bezier_x2"
+                    | "bezier_y2"
+            ) {
+                return Err(format!(
+                    "spherical_video: unknown field {name} in view keyframe {index}"
+                ));
+            }
         }
         let millis = number(entry, "millis", 0.0)?;
         if millis < 0.0 {
@@ -321,9 +338,15 @@ fn read_settings(container: &Value) -> Result<Settings, String> {
         return Err("spherical_video: duration_seconds must not be negative".into());
     }
     let width = unsigned(container, "width", 0)?;
-    check_size("width", width)?;
     let height = unsigned(container, "height", 0)?;
-    check_size("height", height)?;
+    if text(container, "action").trim() == "still" {
+        if width > i32::MAX as u64 || height > i32::MAX as u64 {
+            return Err("The dimensions exceed the PNG format range".into());
+        }
+    } else {
+        check_size("width", width)?;
+        check_size("height", height)?;
+    }
     let fps = number(container, "fps", 0.0)?;
     if fps < 0.0 {
         return Err("spherical_video: fps must not be negative".into());

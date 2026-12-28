@@ -748,53 +748,44 @@ fn png_chunk(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The PNG picture a grid of colours written as 0xRRGGBB words.
-pub fn encode_png(width: usize, height: usize, pixels: &[u32]) -> Vec<u8> {
-    let image = RgbaImage {
-        width,
-        height,
-        pixels: pixels
-            .iter()
-            .map(|pixel| [(pixel >> 16) as u8, (pixel >> 8) as u8, *pixel as u8, 255])
-            .collect(),
-    };
-    png_bytes(&image)
-}
-
-/// The bytes of a PNG picture.
-fn png_bytes(image: &RgbaImage) -> Vec<u8> {
-    let mut header = Vec::with_capacity(13);
-    header.extend_from_slice(&(image.width as u32).to_be_bytes());
-    header.extend_from_slice(&(image.height as u32).to_be_bytes());
-    header.push(8);
-    header.push(6);
-    header.extend_from_slice(&[0, 0, 0]);
-    let mut raw = Vec::with_capacity(image.width * image.height * 4 + image.height);
-    for row in 0..image.height {
-        raw.push(0);
-        for column in 0..image.width {
-            raw.extend_from_slice(&image.pixels[row * image.width + column]);
+/// Stream an RGB scanline sequence as one zlib stream across IDAT chunks.
+/// Each stored block holds at most the 16-bit DEFLATE length. No second
+/// full-frame allocation or single-chunk length limit is needed.
+pub fn write_png(
+    out: &mut impl std::io::Write,
+    width: usize,
+    height: usize,
+    pixels: &[u8],
+) -> std::io::Result<()> {
+    let mut header = [0u8; 13];
+    header[..4].copy_from_slice(&(width as u32).to_be_bytes());
+    header[4..8].copy_from_slice(&(height as u32).to_be_bytes());
+    header[8..10].copy_from_slice(&[8, 2]);
+    out.write_all(b"\x89PNG\r\n\x1a\n")?;
+    out.write_all(&png_chunk(*b"IHDR", &header))?;
+    let (mut a, mut b) = (1u32, 0u32);
+    let mut data = Vec::with_capacity(u16::MAX as usize + 11);
+    data.extend_from_slice(&[0x78, 0x01]);
+    let mut raw = pixels
+        .chunks_exact(3 * width)
+        .flat_map(|row| std::iter::once(0u8).chain(row.iter().copied()));
+    let mut remaining = pixels.len() + height;
+    while remaining > 0 {
+        let len = remaining.min(u16::MAX as usize) as u16;
+        remaining -= usize::from(len);
+        data.push(u8::from(remaining == 0));
+        data.extend_from_slice(&len.to_le_bytes());
+        data.extend_from_slice(&(!len).to_le_bytes());
+        for byte in raw.by_ref().take(len as usize) {
+            a = (a + u32::from(byte)) % 65_521;
+            b = (b + a) % 65_521;
+            data.push(byte);
         }
+        if remaining == 0 {
+            data.extend_from_slice(&((b << 16) | a).to_be_bytes());
+        }
+        out.write_all(&png_chunk(*b"IDAT", &data))?;
+        data.clear();
     }
-    let mut compressed = vec![0x78, 0x01];
-    let mut position = 0usize;
-    while position < raw.len() {
-        let block = (raw.len() - position).min(65_535);
-        let final_block = position + block >= raw.len();
-        compressed.push(if final_block { 1 } else { 0 });
-        compressed.extend_from_slice(&(block as u16).to_le_bytes());
-        compressed.extend_from_slice(&(!(block as u16)).to_le_bytes());
-        compressed.extend_from_slice(&raw[position..position + block]);
-        position += block;
-    }
-    if raw.is_empty() {
-        compressed.extend_from_slice(&[1, 0, 0xFF, 0xFF]);
-    }
-    compressed.extend_from_slice(&adler32(&raw).to_be_bytes());
-    let mut out = Vec::with_capacity(8 + 12 + header.len() + 12 + compressed.len() + 12);
-    out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
-    out.extend_from_slice(&png_chunk(*b"IHDR", &header));
-    out.extend_from_slice(&png_chunk(*b"IDAT", &compressed));
-    out.extend_from_slice(&png_chunk(*b"IEND", &[]));
-    out
+    out.write_all(&png_chunk(*b"IEND", &[]))
 }

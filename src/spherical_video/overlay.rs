@@ -7,16 +7,14 @@ use crate::motion_graphics::{
 };
 
 use super::image_io::{self, RgbaImage};
-use super::projection::{direction, View};
+use super::projection::View;
 
 /// A graphic placed at a point of the sphere: a title or a picture.
 pub struct Overlay {
     /// The raster the graphic carries.
     pub image: RgbaImage,
-    /// Where the graphic sits, about the vertical.
-    pub yaw: f64,
-    /// Where the graphic sits, above the horizon.
-    pub pitch: f64,
+    // Tangent plane basis, shared by all rays and both eyes.
+    basis: ([f64; 3], [f64; 3], [f64; 3]),
     /// How wide the graphic stands, as a share of a right angle.
     pub scale: f64,
     /// How opaque the graphic is.
@@ -112,16 +110,6 @@ pub fn render_title(
     })
 }
 
-/// The vector product of two directions.
-fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
-    [
-        a[1] * b[2] - a[2] * b[1],
-        a[2] * b[0] - a[0] * b[2],
-        a[0] * b[1] - a[1] * b[0],
-    ]
-}
-
-/// The product of two directions taken along.
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
@@ -173,8 +161,13 @@ pub fn build(
     };
     Ok(Some(Overlay {
         image: raster,
-        yaw,
-        pitch,
+        basis: View {
+            yaw,
+            pitch,
+            roll: 0.0,
+            fov: 90.0,
+        }
+        .basis(),
         scale,
         opacity: opacity.clamp(0.0, 1.0),
     }))
@@ -216,13 +209,7 @@ fn sample(image: &RgbaImage, u: f64, v: f64) -> [u8; 4] {
 
 impl Overlay {
     pub fn blend(&self, ray: [f64; 3], pixel: &mut [u8]) {
-        let (forward, right, up) = View {
-            yaw: self.yaw,
-            pitch: self.pitch,
-            roll: 0.0,
-            fov: 90.0,
-        }
-        .basis();
+        let (forward, right, up) = self.basis;
         let depth = dot(ray, forward);
         if depth <= 0.0 {
             return;
@@ -249,6 +236,7 @@ pub fn composite(
     frame: &mut [u8],
     frame_width: usize,
     frame_height: usize,
+    first_row: usize,
     view: View,
     overlay: &Overlay,
 ) {
@@ -258,23 +246,7 @@ pub fn composite(
         return;
     }
     let (forward, right, up) = view.basis();
-    let anchor = direction(overlay.yaw, overlay.pitch);
-    let anchor_right_raw = cross([0.0, 1.0, 0.0], anchor);
-    let norm = (anchor_right_raw[0] * anchor_right_raw[0]
-        + anchor_right_raw[1] * anchor_right_raw[1]
-        + anchor_right_raw[2] * anchor_right_raw[2])
-        .sqrt();
-    let anchor_right = if norm < 1e-9 {
-        let (sin_yaw, cos_yaw) = overlay.yaw.to_radians().sin_cos();
-        [cos_yaw, 0.0, -sin_yaw]
-    } else {
-        [
-            anchor_right_raw[0] / norm,
-            anchor_right_raw[1] / norm,
-            anchor_right_raw[2] / norm,
-        ]
-    };
-    let anchor_up = cross(anchor, anchor_right);
+    let (anchor, anchor_right, anchor_up) = overlay.basis;
     let tangent = scale * (22.5f64).to_radians().tan();
     if !tangent.is_finite() || tangent <= 0.0 {
         return;
@@ -318,36 +290,18 @@ pub fn composite(
         max_y = frame_height as f64;
     }
     let x_start = min_x.floor().max(0.0) as usize;
-    let y_start = min_y.floor().max(0.0) as usize;
+    let y_start = (min_y.floor().max(0.0) as usize).max(first_row);
     let x_end = (max_x.ceil().min(frame_width as f64 - 1.0)) as usize;
-    let y_end = (max_y.ceil().min(frame_height as f64 - 1.0)) as usize;
+    let last_row = first_row + frame.len() / (3 * frame_width) - 1;
+    let y_end = (max_y.ceil().min(frame_height as f64 - 1.0) as usize).min(last_row);
     if x_end < x_start || y_end < y_start {
         return;
     }
     for py in y_start..=y_end {
         for px in x_start..=x_end {
             let ray = view.ray(px, py, frame_width, frame_height);
-            let depth = dot(ray, anchor);
-            if depth <= 1e-9 {
-                continue;
-            }
-            let across = dot(ray, anchor_right) / depth;
-            let heightward = dot(ray, anchor_up) / depth;
-            let u = (across + tangent) / (2.0 * tangent);
-            let v = (tangent_height - heightward) / (2.0 * tangent_height);
-            if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
-                continue;
-            }
-            let source = sample(&overlay.image, u, v);
-            let alpha = f64::from(source[3]) / 255.0 * opacity;
-            let start = (py * frame_width + px) * 3;
-            for channel in 0..3 {
-                let under = f64::from(frame[start + channel]);
-                frame[start + channel] = (f64::from(source[channel]) * alpha
-                    + under * (1.0 - alpha))
-                    .round()
-                    .clamp(0.0, 255.0) as u8;
-            }
+            let start = ((py - first_row) * frame_width + px) * 3;
+            overlay.blend(ray, &mut frame[start..start + 3]);
         }
     }
 }

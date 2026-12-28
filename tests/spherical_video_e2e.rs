@@ -606,6 +606,10 @@ fn the_error_paths_refuse_a_bad_request() {
     }));
     assert!(error.contains("width"), "{error}");
 
+    let error = run_err(json!({"action":"reframe","source":source,
+        "view_keyframes":[{"millis":0,"yaaw":30}]}));
+    assert!(error.contains("yaaw"), "{error}");
+
     // A start before the first picture.
     let error = run_err(json!({
         "action": "preview", "source": source, "start_seconds": -1.0
@@ -885,6 +889,15 @@ fn interoperability_includes_real_item_offsets_stereo_and_projection_bounds() {
     let inspected = run(json!({"source":out,"action":"inspect"}));
     assert_eq!(inspected["metadata"]["swapped_eyes"], true);
     assert_eq!(inspected["metadata"]["projection"], "half_equirectangular");
+
+    // A packet embedded in unrelated media data cannot override the track.
+    let decoy = work.file("decoy.mp4");
+    let mut plain = fs::read(&source).unwrap();
+    plain.extend_from_slice(&((8 + len) as u32).to_be_bytes());
+    plain.extend_from_slice(b"free");
+    plain.extend_from_slice(&bytes[offset..]);
+    fs::write(&decoy, plain).unwrap();
+    assert!(run(json!({"source":decoy,"action":"inspect"}))["metadata"].is_null());
 }
 
 #[test]
@@ -959,6 +972,15 @@ fn default_workers_keep_source_size_and_rate_conversion_preserves_duration() {
     assert_eq!(scaled["render_threads"], 1);
     assert_eq!(scaled["batch_frames"], 1);
     assert_eq!(scaled["bitrate_kbps"], receipt["bitrate_kbps"]);
+    let serial = work.file("serial.mp4");
+    run(json!({"source":source,"output":serial,"workers":1}));
+    assert_eq!(
+        footage::read(&serial).unwrap().frames,
+        footage::read(&out).unwrap().frames
+    );
+    let reduced = work.file("reduced.mp4");
+    let reduced = run(json!({"source":source,"output":reduced,"width":64}));
+    assert!(reduced["bitrate_kbps"].as_u64().unwrap() < receipt["bitrate_kbps"].as_u64().unwrap());
     let trimmed = work.file("trim.mp4");
     let part = run(
         json!({"source":source,"output":trimmed,"start_seconds":0.04,
@@ -973,6 +995,14 @@ fn default_workers_keep_source_size_and_rate_conversion_preserves_duration() {
     assert_eq!(frame["width"], 8200);
     let decoded = spherical_video::image_io::decode_png(&fs::read(wide).unwrap()).unwrap();
     assert_eq!((decoded.width, decoded.height), (8200, 16));
+    // A PNG has neither a macroblock size nor a chroma-subsampling grid.
+    let odd = work.file("odd.png");
+    work.cli(
+        "spherical_video",
+        json!({"action":"still","source":source,"output":odd,"width":65,"height":13}),
+    );
+    let decoded = spherical_video::image_io::decode_png(&fs::read(odd).unwrap()).unwrap();
+    assert_eq!((decoded.width, decoded.height), (65, 13));
     let original = fs::read(&source).unwrap();
     assert!(run_err(json!({"source":source,"output":source})).contains("overwrite"));
     assert_eq!(fs::read(&source).unwrap(), original);

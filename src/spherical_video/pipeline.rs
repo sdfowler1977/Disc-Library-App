@@ -140,6 +140,7 @@ fn batch_budget(
     h: &PrecisionHeader,
     output: u64,
     wanted: usize,
+    stabilize: bool,
     source_len: u64,
 ) -> Result<(BudgetLease, usize), String> {
     let input = (h.width as u64)
@@ -148,7 +149,8 @@ fn batch_budget(
     let fixed = input
         .saturating_mul(64)
         .saturating_add(output.saturating_mul(48))
-        .saturating_add(2 * 128 * 64 * 8) // current and previous horizon grids
+        .saturating_add(256 * 1024) // PNG blocks and codec scratch
+        .saturating_add(if stabilize { 128 * 64 * 8 } else { 0 })
         .saturating_add(if h.supports_streaming {
             0
         } else {
@@ -158,7 +160,16 @@ fn batch_budget(
                 .saturating_add(source_len.saturating_mul(2))
                 .saturating_add(h.estimated_audio_bytes.saturating_mul(2))
         });
-    let per = input.saturating_add(output).saturating_mul(3);
+    // The luma grid, reference rays and candidate scores are temporary
+    // for each parallel measurement.
+    let per = input
+        .saturating_add(output)
+        .saturating_mul(3)
+        .saturating_add(if stabilize {
+            128 * 64 * 48 + 32 * 1024
+        } else {
+            0
+        });
     let mut n = wanted;
     loop {
         let bytes = fixed
@@ -256,10 +267,17 @@ impl Render<'_> {
                     {
                         self.sample(&frame.rgb, eye, su, sv, pixel);
                     }
-                    if let Some(layer) = self.graphic {
-                        layer.blend(ray, pixel);
+                    if !self.flat {
+                        if let Some(layer) = self.graphic {
+                            layer.blend(ray, pixel);
+                        }
                     }
                 }
+            }
+        }
+        if self.flat {
+            if let Some(layer) = self.graphic {
+                overlay::composite(rows, self.width, self.height, first, frame.view, layer);
             }
         }
     }
@@ -519,8 +537,14 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
         check_size("height", height as u64)?;
     }
     let pixels = width.checked_mul(height).ok_or("Output size overflow")?;
-    let fps = rate(settings.fps, probe.fps)?;
-    let bitrate = if settings.bitrate_kbps == 0 {
+    let fps = if still {
+        probe.fps
+    } else {
+        rate(settings.fps, probe.fps)?
+    };
+    let bitrate = if still {
+        0
+    } else if settings.bitrate_kbps == 0 {
         // Proportional target shared with the slate renderer, 1/4 bit per pixel per frame.
         u32::try_from((pixels as u128 * u128::from(fps.0) / (4000 * u128::from(fps.1))).max(1))
             .map_err(|_| "Automatic bitrate exceeds the encoder range")?
@@ -543,6 +567,7 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
         &probe,
         pixels as u64,
         wanted,
+        matches!(shape, Shape::Stabilize),
         fs::metadata(source).map_err(|e| e.to_string())?.len(),
     )?;
     drop(probe);
@@ -690,33 +715,6 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
             if rgb.len() != reader.header().width * reader.header().height * 3 {
                 return Err("Decoded frame size changed".into());
             }
-            let correction = if matches!(shape, Shape::Stabilize) {
-                let eye = input[0];
-                let mut cropped = Vec::new();
-                let data =
-                    if eye.width == scene.source_width && eye.height == reader.header().height {
-                        &rgb
-                    } else {
-                        cropped
-                            .try_reserve_exact(eye.width * eye.height * 3)
-                            .map_err(|e| e.to_string())?;
-                        for row in eye.y..eye.y + eye.height {
-                            let p = (row * scene.source_width + eye.x) * 3;
-                            cropped.extend_from_slice(&rgb[p..p + eye.width * 3]);
-                        }
-                        &cropped
-                    };
-                level.next(
-                    data,
-                    eye.width,
-                    mapping.wraps(),
-                    settings.horizon_strength,
-                    settings.horizon_smoothing,
-                    settings.horizon_max_roll,
-                )
-            } else {
-                0.0
-            };
             let view = match &keys {
                 Some((angles, field)) => {
                     projection::view_at(angles, field, time).ok_or("Invalid view keyframe track")?
@@ -729,8 +727,28 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
             frames.push(Frame {
                 rgb,
                 view,
-                correction,
+                correction: 0.0,
             });
+        }
+        if matches!(shape, Shape::Stabilize) {
+            let eye = scene.input[0];
+            let corrections = level.roll_track(
+                frames.len(),
+                horizon::grid_cells(eye.width, eye.height),
+                settings.horizon_strength,
+                settings.horizon_smoothing,
+                settings.horizon_max_roll,
+                |i, ray| {
+                    let mut rgb = [0; 3];
+                    if let Some((u, v)) = mapping.point(ray, false, eye.width, eye.height) {
+                        scene.sample(&frames[i].rgb, eye, u, v, &mut rgb);
+                    }
+                    rgb
+                },
+            );
+            for (frame, correction) in frames.iter_mut().zip(corrections) {
+                frame.correction = correction;
+            }
         }
         let (pictures, threads) = scene.batch(&frames, workers)?;
         measured = measured.max(threads);
@@ -739,11 +757,7 @@ pub(super) fn render(options: &Options, shape: Shape) -> Result<Value, String> {
             if let Some(movie) = movie.as_mut() {
                 movie.push(first + j, &picture)?;
             } else if let Some(file) = png.as_mut() {
-                let mut words = zeroed(pixels)?;
-                for (word, p) in words.iter_mut().zip(picture.chunks_exact(3)) {
-                    *word = u32::from_be_bytes([0, p[0], p[1], p[2]]);
-                }
-                file.write_all(&image_io::encode_png(width, height, &words))
+                image_io::write_png(file, width, height, &picture)
                     .and_then(|_| file.flush())
                     .map_err(|e| e.to_string())?;
             }

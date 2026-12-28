@@ -6248,16 +6248,20 @@ fn operation_result_lines(
     if let Some(resp) = response {
         if kind == "spherical_video" {
             let layout = if resp["effective"].is_object() { &resp["effective"] } else { resp };
+            let projection = match resp["action"].as_str() {
+                Some("preview" | "still" | "reframe") => "Rectilinear view".to_owned(),
+                _ => format!("{}    {}", layout["projection"].as_str().unwrap_or_default().replace('_', " "),
+                    layout["stereo"].as_str().unwrap_or_default().replace('_', " ")),
+            };
             let mut lines = vec![
                 format!("{} × {} pixels    {} frames    {}/{} fps",resp["width"],resp["height"],resp["frames"],resp["fps_num"],resp["fps_den"]),
-                format!("{}    {}",layout["projection"].as_str().unwrap_or_default().replace('_'," "),
-                    layout["stereo"].as_str().unwrap_or_default().replace('_'," ")),
+                projection,
             ];
             if let Some(count) = resp["audio_tracks"].as_u64() { lines.push(format!("{count} audio tracks")); }
             if let Some(n) = resp["render_threads"].as_u64() { lines.push(format!("{n} render threads")); }
             if let Some(rate) = resp["bitrate_kbps"].as_u64() { lines.push(format!("Target {rate} kbps")); }
             if let Some(file) = resp["output"].as_str() { lines.push(file.to_owned()); }
-            return Some((lines, "Spherical video"));
+            return Some((lines, "Page"));
         }
         if kind == "preview_viewport" {
             return Some((viewport_lines(resp), "Details"));
@@ -12469,6 +12473,12 @@ mod operation_tests {
         app.draw(&mut canvas);
         snapshot(&mut canvas,"conversion.png");
         assert!(!app.operation.running && output.exists(), "{}",app.operation.result);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"details.png");
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
+        app.action("op:jobs:0").unwrap();
         let movie = crate::footage::read(&output).unwrap();
         assert_eq!((movie.width,movie.height,movie.frames.len()),(96,64,4));
         let inspected = crate::spherical_video::operation(&serde_json::json!({"source":output,"action":"inspect"})).unwrap();
