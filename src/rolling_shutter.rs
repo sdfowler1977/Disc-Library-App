@@ -8,29 +8,42 @@
 //! on the decoded pictures themselves and warps each scanline back onto a
 //! common reference instant.
 //!
-//! The measurement is two-fold and reads only the real pictures:
+//! The measurement is two-fold and reads only the real pictures at full source
+//! precision:
 //!
 //! * the motion of every picture pair, through the shipped optical-flow
 //!   estimator in [`crate::time_remap`], reduced to one robust global shift;
 //! * the within-picture shear of every picture, by aligning sampled scanlines
-//!   to the picture's reference scanline and fitting the displacement profile
-//!   with a straight line.
+//!   to the picture's centre scanline with normalized mean absolute difference
+//!   and sub-pixel refinement, then fitting the displacement profile with a
+//!   straight line.
 //!
-//! The correction removes the measured shear, the temporal wobble of that
-//! shear and the partial-exposure offset, each scaled by the correction
-//! strength the operator sets. Scan direction is detected from the measured
-//! shear and motion or fixed by the operator. Every picture is warped in
-//! parallel and the result is written through the shipped clip codecs, so the
-//! operation previews and renders through the same pipeline as every other
-//! picture operation.
+//! Source precision (8/10/12/16-bit, 4:2:0/4:2:2/4:4:4 chroma, optional alpha,
+//! and colourimetry) is preserved end-to-end across decode, warp, preview, and
+//! output encoding. Memory budgets are probed from container headers and
+//! reserved for the true peak working set before decoding pixels, while YOLO
+//! mode lifts software budget and search/analysis caps per R16.
 //!
 //! Every operational setting is runtime-configurable: the request carries
 //! them, the operations widget declares them, and the saved operation default
 //! persists them between runs.
 
+use crate::audio_mastering::Soundtrack;
+use crate::footage::{
+    pack_b64a, pack_yuv16, probe_precision_header, read_precision, yuv16_fourcc, PrecisionClip,
+    PrecisionFrame, PrecisionHeader, PrecisionVideoReader,
+};
+use crate::legacy_footage::hevc::HevcPrecisionIntraEncoder;
+use crate::media_pipeline::{
+    aac::{resample_pcm_i16, AacEncoder},
+    h264::{RateControlMode, RealH264Encoder},
+    mp4::{AudioTrackSpec, Mp4Brand, Mp4Writer},
+    types::MediaTags,
+};
+use crate::memory_budget::{host_cpu_cores, shared_mode, BudgetLease, ResourceMode};
+use crate::time_remap::{ChromaSubsampling, ColorMetadata, Colour, Picture, YuvPicture};
 use serde_json::{json, Value};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type R<T> = Result<T, String>;
 
@@ -47,11 +60,12 @@ pub const DEFAULT_BITRATE_KBPS: u32 = 8_000;
 pub const DEFAULT_CORRECTION_STRENGTH: f64 = 1.0;
 /// The default wobble correction strength.
 pub const DEFAULT_WOBBLE_STRENGTH: f64 = 0.5;
-/// The largest search radius the operator may set.
-pub const MAX_SEARCH_RADIUS: i64 = 512;
+/// The default optical-flow refinement pass count.
+pub const DEFAULT_REFINEMENTS: u32 = 4;
 /// The number of scanlines sampled for the within-picture shear measurement.
 const SHEAR_SAMPLE_ROWS: usize = 24;
-/// The height the motion estimator works at unless the operator fixes one.
+/// The default height the motion estimator works at in Standard/Performance
+/// mode unless the operator fixes one or YOLO mode lifts it.
 const AUTO_ANALYSIS_HEIGHT: usize = 160;
 
 // ---------------------------------------------------------------------------
@@ -89,7 +103,7 @@ pub struct Settings {
     /// derives it from the picture.
     pub search_radius: u32,
     /// The height the motion estimator works at; zero derives it from the
-    /// picture.
+    /// picture (or uses full height in YOLO mode).
     pub analysis_height: usize,
     /// How many times the flow estimate refines each level.
     pub refinements: u32,
@@ -121,7 +135,7 @@ impl Default for Settings {
             smoothing_window: 0,
             search_radius: 0,
             analysis_height: 0,
-            refinements: 4,
+            refinements: DEFAULT_REFINEMENTS,
             border: "reflect".into(),
             workers: 0,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
@@ -149,8 +163,10 @@ fn number_of(input: &Value, key: &str) -> R<Option<f64>> {
         Some(Value::String(text)) => text
             .trim()
             .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())
             .map(Some)
-            .map_err(|_| format!("{key} carries {text:?}, which is not a number")),
+            .ok_or_else(|| format!("{key} carries {text:?}, which is not a finite number")),
         Some(other) => Err(format!("{key} must be a number, found {other}")),
     }
 }
@@ -213,20 +229,22 @@ fn path_field(input: &Value, key: &str, required: bool) -> R<Option<String>> {
     }
 }
 
-fn bounded_strength(input: &Value, key: &str, default: f64, ceiling: f64) -> R<f64> {
+fn non_negative_strength(input: &Value, key: &str, default: f64) -> R<f64> {
     let value = number_of(input, key)?.unwrap_or(default);
     if !value.is_finite() {
         return Err(format!("{key} carries {value}, which is not finite"));
     }
-    if value < 0.0 || value > ceiling {
-        return Err(format!(
-            "{key} carries {value}, which must sit between 0 and {ceiling}"
-        ));
+    if value < 0.0 {
+        return Err(format!("{key} carries {value}, which must be non-negative"));
     }
     Ok(value)
 }
 
 /// Reads and validates every operational field from one request object.
+///
+/// Search radius, refinement passes, strengths, analysis height, smoothing
+/// window, and worker counts carry no unconditional software ceilings; YOLO
+/// mode further lifts auto-derived software defaults per R16.
 fn read_settings(input: &Value) -> R<Settings> {
     let mut settings = Settings::default();
     if let Some(action) = choice_of(input, "action", &ACTIONS)? {
@@ -236,35 +254,38 @@ fn read_settings(input: &Value) -> R<Settings> {
     settings.output = path_field(input, "output", false)?.unwrap_or_default();
     settings.report = path_field(input, "report", false)?;
     settings.correction_strength =
-        bounded_strength(input, "correction_strength", DEFAULT_CORRECTION_STRENGTH, 4.0)?;
+        non_negative_strength(input, "correction_strength", DEFAULT_CORRECTION_STRENGTH)?;
     settings.wobble_strength =
-        bounded_strength(input, "wobble_strength", DEFAULT_WOBBLE_STRENGTH, 4.0)?;
+        non_negative_strength(input, "wobble_strength", DEFAULT_WOBBLE_STRENGTH)?;
     if let Some(direction) = choice_of(input, "scan_direction", &SCAN_DIRECTIONS)? {
         settings.scan_direction = direction.to_owned();
     }
     settings.readout_ms = number_of(input, "readout_ms")?.unwrap_or(0.0).max(0.0);
     settings.exposure_ms = number_of(input, "exposure_ms")?.unwrap_or(0.0).max(0.0);
     settings.smoothing_window = count_of_usize(input, "smoothing_window")?.unwrap_or(0);
-    settings.search_radius = count_of_u32(input, "search_radius")?
-        .map(|value| {
-            if value as i64 > MAX_SEARCH_RADIUS {
-                return Err(format!(
-                    "search_radius carries {value}, which is above the {MAX_SEARCH_RADIUS} ceiling"
-                ));
-            }
-            Ok(value)
-        })
-        .transpose()?
-        .unwrap_or(0);
+    settings.search_radius = count_of_u32(input, "search_radius")?.unwrap_or(0);
     settings.analysis_height = count_of_usize(input, "analysis_height")?.unwrap_or(0);
-    settings.refinements = count_of_u32(input, "refinements")?.unwrap_or(4).clamp(1, 8);
+    settings.refinements = match count_of_u32(input, "refinements")? {
+        None => DEFAULT_REFINEMENTS,
+        Some(0) => return Err("refinements must be at least 1".into()),
+        Some(value) => value,
+    };
     if let Some(border) = choice_of(input, "border", &BORDERS)? {
         settings.border = border.to_owned();
     }
     settings.workers = count_of_usize(input, "workers")?.unwrap_or(0);
     settings.bitrate_kbps = count_of_u32(input, "bitrate_kbps")?.unwrap_or(DEFAULT_BITRATE_KBPS);
     settings.frame = count_of_usize(input, "frame")?;
-    settings.timestamp_ms = number_of(input, "timestamp_ms")?;
+    settings.timestamp_ms = number_of(input, "timestamp_ms")?
+        .map(|value| {
+            if value < 0.0 {
+                return Err(format!(
+                    "timestamp_ms carries {value}, which must be non-negative"
+                ));
+            }
+            Ok(value)
+        })
+        .transpose()?;
     Ok(settings)
 }
 
@@ -299,108 +320,268 @@ pub fn validate_request(input: &Value) -> R<Request> {
 }
 
 // ---------------------------------------------------------------------------
-// Memory budget lease
+// Mode-aware resolution & pre-decode memory accounting (R4, R16)
 // ---------------------------------------------------------------------------
 
-/// A share of the memory budget the operation holds for its whole run. The
-/// share is released when the lease drops, so a refused or failed run never
-/// leaves the budget charged.
-struct BudgetLease(String);
-
-impl Drop for BudgetLease {
-    fn drop(&mut self) {
-        if !self.0.is_empty() {
-            let _ = crate::memory_budget::unload_shared(&self.0);
-        }
+fn resolve_workers(workers: usize, pictures: usize, mode: ResourceMode) -> usize {
+    let machine = host_cpu_cores();
+    let work_items = pictures.max(1);
+    if workers == 0 {
+        machine.min(work_items).max(1)
+    } else if mode.is_yolo() {
+        workers.min(work_items).max(1)
+    } else {
+        workers.min(machine).min(work_items).max(1)
     }
 }
 
-/// Charges `bytes` of resident memory to the shared budget for the lifetime of
-/// the returned lease.
-fn reserve_budget(bytes: u64) -> R<BudgetLease> {
-    if bytes == 0 {
-        return Ok(BudgetLease(String::new()));
+fn effective_analysis_height(settings: &Settings, height: usize, mode: ResourceMode) -> usize {
+    if settings.analysis_height > 0 {
+        settings.analysis_height
+    } else if mode.is_yolo() {
+        height.max(1)
+    } else {
+        AUTO_ANALYSIS_HEIGHT
     }
-    static LEASE_SEQ: AtomicU64 = AtomicU64::new(1);
-    let id = LEASE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("rolling_shutter:{id}");
-    let fresh = crate::memory_budget::measure();
-    {
-        let mut ledger = crate::memory_budget::shared_ledger()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        ledger.refresh_host_capacity(fresh);
-        ledger
-            .load(&name, bytes, 0)
-            .map(|_| ())
-            .map_err(|failure| {
-                format!(
-                    "Rolling-shutter correction needs {} bytes of resident memory and the memory budget allows {}",
-                    failure.system_bytes, failure.ceiling
-                )
-            })?;
-        ledger.pin(&name);
-    }
-    Ok(BudgetLease(name))
 }
 
-// ---------------------------------------------------------------------------
-// Picture helpers
-// ---------------------------------------------------------------------------
-
-/// Full-range luma of every pixel of one RGB24 picture.
-fn rgb24_luma(rgb: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut luma = vec![0u8; width.saturating_mul(height)];
-    for (index, luma_pixel) in luma.iter_mut().enumerate() {
-        let base = index * 3;
-        if base + 2 >= rgb.len() {
-            break;
-        }
-        let red = u32::from(rgb[base]);
-        let green = u32::from(rgb[base + 1]);
-        let blue = u32::from(rgb[base + 2]);
-        *luma_pixel = ((77 * red + 150 * green + 29 * blue) >> 8) as u8;
-    }
-    luma
-}
-
-/// Box-average downsample of one RGB24 picture by an integer scale.
-fn downscale_rgb24(
-    rgb: &[u8],
+fn effective_shear_search_radius(
+    settings: &Settings,
     width: usize,
     height: usize,
-    scale: usize,
-) -> (Vec<u8>, usize, usize) {
+    mode: ResourceMode,
+) -> i32 {
+    if settings.search_radius > 0 {
+        settings.search_radius.min(i32::MAX as u32) as i32
+    } else if mode.is_yolo() {
+        ((width.min(height) as f64 / 2.0).ceil() as i32).max(4)
+    } else {
+        ((height as f64 / 8.0).ceil() as i32).max(4)
+    }
+}
+
+fn effective_smoothing_window(
+    settings: &Settings,
+    frame_count: usize,
+    mode: ResourceMode,
+) -> usize {
+    if frame_count == 0 {
+        return 1;
+    }
+    if settings.smoothing_window > 0 {
+        settings.smoothing_window.clamp(1, frame_count)
+    } else if mode.is_yolo() {
+        (frame_count / 4).max(1)
+    } else {
+        (frame_count / 4).clamp(1, 9)
+    }
+}
+
+fn estimate_precision_frame_bytes(
+    width: usize,
+    height: usize,
+    chroma: ChromaSubsampling,
+    has_alpha: bool,
+    is_native_yuv: bool,
+) -> R<u64> {
+    let pixels = (width as u64)
+        .checked_mul(height as u64)
+        .ok_or("Picture dimensions overflow memory accounting")?;
+    if is_native_yuv {
+        let (cw, ch) = chroma.chroma_dimensions(width as u32, height as u32);
+        let chroma_pixels = u64::from(cw)
+            .checked_mul(u64::from(ch))
+            .ok_or("Chroma dimensions overflow memory accounting")?;
+        let alpha_pixels = if has_alpha { pixels } else { 0 };
+        let samples = pixels
+            .checked_add(chroma_pixels.checked_mul(2).ok_or("Chroma bytes overflow")?)
+            .and_then(|n| n.checked_add(alpha_pixels))
+            .ok_or("Plane sample count overflows memory accounting")?;
+        samples
+            .checked_mul(std::mem::size_of::<u16>() as u64)
+            .ok_or_else(|| "Frame byte size overflows memory accounting".into())
+    } else {
+        let per_pixel = if has_alpha { 8u64 } else { 6u64 };
+        pixels
+            .checked_mul(per_pixel)
+            .ok_or_else(|| "Frame byte size overflows memory accounting".into())
+    }
+}
+
+/// Computes the realistic peak resident memory footprint before decoding pixels
+/// so the R16 budget is acquired prior to the large allocation.
+fn estimate_peak_bytes(
+    width: usize,
+    height: usize,
+    frame_count: usize,
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+    has_alpha: bool,
+    is_native_yuv: bool,
+    audio_peak_bytes: u64,
+    source_file_bytes: u64,
+    settings: &Settings,
+    workers: usize,
+    mode: ResourceMode,
+) -> R<u64> {
+    let frame_bytes =
+        estimate_precision_frame_bytes(width, height, chroma, has_alpha, is_native_yuv)?;
+    let clip_video_bytes = frame_bytes
+        .checked_mul(frame_count as u64)
+        .ok_or("Clip video memory footprint overflows")?;
+
+    let target_h = effective_analysis_height(settings, height, mode);
+    let scale = if target_h >= height {
+        1
+    } else {
+        height.div_ceil(target_h)
+    };
+    let small_w = width.div_ceil(scale) as u64;
+    let small_h = height.div_ceil(scale) as u64;
+    let luma_scratch = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(std::mem::size_of::<u16>() as u64);
+    // Two downscaled 16-bit pictures + pyramid + optical flow buffers per worker.
+    let motion_scratch = small_w.saturating_mul(small_h).saturating_mul(128);
+    let analysis_scratch = (workers as u64).saturating_mul(luma_scratch.saturating_add(motion_scratch));
+
+    let decode_peak = clip_video_bytes
+        .saturating_add(source_file_bytes)
+        .saturating_add(audio_peak_bytes);
+    let plan_peak = clip_video_bytes
+        .saturating_add(audio_peak_bytes)
+        .saturating_add(analysis_scratch);
+
+    let action_peak = match settings.action.as_str() {
+        "analyze" => plan_peak,
+        "preview" => {
+            let ppm_bytes_per_px = if bit_depth > 8 { 6u64 } else { 3u64 };
+            let ppm_bytes = (width as u64)
+                .saturating_mul(height as u64)
+                .saturating_mul(ppm_bytes_per_px);
+            clip_video_bytes
+                .saturating_add(frame_bytes)
+                .saturating_add(ppm_bytes)
+                .saturating_add(audio_peak_bytes)
+        }
+        _ => {
+            // Source frames + warped output frames coexist during parallel warp
+            // (no third clone copy: source frames are dropped before encoding,
+            // and warped frames are dropped before streaming re-read).
+            let encoder_state = (width as u64)
+                .saturating_mul(height as u64)
+                .saturating_mul(6);
+            clip_video_bytes
+                .checked_mul(2)
+                .ok_or("Correction working set overflows memory accounting")?
+                .saturating_add(audio_peak_bytes)
+                .saturating_add(encoder_state)
+        }
+    };
+
+    Ok(decode_peak.max(plan_peak).max(action_peak))
+}
+
+fn header_audio_peak_bytes(header: &PrecisionHeader) -> u64 {
+    let per_track_sum = header
+        .audio_track_decode_peak_bytes
+        .iter()
+        .copied()
+        .fold(0u64, u64::saturating_add);
+    per_track_sum.max(header.estimated_audio_bytes)
+}
+
+// ---------------------------------------------------------------------------
+// High-precision picture helpers
+// ---------------------------------------------------------------------------
+
+/// Extracts full-precision luma (`u16`) from a `PrecisionFrame` without 8-bit
+/// truncation.
+fn frame_luma_u16(frame: &PrecisionFrame) -> Vec<u16> {
+    match frame {
+        PrecisionFrame::Yuv(yuv) => yuv.y().to_vec(),
+        PrecisionFrame::Rgb16(pic) => pic
+            .pixels()
+            .iter()
+            .map(|c| ((77 * u32::from(c.r) + 150 * u32::from(c.g) + 29 * u32::from(c.b)) >> 8) as u16)
+            .collect(),
+    }
+}
+
+/// Box-average downsample of one `PrecisionFrame` into a 16-bit `Picture` for
+/// optical-flow motion estimation, preserving full source bit depth.
+fn frame_to_downscaled_picture16(frame: &PrecisionFrame, scale: usize) -> R<Picture> {
     let scale = scale.max(1);
-    let out_width = width.div_ceil(scale);
-    let out_height = height.div_ceil(scale);
-    let mut out = vec![0u8; out_width * out_height * 3];
-    for oy in 0..out_height {
-        for ox in 0..out_width {
-            let mut total = [0u32; 3];
-            let mut count = 0u32;
-            for y in (oy * scale)..((oy + 1) * scale).min(height) {
-                for x in (ox * scale)..((ox + 1) * scale).min(width) {
-                    let base = (y * width + x) * 3;
-                    if base + 2 >= rgb.len() {
-                        continue;
+    match frame {
+        PrecisionFrame::Yuv(yuv) => {
+            let width = yuv.width() as usize;
+            let height = yuv.height() as usize;
+            let out_width = width.div_ceil(scale);
+            let out_height = height.div_ceil(scale);
+            let max_sample = f64::from(yuv.max_sample()).max(1.0);
+            let y_plane = yuv.y();
+            let mut pixels = Vec::with_capacity(out_width * out_height);
+            for oy in 0..out_height {
+                for ox in 0..out_width {
+                    let mut sum = 0u64;
+                    let mut count = 0u64;
+                    for y in (oy * scale)..((oy + 1) * scale).min(height) {
+                        for x in (ox * scale)..((ox + 1) * scale).min(width) {
+                            sum += u64::from(y_plane[y * width + x]);
+                            count += 1;
+                        }
                     }
-                    total[0] += u32::from(rgb[base]);
-                    total[1] += u32::from(rgb[base + 1]);
-                    total[2] += u32::from(rgb[base + 2]);
-                    count += 1;
+                    let normalized = if count > 0 {
+                        ((sum as f64 / count as f64) / max_sample * 65535.0)
+                            .round()
+                            .clamp(0.0, 65535.0) as u16
+                    } else {
+                        0
+                    };
+                    pixels.push(Colour::new(normalized, normalized, normalized));
                 }
             }
-            if count == 0 {
-                continue;
+            Picture::with_alpha(out_width as u32, out_height as u32, pixels, None)
+                .map_err(|e| e.to_string())
+        }
+        PrecisionFrame::Rgb16(pic) => {
+            let width = pic.width() as usize;
+            let height = pic.height() as usize;
+            if scale == 1 {
+                return Ok(pic.clone());
             }
-            let base = (oy * out_width + ox) * 3;
-            for channel in 0..3 {
-                out[base + channel] = (total[channel] / count) as u8;
+            let out_width = width.div_ceil(scale);
+            let out_height = height.div_ceil(scale);
+            let src = pic.pixels();
+            let mut pixels = Vec::with_capacity(out_width * out_height);
+            for oy in 0..out_height {
+                for ox in 0..out_width {
+                    let mut total = [0u64; 3];
+                    let mut count = 0u64;
+                    for y in (oy * scale)..((oy + 1) * scale).min(height) {
+                        for x in (ox * scale)..((ox + 1) * scale).min(width) {
+                            let c = src[y * width + x];
+                            total[0] += u64::from(c.r);
+                            total[1] += u64::from(c.g);
+                            total[2] += u64::from(c.b);
+                            count += 1;
+                        }
+                    }
+                    if count == 0 {
+                        pixels.push(Colour::new(0, 0, 0));
+                    } else {
+                        pixels.push(Colour::new(
+                            (total[0] / count) as u16,
+                            (total[1] / count) as u16,
+                            (total[2] / count) as u16,
+                        ));
+                    }
+                }
             }
+            Picture::with_alpha(out_width as u32, out_height as u32, pixels, None)
+                .map_err(|e| e.to_string())
         }
     }
-    (out, out_width, out_height)
 }
 
 fn median(values: &mut [f64]) -> f64 {
@@ -465,80 +646,182 @@ pub struct ShearMeasurement {
     pub reference_row: usize,
 }
 
-/// The horizontal shift, in pixels, that best aligns one scanline to another,
-/// together with how confidently it aligned.
-fn align_scanline(luma: &[u8], width: usize, row: usize, reference: usize, search: i32) -> (f64, f64) {
+/// Computes the normalized mean absolute difference (MAD) between `row` and
+/// `reference` at integer horizontal shift `shift`, where a positive `shift`
+/// means `luma[row, x] ≈ luma[reference, x - shift]`.
+fn scanline_mad(
+    luma: &[u16],
+    width: usize,
+    row: usize,
+    reference: usize,
+    shift: i32,
+    min_overlap: usize,
+) -> Option<f64> {
+    let low = shift.max(0) as usize;
+    let high = (width as i32 + shift).clamp(0, width as i32) as usize;
+    let overlap = high.saturating_sub(low);
+    if overlap < min_overlap || overlap == 0 {
+        return None;
+    }
     let row_start = row * width;
     let reference_start = reference * width;
-    let mut best_shift = 0i32;
-    let mut best_sad = i64::MAX;
-    let mut zero_sad = 0i64;
-    for shift in -search..=search {
-        let low = shift.max(0) as usize;
-        let high = (width as i32 + shift).clamp(0, width as i32) as usize;
-        let mut sad = 0i64;
-        for x in low..high {
-            let source = (x as i32 - shift) as usize;
-            sad += (i64::from(luma[row_start + x]) - i64::from(luma[reference_start + source])).abs();
-        }
-        if shift == 0 {
-            zero_sad = sad;
-        }
-        if sad < best_sad {
-            best_sad = sad;
-            best_shift = shift;
-        }
+    let mut sad = 0u64;
+    for x in low..high {
+        let source = (x as i32 - shift) as usize;
+        sad += i64::from(luma[row_start + x]).abs_diff(i64::from(luma[reference_start + source]));
     }
-    let baseline = zero_sad.max(1) as f64;
-    let confidence = ((baseline - best_sad as f64) / baseline).clamp(0.0, 1.0);
-    (best_shift as f64, confidence)
+    Some(sad as f64 / overlap as f64)
 }
 
-/// Measures the within-picture shear of one luma plane by aligning sampled
-/// scanlines to the reference scanline and fitting the displacement profile
-/// with a straight line through that scanline.
+/// The horizontal shift, in pixels, that best aligns one scanline to another,
+/// together with how confidently it aligned.
+///
+/// Uses normalized MAD over valid overlapping pixels (preventing overlap-shrinkage
+/// bias on small rasters), continuity tie-breaking near `expected_shift` (preventing
+/// periodic aliasing), and parabolic sub-pixel refinement.
+fn align_scanline(
+    luma: &[u16],
+    width: usize,
+    row: usize,
+    reference: usize,
+    search: i32,
+    expected_shift: f64,
+    min_overlap: usize,
+) -> (f64, f64) {
+    let max_shift = search
+        .min(width.saturating_sub(min_overlap) as i32)
+        .max(0);
+    if max_shift == 0 {
+        return (0.0, 0.0);
+    }
+    let zero_mad = scanline_mad(luma, width, row, reference, 0, min_overlap).unwrap_or(0.0);
+    let span = (2 * max_shift + 1) as usize;
+    let mut mads = Vec::with_capacity(span);
+    let mut min_mad = f64::INFINITY;
+    for shift in -max_shift..=max_shift {
+        let mad = scanline_mad(luma, width, row, reference, shift, min_overlap)
+            .unwrap_or(f64::INFINITY);
+        if mad < min_mad {
+            min_mad = mad;
+        }
+        mads.push((shift, mad));
+    }
+    if !min_mad.is_finite() {
+        return (0.0, 0.0);
+    }
+    // Flat or identical scanline: no horizontal gradient to align.
+    if zero_mad <= 1e-6 && min_mad <= 1e-6 {
+        return (0.0, 0.0);
+    }
+    let tol = (zero_mad * 0.02).max(min_mad * 0.05).max(1e-6);
+    let mut best_shift = 0i32;
+    let mut best_mad = f64::INFINITY;
+    let mut best_dist = f64::INFINITY;
+    for &(shift, mad) in &mads {
+        if mad <= min_mad + tol {
+            let dist = (f64::from(shift) - expected_shift).abs();
+            let better = dist + 1e-6 < best_dist
+                || ((dist - best_dist).abs() <= 1e-6
+                    && (mad + 1e-6 < best_mad
+                        || ((mad - best_mad).abs() <= 1e-6 && shift.abs() < best_shift.abs())));
+            if better {
+                best_shift = shift;
+                best_mad = mad;
+                best_dist = dist;
+            }
+        }
+    }
+    // Parabolic sub-pixel refinement around best_shift when it is an interior local minimum.
+    let mut refined = f64::from(best_shift);
+    let idx = (best_shift + max_shift) as usize;
+    if idx > 0 && idx + 1 < mads.len() {
+        let ml = mads[idx - 1].1;
+        let mc = mads[idx].1;
+        let mr = mads[idx + 1].1;
+        if ml.is_finite() && mc.is_finite() && mr.is_finite() && ml >= mc && mr >= mc {
+            let denom = ml - 2.0 * mc + mr;
+            if denom > 1e-6 {
+                let delta = (0.5 * (ml - mr) / denom).clamp(-0.5, 0.5);
+                refined += delta;
+            }
+        }
+    }
+    let confidence = if zero_mad > 1e-6 {
+        ((zero_mad - best_mad) / zero_mad).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (refined, confidence)
+}
+
+/// Measures the within-picture shear of one full-precision luma plane by
+/// aligning sampled scanlines outward from the picture's centre scanline and
+/// fitting the displacement profile with a straight line through that scanline.
 fn measure_shear(
-    luma: &[u8],
+    luma: &[u16],
     width: usize,
     height: usize,
     search: i32,
     reference_row: usize,
+    explicit_search: bool,
 ) -> ShearMeasurement {
     let height = height.max(1);
+    let mid = height / 2;
     let reference_row = reference_row.min(height - 1);
+    let min_overlap = if explicit_search {
+        (width / 4).max(2).min(width)
+    } else {
+        (width / 2).max(4).min(width)
+    };
+
     let samples = height.min(SHEAR_SAMPLE_ROWS).max(2);
     let step = if height > samples {
         (height - 1) as f64 / (samples - 1) as f64
     } else {
         1.0
     };
-    let mut rows: Vec<usize> = Vec::with_capacity(samples);
     let mut seen = std::collections::BTreeSet::new();
     for index in 0..samples {
         let row = ((index as f64 * step).round() as usize).min(height - 1);
-        if seen.insert(row) {
-            rows.push(row);
-        }
+        seen.insert(row);
     }
-    if !seen.contains(&reference_row) {
-        rows.push(reference_row);
-    }
+    seen.insert(mid);
+
+    let above: Vec<usize> = seen.iter().copied().filter(|&r| r < mid).rev().collect();
+    let below: Vec<usize> = seen.iter().copied().filter(|&r| r > mid).collect();
+
     let mut sum_xx = 0.0;
     let mut sum_xy = 0.0;
     let mut confidence_sum = 0.0;
-    for &row in &rows {
-        let (shift, confidence) = align_scanline(luma, width, row, reference_row, search);
-        let centre = row as f64 - reference_row as f64;
-        let weight = (confidence + 0.05).max(0.0);
-        sum_xx += weight * centre * centre;
-        sum_xy += weight * centre * shift;
-        confidence_sum += confidence;
+    let mut count = 1usize; // includes `mid` at (0, 0)
+
+    for branch in [&above, &below] {
+        let mut prev_shift = 0.0f64;
+        let mut prev_dy = 0.0f64;
+        for &row in branch {
+            let dy = row as f64 - mid as f64;
+            let expected = if prev_dy.abs() > 0.5 {
+                prev_shift * (dy / prev_dy)
+            } else {
+                prev_shift
+            };
+            let (shift, confidence) =
+                align_scanline(luma, width, row, mid, search, expected, min_overlap);
+            let weight = (confidence + 0.05).max(0.0);
+            sum_xx += weight * dy * dy;
+            sum_xy += weight * dy * shift;
+            confidence_sum += confidence;
+            count += 1;
+            if confidence > 0.05 {
+                prev_shift = shift;
+                prev_dy = dy;
+            }
+        }
     }
-    // The reference scanline is displaced by definition, so the fit carries no
-    // intercept: the line runs through the origin at the reference scanline.
+
     let slope = if sum_xx > 0.0 { sum_xy / sum_xx } else { 0.0 };
-    let total = slope * (height as f64 - 1.0);
-    let confidence = confidence_sum / rows.len().max(1) as f64;
+    let total = slope * (height.saturating_sub(1) as f64);
+    let confidence = confidence_sum / count.max(1) as f64;
     ShearMeasurement {
         slope,
         total,
@@ -564,42 +847,29 @@ struct PairMotion {
 /// estimator, working at the analysis resolution and returning shifts in
 /// full-picture pixels.
 fn measure_pair(
-    first: &[u8],
-    second: &[u8],
-    width: usize,
+    first: &PrecisionFrame,
+    second: &PrecisionFrame,
     height: usize,
     analysis_height: usize,
     search_radius: u32,
     refinements: u32,
 ) -> R<PairMotion> {
-    let target = if analysis_height == 0 {
-        AUTO_ANALYSIS_HEIGHT
+    let target = analysis_height.max(1);
+    let scale = if target >= height {
+        1
     } else {
-        analysis_height
+        height.div_ceil(target)
     };
-    let scale = if target >= height { 1 } else { height.div_ceil(target) };
-    let (first_small, small_width, small_height) = if scale > 1 {
-        downscale_rgb24(first, width, height, scale)
-    } else {
-        (first.to_vec(), width, height)
-    };
-    let (second_small, _, _) = if scale > 1 {
-        downscale_rgb24(second, width, height, scale)
-    } else {
-        (second.to_vec(), width, height)
-    };
-    let first_picture =
-        crate::time_remap::Picture::from_rgb24(small_width, small_height, &first_small)
-            .map_err(|e| e.to_string())?;
-    let second_picture =
-        crate::time_remap::Picture::from_rgb24(small_width, small_height, &second_small)
-            .map_err(|e| e.to_string())?;
+    let first_picture = frame_to_downscaled_picture16(first, scale)?;
+    let second_picture = frame_to_downscaled_picture16(second, scale)?;
+    let small_width = first_picture.width() as usize;
+    let small_height = first_picture.height() as usize;
     let smaller = (small_width.min(small_height).max(1)) as u32;
-    let window = ((smaller / 16).max(2)).min(64);
+    let window = (smaller / 16).max(2);
     let search = if search_radius > 0 {
         search_radius.max(window)
     } else {
-        ((smaller / 4).max(window)).min(96)
+        (smaller / 4).max(window)
     };
     let motion_settings = crate::time_remap::MotionSettings {
         search_radius: search,
@@ -630,7 +900,7 @@ fn measure_pair(
 }
 
 // ---------------------------------------------------------------------------
-// The warp
+// High-precision warp
 // ---------------------------------------------------------------------------
 
 /// The border mode the warp fills exposed edges with.
@@ -666,14 +936,15 @@ fn fold(value: f64, extent: f64, border: Border) -> f64 {
     }
 }
 
-fn sample_bilinear(
-    source: &[u8],
+fn sample_plane_u16_bilinear(
+    plane: &[u16],
     width: usize,
     height: usize,
     x: f64,
     y: f64,
+    max_val: f64,
     border: Border,
-) -> [u8; 3] {
+) -> u16 {
     let extent_x = (width as f64 - 1.0).max(0.0);
     let extent_y = (height as f64 - 1.0).max(0.0);
     let x = fold(x, extent_x, border);
@@ -684,53 +955,159 @@ fn sample_bilinear(
     let share_y = y - top as f64;
     let right = (left + 1).min(width - 1);
     let bottom = (top + 1).min(height - 1);
-    let mut accumulator = [0f64; 3];
-    for (row_index, row_share) in [(top, 1.0 - share_y), (bottom, share_y)] {
-        for (column_index, column_share) in [(left, 1.0 - share_x), (right, share_x)] {
-            let weight = row_share * column_share;
-            let base = (row_index * width + column_index) * 3;
-            if base + 2 >= source.len() {
-                continue;
-            }
-            for channel in 0..3 {
-                accumulator[channel] += f64::from(source[base + channel]) * weight;
-            }
-        }
-    }
-    let mut out = [0u8; 3];
-    for channel in 0..3 {
-        out[channel] = accumulator[channel].round().clamp(0.0, 255.0) as u8;
-    }
-    out
+    let s00 = f64::from(plane[top * width + left]);
+    let s10 = f64::from(plane[top * width + right]);
+    let s01 = f64::from(plane[bottom * width + left]);
+    let s11 = f64::from(plane[bottom * width + right]);
+    let upper = s00 + (s10 - s00) * share_x;
+    let lower = s01 + (s11 - s01) * share_x;
+    let value = upper + (lower - upper) * share_y;
+    value.round().clamp(0.0, max_val) as u16
 }
 
-/// Warps one picture through its per-scanline displacement into `destination`.
-fn warp_frame(
-    source: &[u8],
+fn warp_plane_u16(
+    plane: &[u16],
     width: usize,
     height: usize,
-    destination: &mut [u8],
     row_dx: &[f64],
     row_dy: &[f64],
+    max_val: u16,
     border: Border,
-) {
+) -> Vec<u16> {
+    let max_f = f64::from(max_val);
+    let mut out = vec![0u16; width * height];
     for y in 0..height {
         let dx = row_dx.get(y).copied().unwrap_or(0.0);
         let dy = row_dy.get(y).copied().unwrap_or(0.0);
-        let row = y * width * 3;
+        let row = y * width;
         for x in 0..width {
-            let pixel = sample_bilinear(
-                source,
+            out[row + x] = sample_plane_u16_bilinear(
+                plane,
                 width,
                 height,
                 x as f64 + dx,
                 y as f64 + dy,
+                max_f,
                 border,
             );
-            destination[row + x * 3] = pixel[0];
-            destination[row + x * 3 + 1] = pixel[1];
-            destination[row + x * 3 + 2] = pixel[2];
         }
+    }
+    out
+}
+
+fn warp_rgb16(
+    pic: &Picture,
+    row_dx: &[f64],
+    row_dy: &[f64],
+    border: Border,
+) -> R<Picture> {
+    let width = pic.width() as usize;
+    let height = pic.height() as usize;
+    let src = pic.pixels();
+    let extent_x = (width as f64 - 1.0).max(0.0);
+    let extent_y = (height as f64 - 1.0).max(0.0);
+    let mut pixels = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let dx = row_dx.get(y).copied().unwrap_or(0.0);
+        let dy = row_dy.get(y).copied().unwrap_or(0.0);
+        for x in 0..width {
+            let sx = fold(x as f64 + dx, extent_x, border);
+            let sy = fold(y as f64 + dy, extent_y, border);
+            let left = (sx.floor() as usize).min(width - 1);
+            let top = (sy.floor() as usize).min(height - 1);
+            let fx = sx - left as f64;
+            let fy = sy - top as f64;
+            let right = (left + 1).min(width - 1);
+            let bottom = (top + 1).min(height - 1);
+            let c00 = src[top * width + left];
+            let c10 = src[top * width + right];
+            let c01 = src[bottom * width + left];
+            let c11 = src[bottom * width + right];
+            let interp = |v00: u16, v10: u16, v01: u16, v11: u16| -> u16 {
+                let top_v = f64::from(v00) + (f64::from(v10) - f64::from(v00)) * fx;
+                let bot_v = f64::from(v01) + (f64::from(v11) - f64::from(v01)) * fx;
+                (top_v + (bot_v - top_v) * fy).round().clamp(0.0, 65535.0) as u16
+            };
+            pixels.push(Colour::new(
+                interp(c00.r, c10.r, c01.r, c11.r),
+                interp(c00.g, c10.g, c01.g, c11.g),
+                interp(c00.b, c10.b, c01.b, c11.b),
+            ));
+        }
+    }
+    let alpha = pic
+        .alpha()
+        .map(|plane| warp_plane_u16(plane, width, height, row_dx, row_dy, u16::MAX, border));
+    Picture::with_alpha(pic.width(), pic.height(), pixels, alpha).map_err(|e| e.to_string())
+}
+
+/// Warps one `PrecisionFrame` through its per-scanline displacement while
+/// preserving full source bit depth, chroma subsampling, colourimetry, and
+/// optional alpha.
+fn warp_precision_frame(
+    frame: &PrecisionFrame,
+    row_dx: &[f64],
+    row_dy: &[f64],
+    border: Border,
+) -> R<PrecisionFrame> {
+    match frame {
+        PrecisionFrame::Yuv(yuv) => {
+            let width = yuv.width() as usize;
+            let height = yuv.height() as usize;
+            let max_val = yuv.max_sample();
+            let y_out = warp_plane_u16(yuv.y(), width, height, row_dx, row_dy, max_val, border);
+            let (cw, ch) = yuv.chroma_dimensions();
+            let cwu = cw as usize;
+            let chu = ch as usize;
+            let (sub_x, sub_y) = match yuv.chroma() {
+                ChromaSubsampling::Yuv420 => (2usize, 2usize),
+                ChromaSubsampling::Yuv422 => (2usize, 1usize),
+                ChromaSubsampling::Yuv444 => (1usize, 1usize),
+            };
+            let mut chroma_dx = Vec::with_capacity(chu);
+            let mut chroma_dy = Vec::with_capacity(chu);
+            for cy in 0..chu {
+                if sub_y == 1 {
+                    chroma_dx.push(row_dx.get(cy).copied().unwrap_or(0.0) / sub_x as f64);
+                    chroma_dy.push(row_dy.get(cy).copied().unwrap_or(0.0));
+                } else {
+                    let y0 = (cy * 2).min(height.saturating_sub(1));
+                    let y1 = (y0 + 1).min(height.saturating_sub(1));
+                    let dx = 0.5
+                        * (row_dx.get(y0).copied().unwrap_or(0.0)
+                            + row_dx.get(y1).copied().unwrap_or(0.0));
+                    let dy = 0.5
+                        * (row_dy.get(y0).copied().unwrap_or(0.0)
+                            + row_dy.get(y1).copied().unwrap_or(0.0));
+                    chroma_dx.push(dx / sub_x as f64);
+                    chroma_dy.push(dy / sub_y as f64);
+                }
+            }
+            let cb_out =
+                warp_plane_u16(yuv.cb(), cwu, chu, &chroma_dx, &chroma_dy, max_val, border);
+            let cr_out =
+                warp_plane_u16(yuv.cr(), cwu, chu, &chroma_dx, &chroma_dy, max_val, border);
+            let alpha_out = yuv
+                .alpha()
+                .map(|a| warp_plane_u16(a, width, height, row_dx, row_dy, max_val, border));
+            Ok(PrecisionFrame::Yuv(
+                YuvPicture::new(
+                    yuv.width(),
+                    yuv.height(),
+                    yuv.bit_depth(),
+                    yuv.chroma(),
+                    yuv.color(),
+                    y_out,
+                    cb_out,
+                    cr_out,
+                    alpha_out,
+                )
+                .map_err(|e| e.to_string())?,
+            ))
+        }
+        PrecisionFrame::Rgb16(pic) => Ok(PrecisionFrame::Rgb16(warp_rgb16(
+            pic, row_dx, row_dy, border,
+        )?)),
     }
 }
 
@@ -741,24 +1118,10 @@ fn warp_frame(
 /// The per-picture correction the measurement produces.
 #[derive(Clone, Debug)]
 struct PictureCorrection {
-    /// The per-scanline horizontal displacement applied to the picture.
+    /// The per-scanline horizontal source-sampling offset (`dst[x] = src[x + row_dx[y]]`).
     row_dx: Vec<f64>,
-    /// The per-scanline vertical displacement applied to the picture.
+    /// The per-scanline vertical source-sampling offset (`dst[y] = src[y + row_dy[y]]`).
     row_dy: Vec<f64>,
-}
-
-fn resolve_workers(workers: usize, pictures: usize) -> usize {
-    let machine =
-        std::thread::available_parallelism().map(|count| count.get()).unwrap_or(1);
-    workers.clamp(1, machine.max(1)).min(pictures.max(1)).max(1)
-}
-
-fn search_radius_for(settings: &Settings, height: usize) -> i32 {
-    if settings.search_radius > 0 {
-        settings.search_radius as i32
-    } else {
-        ((height as f64 / 8.0).ceil() as i32).clamp(8, 96)
-    }
 }
 
 fn moving_average(values: &[f64], window: usize) -> Vec<f64> {
@@ -779,31 +1142,41 @@ fn moving_average(values: &[f64], window: usize) -> Vec<f64> {
         .collect()
 }
 
-/// Builds the measurement and the correction plan for a whole clip.
+/// Builds the measurement and the correction plan for a whole clip at full
+/// source precision.
 fn plan_clip(
-    frames: &[Vec<u8>],
+    frames: &[PrecisionFrame],
     width: usize,
     height: usize,
     fps: (u32, u32),
     settings: &Settings,
+    mode: ResourceMode,
 ) -> R<(Vec<ShearMeasurement>, Vec<PairMotion>, Vec<PictureCorrection>)> {
     let frame_count = frames.len();
     if frame_count == 0 {
         return Err("The clip holds no pictures".into());
     }
-    let workers = resolve_workers(settings.workers, frame_count);
-    let search = search_radius_for(settings, height);
+    let workers = resolve_workers(settings.workers, frame_count, mode);
+    let search = effective_shear_search_radius(settings, width, height, mode);
+    let analysis_h = effective_analysis_height(settings, height, mode);
     let reference_row = match settings.scan_direction.as_str() {
         "top_down" => 0,
-        "bottom_up" => height - 1,
+        "bottom_up" => height.saturating_sub(1),
         _ => height / 2,
     };
 
-    // Pass one, part A: the within-picture shear of every picture. Each thread
-    // measures the pictures it owns.
+    // Pass one, part A: the within-picture shear of every picture at full
+    // source luma precision.
     let shears: Vec<ShearMeasurement> = parallel_map(frame_count, workers, |index| {
-        let luma = rgb24_luma(&frames[index], width, height);
-        measure_shear(&luma, width, height, search, reference_row)
+        let luma = frame_luma_u16(&frames[index]);
+        measure_shear(
+            &luma,
+            width,
+            height,
+            search,
+            reference_row,
+            settings.search_radius > 0,
+        )
     });
 
     // Pass one, part B: the motion of every picture pair, through the shipped
@@ -813,9 +1186,8 @@ fn plan_clip(
         measure_pair(
             &frames[index],
             &frames[index + 1],
-            width,
             height,
-            settings.analysis_height,
+            analysis_h,
             settings.search_radius,
             settings.refinements,
         )
@@ -826,27 +1198,22 @@ fn plan_clip(
     });
 
     // The temporal smoothing window for the wobble measurement.
-    let smoothing = if settings.smoothing_window > 0 {
-        settings.smoothing_window
-    } else {
-        (frame_count / 4).clamp(1, 9)
-    };
+    let smoothing = effective_smoothing_window(settings, frame_count, mode);
+    let slope_series: Vec<f64> = shears.iter().map(|shear| shear.slope).collect();
+    let smoothed_slope = moving_average(&slope_series, smoothing);
     let shear_series: Vec<f64> = shears.iter().map(|shear| shear.total).collect();
-    let smoothed_shear = moving_average(&shear_series, smoothing);
-    let motion_series: Vec<f64> = motions.iter().map(|motion| motion.horizontal).collect();
-    let smoothed_motion = moving_average(&motion_series, smoothing);
+    let horiz_motion_series: Vec<f64> = motions.iter().map(|motion| motion.horizontal).collect();
+    let vert_motion_series: Vec<f64> = motions.iter().map(|motion| motion.vertical).collect();
+    let smoothed_vert_motion = moving_average(&vert_motion_series, smoothing);
 
     // The scan direction the measurement reports when the operator left it to
     // auto: the sign of the shear against the sign of the motion.
-    let detected_direction = detect_scan_direction(&shear_series, &motion_series);
+    let detected_direction = detect_scan_direction(&shear_series, &horiz_motion_series);
 
-    let frame_interval_ms =
-        1000.0 * f64::from(fps.1.max(1)) / f64::from(fps.0.max(1));
+    let frame_interval_ms = 1000.0 * f64::from(fps.1.max(1)) / f64::from(fps.0.max(1));
     let readout_ms = if settings.readout_ms > 0.0 {
         settings.readout_ms
     } else {
-        // Derive the readout from the frame rate: a tenth of a picture interval
-        // is a typical sensor readout.
         frame_interval_ms / 10.0
     };
     let exposure_ms = if settings.exposure_ms > 0.0 {
@@ -855,23 +1222,25 @@ fn plan_clip(
         readout_ms / height.max(1) as f64
     };
 
-    // Pass two: the per-picture correction. The skew removes the measured
-    // within-picture shear, the wobble removes the temporal residual of that
-    // shear, and the partial-exposure term removes the offset the exposure
-    // window leaves against the measured motion.
-    let motion_for = |index: usize| -> f64 {
+    let horiz_motion_for = |index: usize| -> f64 {
         if motions.is_empty() {
             return 0.0;
         }
         motions[index.min(motions.len() - 1)].horizontal
     };
-    let motion_residual_for = |index: usize| -> f64 {
-        if smoothed_motion.is_empty() {
+    let vert_motion_residual_for = |index: usize| -> f64 {
+        if smoothed_vert_motion.is_empty() {
             return 0.0;
         }
-        motion_for(index) - smoothed_motion[index.min(smoothed_motion.len() - 1)]
+        let i = index.min(smoothed_vert_motion.len() - 1);
+        vert_motion_series[i] - smoothed_vert_motion[i]
     };
 
+    // Pass two: the per-picture correction.
+    // Because `align_scanline` satisfies `src[y, x + slope * (y - ref)] ≈ src[ref, x]`,
+    // backward sampling `dst[y, x] = src[y, x + row_dx[y]]` removes shear with
+    // `+displacement` (not `-displacement`). Steady shear is scaled by
+    // `correction_strength` and temporal wobble residual by `wobble_strength`.
     let mut corrections: Vec<PictureCorrection> = Vec::with_capacity(frame_count);
     for index in 0..frame_count {
         let scan_direction = match settings.scan_direction.as_str() {
@@ -879,23 +1248,30 @@ fn plan_clip(
             other => other.to_owned(),
         };
         let scan_sign = if scan_direction == "bottom_up" { -1.0 } else { 1.0 };
-        let wobble_residual = shear_series[index] - smoothed_shear[index];
-        let motion = motion_for(index);
-        let motion_residual = motion_residual_for(index);
-        // The shift the scene travels during one scanline's exposure window.
-        let exposure_shift = motion / frame_interval_ms * exposure_ms;
+        let steady_slope = smoothed_slope[index];
+        let wobble_slope = shears[index].slope - steady_slope;
+        let horiz_motion = horiz_motion_for(index);
+        let vert_residual = vert_motion_residual_for(index);
+        // Only apply explicit partial-exposure compensation when the operator
+        // configured an explicit exposure_ms beyond the default per-row readout
+        // share (the measured pixel slope already captures natural readout skew).
+        let exposure_shift = if settings.exposure_ms > 0.0 {
+            horiz_motion / frame_interval_ms * exposure_ms
+        } else {
+            0.0
+        };
         let mut row_dx = vec![0.0f64; height];
         let mut row_dy = vec![0.0f64; height];
+        let denom = height.saturating_sub(1) as f64;
         for y in 0..height {
-            let ramp = y as f64 / (height.max(1) - 1) as f64 - 0.5;
-            let displacement = shears[index].slope * (y as f64 - reference_row as f64);
-            let skew = settings.correction_strength * displacement;
-            let wobble = settings.wobble_strength * wobble_residual * ramp * scan_sign;
-            let exposure =
-                settings.correction_strength * exposure_shift * ramp * scan_sign;
-            let vertical_wobble = settings.wobble_strength * motion_residual * ramp * 0.5;
-            row_dx[y] = -(skew + wobble + exposure);
-            row_dy[y] = -vertical_wobble;
+            let dy_ref = y as f64 - reference_row as f64;
+            let ramp = if denom > 0.0 { y as f64 / denom - 0.5 } else { 0.0 };
+            let skew = settings.correction_strength * steady_slope * dy_ref;
+            let wobble = settings.wobble_strength * wobble_slope * dy_ref;
+            let exposure = settings.correction_strength * exposure_shift * ramp * scan_sign;
+            let vertical_wobble = settings.wobble_strength * vert_residual * ramp * 0.5;
+            row_dx[y] = skew + wobble + exposure;
+            row_dy[y] = vertical_wobble;
         }
         corrections.push(PictureCorrection { row_dx, row_dy });
     }
@@ -917,6 +1293,274 @@ fn detect_scan_direction(shears: &[f64], motions: &[f64]) -> String {
 }
 
 // ---------------------------------------------------------------------------
+// Precision output encoding (R7)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OutputVideoCodec {
+    H264,
+    HevcPrecision,
+    Yuv16,
+    Rgba16,
+}
+
+impl OutputVideoCodec {
+    fn label(self, bit_depth: u8, chroma: ChromaSubsampling) -> &'static str {
+        match self {
+            OutputVideoCodec::H264 => "h264",
+            OutputVideoCodec::HevcPrecision => {
+                if bit_depth == 10 && chroma == ChromaSubsampling::Yuv420 {
+                    "hevc_main10"
+                } else {
+                    "hevc_rext"
+                }
+            }
+            OutputVideoCodec::Yuv16 => "yuv16",
+            OutputVideoCodec::Rgba16 => "b64a",
+        }
+    }
+}
+
+fn select_output_codec(
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+    has_alpha: bool,
+) -> (OutputVideoCodec, u8) {
+    if has_alpha {
+        (OutputVideoCodec::Rgba16, 16)
+    } else if bit_depth >= 16 {
+        (OutputVideoCodec::Yuv16, 16)
+    } else if bit_depth > 8 || chroma != ChromaSubsampling::Yuv420 {
+        let bd = match bit_depth {
+            10 | 12 => bit_depth,
+            _ if bit_depth > 10 => 12,
+            _ if bit_depth > 8 => 10,
+            _ => 8,
+        };
+        (OutputVideoCodec::HevcPrecision, bd)
+    } else {
+        (OutputVideoCodec::H264, 8)
+    }
+}
+
+fn frame_as_yuv(
+    frame: &PrecisionFrame,
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+    color: ColorMetadata,
+) -> YuvPicture {
+    match frame {
+        PrecisionFrame::Yuv(yuv) => {
+            if yuv.bit_depth() == bit_depth && yuv.chroma() == chroma {
+                yuv.clone()
+            } else {
+                yuv.convert(bit_depth, chroma)
+            }
+        }
+        PrecisionFrame::Rgb16(pic) => YuvPicture::from_picture(pic, bit_depth, chroma, color),
+    }
+}
+
+fn frame_as_rgb16(frame: &PrecisionFrame) -> Picture {
+    match frame {
+        PrecisionFrame::Rgb16(pic) => pic.clone(),
+        PrecisionFrame::Yuv(yuv) => yuv.to_picture16(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_precision_clip(
+    path: &Path,
+    width: usize,
+    height: usize,
+    fps: (u32, u32),
+    bit_depth: u8,
+    chroma: ChromaSubsampling,
+    has_alpha: bool,
+    color: ColorMetadata,
+    frames: &[PrecisionFrame],
+    audio: &[Soundtrack],
+    bitrate_kbps: u32,
+    yolo: bool,
+) -> R<(&'static str, u8)> {
+    if path.exists() {
+        return Err("The output already exists".into());
+    }
+    if frames.is_empty() {
+        return Err("Video has no pictures".into());
+    }
+    if fps.0 == 0 || fps.1 == 0 {
+        return Err("The picture rate is invalid".into());
+    }
+    let brand = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4" | "m4v") => Mp4Brand::Isom,
+        Some("mov") => Mp4Brand::QuickTime,
+        _ => return Err("Video output must be MP4 or MOV".into()),
+    };
+
+    for sound in audio {
+        if !matches!(sound.channels, 1 | 2 | 6)
+            || sound.sample_rate == 0
+            || sound.samples.len() % sound.channels != 0
+        {
+            return Err("The soundtrack format is unsupported by the AAC encoder".into());
+        }
+        if sound.samples.iter().any(|sample| !sample.is_finite()) {
+            return Err("The soundtrack contains a nonfinite sample".into());
+        }
+    }
+
+    let (codec, out_bit_depth) = select_output_codec(bit_depth, chroma, has_alpha);
+    if codec == OutputVideoCodec::H264
+        && (width < 16
+            || height < 16
+            || width % 2 != 0
+            || height % 2 != 0
+            || width > u32::MAX as usize
+            || height > u32::MAX as usize)
+    {
+        return Err("H.264 requires even picture dimensions of at least 16 pixels".into());
+    }
+
+    let fps_rounded = (u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1);
+    let fps_rounded =
+        u32::try_from(fps_rounded.max(1)).map_err(|_| "Picture rate exceeds encoder range")?;
+
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        fps_rounded,
+        &MediaTags::default(),
+        &[],
+    )?;
+    writer.set_yolo(yolo)?;
+    writer.set_brand(brand);
+    writer.set_picture_rate(fps.0, fps.1)?;
+    writer.set_color_info(
+        color.primaries,
+        color.transfer_characteristics,
+        color.matrix_coefficients,
+        color.full_range,
+    );
+
+    let audio_bitrate = if bitrate_kbps > 0 {
+        (bitrate_kbps / 8).clamp(96, 512)
+    } else {
+        256
+    };
+    let mut audio_encoders = Vec::with_capacity(audio.len());
+    for track in audio {
+        let rate = if matches!(
+            track.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            track.sample_rate
+        } else {
+            48_000
+        };
+        let enc = AacEncoder::new(rate, track.channels as u16, audio_bitrate);
+        let index = writer.add_audio(AudioTrackSpec::aac(
+            &track.name,
+            track.language,
+            enc.sample_rate,
+            enc.channels,
+            enc.audio_specific_config(),
+        ));
+        audio_encoders.push((index, enc, track));
+    }
+
+    match codec {
+        OutputVideoCodec::H264 => {
+            let eff_bitrate = if bitrate_kbps > 0 {
+                bitrate_kbps
+            } else {
+                DEFAULT_BITRATE_KBPS
+            };
+            let mut encoder = RealH264Encoder::new(width, height, fps_rounded, eff_bitrate);
+            let topology =
+                crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+            writer.set_video_config(encoder.avcc_record());
+            for (index, frame) in frames.iter().enumerate() {
+                let yuv = frame_as_yuv(frame, 8, ChromaSubsampling::Yuv420, color);
+                let (y, u, v) = yuv.to_yuv420p8();
+                let pts = (index as u128 * 1_000_000 * u128::from(fps.1) / u128::from(fps.0)) as u64;
+                let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, index == 0);
+                writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            }
+        }
+        OutputVideoCodec::HevcPrecision => {
+            let rc_mode = if bitrate_kbps == 0 {
+                RateControlMode::Lossless
+            } else {
+                RateControlMode::Vbr
+            };
+            let mut encoder = HevcPrecisionIntraEncoder::with_rate_control(
+                width,
+                height,
+                fps,
+                out_bit_depth,
+                chroma,
+                color,
+                bitrate_kbps.max(1),
+                None,
+                rc_mode,
+            )?;
+            writer.set_video_codec(*b"hvc1", *b"hvcC", encoder.hvcc());
+            for frame in frames {
+                let yuv = frame_as_yuv(frame, out_bit_depth, chroma, color);
+                let (sample, _) = encoder.encode_idr_hvcc_rc(&yuv)?;
+                writer.write_video_sample(&sample, true)?;
+            }
+        }
+        OutputVideoCodec::Yuv16 => {
+            let fourcc = yuv16_fourcc(chroma);
+            writer.set_video_codec(fourcc, [0; 4], Vec::new());
+            for frame in frames {
+                let yuv = frame_as_yuv(frame, 16, chroma, color);
+                let (_, packed) = pack_yuv16(&yuv)?;
+                writer.write_video_sample(&packed, true)?;
+            }
+        }
+        OutputVideoCodec::Rgba16 => {
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            for frame in frames {
+                let pic = frame_as_rgb16(frame);
+                let packed = pack_b64a(&pic);
+                writer.write_video_sample(&packed, true)?;
+            }
+        }
+    }
+
+    for (track, enc, sound) in &audio_encoders {
+        let mut pcm: Vec<i16> = sound
+            .samples
+            .iter()
+            .map(|sample| (sample.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+        if enc.sample_rate != sound.sample_rate {
+            pcm = resample_pcm_i16(&pcm, sound.channels, sound.sample_rate, enc.sample_rate);
+        }
+        let frame_len = 1024 * sound.channels;
+        if pcm.len() % frame_len != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+        }
+        for sample in enc.encode_pcm(&pcm, 0) {
+            writer.set_audio_frame_samples(*track, sample.samples_per_channel as u32);
+            writer.write_audio_sample(*track, &sample.data)?;
+        }
+    }
+
+    writer.finish()?;
+    Ok((codec.label(out_bit_depth, chroma), out_bit_depth))
+}
+
+// ---------------------------------------------------------------------------
 // The operation
 // ---------------------------------------------------------------------------
 
@@ -925,26 +1569,85 @@ pub fn operation(input: &Value) -> R<Value> {
     let request = validate_request(input)?;
     let settings = request.settings;
     let source = Path::new(&settings.source);
-    let clip = crate::footage::read(source)
+    let mode = shared_mode();
+    let yolo = mode.is_yolo();
+
+    // 1. Header-only probe BEFORE decoding any pixels or audio (R16).
+    let header = probe_precision_header(source)
         .map_err(|e| format!("Could not read {}: {e}", settings.source))?;
-    let width = clip.width;
-    let height = clip.height;
-    if width == 0 || height == 0 || clip.frames.is_empty() {
+    if header.width == 0 || header.height == 0 || header.frame_count == 0 {
         return Err("The clip holds no pictures".into());
     }
-    let frame_bytes = width
-        .checked_mul(height)
-        .and_then(|n| n.checked_mul(3))
-        .ok_or("Picture size overflows")?;
-    let _lease = reserve_budget(
-        (frame_bytes
-            .saturating_mul(clip.frames.len())
-            .saturating_mul(2)) as u64,
-    )?;
+    if settings.action == "preview" {
+        let _ = preview_index(&settings, header.frame_count, header.fps)?;
+    }
 
-    let (shears, motions, corrections) =
-        plan_clip(&clip.frames, width, height, clip.fps, &settings)?;
-    let search = search_radius_for(&settings, height);
+    // 2. Reserve the realistic peak working set BEFORE full decode (R16).
+    let source_file_bytes = std::fs::metadata(source).map(|m| m.len()).unwrap_or(0);
+    let planned_workers = resolve_workers(settings.workers, header.frame_count, mode);
+    let est_peak = estimate_peak_bytes(
+        header.width,
+        header.height,
+        header.frame_count,
+        header.bit_depth,
+        header.chroma,
+        header.has_alpha,
+        header.is_native_yuv,
+        header_audio_peak_bytes(&header),
+        source_file_bytes,
+        &settings,
+        planned_workers,
+        mode,
+    )?;
+    let mut lease = BudgetLease::reserve("rolling_shutter", est_peak, yolo)?;
+
+    // 3. Full-precision decode (R7).
+    let clip = read_precision(source)
+        .map_err(|e| format!("Could not read {}: {e}", settings.source))?;
+    let PrecisionClip {
+        width,
+        height,
+        fps,
+        bit_depth,
+        chroma,
+        has_alpha,
+        color,
+        frames,
+        audio,
+    } = clip;
+    if width == 0 || height == 0 || frames.is_empty() {
+        return Err("The clip holds no pictures".into());
+    }
+
+    // Reconcile the lease if a legacy container's header frame count was an estimate.
+    let workers = resolve_workers(settings.workers, frames.len(), mode);
+    let actual_is_native_yuv = matches!(frames.first(), Some(PrecisionFrame::Yuv(_)));
+    let actual_audio_bytes: u64 = audio
+        .iter()
+        .map(|s| (s.samples.len() * std::mem::size_of::<f32>()) as u64)
+        .sum();
+    let actual_peak = estimate_peak_bytes(
+        width,
+        height,
+        frames.len(),
+        bit_depth,
+        chroma,
+        has_alpha,
+        actual_is_native_yuv,
+        actual_audio_bytes.max(header_audio_peak_bytes(&header)),
+        source_file_bytes,
+        &settings,
+        workers,
+        mode,
+    )?;
+    if actual_peak > est_peak {
+        lease.resize("rolling_shutter", actual_peak, yolo)?;
+    }
+
+    let (shears, motions, corrections) = plan_clip(&frames, width, height, fps, &settings, mode)?;
+    let search = effective_shear_search_radius(&settings, width, height, mode);
+    let analysis_h = effective_analysis_height(&settings, height, mode);
+    let explicit_search = settings.search_radius > 0;
 
     match settings.action.as_str() {
         "analyze" => {
@@ -952,101 +1655,161 @@ pub fn operation(input: &Value) -> R<Value> {
                 &settings,
                 width,
                 height,
-                clip.fps,
+                fps,
+                bit_depth,
+                bit_depth,
+                chroma,
+                has_alpha,
+                None,
                 &shears,
                 &motions,
                 &[],
                 None,
+                search,
+                analysis_h,
+                workers,
+                mode,
             );
             write_report(&settings.report, &report)?;
             Ok(report)
         }
         "preview" => {
-            let index = preview_index(&settings, clip.frames.len(), clip.fps)?;
-            let mut destination = vec![0u8; frame_bytes];
-            warp_frame(
-                &clip.frames[index],
-                width,
-                height,
-                &mut destination,
-                &corrections[index].row_dx,
-                &corrections[index].row_dy,
+            let index = preview_index(&settings, frames.len(), fps)?;
+            let source_frame = frames.get(index).ok_or_else(|| {
+                format!(
+                    "Preview picture {index} is out of range for a clip with {} picture(s)",
+                    frames.len()
+                )
+            })?;
+            let correction = corrections.get(index).ok_or_else(|| {
+                format!(
+                    "Preview correction {index} is out of range for a clip with {} picture(s)",
+                    corrections.len()
+                )
+            })?;
+            let warped = warp_precision_frame(
+                source_frame,
+                &correction.row_dx,
+                &correction.row_dy,
                 border_of(&settings.border),
-            );
+            )?;
             let preview_path = preview_path(&settings)?;
-            write_ppm(Path::new(&preview_path), width, height, &destination)?;
+            write_preview_ppm(Path::new(&preview_path), &warped, bit_depth)?;
             let corrected_shear = measure_shear(
-                &rgb24_luma(&destination, width, height),
+                &frame_luma_u16(&warped),
                 width,
                 height,
                 search,
                 shears[index].reference_row,
+                explicit_search,
             );
             let report = measurement_report(
                 &settings,
                 width,
                 height,
-                clip.fps,
+                fps,
+                bit_depth,
+                bit_depth,
+                chroma,
+                has_alpha,
+                None,
                 &shears,
                 &motions,
-                &[corrected_shear.total],
+                &[corrected_shear.total.abs()],
                 Some(&preview_path),
+                search,
+                analysis_h,
+                workers,
+                mode,
             );
             write_report(&settings.report, &report)?;
             Ok(report)
         }
         _ => {
-            // correct: warp every picture in parallel and write the clip.
-            let workers = resolve_workers(settings.workers, clip.frames.len());
+            // correct: warp every picture in parallel at full source precision,
+            // drop the source frames before encoding (avoiding any 3x clone peak),
+            // write the high-precision clip, then drop warped frames before
+            // streaming re-read verification.
             let border = border_of(&settings.border);
-            let frames_ref = &clip.frames;
-            let corrections_ref = &corrections;
-            let warped = parallel_map(clip.frames.len(), workers, |index| {
-                let mut destination = vec![0u8; frame_bytes];
-                warp_frame(
-                    &frames_ref[index],
+            let warped_results: Vec<R<PrecisionFrame>> =
+                parallel_map(frames.len(), workers, |index| {
+                    warp_precision_frame(
+                        &frames[index],
+                        &corrections[index].row_dx,
+                        &corrections[index].row_dy,
+                        border,
+                    )
+                });
+            let mut warped = Vec::with_capacity(warped_results.len());
+            for item in warped_results {
+                warped.push(item?);
+            }
+            // Release source frames immediately so encoding never coexists with
+            // both source and warped frame buffers.
+            drop(frames);
+
+            let output = Path::new(&settings.output);
+            let (output_codec, output_bit_depth) = write_precision_clip(
+                output,
+                width,
+                height,
+                fps,
+                bit_depth,
+                chroma,
+                has_alpha,
+                color,
+                &warped,
+                &audio,
+                settings.bitrate_kbps,
+                yolo,
+            )
+            .map_err(|e| format!("Could not write {}: {e}", settings.output))?;
+
+            // Release warped frames and audio before streaming re-read verification.
+            drop(warped);
+            drop(audio);
+
+            let mut reader = PrecisionVideoReader::open(output, 2)
+                .map_err(|e| format!("Could not re-read {}: {e}", settings.output))?;
+            let written_count = reader.header().frame_count;
+            let mut output_shear = 0.0f64;
+            for index in 0..written_count {
+                let frame = reader
+                    .load_frame(index)
+                    .map_err(|e| format!("Could not re-read picture {index} of {}: {e}", settings.output))?;
+                let measured = measure_shear(
+                    &frame_luma_u16(&frame),
                     width,
                     height,
-                    &mut destination,
-                    &corrections_ref[index].row_dx,
-                    &corrections_ref[index].row_dy,
-                    border,
-                );
-                destination
-            });
-            let output = Path::new(&settings.output);
-            let mut corrected = clip.clone();
-            corrected.frames = warped;
-            crate::footage::write(output, &corrected, settings.bitrate_kbps)
-                .map_err(|e| format!("Could not write {}: {e}", settings.output))?;
-            // Re-read the written clip and measure its shear again, so the
-            // report carries the distortion the delivered file actually holds.
-            let written = crate::footage::read(output)
-                .map_err(|e| format!("Could not re-read {}: {e}", settings.output))?;
-            let output_shear = written
-                .frames
-                .iter()
-                .map(|frame| {
-                    measure_shear(
-                        &rgb24_luma(frame, width, height),
-                        width,
-                        height,
-                        search,
-                        height / 2,
-                    )
-                    .total
-                    .abs()
-                })
-                .fold(0.0f64, f64::max);
+                    search,
+                    height / 2,
+                    explicit_search,
+                )
+                .total
+                .abs();
+                output_shear = output_shear.max(measured);
+            }
+            drop(reader);
+            lease.release();
+
             let report = measurement_report(
                 &settings,
                 width,
                 height,
-                clip.fps,
+                fps,
+                bit_depth,
+                output_bit_depth,
+                chroma,
+                has_alpha,
+                Some(output_codec),
                 &shears,
                 &motions,
                 &[output_shear],
                 Some(&settings.output),
+                search,
+                analysis_h,
+                workers,
+                mode,
             );
             write_report(&settings.report, &report)?;
             Ok(report)
@@ -1055,13 +1818,45 @@ pub fn operation(input: &Value) -> R<Value> {
 }
 
 fn preview_index(settings: &Settings, frame_count: usize, fps: (u32, u32)) -> R<usize> {
+    if frame_count == 0 {
+        return Err("The clip holds no pictures".into());
+    }
+    let last = frame_count - 1;
     if let Some(frame) = settings.frame {
-        return Ok(frame.min(frame_count.saturating_sub(1)));
+        if frame >= frame_count {
+            return Err(format!(
+                "Preview frame {frame} is out of range for a clip with {frame_count} picture(s) (valid range: 0..={last})"
+            ));
+        }
+        return Ok(frame);
     }
     if let Some(timestamp_ms) = settings.timestamp_ms {
+        if !timestamp_ms.is_finite() || timestamp_ms < 0.0 {
+            return Err(format!(
+                "Preview timestamp_ms {timestamp_ms} is out of range"
+            ));
+        }
         let frame_rate = f64::from(fps.0.max(1)) / f64::from(fps.1.max(1));
-        let frame = (timestamp_ms / 1000.0 * frame_rate).round();
-        return Ok(frame.max(0.0) as usize);
+        let raw = timestamp_ms / 1000.0 * frame_rate;
+        if !raw.is_finite() || raw < 0.0 {
+            return Err(format!(
+                "Preview timestamp_ms {timestamp_ms} is out of range"
+            ));
+        }
+        let rounded = raw.round();
+        if rounded >= frame_count as f64 {
+            return Err(format!(
+                "Preview timestamp_ms {timestamp_ms} maps to picture {}, which is out of range for a clip with {frame_count} picture(s) (valid range: 0..={last})",
+                rounded as u128
+            ));
+        }
+        let index = rounded as usize;
+        if index >= frame_count {
+            return Err(format!(
+                "Preview timestamp_ms {timestamp_ms} maps to picture {index}, which is out of range for a clip with {frame_count} picture(s) (valid range: 0..={last})"
+            ));
+        }
+        return Ok(index);
     }
     Ok(frame_count / 2)
 }
@@ -1071,35 +1866,76 @@ fn preview_path(settings: &Settings) -> R<String> {
         let path = Path::new(&settings.output);
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("preview");
         let parent = path.parent().unwrap_or(Path::new("."));
-        return Ok(parent.join(format!("{stem}.preview.ppm")).to_string_lossy().into_owned());
+        return Ok(parent
+            .join(format!("{stem}.preview.ppm"))
+            .to_string_lossy()
+            .into_owned());
     }
     Ok("rolling-shutter.preview.ppm".into())
 }
 
 fn write_report(path: &Option<String>, report: &Value) -> R<()> {
     if let Some(path) = path {
-        std::fs::write(path, serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("Could not write the report {path}: {e}"))?;
+        std::fs::write(
+            path,
+            serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| format!("Could not write the report {path}: {e}"))?;
     }
     Ok(())
 }
 
-fn write_ppm(path: &Path, width: usize, height: usize, rgb: &[u8]) -> R<()> {
-    let end = rgb.len().min(width * height * 3);
-    let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
-    bytes.extend_from_slice(&rgb[..end]);
-    std::fs::write(path, bytes).map_err(|e| format!("Could not write {}: {e}", path.display()))
+fn write_preview_ppm(path: &Path, frame: &PrecisionFrame, bit_depth: u8) -> R<()> {
+    let pic = frame_as_rgb16(frame);
+    let width = pic.width() as usize;
+    let height = pic.height() as usize;
+    if bit_depth > 8 {
+        let mut bytes = format!("P6\n{width} {height}\n65535\n").into_bytes();
+        bytes.reserve(width * height * 6);
+        for c in pic.pixels() {
+            bytes.extend_from_slice(&c.r.to_be_bytes());
+            bytes.extend_from_slice(&c.g.to_be_bytes());
+            bytes.extend_from_slice(&c.b.to_be_bytes());
+        }
+        std::fs::write(path, bytes)
+            .map_err(|e| format!("Could not write {}: {e}", path.display()))
+    } else {
+        let rgb = pic.to_rgb24();
+        let end = rgb.len().min(width * height * 3);
+        let mut bytes = format!("P6\n{width} {height}\n255\n").into_bytes();
+        bytes.extend_from_slice(&rgb[..end]);
+        std::fs::write(path, bytes)
+            .map_err(|e| format!("Could not write {}: {e}", path.display()))
+    }
 }
 
+fn chroma_label(chroma: ChromaSubsampling) -> &'static str {
+    match chroma {
+        ChromaSubsampling::Yuv420 => "4:2:0",
+        ChromaSubsampling::Yuv422 => "4:2:2",
+        ChromaSubsampling::Yuv444 => "4:4:4",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn measurement_report(
     settings: &Settings,
     width: usize,
     height: usize,
     fps: (u32, u32),
+    bit_depth: u8,
+    output_bit_depth: u8,
+    chroma: ChromaSubsampling,
+    has_alpha: bool,
+    output_codec: Option<&str>,
     shears: &[ShearMeasurement],
     motions: &[PairMotion],
     output_shears: &[f64],
     preview: Option<&str>,
+    effective_search_radius: i32,
+    effective_analysis_height: usize,
+    effective_workers: usize,
+    mode: ResourceMode,
 ) -> Value {
     let input_shear = shears
         .iter()
@@ -1142,11 +1978,23 @@ fn measurement_report(
         "height": height,
         "fps": [fps.0, fps.1],
         "frames": shears.len(),
+        "bit_depth": bit_depth,
+        "output_bit_depth": output_bit_depth,
+        "chroma": chroma_label(chroma),
+        "has_alpha": has_alpha,
         "correction_strength": settings.correction_strength,
         "wobble_strength": settings.wobble_strength,
         "scan_direction": scan_direction,
         "scan_direction_setting": settings.scan_direction,
         "readout_ms": readout_ms,
+        "search_radius": settings.search_radius,
+        "effective_search_radius": effective_search_radius,
+        "refinements": settings.refinements,
+        "analysis_height": settings.analysis_height,
+        "effective_analysis_height": effective_analysis_height,
+        "workers": effective_workers,
+        "resource_mode": mode.key(),
+        "yolo_uncapped": mode.is_yolo(),
         "measurement": {
             "input_shear_pixels": input_shear,
             "output_shear_pixels": output_shears.first().copied().unwrap_or(input_shear),
@@ -1157,6 +2005,9 @@ fn measurement_report(
             "per_picture_motion": motions.iter().map(|motion| motion.horizontal).collect::<Vec<_>>(),
         },
     });
+    if let Some(codec) = output_codec {
+        report["output_codec"] = json!(codec);
+    }
     if let Some(preview) = preview {
         report["preview"] = json!(preview);
     }
@@ -1183,3 +2034,284 @@ pub const SAVED_DEFAULT_FIELDS: [&str; 12] = [
     "workers",
     "bitrate_kbps",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory_budget::{apply_shared_config, shared_config, BudgetConfig, Ceiling};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+
+    static BUDGET_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn test_dir(label: &str) -> PathBuf {
+        let base = std::env::var_os("CARGO_TARGET_TMPDIR")
+            .or_else(|| std::env::var_os("TMPDIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("bloat/tmp"));
+        let dir = base.join(format!(
+            "rolling-shutter-unit-{label}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create unit test dir");
+        dir
+    }
+
+    fn write_sheared_hevc10_mp4(
+        path: &Path,
+        width: usize,
+        height: usize,
+        frames: usize,
+        total_shear: f64,
+    ) {
+        let color = ColorMetadata::bt709();
+        let mut enc = HevcPrecisionIntraEncoder::with_rate_control(
+            width,
+            height,
+            (25, 1),
+            10,
+            ChromaSubsampling::Yuv420,
+            color,
+            8_000,
+            None,
+            RateControlMode::Lossless,
+        )
+        .expect("init 10-bit HEVC encoder");
+        let mut writer =
+            Mp4Writer::create(path, width as u32, height as u32, 25, &MediaTags::default(), &[])
+                .expect("create mp4 writer");
+        writer.set_picture_rate(25, 1).unwrap();
+        writer.set_color_info(
+            color.primaries,
+            color.transfer_characteristics,
+            color.matrix_coefficients,
+            color.full_range,
+        );
+        writer.set_video_codec(*b"hvc1", *b"hvcC", enc.hvcc());
+        let (cw, ch) = ChromaSubsampling::Yuv420.chroma_dimensions(width as u32, height as u32);
+        let denom = height.saturating_sub(1).max(1) as f64;
+        for f in 0..frames {
+            let mut y_plane = vec![0u16; width * height];
+            for y in 0..height {
+                let shift = total_shear * (y as f64 / denom) + f as f64;
+                for x in 0..width {
+                    // Single non-periodic vertical bar + 10-bit fine gradient to prove
+                    // both shear sign and >8-bit sample precision.
+                    let bar_center = width as f64 * 0.45 + shift;
+                    let half_w = (width as f64 * 0.12).max(2.0);
+                    let val = if (x as f64 - bar_center).abs() <= half_w {
+                        883u16 // non-multiple of 4 (distinct 10-bit code)
+                    } else {
+                        101u16 + ((x * 3) as u16 % 64)
+                    };
+                    y_plane[y * width + x] = val;
+                }
+            }
+            let cb = vec![512u16; (cw * ch) as usize];
+            let cr = vec![512u16; (cw * ch) as usize];
+            let yuv = YuvPicture::new(
+                width as u32,
+                height as u32,
+                10,
+                ChromaSubsampling::Yuv420,
+                color,
+                y_plane,
+                cb,
+                cr,
+                None,
+            )
+            .expect("build 10-bit YuvPicture");
+            let (sample, _) = enc.encode_idr_hvcc_rc(&yuv).expect("encode 10-bit HEVC");
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().expect("finish 10-bit HEVC MP4");
+    }
+
+    #[test]
+    fn preview_out_of_range_timestamp_and_frame_return_scoped_errors() {
+        let dir = test_dir("preview-oob");
+        let source = dir.join("two_frames.mp4");
+        write_sheared_hevc10_mp4(&source, 32, 32, 2, 4.0);
+        let preview_out = dir.join("out.mp4");
+
+        let err_ts = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": preview_out.to_string_lossy(),
+            "timestamp_ms": 10000.0,
+        }))
+        .expect_err("out-of-range timestamp_ms must return scoped error, not panic");
+        assert!(
+            err_ts.contains("out of range"),
+            "unexpected error for out-of-range timestamp_ms: {err_ts}"
+        );
+        assert!(!dir.join("out.preview.ppm").exists());
+
+        let err_neg = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "timestamp_ms": -5.0,
+        }))
+        .expect_err("negative timestamp_ms must return scoped error");
+        assert!(err_neg.contains("non-negative"), "unexpected error: {err_neg}");
+
+        let err_frame = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "frame": 5,
+        }))
+        .expect_err("out-of-range frame must return scoped error");
+        assert!(err_frame.contains("out of range"), "unexpected error: {err_frame}");
+    }
+
+    #[test]
+    fn correction_preserves_10bit_hevc_precision_and_reduces_shear() {
+        let dir = test_dir("hevc10-precision");
+        let source = dir.join("in10.mp4");
+        let output = dir.join("out10.mp4");
+        write_sheared_hevc10_mp4(&source, 64, 64, 2, 8.0);
+
+        let report = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "bitrate_kbps": 0,
+        }))
+        .expect("10-bit HEVC correction succeeds");
+
+        assert_eq!(report["bit_depth"], json!(10));
+        assert_eq!(report["output_bit_depth"], json!(10));
+        assert_eq!(report["output_codec"], json!("hevc_main10"));
+
+        let out_header = probe_precision_header(&output).expect("probe corrected 10-bit MP4");
+        assert_eq!(out_header.bit_depth, 10, "delivered clip must stay 10-bit");
+        assert_eq!(out_header.chroma, ChromaSubsampling::Yuv420);
+
+        let input_shear = report["measurement"]["input_shear_pixels"].as_f64().unwrap();
+        let output_shear = report["measurement"]["output_shear_pixels"].as_f64().unwrap();
+        assert!(
+            input_shear > 5.0,
+            "expected measurable input shear, got {input_shear}"
+        );
+        assert!(
+            output_shear < input_shear * 0.25,
+            "expected 10-bit correction to strongly reduce shear: in={input_shear}, out={output_shear}"
+        );
+
+        // Verify distinct 10-bit code values (not quantized to multiples of 4) survived.
+        let decoded = read_precision(&output).expect("re-read corrected 10-bit clip");
+        let y = match &decoded.frames[0] {
+            PrecisionFrame::Yuv(p) => p.y(),
+            _ => panic!("expected native 10-bit YUV frame"),
+        };
+        assert!(
+            y.iter().any(|&v| v % 4 != 0),
+            "10-bit sample LSBs must survive correction rather than being truncated to 8-bit"
+        );
+    }
+
+    #[test]
+    fn small_32x32_clip_correction_reduces_shear_instead_of_reversing() {
+        let dir = test_dir("small-32x32");
+        let source = dir.join("small32.mp4");
+        let output = dir.join("small32_out.mp4");
+        write_sheared_hevc10_mp4(&source, 32, 32, 2, 4.0);
+
+        let report = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }))
+        .expect("32x32 correction succeeds");
+
+        let input_shear = report["measurement"]["input_shear_pixels"].as_f64().unwrap();
+        let output_shear = report["measurement"]["output_shear_pixels"].as_f64().unwrap();
+        assert!(
+            input_shear > 2.5,
+            "expected ~4px input shear on 32x32 clip, got {input_shear}"
+        );
+        assert!(
+            output_shear < input_shear * 0.5,
+            "32x32 correction must reduce shear, not increase it: in={input_shear}, out={output_shear}"
+        );
+    }
+
+    #[test]
+    fn budget_acquired_before_decode_and_yolo_lifts_limits() {
+        let _guard = BUDGET_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_cfg = shared_config();
+
+        let dir = test_dir("budget-yolo");
+        let source = dir.join("clip.mp4");
+        let output = dir.join("clip_out.mp4");
+        write_sheared_hevc10_mp4(&source, 64, 64, 2, 6.0);
+
+        // Tight Standard ceiling smaller than the pre-decode working set must refuse before decode.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(1024),
+            reserve: None,
+        });
+        let budget_err = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }))
+        .expect_err("tight Standard ceiling must refuse before decoding");
+        assert!(
+            budget_err.contains("memory budget"),
+            "expected memory budget refusal, got: {budget_err}"
+        );
+        assert!(!output.exists(), "refused run must not create output");
+
+        // YOLO mode lifts software memory ceiling as well as search/refinement/analysis limits.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(1024),
+            reserve: None,
+        });
+        let yolo_report = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "search_radius": 1024,
+            "refinements": 12,
+        }))
+        .expect("YOLO mode must accept uncapped search_radius, refinements, and lift memory budget");
+        assert_eq!(yolo_report["resource_mode"], json!("yolo"));
+        assert_eq!(yolo_report["yolo_uncapped"], json!(true));
+        assert_eq!(yolo_report["search_radius"], json!(1024));
+        assert_eq!(yolo_report["refinements"], json!(12));
+        assert_eq!(yolo_report["effective_analysis_height"], json!(64));
+
+        // Restore previous shared config.
+        apply_shared_config(saved_cfg);
+    }
+
+    #[test]
+    fn search_radius_and_refinements_have_no_unconditional_ceilings() {
+        let req = validate_request(&json!({
+            "action": "analyze",
+            "source": "clip.mp4",
+            "search_radius": 2048,
+            "refinements": 16,
+            "correction_strength": 5.5,
+            "wobble_strength": 6.0,
+        }))
+        .expect("large search_radius, refinements, and strengths must be accepted");
+        assert_eq!(req.settings.search_radius, 2048);
+        assert_eq!(req.settings.refinements, 16);
+        assert_eq!(req.settings.correction_strength, 5.5);
+        assert_eq!(req.settings.wobble_strength, 6.0);
+
+        let err = validate_request(&json!({
+            "action": "analyze",
+            "source": "clip.mp4",
+            "refinements": 0,
+        }))
+        .expect_err("refinements=0 must be refused");
+        assert!(err.contains("at least 1"));
+    }
+}

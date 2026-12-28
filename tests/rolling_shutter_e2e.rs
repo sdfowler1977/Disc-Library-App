@@ -375,3 +375,289 @@ fn the_saved_default_carries_the_tuning_fields() {
     assert_eq!(report["wobble_strength"], json!(1.0));
     assert_eq!(report["readout_ms"], json!(12.5));
 }
+
+fn operation_raw(home: &Path, extra_args: &[&str], request: &Value) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .args(extra_args)
+        .arg("--rolling_shutter")
+        .arg(request.to_string())
+        .env_clear()
+        .env("HOME", home)
+        .env("DISC_LIBRARY_DATA", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("LIBVA_DRIVERS_PATH", "/nonexistent")
+        .current_dir(home)
+        .output()
+        .expect("the disc-library binary runs")
+}
+
+fn settings_set(home: &Path, assignment: &str) {
+    let output = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .arg("--settings-set")
+        .arg(assignment)
+        .env_clear()
+        .env("HOME", home)
+        .env("DISC_LIBRARY_DATA", home)
+        .env("XDG_CONFIG_HOME", home.join("config"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_DATA_HOME", home.join("data"))
+        .env("LIBVA_DRIVERS_PATH", "/nonexistent")
+        .current_dir(home)
+        .output()
+        .expect("the disc-library binary runs");
+    assert!(
+        output.status.success(),
+        "--settings-set {assignment} failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn ffprobe(args: &[&str]) -> String {
+    let out = Command::new("ffprobe")
+        .args(args)
+        .output()
+        .unwrap_or_else(|error| panic!("ffprobe could not run: {error}"));
+    assert!(
+        out.status.success(),
+        "ffprobe {args:?} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Builds a real 10-bit HEVC Main 10 (`yuv420p10le`) MP4 clip with a single
+/// non-periodic sheared vertical bar so shear direction and 10-bit precision
+/// are independently verifiable at arbitrary raster sizes (including 32x32).
+fn sheared_hevc10_clip(path: &Path, width: usize, height: usize, frames: usize, shear: i32) {
+    let center = (width as f64 * 0.45).round() as i32;
+    let half_bar = ((width as f64 * 0.14).round() as i32).max(2);
+    let geq = format!(
+        "geq=lum='if(lte(abs(X-({center}+N+floor(Y*{shear}/{height}))),{half_bar}),900,120)':cb=512:cr=512"
+    );
+    ffmpeg(&[
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("nullsrc=s={width}x{height}:r={FPS}"),
+        "-frames:v",
+        &frames.to_string(),
+        "-vf",
+        &format!("format=yuv420p10le,{geq}"),
+        "-c:v",
+        "libx265",
+        "-profile:v",
+        "main10",
+        "-pix_fmt",
+        "yuv420p10le",
+        "-x265-params",
+        "log-level=error:keyint=1",
+        "-y",
+        &path.to_string_lossy(),
+    ]);
+    assert!(path.is_file(), "the 10-bit HEVC clip was not written");
+}
+
+/// Regression: an out-of-range preview timestamp must return a scoped error
+/// rather than panicking past `frame_count`.
+#[test]
+fn preview_out_of_range_timestamp_returns_scoped_error_without_panic() {
+    let home = scratch_dir("preview-oob");
+    let source = home.join("two_frames.mp4");
+    sheared_hevc10_clip(&source, 64, 64, 2, 6);
+    let preview_output = home.join("oob.mp4");
+    let report_path = home.join("oob.report.json");
+
+    let out = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": preview_output.to_string_lossy(),
+            "report": report_path.to_string_lossy(),
+            "timestamp_ms": 10000.0,
+        }),
+    );
+    assert!(
+        !out.status.success(),
+        "out-of-range preview timestamp_ms must fail with a scoped error"
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(101),
+        "out-of-range preview must not panic (exit 101): stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("panicked at"),
+        "out-of-range preview panicked: {stderr}"
+    );
+    assert!(
+        stderr.contains("out of range"),
+        "expected scoped out-of-range message, got: {stderr}"
+    );
+    assert!(!home.join("oob.preview.ppm").exists());
+    assert!(!report_path.exists());
+
+    // Subsequent normal analyze remains completely healthy.
+    let ok = operation(
+        &home,
+        &json!({"action": "analyze", "source": source.to_string_lossy()}),
+    );
+    assert_eq!(ok["frames"], json!(2));
+}
+
+/// Regression: correction on 10-bit HEVC Main 10 preserves 10-bit precision
+/// end to end rather than truncating to 8-bit H.264.
+#[test]
+fn correct_preserves_10bit_hevc_precision_end_to_end() {
+    let home = scratch_dir("hevc10-precision");
+    let source = home.join("sheared10.mp4");
+    let output = home.join("corrected10.mp4");
+    sheared_hevc10_clip(&source, 128, 128, 2, 16);
+
+    let report = operation(
+        &home,
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(report["bit_depth"], json!(10));
+    assert_eq!(report["output_bit_depth"], json!(10));
+    assert_eq!(report["output_codec"], json!("hevc_main10"));
+    assert!(output.is_file(), "the corrected 10-bit clip was not written");
+
+    let probed = ffprobe(&[
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=codec_name,profile,pix_fmt",
+        "-of",
+        "csv=p=0",
+        &output.to_string_lossy(),
+    ]);
+    let probed = probed.trim();
+    assert!(
+        probed.contains("hevc") && probed.contains("yuv420p10le"),
+        "delivered clip lost 10-bit HEVC precision: ffprobe={probed:?}"
+    );
+
+    let input_shear = report["measurement"]["input_shear_pixels"].as_f64().unwrap();
+    let output_shear = report["measurement"]["output_shear_pixels"].as_f64().unwrap();
+    assert!(
+        input_shear > 8.0,
+        "expected strong input shear on 128x128 10-bit fixture, got {input_shear}"
+    );
+    assert!(
+        output_shear < input_shear * 0.35,
+        "10-bit correction failed to substantially reduce shear: in={input_shear}, out={output_shear}"
+    );
+}
+
+/// Regression: a valid small 32x32 10-bit HEVC clip must have its shear reduced
+/// rather than doubled or reversed.
+#[test]
+fn small_32x32_hevc10_clip_reduces_shear_instead_of_increasing() {
+    let home = scratch_dir("small-32x32");
+    let source = home.join("small32.mp4");
+    let output = home.join("small32_corrected.mp4");
+    sheared_hevc10_clip(&source, 32, 32, 2, 4);
+
+    let report = operation(
+        &home,
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    let input_shear = report["measurement"]["input_shear_pixels"].as_f64().unwrap();
+    let output_shear = report["measurement"]["output_shear_pixels"].as_f64().unwrap();
+    assert!(
+        input_shear > 2.0,
+        "expected measurable shear on 32x32 fixture, got {input_shear}"
+    );
+    assert!(
+        output_shear < input_shear,
+        "32x32 correction increased shear instead of reducing it: in={input_shear}, out={output_shear}"
+    );
+
+    grey_frame(&source, 0, &home.join("src32.gray"));
+    grey_frame(&output, 0, &home.join("out32.gray"));
+    let src_frame = std::fs::read(home.join("src32.gray")).expect("read 32x32 source gray");
+    let out_frame = std::fs::read(home.join("out32.gray")).expect("read 32x32 output gray");
+    let src_shift = measured_shear(&src_frame, 32, 32);
+    let out_shift = measured_shear(&out_frame, 32, 32);
+    assert!(
+        out_shift.abs() < src_shift.abs(),
+        "independent 32x32 top/bottom alignment did not decrease: src={src_shift}, out={out_shift}"
+    );
+}
+
+/// Regression: search_radius (>512) and refinements (>8) have no unconditional
+/// ceilings, and YOLO mode lifts software memory and analysis caps.
+#[test]
+fn uncapped_search_radius_refinements_and_yolo_budget_lifting() {
+    let home = scratch_dir("yolo-limits");
+    let source = home.join("clip.mp4");
+    let output = home.join("clip_out.mp4");
+    sheared_hevc10_clip(&source, 64, 64, 2, 6);
+
+    // Configure a tight Standard memory ceiling smaller than the clip working set.
+    settings_set(&home, "memory_budget.ceiling_bytes=1024");
+    let refused = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    assert!(
+        !refused.status.success(),
+        "tight Standard memory ceiling must refuse before full decode"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("memory budget"),
+        "expected memory budget refusal, got: {stderr}"
+    );
+    assert!(!output.exists(), "refused run must not create output");
+
+    // YOLO lifts the software memory budget and accepts uncapped search/refinements.
+    let yolo_out = operation_raw(
+        &home,
+        &["--yolo"],
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "search_radius": 1024,
+            "refinements": 12,
+        }),
+    );
+    assert!(
+        yolo_out.status.success(),
+        "YOLO analyze failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&yolo_out.stdout),
+        String::from_utf8_lossy(&yolo_out.stderr)
+    );
+    let report: Value =
+        serde_json::from_str(String::from_utf8_lossy(&yolo_out.stdout).trim()).unwrap();
+    assert_eq!(report["resource_mode"], json!("yolo"));
+    assert_eq!(report["yolo_uncapped"], json!(true));
+    assert_eq!(report["search_radius"], json!(1024));
+    assert_eq!(report["refinements"], json!(12));
+    assert_eq!(report["effective_analysis_height"], json!(64));
+}
