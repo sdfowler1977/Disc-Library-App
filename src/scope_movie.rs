@@ -1,5 +1,6 @@
 //! Lossless QuickTime picture export with source presentation cadence and audio.
 use crate::color_scopes::{reserve_budget, Frame};
+use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer, PcmDepth};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -776,8 +777,6 @@ fn visit_matroska(
         visit,
     )
 }
-
-use crate::media_pipeline::mp4::{AudioTrackSpec, Mp4Writer, PcmDepth};
 
 /// Keep the original presentation timestamps, including the last picture's
 /// duration. A common tick avoids overflowing a 32-bit sample delta for a

@@ -335,7 +335,7 @@ impl MatchParameters {
             for band in 0..bins {
                 let saturation = self.band_saturation[band];
                 let luminance = self.band_luminance.get(band).copied().unwrap_or(1.0);
-                if (saturation - 1.0).abs() < 1e-9 && (luminance - 1.0).abs() < 1e-9 {
+                if saturation == 1.0 && luminance == 1.0 {
                     continue;
                 }
                 let centre = (band as f64 + 0.5) * step;
@@ -359,7 +359,7 @@ impl MatchParameters {
                 });
             }
         }
-        if (self.saturation - 1.0).abs() > 1e-9 || self.hue_turn.abs() > 1e-9 {
+        if self.saturation != 1.0 || self.hue_turn != 0.0 {
             keys.push(Key {
                 range: HslRange::everything(),
                 correction: KeyCorrection {
@@ -538,7 +538,7 @@ impl Residual {
 /// The share one measurement is away from another.
 fn relative(reference: f64, corrected: f64) -> f64 {
     let scale = reference.abs().max(corrected.abs());
-    if scale <= 1e-9 {
+    if scale == 0.0 {
         return 0.0;
     }
     ((corrected - reference) / scale).abs()
@@ -771,8 +771,8 @@ fn distribution_correction(reference: &[f64], target: &[f64]) -> (f64, Vec<f64>)
     let before = scores[(best + bins - 1) % bins];
     let after = scores[(best + 1) % bins];
     let curve = before - 2.0 * best_score + after;
-    let shift = if curve.abs() > 1e-12 {
-        (0.5 * (before - after) / curve).clamp(-0.5, 0.5)
+    let shift = if curve < 0.0 {
+        0.5 * (before - after) / curve
     } else {
         0.0
     };
@@ -1348,7 +1348,7 @@ fn selection_of(input: &Value) -> R<VideoSelection> {
 struct Samples {
     frames: Vec<Frame>,
     movie: bool,
-    _lease: color_scopes::BudgetLease,
+    lease: Option<color_scopes::BudgetLease>,
 }
 
 /// Classify the decoded content, including one-frame movies and sources
@@ -1371,7 +1371,7 @@ fn sample_frames(path: &Path, count: usize, preserve: bool) -> R<Samples> {
     Ok(Samples {
         frames,
         movie,
-        _lease: lease,
+        lease: Some(lease),
     })
 }
 
@@ -1436,17 +1436,26 @@ pub fn operation(input: &Value) -> R<Value> {
         });
     }
 
-    solve_sequence(&reference, &mut shots, &options)?;
+    if options.strength > 0.0 {
+        solve_sequence(&reference, &mut shots, &options)?;
+    }
 
     // The strength is the share of the correction the picture takes, so it
     // is applied once the whole correction is known.
-    let neutral = MatchParameters::neutral(options.bins);
-    if options.strength < 1.0 {
+    if options.strength > 0.0 && options.strength < 1.0 {
+        let neutral = MatchParameters::neutral(options.bins);
         for shot in shots.iter_mut() {
             shot.parameters =
                 MatchParameters::blended(&neutral, &shot.parameters, options.strength);
             shot.after = measure_graded(&shot.samples.frames, &shot.parameters, &options)?;
         }
+    }
+
+    // Only the solved grade and measurements are needed for publication.
+    // Reclaim the decoded planes before opening a second full timeline.
+    for shot in &mut shots {
+        shot.samples.frames.clear();
+        shot.samples.lease = None;
     }
 
     match action.as_str() {
@@ -1477,7 +1486,7 @@ pub fn operation(input: &Value) -> R<Value> {
             color_scopes::validate_cube_output_path(&output)?;
             color_scopes::refuse_existing_destination(&output, "output")?;
             let grading = shots[0].parameters.to_json();
-            let mut request = grading.as_object().cloned().unwrap_or_default();
+            let mut request = grading.as_object().ok_or("Invalid grade controls")?.clone();
             request.insert("action".into(), json!("export_lut"));
             request.insert(
                 "lut_edge".into(),
@@ -1614,8 +1623,7 @@ fn match_targets(input: &Value, options: &MatchOptions, shots: &[Shot]) -> R<Vec
     let mut results = Vec::with_capacity(written.len());
     for (shot, (source, output)) in shots.iter().zip(written.iter()) {
         let request = shot.parameters.to_json();
-        let object = request.as_object().cloned().unwrap_or_default();
-        let mut request = object;
+        let mut request = request.as_object().ok_or("Invalid grade controls")?.clone();
         request.insert("action".into(), json!("grade"));
         request.insert("source".into(), json!(source));
         request.insert("output".into(), json!(output));
@@ -1645,12 +1653,48 @@ fn publish(result: Value, report: Option<PathBuf>) -> R<Value> {
     };
     let mut result = result;
     result["report"] = json!(path);
-    let written = result.clone();
-    let stage = color_scopes::Staged::new(&path, "report", |file| {
+    let published = color_scopes::Staged::new(&path, "report", |file| {
         let mut writer = std::io::BufWriter::new(file);
-        serde_json::to_writer_pretty(&mut writer, &written).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut writer, &result).map_err(|e| e.to_string())?;
         writer.flush().map_err(|e| e.to_string())
-    })?;
-    stage.publish()?;
+    })
+    .and_then(|stage| stage.publish());
+    if let Err(error) = published {
+        // A late report failure cannot undo an already delivered movie or LUT.
+        if result.get("outputs").is_none() && result.get("lut").is_none() {
+            return Err(error);
+        }
+        result.as_object_mut().unwrap().remove("report");
+        result["report_error"] = json!(error);
+    }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distribution_factors_retain_extreme_ratios_and_empty_bands() {
+        let (turn, factors) = distribution_correction(&[0.8, 0.2, 0.0], &[0.99999, 0.00001, 0.0]);
+        assert!(turn.abs() < 60.0);
+        assert!(factors[1] > 4.0 && factors[0] < 0.25, "{factors:?}");
+        assert!(factors.iter().all(|f| f.is_finite()));
+        let (_, factors) = distribution_correction(&[1.0, 0.0], &[0.9, 0.1]);
+        assert_eq!(factors[1], 0.0);
+    }
+
+    #[test]
+    fn impossible_storage_and_unknown_target_fields_fail_locally() {
+        let error = options_of(&json!({"distribution_bins":usize::MAX})).unwrap_err();
+        assert!(error.contains("distribution_bins"));
+        let error = targets_of(&json!({"targets":[{"path":"clip.avi","typo":1}]})).unwrap_err();
+        assert!(error.contains("typo"));
+        assert_eq!(
+            options_of(&json!({"iterations":usize::MAX}))
+                .unwrap()
+                .iterations,
+            usize::MAX
+        );
+    }
 }

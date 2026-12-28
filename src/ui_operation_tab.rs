@@ -18639,6 +18639,17 @@ mod operation_tests {
         }
         fs::write(&target, cool).unwrap();
 
+        // Live edits must win over saved defaults. Untouched controls still
+        // inherit them, including settings specific to a different action.
+        let defaults = serde_json::json!({
+            "distribution_bins": 12, "analysis_frames": 2, "iterations": 3,
+            "damping": 0.3, "contrast_damping": 0.2, "workers": 1, "lut_edge": 7
+        });
+        fs::write(
+            data.path.join("studio.json"),
+            serde_json::json!({"overrides":{"clip_color_match":defaults.to_string()}}).to_string(),
+        ).unwrap();
+
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1200, 750);
         app.action("operations_page").unwrap();
@@ -18696,6 +18707,7 @@ mod operation_tests {
         assert_eq!(response["iterations"], 70);
         assert_eq!(response["damping"], 0.85);
         assert_eq!(response["contrast_damping"], 0.5);
+        assert_eq!(response["workers"], 1);
         assert_eq!(label, "Match");
         assert!(lines[0].starts_with("Clip colour match"), "{lines:?}");
         assert!(

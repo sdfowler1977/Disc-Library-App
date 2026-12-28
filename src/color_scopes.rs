@@ -122,7 +122,9 @@ pub(crate) fn reserve_budget(bytes: u64) -> R<BudgetLease> {
     static LEASE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let id = LEASE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let name = format!("color_scopes:{id}");
-    let fresh = crate::memory_budget::measure();
+    // Sample live host RAM for each allocation without probing drivers for
+    // every decoded picture. The shared policy supplies device discovery.
+    let fresh = crate::memory_budget::measure_cached();
     {
         let mut ledger = crate::memory_budget::shared_ledger()
             .lock()
@@ -766,7 +768,9 @@ struct ChannelGrade {
 fn grade_sample(value: f64, controls: &ChannelGrade, pivot: f64) -> f64 {
     let lifted = value + controls.lift * (1.0 - value);
     let base = lifted.max(0.0);
-    let mid = if base <= pivot {
+    let mid = if controls.exponent == 1.0 {
+        base
+    } else if base <= pivot {
         pivot * (base / pivot).powf(controls.exponent)
     } else {
         pivot + (1.0 - pivot) * ((base - pivot) / (1.0 - pivot)).powf(controls.exponent)
@@ -2490,13 +2494,33 @@ impl GradingPipeline {
     /// bit grid once per stage, so a picture that passes through a pipeline of
     /// four stages is rounded four times and not once more.
     pub fn apply(&self, frame: &Frame, workers: usize) -> R<Frame> {
-        let graded = self.grade.apply(frame, workers)?;
-        let toned = self.tone.apply(&graded, workers)?;
-        let keyed = self.keys.apply(&toned, workers)?;
+        let keyed = self.apply_controls(frame, workers, &|| false)?;
         match &self.table {
             Some(table) => table.apply(&keyed, workers),
             None => Ok(keyed),
         }
+    }
+
+    /// Matching and export must use the same rounding and key order. Skip
+    /// identity stages without copying the planes or launching more workers.
+    fn apply_controls(&self, frame: &Frame, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Frame> {
+        if cancelled() {
+            return Err("Grade cancelled".into());
+        }
+        let mut graded = self.grade.apply(frame, workers)?;
+        if self.tone != ToneMaps::neutral() {
+            if cancelled() {
+                return Err("Grade cancelled".into());
+            }
+            graded = self.tone.apply(&graded, workers)?;
+        }
+        if !self.keys.keys.is_empty() {
+            if cancelled() {
+                return Err("Grade cancelled".into());
+            }
+            graded = self.keys.apply(&graded, workers)?;
+        }
+        Ok(graded)
     }
 }
 
@@ -2520,9 +2544,6 @@ pub const MAX_VECTORSCOPE_CELLS: usize = 1024;
 /// The largest number of bins along one axis of the histogram: one bin per
 /// distinct sixteen bit level.
 pub const MAX_HISTOGRAM_BINS: usize = LEVELS;
-
-/// The largest worker count a request may ask for.
-pub const MAX_WORKERS: usize = 1024;
 
 /// The cells along one edge of the vectorscope grid a request measures at
 /// when it names none. The grid belongs to the surface the plot is drawn on
@@ -3131,13 +3152,7 @@ fn validate_video_selection(input: &Value) -> R<VideoSelection> {
 }
 
 fn validate_workers(input: &Value) -> R<usize> {
-    let workers = count_of(input, "workers")?.unwrap_or(0);
-    if workers > MAX_WORKERS && !crate::memory_budget::shared_config().mode.is_yolo() {
-        return Err(format!(
-            "workers carries {workers}, which exceeds the maximum of {MAX_WORKERS} workers"
-        ));
-    }
-    Ok(workers)
+    Ok(count_of(input, "workers")?.unwrap_or(0))
 }
 
 fn validate_vectorscope_cells(input: &Value) -> R<usize> {
@@ -3574,18 +3589,7 @@ impl PictureGrade {
     }
 
     fn apply(&self, frame: &Frame, workers: usize, cancelled: &dyn Fn() -> bool) -> R<Frame> {
-        if cancelled() {
-            return Err("Grade cancelled".into());
-        }
-        let mut graded = self.pipeline.grade.apply(frame, workers)?;
-        if cancelled() {
-            return Err("Grade cancelled".into());
-        }
-        graded = self.pipeline.tone.apply(&graded, workers)?;
-        if cancelled() {
-            return Err("Grade cancelled".into());
-        }
-        graded = self.pipeline.keys.apply(&graded, workers)?;
+        let mut graded = self.pipeline.apply_controls(frame, workers, cancelled)?;
         if let Some(table) = &self.table {
             if cancelled() {
                 return Err("Grade cancelled".into());

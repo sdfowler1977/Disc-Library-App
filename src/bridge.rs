@@ -7739,11 +7739,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }),
                 );
                 props.insert("lut_intensity".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
-                let mut workers = json!({"type":"integer","minimum":0});
-                if !crate::memory_budget::shared_config().mode.is_yolo() {
-                    workers["maximum"] = json!(crate::color_scopes::MAX_WORKERS);
-                }
-                props.insert("workers".into(), workers);
+                props.insert("workers".into(), json!({"type":"integer","minimum":0}));
                 props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
                 props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
                 for wheel_key in [

@@ -6641,7 +6641,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "clip_color_match" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -7823,8 +7823,11 @@ fn scope_matroska_tags(track: &crate::legacy_footage::MatroskaVideoPackets) -> R
     Ok(tags)
 }
 
-fn scope_legacy_clip(path: &std::path::Path, format: &str, file_len: u64)
-    -> R<(crate::footage::Clip, [crate::color_scopes::BudgetLease; 2])> {
+fn scope_legacy_clip(
+    path: &std::path::Path,
+    format: &str,
+    file_len: u64,
+) -> R<(crate::footage::Clip, [crate::color_scopes::BudgetLease; 2])> {
     use std::io::Read;
     // The remaining legacy readers return a complete RGB clip. Charge their
     // decoded timeline before asking for it, independently of compression.
