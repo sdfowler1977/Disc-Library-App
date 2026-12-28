@@ -140,6 +140,8 @@ mod media_pipeline {
     pub mod av1_keyframe;
     #[path = "../../src/media_pipeline/hevc.rs"]
     pub mod hevc;
+    #[path = "../../src/media_pipeline/vp9.rs"]
+    pub mod vp9;
     #[path = "../../src/media_pipeline/vp9_keyframe.rs"]
     pub mod vp9_keyframe;
     #[cfg(test)]

@@ -1114,6 +1114,7 @@ impl App {
                     ("capcodec:h264", "H.264", codec_sel == "h264"),
                     ("capcodec:hevc", "HEVC", codec_sel == "hevc"),
                     ("capcodec:av1", "AV1", codec_sel == "av1"),
+                    ("capcodec:vp9", "VP9", codec_sel == "vp9"),
                 ],
             );
 
@@ -1258,6 +1259,7 @@ impl App {
                     ("cs_codec:h264", "H.264", cs_codec == crate::capture_studio_widgets::VideoCodec::H264),
                     ("cs_codec:hevc", "HEVC", cs_codec == crate::capture_studio_widgets::VideoCodec::Hevc),
                     ("cs_codec:av1", "AV1", cs_codec == crate::capture_studio_widgets::VideoCodec::Av1),
+                    ("cs_codec:vp9", "VP9", cs_codec == crate::capture_studio_widgets::VideoCodec::Vp9),
                 ],
             );
             self.seg_row(

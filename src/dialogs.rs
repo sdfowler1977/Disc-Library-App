@@ -2145,6 +2145,7 @@ impl App {
             "capcodec:h264" => self.edit.extra.capture_codec = "h264".into(),
             "capcodec:hevc" => self.edit.extra.capture_codec = "hevc".into(),
             "capcodec:av1" => self.edit.extra.capture_codec = "av1".into(),
+            "capcodec:vp9" => self.edit.extra.capture_codec = "vp9".into(),
             "captiming:cfr" => self.edit.extra.capture_timing = "cfr".into(),
             "captiming:vfr" => self.edit.extra.capture_timing = "vfr".into(),
             "capcontainer:mp4" => {
@@ -3904,7 +3905,8 @@ impl App {
                 let next = match self.capture_studio.codec() {
                     crate::capture_studio_widgets::VideoCodec::H264 => "cs_codec:hevc",
                     crate::capture_studio_widgets::VideoCodec::Hevc => "cs_codec:av1",
-                    crate::capture_studio_widgets::VideoCodec::Av1 => "cs_codec:h264",
+                    crate::capture_studio_widgets::VideoCodec::Av1 => "cs_codec:vp9",
+                    crate::capture_studio_widgets::VideoCodec::Vp9 => "cs_codec:h264",
                 };
                 let _ = self.action(next);
             }

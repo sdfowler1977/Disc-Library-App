@@ -790,10 +790,11 @@ fn the_codec_cfr_audio_and_transition_controls_move_the_state() {
     assert_eq!(VideoCodec::H264.label(), "h264");
     assert_eq!(VideoCodec::Hevc.label(), "hevc");
     assert_eq!(VideoCodec::Av1.label(), "av1");
+    assert_eq!(VideoCodec::Vp9.label(), "vp9");
     assert_eq!(VideoCodec::parse("h264"), Some(VideoCodec::H264));
     assert_eq!(VideoCodec::parse("hevc"), Some(VideoCodec::Hevc));
     assert_eq!(VideoCodec::parse("av1"), Some(VideoCodec::Av1));
-    assert_eq!(VideoCodec::parse("vp9"), None);
+    assert_eq!(VideoCodec::parse("vp9"), Some(VideoCodec::Vp9));
 
     assert!(!studio.constant_frame_rate());
     studio
@@ -1049,7 +1050,7 @@ fn the_studio_binding_answers_every_command_it_declares() {
     ));
     // A command with a bad parameter is refused.
     assert!(matches!(
-        studio.run_command("select_codec", Some("vp9")),
+        studio.run_command("select_codec", Some("x265")),
         Err(BindingError::Engine { .. })
     ));
 }

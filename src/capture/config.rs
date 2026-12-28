@@ -915,6 +915,8 @@ mod tests {
     fn validation_refuses_unknown_encode_keys() {
         let mut s = EngineSettings::default();
         s.studio.video_codec = "vp9".into();
+        assert!(s.validate().is_ok());
+        s.studio.video_codec = "x265".into();
         assert!(s.validate().is_err());
         s.studio.video_codec = "av1".into();
         assert!(s.validate().is_ok());

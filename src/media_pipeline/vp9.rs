@@ -1109,6 +1109,9 @@ fn parse_compressed_header(
     ctx: &mut Vp9Context,
 ) -> Result<CompressedHeaderState, String> {
     let mut dec = BoolDecoder::new(data)?;
+    if dec.read_bool(128) {
+        return Err("VP9 compressed header marker bit set".into());
+    }
 
     let tx_mode = if hdr.lossless {
         0
@@ -2089,6 +2092,9 @@ impl Vp9Decoder {
         ch_dim: usize,
     ) -> Result<(), String> {
         let mut dec = BoolDecoder::new(tile_bytes)?;
+        if dec.read_bool(128) {
+            return Err("VP9 tile marker bit set".into());
+        }
         let mi_cols = hdr.width.div_ceil(8);
         let mi_rows = hdr.height.div_ceil(8);
         let mut above_nz_y = vec![0u8; mi_cols * 2];
@@ -2615,6 +2621,7 @@ pub fn encode_vp9_frame(
 
     // 1. Build compressed header
     let mut ch_enc = BoolEncoder::new();
+    ch_enc.write_bool(false, 128); // marker bit: first bool of the compressed header
     if !lossless {
         ch_enc.write_literal(0, 2); // tx_mode = ONLY_4X4
     }
@@ -2731,6 +2738,7 @@ pub fn encode_vp9_frame(
 
     // 3. Encode single tile (8x8 leaf blocks via recursive superblock partition)
     let mut tenc = BoolEncoder::new();
+    tenc.write_bool(false, 128); // marker bit: first bool of the tile's entropy partition
     let dc_q = vp9_dc_q(i32::from(base_q_idx), 8);
     let ac_q = vp9_ac_q(i32::from(base_q_idx), 8);
     let mut recon_y = vec![128u16; width * height];

@@ -8150,6 +8150,9 @@ fn map_profile_video_encoder(codec: &str) -> Option<&'static str> {
     if low.contains("av1") {
         return Some("av1");
     }
+    if low.contains("vp9") || low.contains("vp09") {
+        return Some("vp9");
+    }
     if low.contains("hevc") || low.contains("265") {
         return Some("hevc");
     }

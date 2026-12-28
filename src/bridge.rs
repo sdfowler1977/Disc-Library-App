@@ -164,7 +164,7 @@ use sha2::{Digest, Sha256};
 
 
 /// The codec names the encode profile accepts.
-const CODECS: [&str; 3] = ["h264", "hevc", "av1"];
+const CODECS: [&str; 4] = ["h264", "hevc", "av1", "vp9"];
 
 /// One structured studio event: what happened, when, and the bounded detail.
 #[derive(Clone, Debug)]
@@ -960,7 +960,7 @@ fn validate_studio_action_schema(action: &Action) -> R<()> {
                 let lower = codec.to_ascii_lowercase();
                 if !CODECS.contains(&lower.as_str()) {
                     return Err(format!(
-                        "line {}: unknown codec '{codec}' (expected h264, hevc or av1)",
+                        "line {}: unknown codec '{codec}' (expected h264, hevc, av1 or vp9)",
                         action.line
                     ));
                 }
@@ -3002,7 +3002,7 @@ impl Studio {
     fn encode_profile_select(&self, codec: &str, preference: Option<&str>) -> R<V> {
         let codec = codec.to_ascii_lowercase();
         if !CODECS.contains(&codec.as_str()) {
-            return Err(format!("The codec '{codec}' is not one of h264, hevc or av1"));
+            return Err(format!("The codec '{codec}' is not one of h264, hevc, av1 or vp9"));
         }
         let (result, event) = {
             let mut st = self.lock();
@@ -5609,7 +5609,7 @@ impl Desktop {
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
  tool("audio_gain","Set one audio track's gain in finite decibels.","track:n gain_db"),
  tool("recover_recording","Inspect or recover an interrupted crash-safe Hybrid MP4 recording in place.","path recover?:b"),
- tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1 preference?:auto|software|hardware"),
+ tool("encode_profile","Select the encode profile: the codec and the encoder preference the next capture records with.","codec:h264|hevc|av1|vp9 preference?:auto|software|hardware"),
  tool("replay_save","Save retained media as a clip. source_wav reads and packs a wave file when supplied; an empty replay cannot be saved. Width and height describe the clip canvas.","duration_seconds:n width?:n height?:n name? source_wav? resource_mode?:standard|performance|yolo"),
  tool("studio_export","Write the studio configuration - scenes, mixer, profile, ring and playbook list - to a file.",""),
  tool("playbook_run","Run a capture playbook by file name from the playbooks folder with optional variable overrides.","name vars? variables?"),

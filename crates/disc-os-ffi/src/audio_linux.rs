@@ -576,6 +576,7 @@ mod linux_impl {
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
     use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixStream;
     use std::path::{Path, PathBuf};
@@ -844,6 +845,9 @@ mod linux_impl {
     const EPIPE: i32 = 32;
     const EAGAIN: i32 = 11;
     const EINTR: i32 = 4;
+    /// Linux `open(2)` O_NONBLOCK; the value 0o4000 is stable on every
+    /// Linux architecture this crate builds for.
+    const O_NONBLOCK: i32 = 0o4000;
 
     const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> usize {
         (dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)
@@ -920,7 +924,16 @@ mod linux_impl {
     }
 
     fn open_alsa_kernel_device(node_path: &str, channels: u32) -> Option<File> {
-        let file = OpenOptions::new().read(true).write(true).open(node_path).ok()?;
+        // A kernel PCM node another process holds blocks open(2) until the
+        // holder releases it. O_NONBLOCK turns that wait into an immediate
+        // EBUSY so the caller falls through to the next candidate node instead
+        // of hanging the capture worker before its first frame.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(node_path)
+            .ok()?;
         let fd = file.as_raw_fd();
         let mut hw = init_alsa_hw_params(channels);
         // SAFETY: `fd` is a valid kernel `/dev/snd/pcmC*D*c` descriptor and `hw`

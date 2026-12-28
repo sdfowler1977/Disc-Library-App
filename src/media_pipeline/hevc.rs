@@ -27,6 +27,7 @@
 
 pub use crate::hevc_root::hevc::*;
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::compute::{ComputeTopology, SyncPtr, parallel_map};
@@ -273,19 +274,89 @@ fn init_hevc_contexts(slice_qp_y: i32) -> [CabacCtx; HEVC_CONTEXT_COUNT] {
 
 /// Forward `N x N` DCT-II matching the decoder's inverse transform scaling.
 ///
-/// The decoder synthesizes a residual as `M^T . C . M` over the submatrix of
-/// the 32-point IDCT matrix; this computes the matching forward form
-/// `M . R . M^T` over the same submatrix so that dequantizing the quantized
-/// coefficients and running the decoder's inverse transform reproduces the
-/// source residual to within the quantizer step.
-fn fdct2d(residual: &[i32], n: usize) -> Vec<i32> {
+/// The fixed-point inverse of the decoder's transform matrix for one transform
+/// size. `M[k][i] = IDCT_MATRIX_32[k * (32 / n)][i]` is the matrix the
+/// decoder's `idct_1d` applies; entry `[k * n + i]` holds
+/// `round((M⁻¹)[k][i] * 2^24)`. The inverse is a constant of the table, so it
+/// is computed once per size with Gauss-Jordan over f64 and cached; f64
+/// arithmetic here is deterministic across runs.
+fn decoder_matrix_inverse(n: usize) -> &'static [i64] {
+    static CACHE: OnceLock<(Vec<i64>, Vec<i64>)> = OnceLock::new();
+    let (n16, n8) = CACHE.get_or_init(|| (inverse_at_scale(16), inverse_at_scale(8)));
+    if n == 16 {
+        n16
+    } else {
+        n8
+    }
+}
+
+fn inverse_at_scale(n: usize) -> Vec<i64> {
+    const SCALE: f64 = (1i64 << 24) as f64;
     let step = 32 / n;
+    // Gauss-Jordan on [M | I] over f64, the identity half at column offset n.
+    let mut a = vec![0f64; n * 2 * n];
+    for k in 0..n {
+        for i in 0..n {
+            a[k * 2 * n + i] = i64::from(IDCT_MATRIX_32[k * step][i]) as f64;
+            a[k * 2 * n + n + k] = 1.0;
+        }
+    }
+    for col in 0..n {
+        let mut pivot = col;
+        for r in col + 1..n {
+            if a[r * 2 * n + col].abs() > a[pivot * 2 * n + col].abs() {
+                pivot = r;
+            }
+        }
+        if pivot != col {
+            for j in 0..2 * n {
+                a.swap(col * 2 * n + j, pivot * 2 * n + j);
+            }
+        }
+        let pv = a[col * 2 * n + col];
+        for j in 0..2 * n {
+            a[col * 2 * n + j] /= pv;
+        }
+        for r in 0..n {
+            if r == col {
+                continue;
+            }
+            let f = a[r * 2 * n + col];
+            if f == 0.0 {
+                continue;
+            }
+            for j in 0..2 * n {
+                a[r * 2 * n + j] -= f * a[col * 2 * n + j];
+            }
+        }
+    }
+    let mut out = vec![0i64; n * n];
+    for k in 0..n {
+        for i in 0..n {
+            out[k * n + i] = (a[k * 2 * n + n + i] * SCALE).round() as i64;
+        }
+    }
+    out
+}
+
+/// The decoder synthesizes a residual as `Mᵀ · C · M >> 19` over the even-row
+/// submatrix of the 32-point IDCT matrix. Those rows are not mutually
+/// orthogonal, so the plain product `Mᵀ · R · M` is not the inverse of that
+/// synthesis and the reconstruction shrinks the residual by roughly a tenth.
+/// This computes the true inverse `2^32 · (Mᵀ)⁻¹ · R · M⁻¹` in fixed point:
+/// the first pass applies `(Mᵀ)⁻¹` at scale 2^24, the second applies `M⁻¹`,
+/// and the product's 2^48 rescales down to the 2^32 that the decoder's 2^19
+/// shift and the quantizer/dequantizer pair's 2^13 ratio demand, so
+/// dequantizing and inverse-transforming reproduces the source residual to
+/// within the quantizer step.
+fn fdct2d(residual: &[i32], n: usize) -> Vec<i32> {
+    let inv = decoder_matrix_inverse(n);
     let mut first = vec![0i64; n * n];
     for i in 0..n {
         for j in 0..n {
             let mut acc = 0i64;
             for k in 0..n {
-                acc += i64::from(IDCT_MATRIX_32[k * step][i]) * i64::from(residual[k * n + j]);
+                acc += inv[k * n + i] * i64::from(residual[k * n + j]);
             }
             first[i * n + j] = acc;
         }
@@ -295,9 +366,9 @@ fn fdct2d(residual: &[i32], n: usize) -> Vec<i32> {
         for j in 0..n {
             let mut acc = 0i64;
             for k in 0..n {
-                acc += i64::from(first[i * n + k]) * i64::from(IDCT_MATRIX_32[j * step][k]);
+                acc += first[i * n + k] * inv[k * n + j];
             }
-            out[i * n + j] = acc as i32;
+            out[i * n + j] = ((acc + (1i64 << 15)) >> 16) as i32;
         }
     }
     out
@@ -1343,4 +1414,5 @@ mod tests {
             assert_eq!(frames.2.len(), 1);
         }
     }
+
 }

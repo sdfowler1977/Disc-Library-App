@@ -11015,6 +11015,11 @@ mod tests {
                     Some((48_000, 2)),
                 );
                 opts.video_codec = RecordingVideoCodec::Av1;
+                // The bit-exact reconstruction below is the lossless contract: it
+                // needs the lossless Av1IntraEncoder path. The vbr rate control
+                // codes through the lossy RealAv1Encoder, which cannot reconstruct
+                // these high-frequency frames sample-for-sample.
+                opts.rate_control = "lossless".into();
                 let mut sink = ContainerMediaSink::create(&out, opts).unwrap();
                 for bgra in &frames_bgra {
                     sink.push_bgra(bgra).unwrap();

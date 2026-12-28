@@ -478,11 +478,12 @@ fn basic_default_records_standard_mp4_and_professional_default_records_crash_saf
 
 #[test]
 fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
-    // Test MKV (with HEVC + FLAC), MOV (with HEVC + 24-bit PCM), MPEG-TS (with H.264 + AC-3),
-    // FLV (with H.264 + AAC), and fMP4 (with H.264 + AAC) via real Studio recordings,
-    // plus CLI --capture-container mkv / mov / ts.
+    // Test MKV (with HEVC + FLAC and VP9 + FLAC), MOV (with HEVC + 24-bit PCM),
+    // MPEG-TS (with H.264 + AC-3), FLV (with H.264 + AAC), and fMP4 (with H.264 + AAC)
+    // via real Studio recordings, plus CLI --capture-container mkv / mov / ts.
     let cases = [
         ("mkv", "hevc", "flac", 16, "matroska", "hevc", "flac"),
+        ("mkv", "vp9", "flac", 16, "matroska", "vp9", "flac"),
         ("mov", "hevc", "pcm", 24, "mov", "hevc", "pcm_s24le"),
         ("ts", "h264", "ac3", 16, "mpegts", "h264", "ac3"),
         ("flv", "h264", "aac", 16, "flv", "h264", "aac"),
@@ -566,6 +567,11 @@ fn all_selectable_containers_and_codecs_record_real_non_spoofed_media() {
             streams.iter().any(|s| s["codec_name"] == expected_a),
             "container {container}: expected audio codec {expected_a}, got {streams:?}"
         );
+        if v_enc == "vp9" {
+            let keep = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bloat/scratch/vp9probe");
+            let _ = fs::create_dir_all(&keep);
+            let _ = fs::copy(&out_path, keep.join("rec_mkv.mkv"));
+        }
         assert_ffmpeg_decodes_cleanly(&out_path);
     }
 

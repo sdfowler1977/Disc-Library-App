@@ -1352,6 +1352,8 @@ pub enum VideoCodec {
     Hevc,
     /// The AV1 picture path.
     Av1,
+    /// The VP9 picture path.
+    Vp9,
 }
 
 impl VideoCodec {
@@ -1361,6 +1363,7 @@ impl VideoCodec {
             VideoCodec::H264 => "h264",
             VideoCodec::Hevc => "hevc",
             VideoCodec::Av1 => "av1",
+            VideoCodec::Vp9 => "vp9",
         }
     }
 
@@ -1370,6 +1373,7 @@ impl VideoCodec {
             "h264" => Some(VideoCodec::H264),
             "hevc" => Some(VideoCodec::Hevc),
             "av1" => Some(VideoCodec::Av1),
+            "vp9" => Some(VideoCodec::Vp9),
             _ => None,
         }
     }
