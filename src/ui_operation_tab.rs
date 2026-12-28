@@ -4467,6 +4467,76 @@ fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String>
     lines
 }
 
+fn format_openexr_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("export");
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    if action == "probe" {
+        let version = response["version"].as_u64().unwrap_or(0);
+        let compression = response["compression"].as_str().unwrap_or("unknown");
+        let line_order = response["line_order"].as_str().unwrap_or("unknown");
+        lines.push(format!(
+            "{width} x {height} · OpenEXR {version} · {compression}"
+        ));
+        let chunks = response["chunk_count"].as_u64().unwrap_or(0);
+        let per_chunk = response["lines_per_chunk"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Line order {line_order} · {chunks} chunks of {per_chunk} lines"
+        ));
+        let mut names = Vec::new();
+        let mut storage = Vec::new();
+        if let Some(channels) = response["channels"].as_array() {
+            for channel in channels {
+                if let Some(name) = channel["name"].as_str() {
+                    names.push(name.to_owned());
+                }
+                if let Some(kind) = channel["pixel_type"].as_str() {
+                    storage.push(kind.to_owned());
+                }
+            }
+        }
+        if !names.is_empty() {
+            lines.push(format!(
+                "Channels {} · {}",
+                names.join(", "),
+                storage.join(", ")
+            ));
+        }
+        if let Some(path) = response["path"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("File: {path}"));
+        }
+        return lines;
+    }
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let compression = response["compression"].as_str().unwrap_or("zip");
+    let pixel_type = response["pixel_type"].as_str().unwrap_or("half");
+    let channels = response["channels"].as_str().unwrap_or("rgb");
+    lines.push(format!(
+        "{width} x {height} · {frames} frames · OpenEXR {pixel_type} {compression}"
+    ));
+    let mut details = format!("Channels {channels}");
+    if let Some(workers) = response["workers"].as_u64() {
+        details.push_str(&format!(" · workers {workers}"));
+    }
+    lines.push(details);
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    push_wrapped(&mut lines, format!("File: {first}"));
+                } else {
+                    push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn format_webp_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -7911,6 +7981,9 @@ fn operation_result_lines(
         }
         if kind == "qoi_sequence" {
             let lines = format_qoi_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
         }
         if kind == "bmp_sequence" {
             let lines = format_bmp_sequence_lines(resp);
@@ -7922,6 +7995,12 @@ fn operation_result_lines(
             let lines = format_cineon_sequence_export_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Cineon"));
+            }
+        }
+        if kind == "openexr_sequence_export" {
+            let lines = format_openexr_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "OpenEXR"));
             }
         }
         if kind == "dvd_remote" {
@@ -9804,6 +9883,7 @@ impl OperationPanel {
                 | "premiere_ingest"
                 | "broadcast_capture"
                 | "cineon_sequence_export"
+                | "openexr_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
         ) || self.kind == "legacy_intake"
@@ -10289,11 +10369,18 @@ impl OperationPanel {
             if self.kind == "scene_collections" && (self.action != "relink" || key != "replacements") {
                 continue;
             }
-            if self.kind == "cineon_sequence_export" && self.action != "export" && key == "sources" {
+            if matches!(self.kind, "cineon_sequence_export" | "openexr_sequence_export")
+                && self.action != "export"
+                && key == "sources"
+            {
                 continue;
             }
             if !rows.is_empty() {
-                if matches!(self.kind, "timeline_edl" | "qoi_sequence" | "cineon_sequence_export") && key == "sources" {
+                if matches!(
+                    self.kind,
+                    "timeline_edl" | "qoi_sequence" | "cineon_sequence_export" | "openexr_sequence_export"
+                ) && key == "sources"
+                {
                     let mut map = serde_json::Map::new();
                     for row in rows {
                         map.insert(row["reel"].as_str().ok_or("Enter reel")?.into(),
@@ -11465,7 +11552,7 @@ impl App {
                 "master_iso"
             } else if value == "scene_cut" {
                 "analyze"
-            } else if value == "cineon_sequence_export" {
+            } else if matches!(value, "cineon_sequence_export" | "openexr_sequence_export") {
                 "export"
             } else if value == "midi_control" {
                 "devices"
@@ -14225,7 +14312,9 @@ impl App {
                     "Photos in order".into()
                 } else if self.operation.kind == "clip_color_match" {
                     "Target clips or pictures".into()
-                } else if self.operation.kind == "cineon_sequence_export" && key == "sources" {
+                } else if matches!(self.operation.kind, "cineon_sequence_export" | "openexr_sequence_export")
+                    && key == "sources"
+                {
                     "Reel sources".into()
                 } else {
                     key.replace('_', " ")
@@ -27013,6 +27102,137 @@ mod operation_tests {
         assert_eq!(label, "Cineon");
         assert!(lines[0].contains("2 frames"), "{lines:?}");
         assert!(lines[0].contains("16-bit linear Cineon"), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
+    }
+
+    #[test]
+    fn openexr_sequence_export_gui_exports_a_timeline_and_formats_result() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("openexr-sequence-gui");
+
+        let write_reel = |path: &std::path::Path, r: u16, g: u16, b: u16| {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                path,
+                4,
+                2,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+            let mut sample = Vec::with_capacity(4 * 2 * 8);
+            for _ in 0..8 {
+                sample.extend_from_slice(&65_535u16.to_be_bytes());
+                sample.extend_from_slice(&r.to_be_bytes());
+                sample.extend_from_slice(&g.to_be_bytes());
+                sample.extend_from_slice(&b.to_be_bytes());
+            }
+            writer.write_video_sample(&sample, true).unwrap();
+            writer.write_video_sample(&sample, true).unwrap();
+            writer.finish().unwrap();
+        };
+
+        let reel_a = data.path.join("reel_a.mov");
+        let reel_b = data.path.join("reel_b.mov");
+        write_reel(&reel_a, 60_000, 10_000, 20_000);
+        write_reel(&reel_b, 10_000, 50_000, 40_000);
+        let edl = data.path.join("openexr.edl");
+        std::fs::write(
+            &edl,
+            "TITLE: GUI OPENEXR\nFCM: NON-DROP FRAME\n001  REELA    V     C        01:00:00:00 01:00:00:01 00:00:00:00 00:00:00:01\n002  REELB    V     C        01:00:00:00 01:00:00:01 00:00:00:01 00:00:00:02\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:openexr_sequence_export").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output_dir"),
+            "OpenEXR panel page 0 must expose output_dir"
+        );
+        // Sixteen fields page nine at a time, so the reel sources land on page 1.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:list:sources"),
+            "OpenEXR panel page 1 must expose the timeline reel sources list"
+        );
+
+        // Populate the reel sources list via the native popup.
+        app.action("op:list:sources").unwrap();
+        for (reel, path) in [("REELA", &reel_a), ("REELB", &reel_b)] {
+            app.action("op:cell:reel").unwrap();
+            app.input(reel);
+            app.action("op:cell:path").unwrap();
+            app.input(path.to_str().unwrap());
+            app.action("op:row").unwrap();
+        }
+        app.action("op:row-close").unwrap();
+
+        let output = data.path.join("openexr-gui-out");
+        app.action("op:field:output_dir").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:field:text_file").unwrap();
+        app.input(edl.to_str().unwrap());
+        app.action("op:choice:compression:zip").unwrap();
+        app.action("op:choice:pixel_type:float").unwrap();
+        app.action("op:choice:channels:rgb").unwrap();
+
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["sources"]["REELA"], reel_a.to_str().unwrap());
+        assert_eq!(payload["sources"]["REELB"], reel_b.to_str().unwrap());
+        assert!(payload["text"].as_str().unwrap().contains("REELA"));
+
+        execute(&mut app, &mut canvas);
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("OpenEXR GUI export records response");
+        assert_eq!(response["frames"], 2);
+        assert_eq!(response["compression"], "zip");
+        assert_eq!(response["pixel_type"], "float");
+        let files = response["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2);
+
+        // The exported pictures read back sample for sample through the probe.
+        for (index, (r, g, b)) in [(60_000u16, 10_000u16, 20_000u16), (10_000, 50_000, 40_000)]
+            .into_iter()
+            .enumerate()
+        {
+            let request = serde_json::json!({
+                "action": "probe",
+                "source": files[index].as_str().unwrap(),
+            });
+            let probed = crate::openexr_sequence::operation(&request)
+                .unwrap_or_else(|e| panic!("the probe reads the export: {e}"));
+            let samples = probed["samples"].as_array().expect("the probe carries samples");
+            let scale = 65_535.0f64;
+            assert!(
+                (samples[0].as_f64().unwrap() - f64::from(b) / scale).abs() < 1e-6,
+                "frame {index} carries the blue sample of its reel"
+            );
+            assert!(
+                (samples[1].as_f64().unwrap() - f64::from(g) / scale).abs() < 1e-6,
+                "frame {index} carries the green sample of its reel"
+            );
+            assert!(
+                (samples[2].as_f64().unwrap() - f64::from(r) / scale).abs() < 1e-6,
+                "frame {index} carries the red sample of its reel"
+            );
+        }
+
+        let (lines, label) = operation_result_lines("openexr_sequence_export", Some(response), "")
+            .expect("OpenEXR GUI result formats");
+        assert_eq!(label, "OpenEXR");
+        assert!(lines[0].contains("2 frames"), "{lines:?}");
+        assert!(lines[0].contains("OpenEXR float zip"), "{lines:?}");
+        assert!(lines.iter().all(|line| line.chars().count() <= 108), "{lines:?}");
         assert!(lines.iter().all(|l| !l.trim_start().starts_with('{')));
     }
 

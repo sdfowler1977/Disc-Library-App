@@ -564,7 +564,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["output"] = json!({"type":"string"});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
             }
-            "cineon_sequence_export" => {
+            "cineon_sequence_export" | "openexr_sequence_export" => {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
                 props["text_file"] = json!({"type":"string"});

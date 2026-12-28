@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:2a46da9330ac69d63c8ca8ae520de2b871ff81885a050935c707bf38efabbe8b",
+  "content_digest": "sha256:dadb84876db0895f9d3112a0a47fe025dd31c3de1edb141f0dacec898dfb490f",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -262,6 +262,28 @@
         "reference_low_value:float",
         "reference_high_code:float",
         "reference_high_value:float",
+        "fps:uint",
+        "denominator:uint",
+        "text:text",
+        "text_file:path",
+        "sources:list:reel.text|path.path"
+      ]
+    },
+    "openexr_sequence_export": {
+      "label": "OpenEXR sequence export",
+      "actions": ["export", "probe"],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "compression:choice:none|rle|zips|zip|pxr24",
+        "pixel_type:choice:half|float",
+        "channels:choice:rgb|rgba",
+        "name_pattern:text",
+        "frame_digits:uint",
+        "first_frame:uint",
+        "frame_count:uint",
+        "frame_step:uint",
+        "cache_frames:uint",
         "fps:uint",
         "denominator:uint",
         "text:text",

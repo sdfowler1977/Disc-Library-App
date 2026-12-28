@@ -2050,3 +2050,111 @@ fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() 
         );
     }
 }
+
+#[test]
+fn openexr_sequence_export_settings_validate_compressions_and_sources() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_text("openexr_sequence_export.compression").unwrap(), "zip");
+    assert_eq!(reg.get_text("openexr_sequence_export.pixel_type").unwrap(), "half");
+    assert_eq!(reg.get_text("openexr_sequence_export.channels").unwrap(), "rgb");
+    assert_eq!(reg.get_text("openexr_sequence_export.name_pattern").unwrap(), "{name}_{frame}.exr");
+    assert_eq!(reg.get_int("openexr_sequence_export.frame_digits").unwrap(), 4);
+    assert_eq!(reg.get_int("openexr_sequence_export.cache_frames").unwrap(), 4);
+    assert_eq!(reg.get_text("openexr_sequence_export.text_file").unwrap(), "");
+    assert_eq!(reg.get_text("openexr_sequence_export.sources").unwrap(), "");
+
+    for compression in ["none", "rle", "zips", "zip", "pxr24"] {
+        reg.set_user(
+            "openexr_sequence_export.compression",
+            SettingValue::Text(compression.into()),
+        )
+        .expect("compression accepts a codec the encoder writes");
+    }
+    assert!(
+        reg.set_user(
+            "openexr_sequence_export.compression",
+            SettingValue::Text("dwaa".into()),
+        )
+        .is_err(),
+        "compression rejects a codec the encoder cannot write"
+    );
+    for pixel_type in ["half", "float"] {
+        reg.set_user(
+            "openexr_sequence_export.pixel_type",
+            SettingValue::Text(pixel_type.into()),
+        )
+        .expect("pixel_type accepts a storage the encoder writes");
+    }
+    for channels in ["rgb", "rgba"] {
+        reg.set_user(
+            "openexr_sequence_export.channels",
+            SettingValue::Text(channels.into()),
+        )
+        .expect("channels accepts a channel set the encoder writes");
+    }
+
+    reg.set_user(
+        "openexr_sequence_export.text_file",
+        SettingValue::Text("/media/edit.edl".into()),
+    )
+    .expect("text_file accepts path text");
+    reg.set_user(
+        "openexr_sequence_export.sources",
+        SettingValue::Text(r#"{"REELA":"/media/a.mov","REELB":"/media/b.mov"}"#.into()),
+    )
+    .expect("sources accepts JSON object");
+    reg.set_user(
+        "openexr_sequence_export.sources",
+        SettingValue::Text(r#"[{"reel":"REELA","path":"/media/a.mov"}]"#.into()),
+    )
+    .expect("sources accepts JSON array of reel rows");
+    reg.set_user(
+        "openexr_sequence_export.sources",
+        SettingValue::Text(String::new()),
+    )
+    .expect("sources accepts empty string");
+
+    for bad in [
+        "not json",
+        "123",
+        r#"{"REELA":42}"#,
+        r#"{"":"/media/a.mov"}"#,
+        r#"[{"reel":"REELA"}]"#,
+        r#"[{"path":"/media/a.mov"}]"#,
+    ] {
+        assert!(
+            reg.set_user(
+                "openexr_sequence_export.sources",
+                SettingValue::Text(bad.into()),
+            )
+            .is_err(),
+            "openexr_sequence_export.sources must reject {bad}"
+        );
+    }
+
+    // The numeric rows carry the floors the encoder itself enforces.
+    for bad in [0i64, -1] {
+        assert!(
+            reg.set_user("openexr_sequence_export.frame_digits", SettingValue::Int(bad))
+                .is_err(),
+            "openexr_sequence_export.frame_digits must reject {bad}"
+        );
+    }
+    for good in [1i64, 4, 12] {
+        assert!(
+            reg.set_user("openexr_sequence_export.frame_digits", SettingValue::Int(good))
+                .is_ok(),
+            "openexr_sequence_export.frame_digits must accept {good}"
+        );
+    }
+    assert!(
+        reg.set_user("openexr_sequence_export.frame_step", SettingValue::Int(0))
+            .is_err(),
+        "openexr_sequence_export.frame_step must reject zero"
+    );
+    assert!(
+        reg.set_user("openexr_sequence_export.cache_frames", SettingValue::Int(1))
+            .is_err(),
+        "openexr_sequence_export.cache_frames must reject a single slot"
+    );
+}

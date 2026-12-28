@@ -119,6 +119,7 @@ mod footage;
 mod legacy_footage;
 mod alpha_channel;
 mod cineon_sequence;
+mod openexr_sequence;
 mod webp;
 mod webp_sequence;
 mod qoi_sequence;

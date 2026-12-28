@@ -7854,6 +7854,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
+        "openexr_sequence_export" => Some("openexr_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
@@ -7963,7 +7964,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             {
                 continue;
             }
-            if name == "cineon_sequence_export" {
+            if matches!(name, "cineon_sequence_export" | "openexr_sequence_export") {
                 let is_probe = explicit
                     .get("action")
                     .or_else(|| fields.get("action"))
@@ -8140,19 +8141,23 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     continue;
                 }
             }
-            if name == "cineon_sequence_export" && field == "text_file" {
+            if matches!(name, "cineon_sequence_export" | "openexr_sequence_export")
+                && field == "text_file"
+            {
                 if value.as_str().map(str::trim).unwrap_or("").is_empty() {
                     continue;
                 }
             }
-            if name == "cineon_sequence_export" && field == "sources" {
+            if matches!(name, "cineon_sequence_export" | "openexr_sequence_export")
+                && field == "sources"
+            {
                 if let Some(raw) = value.as_str() {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
                     let parsed: Value = serde_json::from_str(trimmed)
-                        .map_err(|e| format!("cineon_sequence_export.sources: {e}"))?;
+                        .map_err(|e| format!("{name}.sources: {e}"))?;
                     fields.insert(field.into(), parsed);
                     continue;
                 }
@@ -8602,6 +8607,7 @@ pub(crate) fn run_operation(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
+        "openexr_sequence_export" => crate::openexr_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),

@@ -994,8 +994,9 @@ pub enum Rule {
     SourceFiltersJson,
     /// Optional JSON object mapping source keys to per-source render delays.
     RenderDelaySourcesJson,
-    /// Optional JSON object or array mapping Cineon timeline reel names to media paths.
-    CineonSourcesJson,
+    /// Optional JSON object or array mapping timeline reel names to media
+    /// paths, shared by the sequence export operations.
+    SequenceSourcesJson,
     /// Optional ISO 639-1/639-2 language specification for recorded audio tracks.
     AudioTrackLanguages,
     /// Positive rational (`N/D`) or decimal frame rate text (e.g. `"25"`, `"29.97"`, `"30000/1001"`).
@@ -1279,9 +1280,9 @@ impl Rule {
                 Some(text) => crate::render_delay_filter::validate_sources_json(text),
                 None => Err("render_delay.sources must be JSON text".to_owned()),
             },
-            Rule::CineonSourcesJson => match value.as_text() {
-                Some(text) => validate_cineon_sources_json(text),
-                None => Err("cineon_sequence_export.sources must be JSON text".to_owned()),
+            Rule::SequenceSourcesJson => match value.as_text() {
+                Some(text) => validate_sequence_sources_json(text),
+                None => Err("the timeline reel sources must be JSON text".to_owned()),
             },
             Rule::AudioTrackLanguages => match value.as_text() {
                 Some(text) => parse_audio_track_languages(text).map(|_| ()),
@@ -1295,23 +1296,21 @@ impl Rule {
     }
 }
 
-fn validate_cineon_sources_json(raw: &str) -> Result<(), String> {
+fn validate_sequence_sources_json(raw: &str) -> Result<(), String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(());
     }
     let parsed: Value = serde_json::from_str(trimmed)
-        .map_err(|e| format!("cineon_sequence_export.sources must be valid JSON: {e}"))?;
+        .map_err(|e| format!("the reel sources must be valid JSON: {e}"))?;
     match parsed {
         Value::Object(map) => {
             for (reel, path) in map {
                 if reel.trim().is_empty() {
-                    return Err("cineon_sequence_export.sources contains an empty reel name".into());
+                    return Err("the reel sources contain an empty reel name".into());
                 }
                 if path.as_str().map(str::trim).unwrap_or("").is_empty() {
-                    return Err(format!(
-                        "cineon_sequence_export.sources reel '{reel}' must name a non-empty path"
-                    ));
+                    return Err(format!("the reel sources entry '{reel}' must name a non-empty path"));
                 }
             }
             Ok(())
@@ -1319,23 +1318,19 @@ fn validate_cineon_sources_json(raw: &str) -> Result<(), String> {
         Value::Array(rows) => {
             for (index, row) in rows.iter().enumerate() {
                 let obj = row.as_object().ok_or_else(|| {
-                    format!("cineon_sequence_export.sources[{index}] must be an object with reel and path")
+                    format!("the reel sources row {index} must be an object with reel and path")
                 })?;
                 if obj.get("reel").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
-                    return Err(format!(
-                        "cineon_sequence_export.sources[{index}] must carry a non-empty reel"
-                    ));
+                    return Err(format!("the reel sources row {index} must carry a non-empty reel"));
                 }
                 if obj.get("path").and_then(Value::as_str).map(str::trim).unwrap_or("").is_empty() {
-                    return Err(format!(
-                        "cineon_sequence_export.sources[{index}] must carry a non-empty path"
-                    ));
+                    return Err(format!("the reel sources row {index} must carry a non-empty path"));
                 }
             }
             Ok(())
         }
         _ => Err(
-            "cineon_sequence_export.sources must be a JSON object mapping reel names to paths or an array of {reel, path}"
+            "the reel sources must be a JSON object mapping reel names to paths or an array of {reel, path}"
                 .into(),
         ),
     }
@@ -5036,6 +5031,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "openexr_sequence_export",
+        "OpenEXR sequence export (source, output_dir, compression, pixel_type, channels, frame range, naming, timeline text/text_file/sources, probe)",
+        "{}",
+    ),
+    (
         "webp_sequence",
         "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
@@ -5903,7 +5903,65 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.push(descriptor(
         "cineon_sequence_export.sources", "Cineon sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
-        SettingValue::Text(String::new()), Rule::CineonSourcesJson, BOTH_MODES, 2,
+        SettingValue::Text(String::new()), Rule::SequenceSourcesJson, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.compression", "OpenEXR sequence export pixel compression", ValueType::Text, Unit::Choice,
+        SettingValue::Text("zip".into()),
+        Rule::Choice(&["none", "rle", "zips", "zip", "pxr24"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.pixel_type", "OpenEXR sequence export sample storage", ValueType::Text, Unit::Choice,
+        SettingValue::Text("half".into()), Rule::Choice(&["half", "float"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.channels", "OpenEXR sequence export channel set", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb".into()), Rule::Choice(&["rgb", "rgba"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.name_pattern", "OpenEXR sequence export output name pattern", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_{frame}.exr".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.output_dir", "OpenEXR sequence export output folder", ValueType::Text, Unit::Folder,
+        SettingValue::Text("".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.frame_digits", "OpenEXR sequence export frame number digits", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::BoundedInt { min: 1, max: 12 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.first_frame", "OpenEXR sequence export first frame", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.frame_count", "OpenEXR sequence export frame count (zero for all)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.frame_step", "OpenEXR sequence export frame step", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.cache_frames", "OpenEXR sequence export pictures held in memory", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::BoundedInt { min: 2, max: i64::MAX }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.fps", "OpenEXR sequence export timeline frame rate numerator", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(24), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.denominator", "OpenEXR sequence export timeline frame rate denominator", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.text_file", "OpenEXR sequence export timeline EDL file path", ValueType::Text, Unit::Folder,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "openexr_sequence_export.sources", "OpenEXR sequence export timeline reel sources (JSON map or array)", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::SequenceSourcesJson, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "webp_sequence.mode", "WebP sequence encoding", ValueType::Text, Unit::Choice,
@@ -9374,6 +9432,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("alpha_channel_export.")
         || key == "cineon_sequence_export"
         || key.starts_with("cineon_sequence_export.")
+        || key == "openexr_sequence_export"
+        || key.starts_with("openexr_sequence_export.")
         || key == "webp_sequence"
         || key.starts_with("webp_sequence.")
         || key == "qoi_sequence"
