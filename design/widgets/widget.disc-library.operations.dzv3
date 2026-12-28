@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:568d37ab842d2187822376a23fc1e6fefda725d679c808d88cba7c194f38ab2f",
+  "content_digest": "sha256:5b2a12b5070daf03734c790cffe9807cc874f5f2d2c9f1fc2be31ae937cfaab0",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -281,6 +281,33 @@
         "number_width:uint"
       ]
     },
+    "bmp_sequence": {
+      "label": "Bitmap sequence export",
+      "actions": [
+        "export",
+        "export_timeline",
+        "status"
+      ],
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "sources:list:reel.text|path.path",
+        "output:path",
+        "bit_depth:uint",
+        "row_order:choice:top_down|bottom_up",
+        "alpha:choice:source|opaque",
+        "frame_start:uint",
+        "frame_end:uint",
+        "fps:uint",
+        "denominator:uint",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool",
+        "workers:uint",
+        "yolo:bool"
+      ]
+    },
     "keyframe_motion": {
       "label": "Keyframe motion",
       "fields": [
@@ -378,6 +405,25 @@
         "channel_layout:choice:source|mono|stereo|surround_2_1|surround_3_0|surround_4_0|surround_5_0|surround_5_1|surround_7_1",
         "channels:uint",
         "channel_map:text"
+      ]
+    },
+    "game_capture": {
+      "label": "Game capture",
+      "actions": [
+        "list_targets",
+        "status",
+        "capture"
+      ],
+      "fields": [
+        "target:text",
+        "method:choice:auto|graphics|hook|window",
+        "cursor:bool",
+        "fallback:bool",
+        "follow:bool",
+        "poll_ms:uint",
+        "output:path",
+        "width:uint",
+        "height:uint"
       ]
     },
     "disc_mastering": {
@@ -1820,6 +1866,11 @@
         "workers:uint",
         "yolo:bool"
       ]
+    },
+    "scene_cut": {
+      "label": "Scene cut detection",
+      "actions": ["analyze", "export", "cut"],
+      "fields": ["source:path", "output:path", "overwrite:bool", "cut_mode:choice:segments|chaptered", "bitrate_kbps:uint", "stream_copy:bool", "workers:uint", "max_frames:uint", "histogram_bins:uint", "block_size:uint", "block_delta:uint", "block_change_percent:uint", "adaptive_window:uint", "cut_margin_percent:uint", "cut_gap_frames:uint", "black_threshold:uint", "black_spread:uint", "black_min_frames:uint", "freeze_threshold:uint", "freeze_min_frames:uint"]
     },
     "library_export": {
       "label": "Library export",

@@ -304,6 +304,201 @@ pub struct WindowInfo {
     pub monitor_index: Option<usize>,
 }
 
+/// One top-level window as a game capture target needs to see it: the
+/// identity a user picks by, the live geometry a follow reads, and the two
+/// state bits that decide which capture method can serve the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GameTarget {
+    /// Stable textual identity. A window server identifier on X11, a decimal
+    /// window handle on Windows.
+    pub id: String,
+    pub title: String,
+    /// The window class or application id, which is what a launcher or a
+    /// desktop entry names a program by.
+    pub class: String,
+    /// Owning process identifier when the window server reports one; `None`
+    /// when absent (for example an X11 client that never sets `_NET_WM_PID`).
+    pub pid: Option<u32>,
+    pub bounds: CaptureRect,
+    /// The window is mapped and can be captured.
+    pub visible: bool,
+    /// The desktop reports the window as covering its display edge to edge.
+    pub fullscreen: bool,
+    /// The window holds the desktop input focus.
+    pub focused: bool,
+}
+
+/// Which capture method a target can be served by. `Hook` is the in-house
+/// window observer path; it exists only where the desktop exposes window
+/// events to an out-of-context observer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMethod {
+    /// Let the engine choose from what the desktop and the target allow.
+    Auto,
+    /// The operating system graphics path: display duplication or the
+    /// windowed graphics capture session.
+    Graphics,
+    /// The in-house window observer path.
+    Hook,
+    /// Plain window capture of the target's on-screen region.
+    Window,
+}
+
+impl CaptureMethod {
+    /// The name a setting or a request uses for this method.
+    pub fn label(self) -> &'static str {
+        match self {
+            CaptureMethod::Auto => "auto",
+            CaptureMethod::Graphics => "graphics",
+            CaptureMethod::Hook => "hook",
+            CaptureMethod::Window => "window",
+        }
+    }
+
+    /// Every method name a caller may name, in the order the engine prefers
+    /// them when a request asks for `auto`.
+    pub fn all() -> [CaptureMethod; 4] {
+        [
+            CaptureMethod::Auto,
+            CaptureMethod::Graphics,
+            CaptureMethod::Hook,
+            CaptureMethod::Window,
+        ]
+    }
+}
+
+/// What changed on an observed target since the last check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowChange {
+    /// A move, resize or restack event was reported for the window.
+    pub geometry: bool,
+    /// The window's fullscreen state changed.
+    pub fullscreen: bool,
+    /// The window gained or lost the input focus.
+    pub focus: bool,
+    /// The window was destroyed or unmapped.
+    pub gone: bool,
+}
+
+impl WindowChange {
+    /// True when any part of the target moved, resized or changed state.
+    pub fn any(self) -> bool {
+        self.geometry || self.fullscreen || self.focus || self.gone
+    }
+}
+
+/// An in-house observer attached to one target window. It reports when the
+/// desktop moves, resizes, restacks, refocuses or destroys the window, so a
+/// capture can follow the target instead of polling blindly.
+pub struct WindowObserver {
+    id: String,
+    last: GameTarget,
+    #[cfg(windows)]
+    hook: isize,
+    #[cfg(target_os = "linux")]
+    display: *mut std::ffi::c_void,
+}
+
+impl WindowObserver {
+    /// The target this observer watches.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The last state the observer read.
+    pub fn state(&self) -> &GameTarget {
+        &self.last
+    }
+
+    /// Report and clear what changed on the target since the previous call.
+    /// Both the in-house observer and a fresh read of the desktop contribute;
+    /// neither can hide a change the other saw.
+    pub fn changed(&mut self) -> WindowChange {
+        let current = game_target(&self.id);
+        #[cfg(target_os = "linux")]
+        let change = platform::observer_delta(&mut self.display, &self.id, current.as_ref(), &self.last);
+        #[cfg(not(target_os = "linux"))]
+        let change = platform::observer_delta(current.as_ref(), &self.last);
+        if let Some(current) = current {
+            self.last = current;
+        }
+        change
+    }
+}
+
+impl Drop for WindowObserver {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        platform::release_observer(self.hook);
+        #[cfg(target_os = "linux")]
+        platform::release_observer(&mut self.display);
+    }
+}
+
+/// Every candidate game or application window on the desktop.
+pub fn game_targets() -> Vec<GameTarget> {
+    #[cfg(windows)]
+    {
+        platform::game_targets()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::game_targets()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    Vec::new()
+}
+
+/// The current state of one window, read fresh so a moving or resizing target
+/// can be followed. `None` when the window is gone.
+pub fn game_target(id: &str) -> Option<GameTarget> {
+    #[cfg(windows)]
+    {
+        platform::game_target(id)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::game_target(id)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = id;
+        None
+    }
+}
+
+/// Attach the in-house window observer to one target window.
+pub fn observe_window(id: &str) -> R<WindowObserver> {
+    #[cfg(windows)]
+    {
+        platform::observe_window(id)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::observe_window(id)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = id;
+        Err("no window observer on this platform".to_string())
+    }
+}
+
+/// The pointer position in virtual-screen coordinates, when the desktop
+/// reports one. A hidden or unavailable pointer reads as `None`.
+pub fn pointer_position() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        platform::pointer_position()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        platform::pointer_position()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    None
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
     Camera,
@@ -724,6 +919,24 @@ mod platform {
                 visible: true,
                 monitor_index: None,
             });
+        }
+        1
+    }
+
+    extern "system" fn game_window_cb(hwnd: H, data: isize) -> i32 {
+        // SAFETY: data points at the Vec<GameTarget> owned by game_targets for
+        // the whole synchronous enumeration.
+        let list = unsafe { &mut *(data as *mut Vec<super::GameTarget>) };
+        // SAFETY: hwnd is a valid handle produced by EnumWindows; read_target
+        // only reads window state into owned buffers.
+        if let Some(target) = unsafe { read_target(hwnd) } {
+            if target.visible
+                && !target.title.is_empty()
+                && target.bounds.width >= 32
+                && target.bounds.height >= 32
+            {
+                list.push(target);
+            }
         }
         1
     }
@@ -1204,6 +1417,247 @@ mod platform {
         });
         opened
     }
+
+    // The in-house window observer. A window event hook is installed out of
+    // context, so the observer never enters the target process and never has
+    // to share an address space with the game.
+    type WinEventProc =
+        unsafe extern "system" fn(H, u32, H, i32, H, u32, u32);
+
+    #[repr(C)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetWinEventHook(
+            event_min: u32,
+            event_max: u32,
+            module: H,
+            procedure: WinEventProc,
+            id_process: u32,
+            id_thread: u32,
+            flags: u32,
+        ) -> H;
+        fn UnhookWinEvent(hook: H) -> i32;
+        fn GetClassNameW(window: H, buffer: *mut u16, max: i32) -> i32;
+        fn IsWindow(window: H) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
+    }
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmGetWindowAttribute(window: H, attribute: u32, value: *mut u32, size: u32) -> i32;
+    }
+
+    const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+    const EVENT_OBJECT_REORDER: u32 = 0x8004;
+    const EVENT_OBJECT_LOCATIONCHANGE: u32 = 0x800B;
+    const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+    /// DWMWA_CLOAKED: a cloaked window is one the compositor hides, which is
+    /// how a minimized or a virtual-desktop window reports itself.
+    const DWMWA_CLOAKED: u32 = 14;
+    /// A window is treated as fullscreen when it covers its display to within
+    /// this many pixels on every side; decorations and a thin border are the
+    /// only things that keep a true fullscreen from matching exactly.
+    const FULLSCREEN_SLACK: i32 = 8;
+
+    static OBSERVED_WINDOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static OBSERVED_EVENTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    const CHANGE_GEOMETRY: u32 = 1;
+    const CHANGE_FOCUS: u32 = 2;
+    const CHANGE_GONE: u32 = 4;
+
+    unsafe extern "system" fn window_event_proc(
+        _hook: H,
+        event: u32,
+        window: H,
+        _object: i32,
+        _child: H,
+        _thread: u32,
+        _time: u32,
+    ) {
+        use std::sync::atomic::Ordering;
+        if window as u64 != OBSERVED_WINDOW.load(Ordering::Relaxed) {
+            return;
+        }
+        let bit = match event {
+            EVENT_SYSTEM_FOREGROUND => CHANGE_FOCUS,
+            EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_REORDER => CHANGE_GEOMETRY,
+            _ => return,
+        };
+        OBSERVED_EVENTS.fetch_or(bit, Ordering::Relaxed);
+    }
+
+    /// Read one window's identity and live state. `None` when the handle is no
+    /// longer a window or the desktop refuses to report it.
+    unsafe fn read_target(window: H) -> Option<super::GameTarget> {
+        if IsWindow(window) == 0 {
+            return None;
+        }
+        let mut title_buffer = [0u16; 256];
+        let title_length = GetWindowTextW(window, title_buffer.as_mut_ptr(), 255);
+        let title = if title_length > 0 {
+            String::from_utf16_lossy(&title_buffer[..title_length as usize])
+        } else {
+            String::new()
+        };
+        let mut class_buffer = [0u16; 256];
+        let class_length = GetClassNameW(window, class_buffer.as_mut_ptr(), 255);
+        let class = if class_length > 0 {
+            String::from_utf16_lossy(&class_buffer[..class_length as usize])
+        } else {
+            String::new()
+        };
+        let mut bounds = Rect::default();
+        if GetWindowRect(window, &mut bounds) == 0 {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(window, &mut pid);
+        let pid = (pid > 0).then_some(pid);
+        let visible = IsWindowVisible(window) != 0;
+        // A cloaked window is hidden by the compositor even though the desktop
+        // still reports it as visible.
+        let mut cloaked = 0u32;
+        // SAFETY: the attribute value is a u32 out parameter of the documented size.
+        let _ = unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked, 4) };
+        let visible = visible && cloaked == 0;
+        let rect = super::CaptureRect::new(
+            bounds.l,
+            bounds.t,
+            (bounds.r - bounds.l).max(0) as u32,
+            (bounds.b - bounds.t).max(0) as u32,
+        )
+        .even();
+        let focused = GetForegroundWindow() as u64 == window as u64;
+        Some(super::GameTarget {
+            id: window.to_string(),
+            title,
+            class,
+            pid,
+            bounds: rect,
+            visible,
+            fullscreen: false,
+            focused,
+        })
+    }
+
+    /// A window is fullscreen when it covers the display that carries it, and
+    /// only then; a maximized window leaves the taskbar strip uncovered.
+    fn mark_fullscreen(targets: &mut [super::GameTarget]) {
+        let monitors = enumerate_monitors();
+        for target in targets.iter_mut() {
+            let Some(index) = super::owning_monitor(&monitors, &target.bounds) else {
+                continue;
+            };
+            let Some(display) = monitors.get(index) else {
+                continue;
+            };
+            let covers = target.bounds.x <= display.bounds.x + FULLSCREEN_SLACK
+                && target.bounds.y <= display.bounds.y + FULLSCREEN_SLACK
+                && target.bounds.x + target.bounds.width as i32
+                    >= display.bounds.x + display.bounds.width as i32 - FULLSCREEN_SLACK
+                && target.bounds.y + target.bounds.height as i32
+                    >= display.bounds.y + display.bounds.height as i32 - FULLSCREEN_SLACK;
+            target.fullscreen = covers;
+        }
+    }
+
+    pub fn game_targets() -> Vec<super::GameTarget> {
+        let _ = set_dpi_awareness();
+        let mut found = Vec::new();
+        // SAFETY: EnumWindows invokes game_window_cb once per top-level window
+        // and the lparam outlives the synchronous enumeration.
+        unsafe {
+            EnumWindows(game_window_cb, (&mut found as *mut Vec<super::GameTarget>) as isize);
+        }
+        mark_fullscreen(&mut found);
+        found
+    }
+
+    pub fn game_target(id: &str) -> Option<super::GameTarget> {
+        let handle = id.parse::<u64>().ok()?;
+        let mut target = unsafe { read_target(handle as H) }?;
+        let mut all = vec![target.clone()];
+        mark_fullscreen(&mut all);
+        target = all.swap_remove(0);
+        Some(target)
+    }
+
+    pub fn observe_window(id: &str) -> super::R<super::WindowObserver> {
+        let handle: u64 = id.parse().map_err(|_| format!("Unknown window '{id}'"))?;
+        let state = unsafe { read_target(handle as H) }
+            .ok_or_else(|| format!("Window '{id}' is gone"))?;
+        // SAFETY: the callback lives in this module and the hook is out of
+        // context, so no target-process code is entered.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_OBJECT_LOCATIONCHANGE,
+                0,
+                window_event_proc,
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook == 0 {
+            return Err("The desktop refused a window observer".to_string());
+        }
+        OBSERVED_WINDOW.store(handle, std::sync::atomic::Ordering::Relaxed);
+        OBSERVED_EVENTS.store(0, std::sync::atomic::Ordering::Relaxed);
+        // The first read is the baseline; the observer only reports later changes.
+        Ok(super::WindowObserver {
+            id: id.to_owned(),
+            last: state,
+            hook,
+        })
+    }
+
+    /// Release the in-house observer's hook.
+    pub(super) fn release_observer(hook: H) {
+        // SAFETY: the hook came from SetWinEventHook on this process.
+        if unsafe { UnhookWinEvent(hook) } == 0 {
+            OBSERVED_WINDOW.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn pointer_position() -> Option<(i32, i32)> {
+        let mut point = Point { x: 0, y: 0 };
+        // SAFETY: GetCursorPos writes two i32 fields into owned stack memory.
+        if unsafe { GetCursorPos(&mut point) } != 0 {
+            return Some((point.x, point.y));
+        }
+        None
+    }
+
+    /// Combine what the in-house observer reported with a fresh read of the
+    /// desktop, so neither path can hide a change the other saw.
+    pub fn observer_delta(
+        current: Option<&super::GameTarget>,
+        last: &super::GameTarget,
+    ) -> super::WindowChange {
+        use std::sync::atomic::Ordering;
+        let events = OBSERVED_EVENTS.swap(0, Ordering::Relaxed);
+        let mut change = super::WindowChange {
+            geometry: events & CHANGE_GEOMETRY != 0,
+            focus: events & CHANGE_FOCUS != 0,
+            gone: events & CHANGE_GONE != 0,
+            fullscreen: false,
+        };
+        match current {
+            None => change.gone = true,
+            Some(current) => {
+                change.geometry |= current.bounds != last.bounds;
+                change.fullscreen = current.fullscreen != last.fullscreen;
+                change.focus |= current.focused != last.focused;
+            }
+        }
+        change
+    }
 }
 #[cfg(target_os = "linux")]
 mod platform {
@@ -1284,12 +1738,25 @@ mod platform {
             return false;
         };
         let trimmed = disp.trim();
+        if trimmed.starts_with('/') {
+            return std::path::Path::new(trimmed).exists();
+        }
         let Some(rest) = trimmed.strip_prefix(':') else {
             return false;
         };
         let num = rest.split('.').next().unwrap_or("");
         if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
             return false;
+        }
+        if let Ok(tmpdir) = std::env::var("TMPDIR") {
+            if !tmpdir.is_empty() {
+                let base = std::path::Path::new(&tmpdir);
+                if base.join(format!(".X11-unix/X{num}")).exists()
+                    || base.join(format!(".X{num}-lock")).exists()
+                {
+                    return true;
+                }
+            }
         }
         std::path::Path::new(&format!("/tmp/.X11-unix/X{num}")).exists()
             || std::path::Path::new(&format!("/tmp/.X{num}-lock")).exists()
@@ -1821,6 +2288,288 @@ mod platform {
     /// Enumerate V4L2 camera nodes under /dev.
     pub fn list_cameras() -> Vec<super::CameraInfo> {
         super::camera_devices_under(std::path::Path::new("/dev"))
+    }
+
+    // The in-house window observer on X11 selects the structure and property
+    // events of one target window and reads them back as they arrive.
+    const STRUCTURE_NOTIFY_MASK: x11::H = 1 << 17;
+    const PROPERTY_CHANGE_MASK: x11::H = 1 << 21;
+    /// A window is treated as fullscreen when it covers its display to within
+    /// this many pixels on every side, or when the window manager published
+    /// the fullscreen state for it.
+    const FULLSCREEN_SLACK: i32 = 8;
+
+    /// Read one client window's identity and live state. `None` when the
+    /// identifier is no longer a window the server recognises.
+    fn read_game_target(
+        display: x11::P,
+        root: x11::H,
+        window: u64,
+        monitors: &[MonitorInfo],
+        focused_window: u64,
+    ) -> Option<super::GameTarget> {
+        let attributes = x11::safe_XGetWindowAttributes(display, window as x11::H)?;
+        let title_atom = atom(display, "_NET_WM_NAME");
+        let utf8_atom = atom(display, "UTF8_STRING");
+        let named = x11::safe_XGetWindowPropertyRaw(
+            display,
+            window as x11::H,
+            title_atom,
+            0,
+            1024,
+            false,
+            utf8_atom,
+        )
+        .and_then(|raw| String::from_utf8(raw.data).ok())
+        .filter(|title| !title.is_empty());
+        let title = named.or_else(|| {
+            let wm_name_atom = atom(display, "WM_NAME");
+            x11::safe_XGetWindowPropertyRaw(
+                display,
+                window as x11::H,
+                wm_name_atom,
+                0,
+                1024,
+                false,
+                31,
+            )
+            .and_then(|raw| String::from_utf8(raw.data).ok())
+            .filter(|title| !title.is_empty())
+        });
+        let class_atom = atom(display, "WM_CLASS");
+        let class = x11::safe_XGetWindowPropertyRaw(
+            display,
+            window as x11::H,
+            class_atom,
+            0,
+            1024,
+            false,
+            31,
+        )
+        .map(|raw| {
+            // WM_CLASS carries a NUL-separated instance and class name; the
+            // class name is the one a desktop entry or a launcher uses.
+            let mut parts = raw.data.split(|&byte| byte == 0);
+            let instance = parts.next().unwrap_or_default();
+            let class = parts
+                .find(|part| !part.is_empty())
+                .unwrap_or(instance);
+            String::from_utf8_lossy(class).into_owned()
+        })
+        .unwrap_or_default();
+        let pid_atom = atom(display, "_NET_WM_PID");
+        let pid = x11::safe_XGetWindowPropertyRaw(
+            display,
+            window as x11::H,
+            pid_atom,
+            0,
+            1,
+            false,
+            6,
+        )
+        .and_then(|raw| {
+            raw.data
+                .get(..4)
+                .map(|byte| u32::from_le_bytes([byte[0], byte[1], byte[2], byte[3]]))
+        })
+        .filter(|&pid| pid > 0);
+        let (origin_x, origin_y, _) =
+            x11::safe_XTranslateCoordinates(display, window as x11::H, root, 0, 0)?;
+        let bounds = CaptureRect::new(
+            origin_x,
+            origin_y,
+            attributes.width.max(0) as u32,
+            attributes.height.max(0) as u32,
+        );
+        if bounds.width < 2 || bounds.height < 2 {
+            return None;
+        }
+        let screen = x11::safe_XDefaultScreen(display);
+        let fallback = CaptureRect::new(
+            0,
+            0,
+            x11::safe_XDisplayWidth(display, screen).max(0) as u32,
+            x11::safe_XDisplayHeight(display, screen).max(0) as u32,
+        );
+        let desktop = super::virtual_desktop_bounds(monitors, fallback);
+        let clipped = bounds.intersection(&desktop);
+        let fullscreen = covers_display(clipped.as_ref().unwrap_or(&bounds), monitors);
+        Some(super::GameTarget {
+            id: window.to_string(),
+            title: title.unwrap_or_else(|| format!("Window {window}")),
+            class,
+            pid,
+            bounds,
+            visible: attributes.map_state == 2,
+            fullscreen,
+            focused: focused_window != 0 && focused_window == window,
+        })
+    }
+
+    /// A window covers its display when it reaches every edge of the display
+    /// that carries it, within the decoration slack.
+    fn covers_display(bounds: &CaptureRect, monitors: &[MonitorInfo]) -> bool {
+        let Some(index) = super::owning_monitor(monitors, bounds) else {
+            return false;
+        };
+        let Some(display) = monitors.get(index) else {
+            return false;
+        };
+        bounds.x <= display.bounds.x + FULLSCREEN_SLACK
+            && bounds.y <= display.bounds.y + FULLSCREEN_SLACK
+            && bounds.x + bounds.width as i32
+                >= display.bounds.x + display.bounds.width as i32 - FULLSCREEN_SLACK
+            && bounds.y + bounds.height as i32
+                >= display.bounds.y + display.bounds.height as i32 - FULLSCREEN_SLACK
+    }
+
+    /// Open a connection and read the input focus, which says which window the
+    /// desktop considers active.
+    fn open_and_focus() -> Option<(x11::P, x11::H, u64)> {
+        let display = open_display_resilient();
+        if display.is_null() {
+            return None;
+        }
+        let root = x11::safe_XDefaultRootWindow(display);
+        let mut focused: x11::H = 0;
+        let mut revert = 0i32;
+        let focused = if x11::safe_XGetInputFocus(display, &mut focused, &mut revert) != 0 {
+            focused as u64
+        } else {
+            0
+        };
+        Some((display, root, focused))
+    }
+
+    pub fn game_targets() -> Vec<super::GameTarget> {
+        let Some((display, root, focused)) = open_and_focus() else {
+            return Vec::new();
+        };
+        let monitors = enumerate_monitors_open(display);
+        let clients_atom = atom(display, "_NET_CLIENT_LIST");
+        let mut found = Vec::new();
+        if let Some(raw) =
+            x11::safe_XGetWindowPropertyRaw(display, root, clients_atom, 0, 4096, false, 33)
+        {
+            if raw.kind == 33 && raw.format == 32 {
+                for chunk in raw.data.chunks_exact(4) {
+                    let window = u64::from(u32::from_le_bytes([
+                        chunk[0], chunk[1], chunk[2], chunk[3],
+                    ]));
+                    if let Some(target) =
+                        read_game_target(display, root, window, &monitors, focused)
+                    {
+                        found.push(target);
+                    }
+                }
+            }
+        }
+        if found.is_empty() {
+            // A bare X server (such as Xvfb without an EWMH window manager)
+            // carries no `_NET_CLIENT_LIST`, so inspect top-level viewable
+            // InputOutput client windows via `QueryTree`.
+            if let Some(children) = x11::safe_XQueryTree(display, root) {
+                for window in children {
+                    let Some(attrs) = x11::safe_XGetWindowAttributes(display, window as x11::H)
+                    else {
+                        continue;
+                    };
+                    if attrs.map_state != 2
+                        || attrs.class != 1
+                        || attrs.override_redirect
+                        || attrs.width < 32
+                        || attrs.height < 32
+                    {
+                        continue;
+                    }
+                    if let Some(target) =
+                        read_game_target(display, root, window, &monitors, focused)
+                    {
+                        found.push(target);
+                    }
+                }
+            }
+        }
+        x11::safe_XCloseDisplay(display);
+        found
+    }
+
+    pub fn game_target(id: &str) -> Option<super::GameTarget> {
+        let window: u64 = id.parse().ok()?;
+        let (display, root, focused) = open_and_focus()?;
+        let monitors = enumerate_monitors_open(display);
+        let target = read_game_target(display, root, window, &monitors, focused);
+        x11::safe_XCloseDisplay(display);
+        target
+    }
+
+    pub fn observe_window(id: &str) -> super::R<super::WindowObserver> {
+        let window: u64 = id.parse().map_err(|_| format!("Unknown window '{id}'"))?;
+        let (display, root, focused) = open_and_focus().ok_or("No X display is reachable")?;
+        let monitors = enumerate_monitors_open(display);
+        let Some(state) = read_game_target(display, root, window, &monitors, focused) else {
+            x11::safe_XCloseDisplay(display);
+            return Err(format!("Window '{id}' is gone"));
+        };
+        x11::safe_XSelectInput(
+            display,
+            window as x11::H,
+            STRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK,
+        );
+        x11::safe_XFlush(display);
+        Ok(super::WindowObserver {
+            id: id.to_owned(),
+            last: state,
+            display,
+        })
+    }
+
+    pub fn release_observer(display: &mut x11::P) {
+        if (*display).is_null() {
+            return;
+        }
+        x11::safe_XCloseDisplay(*display);
+        *display = null_mut();
+    }
+
+    pub fn pointer_position() -> Option<(i32, i32)> {
+        let display = open_display_resilient();
+        if display.is_null() {
+            return None;
+        }
+        let root = x11::safe_XDefaultRootWindow(display);
+        let pos = x11::safe_XQueryPointer(display, root);
+        x11::safe_XCloseDisplay(display);
+        pos
+    }
+
+    /// Report what the in-house observer saw, then diff a fresh read of the
+    /// desktop so a change either path missed still surfaces.
+    pub fn observer_delta(
+        display: &mut x11::P,
+        id: &str,
+        current: Option<&super::GameTarget>,
+        last: &super::GameTarget,
+    ) -> super::WindowChange {
+        let mut change = super::WindowChange::default();
+        match current {
+            None => change.gone = true,
+            Some(current) => {
+                change.geometry = current.bounds != last.bounds;
+                change.fullscreen = current.fullscreen != last.fullscreen;
+                change.focus = current.focused != last.focused;
+            }
+        }
+        // Drain the events the in-house observer selected for. A structure or
+        // property event means the desktop moved, restacked or restyled the
+        // target, which the geometry diff alone could miss between two reads.
+        let window: u64 = id.parse().unwrap_or(0);
+        if window == 0 || (*display).is_null() {
+            return change;
+        }
+        let reported = x11::safe_XDrainWindowNotify(*display, window);
+        change.geometry |= reported;
+        change
     }
 }
 

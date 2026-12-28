@@ -1728,6 +1728,10 @@ const AUDIO_FORMAT_CHOICES: &[&str] = &[
     "aiff", "aifc", "ogg", "oga", "opus", "mp4", "m4v", "mkv", "mka", "mov",
 ];
 
+/// The capture methods a game capture target accepts. `auto` lets the engine
+/// pick from what the desktop and the target allow.
+const GAME_CAPTURE_METHODS: &[&str] = &["auto", "graphics", "hook", "window"];
+
 /// The voice presets the live voice chain offers.
 pub const VOICE_PRESET_CHOICES: &[&str] = &["off", "podcast", "streaming", "broadcast"];
 
@@ -1753,6 +1757,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
         },
+        Rule::BoundedInt { max: i64::MAX, .. } => UpperBound::Unbounded,
         Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(*max),
             quantity: match *min {
@@ -3196,6 +3201,66 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             Rule::BoundedInt { min: 0, max: 64 },
             BOTH_MODES,
             1,
+        ),
+        descriptor(
+            "capture.game_capture_method",
+            "Game capture method",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(GAME_CAPTURE_METHODS),
+            BOTH_MODES,
+            3,
+        ),
+        descriptor(
+            "capture.game_capture_target",
+            "Game capture target",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_cursor",
+            "Game capture cursor",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_fallback",
+            "Game capture window fallback",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_follow",
+            "Game capture follow",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.game_capture_poll_ms",
+            "Game capture poll interval",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(33),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
         ),
     ];
     studio_entries(&mut entries);
@@ -4717,6 +4782,9 @@ pub fn validate_descriptor_value(
             return Err("Fade color must be RRGGBB or RRGGBBAA".into());
         }
     }
+    if descriptor.key == "bmp_sequence.bit_depth" && !matches!(value.as_int(), Some(24 | 32)) {
+        return Err("bmp_sequence.bit_depth must be 24 or 32".into());
+    }
     if descriptor.key == "capture.per_app_audio_bit_depth" && !matches!(value.as_int(), Some(16 | 24 | 32)) {
         return Err("PCM bit depth must be 16, 24 or 32".into());
     }
@@ -4968,6 +5036,18 @@ fn rpc_error(reason: &str) -> String {
 
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
+
+/// The standing thresholds of the scene-cut detector: the document the
+/// operation starts from when a request names none of them, and the shape
+/// [`crate::scene_cut`] reads and validates. The detector module re-exports
+/// this as its own default document, so the two never drift apart.
+pub const SCENE_CUT_DEFAULTS_JSON: &str = concat!(
+    r#"{"adaptive_window":96,"bitrate_kbps":4000,"black_min_frames":1,"black_spread":8,"#,
+    r#""black_threshold":16,"block_change_percent":35,"block_delta":8,"block_size":16,"#,
+    r#""cut_gap_frames":12,"cut_margin_percent":250,"cut_mode":"segments","freeze_min_frames":2,"#,
+    r#""freeze_threshold":1,"histogram_bins":64,"max_frames":0,"stream_copy":true,"workers":0}"#
+);
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "photo_slideshow",
@@ -5039,6 +5119,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"channels":"rgb","colorspace":"srgb","alpha":"keep","source_alpha":"auto","frame_rate":"source","name":"frame","number_start":1,"number_width":4,"frame_start":0,"frame_count":0,"fps":0,"denominator":1}"#,
     ),
     (
+        "bmp_sequence",
+        "Bitmap image sequence export (source, timeline, sources, output, bit_depth, row_order, alpha, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers)",
+        r#"{"bit_depth":24,"row_order":"bottom_up","alpha":"source","prefix":"frame","start_number":1,"digits":4,"overwrite":false}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -5062,6 +5147,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "per_app_audio",
         "Record labeled application tracks (action list_sessions, start, stop or status; label, pid or window or executable, match_priority, mode, audio_source, format, output, overwrite, sample_rate, channels, channel_layout, channel_map, bit_depth, bitrate_kbps, mute_speakers, duration_ms)",
+        "{}",
+    ),
+    (
+        "game_capture",
+        "Native game capture source: follow one game or application window into the studio (action list_targets, status or capture; target, method, cursor, fallback, follow, poll_ms, output, width, height, fps)",
         "{}",
     ),
     (
@@ -5173,6 +5263,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
+        "scene_cut",
+        "Scene cut, black frame and freeze frame detector and scene cutter (analyze, export, cut; source, output, cut_mode, bitrate_kbps, stream_copy, adaptive_window, black_min_frames, black_spread, black_threshold, block_change_percent, block_delta, block_size, cut_gap_frames, cut_margin_percent, freeze_min_frames, freeze_threshold, histogram_bins, max_frames, overwrite, workers)",
+        SCENE_CUT_DEFAULTS_JSON,
     ),
     (
         "spectral_audio_editor",
@@ -5909,6 +6004,58 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             SettingValue::Int(value), Rule::NonNegativeU32, BOTH_MODES, 2,
         ));
     }
+    entries.push(descriptor(
+        "bmp_sequence.bit_depth", "Bits each written picture carries", ValueType::Int, Unit::None,
+        SettingValue::Int(24), Rule::BoundedInt { min: 24, max: 32 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.row_order", "Order the rows of a written picture are stored in", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bottom_up".into()),
+        Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.alpha", "Where the alpha plane of a written picture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.overwrite", "Whether a file that is already there may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "bmp_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
         ("time_remap.window_radius", "Motion window radius (automatic by default)"),
@@ -6554,6 +6701,188 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The scene-cut detector's own thresholds. Every one of them is a
+    // setting the user can hold, so each one is registered here and read by
+    // the operation, and each default is the value the detector ships with.
+    entries.push(descriptor(
+        "scene_cut.adaptive_window",
+        "Scene cut adaptation window in analysed frames",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(96),
+        Rule::BoundedInt {
+            min: 2,
+            max: i64::MAX,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.bitrate_kbps",
+        "Target video bitrate in kbps when re-encoding cut scenes",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.black_min_frames",
+        "Consecutive dark frames that make a black segment",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.black_spread",
+        "Largest mean spread a dark frame may carry",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.black_threshold",
+        "Mean luma a frame must stay under to read as black",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.block_change_percent",
+        "Minimum share of picture blocks that must change to declare a cut",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(35),
+        Rule::BoundedInt { min: 0, max: 100 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.block_delta",
+        "Mean block change that makes a block differ",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.block_size",
+        "Block edge in pixels for spatial block-change measurement",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::BoundedInt {
+            min: 2,
+            max: i64::MAX,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.cut_gap_frames",
+        "Frames that separate two cuts into two chapters",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.cut_margin_percent",
+        "Percent above the running distance a cut must reach",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(250),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.cut_mode",
+        "Output layout for scene_cut cut action (segments or chaptered)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("segments".into()),
+        Rule::Choice(&["segments", "chaptered"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.freeze_min_frames",
+        "Consecutive unchanged frames that make a freeze",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(2),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.freeze_threshold",
+        "Mean luma delta a pair may stay under to read as frozen",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.histogram_bins",
+        "Luminance bins of the cut detector histogram",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(64),
+        Rule::BoundedInt {
+            min: 4,
+            max: 256,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.max_frames",
+        "Frames to analyse, zero for the whole picture",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.stream_copy",
+        "Use lossless stream copy when scene cuts align on keyframes",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.workers",
+        "Worker threads the detector runs on, zero for every core",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -9160,6 +9489,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("webp_sequence.")
         || key == "qoi_sequence"
         || key.starts_with("qoi_sequence.")
+        || key == "bmp_sequence"
+        || key.starts_with("bmp_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"
