@@ -47,11 +47,19 @@ const DX10_FOURCC: u32 = 0x3031_5844;
 const DXT1_FOURCC: u32 = 0x3154_5844;
 const DXT3_FOURCC: u32 = 0x3354_5844;
 const DXT5_FOURCC: u32 = 0x3554_5844;
-/// The DXGI formats of the four compressions this feature carries.
+const ATI1_FOURCC: u32 = 0x3149_5441;
+const ATI2_FOURCC: u32 = 0x3249_5441;
+/// The DXGI formats of the compressions this feature carries.
+const DXGI_R16G16B16A16_FLOAT: u32 = 10;
+const DXGI_R16G16B16A16_UNORM: u32 = 11;
 const DXGI_B8G8R8A8_UNORM: u32 = 87;
 const DXGI_BC1_UNORM: u32 = 70;
 const DXGI_BC2_UNORM: u32 = 74;
 const DXGI_BC3_UNORM: u32 = 77;
+const DXGI_BC4_UNORM: u32 = 80;
+const DXGI_BC5_UNORM: u32 = 83;
+const DXGI_BC6H_UF16: u32 = 95;
+const DXGI_BC7_UNORM: u32 = 98;
 
 static SCRATCH_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -881,13 +889,15 @@ fn the_import_reads_a_folder_of_textures_back_into_a_movie() {
     assert_eq!(exported["frames"], json!(FRAMES as u64));
     assert_eq!(files_in(&folder).len(), FRAMES);
 
-    let movie = root.join("back.mp4");
+    let movie = root.join("back.mov");
     let answer = dds(
         &data,
         json!({
             "action": "import",
             "folder": folder.to_string_lossy(),
             "output": movie.to_string_lossy(),
+            "fps": 24_000,
+            "denominator": 1_001,
         }),
     );
     assert_eq!(answer["operation"], json!("dds_sequence"));
@@ -896,36 +906,50 @@ fn the_import_reads_a_folder_of_textures_back_into_a_movie() {
     assert_eq!(answer["width"], json!(WIDTH as u64));
     assert_eq!(answer["height"], json!(HEIGHT as u64));
     assert_eq!(answer["compression"], json!("uncompressed_rgba"));
+    assert_eq!(answer["codec"], json!("uncompressed_rgba"));
+    assert_eq!(answer["fps"], json!("24000/1001"));
+    assert_eq!(answer["fps_num"], json!(24_000));
+    assert_eq!(answer["fps_den"], json!(1_001));
+    assert_eq!(answer["alpha_preserved"], json!(true));
     assert!(movie.is_file(), "the import wrote a movie");
 
-    // The movie is read back by the product's own reader, which is the only
-    // honest way to say the import produced a file the product can use.
+    // The movie is read back by the product's own container reader, proving
+    // exact dimensions, rational frame rate, and preserved alpha pixels.
     let tracks = disc_library::media_pipeline::mp4::read_tracks(&movie)
         .expect("the imported movie is read back");
     let video = tracks
         .iter()
         .find(|track| track.handler == *b"vide")
         .expect("the imported movie carries a video track");
-    // H.264 codes whole macroblocks and refuses a picture smaller than one,
-    // so a texture this small is carried on a sixteen texel picture whose
-    // last row and column repeat.
-    let movie_width = (WIDTH as usize).max(16);
-    let movie_height = (HEIGHT as usize).max(16);
-    assert_eq!(
-        video.width,
-        movie_width as u32,
-        "the movie is the size the encoder codes"
-    );
-    assert_eq!(
-        video.height,
-        movie_height as u32,
-        "the movie is the size the encoder codes"
-    );
-    assert_eq!(
-        video.sizes.len(),
-        FRAMES,
-        "the movie holds one sample a frame"
-    );
+    assert_eq!(video.width, WIDTH, "default lossless import keeps exact texture width");
+    assert_eq!(video.height, HEIGHT, "default lossless import keeps exact texture height");
+    assert_eq!(video.sizes.len(), FRAMES, "the movie holds one sample a frame");
+    assert_eq!(video.codec, "b64a", "default import preserves full RGBA precision and alpha");
+    assert_eq!(video.timescale, 24_000, "rational fps numerator is preserved in timescale");
+    assert_eq!(video.sample_delta, 1_001, "rational fps denominator is preserved in sample_delta");
+
+    // Verify per-texel alpha and colour inside the written b64a samples!
+    let mut file = fs::File::open(&movie).expect("movie opens");
+    for frame_idx in 0..FRAMES {
+        let sample = disc_library::media_pipeline::mp4::read_sample(&mut file, video, frame_idx)
+            .expect("b64a sample reads");
+        assert_eq!(sample.len(), (WIDTH * HEIGHT * 8) as usize);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let off = ((y * WIDTH + x) as usize) * 8;
+                let a = u16::from_be_bytes([sample[off], sample[off + 1]]);
+                let r = u16::from_be_bytes([sample[off + 2], sample[off + 3]]);
+                let g = u16::from_be_bytes([sample[off + 4], sample[off + 5]]);
+                let b = u16::from_be_bytes([sample[off + 6], sample[off + 7]]);
+                let (er, eg, eb) = fixture_colour(frame_idx, x, y);
+                let ea = to_byte(fixture_alpha(frame_idx, x));
+                assert_eq!(to_byte(a), ea, "frame {frame_idx} ({x},{y}) alpha survived import");
+                assert_eq!(to_byte(r), to_byte(er), "frame {frame_idx} ({x},{y}) red survived import");
+                assert_eq!(to_byte(g), to_byte(eg), "frame {frame_idx} ({x},{y}) green survived import");
+                assert_eq!(to_byte(b), to_byte(eb), "frame {frame_idx} ({x},{y}) blue survived import");
+            }
+        }
+    }
 }
 
 #[test]
@@ -996,9 +1020,10 @@ fn the_settings_carry_the_shape_of_the_sequence() {
     // A value the format does not carry is refused, and the refusal names the
     // setting and the choices it has.
     for (key, value, choices) in [
-        ("dds_sequence.compression", "bc4", "uncompressed_rgba, bc1, bc2, bc3"),
+        ("dds_sequence.compression", "bc9", "uncompressed_rgba, uncompressed_rgba16, uncompressed_rgba16f, bc1, bc2, bc3, bc4, bc5, bc6, bc7"),
         ("dds_sequence.header", "dx11", "classic, dx10"),
         ("dds_sequence.alpha", "additive", "source, opaque, premultiplied"),
+        ("dds_sequence.import_codec", "vp9", "auto, uncompressed_rgba, prores_4444, prores_4444_xq, h264"),
     ] {
         let error = cli_fails(&data, &["--settings-set", &format!("{key}={value}")]);
         assert!(
@@ -1205,8 +1230,24 @@ fn the_served_surface_writes_the_dds_sequence() {
     let schema = &published["inputSchema"]["properties"];
     assert_eq!(
         schema["compression"]["enum"],
-        json!(["uncompressed_rgba", "bc1", "bc2", "bc3"]),
+        json!([
+            "uncompressed_rgba",
+            "uncompressed_rgba16",
+            "uncompressed_rgba16f",
+            "bc1",
+            "bc2",
+            "bc3",
+            "bc4",
+            "bc5",
+            "bc6",
+            "bc7"
+        ]),
         "the served surface publishes the compressions it carries"
+    );
+    assert_eq!(
+        schema["import_codec"]["enum"],
+        json!(["auto", "uncompressed_rgba", "prores_4444", "prores_4444_xq", "h264"]),
+        "the served surface publishes the import codecs it carries"
     );
     assert_eq!(
         schema["header"]["enum"],
@@ -1277,15 +1318,39 @@ fn the_served_surface_writes_the_dds_sequence() {
         json!({
             "source": source.to_string_lossy(),
             "output": root.join("never").to_string_lossy(),
-            "compression": "bc4",
+            "compression": "bc9",
         }),
     );
     let text = refused.to_string();
     assert!(
-        text.contains("bc4") && text.contains("dds_sequence.compression"),
+        text.contains("bc9") && text.contains("dds_sequence.compression"),
         "the refusal says what is wrong: {text}"
     );
     assert!(!root.join("never").exists(), "a refused export writes no folder");
+
+    // An escaping filename prefix is refused over RPC without writing outside the folder,
+    // and the server remains healthy afterwards.
+    let escaped_out = root.join("rpc-escaped");
+    let escaped = server.call(
+        "dds_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": escaped_out.to_string_lossy(),
+            "prefix": "../outside-",
+        }),
+    );
+    let escaped_text = escaped.to_string();
+    assert!(
+        escaped_text.contains("prefix") || escaped_text.contains("traversal"),
+        "RPC must refuse an escaping prefix with a scoped error: {escaped_text}"
+    );
+    assert!(!escaped_out.exists(), "refused RPC export creates no folder");
+    assert!(
+        !root.join("outside-0001.dds").exists(),
+        "refused RPC export writes nothing outside the output folder"
+    );
+    let after_status = server.result(server.call("dds_sequence", json!({"action": "status"})));
+    assert_eq!(after_status["action"], json!("status"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1307,17 +1372,17 @@ fn a_refused_export_writes_nothing_and_leaves_the_product_working() {
             "--dds-sequence",
             &json!({
                 "source": source.to_string_lossy(),
-                "output": root.join("bc4").to_string_lossy(),
-                "compression": "bc4",
+                "output": root.join("bc9").to_string_lossy(),
+                "compression": "bc9",
             })
             .to_string(),
         ],
     );
     assert!(
-        error.contains("bc4") && error.contains("dds_sequence.compression"),
+        error.contains("bc9") && error.contains("dds_sequence.compression"),
         "the refusal names the compression and the setting: {error}"
     );
-    assert!(!root.join("bc4").exists(), "nothing was written");
+    assert!(!root.join("bc9").exists(), "nothing was written");
 
     // A field the chosen action does not read.
     let error = cli_fails(
@@ -1424,6 +1489,8 @@ const CANDIDATE_FIELDS: &[&str] = &[
     "header",
     "mipmaps",
     "alpha",
+    "import_codec",
+    "bitrate_kbps",
     "frame_start",
     "frame_end",
     "fps",
@@ -1432,6 +1499,8 @@ const CANDIDATE_FIELDS: &[&str] = &[
     "start_number",
     "digits",
     "overwrite",
+    "read_cache_frames",
+    "memory_budget_mb",
     "workers",
     "yolo",
 ];
@@ -1442,9 +1511,10 @@ fn sample_value(name: &str) -> Value {
         "compression" => json!("bc1"),
         "header" => json!("classic"),
         "alpha" => json!("source"),
+        "import_codec" => json!("auto"),
         "mipmaps" | "overwrite" | "yolo" => json!(true),
         "fps" | "denominator" | "frame_start" | "frame_end" | "start_number" | "digits"
-        | "workers" => json!(4),
+        | "bitrate_kbps" | "read_cache_frames" | "memory_budget_mb" | "workers" => json!(4),
         "prefix" => json!("frame"),
         _ => json!("/tmp/dds-probe"),
     }
@@ -1554,9 +1624,16 @@ fn the_operations_widget_carries_the_dds_sequence_control_and_a_valid_digest() {
             .find_map(|field| field.strip_prefix(&prefix).map(str::to_owned))
             .unwrap_or_else(|| panic!("the control does not offer a choice for {name}"))
     };
-    assert_eq!(choice("compression"), "uncompressed_rgba|bc1|bc2|bc3");
+    assert_eq!(
+        choice("compression"),
+        "uncompressed_rgba|uncompressed_rgba16|uncompressed_rgba16f|bc1|bc2|bc3|bc4|bc5|bc6|bc7"
+    );
     assert_eq!(choice("header"), "classic|dx10");
     assert_eq!(choice("alpha"), "source|opaque|premultiplied");
+    assert_eq!(
+        choice("import_codec"),
+        "auto|uncompressed_rgba|prores_4444|prores_4444_xq|h264"
+    );
 
     // The digest is the hash of the document without it, so the control is
     // part of what is signed rather than sitting beside the signature.
@@ -1565,4 +1642,295 @@ fn the_operations_widget_carries_the_dds_sequence_control_and_a_valid_digest() {
         json!(widget_digest(&document)),
         "the digest covers the DDS control"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Extended E2E verification for BC4-BC7, 16-bit precision, workers/YOLO,
+// runtime import bitrate/codec, and prefix path-traversal rejection.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn bc4_bc5_bc6_bc7_and_16bit_uncompressed_round_trip_end_to_end() {
+    let scratch = Scratch::new("bc4567-16bit");
+    let root = scratch.path().to_path_buf();
+    let data = scratch.data();
+
+    // Build a real 16-bit source movie with sub-8-bit channel values and alpha.
+    let mut high_prec_frames = Vec::new();
+    for f in 0..2u16 {
+        let mut pixels = Vec::with_capacity((WIDTH * HEIGHT) as usize);
+        let mut alpha = Vec::with_capacity((WIDTH * HEIGHT) as usize);
+        for y in 0..HEIGHT {
+            for x in 0..WIDTH {
+                let r = 10_000u16 + (x as u16) * 1_500 + f * 37;
+                let g = 20_000u16 + (y as u16) * 3_000 + f * 53;
+                let b = 40_000u16 + ((x + y) as u16) * 500;
+                let a = 15_000u16 + (x as u16) * 5_000;
+                pixels.push(Colour::new(r, g, b));
+                alpha.push(a);
+            }
+        }
+        high_prec_frames.push(
+            Picture::with_alpha(WIDTH, HEIGHT, pixels, Some(alpha)).expect("16-bit picture"),
+        );
+    }
+    let source = root.join("source16.mov");
+    write_uncompressed_rgba(&source, &high_prec_frames);
+
+    // 1. 16-bit uncompressed round-trip preserves exact 16-bit R, G, B, A through export AND import!
+    let dir16 = root.join("dds16");
+    let exp16 = dds(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": dir16.to_string_lossy(),
+            "compression": "uncompressed_rgba16",
+            "header": "dx10",
+        }),
+    );
+    assert_eq!(exp16["compression"], json!("uncompressed_rgba16"));
+    assert_eq!(exp16["output_bit_depth"], json!(16));
+    assert_eq!(exp16["source_bit_depth"], json!(16));
+    let raw16 = fs::read(dir16.join("frame0001.dds")).expect("read 16-bit dds");
+    assert_eq!(
+        u32::from_le_bytes(raw16[128..132].try_into().unwrap()),
+        DXGI_R16G16B16A16_UNORM
+    );
+    assert_eq!(raw16.len(), 148 + (WIDTH * HEIGHT * 8) as usize);
+
+    let reimport16 = root.join("reimport16.mov");
+    let imp16 = dds(
+        &data,
+        json!({
+            "action": "import",
+            "folder": dir16.to_string_lossy(),
+            "output": reimport16.to_string_lossy(),
+            "fps": 30_000,
+            "denominator": 1_001,
+        }),
+    );
+    assert_eq!(imp16["bit_depth"], json!(16));
+    assert_eq!(imp16["alpha_preserved"], json!(true));
+    assert_eq!(imp16["fps"], json!("30000/1001"));
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&reimport16).expect("read tracks");
+    let video = tracks.iter().find(|t| t.handler == *b"vide").expect("vide");
+    assert_eq!(video.timescale, 30_000);
+    assert_eq!(video.sample_delta, 1_001);
+    let mut f = fs::File::open(&reimport16).unwrap();
+    let sample = disc_library::media_pipeline::mp4::read_sample(&mut f, video, 0).unwrap();
+    // Exact 16-bit equality on pixel (1, 1) — impossible if truncated to 8-bit!
+    let idx = (1 * WIDTH + 1) as usize;
+    let off = idx * 8;
+    assert_eq!(u16::from_be_bytes([sample[off], sample[off + 1]]), 20_000);
+    assert_eq!(u16::from_be_bytes([sample[off + 2], sample[off + 3]]), 11_500);
+    assert_eq!(u16::from_be_bytes([sample[off + 4], sample[off + 5]]), 23_000);
+    assert_eq!(u16::from_be_bytes([sample[off + 6], sample[off + 7]]), 41_000);
+
+    // 2. Export & import BC4, BC5, BC6, BC7, and RGBA16F on real media!
+    for (name, expected_dxgi, expected_block_or_px_bytes) in [
+        ("bc4", DXGI_BC4_UNORM, 2 * 1 * 8usize),
+        ("bc5", DXGI_BC5_UNORM, 2 * 1 * 16),
+        ("bc6", DXGI_BC6H_UF16, 2 * 1 * 16),
+        ("bc7", DXGI_BC7_UNORM, 2 * 1 * 16),
+        ("uncompressed_rgba16f", DXGI_R16G16B16A16_FLOAT, (WIDTH * HEIGHT * 8) as usize),
+    ] {
+        let out_dir = root.join(format!("out-{name}"));
+        let exp = dds(
+            &data,
+            json!({
+                "source": source.to_string_lossy(),
+                "output": out_dir.to_string_lossy(),
+                "compression": name,
+                "header": "dx10",
+            }),
+        );
+        assert_eq!(exp["compression"], json!(name));
+        assert_eq!(exp["header"], json!("dx10"));
+        assert_eq!(exp["frames"], json!(2));
+
+        let dds_bytes = fs::read(out_dir.join("frame0001.dds")).expect("read written dds");
+        assert_eq!(
+            u32::from_le_bytes(dds_bytes[128..132].try_into().unwrap()),
+            expected_dxgi,
+            "{name} DXGI format code mismatch"
+        );
+        assert_eq!(
+            dds_bytes.len(),
+            148 + expected_block_or_px_bytes,
+            "{name} DDS file byte length mismatch"
+        );
+
+        let movie = root.join(format!("import-{name}.mov"));
+        let imp = dds(
+            &data,
+            json!({
+                "action": "import",
+                "folder": out_dir.to_string_lossy(),
+                "output": movie.to_string_lossy(),
+                "fps": 24_000,
+                "denominator": 1_001,
+            }),
+        );
+        assert_eq!(imp["frames"], json!(2));
+        assert_eq!(imp["compression"], json!(name));
+        assert!(movie.is_file(), "{name} imported movie written");
+    }
+}
+
+#[test]
+fn workers_yolo_and_runtime_import_codec_and_bitrate_control_execution() {
+    let scratch = Scratch::new("workers-yolo-bitrate");
+    let root = scratch.path().to_path_buf();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // Explicit workers=1 vs workers=3 produce byte-identical DDS outputs and report real worker scheduling.
+    let out_w1 = root.join("out-w1");
+    let r1 = dds(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_w1.to_string_lossy(),
+            "compression": "bc7",
+            "workers": 1,
+            "yolo": false,
+        }),
+    );
+    assert_eq!(r1["workers"], json!(1));
+    assert_eq!(r1["frame_workers"], json!(1));
+    assert_eq!(r1["yolo"], json!(false));
+    assert_eq!(r1["resource_mode"], json!("standard"));
+
+    let out_w3 = root.join("out-w3");
+    let r3 = dds(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_w3.to_string_lossy(),
+            "compression": "bc7",
+            "workers": 3,
+            "yolo": true,
+            "memory_budget_mb": 1,
+        }),
+    );
+    assert_eq!(r3["workers"], json!(3));
+    assert_eq!(r3["frame_workers"], json!(3));
+    assert_eq!(r3["yolo"], json!(true));
+    assert_eq!(r3["resource_mode"], json!("yolo"));
+    assert!(
+        r3["memory_ceiling_bytes"].is_null(),
+        "YOLO mode lifts software memory ceiling: {r3}"
+    );
+    for name in files_in(&out_w1) {
+        assert_eq!(
+            fs::read(out_w1.join(&name)).unwrap(),
+            fs::read(out_w3.join(&name)).unwrap(),
+            "parallel worker export must be byte-identical to single-worker export for {name}"
+        );
+    }
+
+    // Runtime-configurable H.264 import with custom bitrate_kbps, rational FPS, workers, and YOLO.
+    let h264_movie = root.join("custom-h264.mp4");
+    let imp_h264 = dds(
+        &data,
+        json!({
+            "action": "import",
+            "folder": out_w3.to_string_lossy(),
+            "output": h264_movie.to_string_lossy(),
+            "import_codec": "h264",
+            "bitrate_kbps": 2500,
+            "fps": 24_000,
+            "denominator": 1_001,
+            "workers": 2,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(imp_h264["codec"], json!("h264"));
+    assert_eq!(imp_h264["bitrate_kbps"], json!(2500));
+    assert_eq!(imp_h264["fps"], json!("24000/1001"));
+    assert_eq!(imp_h264["workers"], json!(2));
+    assert_eq!(imp_h264["frame_workers"], json!(2));
+    assert_eq!(imp_h264["yolo"], json!(true));
+    assert!(imp_h264["memory_ceiling_bytes"].is_null());
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&h264_movie).expect("h264 tracks");
+    let video = tracks.iter().find(|t| t.handler == *b"vide").expect("vide");
+    assert_eq!(video.sizes.len(), FRAMES);
+    assert_eq!(video.timescale, 24_000);
+    assert_eq!(video.sample_delta, 1_001);
+
+    // ProRes 4444 import preserves alpha and rational FPS.
+    let prores_movie = root.join("custom-prores.mov");
+    let imp_pr = dds(
+        &data,
+        json!({
+            "action": "import",
+            "folder": out_w3.to_string_lossy(),
+            "output": prores_movie.to_string_lossy(),
+            "import_codec": "prores_4444",
+            "fps": 30_000,
+            "denominator": 1_001,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(imp_pr["codec"], json!("prores_4444"));
+    assert_eq!(imp_pr["alpha_preserved"], json!(true));
+    let tracks = disc_library::media_pipeline::mp4::read_tracks(&prores_movie).expect("prores tracks");
+    let video = tracks.iter().find(|t| t.handler == *b"vide").expect("vide");
+    assert_eq!(video.codec, "ap4h");
+    assert_eq!(video.timescale, 30_000);
+    assert_eq!(video.sample_delta, 1_001);
+}
+
+#[test]
+fn escaping_filename_prefixes_are_rejected_through_cli_and_settings() {
+    let scratch = Scratch::new("prefix-escape");
+    let root = scratch.path().to_path_buf();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    for bad in ["../outside-", "..\\outside-", "nested/frame", "C:outside"] {
+        let out_dir = root.join("contained");
+        let err = cli_fails(
+            &data,
+            &[
+                "--dds-sequence",
+                &json!({
+                    "source": source.to_string_lossy(),
+                    "output": out_dir.to_string_lossy(),
+                    "prefix": bad,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            err.contains("prefix") || err.contains("traversal"),
+            "CLI must reject escaping prefix {bad:?}: {err}"
+        );
+        assert!(!out_dir.exists(), "refused export creates no folder");
+        assert!(
+            !root.join("outside-0001.dds").exists(),
+            "refused export writes nothing outside output folder"
+        );
+
+        let set_err = cli_fails(&data, &["--settings-set", &format!("dds_sequence.prefix={bad}")]);
+        assert!(
+            set_err.contains("prefix") || set_err.contains("refused"),
+            "settings-set must reject escaping prefix {bad:?}: {set_err}"
+        );
+    }
+
+    // Ordinary valid export still succeeds right afterwards.
+    let valid_out = root.join("valid");
+    let ok = dds(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": valid_out.to_string_lossy(),
+            "prefix": "safe_",
+        }),
+    );
+    assert_eq!(ok["frames"], json!(FRAMES as u64));
+    assert!(valid_out.join("safe_0001.dds").is_file());
 }

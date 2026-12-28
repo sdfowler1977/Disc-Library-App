@@ -132,11 +132,30 @@ fn properties(name: &str, props: &mut Value) {
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
         "dds_sequence" => {
-            props["compression"] = json!(
-                {"type":"string","enum":["uncompressed_rgba","bc1","bc2","bc3"]}
-            );
+            props["compression"] = json!({
+                "type":"string",
+                "enum":[
+                    "uncompressed_rgba",
+                    "uncompressed_rgba16",
+                    "uncompressed_rgba16f",
+                    "bc1",
+                    "bc2",
+                    "bc3",
+                    "bc4",
+                    "bc5",
+                    "bc6",
+                    "bc7"
+                ]
+            });
             props["header"] = json!({"type":"string","enum":["classic","dx10"]});
             props["alpha"] = json!({"type":"string","enum":["source","opaque","premultiplied"]});
+            props["import_codec"] = json!({
+                "type":"string",
+                "enum":["auto","uncompressed_rgba","prores_4444","prores_4444_xq","h264"]
+            });
+            props["bitrate_kbps"] = uint.clone();
+            props["read_cache_frames"] = uint.clone();
+            props["memory_budget_mb"] = uint.clone();
             props["folder"] = text.clone();
         }
         "proxy_smartrender" => {
