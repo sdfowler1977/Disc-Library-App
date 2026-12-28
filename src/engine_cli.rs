@@ -7266,6 +7266,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
         }
+        "tiff_sequence_export" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::tiff_sequence::operation_with_cancel(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
@@ -7528,7 +7533,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         .map_err(|error| operation_error(name, request, error))?;
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
-        | "multicam_sync" | "scene_transitions" | "spherical_video")
+        | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
+        | "spherical_video")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -7679,6 +7685,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "video_stabilizer"
                 | "time_remap"
                 | "interchange_atoms"
+                | "nested_sequences"
                 | "autopilot"
                 | "chroma_key"
         )
@@ -7889,6 +7896,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
+        "nested_sequences" => Some("nested_sequences."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -8611,7 +8619,8 @@ pub(crate) fn run_operation(
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
         }
-        "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
+        "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer"
+        | "nested_sequences" => {
             edit::operation(name, &x)
         }
         "autopilot" => autopilot::operation(&x),

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:34a983e9cdb73af1f1fe193ed7e239564b25ec77e492f1e2c47f6c288153cc23",
+  "content_digest": "sha256:bc8df7d86856bb1f9160cf2489335a82da23d048eddea984622f7b930b474bf9",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -15,6 +15,26 @@
         "fps:uint",
         "denominator:uint",
         "sources:list:reel.text|path.path",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "nested_sequences": {
+      "label": "Nested sequences",
+      "fields": [
+        "source:path",
+        "output:path",
+        "preview:path",
+        "fps:uint",
+        "denominator:uint",
+        "root:text",
+        "sequences:list:name.text|text_file.path",
+        "changes:list:sequence.text|text_file.path",
+        "placements:list:parent.text|sequence.text|track.uint|at.float|source_in.float|source_out.float|transition.text",
+        "sources:list:reel.text|path.path",
+        "carry_markers:bool",
+        "carry_effects:bool",
+        "mix_audio:bool",
+        "follow_source_length:bool",
         "bitrate_kbps:uint"
       ]
     },
@@ -257,7 +277,9 @@
         "end_time_ms:uint",
         "bits_per_sample:choice:1|8|16|32|64",
         "sample_format:choice:unsigned|signed|float",
-        "compression:choice:none|lzw|deflate|deflate_adobe|packbits",
+        "channel_bits:text",
+        "channel_sample_formats:text",
+        "compression:choice:none|lzw|deflate|deflate_legacy|packbits",
         "compression_level:uint",
         "predictor:bool",
         "planar:bool",

@@ -953,7 +953,9 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let mut strip_counts: Vec<usize> = Vec::new();
     let mut planar_config = 1u16;
     let mut predictor = 1u16;
-    let mut sample_format = 1u16;
+    let mut fill_order = 1u16;
+    let mut has_tiles = false;
+    let mut sample_formats: Vec<u16> = Vec::new();
     let mut color_map: Vec<u16> = Vec::new();
 
     let read_nums = |ty: u16, cnt: usize, val_off: usize| -> Result<Vec<u32>, String> {
@@ -995,6 +997,7 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             258 => bits_per_sample = vals.iter().map(|&v| v as u16).collect(),
             259 => compression = first as u16,
             262 => photometric = first as u16,
+            266 => fill_order = first as u16,
             273 => strip_offsets = vals.iter().map(|&v| v as usize).collect(),
             277 => samples_per_pixel = (first as usize).max(1),
             278 => rows_per_strip = (first as usize).max(1),
@@ -1002,19 +1005,28 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             284 => planar_config = first as u16,
             317 => predictor = first as u16,
             320 => color_map = vals.iter().map(|&v| v as u16).collect(),
-            339 => sample_format = first as u16,
+            324 => has_tiles = !vals.is_empty(),
+            339 => sample_formats = vals.iter().map(|&v| v as u16).collect(),
             _ => {}
         }
+    }
+    if has_tiles {
+        return decode_extended_tiff_bytes(data, resident);
     }
     if width == 0 || height == 0 || strip_offsets.is_empty() {
         return Err("Invalid TIFF image geometry or strip table".into());
     }
     let bps = bits_per_sample.first().copied().unwrap_or(8);
+    let mixed_bps = bits_per_sample.iter().any(|&b| b != bps);
+    let non_unsigned_sf = sample_formats.iter().any(|&sf| sf != 1);
     if planar_config != 1
-        || sample_format != 1
+        || non_unsigned_sf
+        || mixed_bps
         || !matches!(bps, 8 | 16)
         || photometric == 5
         || predictor == 3
+        || fill_order != 1
+        || compression == 32_946
     {
         return decode_extended_tiff_bytes(data, resident);
     }

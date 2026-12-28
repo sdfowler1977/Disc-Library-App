@@ -1233,3 +1233,235 @@ fn predictor_receipt_matches_encoded_tiff_tag() {
         assert_eq!(pic.predictor_tag, want_tag, "{label}: file predictor tag");
     }
 }
+
+#[test]
+fn settings_cli_rejects_invalid_tiff_values_and_applies_resolution_settings() {
+    let scratch = Scratch::new("settings-validation");
+    let source = scratch.path().join("clip.mov");
+    write_source(&source);
+    let data = scratch.data();
+
+    // Invalid step and bit depth must be rejected at settings time (R12).
+    let step_err = cli_fails(data, &["--settings-set", "tiff_sequence.step=0"]);
+    assert!(!step_err.is_empty());
+    let bits_err = cli_fails(data, &["--settings-set", "tiff_sequence.bits_per_sample=2"]);
+    assert!(!bits_err.is_empty());
+    let unknown_comp_err = cli_fails(
+        data,
+        &["--settings-set", "tiff_sequence.compression=unknown_codec"],
+    );
+    assert!(!unknown_comp_err.is_empty());
+
+    // Resolution settings exist, persist, and flow into the exported TIFF.
+    let unit_default = cli_ok(data, &["--settings-get", "tiff_sequence.resolution_unit"]);
+    assert_eq!(unit_default["value"], json!(2));
+    cli_ok(data, &["--settings-set", "tiff_sequence.resolution_x=300"]);
+    cli_ok(data, &["--settings-set", "tiff_sequence.resolution_y=200"]);
+    cli_ok(data, &["--settings-set", "tiff_sequence.resolution_unit=3"]);
+    cli_ok(
+        data,
+        &["--settings-set", "tiff_sequence.compression=deflate_legacy"],
+    );
+
+    let answer = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/from_settings_%02d.tif", scratch.path().display()),
+            "count": 1,
+        }),
+    );
+    assert_eq!(answer["resolution_unit"], json!(3));
+    assert_eq!(answer["compression"], json!("deflate_legacy"));
+    let pic = read_back(&scratch.path().join("from_settings_00.tif"));
+    assert_eq!(pic.resolution_unit, Some(3));
+    assert!((pic.resolution_x.unwrap() - 300.0).abs() < 1e-3);
+    assert!((pic.resolution_y.unwrap() - 200.0).abs() < 1e-3);
+    assert_eq!(pic.compression, disc_library::tiff::Compression::DeflateLegacy);
+}
+
+#[test]
+fn mixed_per_channel_bits_and_sample_formats_export_and_verify_e2e() {
+    let scratch = Scratch::new("mixed-channels");
+    let source = scratch.path().join("clip.mov");
+    write_source(&source);
+    let data = scratch.data();
+
+    // 5/6/5 RGB (classic TIFF 6.0 mixed component widths example).
+    let rgb565 = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/rgb565_%02d.tif", scratch.path().display()),
+            "pixel_format": "rgb",
+            "channel_bits": [5, 6, 5],
+            "count": 2,
+        }),
+    );
+    assert_eq!(rgb565["bits_per_sample_per_channel"], json!([5, 6, 5]));
+    assert_eq!(rgb565["verified"], json!(true));
+    let pic565 = read_back(&scratch.path().join("rgb565_00.tif"));
+    assert_eq!(pic565.bits_per_sample_per_channel, vec![5, 6, 5]);
+    assert_eq!(pic565.to_rgba16().unwrap().len(), (WIDTH * HEIGHT * 4) as usize);
+
+    // Mixed per-channel bit widths AND sample formats: 32-bit float RGB + 16-bit unsigned alpha.
+    let mixed_rgba = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/mixed_rgba_%02d.tif", scratch.path().display()),
+            "pixel_format": "rgba",
+            "channel_bits": "32,32,32,16",
+            "channel_sample_formats": "float,float,float,unsigned",
+            "compression": "deflate",
+            "planar": true,
+            "count": 1,
+        }),
+    );
+    assert_eq!(
+        mixed_rgba["bits_per_sample_per_channel"],
+        json!([32, 32, 32, 16])
+    );
+    assert_eq!(
+        mixed_rgba["sample_format_per_channel"],
+        json!(["float", "float", "float", "unsigned"])
+    );
+    let pic_mixed = read_back(&scratch.path().join("mixed_rgba_00.tif"));
+    assert_eq!(pic_mixed.bits_per_sample_per_channel, vec![32, 32, 32, 16]);
+    assert_eq!(
+        pic_mixed.sample_format_per_channel,
+        vec![
+            SampleFormat::Float,
+            SampleFormat::Float,
+            SampleFormat::Float,
+            SampleFormat::Unsigned,
+        ]
+    );
+}
+
+#[test]
+fn single_frame_export_schedules_intra_frame_multicore_workers() {
+    let scratch = Scratch::new("single-frame-multicore");
+    let source = scratch.path().join("clip.mov");
+    write_source(&source);
+    let data = scratch.data();
+
+    let measured = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .max(1);
+    let answer = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/single_%02d.tif", scratch.path().display()),
+            "count": 1,
+            "rows_per_strip": 4,
+            "compression": "deflate",
+            "predictor": true,
+        }),
+    );
+    assert_eq!(answer["frames"], json!(1));
+    assert_eq!(answer["frame_workers"], json!(1));
+    assert_eq!(answer["intra_frame_workers"], json!(measured));
+    assert_eq!(answer["verified"], json!(true));
+}
+
+#[test]
+fn mid_run_failure_leaves_zero_partial_or_staging_files() {
+    let scratch = Scratch::new("atomic-failure");
+    let source = scratch.path().join("clip.mov");
+    write_source(&source);
+    let data = scratch.data();
+
+    // Frame 0 targets `<out>/0/pic.tif` (valid), while frame 1 targets
+    // `<out>/1/pic.tif` where `<out>/1` is an existing regular file so creating
+    // its parent directory fails mid-run.
+    let out_root = scratch.path().join("out");
+    fs::create_dir_all(&out_root).unwrap();
+    fs::write(out_root.join("1"), b"blocker").unwrap();
+
+    let err = cli_fails(
+        data,
+        &[
+            "--tiff-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": format!("{}/{{index}}/pic.tif", out_root.display()),
+                "count": 3,
+                "workers": 1,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!err.is_empty());
+
+    // Frame 0's final output MUST NOT exist, and no staging .tmp files may remain.
+    assert!(
+        !out_root.join("0").join("pic.tif").exists(),
+        "mid-run failure must not commit frame 0"
+    );
+    if out_root.join("0").exists() {
+        let leftover: Vec<_> = fs::read_dir(out_root.join("0"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "no staging files may remain after mid-run failure: {leftover:?}"
+        );
+    }
+}
+
+#[test]
+fn memory_budget_enforces_standard_ceiling_and_yolo_lifts_it() {
+    let scratch = Scratch::new("memory-budget");
+    let source = scratch.path().join("clip.mov");
+    write_source(&source);
+    let data = scratch.data();
+
+    // Configure an intentionally tiny Standard ceiling (4 KiB) smaller than a
+    // single 16x12 RGBA16 frame working set (~10 KiB).
+    cli_ok(data, &["--settings-set", "memory_budget.mode=standard"]);
+    cli_ok(
+        data,
+        &["--settings-set", "memory_budget.ceiling_bytes=4096"],
+    );
+
+    let out_std = scratch.path().join("std_out");
+    let err = cli_fails(
+        data,
+        &[
+            "--tiff-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out_std.to_string_lossy(),
+                "count": 2,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.to_ascii_lowercase().contains("memory budget"),
+        "Standard mode must refuse over-budget export truthfully: {err}"
+    );
+    assert!(!out_std.exists(), "over-budget refusal must leave no files");
+
+    // In YOLO mode, software ceiling caps are lifted and the exact same export succeeds.
+    let out_yolo = scratch.path().join("yolo_out");
+    let answer = cli_ok(
+        data,
+        &[
+            "--yolo",
+            "--tiff-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out_yolo.to_string_lossy(),
+                "count": 2,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(answer["frames"], json!(2));
+    assert_eq!(answer["verified"], json!(true));
+}
