@@ -529,6 +529,18 @@ pub(crate) fn decode_dv_frame_at(
     Ok((g.width, g.height, rgb))
 }
 
+pub(crate) fn decode_picture(frame: &[u8]) -> Result<(usize, usize, (u32, u32), Vec<u8>), String> {
+    let g = geometry(frame)?;
+    Ok((g.width, g.height, g.fps, picture(frame, g)?))
+}
+
+pub(crate) fn frame_size(prefix: &[u8]) -> Result<usize, String> {
+    if prefix.len() < BLOCK || prefix[0] >> 5 != 0 {
+        return Err("DV input does not begin with a DIF frame".into());
+    }
+    Ok(if prefix[3] & 0x80 != 0 { FRAME_625 } else { FRAME_525 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -574,6 +586,19 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn single_picture_api_preserves_dif_geometry_and_rate() {
+        for pal in [false, true] {
+            let bytes = frame(pal);
+            assert_eq!(frame_size(&bytes[..BLOCK]).unwrap(), bytes.len());
+            let (width, height, fps, rgb) = decode_picture(&bytes).unwrap();
+            assert_eq!((width, height), (720, if pal { 576 } else { 480 }));
+            assert_eq!(fps, if pal { (25, 1) } else { (30_000, 1_001) });
+            assert_eq!(rgb.len(), width * height * 3);
+            assert!(decode_picture(&bytes[..bytes.len() - BLOCK]).is_err());
+        }
     }
 
     #[test]

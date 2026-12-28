@@ -403,6 +403,9 @@ impl App {
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
         }
+        if key == "ab_compare" || key.starts_with("ab_compare.") {
+            self.sync_ab_compare_bool_defaults();
+        }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
         Ok(())
@@ -1327,6 +1330,7 @@ impl App {
                         );
                     }
                     crate::settings_registry::Rule::Positive
+                    | crate::settings_registry::Rule::AtLeastOne
                     | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegativeU32
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
@@ -1711,6 +1715,7 @@ impl App {
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.sync_ab_compare_bool_defaults();
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
@@ -1747,6 +1752,7 @@ impl App {
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.enforce_preview_cache_budget();
                     self.sync_window_scale();
+                    self.sync_ab_compare_bool_defaults();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
                 }));
@@ -1846,6 +1852,7 @@ impl App {
                     let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
                     let floor = match rule {
                         crate::settings_registry::Rule::Positive
+                        | crate::settings_registry::Rule::AtLeastOne
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
@@ -1902,6 +1909,8 @@ impl App {
                 ) => {
                     let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
                         if f < 2.0 { 0.1 } else { 0.5 }
+                    } else if setting_key == "watch_folder_auto_convert.backoff_growth" {
+                        0.25
                     } else {
                         match rule {
                             crate::settings_registry::Rule::Fraction => 0.05,
@@ -1926,6 +1935,8 @@ impl App {
                         next = next.clamp(0.5, 5000.0);
                     } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
                         next = next.clamp(0.0, 250.0);
+                    } else if rule == crate::settings_registry::Rule::AtLeastOne && next < 1.0 {
+                        next = 1.0;
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }
@@ -2010,6 +2021,9 @@ impl App {
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();
+                }
+                if setting_key == "ab_compare" || setting_key.starts_with("ab_compare.") {
+                    self.sync_ab_compare_bool_defaults();
                 }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");

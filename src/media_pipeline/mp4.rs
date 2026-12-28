@@ -1454,7 +1454,7 @@ impl Mp4Writer {
         let cfg_box = if has_cfg
             && !matches!(
                 &self.video_fourcc,
-                b"apch" | b"apcn" | b"apcs" | b"apco" | b"png "
+                b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" | b"png "
             )
         {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
@@ -2329,6 +2329,10 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: Option<bool>,
     pub color_nclx: Option<(u16, u16, u16, bool)>,
     /// Container colour description from a `colr` (`nclx`/`nclc`) box:
     /// `(primaries, transfer, matrix_coefficients, full_range)`.
@@ -3318,6 +3322,7 @@ fn inspect_single_track_streaming(
             | b"apcs"
             | b"apco"
             | b"ap4h"
+            | b"ap4x"
             | b"jpeg"
             | b"mjpa"
             | b"mjpg"
@@ -3436,7 +3441,14 @@ fn inspect_single_track_streaming(
 /// returned [`BudgetedMp4Tracks`].
 pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
     let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
-    let moov = moov_data.as_slice();
+    let budgeted = tracks_from_header_budgeted(moov_data.as_slice(), yolo)?;
+    drop(moov_data);
+    Ok(budgeted)
+}
+
+/// Parse the exact `moov` header that a bounded reader has already admitted,
+/// preserving R16 budget leases for every parsed per-sample table.
+pub fn tracks_from_header_budgeted(moov: &[u8], yolo: bool) -> R<BudgetedMp4Tracks> {
     let movie_clock = find_box(moov, b"mvhd").and_then(|header| {
         let at = if *header.first()? == 1 { 20 } else { 12 };
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
@@ -3474,7 +3486,6 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
             leases.extend(track_leases);
         }
     }
-    drop(moov_data);
     if tracks.is_empty() {
         return Err("The MP4 file has no tracks".into());
     }
@@ -3482,6 +3493,12 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
         tracks,
         _leases: leases,
     })
+}
+
+/// Parse the exact header that a bounded reader has already admitted. Do
+/// not reopen a path whose contents could change after that admission.
+pub fn tracks_from_header(moov: &[u8]) -> R<Vec<Mp4Track>> {
+    Ok(tracks_from_header_budgeted(moov, true)?.tracks)
 }
 
 /// Read the track tables of an existing MP4 file.
@@ -3968,6 +3985,10 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         channels,
         avcc_record,
         field_order,
+        color_primaries: color_description.and_then(|(p, _, _, _)| u8::try_from(p).ok()),
+        transfer_characteristics: color_description.and_then(|(_, t, _, _)| u8::try_from(t).ok()),
+        matrix_coefficients: color_description.and_then(|(_, _, m, _)| u8::try_from(m).ok()),
+        full_range: color_description.and_then(|(_, _, _, fr)| fr),
         color_nclx,
         color_description,
         audio_specific_config,
@@ -4034,7 +4055,9 @@ fn sample_offsets_budgeted(
                     break;
                 }
                 offsets.push(offset)?;
-                offset += u64::from(sizes[sample_index]);
+                offset = offset
+                    .checked_add(u64::from(sizes[sample_index]))
+                    .ok_or_else(|| "MP4 sample offset overflow".to_owned())?;
                 sample_index += 1;
             }
             chunk += 1;

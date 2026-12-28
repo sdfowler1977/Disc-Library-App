@@ -118,6 +118,11 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "watch_folder_auto_convert" => {
+            props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
+            props["queue"] = text.clone();
+            props["stream"] = json!({"type":"boolean"});
+        }
         "midi_control" => {
             let color = json!({"type":"array","items":{"type":"integer","minimum":0,"maximum":127},"minItems":3,"maxItems":3});
             let action = json!({"type":"object","properties":{
