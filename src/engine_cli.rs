@@ -48,6 +48,37 @@ const SCENE_FRAME_LIMIT: usize = 600;
 // ---------------------------------------------------------------------------
 
 /// Reject non-object inputs and any keys outside an operation's declared schema.
+fn targets_radio_recorder_store(fields: &serde_json::Map<String, Value>) -> bool {
+    let action = fields.get("action").and_then(Value::as_str).unwrap_or("status");
+    if matches!(
+        action,
+        "record" | "schedule_due" | "scheduler_status" | "scheduler_start" | "scheduler_stop"
+    ) {
+        return true;
+    }
+    if [
+        "store_path",
+        "stream_url",
+        "station_name",
+        "duration_secs",
+        "max_tracks",
+        "split_songs",
+        "wishlist_only",
+        "max_concurrent",
+        "poll_interval_ms",
+        "start_epoch_secs",
+        "now_epoch_secs",
+        "repeat",
+        "stations",
+    ]
+    .iter()
+    .any(|k| fields.contains_key(*k))
+    {
+        return true;
+    }
+    fields.get("id").is_some_and(Value::is_number)
+}
+
 fn reject_unknown_fields(input: &Value, operation: &str, allowed: &[&str]) -> R<()> {
     let map = input
         .as_object()
@@ -2117,78 +2148,120 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     .as_str()
                     .ok_or("The radio_recorder action must be text")?,
             };
-            let allowed: &[&str] = match action {
-                "status" => &["action", "store_path", "now_epoch_secs"],
-                "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
-                    &["action", "store_path"]
-                }
-                "scheduler_start" => &[
+            if targets_radio_recorder_store(fields) {
+                let allowed: &[&str] = match action {
+                    "status" => &["action", "store_path", "now_epoch_secs"],
+                    "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
+                        &["action", "store_path"]
+                    }
+                    "scheduler_start" => &[
+                        "action",
+                        "store_path",
+                        "poll_interval_ms",
+                        "max_concurrent",
+                    ],
+                    "wishlist_add" => &[
+                        "action",
+                        "store_path",
+                        "artist",
+                        "title",
+                        "genre",
+                        "enabled",
+                    ],
+                    "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
+                    "schedule_add" => &[
+                        "action",
+                        "store_path",
+                        "station_name",
+                        "stream_url",
+                        "start_epoch_secs",
+                        "duration_secs",
+                        "repeat",
+                        "output_dir",
+                        "output_format",
+                        "split_songs",
+                        "wishlist_only",
+                        "enabled",
+                    ],
+                    "schedule_due" => &["action", "store_path", "now_epoch_secs"],
+                    "schedule_run_due" => &[
+                        "action",
+                        "store_path",
+                        "now_epoch_secs",
+                        "max_concurrent",
+                    ],
+                    "record" => &[
+                        "action",
+                        "store_path",
+                        "stream_url",
+                        "station_name",
+                        "output_dir",
+                        "output_format",
+                        "duration_secs",
+                        "max_bytes",
+                        "max_tracks",
+                        "split_songs",
+                        "wishlist_only",
+                        "write_tags",
+                        "bitrate_kbps",
+                    ],
+                    "record_multi" => &[
+                        "action",
+                        "store_path",
+                        "stations",
+                        "output_dir",
+                        "output_format",
+                        "duration_secs",
+                        "split_songs",
+                        "wishlist_only",
+                        "write_tags",
+                        "bitrate_kbps",
+                        "max_concurrent",
+                    ],
+                    other => return Err(format!("Unknown radio_recorder action {other}")),
+                };
+                reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+            } else if !crate::radio_podcast::RADIO_ALL_ACTIONS.contains(&action) {
+                return Err(format!("radio_recorder: unknown action {action:?}"));
+            } else {
+                const ALLOWED_PODCAST_RADIO: &[&str] = &[
                     "action",
-                    "store_path",
-                    "poll_interval_ms",
-                    "max_concurrent",
-                ],
-                "wishlist_add" => &[
-                    "action",
-                    "store_path",
+                    "id",
+                    "station_id",
+                    "station_ids",
+                    "name",
+                    "url",
+                    "genre",
+                    "country",
+                    "language",
+                    "bitrate_kbps",
+                    "codec",
+                    "notes",
+                    "query",
                     "artist",
                     "title",
-                    "genre",
-                    "enabled",
-                ],
-                "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
-                "schedule_add" => &[
-                    "action",
-                    "store_path",
-                    "station_name",
-                    "stream_url",
-                    "start_epoch_secs",
-                    "duration_secs",
-                    "repeat",
                     "output_dir",
                     "output_format",
-                    "split_songs",
-                    "wishlist_only",
-                    "enabled",
-                ],
-                "schedule_due" => &["action", "store_path", "now_epoch_secs"],
-                "schedule_run_due" => &[
-                    "action",
-                    "store_path",
-                    "now_epoch_secs",
-                    "max_concurrent",
-                ],
-                "record" => &[
-                    "action",
-                    "store_path",
-                    "stream_url",
-                    "station_name",
-                    "output_dir",
-                    "output_format",
-                    "duration_secs",
+                    "duration_seconds",
                     "max_bytes",
-                    "max_tracks",
-                    "split_songs",
-                    "wishlist_only",
+                    "split_on_metadata",
+                    "split_on_silence",
                     "write_tags",
-                    "bitrate_kbps",
-                ],
-                "record_multi" => &[
-                    "action",
-                    "store_path",
-                    "stations",
-                    "output_dir",
-                    "output_format",
-                    "duration_secs",
-                    "split_songs",
-                    "wishlist_only",
-                    "write_tags",
-                    "bitrate_kbps",
-                    "max_concurrent",
-                ],
-                other => return Err(format!("Unknown radio_recorder action {other}")),
-            };
-            reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+                    "max_parallel_stations",
+                    "start_utc",
+                    "now_utc",
+                    "recurrence",
+                    "days_of_week",
+                    "enabled",
+                    "limit",
+                    "resource_mode",
+                ];
+                reject_unknown_fields(
+                    &Value::Object(fields.clone()),
+                    "radio_recorder",
+                    ALLOWED_PODCAST_RADIO,
+                )?;
+            }
         }
         "per_app_audio" => {
             let action = match fields.get("action") {
@@ -5490,6 +5563,21 @@ Time remap settings include time_remap.speed, time_remap.direction, time_remap.r
 --preview-viewport scopes '{"source":"clip.mp4","frame":0}'
 Preview settings: preview_viewport.default_fit_mode, preview_viewport.show_safe_guides, preview_viewport.split_compare_ratio, preview_viewport.zoom_step_percent, preview_viewport.checkerboard_alpha, preview_viewport.resampler, preview_viewport.tone_map, preview_viewport.accelerator, preview_viewport.cache_max_frames, preview_viewport.cache_max_bytes, preview_viewport.decode_chunk_bytes.
 --render-queue cancel   '{"id":1}'
+--recording-recovery-prompt list
+--recording-recovery-prompt recover '{"path":"recording.mp4"}'
+--recording-recovery-prompt keep_partial '{"path":"recording.mp4"}'
+--recording-recovery-prompt discard '{"path":"recording.mp4"}'
+--recording-recovery-prompt restore '{"path":"review/recording.mp4"}'
+Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_dirs, recording.recovery_review_dir.
+--radio-recorder status
+--radio-recorder station_add '{"name":"Jazz FM","url":"http://stream.example/jazz","genre":"Jazz"}'
+--radio-recorder record_station '{"station_id":"jazz-fm","duration_seconds":30,"output_format":"flac"}'
+--radio-recorder schedule_add '{"name":"Morning Jazz","station_id":"jazz-fm","start_utc":"2026-12-27T08:00:00Z","duration_seconds":1800,"recurrence":"daily"}'
+--radio-recorder schedule_run_due '{"now_utc":"2026-12-27T08:00:00Z"}'
+--podcast-manager status
+--podcast-manager subscribe '{"feed_url":"https://feeds.example/show.xml"}'
+--podcast-manager download_episode '{"subscription_id":"show","episode_index":0,"output_format":"source"}'
+--podcast-manager schedule_run_due '{"now_utc":"2026-12-27T09:00:00Z"}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -5574,6 +5662,8 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
+            | "recording_recovery_prompt"
+            | "podcast_manager"
             | "color_scopes"
             | "library_export"
             | "captions"
@@ -6067,6 +6157,16 @@ fn operation_defaults_inner(
             &["path"],
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
+    }
+    if name == "recording_recovery_prompt" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "recording_recovery_prompt",
+            &["path"],
+        )?;
+        if values.get("path").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+            return Err("recording_recovery_prompt: path must be nonempty text".into());
+        }
     }
     if name == "network_delivery" {
         for key in values.keys() {
@@ -6649,7 +6749,22 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "library_export" | "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui
+        && !matches!(
+            name,
+            "library_export" | "dvd_nav"
+                | "dvd_remote"
+                | "color_scopes"
+                | "timecode_slate"
+                | "disc_mastering"
+                | "legacy_intake"
+                | "preview_viewport"
+                | "photo_slideshow"
+                | "recording_recovery_prompt"
+                | "time_remap"
+                | "interchange_atoms"
+        )
+    {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6659,7 +6774,11 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections" || name == "audio_track_splitter" {
+        } else if name == "scene_collections"
+            || name == "audio_track_splitter"
+            || name == "radio_recorder"
+            || name == "podcast_manager"
+        {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -6813,6 +6932,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
+        "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
         _ => None,
     } {
@@ -6850,6 +6971,30 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     _ => &["format", "stem_format", "bitrate_kbps"],
                 };
                 if !consumed.contains(&field) {
+                    continue;
+                }
+            }
+            if prefix == "radio." && name == "radio_recorder" {
+                const CONSUMED: &[&str] = &[
+                    "output_dir",
+                    "output_format",
+                    "split_on_metadata",
+                    "max_parallel_stations",
+                    "write_tags",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
+            if prefix == "podcast." && name == "podcast_manager" {
+                const CONSUMED: &[&str] = &[
+                    "output_dir",
+                    "output_format",
+                    "poll_interval_minutes",
+                    "auto_download",
+                    "max_episodes_retained",
+                ];
+                if !CONSUMED.contains(&field) {
                     continue;
                 }
             }
@@ -7446,7 +7591,11 @@ pub(crate) fn run_operation(
         "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {
             sync_memory_budget_settings()?;
-            crate::radio_recorder::operation(&x)
+            if x.as_object().is_some_and(targets_radio_recorder_store) {
+                crate::radio_recorder::operation(&x)
+            } else {
+                radio_podcast::radio_operation(&x)
+            }
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
@@ -7462,7 +7611,16 @@ pub(crate) fn run_operation(
             let mode = effective_memory_budget_policy()?.mode;
             crate::broadcast_capture::operation_in(&x, &crate::queue::home(), mode)
         }
-        "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "crash_safe_recover" => crash_safe_mp4::operation_with_reconciler(
+            &x,
+            recording_recovery_prompt::is_active_recording,
+            recording_recovery_prompt::verify_and_reconcile_iso_recovery,
+        ),
+        "recording_recovery_prompt" => recording_recovery_prompt::operation(&x),
+        "podcast_manager" => {
+            sync_memory_budget_settings()?;
+            radio_podcast::podcast_operation(&x)
+        }
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
@@ -7505,6 +7663,7 @@ pub(crate) fn run_operation(
                     return Ok(None);
                 }
                 let recovered = crate::crash_safe_mp4::recover(path)?;
+                let _ = crate::recording_recovery_prompt::verify_and_reconcile_iso_recovery(path);
                 let duration_ms = recovered
                     .tracks
                     .iter()
