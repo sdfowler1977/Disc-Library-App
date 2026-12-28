@@ -7004,6 +7004,9 @@ fn operation_defaults_inner(
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
     }
+    if name == "jpeg_sequence" {
+        crate::jpeg_sequence::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -7176,6 +7179,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("webp_sequence.") {
         crate::webp_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
+    }
+    if let Some(field) = key.strip_prefix("jpeg_sequence.") {
+        crate::jpeg_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
     }
     if let Some(field) = key.strip_prefix("premiere_ingest.") {
         crate::premiere_ingest::validate_default_field(field, value.to_json())?;
@@ -7979,6 +7985,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "alpha_channel_export" => Some("alpha_channel_export."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
+        "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
@@ -8730,6 +8737,7 @@ pub(crate) fn run_operation(
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
+        "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
         "capture_playbooks" => {
