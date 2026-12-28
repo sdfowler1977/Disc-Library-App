@@ -5763,6 +5763,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "pcx_sequence",
+        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite)",
+        "{}",
+    ),
+    (
         "jpeg_sequence",
         "JPEG image sequence export (source, output, mode, subsampling, color_range, quality, restart_interval, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
@@ -6837,6 +6842,52 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "webp_sequence.digits", "Digits the written WebP file names carry", ValueType::Int, Unit::None,
         SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.pixel_format", "Pixel format the written PCX pictures carry", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb24".into()),
+        Rule::Choice(&["palette8", "rgb24", "rgba32"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.compression", "Way the written PCX picture data is stored", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["rle", "none"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.alpha", "Alpha channel of the PCX sequence", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.frame_start", "First picture of the PCX sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.frame_count", "Pictures of the PCX sequence (zero writes every picture that follows)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.frame_rate", "Rate the PCX sequence runs at (empty keeps the rate of the source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.prefix", "Prefix of the written PCX file names", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.start_number", "Number the first written PCX file name carries", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.digits", "Digits the written PCX file names carry", ValueType::Int, Unit::None,
+        SettingValue::Int(4), Rule::BoundedInt { min: 1, max: 250 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.overwrite", "Replace a file the operation wrote before", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "jpeg_sequence.mode", "JPEG sequence stream kind", ValueType::Text, Unit::Choice,
@@ -11225,6 +11276,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("cineon_sequence_export.")
         || key == "webp_sequence"
         || key.starts_with("webp_sequence.")
+        || key == "pcx_sequence"
+        || key.starts_with("pcx_sequence.")
         || key == "jpeg_sequence"
         || key.starts_with("jpeg_sequence.")
         || key == "qoi_sequence"

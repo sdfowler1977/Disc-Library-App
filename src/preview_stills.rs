@@ -9,6 +9,7 @@
 //! - DPX (SMPTE 268M 8/10/12/16-bit film/mezzanine stills, big & little endian)
 //! - PNM/PFM (`P1`/`P2`/`P3`/`P4`/`P5` 8/16-bit and `PF`/`Pf` 32-bit float HDR)
 //! - WebP (`RIFF`/`WEBP` with lossless `VP8L` and lossy `VP8` keyframe decode)
+//! - PCX (8-bit paletted, 24-bit RGB and 32-bit RGBA, run-length encoded or plain)
 //!
 //! 100% pure Rust, zero `unsafe`, zero external crates or binaries (R1).
 
@@ -1369,6 +1370,57 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
+        rgba16,
+        8,
+        has_alpha,
+        color,
+        media,
+        resident,
+    )
+}
+
+// ===========================================================================
+// PCX Decoder (1/2/4/8-bit paletted, 24-bit RGB, 32-bit RGBA; RLE or plain)
+// ===========================================================================
+
+pub fn decode_pcx_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    let info = crate::pcx::probe_header(data)?;
+    let pixels = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .ok_or("PCX dimensions overflow")?;
+    let samples = pixels.checked_mul(4).ok_or("PCX dimensions overflow")?;
+    let mut rgba16 = reserve_u16_buffer(samples, resident)?;
+    let decoded = crate::pcx::decode_with_resident(data, resident)?;
+    let image = decoded.image;
+    for pixel in 0..pixels {
+        let colour = image.colour(pixel);
+        let alpha = image.alpha.as_ref().map_or(255, |plane| plane[pixel]);
+        let at = pixel * 4;
+        rgba16[at] = u16::from(colour[0]) * 257;
+        rgba16[at + 1] = u16::from(colour[1]) * 257;
+        rgba16[at + 2] = u16::from(colour[2]) * 257;
+        rgba16[at + 3] = u16::from(alpha) * 257;
+    }
+    let has_alpha = image.alpha.is_some();
+    let channels = if has_alpha { 4 } else { 3 };
+    let color = ColorMetadata::default();
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "pcx".to_owned(),
+        codec: match (decoded.format, has_alpha) {
+            (crate::pcx::PixelFormat::Palette8, _) => "pcx_pal8".to_owned(),
+            (crate::pcx::PixelFormat::Rgb24, _) => "pcx_rgb8".to_owned(),
+            (crate::pcx::PixelFormat::Rgba32, true) => "pcx_rgb8a".to_owned(),
+            (crate::pcx::PixelFormat::Rgba32, false) => "pcx_rgb8".to_owned(),
+        },
+        bit_depth: 8,
+        channels,
+        has_alpha,
+        ..Default::default()
+    };
+    FrameData::from_leased_rgba16(
+        image.width,
+        image.height,
         rgba16,
         8,
         has_alpha,

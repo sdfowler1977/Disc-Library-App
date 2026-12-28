@@ -5349,6 +5349,56 @@ fn format_qoi_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_pcx_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("export");
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let pixel_format = response["pixel_format"].as_str().unwrap_or("rgb24");
+    let compression = response["compression"].as_str().unwrap_or("rle");
+    let fps = response["fps"].as_u64().unwrap_or(0);
+    let denominator = response["fps_denominator"].as_u64().unwrap_or(1).max(1);
+    lines.push(if action == "import" {
+        format!("{width} x {height} · {frames} pictures · {pixel_format} PCX read back")
+    } else {
+        format!("{width} x {height} · {frames} pictures · {pixel_format} PCX")
+    });
+    lines.push(format!("Rate {fps}/{denominator} · {compression} storage"));
+    let written = response["alpha_written"].as_bool().unwrap_or(false);
+    let carried = response["source_has_alpha"].as_bool().unwrap_or(false);
+    lines.push(if written {
+        "Alpha channel written".to_owned()
+    } else if carried {
+        "Alpha channel discarded".to_owned()
+    } else {
+        "Source carries no alpha channel".to_owned()
+    });
+    if response["exact"].as_bool().unwrap_or(false) {
+        lines.push("Every sample kept".to_owned());
+    } else if response.get("exact").and_then(OperationValue::as_bool) == Some(false) {
+        lines.push("Samples converted to 8-bit or quantised".to_owned());
+    }
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    lines.push(format!("File: {first}"));
+                } else {
+                    lines.push(format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -9063,6 +9113,12 @@ fn operation_result_lines(
             let lines = format_bmp_sequence_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
+            }
+        }
+        if kind == "pcx_sequence" {
+            let lines = format_pcx_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Pictures"));
             }
         }
         if kind == "jpeg_sequence" {
@@ -13988,6 +14044,7 @@ impl App {
                     .insert("aspect_locked".into(), aspect_locked);
             }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
+            if value == "pcx_sequence" { self.operation.fields.insert("action".into(), "export".into()); }
             self.operation.rows.clear();
             self.operation.job_page = 0;
             self.operation.queue_updates = None;
@@ -30492,6 +30549,140 @@ mod operation_tests {
             crate::engine_cli::operation_input("game_capture", &payload, true)
                 .expect("switching back from capture must remain valid");
         }
+    }
+
+    #[test]
+    fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
+        let source = data.path.join("pcx-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:pcx_sequence").unwrap();
+        assert_eq!(
+            app.operation.field("action"),
+            "export",
+            "selecting pcx_sequence must default the action choice to export"
+        );
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the PCX sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the PCX sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:pixel_format:palette8"),
+            "the PCX sequence panel exposes the pixel format choice"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:action:import"),
+            "the PCX sequence panel exposes the action choice"
+        );
+
+        let output = data.path.join("gui-pcx-sequence");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:pixel_format:rgba32").unwrap();
+        app.action("op:choice:alpha:keep").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            output.join("frame0001.pcx").is_file(),
+            "the GUI PCX sequence export must write the pictures"
+        );
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the PCX sequence response");
+        assert_eq!(response["action"], "export");
+        assert_eq!(response["source_has_alpha"], true);
+        assert_eq!(response["alpha_written"], true);
+        assert_eq!(response["pixel_format"], "rgba32");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(
+            response["exact"], false,
+            "narrowing 16-bit ProRes samples to 8-bit must not claim exact: true"
+        );
+
+        let bytes = std::fs::read(output.join("frame0001.pcx")).unwrap();
+        let decoded = disc_library::pcx::decode(&bytes).unwrap();
+        assert_eq!(decoded.image.width, 8);
+        assert_eq!(decoded.image.height, 4);
+        assert!(
+            decoded.image.alpha.is_some(),
+            "the written picture carries its alpha plane"
+        );
+        let red = ((24_000u32 * 255 + 32768) / 65535) as u8;
+        for pixel in 0..32usize {
+            assert_eq!(
+                decoded.image.rgb[pixel * 3],
+                red,
+                "the written picture keeps the colour of the source"
+            );
+        }
+
+        let (lines, label) =
+            operation_result_lines("pcx_sequence", Some(response), "").expect("the PCX sequence pictures format");
+        assert_eq!(label, "Pictures");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(lines[0].contains("3 pictures"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Alpha channel written")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the pictures must never render raw JSON: {lines:?}"
+        );
     }
 
     #[test]

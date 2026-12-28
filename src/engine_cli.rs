@@ -7074,6 +7074,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "motion_tracking_masks"
             | "watch_folder_auto_convert"
             | "spectral_audio_editor"
+            | "pcx_sequence"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -7588,6 +7589,9 @@ fn operation_defaults_inner(
     if name == "webp_sequence" {
         crate::webp_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "pcx_sequence" {
+        crate::pcx_sequence::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "audials_autotag" {
         crate::audials_autotag::validate_defaults(&values)?;
     }
@@ -7775,6 +7779,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("webp_sequence.") {
         crate::webp_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
+    }
+    if let Some(field) = key.strip_prefix("pcx_sequence.") {
+        crate::pcx_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
     }
     if let Some(field) = key.strip_prefix("jpeg_sequence.") {
         crate::jpeg_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
@@ -8622,6 +8629,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "jpeg_sequence" => Some("jpeg_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
+        "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "music_video_rip" => Some("music_video_rip."),
         "spherical_video" => Some("spherical_video."),
@@ -9490,6 +9498,7 @@ fn run_operation_inner(
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
+        "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))

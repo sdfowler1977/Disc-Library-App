@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:ca20045128463f380cc59325b3b1db2fbe51b55af53231b2b66e89eb6d726671",
+  "content_digest": "sha256:85667db3561b11f206cead9343eae3438cbd485db432629663c817cd8bd87923",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -403,6 +403,24 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "pcx_sequence": {
+      "label": "PCX image sequence",
+      "fields": [
+        "action:choice:export|import",
+        "source:path",
+        "output:path",
+        "pixel_format:choice:palette8|rgb24|rgba32",
+        "compression:choice:rle|none",
+        "alpha:choice:keep|discard",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool"
       ]
     },
     "qoi_sequence": {
