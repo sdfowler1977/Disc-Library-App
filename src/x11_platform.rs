@@ -27,6 +27,10 @@ pub(crate) struct State {
     focused: bool,
     hidden: bool,
     grabbed: Vec<(i32, u32)>,
+    /// Active root-window global hotkey presses `(keycode, vk, wmods)`, so a
+    /// modifier-first release still delivers the pressed stroke's modifiers
+    /// and virtual key.
+    active_global_hotkeys: Vec<(u32, usize, usize)>,
     hand: H,
     arrow: H,
     current: H,
@@ -380,6 +384,41 @@ pub(crate) fn keysym_to_vk(symbol: u32) -> usize {
         _ => symbol as usize,
     }
 }
+/// Pack a root-window global hotkey press (`0x0312`) or release (`0x0313`),
+/// preserving the originally pressed `(vk, wmods)` across modifier-first key
+/// releases so push-to-talk ends cleanly when modifiers are released before
+/// the primary key.
+pub(crate) fn pack_root_hotkey_event(
+    active: &mut Vec<(u32, usize, usize)>,
+    pressed: bool,
+    keycode: u32,
+    vk: usize,
+    current_wmods: usize,
+) -> (u32, usize, isize) {
+    if pressed {
+        active.retain(|&(code, active_vk, _)| {
+            !((keycode != 0 && code == keycode) || active_vk == vk)
+        });
+        active.push((keycode, vk, current_wmods));
+        return (0x0312, vk, (current_wmods | ((vk & 0xffff) << 16)) as isize);
+    }
+    let idx = if keycode != 0 {
+        active
+            .iter()
+            .position(|&(code, _, _)| code == keycode)
+            .or_else(|| active.iter().position(|&(_, active_vk, _)| active_vk == vk))
+    } else {
+        active.iter().position(|&(_, active_vk, _)| active_vk == vk)
+    };
+    let (out_vk, out_wmods) = if let Some(pos) = idx {
+        let (_, recorded_vk, recorded_wmods) = active.remove(pos);
+        (recorded_vk, recorded_wmods)
+    } else {
+        (vk, current_wmods)
+    };
+    (0x0313, out_vk, (out_wmods | ((out_vk & 0xffff) << 16)) as isize)
+}
+
 pub(crate) fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
     state(|s| {
         if let Some(msg) = s.pending.pop_front() {
@@ -418,8 +457,9 @@ pub(crate) fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                     if e[4] as H != s.window {
                         // Root-window XGrabKey event while unfocused: deliver
                         // the press as WM_HOTKEY (0x0312) and the release as
-                        // a hotkey release (0x0313), so a push-to-talk
-                        // binding ends when its stroke is let go.
+                        // a hotkey release (0x0313), preserving the pressed
+                        // modifier mask if modifiers were let go before the
+                        // primary key.
                         let mut wmods = 0usize;
                         if s.alt {
                             wmods |= 1;
@@ -433,9 +473,17 @@ pub(crate) fn PeekMessageW(m: &mut Msg, _: H, _: u32, _: u32, _: u32) -> i32 {
                         if s.super_key {
                             wmods |= 8;
                         }
-                        m.id = if pressed { 0x0312 } else { 0x0313 };
-                        m.wp = vk;
-                        m.lp = (wmods | ((vk & 0xffff) << 16)) as isize;
+                        let keycode = ((e[10] as u64) >> 32) as u32;
+                        let (id, wp, lp) = pack_root_hotkey_event(
+                            &mut s.active_global_hotkeys,
+                            pressed,
+                            keycode,
+                            vk,
+                            wmods,
+                        );
+                        m.id = id;
+                        m.wp = wp;
+                        m.lp = lp;
                         return 1;
                     }
                     m.id = if pressed { 0x100 } else { 0x101 };
@@ -598,6 +646,7 @@ pub(crate) fn sync_global_hotkeys(
     state(|s| {
         if s.d.is_null() {
             s.grabbed.clear();
+            s.active_global_hotkeys.clear();
             return 0;
         }
         let d = s.d;
@@ -605,6 +654,7 @@ pub(crate) fn sync_global_hotkeys(
         for (keycode, mask) in s.grabbed.drain(..) {
             ffi::safe_ungrab_key(d, keycode, mask, root);
         }
+        s.active_global_hotkeys.clear();
         if !enabled {
             ffi::safe_XFlush(d);
             return 0;
@@ -679,5 +729,58 @@ pub(crate) fn test_global_hotkey(
             lp: (wmods | ((wp & 0xffff) << 16)) as isize,
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_global_hotkey_release_preserves_pressed_modifiers_after_modifier_first_release() {
+        let mut active = Vec::new();
+        let f13_vk = keysym_to_vk(0xffca);
+        let ctrl_vk = keysym_to_vk(0xffe3);
+
+        // Press Control+F13 on the root window (wmods: Control = 2).
+        let (press_id, press_wp, press_lp) =
+            pack_root_hotkey_event(&mut active, true, 191, f13_vk, 2);
+        assert_eq!(press_id, 0x0312);
+        assert_eq!(press_wp, f13_vk);
+        let press_msg = Msg {
+            hwnd: 1,
+            id: press_id,
+            wp: press_wp,
+            lp: press_lp,
+        };
+        let press_ev = super::super::key_event_from_msg(&press_msg).unwrap();
+        assert!(press_ev.pressed);
+        assert_eq!(
+            press_ev.stroke,
+            disc_library::hotkey_macros::KeyStroke::parse("control+f13").unwrap()
+        );
+
+        // Release Control before F13: the modifier release does not clear F13.
+        let _ = pack_root_hotkey_event(&mut active, false, 37, ctrl_vk, 0);
+        assert_eq!(active.len(), 1);
+
+        // Release F13 after Control is already up (current_wmods = 0).
+        let (rel_id, rel_wp, rel_lp) =
+            pack_root_hotkey_event(&mut active, false, 191, f13_vk, 0);
+        assert_eq!(rel_id, 0x0313);
+        assert_eq!(rel_wp, f13_vk);
+        assert!(active.is_empty());
+        let rel_msg = Msg {
+            hwnd: 1,
+            id: rel_id,
+            wp: rel_wp,
+            lp: rel_lp,
+        };
+        let rel_ev = super::super::key_event_from_msg(&rel_msg).unwrap();
+        assert!(!rel_ev.pressed);
+        assert_eq!(
+            rel_ev.stroke,
+            disc_library::hotkey_macros::KeyStroke::parse("control+f13").unwrap()
+        );
+    }
 }
 

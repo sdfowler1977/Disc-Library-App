@@ -1075,6 +1075,10 @@ pub struct HotkeyHit {
 pub struct Engine {
     profile: Profile,
     switcher: SceneSwitcher,
+    /// Bound push-to-talk strokes currently held down, so a modifier-first
+    /// release (where a modifier is let go before the primary key) still
+    /// identifies and ends the active talk.
+    active_push_to_talk: std::sync::Mutex<Vec<KeyStroke>>,
 }
 
 impl Engine {
@@ -1083,7 +1087,11 @@ impl Engine {
     pub fn new(profile: Profile) -> Result<Engine, String> {
         profile.validate()?;
         let switcher = SceneSwitcher::new(profile.rules.clone())?;
-        Ok(Engine { profile, switcher })
+        Ok(Engine {
+            profile,
+            switcher,
+            active_push_to_talk: std::sync::Mutex::new(Vec::new()),
+        })
     }
 
     /// Load an engine from a persisted profile file.
@@ -1101,10 +1109,33 @@ impl Engine {
         &self.profile
     }
 
+    /// Remove a stroke from the active push-to-talk set (used when a press
+    /// action fails before taking effect).
+    pub fn cancel_active_push_to_talk(&self, stroke: &KeyStroke) {
+        let mut active = self
+            .active_push_to_talk
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        active.retain(|entry| entry != stroke);
+    }
+
+    /// Re-insert a stroke into the active push-to-talk set (used when a
+    /// release action fails and must remain eligible to retry).
+    pub fn restore_active_push_to_talk(&self, stroke: KeyStroke) {
+        let mut active = self
+            .active_push_to_talk
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !active.contains(&stroke) {
+            active.push(stroke);
+        }
+    }
+
     /// Deliver one key event. A press that matches a binding applies the
     /// bound operation - running a named macro through the macro library, or
-    /// applying a direct operation - and reports the hit. A release, or a
-    /// press no binding claims, reports no hit.
+    /// applying a direct operation - and reports the hit. A release ends a
+    /// matching push-to-talk binding (including when modifiers were released
+    /// before the primary key), and otherwise reports no hit.
     pub fn dispatch(
         &self,
         event: &KeyEvent,
@@ -1112,16 +1143,22 @@ impl Engine {
         wait: &mut dyn FnMut(u64),
     ) -> Result<Option<HotkeyHit>, String> {
         if !event.pressed {
-            // A release ends a push-to-talk talk: the binding that started
-            // the talk carries the source the release restores.
+            // Exact match: the release stroke equals the bound push-to-talk stroke.
             for binding in &self.profile.bindings {
                 if binding.stroke == event.stroke {
                     if let Operation::PushToTalk { source } = &binding.operation {
+                        {
+                            let mut active = self
+                                .active_push_to_talk
+                                .lock()
+                                .unwrap_or_else(|poison| poison.into_inner());
+                            active.retain(|entry| entry != &binding.stroke);
+                        }
                         let operation = Operation::PushToTalkEnd {
                             source: source.clone(),
                         };
                         let hit = HotkeyHit {
-                            stroke: event.stroke.clone(),
+                            stroke: binding.stroke.clone(),
                             operation: operation.clone(),
                         };
                         act(operation);
@@ -1129,7 +1166,48 @@ impl Engine {
                     }
                 }
             }
-            return Ok(None);
+            // Modifier-first release: if a push-to-talk chord on the same
+            // primary key is currently active, releasing that primary key
+            // still ends the talk even though modifiers are already up.
+            let ended_strokes: Vec<KeyStroke> = {
+                let mut active = self
+                    .active_push_to_talk
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let mut matched = Vec::new();
+                active.retain(|entry| {
+                    if entry.key() == event.stroke.key() {
+                        matched.push(entry.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                matched
+            };
+            let mut first_hit = None;
+            for ended_stroke in ended_strokes {
+                if let Some(binding) = self
+                    .profile
+                    .bindings
+                    .iter()
+                    .find(|binding| binding.stroke == ended_stroke)
+                {
+                    if let Operation::PushToTalk { source } = &binding.operation {
+                        let operation = Operation::PushToTalkEnd {
+                            source: source.clone(),
+                        };
+                        if first_hit.is_none() {
+                            first_hit = Some(HotkeyHit {
+                                stroke: binding.stroke.clone(),
+                                operation: operation.clone(),
+                            });
+                        }
+                        act(operation);
+                    }
+                }
+            }
+            return Ok(first_hit);
         }
         let binding = match self
             .profile
@@ -1140,6 +1218,15 @@ impl Engine {
             Some(binding) => binding,
             None => return Ok(None),
         };
+        if matches!(binding.operation, Operation::PushToTalk { .. }) {
+            let mut active = self
+                .active_push_to_talk
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if !active.contains(&binding.stroke) {
+                active.push(binding.stroke.clone());
+            }
+        }
         let hit = HotkeyHit {
             stroke: binding.stroke.clone(),
             operation: binding.operation.clone(),

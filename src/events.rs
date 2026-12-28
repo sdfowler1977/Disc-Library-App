@@ -345,7 +345,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     let hotkey_consumed = if let Some(ref ev) = key_event {
                         let is_chord = !ev.stroke.modifiers().is_empty()
                             || (ev.stroke.key().starts_with('f') && ev.stroke.key().len() >= 2);
-                        if is_chord || !a.is_text_input_focused() {
+                        if !ev.pressed || is_chord || !a.is_text_input_focused() {
                             a.dispatch_platform_hotkey_with_focus(ev, window_is_focused(win))
                         } else {
                             false

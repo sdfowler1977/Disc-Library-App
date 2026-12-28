@@ -437,9 +437,28 @@ thread_local! {
     /// the stroke that fired - Windows does not pack the key into lParam.
     static WIN_REGISTERED_HOTKEYS: std::cell::RefCell<Vec<(H, i32, u32, disc_library::hotkey_macros::KeyStroke)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Active pressed global hotkeys awaiting their key release, so releasing
+    /// modifiers before the bound primary key still posts the originally
+    /// pressed hotkey id and modifier mask.
+    static WIN_ACTIVE_HOTKEYS: std::cell::RefCell<Vec<(H, i32, u32, disc_library::hotkey_macros::KeyStroke)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The installed low-level keyboard hook reporting global-hotkey key
     /// releases, or 0 when no hook is installed.
     static WIN_HOTKEY_HOOK: std::cell::Cell<ffi::H> = const { std::cell::Cell::new(0) };
+}
+
+fn stroke_wmods(stroke: &disc_library::hotkey_macros::KeyStroke) -> usize {
+    use disc_library::hotkey_macros::Modifier;
+    let mut wmods = 0usize;
+    for m in stroke.modifiers() {
+        match m {
+            Modifier::Alt => wmods |= 1,
+            Modifier::Control => wmods |= 2,
+            Modifier::Shift => wmods |= 4,
+            Modifier::Super => wmods |= 8,
+        }
+    }
+    wmods
 }
 
 /// True when `win` is currently the Win32 foreground window (or in headless tests).
@@ -489,6 +508,7 @@ pub fn sync_global_hotkeys(
         }
         *list = registered;
     });
+    WIN_ACTIVE_HOTKEYS.with(|cell| cell.borrow_mut().clear());
     set_keyboard_release_hook(count > 0);
     count
 }
@@ -530,31 +550,59 @@ unsafe extern "system" fn keyboard_release_hook(code: i32, wp: usize, lp: ffi::H
         let info = *(lp as *const Kbdllhookstruct);
         if info.flags & 0x80 != 0 {
             let released_vk = info.vk_code;
-            let mut wmods = 0usize;
-            if ffi::get_async_key_state(0x11) {
-                wmods |= 2;
-            }
-            if ffi::get_async_key_state(0x10) {
-                wmods |= 4;
-            }
-            if ffi::get_async_key_state(0x12) {
-                wmods |= 1;
-            }
-            if ffi::get_async_key_state(0x5B) || ffi::get_async_key_state(0x5C) {
-                wmods |= 8;
-            }
-            WIN_REGISTERED_HOTKEYS.with(|cell| {
-                for (hwnd, _id, vk, _stroke) in cell.borrow().iter() {
-                    if *vk == released_vk {
-                        let _ = ffi::post_message(
-                            *hwnd,
-                            0x0313,
-                            0,
-                            (wmods | ((*vk as usize) << 16)) as isize,
-                        );
-                    }
+            let active_matches: Vec<(H, i32, u32, disc_library::hotkey_macros::KeyStroke)> =
+                WIN_ACTIVE_HOTKEYS.with(|cell| {
+                    let mut active = cell.borrow_mut();
+                    let mut matched = Vec::new();
+                    active.retain(|entry| {
+                        if entry.2 == released_vk {
+                            matched.push(entry.clone());
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    matched
+                });
+            if !active_matches.is_empty() {
+                for (hwnd, id, vk, stroke) in active_matches {
+                    let wmods = stroke_wmods(&stroke);
+                    let _ = ffi::post_message(
+                        hwnd,
+                        0x0313,
+                        id as usize,
+                        (wmods | ((vk as usize) << 16)) as isize,
+                    );
                 }
-            });
+            } else {
+                let mut wmods = 0usize;
+                if ffi::get_async_key_state(0x11) {
+                    wmods |= 2;
+                }
+                if ffi::get_async_key_state(0x10) {
+                    wmods |= 4;
+                }
+                if ffi::get_async_key_state(0x12) {
+                    wmods |= 1;
+                }
+                if ffi::get_async_key_state(0x5B) || ffi::get_async_key_state(0x5C) {
+                    wmods |= 8;
+                }
+                let mut posted_hwnds: Vec<H> = Vec::new();
+                WIN_REGISTERED_HOTKEYS.with(|cell| {
+                    for (hwnd, _id, vk, _stroke) in cell.borrow().iter() {
+                        if *vk == released_vk && !posted_hwnds.contains(hwnd) {
+                            posted_hwnds.push(*hwnd);
+                            let _ = ffi::post_message(
+                                *hwnd,
+                                0x0313,
+                                0,
+                                (wmods | ((*vk as usize) << 16)) as isize,
+                            );
+                        }
+                    }
+                });
+            }
         }
     }
     // Chain to the next hook; the installed handle is passed so the system
@@ -602,19 +650,50 @@ pub fn key_event_from_msg(m: &Msg) -> Option<disc_library::hotkey_macros::KeyEve
         // maps it back to the stroke that fired. Windows does not pack the
         // key or its modifiers into lParam for RegisterHotKey hotkeys.
         let id = m.wp as i32;
-        return WIN_REGISTERED_HOTKEYS.with(|cell| {
+        let found = WIN_REGISTERED_HOTKEYS.with(|cell| {
             cell.borrow()
                 .iter()
                 .find(|(_, registered_id, _, _)| *registered_id == id)
-                .map(|(_, _, _, stroke)| disc_library::hotkey_macros::KeyEvent {
-                    pressed: true,
-                    stroke: stroke.clone(),
-                })
+                .cloned()
         });
+        if let Some((hwnd, reg_id, vk, stroke)) = found {
+            WIN_ACTIVE_HOTKEYS.with(|cell| {
+                let mut active = cell.borrow_mut();
+                if !active.iter().any(|(_, active_id, _, _)| *active_id == reg_id) {
+                    active.push((hwnd, reg_id, vk, stroke.clone()));
+                }
+            });
+            return Some(disc_library::hotkey_macros::KeyEvent {
+                pressed: true,
+                stroke,
+            });
+        }
+        return None;
     }
     if m.id == 0x0313 {
-        // The low-level keyboard hook posts the release packed as
-        // modifiers | (vk << 16), the same shape the X11 root-window path uses.
+        // When the release hook matched an active registered hotkey, wParam
+        // carries its registration id so the original stroke is preserved even
+        // if modifiers were released first.
+        if m.wp != 0 {
+            let id = m.wp as i32;
+            WIN_ACTIVE_HOTKEYS.with(|cell| {
+                cell.borrow_mut()
+                    .retain(|(_, active_id, _, _)| *active_id != id);
+            });
+            if let Some(stroke) = WIN_REGISTERED_HOTKEYS.with(|cell| {
+                cell.borrow()
+                    .iter()
+                    .find(|(_, registered_id, _, _)| *registered_id == id)
+                    .map(|(_, _, _, stroke)| stroke.clone())
+            }) {
+                return Some(disc_library::hotkey_macros::KeyEvent {
+                    pressed: false,
+                    stroke,
+                });
+            }
+        }
+        // Fallback: decode the release packed as modifiers | (vk << 16), the
+        // same shape the X11 root-window path uses.
         let mods = (m.lp as usize) & 0xffff;
         let vk = ((m.lp as usize) >> 16) & 0xffff;
         return key_event_from_vk(

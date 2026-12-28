@@ -1129,3 +1129,193 @@ fn repeated_push_to_talk_starts_restore_original_mute_state_across_entry_paths()
         "profile hotkey repeated push-to-talk press must restore initially unmuted source: {released}"
     );
 }
+
+#[test]
+fn push_to_talk_and_mute_propagate_state_persistence_failure() {
+    let scratch = Scratch::new("ptt-persist-fail");
+    let state_blocker = scratch.path().join("studio-audio-state.json");
+    // Make the audio state target path a directory so renaming the temporary
+    // state file onto it fails deterministically.
+    fs::create_dir_all(&state_blocker).unwrap();
+
+    // Every one-shot CLI mute / push-to-talk operation must fail truthfully
+    // instead of exiting 0 with fake success.
+    for args in [
+        &["--unmute-source", "1"][..],
+        &["--mute-source", "1"][..],
+        &["--push-to-talk", "1"][..],
+        &["--push-to-talk-end", "1"][..],
+        &["--push-to-talk-toggle", "1"][..],
+    ] {
+        let err = scratch.cli_fail(args);
+        assert!(
+            err.contains("studio audio state") || err.contains("studio-audio-state.json"),
+            "CLI {args:?} failed without reporting audio state persistence failure: {err}"
+        );
+    }
+
+    // Scoped failure isolation: unrelated commands still succeed.
+    let setting = scratch.cli(&["--settings-get", "hotkeys.push_to_talk"]);
+    assert_eq!(setting["key"], json!("hotkeys.push_to_talk"));
+
+    // Live --serve RPC must also refuse persistence failure without mutating
+    // live track state in memory.
+    {
+        let server = LiveServer::start(scratch.path());
+        let refused = server.refuse("mute_source", json!({"source": "1"}));
+        assert!(
+            refused.contains("studio audio state") || refused.contains("studio-audio-state.json"),
+            "RPC mute_source did not report persistence error: {refused}"
+        );
+        let refused_ptt = server.refuse("push_to_talk", json!({"source": "1"}));
+        assert!(
+            refused_ptt.contains("studio audio state")
+                || refused_ptt.contains("studio-audio-state.json"),
+            "RPC push_to_talk did not report persistence error: {refused_ptt}"
+        );
+        let status = server.ok("studio_status", json!({}));
+        let track1_muted = status["audio_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track"] == json!(1))
+            .unwrap()["muted"]
+            .as_bool()
+            .unwrap();
+        assert!(
+            !track1_muted,
+            "failed mute_source must roll back live track state: {status}"
+        );
+    }
+
+    // Removing the blocking directory restores normal persistent operation.
+    fs::remove_dir(&state_blocker).unwrap();
+    let unmuted = scratch.cli(&["--unmute-source", "1"]);
+    assert_eq!(unmuted["muted"], json!(false));
+    let talking = scratch.cli(&["--push-to-talk", "1"]);
+    assert_eq!(talking["muted"], json!(false));
+    let ended = scratch.cli(&["--push-to-talk-end", "1"]);
+    assert_eq!(
+        ended["muted"],
+        json!(false),
+        "after persistence is writable again, PTT end must restore persisted unmuted state: {ended}"
+    );
+}
+
+#[test]
+fn modifier_first_push_to_talk_release_restores_mute_state_end_to_end() {
+    let scratch = Scratch::new("ptt-modifier-first-release");
+    let media_path = write_real_media_mp4(&scratch);
+    let media_str = media_path.to_str().unwrap();
+
+    let profile = scratch.path().join("ptt-modfirst-profile.json");
+    fs::write(
+        &profile,
+        serde_json::to_string(&json!({
+            "format": "hotkey-macro-profile",
+            "bindings": [
+                {"stroke": "control+f13", "operation": {"kind": "push_to_talk", "source": "1"}},
+                {"stroke": "control+shift+f14", "operation": {"kind": "push_to_talk", "source": "2"}}
+            ],
+            "macros": [],
+            "rules": []
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let server = LiveServer::start(scratch.path());
+    let switched = server.ok(
+        "source_switch",
+        json!({"kind": "media", "id": media_str, "layer": "modfirst_media"}),
+    );
+    assert!(switched["layers"].is_array());
+    assert_eq!(
+        server.ok(
+            "hotkey_profile_load",
+            json!({"path": profile.to_str().unwrap(), "persist": false})
+        )["loaded"],
+        json!(true)
+    );
+
+    let track_muted = |server: &LiveServer, track: u64| -> bool {
+        let status = server.ok("studio_status", json!({}));
+        status["audio_tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track"] == json!(track))
+            .unwrap()["muted"]
+            .as_bool()
+            .unwrap()
+    };
+
+    // 1. Track 1 initially muted: press control+f13, release Control first,
+    //    then submit bare f13 release -> must match and re-mute track 1.
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    let pressed = server.ok("hotkey_macros", json!({"stroke": "control+f13", "pressed": true}));
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(pressed["actions_run"], json!(1));
+    assert_eq!(pressed["results"][0]["muted"], json!(false));
+    assert!(!track_muted(&server, 1));
+
+    let released = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(released["matched"], json!(true), "bare release must end control+f13 PTT: {released}");
+    assert_eq!(released["stroke"], json!("control+f13"));
+    assert_eq!(released["actions_run"], json!(1));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(
+        track_muted(&server, 1),
+        "studio_status must report track 1 re-muted after modifier-first PTT release"
+    );
+
+    // 2. Unrelated bare f13 release when PTT is not active must not alter track 1.
+    assert_eq!(server.ok("unmute_source", json!({"source": "1"}))["muted"], json!(false));
+    let idle = server.ok("hotkey_macros", json!({"stroke": "f13", "pressed": false}));
+    assert_eq!(idle["matched"], json!(false));
+    assert_eq!(idle["actions_run"], json!(0));
+    assert!(!track_muted(&server, 1));
+
+    // 3. Multi-modifier chord on real media track 2: release Control first
+    //    (shift+f14), then test releasing both modifiers first (bare f14).
+    assert_eq!(server.ok("mute_source", json!({"source": "2"}))["muted"], json!(true));
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "control+shift+f14", "pressed": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    assert!(!track_muted(&server, 2));
+    let released = server.ok("hotkey_macros", json!({"stroke": "shift+f14", "pressed": false}));
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 2));
+
+    assert_eq!(server.ok("unmute_source", json!({"source": "2"}))["muted"], json!(false));
+    let pressed = server.ok(
+        "hotkey_macros",
+        json!({"stroke": "control+shift+f14", "pressed": true}),
+    );
+    assert_eq!(pressed["matched"], json!(true));
+    let released = server.ok("hotkey_macros", json!({"stroke": "f14", "pressed": false}));
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["results"][0]["muted"], json!(false));
+    assert!(!track_muted(&server, 2));
+
+    // 4. Built-in hotkeys.push_to_talk setting with modifier chord:
+    //    press control+f15, release bare f15 -> restores muted=true.
+    let set = scratch.cli(&["--settings-set", "hotkeys.push_to_talk=control+f15"]);
+    assert_eq!(set["value"], json!("control+f15"));
+    // Start a fresh server so it picks up the updated setting cleanly.
+    drop(server);
+    let server = LiveServer::start(scratch.path());
+    assert_eq!(server.ok("mute_source", json!({"source": "1"}))["muted"], json!(true));
+    let pressed = server.ok("hotkey_macros", json!({"stroke": "control+f15", "pressed": true}));
+    assert_eq!(pressed["matched"], json!(true));
+    assert_eq!(pressed["builtin_action"], json!("push_to_talk"));
+    assert!(!track_muted(&server, 1));
+    let released = server.ok("hotkey_macros", json!({"stroke": "f15", "pressed": false}));
+    assert_eq!(released["matched"], json!(true));
+    assert_eq!(released["builtin_action"], json!("push_to_talk_end"));
+    assert_eq!(released["results"][0]["muted"], json!(true));
+    assert!(track_muted(&server, 1));
+}

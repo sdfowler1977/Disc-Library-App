@@ -273,6 +273,9 @@ struct StudioState {
     /// The mute state each mixer track carried before a push-to-talk began,
     /// so the release restores exactly what the talk changed.
     ptt_mute_before: std::collections::BTreeMap<u64, bool>,
+    /// The built-in push-to-talk stroke currently held down, so a
+    /// modifier-first release still ends the talk.
+    active_builtin_ptt_stroke: Option<crate::hotkey_macros::KeyStroke>,
     events: std::collections::VecDeque<StudioEvent>,
     next_seq: u64,
     next_capture_id: u64,
@@ -361,12 +364,23 @@ fn load_persisted_audio_state(
     }
 }
 
-fn persist_studio_audio_state(st: &StudioState) {
+static AUDIO_STATE_SAVE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+fn persist_studio_audio_state(st: &StudioState) -> R<()> {
     let path = studio_audio_state_path();
-    let Some(parent) = path.parent() else { return };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
+    let parent = path.parent().ok_or_else(|| {
+        format!(
+            "Cannot persist studio audio state: {} has no parent directory",
+            path.display()
+        )
+    })?;
+    fs::create_dir_all(parent).map_err(|err| {
+        format!(
+            "Cannot create studio audio state directory {}: {err}",
+            parent.display()
+        )
+    })?;
     let mut muted = serde_json::Map::new();
     for (track, state) in &st.audio {
         muted.insert(track.to_string(), json!(state.muted));
@@ -380,16 +394,33 @@ fn persist_studio_audio_state(st: &StudioState) {
         "ptt_mute_before": ptt,
     })
     .to_string();
+    let seq = AUDIO_STATE_SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".studio-audio-state.{}.tmp",
+        ".studio-audio-state.{}.{seq}.tmp",
         std::process::id()
     ));
-    if fs::write(&tmp, body).is_ok() {
-        let _ = fs::rename(&tmp, &path).or_else(|_| {
-            let _ = fs::remove_file(&path);
-            fs::rename(&tmp, &path)
-        });
+    fs::write(&tmp, body).map_err(|err| {
+        let _ = fs::remove_file(&tmp);
+        format!(
+            "Cannot write studio audio state {}: {err}",
+            tmp.display()
+        )
+    })?;
+    if let Err(err) = fs::rename(&tmp, &path) {
+        let retry_err = if fs::remove_file(&path).is_ok() {
+            fs::rename(&tmp, &path).err()
+        } else {
+            Some(err)
+        };
+        if let Some(err) = retry_err {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!(
+                "Cannot persist studio audio state to {}: {err}",
+                path.display()
+            ));
+        }
     }
+    Ok(())
 }
 
 /// Resolve the mixer track one audio source names. A whole number is the
@@ -819,6 +850,7 @@ impl StudioState {
             hotkeys,
             hotkey_profile_path,
             ptt_mute_before: std::collections::BTreeMap::new(),
+            active_builtin_ptt_stroke: None,
             events: std::collections::VecDeque::new(),
             next_seq: 1,
             next_capture_id: 0,
@@ -4581,16 +4613,43 @@ impl Studio {
         st: &mut StudioState,
         track: u64,
         mute: Option<bool>,
+        next_ptt_before: Option<bool>,
     ) -> R<(V, StudioEvent)> {
-        let state = audio_track(st, track)?;
-        state.muted = mute.unwrap_or(!state.muted);
-        let (muted, gain_db, solo) = (state.muted, state.gain_db, state.solo);
+        let (prev_muted, gain_db, solo) = {
+            let state = audio_track(st, track)?;
+            (state.muted, state.gain_db, state.solo)
+        };
+        let muted = mute.unwrap_or(!prev_muted);
+        let prev_ptt = st.ptt_mute_before.get(&track).copied();
+
+        audio_track(st, track)?.muted = muted;
+        match next_ptt_before {
+            Some(prior) => {
+                st.ptt_mute_before.insert(track, prior);
+            }
+            None => {
+                st.ptt_mute_before.remove(&track);
+            }
+        }
+        if let Err(err) = persist_studio_audio_state(st) {
+            if let Ok(state) = audio_track(st, track) {
+                state.muted = prev_muted;
+            }
+            match prev_ptt {
+                Some(prior) => {
+                    st.ptt_mute_before.insert(track, prior);
+                }
+                None => {
+                    st.ptt_mute_before.remove(&track);
+                }
+            }
+            return Err(err);
+        }
         st.control
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .tracks
             .insert(track, (muted, gain_db));
-        persist_studio_audio_state(st);
         let event = self.log(
             st,
             "audio_track_changed",
@@ -4606,8 +4665,7 @@ impl Studio {
         let (result, event) = {
             let mut st = self.lock();
             let _ = audio_track(&mut st, track)?;
-            st.ptt_mute_before.remove(&track);
-            self.apply_audio_mute_locked(&mut st, track, mute)?
+            self.apply_audio_mute_locked(&mut st, track, mute, None)?
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
@@ -4619,8 +4677,8 @@ impl Studio {
             let mut st = self.lock();
             let track = resolve_audio_source_track(&st, source)?;
             let prior = audio_track(&mut st, track)?.muted;
-            st.ptt_mute_before.entry(track).or_insert(prior);
-            self.apply_audio_mute_locked(&mut st, track, Some(false))?
+            let next_ptt = Some(st.ptt_mute_before.get(&track).copied().unwrap_or(prior));
+            self.apply_audio_mute_locked(&mut st, track, Some(false), next_ptt)?
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
@@ -4632,8 +4690,8 @@ impl Studio {
             let mut st = self.lock();
             let track = resolve_audio_source_track(&st, source)?;
             let _ = audio_track(&mut st, track)?;
-            let restore = st.ptt_mute_before.remove(&track).unwrap_or(true);
-            self.apply_audio_mute_locked(&mut st, track, Some(restore))?
+            let restore = st.ptt_mute_before.get(&track).copied().unwrap_or(true);
+            self.apply_audio_mute_locked(&mut st, track, Some(restore), None)?
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
@@ -4645,13 +4703,12 @@ impl Studio {
             let mut st = self.lock();
             let track = resolve_audio_source_track(&st, source)?;
             let current_muted = audio_track(&mut st, track)?.muted;
-            let next_muted = if let Some(prior) = st.ptt_mute_before.remove(&track) {
-                prior
+            let (next_muted, next_ptt) = if let Some(&prior) = st.ptt_mute_before.get(&track) {
+                (prior, None)
             } else {
-                st.ptt_mute_before.insert(track, current_muted);
-                false
+                (false, Some(current_muted))
             };
-            self.apply_audio_mute_locked(&mut st, track, Some(next_muted))?
+            self.apply_audio_mute_locked(&mut st, track, Some(next_muted), next_ptt)?
         };
         self.evaluate_event_playbooks(&event);
         Ok(result)
@@ -5823,8 +5880,8 @@ impl Studio {
     }
 
     fn dispatch_key_event(&self, event: &crate::hotkey_macros::KeyEvent, context: &V) -> R<V> {
-        use crate::hotkey_macros::{Engine, ExpandedAction};
-        let (enabled, focus_policy, focus_behavior, builtin_hotkeys, profile) = {
+        use crate::hotkey_macros::ExpandedAction;
+        let (enabled, focus_policy, focus_behavior, builtin_hotkeys, has_profile_binding) = {
             let st = self.lock();
             let enabled = st.limits.get_bool("hotkeys.enabled").unwrap_or(true);
             let focus_policy = st
@@ -5848,12 +5905,16 @@ impl Studio {
                         (*operation, st.limits.get_text(key).unwrap_or_default())
                     }),
             );
+            let has_profile_binding = st
+                .hotkeys
+                .as_ref()
+                .is_some_and(|e| e.profile().bindings.iter().any(|b| b.stroke == event.stroke));
             (
                 enabled,
                 focus_policy,
                 focus_behavior,
                 builtin,
-                st.hotkeys.as_ref().map(|e| e.profile().clone()),
+                has_profile_binding,
             )
         };
         if !enabled {
@@ -5882,7 +5943,7 @@ impl Studio {
                 }));
             }
         }
-        if event.pressed && !profile.as_ref().is_some_and(|p| p.bindings.iter().any(|b| b.stroke == event.stroke)) {
+        if event.pressed && !has_profile_binding {
             for (action_id, stroke_text) in &builtin_hotkeys {
                 if !stroke_text.trim().is_empty() {
                     if let Ok(parsed_stroke) = crate::hotkey_macros::KeyStroke::parse(stroke_text) {
@@ -5925,10 +5986,15 @@ impl Studio {
                                     crate::live_chapter_markers::MarkerSource::Hotkey,
                                 )?,
                                 "split_recording" => self.split_recording()?,
-                                "push_to_talk" => self.execute_expanded_action(
-                                    ExpandedAction::PushToTalk { source: None },
-                                    context,
-                                )?,
+                                "push_to_talk" => {
+                                    let res = self.execute_expanded_action(
+                                        ExpandedAction::PushToTalk { source: None },
+                                        context,
+                                    )?;
+                                    self.lock().active_builtin_ptt_stroke =
+                                        Some(parsed_stroke.clone());
+                                    res
+                                }
                                 _ => continue,
                             };
                             return Ok(json!({
@@ -5943,77 +6009,60 @@ impl Studio {
                 }
             }
         }
-        // A release ends a built-in push-to-talk the same way it ends a
-        // profile binding: the talk returns the program bus to its prior
-        // mute state.
-        if !event.pressed
-            && !profile
-                .as_ref()
-                .is_some_and(|p| p.bindings.iter().any(|b| b.stroke == event.stroke))
-        {
-            if let Some((_, stroke_text)) =
-                builtin_hotkeys.iter().find(|(action_id, _)| *action_id == "push_to_talk")
-            {
-                if !stroke_text.trim().is_empty() {
-                    if let Ok(parsed_stroke) = crate::hotkey_macros::KeyStroke::parse(stroke_text)
-                    {
-                        if parsed_stroke == event.stroke {
-                            let res = self.execute_expanded_action(
-                                ExpandedAction::PushToTalkEnd { source: None },
-                                context,
-                            )?;
-                            return Ok(json!({
-                                "matched": true,
-                                "stroke": event.stroke.to_string(),
-                                "builtin_action": "push_to_talk_end",
-                                "actions_run": 1,
-                                "results": [res],
-                            }));
-                        }
-                    }
-                }
+        // Dispatch through the persistent studio Engine so push-to-talk
+        // release state survives across press and release events (including
+        // when a modifier is released before the bound primary key).
+        let mut plan: Vec<(u64, crate::hotkey_macros::Operation)> = Vec::new();
+        let hit = {
+            let st = self.lock();
+            if let Some(engine) = st.hotkeys.as_ref() {
+                let pending_delay = std::cell::Cell::new(0u64);
+                engine.dispatch(
+                    event,
+                    &mut |operation| {
+                        plan.push((pending_delay.replace(0), operation));
+                    },
+                    &mut |delay| {
+                        pending_delay.set(pending_delay.get().saturating_add(delay));
+                    },
+                )?
+            } else {
+                None
             }
-        }
-        let Some(profile) = profile else {
-            return Ok(json!({"matched": false, "actions_run": 0, "results": []}));
         };
-        let engine = Engine::new(profile)?;
-        let (hit, results) = self.run_atomic_sequence(|created_files| {
-            let mut step_results = Vec::new();
-            let mut failure = None;
-            let stopped = std::cell::Cell::new(false);
-            let hit = engine.dispatch(
-                event,
-                &mut |operation| {
-                    if !stopped.get() {
-                        match ExpandedAction::try_from(operation)
-                            .and_then(|op| self.execute_expanded_action(op, context))
-                        {
-                            Ok(result) => {
-                                if let Some(saved) = result.get("saved").and_then(V::as_str) {
-                                    created_files.push(PathBuf::from(saved));
-                                }
-                                step_results.push(result);
+        if let Some(hit) = hit {
+            let results = match self.run_atomic_sequence(|created_files| {
+                let mut step_results = Vec::new();
+                for (delay, operation) in &plan {
+                    if *delay > 0 {
+                        thread::sleep(Duration::from_millis(*delay));
+                    }
+                    let op = ExpandedAction::try_from(operation.clone())?;
+                    let result = self.execute_expanded_action(op, context)?;
+                    if let Some(saved) = result.get("saved").and_then(V::as_str) {
+                        created_files.push(PathBuf::from(saved));
+                    }
+                    step_results.push(result);
+                }
+                Ok(step_results)
+            }) {
+                Ok(results) => results,
+                Err(error) => {
+                    let st = self.lock();
+                    if let Some(engine) = st.hotkeys.as_ref() {
+                        match &hit.operation {
+                            crate::hotkey_macros::Operation::PushToTalk { .. } => {
+                                engine.cancel_active_push_to_talk(&hit.stroke);
                             }
-                            Err(error) => {
-                                stopped.set(true);
-                                failure = Some(error);
+                            crate::hotkey_macros::Operation::PushToTalkEnd { .. } => {
+                                engine.restore_active_push_to_talk(hit.stroke.clone());
                             }
+                            _ => {}
                         }
                     }
-                },
-                &mut |delay| {
-                    if !stopped.get() {
-                        thread::sleep(Duration::from_millis(delay));
-                    }
-                },
-            )?;
-            if let Some(error) = failure {
-                return Err(error);
-            }
-            Ok((hit, step_results))
-        })?;
-        if let Some(hit) = hit {
+                    return Err(error);
+                }
+            };
             let ev = {
                 let mut st = self.lock();
                 self.log(
@@ -6029,6 +6078,47 @@ impl Studio {
                 "actions_run": results.len(),
                 "results": results,
             }));
+        }
+        // A release ends a built-in push-to-talk the same way it ends a
+        // profile binding: exact match or modifier-first release of the active
+        // built-in push-to-talk stroke returns the program bus to its prior
+        // mute state.
+        if !event.pressed {
+            let matched_stroke = {
+                let st = self.lock();
+                st.active_builtin_ptt_stroke
+                    .as_ref()
+                    .filter(|active| active.key() == event.stroke.key())
+                    .cloned()
+                    .or_else(|| {
+                        builtin_hotkeys
+                            .iter()
+                            .find(|(action_id, _)| *action_id == "push_to_talk")
+                            .and_then(|(_, stroke_text)| {
+                                if stroke_text.trim().is_empty() {
+                                    None
+                                } else {
+                                    crate::hotkey_macros::KeyStroke::parse(stroke_text)
+                                        .ok()
+                                        .filter(|parsed| *parsed == event.stroke)
+                                }
+                            })
+                    })
+            };
+            if let Some(matched_stroke) = matched_stroke {
+                let res = self.execute_expanded_action(
+                    ExpandedAction::PushToTalkEnd { source: None },
+                    context,
+                )?;
+                self.lock().active_builtin_ptt_stroke = None;
+                return Ok(json!({
+                    "matched": true,
+                    "stroke": matched_stroke.to_string(),
+                    "builtin_action": "push_to_talk_end",
+                    "actions_run": 1,
+                    "results": [res],
+                }));
+            }
         }
         Ok(json!({"matched": false, "actions_run": 0, "results": []}))
     }

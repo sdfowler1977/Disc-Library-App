@@ -9344,6 +9344,87 @@ audio_mute track=3 mute=true
             "GUI repeated push-to-talk hotkey press must restore initially unmuted track"
         );
     }
+
+    #[test]
+    fn gui_modifier_first_push_to_talk_release_restores_original_mute_state() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-ptt-modifier-first-release");
+        let mut app = App::try_new(start(true)).unwrap();
+        app.hk_enabled = true;
+        app.hk_focus_policy = "always".to_owned();
+
+        let profile = home().join("gui-ptt-modfirst-profile.json");
+        fs::write(
+            &profile,
+            serde_json::to_string(&serde_json::json!({
+                "format": "hotkey-macro-profile",
+                "bindings": [
+                    {"stroke": "control+f13", "operation": {"kind": "push_to_talk", "source": "1"}}
+                ],
+                "macros": [],
+                "rules": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = app
+            .mcp
+            .load_studio_hotkey_profile(&serde_json::json!({
+                "path": profile.to_str().unwrap(),
+                "persist": false
+            }))
+            .unwrap();
+        assert_eq!(loaded["loaded"], serde_json::json!(true));
+
+        let press = crate::hotkey_macros::KeyEvent {
+            pressed: true,
+            stroke: crate::hotkey_macros::KeyStroke::parse("control+f13").unwrap(),
+        };
+        let bare_release = crate::hotkey_macros::KeyEvent {
+            pressed: false,
+            stroke: crate::hotkey_macros::KeyStroke::parse("f13").unwrap(),
+        };
+        let track1_muted = |app: &App| -> bool {
+            let status = app
+                .mcp
+                .studio_audio_source_command("studio_status", &serde_json::json!({}))
+                .unwrap();
+            status["audio_tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["track"] == serde_json::json!(1))
+                .unwrap()["muted"]
+                .as_bool()
+                .unwrap()
+        };
+
+        // Initially muted: press control+f13, release Control first, release bare f13 -> muted=true.
+        app.mcp
+            .studio_audio_source_command("mute_source", &serde_json::json!({"source": "1"}))
+            .unwrap();
+        assert!(track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&bare_release, true));
+        assert!(
+            track1_muted(&app),
+            "GUI modifier-first push-to-talk release must restore initially muted track"
+        );
+
+        // Initially unmuted: press control+f13, release bare f13 -> muted=false.
+        app.mcp
+            .studio_audio_source_command("unmute_source", &serde_json::json!({"source": "1"}))
+            .unwrap();
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&press, true));
+        assert!(!track1_muted(&app));
+        assert!(app.dispatch_platform_hotkey_with_focus(&bare_release, true));
+        assert!(
+            !track1_muted(&app),
+            "GUI modifier-first push-to-talk release must restore initially unmuted track"
+        );
+    }
 }
 
 include!("conversion_controls.rs");

@@ -1044,3 +1044,106 @@ fn the_catalog_names_every_action_the_vocabulary_offers() {
         );
     }
 }
+
+#[test]
+fn push_to_talk_modifier_first_release_ends_active_talk() {
+    let profile = Profile {
+        bindings: vec![
+            Binding {
+                stroke: stroke("control+f13"),
+                operation: Operation::PushToTalk {
+                    source: Some("1".to_owned()),
+                },
+            },
+            Binding {
+                stroke: stroke("alt+f13"),
+                operation: Operation::PushToTalk {
+                    source: Some("2".to_owned()),
+                },
+            },
+            Binding {
+                stroke: stroke("control+shift+f14"),
+                operation: Operation::PushToTalk {
+                    source: Some("3".to_owned()),
+                },
+            },
+        ],
+        ..Default::default()
+    };
+    let eng = engine(profile);
+
+    let run = |pressed: bool, text: &str| {
+        let mut ops = Vec::new();
+        let hit = eng
+            .dispatch(
+                &KeyEvent {
+                    pressed,
+                    stroke: stroke(text),
+                },
+                &mut |operation| ops.push(operation),
+                &mut |_| {},
+            )
+            .unwrap();
+        (hit, ops)
+    };
+
+    // A bare key release when no push-to-talk is active must not fire.
+    let (hit, ops) = run(false, "f13");
+    assert!(hit.is_none());
+    assert!(ops.is_empty());
+
+    // Press control+f13, release Control first, then release f13.
+    let (hit, ops) = run(true, "control+f13");
+    assert_eq!(hit.unwrap().stroke, stroke("control+f13"));
+    assert_eq!(
+        ops,
+        vec![Operation::PushToTalk {
+            source: Some("1".to_owned()),
+        }]
+    );
+    // Repeated press (key auto-repeat) does not break modifier-first release.
+    let (_, _) = run(true, "control+f13");
+
+    let (hit, ops) = run(false, "f13");
+    let hit = hit.expect("modifier-first release must end active control+f13 PTT");
+    assert_eq!(hit.stroke, stroke("control+f13"));
+    assert_eq!(
+        ops,
+        vec![Operation::PushToTalkEnd {
+            source: Some("1".to_owned()),
+        }]
+    );
+
+    // A subsequent bare release after PTT has already ended is a no-op.
+    let (hit, ops) = run(false, "f13");
+    assert!(hit.is_none());
+    assert!(ops.is_empty());
+
+    // Multi-modifier chord: releasing one modifier first (shift+f14) ends PTT.
+    let (_, ops) = run(true, "control+shift+f14");
+    assert_eq!(
+        ops,
+        vec![Operation::PushToTalk {
+            source: Some("3".to_owned()),
+        }]
+    );
+    let (hit, ops) = run(false, "shift+f14");
+    assert_eq!(hit.unwrap().stroke, stroke("control+shift+f14"));
+    assert_eq!(
+        ops,
+        vec![Operation::PushToTalkEnd {
+            source: Some("3".to_owned()),
+        }]
+    );
+
+    // Multi-modifier chord: releasing all modifiers first (bare f14) ends PTT.
+    let (_, _) = run(true, "control+shift+f14");
+    let (hit, ops) = run(false, "f14");
+    assert_eq!(hit.unwrap().stroke, stroke("control+shift+f14"));
+    assert_eq!(
+        ops,
+        vec![Operation::PushToTalkEnd {
+            source: Some("3".to_owned()),
+        }]
+    );
+}
