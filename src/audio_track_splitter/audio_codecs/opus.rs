@@ -3994,35 +3994,18 @@ pub fn encode_ogg_opus(
     Ok(out)
 }
 
-/// Streaming Opus packet decoder that decodes one Opus packet at a time in
-/// O(1) memory while preserving CELT decoder state and trimming `OpusHead`
-/// `pre_skip` samples incrementally.
+/// Stateful per-packet Opus decoder that decodes one Matroska `A_OPUS` packet
+/// at a time under the R16 memory budget without retaining full-track PCM.
 pub struct OpusStreamDecoder {
     head: OpusHead,
     decoders: Vec<CeltStreamDecoder>,
-    pre_skip_remaining: usize,
+    remaining_pre_skip: u64,
+    _lease: crate::memory_budget::BudgetLease,
 }
 
 impl OpusStreamDecoder {
     pub fn new(head_bytes: &[u8]) -> Result<Self, String> {
-        let head = parse_opus_head(head_bytes)?;
-        let decoders: Vec<CeltStreamDecoder> = (0..head.streams)
-            .map(|s| CeltStreamDecoder::new(if s < head.coupled { 2 } else { 1 }))
-            .collect();
-        let pre_skip_remaining = head.pre_skip.saturating_mul(head.channels);
-        Ok(Self {
-            head,
-            decoders,
-            pre_skip_remaining,
-        })
-    }
-
-    pub fn sample_rate(&self) -> u32 {
-        48_000
-    }
-
-    pub fn channels(&self) -> usize {
-        self.head.channels
+        Self::from_head(head_bytes)
     }
 
     /// Decode one Opus packet into interleaved 48 kHz `f32` PCM samples
@@ -4034,6 +4017,7 @@ impl OpusStreamDecoder {
         let mut pos = 0usize;
         let mut stream_outputs: Vec<(usize, Vec<f32>)> = Vec::with_capacity(self.head.streams);
         let mut pkt_frames = 0usize;
+        let mut leases = Vec::with_capacity(self.head.streams);
 
         for s in 0..self.head.streams {
             let self_delim = s + 1 < self.head.streams;
@@ -4041,6 +4025,17 @@ impl OpusStreamDecoder {
             let (start_b, end_b, lm) = celt_config_params(sub.config)?;
             let stream_ch = usize::from(sub.stereo) + 1;
             let out_ch = self.decoders[s].channels;
+            let frame_est = (120u64 << lm)
+                .checked_mul(sub.frames.len() as u64)
+                .and_then(|v| v.checked_mul(out_ch as u64))
+                .and_then(|v| v.checked_mul(std::mem::size_of::<f32>() as u64))
+                .ok_or("Opus frame buffer byte count overflow")?;
+            let _pkt_lease = crate::memory_budget::BudgetLease::reserve(
+                "mkv-audio-opus-frame",
+                frame_est,
+                false,
+            )?;
+            leases.push(_pkt_lease);
             let mut stream_pcm = Vec::new();
             for frame_bytes in sub.frames {
                 let decoded =
@@ -4080,13 +4075,88 @@ impl OpusStreamDecoder {
             }
         }
 
-        if self.pre_skip_remaining > 0 {
-            let produced = out.len() - start_len;
-            let drop_n = self.pre_skip_remaining.min(produced);
-            out.drain(start_len..start_len + drop_n);
-            self.pre_skip_remaining -= drop_n;
-        }
+        let skip = self.remaining_pre_skip.min(pkt_frames as u64);
+        out.drain(start_len..start_len + skip as usize * self.head.channels);
+        self.remaining_pre_skip -= skip;
         Ok(())
+    }
+
+    pub fn from_head(head_bytes: &[u8]) -> Result<Self, String> {
+        let head = parse_opus_head(head_bytes)?;
+        let state_bytes = (head.streams as u64)
+            .checked_mul(std::mem::size_of::<CeltStreamDecoder>() as u64)
+            .ok_or("Opus decoder state byte count overflow")?;
+        let lease = crate::memory_budget::BudgetLease::reserve(
+            "mkv-audio-opus-decoder",
+            state_bytes,
+            false,
+        )?;
+        let mut decoders = Vec::new();
+        decoders
+            .try_reserve_exact(head.streams)
+            .map_err(|_| "Unable to allocate Opus stream decoders")?;
+        for s in 0..head.streams {
+            decoders.push(CeltStreamDecoder::new(if s < head.coupled { 2 } else { 1 }));
+        }
+        Ok(Self {
+            remaining_pre_skip: head.pre_skip as u64,
+            head,
+            decoders,
+            _lease: lease,
+        })
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        48_000
+    }
+
+    pub fn channels(&self) -> usize {
+        self.head.channels
+    }
+
+    /// Decode one Opus packet and return the number of playable 48 kHz PCM
+    /// sample frames after accounting for `OpusHead.pre_skip`, releasing the
+    /// packet's decoded PCM immediately.
+    pub fn decode_packet_frame_count(&mut self, pkt: &[u8]) -> Result<u64, String> {
+        let mut pos = 0usize;
+        let mut pkt_frames = 0u64;
+        for s in 0..self.head.streams {
+            let self_delim = s + 1 < self.head.streams;
+            let sub = parse_opus_subpacket(pkt, &mut pos, self_delim)?;
+            let (start_b, end_b, lm) = celt_config_params(sub.config)?;
+            let stream_ch = usize::from(sub.stereo) + 1;
+            let out_ch = self.decoders[s].channels.max(1);
+            let frame_est = (120u64 << lm)
+                .checked_mul(sub.frames.len() as u64)
+                .and_then(|v| v.checked_mul(out_ch as u64))
+                .and_then(|v| v.checked_mul(std::mem::size_of::<f32>() as u64))
+                .ok_or("Opus frame buffer byte count overflow")?;
+            let _pkt_lease = crate::memory_budget::BudgetLease::reserve(
+                "mkv-audio-opus-frame",
+                frame_est,
+                false,
+            )?;
+            let mut stream_frames = 0u64;
+            for frame_bytes in sub.frames {
+                let decoded = self.decoders[s].decode_frame(
+                    frame_bytes,
+                    start_b,
+                    end_b,
+                    stream_ch,
+                    lm,
+                )?;
+                let frames = (decoded.len() / out_ch) as u64;
+                stream_frames = stream_frames
+                    .checked_add(frames)
+                    .ok_or("Opus packet frame count overflow")?;
+            }
+            if s == 0 {
+                pkt_frames = stream_frames;
+            }
+        }
+        let skipped = self.remaining_pre_skip.min(pkt_frames);
+        self.remaining_pre_skip -= skipped;
+        Ok(pkt_frames - skipped)
     }
 }
 

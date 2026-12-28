@@ -1482,10 +1482,8 @@ fn analyse_sound_mkv(
                     pcm_chunk.clear();
                     if decoder.push_bytes(frame, &mut pcm_chunk).is_ok() && !pcm_chunk.is_empty() {
                         if analyzer.is_none() {
-                            let rate = decoder.sample_rate().unwrap_or(audio.sample_rate.max(1));
-                            let ch = decoder
-                                .channels()
-                                .unwrap_or_else(|| usize::from(audio.channels.max(1)));
+                            let rate = decoder.sample_rate();
+                            let ch = decoder.channels();
                             analyzer = Some(SoundStreamAnalyzer::try_new(
                                 rate, ch, settings, policy,
                             )?);
@@ -1765,9 +1763,7 @@ fn analyse_sound_mp3_stream(
         pcm.clear();
         if decoder.push_bytes(&raw[..n], &mut pcm).is_ok() && !pcm.is_empty() {
             if analyzer.is_none() {
-                if let (Some(rate), Some(ch)) = (decoder.sample_rate(), decoder.channels()) {
-                    analyzer = Some(SoundStreamAnalyzer::try_new(rate, ch, settings, policy)?);
-                }
+                analyzer = Some(SoundStreamAnalyzer::try_new(decoder.sample_rate(), decoder.channels(), settings, policy)?);
             }
             if let Some(an) = analyzer.as_mut() {
                 an.push_interleaved(&pcm)?;

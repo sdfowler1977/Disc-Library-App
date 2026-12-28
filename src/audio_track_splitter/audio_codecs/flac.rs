@@ -1366,16 +1366,20 @@ pub fn decode_flac(bytes: &[u8]) -> Result<PcmTrack, String> {
     Ok(track)
 }
 
-/// Streaming FLAC packet decoder for Matroska `A_FLAC` and Ogg FLAC frames.
-pub struct FlacPacketDecoder {
+/// Stateful per-packet FLAC decoder that validates and decodes one Matroska
+/// `A_FLAC` frame at a time under the R16 memory budget without retaining PCM.
+pub struct FlacStreamDecoder {
     info: StreamInfo,
+    max_block_size: u16,
 }
 
-impl FlacPacketDecoder {
+impl FlacStreamDecoder {
     pub fn from_header(header: &[u8]) -> Result<Self, String> {
-        let mut language = *b"und";
-        let mut name = "Sound".to_owned();
-        let info = if header.len() >= 42 && &header[..4] == b"fLaC" {
+        Self::from_codec_private(header)
+    }
+
+    pub fn from_codec_private(header: &[u8]) -> Result<Self, String> {
+        let (info, max_block_size) = if header.len() >= 42 && &header[..4] == b"fLaC" {
             let mut pos = 4usize;
             let mut found = None;
             while pos + 4 <= header.len() {
@@ -1390,9 +1394,10 @@ impl FlacPacketDecoder {
                     break;
                 }
                 if btype == 0 {
-                    found = Some(parse_streaminfo(&header[pos..pos + len])?);
-                } else if btype == 4 {
-                    parse_vorbis_comments(&header[pos..pos + len], &mut language, &mut name);
+                    let si = &header[pos..pos + len];
+                    let parsed = parse_streaminfo(si)?;
+                    let max_bs = u16::from_be_bytes([si[2], si[3]]);
+                    found = Some((parsed, max_bs));
                 }
                 pos += len;
                 if last {
@@ -1401,11 +1406,16 @@ impl FlacPacketDecoder {
             }
             found.ok_or("FLAC codec header missing STREAMINFO")?
         } else if header.len() >= 34 {
-            parse_streaminfo(&header[..34])?
+            let parsed = parse_streaminfo(&header[..34])?;
+            let max_bs = u16::from_be_bytes([header[2], header[3]]);
+            (parsed, max_bs)
         } else {
             return Err("FLAC codec private data is truncated".into());
         };
-        Ok(Self { info })
+        Ok(Self {
+            info,
+            max_block_size,
+        })
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -1416,15 +1426,45 @@ impl FlacPacketDecoder {
         self.info.channels
     }
 
+    pub fn total_samples(&self) -> u64 {
+        self.info.total_samples
+    }
+
+    /// Decode and verify one FLAC packet under the active R16 memory budget,
+    /// returning the number of decoded PCM sample frames and releasing the
+    /// decoded channel buffers immediately.
+    pub fn decode_packet_frame_count(&self, packet: &[u8]) -> Result<u64, String> {
+        self.decode_frame(packet, None)
+    }
+
     pub fn decode_packet(&self, packet: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        self.decode_frame(packet, Some(out)).map(|_| ())
+    }
+
+    fn decode_frame(&self, packet: &[u8], out: Option<&mut Vec<f32>>) -> Result<u64, String> {
         if packet.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
+        let block_est = u64::from(self.max_block_size.max(4096));
+        let scratch_bytes = block_est
+            .checked_mul(self.info.channels as u64)
+            .and_then(|v| v.checked_mul(std::mem::size_of::<i64>() as u64))
+            .ok_or("FLAC frame buffer byte count overflow")?;
+        let _lease = crate::memory_budget::BudgetLease::reserve(
+            "mkv-audio-flac-frame",
+            scratch_bytes,
+            false,
+        )?;
         let (_, ch_data, bps) = decode_one_frame(packet, 0, self.info)?;
-        push_decoded_block(out, &ch_data, bps);
-        Ok(())
+        if let Some(out) = out {
+            push_decoded_block(out, &ch_data, bps);
+        }
+        let frames = ch_data.first().map_or(0, Vec::len);
+        Ok(frames as u64)
     }
 }
+
+pub type FlacPacketDecoder = FlacStreamDecoder;
 
 /// Stream a native `.flac` file frame-by-frame in bounded buffer reads without
 /// materializing the full file or full PCM track in memory.

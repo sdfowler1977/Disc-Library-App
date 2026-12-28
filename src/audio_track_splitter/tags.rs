@@ -930,7 +930,9 @@ pub fn tag_form(format: super::stream::OutputFormat) -> &'static str {
         super::stream::OutputFormat::Flac
         | super::stream::OutputFormat::Ogg
         | super::stream::OutputFormat::Opus => "Vorbis comment",
-        super::stream::OutputFormat::M4a | super::stream::OutputFormat::Alac => "MP4 item list",
+        super::stream::OutputFormat::M4a
+        | super::stream::OutputFormat::M4b
+        | super::stream::OutputFormat::Alac => "MP4 item list",
         super::stream::OutputFormat::Aiff => "ID3 chunk",
         super::stream::OutputFormat::Wav => "none (container has no tag block)",
         super::stream::OutputFormat::Source => "the source container's own tag form",

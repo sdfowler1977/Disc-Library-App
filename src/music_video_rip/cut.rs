@@ -1736,8 +1736,8 @@ fn cut_mkv_into_mp4(
                             MkvAudioDecoder::Mpeg(dec) => {
                                 if in_window {
                                     dec.push_bytes(frame, &mut pcm_chunk)?;
-                                    if let Some(r) = dec.sample_rate() {
-                                        state.src_rate = r;
+                                    if dec.sample_rate() != 0 {
+                                        state.src_rate = dec.sample_rate();
                                     }
                                 }
                             }
