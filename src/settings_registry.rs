@@ -6066,6 +6066,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "dpx_sequence_export",
+        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
+        "{}",
+    ),
+    (
+        "radiance_hdr_export",
+        "Radiance HDR image-sequence export (source, output_dir, compression, exposure, row_order, start_frame, end_frame, frame_rate, name_prefix, number_digits, number_start, background, overwrite)",
+        r#"{"compression":"rle","exposure":1.0,"row_order":"top_down","frame_rate":"source","name_prefix":"frame","number_digits":4,"number_start":0,"background":"black","overwrite":false}"#,
+    ),
+    (
         "tiff_sequence_export",
         "TIFF image-sequence export (source, output, start, end, count, step, start_time_ms, end_time_ms, bits_per_sample, sample_format, channel_bits, channel_sample_formats, compression, compression_level, predictor, planar, big_tiff, big_endian, rows_per_strip, pixel_format, resolution_x, resolution_y, resolution_unit, workers, overwrite)",
         "{}",
@@ -7088,6 +7098,90 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ));
     }
     entries.push(descriptor(
+        "dpx_sequence_export.bit_depth", "DPX sample bit depth", ValueType::Text, Unit::Choice,
+        SettingValue::Text("16".into()),
+        Rule::Choice(&["8", "10", "12", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.endianness", "DPX raster endianness", ValueType::Text, Unit::Choice,
+        SettingValue::Text("big".into()),
+        Rule::Choice(&["big", "little"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.descriptor", "DPX image descriptor", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "luma", "rgb", "rgba", "abgr"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bt709".into()),
+        Rule::Choice(&["linear", "bt709"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.first", "First DPX frame index", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.last", "Last DPX frame index, inclusive (-1 = the last frame)", ValueType::Int, Unit::None,
+        SettingValue::Int(-1), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.count", "Number of DPX frames to export (0 = through the last frame)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.name_template", "DPX file-name template carrying one %d placeholder", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.name_start", "First sequence number used in DPX file names", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.resource_mode", "DPX export resource mode (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "standard", "performance", "yolo"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.workers", "DPX export CPU worker budget (0 = automatic multicore)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.read_cache_frames", "DPX export reader frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.probe_cache_frames", "DPX export probe frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.memory_budget_mb", "DPX export resident memory budget ceiling in MiB (0 = follow memory_budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.compression", "Radiance HDR pixel run-length encoding", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["rle", "none"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.exposure", "Radiance HDR exposure factor applied to the light values", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.row_order", "Radiance HDR row order written into the files", ValueType::Text, Unit::Choice,
+        SettingValue::Text("top_down".into()),
+        Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "cineon_sequence_export.bit_depth", "Cineon sequence export bit depth", ValueType::Text, Unit::Choice,
         SettingValue::Text("10".into()), Rule::Choice(&["8", "10", "12", "16"]), BOTH_MODES, 2,
     ));
@@ -7330,6 +7424,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "bmp_sequence.row_order", "Order the rows of a written picture are stored in", ValueType::Text, Unit::Choice,
         SettingValue::Text("bottom_up".into()),
         Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.frame_rate", "Radiance HDR export frame rate; \"source\" keeps the source rate", ValueType::Text, Unit::None,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.name_prefix", "Radiance HDR file name prefix", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_digits", "Radiance HDR frame number zero-padding width", ValueType::Int, Unit::None,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 12 },
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_start", "Radiance HDR first frame number", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.background", "Radiance HDR background composited under translucent source pixels", ValueType::Text, Unit::Choice,
+        SettingValue::Text("black".into()),
+        Rule::Choice(&["black", "white"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.overwrite", "Whether existing Radiance HDR output files may be replaced", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
@@ -11925,6 +12049,10 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "dpx_sequence_export"
+        || key.starts_with("dpx_sequence_export.")
+        || key == "radiance_hdr_export"
+        || key.starts_with("radiance_hdr_export.")
         || key == "png_sequence"
         || key.starts_with("png_sequence.")
         || key == "tiff_sequence_export"
