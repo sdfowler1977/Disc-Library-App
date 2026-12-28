@@ -9459,7 +9459,7 @@ fn operation_result_lines(
         }
         if matches!(
             kind,
-            "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain"
+            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
         ) {
             let lines = format_audio_operation_lines(kind, resp);
             if !lines.is_empty() {
@@ -9648,6 +9648,7 @@ fn operation_result_lines(
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "speech_boost"
                 | "loudness_normalizer"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
@@ -9840,6 +9841,7 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
     let title = match kind {
         "audio_loudness" => "Audio loudness",
         "audio_mastering" => "Audio mastering",
+        "speech_boost" => "Speech boost track",
         "live_voice_chain" => "Live voice chain",
         _ => "Audio routing",
     };
@@ -9854,7 +9856,35 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
     if resp["video_preserved"].as_bool() == Some(true) {
         push_wrapped(&mut lines, "Video stream: preserved".to_owned());
     }
-    if kind == "audio_route" {
+    if kind == "speech_boost" {
+        let written = detail["enabled"].as_bool().unwrap_or(false);
+        let name = detail["track_name"]
+            .as_str()
+            .or_else(|| detail["name"].as_str())
+            .unwrap_or("");
+        let language = detail["language"].as_str().unwrap_or("");
+        let boost = detail["boost_db"].as_f64().unwrap_or(0.0);
+        let reduction = detail["reduction_db"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Extra track: {}  ·  \"{name}\" ({language})  ·  Boost {boost:+.2} dB  ·  Pull-down {reduction:.2} dB",
+                if written { "written" } else { "not written" }
+            ),
+        );
+        let frames = detail["analysis_frames"].as_u64().unwrap_or(0);
+        let speech = detail["speech_frames"].as_u64().unwrap_or(0);
+        let activity = detail["mean_activity"].as_f64().unwrap_or(0.0);
+        let before = detail["peak_before_db"].as_f64().unwrap_or(0.0);
+        let after = detail["peak_after_db"].as_f64().unwrap_or(0.0);
+        let true_peak = detail["true_peak_after_dbtp"].as_f64().unwrap_or(after);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Speech in {speech} of {frames} frames  ·  Mean activity {activity:.3}  ·  Peak {before:.2} -> {after:.2} dBFS ({true_peak:.2} dBTP)"
+            ),
+        );
+    } else if kind == "audio_route" {
         if let Some(out_lufs) = detail["output_lufs"].as_f64() {
             let lim = detail["output_limiter_reduction_db"].as_f64().unwrap_or(0.0);
             push_wrapped(
@@ -13318,6 +13348,40 @@ impl App {
                         configured["stem_format"].as_str().unwrap_or("auto").to_owned()
                     };
                     self.operation.fields.insert("stem_format".into(), stem_fmt);
+                }
+            }
+            if value == "speech_boost" {
+                // The extra track's band, gate and front-end are runtime
+                // settings, so a saved value prefills the panel the same way
+                // the engine resolves it at execution time.
+                let settings = crate::engine_cli::runtime_settings()?;
+                for descriptor in settings.descriptors() {
+                    let Some(key) = descriptor.key.strip_prefix("speech_boost.") else {
+                        continue;
+                    };
+                    let Ok((current, origin)) = settings.get_with_origin(descriptor.key) else {
+                        continue;
+                    };
+                    if origin == crate::settings_registry::Origin::BuiltInDefault {
+                        continue;
+                    }
+                    let text = match current.kind() {
+                        crate::settings_registry::ValueType::Bool => {
+                            current.as_bool().map(|v| v.to_string())
+                        }
+                        crate::settings_registry::ValueType::Int => {
+                            current.as_int().map(|v| v.to_string())
+                        }
+                        crate::settings_registry::ValueType::Float => {
+                            current.as_float().map(|v| v.to_string())
+                        }
+                        crate::settings_registry::ValueType::Text => {
+                            current.as_text().map(str::to_owned)
+                        }
+                    };
+                    if let Some(text) = text {
+                        self.operation.fields.insert(key.into(), text);
+                    }
                 }
             }
             if value == "live_voice_chain" {
@@ -17416,6 +17480,7 @@ impl App {
                                     | "audio_loudness"
                                     | "audio_mastering"
                                     | "audio_route"
+                                    | "speech_boost"
                                     | "live_voice_chain"
                             )
                         {

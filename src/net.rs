@@ -459,6 +459,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_mastering"
                 | "audio_route"
                 | "auto_reframe"
+                | "speech_boost"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "library_export"

@@ -789,8 +789,21 @@ fn audit_flv(bytes: &[u8], findings: &mut Vec<String>) {
             }
             0x08 => {
                 if let Some(&first) = payload.first() {
-                    if (first >> 4) == 10 {
+                    let sound_format = first >> 4;
+                    if sound_format == 10 {
                         if payload.get(1) == Some(&1) && payload.len() > 2 {
+                            audio_frames += 1;
+                        }
+                    } else if sound_format == 9 {
+                        let pkt_type = first & 0x0F;
+                        if pkt_type == 5 {
+                            if payload.len() > 7
+                                && (payload[1] >> 4) == 0
+                                && (payload[1] & 0x0F) == 1
+                            {
+                                audio_frames += 1;
+                            }
+                        } else if pkt_type == 1 && payload.len() > 5 {
                             audio_frames += 1;
                         }
                     } else if !payload.is_empty() {

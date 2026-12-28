@@ -3071,6 +3071,52 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "speech_boost" => {
+            const ALLOWED: &[&str] = &[
+                "source",
+                "output",
+                "format",
+                "track",
+                "bitrate_kbps",
+                "enabled",
+                "name",
+                "language",
+                "boost_db",
+                "band_center_hz",
+                "band_width_hz",
+                "reduction_db",
+                "band_low_hz",
+                "band_high_hz",
+                "gate_floor_db",
+                "gate_ceiling_db",
+                "analysis_ms",
+                "modulation_window_ms",
+                "modulation_floor",
+                "modulation_ceiling",
+                "attack_ms",
+                "release_ms",
+                "rumble_cutoff_hz",
+                "hum_frequency_hz",
+                "hum_harmonics",
+                "hum_resonance",
+                "presence_frequency_hz",
+                "presence_gain_db",
+                "trim_db",
+                "limit",
+                "ceiling_db",
+                "limiter_attack_ms",
+                "limiter_release_ms",
+                "limiter_lookahead_ms",
+            ];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown speech_boost action {value}"));
+                }
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown speech_boost field {key:?}"));
+                }
+            }
+        }
         "web_page" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -4470,10 +4516,12 @@ fn hdr_json(levels: &crate::hevc_av1::HdrMetadata) -> Value {
 pub fn audio_master_check(a: &[String]) -> R<String> {
     let path = first_path(a, "--audio-master-check FILE")?;
     crate::audio_io::refuse_parent_dir_segments(path, "source")?;
-    let program = crate::audio_io::read_media(path)?;
+    let (program, defaults) = crate::audio_io::read_media_container_order(path)?;
+    let default_idx = defaults.iter().position(|&d| d).unwrap_or(0);
     let track = program
         .audio
-        .first()
+        .get(default_idx)
+        .or_else(|| program.audio.first())
         .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
     let report = crate::audio_mastering::measure(track);
     let track_reports: Vec<Value> = program
@@ -4485,7 +4533,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
             let lang = std::str::from_utf8(&tr.language).unwrap_or("und");
             json!({
                 "index": idx,
-                "default": idx == 0,
+                "default": defaults.get(idx).copied().unwrap_or(idx == 0),
                 "language": lang,
                 "name": tr.name,
                 "sample_rate": tr.sample_rate,
@@ -7479,7 +7527,10 @@ fn operation_defaults_inner(
             ));
         }
     }
-    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
+    if matches!(
+        name,
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+    ) {
         if values.is_empty() {
             return Err(format!(
                 "The {name} saved default must set at least one field"
@@ -7991,7 +8042,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
         "spectral_audio_editor" => crate::spectral_audio_editor::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" =>
+        "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
@@ -8177,6 +8228,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "speech_boost"
             | "web_page"
             | "motion_tracking_masks"
             | "game_capture"
@@ -8488,7 +8540,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "audials_autotag" {
                 crate::audials_autotag::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+        } else if matches!(
+            name,
+            "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
+        ) {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         } else if name == "premiere_ingest" {
@@ -8597,6 +8652,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
+        // The extra speech-boost track carries its own band, gate and front-end
+        // settings, so its saved settings sit under the operation's own name.
+        "speech_boost" => Some("speech_boost."),
         "disc_mastering" => Some("burn."),
         "web_page" => Some("web_page."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
@@ -9446,7 +9504,7 @@ fn run_operation_inner(
         crate::game_capture::OPERATION => crate::game_capture::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
+        | "audio_route" | "speech_boost" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         "scene_cut" => crate::scene_cut::operation(&x),
