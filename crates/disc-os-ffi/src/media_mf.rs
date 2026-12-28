@@ -102,7 +102,7 @@ extern "system" {
 extern "system" {
     fn CoInitializeEx(a: P, f: u32) -> i32;
     fn CoUninitialize();
-    fn PropVariantClear(value: *mut PropVariant) -> i32;
+    pub(crate) fn PropVariantClear(value: *mut PropVariant) -> i32;
     // The allocator frees a block of memory the platform gave out; the
     // pointer it takes is the block itself, whatever the block holds.
     fn CoTaskMemFree(p: *mut u16);
@@ -126,10 +126,10 @@ fn path(p: &Path) -> R<Vec<u16>> {
 // a counted pointer. MF_PD_DURATION uses its unsigned 64-bit member.
 #[repr(C)]
 #[derive(Default)]
-struct PropVariant {
-    vt: u16,
+pub(crate) struct PropVariant {
+    pub(crate) vt: u16,
     reserved: [u16; 3],
-    value: u64,
+    pub(crate) value: u64,
     #[cfg(target_pointer_width = "64")]
     tail: u64,
 }

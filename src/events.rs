@@ -547,7 +547,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
-    if a.capture.is_some() {
+    if a.has_active_capture() {
         a.stop_real_capture();
     }
     a.tray_replay
@@ -560,6 +560,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         crate::output_projector::close_all_native_windows_on_exit();
     }
     crate::dvd_remote_window::close_active_window();
+    crate::desktop_audio_loopback::shutdown();
     crate::per_app_audio::shutdown()
 }
 #[cfg(target_os = "linux")]
