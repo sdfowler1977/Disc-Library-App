@@ -103,6 +103,37 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "midi_control" => {
+            let color = json!({"type":"array","items":{"type":"integer","minimum":0,"maximum":127},"minItems":3,"maxItems":3});
+            let action = json!({"type":"object","properties":{
+                "kind":{"type":"string","minLength":1},
+                "scene":text,
+                "label":{"type":"string","minLength":0},
+                "name":text,
+                "root":{"type":"string","minLength":0},
+                "source":{"type":"string","minLength":0},
+                "destination":{"type":"string","minLength":0}
+            },"required":["kind"],"additionalProperties":false});
+            let binding = record(json!({"trigger":text,"action":action}));
+            let profile_doc =
+                record(json!({"name":text,"bindings":{"type":"array","items":binding}}));
+            props["profile"] = json!({"anyOf":[text, profile_doc]});
+            props["bindings"] = json!({"type":"array","items":binding});
+            props["target"] = json!({"anyOf":[text, action]});
+            props["bytes"] = json!({"anyOf":[text, {"type":"array","items":{"type":"integer","minimum":0,"maximum":255}}]});
+            props["colors"] = record(json!({"idle":color,"fired":color,"learning":color}));
+            props["learn_timeout_ms"] = json!({"type":"integer","minimum":1});
+            props["message"] = record(json!({
+                "kind":{"type":"string","enum":["note_on","note_off","control_change","program_change","channel_pressure","pitch_bend","system"]},
+                "channel":{"type":"integer","minimum":1,"maximum":16},
+                "note":{"type":"integer","minimum":0,"maximum":127},
+                "velocity":{"type":"integer","minimum":0,"maximum":127},
+                "controller":{"type":"integer","minimum":0,"maximum":127},
+                "program":{"type":"integer","minimum":0,"maximum":127},
+                "value":{"type":"integer","minimum":0,"maximum":16383},
+                "event":text
+            }));
+        }
         "render_queue" => {
             // The queue supplies the paths, action and worker count itself.
             let mut grade = direct("color_scopes", "", "")["inputSchema"].take();
