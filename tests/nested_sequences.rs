@@ -587,3 +587,85 @@ fn nested_instance_dissolve_transition_propagates_to_opening_clip() {
     assert_eq!(picture.clips[2].timeline_in, seconds(4));
     assert_eq!(picture.clips[2].transition, "C");
 }
+
+#[test]
+fn secondary_video_track_placement_preserves_target_track_when_first_track_is_empty() {
+    let mut library = SequenceLibrary::new();
+    library
+        .insert("Inner", cut(SOURCE_CUT))
+        .expect("inner inserts");
+
+    let mut root = Timeline::new("Root", rate());
+    let base = Timebase::new(rate());
+    root.add_track(TrackKind::Video, "Picture 1", base);
+    root.add_track(TrackKind::Video, "Picture 2", base);
+    library.insert("Root", root).expect("root inserts");
+
+    let instance = library
+        .place("Root", 1, "Inner", seconds(0), seconds(0), None)
+        .expect("placement on secondary video track succeeds");
+    assert_eq!(instance.track, 1);
+
+    let flat = library
+        .flatten("Root", &FlattenOptions::default())
+        .expect("flattens");
+    assert!(flat.timeline.track(0).expect("first picture track").clips.is_empty());
+    let second = flat.timeline.track(1).expect("second picture track");
+    assert_eq!(second.clips.len(), 1);
+    assert_eq!(second.clips[0].reel, "REEL02");
+    assert_eq!(second.clips[0].timeline_in, seconds(0));
+    assert_eq!(second.clips[0].duration(), seconds(2));
+}
+
+#[test]
+fn multi_video_track_nested_sequence_preserves_z_order_below_upper_parent_track() {
+    let mut library = SequenceLibrary::new();
+    let base = Timebase::new(rate());
+
+    let mut inner = Timeline::new("Inner", rate());
+    let inner_base = inner.add_track(TrackKind::Video, "Inner Base", base);
+    let inner_overlay = inner.add_track(TrackKind::Video, "Inner Overlay", base);
+    inner
+        .add_clip(
+            inner_base,
+            Clip::new("Base", "REEL01", seconds(0), seconds(2), seconds(0)),
+        )
+        .expect("base fits");
+    inner
+        .add_clip(
+            inner_overlay,
+            Clip::new("Overlay", "REEL02", seconds(0), seconds(1), seconds(0)),
+        )
+        .expect("overlay fits");
+    library.insert("Inner", inner).expect("inner inserts");
+
+    let mut root = Timeline::new("Root", rate());
+    let root_base = root.add_track(TrackKind::Video, "Root Base", base);
+    let root_upper = root.add_track(TrackKind::Video, "Root Upper", base);
+    root.add_clip(
+        root_upper,
+        Clip::new("Top", "REEL03", seconds(0), seconds(2), seconds(0)),
+    )
+    .expect("top fits");
+    library.insert("Root", root).expect("root inserts");
+
+    library
+        .place("Root", root_base, "Inner", seconds(0), seconds(0), None)
+        .expect("nested placement succeeds");
+
+    let flat = library
+        .flatten("Root", &FlattenOptions::default())
+        .expect("flattens");
+    let video_reels: Vec<Vec<&str>> = flat
+        .timeline
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Video)
+        .map(|track| track.clips.iter().map(|clip| clip.reel.as_str()).collect())
+        .collect();
+    assert_eq!(
+        video_reels,
+        vec![vec!["REEL01"], vec!["REEL02"], vec!["REEL03"]],
+        "Inner overlay track must sit above inner base track and strictly below root upper track"
+    );
+}

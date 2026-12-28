@@ -3839,6 +3839,60 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_webp_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let written_width = response["written_width"].as_u64().unwrap_or(width);
+    let written_height = response["written_height"].as_u64().unwrap_or(height);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let mode = response["mode"].as_str().unwrap_or("unknown");
+    let quality = response["quality"].as_u64().unwrap_or(0);
+    let fps = response["fps"].as_u64().unwrap_or(0);
+    let denominator = response["fps_denominator"].as_u64().unwrap_or(1).max(1);
+    let picture = if written_width == width && written_height == height {
+        format!("{width} x {height}")
+    } else {
+        format!("{width} x {height} padded to {written_width} x {written_height}")
+    };
+    lines.push(format!("{picture} · {frames} pictures · {mode} WebP"));
+    let mut details = format!("Rate {fps}/{denominator}");
+    if mode == "lossy" {
+        details.push_str(&format!(" · quality {quality}"));
+    }
+    if let Some(threads) = response["encode_threads"].as_u64() {
+        details.push_str(&format!(" · encoding threads {threads}"));
+    }
+    lines.push(details);
+    let written = response["alpha_written"].as_bool().unwrap_or(false);
+    let carried = response["source_has_alpha"].as_bool().unwrap_or(false);
+    lines.push(if written {
+        "Alpha channel written".to_owned()
+    } else if carried {
+        "Alpha channel discarded".to_owned()
+    } else {
+        "Source carries no alpha channel".to_owned()
+    });
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    lines.push(format!("File: {first}"));
+                } else {
+                    lines.push(format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let w = response["width"].as_u64().unwrap_or(0);
@@ -3887,6 +3941,63 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     }
     if audio_count > 0 {
         lines.push(format!("Audio tracks preserved: {audio_count}"));
+    }
+    lines
+}
+
+fn format_video_stabilizer_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let w = response["width"].as_u64().unwrap_or(0);
+    let h = response["height"].as_u64().unwrap_or(0);
+    let count = response["frames"].as_u64().unwrap_or(0);
+    let fps_num = response["fps_num"].as_u64().unwrap_or(0);
+    let fps_den = response["fps_den"].as_u64().unwrap_or(0);
+    let elapsed = response["elapsed_ms"].as_u64().unwrap_or(0);
+    let rate = if fps_den == 0 {
+        fps_num as f64
+    } else {
+        fps_num as f64 / fps_den as f64
+    };
+    lines.push(format!(
+        "Stabilised {w}x{h} · {count} pictures · {rate:.3} fps · {elapsed} ms"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let motion = &response["motion"];
+    lines.push(format!(
+        "Motion: {} pairs measured · mean {:.1} px · max {:.1} px",
+        motion["pairs_measured"].as_u64().unwrap_or(0),
+        motion["mean_shift_px"].as_f64().unwrap_or(0.0),
+        motion["max_shift_px"].as_f64().unwrap_or(0.0),
+    ));
+    let correction = &response["correction"];
+    lines.push(format!(
+        "Correction: {} frames moved · mean {:.1} px · max {:.1} px",
+        correction["applied"].as_u64().unwrap_or(0),
+        correction["mean_px"].as_f64().unwrap_or(0.0),
+        correction["max_px"].as_f64().unwrap_or(0.0),
+    ));
+    let mix = &response["estimator_mix"];
+    let border = response["border"].as_str().unwrap_or("crop");
+    let shutter = if response["rolling_shutter"].as_bool().unwrap_or(false) {
+        "on"
+    } else {
+        "off"
+    };
+    lines.push(format!(
+        "Estimators: {} phase · {} block · border {border} · rolling shutter {shutter}",
+        mix["phase"].as_u64().unwrap_or(0),
+        mix["block"].as_u64().unwrap_or(0),
+    ));
+    let audio_tracks = response["audio_tracks"].as_u64().unwrap_or(0);
+    if audio_tracks == 0 {
+        lines.push("Audio: silent track synthesised".to_owned());
+    } else {
+        lines.push(format!(
+            "Audio: {audio_tracks} track{} preserved",
+            if audio_tracks == 1 { "" } else { "s" }
+        ));
     }
     lines
 }
@@ -4357,6 +4468,118 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(error) = response["report_error"].as_str() {
         push_wrapped(&mut lines, format!("Report could not be saved. {error}"));
+    }
+    lines
+}
+
+/// One measurement as a labeled line: the level, the spread, the colour and
+/// the cast the samples carry.
+fn clip_color_match_signature_line(signature: &OperationValue) -> String {
+    let reading = |value: &OperationValue| {
+        value.as_f64().map_or_else(|| "—".to_owned(), |v| format!("{v:.3}"))
+    };
+    let balance = &signature["white_balance"];
+    format!(
+        "Exposure {}  ·  Contrast {}  ·  Saturation {}  ·  Balance R {} G {} B {}",
+        reading(&signature["exposure"]),
+        reading(&signature["contrast"]),
+        reading(&signature["saturation"]),
+        reading(&balance["red"]),
+        reading(&balance["green"]),
+        reading(&balance["blue"]),
+    )
+}
+
+/// The lines the operations panel shows for a clip colour match receipt.
+///
+/// Every line names what was measured and what was written, so the panel
+/// never has to show the receipt's own JSON.
+fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("analyze");
+    let strength = response["match_strength"].as_f64().unwrap_or(1.0);
+    let consistency = response["consistency"].as_str().unwrap_or("sequence");
+    let attributes = response["attributes"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[]);
+    let names = attributes
+        .iter()
+        .filter_map(OperationValue::as_str)
+        .map(|name| name.replace('_', " "))
+        .collect::<Vec<_>>()
+        .join(", ");
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Clip colour match  ·  Action: {action}  ·  Strength: {strength:.2}  ·  \
+             Consistency: {consistency}  ·  Matched: {names}"
+        ),
+    );
+    if let Some(reference) = response.get("reference").filter(|value| value.is_object()) {
+        if let Some(path) = reference["path"].as_str() {
+            push_wrapped(&mut lines, format!("Reference: {path}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!("  {}", clip_color_match_signature_line(&reference["signature"])),
+        );
+    }
+    // A preview carries the frame it looked at, so the panel shows that
+    // frame rather than the whole sequence.
+    let preview = response["preview"]
+        .as_array()
+        .map(|rows| rows.as_slice())
+        .unwrap_or(&[]);
+    let shots = if preview.is_empty() {
+        response["shots"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[])
+    } else {
+        preview
+    };
+    for shot in shots {
+        let target = shot["target"].as_str().unwrap_or_default();
+        push_wrapped(&mut lines, format!("Target: {target}"));
+        if let (Some(frame), Some(ms)) = (shot["frame"].as_u64(), shot["timestamp_ms"].as_u64()) {
+            push_wrapped(&mut lines, format!("  Frame {frame}  ·  {ms} ms"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!("  Before  {}", clip_color_match_signature_line(&shot["before"])),
+        );
+        push_wrapped(
+            &mut lines,
+            format!("  After   {}", clip_color_match_signature_line(&shot["after"])),
+        );
+        let exposure = shot["residual"]["exposure"].as_f64().unwrap_or(0.0);
+        let contrast = shot["residual"]["contrast"].as_f64().unwrap_or(0.0);
+        let saturation = shot["residual"]["saturation"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "  Left    Exposure {exposure:.4}  ·  Contrast {contrast:.4}  ·  \
+                 Saturation {saturation:.4}"
+            ),
+        );
+    }
+    let outputs = response["outputs"].as_array().map(|rows| rows.as_slice()).unwrap_or(&[]);
+    for output in outputs {
+        if let Some(path) = output["output"].as_str() {
+            push_wrapped(&mut lines, format!("Matched clip: {path}"));
+            if let (Some(frames), Some(depth), Some(format)) = (
+                output["frames"].as_u64(),
+                output["output_depth"].as_u64(),
+                output["output_format"].as_str(),
+            ) {
+                let unit = if frames == 1 { "frame" } else { "frames" };
+                push_wrapped(&mut lines, format!("  {}  ·  {frames} {unit}  ·  {depth}-bit", format.to_uppercase()));
+            }
+        }
+    }
+    if let Some(path) = response["lut"].as_str() {
+        push_wrapped(&mut lines, format!("Look up table: {path}"));
+    }
+    if let Some(path) = response["report"].as_str() {
+        push_wrapped(&mut lines, format!("Report: {path}"));
+    }
+    if let Some(error) = response["report_error"].as_str() {
+        push_wrapped(&mut lines, format!("Report unavailable · {error}"));
     }
     lines
 }
@@ -5350,6 +5573,96 @@ fn format_timecode_slate_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_render_delay_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let capture_running = response["capture_running"].as_bool().unwrap_or(false);
+    let default = &response["default"];
+    let delay_ms = default["effective_delay_ms"].as_u64().unwrap_or(0);
+    let unit = default["unit"].as_str().unwrap_or("milliseconds");
+    let enabled = default["enabled"].as_bool().unwrap_or(false);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Render delay  ·  Action: {action}  ·  Default: {}  ·  Unit: {unit}",
+            if enabled {
+                format!("{delay_ms} ms")
+            } else {
+                "off".to_owned()
+            }
+        ),
+    );
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(delay) = response.get("delay") {
+        let held = delay["effective_delay_ms"].as_u64().unwrap_or(0);
+        let delay_unit = delay["unit"].as_str().unwrap_or("milliseconds");
+        let delay_enabled = delay["enabled"].as_bool().unwrap_or(false);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Delay: {}  ·  Unit: {delay_unit}",
+                if delay_enabled {
+                    format!("{held} ms")
+                } else {
+                    "off".to_owned()
+                }
+            ),
+        );
+    }
+    if let Some(removed) = response["removed"].as_bool() {
+        push_wrapped(
+            &mut lines,
+            if removed {
+                "The source's delay was removed".to_owned()
+            } else {
+                "The source carried no delay".to_owned()
+            },
+        );
+    }
+    let listed = response["sources"].as_array().map(|a| a.len()).unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Sources with their own delay: {listed}"),
+    );
+    if let Some(live) = response["capture_sources"].as_array() {
+        if !live.is_empty() {
+            for report in live {
+                let source = report["source"].as_str().unwrap_or("");
+                let held = report["effective_delay_ms"].as_u64().unwrap_or(0);
+                let queued = report["queued_frames"].as_u64().unwrap_or(0);
+                let released = report["released_frames"].as_u64().unwrap_or(0);
+                let evicted = report["budget_evicted_frames"].as_u64().unwrap_or(0);
+                let mut summary = format!(
+                    "{source}: {held} ms held back  ·  Waiting: {queued}  ·  Released: {released}"
+                );
+                if evicted > 0 {
+                    summary.push_str(&format!("  ·  Budget trimmed: {evicted}"));
+                }
+                push_wrapped(&mut lines, summary);
+                if let Some(err) = report["last_budget_error"].as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("{source} budget note: {err}"));
+                }
+            }
+        }
+    }
+    if let Some(budget) = response.get("memory_budget") {
+        if let Some(mode) = budget["mode"].as_str() {
+            push_wrapped(&mut lines, format!("Memory budget mode: {mode}"));
+        }
+    }
+    push_wrapped(
+        &mut lines,
+        if capture_running {
+            "A capture is running: the delay reaches it on the next frame".to_owned()
+        } else {
+            "No capture is running: the delay is saved and applies to the next capture".to_owned()
+        },
+    );
+    lines
+}
+
 fn format_captions_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("report");
@@ -5909,6 +6222,153 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let recipe = |lines: &mut Vec<String>, plan: &OperationValue| {
+        let Some(format) = plan["output_format"].as_str() else { return };
+        let mut parts = vec![format.to_ascii_uppercase()];
+        for key in ["video_codec", "rate_control", "frame_rate", "encoder", "chaptering"] {
+            if let Some(value) = plan[key].as_str().filter(|v| *v != "none" && *v != "audio") {
+                parts.push(match key {
+                    "frame_rate" => format!("{value} fps"),
+                    "chaptering" => format!("{value} chapters"),
+                    _ => value.replace('_', " "),
+                });
+            }
+        }
+        for (key, label) in [("crf", "CRF"), ("cqp", "QP"),
+            ("target_bitrate_kbps", "Target kbps"), ("max_bitrate_kbps", "Peak kbps"),
+            ("audio_resync_ms", "Audio offset (ms)"), ("audio_speed_ratio", "Speed")]
+        {
+            if plan[key].is_number() {
+                parts.push(format!("{label} {}", plan[key]));
+            }
+        }
+        push_wrapped(lines, parts.join("  ·  "));
+    };
+    let peer = match (response["peer_access"].as_bool(), response["peer_ready"].as_bool()) {
+        (Some(false), _) => "Peer access off",
+        (_, Some(true)) => "Peer ready",
+        _ => "Peer unavailable",
+    };
+    let compute_summary = |resp: &OperationValue| -> Option<String> {
+        let comp = resp.get("compute").filter(|v| v.is_object())?;
+        let cores = comp["cpu_cores"].as_u64().unwrap_or(1);
+        let workers = comp["worker_threads"]
+            .as_u64()
+            .or_else(|| comp["workers_used"].as_u64())
+            .unwrap_or(cores);
+        let accel = comp["accelerator_selected"].as_str().unwrap_or("cpu");
+        let policy = comp["memory_policy"].as_str().unwrap_or("standard");
+        Some(format!(
+            "Compute: {workers}/{cores} CPU workers  ·  accelerator {accel}  ·  policy {policy}"
+        ))
+    };
+    match response["action"].as_str() {
+        Some("status") => {
+            let count = response["filed"].as_u64().unwrap_or(0);
+            let pending = response["pending_proposals"]
+                .as_array()
+                .map_or(0, Vec::len);
+            let artifacts = response["executed_artifacts"]
+                .as_array()
+                .map_or(0, Vec::len);
+            lines.push(format!(
+                "Filed: {count}  ·  Pending proposals: {pending}  ·  Verified outputs: {artifacts}  ·  {peer}"
+            ));
+            if let Some(comp_line) = compute_summary(response) {
+                push_wrapped(&mut lines, comp_line);
+            }
+            if let Some(root) = response["library_root"].as_str() {
+                push_wrapped(&mut lines, format!("Library: {root}"));
+            }
+            for item in response["pending_proposals"].as_array().into_iter().flatten() {
+                if let (Some(pid), Some(subject)) = (
+                    item["proposal_id"].as_str(),
+                    item["subject"].as_str(),
+                ) {
+                    push_wrapped(&mut lines, format!("Pending: {subject} ({pid})"));
+                    recipe(&mut lines, &item["plan"]);
+                }
+            }
+            for item in response["plans_in_force"].as_array().into_iter().flatten() {
+                if let (Some(subject), Some(target), Some(tier)) = (
+                    item["subject"].as_str(),
+                    item["plan"]["target"].as_str(),
+                    item["plan"]["tier"].as_str(),
+                ) {
+                    let fmt = item["plan"]["output_format"].as_str().unwrap_or("mp4");
+                    push_wrapped(&mut lines, format!("{subject}  ·  {tier} {target} ({fmt})"));
+                }
+            }
+        }
+        Some("propose" | "accept" | "execute" | "plan" | "undo") => {
+            if let Some(receipt) = response["receipt"].as_str() {
+                push_wrapped(&mut lines, receipt);
+            }
+            recipe(&mut lines, &response["plan"]);
+            if let Some(status) = response["status"].as_str() {
+                let source = response["source"].as_str().unwrap_or("deterministic");
+                push_wrapped(
+                    &mut lines,
+                    format!("Status: {status}  ·  Decision: {source}  ·  {peer}"),
+                );
+            } else if let Some(source) = response["source"].as_str() {
+                lines.push(format!("Decision: {source}  ·  {peer}"));
+            }
+            if let Some(pid) = response["proposal_id"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Proposal: {pid}"));
+            }
+            if let Some(changes) = response["changes"].as_array().filter(|c| !c.is_empty()) {
+                let summary = changes
+                    .iter()
+                    .filter_map(|c| Some(format!("{} -> {}", c["field"].as_str()?, c["proposed"])))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !summary.is_empty() {
+                    push_wrapped(&mut lines, format!("Changes: {summary}"));
+                }
+            }
+            if let Some(comp_line) = compute_summary(response) {
+                push_wrapped(&mut lines, comp_line);
+            }
+            if let Some(exec) = response.get("execution").filter(|v| v.is_object()) {
+                if let Some(out) = exec["output_path"].as_str() {
+                    let bytes = exec["bytes"].as_u64().unwrap_or(0);
+                    let verified = if exec["verified"] == true { "verified" } else { "unverified" };
+                    push_wrapped(&mut lines, format!("Output ({verified}, {bytes} bytes): {out}"));
+                }
+                if let Some(sha) = exec["sha256"].as_str() {
+                    push_wrapped(&mut lines, format!("SHA-256: {sha}"));
+                }
+                if let Some(summary) = exec["summary"].as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Pipeline: {summary}"));
+                }
+            }
+            for (key, label) in [
+                ("destination", "Folder"),
+                ("decision_document", "Decision"),
+                ("proposal_document", "Proposal file"),
+                ("removed", "Removed"),
+                ("fallback", "Fallback"),
+                ("learned_basis", "Learned history"),
+                ("journal_error", "Warning"),
+                ("document_error", "Warning"),
+                ("folder_error", "Warning"),
+            ] {
+                if let Some(text) = response[key].as_str() {
+                    push_wrapped(&mut lines, format!("{label}: {text}"));
+                }
+            }
+            if let Some(folder) = response["restored"]["destination"].as_str() {
+                push_wrapped(&mut lines, format!("Previous plan: {folder}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn viewport_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let area = response.get("viewport").unwrap_or(&response["picture"]);
@@ -6246,6 +6706,29 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "spherical_video" {
+            let layout = if resp["effective"].is_object() { &resp["effective"] } else { resp };
+            let projection = match resp["action"].as_str() {
+                Some("preview" | "still" | "reframe") => "Rectilinear view".to_owned(),
+                _ => format!("{}    {}", layout["projection"].as_str().unwrap_or_default().replace('_', " "),
+                    layout["stereo"].as_str().unwrap_or_default().replace('_', " ")),
+            };
+            let mut lines = vec![
+                format!("{} × {} pixels    {} frames    {}/{} fps",resp["width"],resp["height"],resp["frames"],resp["fps_num"],resp["fps_den"]),
+                projection,
+            ];
+            if let Some(count) = resp["audio_tracks"].as_u64() { lines.push(format!("{count} audio tracks")); }
+            if let Some(n) = resp["render_threads"].as_u64() { lines.push(format!("{n} render threads")); }
+            if let Some(rate) = resp["bitrate_kbps"].as_u64() { lines.push(format!("Target {rate} kbps")); }
+            if let Some(file) = resp["output"].as_str() { lines.push(file.to_owned()); }
+            return Some((lines, "Page"));
+        }
+        if kind == "autopilot" {
+            let lines = format_autopilot_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "preview_viewport" {
             return Some((viewport_lines(resp), "Details"));
         }
@@ -6271,6 +6754,12 @@ fn operation_result_lines(
             let lines = format_alpha_channel_export_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
+            }
+        }
+        if kind == "webp_sequence" {
+            let lines = format_webp_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Pictures"));
             }
         }
         if kind == "dvd_remote" {
@@ -6372,6 +6861,42 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "radio_podcast" && matches!(resp["action"].as_str(), Some("status" | "record_station" | "podcast_refresh")) {
+            let mut lines = Vec::new();
+            let act = resp["action"].as_str().unwrap_or("status");
+            match act {
+                "status" => {
+                    lines.push(format!(
+                        "Radio & Podcasts: {} stations, {} wishlists, {} schedules, {} podcasts",
+                        resp["station_count"].as_u64().unwrap_or(0),
+                        resp["wishlist_count"].as_u64().unwrap_or(0),
+                        resp["schedule_count"].as_u64().unwrap_or(0),
+                        resp["podcast_count"].as_u64().unwrap_or(0),
+                    ));
+                }
+                "record_station" => {
+                    lines.push(format!(
+                        "Recorded {} track(s) from {} ({} wishlist match(es))",
+                        resp["track_count"].as_u64().unwrap_or(0),
+                        resp["station_name"].as_str().unwrap_or("station"),
+                        resp["wishlist_match_count"].as_u64().unwrap_or(0),
+                    ));
+                }
+                "podcast_refresh" => {
+                    lines.push(format!(
+                        "Refreshed {} podcast(s); auto-saved {} episode(s)",
+                        resp["refreshed_count"].as_u64().unwrap_or(0),
+                        resp["total_auto_saved"].as_u64().unwrap_or(0),
+                    ));
+                }
+                _ => {
+                    lines.push(format!("Radio & Podcasts ({act}) completed"));
+                }
+            }
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "broadcast_capture" {
             let lines = format_broadcast_capture_lines(resp);
             if !lines.is_empty() {
@@ -6462,6 +6987,18 @@ fn operation_result_lines(
                 return Some((lines, "Scopes"));
             }
         }
+        if kind == "clip_color_match" {
+            let lines = format_clip_color_match_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Match"));
+            }
+        }
+        if kind == "video_stabilizer" {
+            let lines = format_video_stabilizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "streaming_outputs" {
             let lines = format_streaming_outputs_lines(resp);
             if !lines.is_empty() {
@@ -6512,6 +7049,12 @@ fn operation_result_lines(
         }
         if kind == "timecode_slate" {
             let lines = format_timecode_slate_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "render_delay" {
+            let lines = format_render_delay_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -6569,6 +7112,7 @@ fn operation_result_lines(
                 | "workload_scheduler"
                 | "accel_kernels"
                 | "codec_widgets"
+                | "autopilot"
                 | "library_catalog"
                 | "preview_viewport"
                 | "per_app_audio"
@@ -6587,7 +7131,10 @@ fn operation_result_lines(
                 | "radio_podcast"
                 | "restore_presets"
                 | "color_scopes"
+                | "clip_color_match"
+                | "video_stabilizer"
                 | "timecode_slate"
+                | "render_delay"
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
@@ -6723,6 +7270,7 @@ struct OperationPanel {
     timeout: String,
     fields: BTreeMap<String, String>,
     remap_defaults: OperationValue,
+    clip_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -6791,6 +7339,7 @@ impl Default for OperationPanel {
             timeout: String::new(),
             fields: BTreeMap::new(),
             remap_defaults: OperationValue::Null,
+            clip_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -6896,6 +7445,13 @@ impl OperationPanel {
                     _ => matches!(key, "source" | "auto_skip_warnings" | "resume_last_position"),
                 }
             });
+        } else if self.kind == "clip_color_match" {
+            if let Ok(allowed) = crate::clip_color_match::allowed_fields_for_action(self.action) {
+                fields.retain(|field| {
+                    let key = field.split(':').next().unwrap_or_default();
+                    allowed.contains(&key)
+                });
+            }
         } else if self.kind == "library_catalog" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -7197,6 +7753,17 @@ impl OperationPanel {
                     _ => matches!(key, "source"),
                 }
             });
+        } else if self.kind == "render_delay" {
+            // Each action reads its own fields, and the engine refuses a
+            // field the action does not accept. The panel asks the module
+            // for the set, so it shows and sends exactly what the engine
+            // reads.
+            let allowed =
+                disc_library::render_delay_filter::allowed_fields_for_action(&self.action);
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                allowed.contains(&key)
+            });
         } else if self.kind == "streaming_outputs" {
             let allowed = crate::streaming_outputs::allowed_fields(self.action);
             fields.retain(|field| {
@@ -7477,6 +8044,20 @@ impl OperationPanel {
                 }
             });
         }
+        if self.kind == "autopilot" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or_default();
+                match self.action {
+                    "propose" => !matches!(key, "proposal_id" | "subject" | "execute" | "output" | "audio_sync_reference"),
+                    "plan" => !matches!(key, "proposal_id" | "subject")
+                        && (!matches!(key, "output" | "audio_sync_reference") || self.effective_bool("execute")),
+                    "accept" => !matches!(key, "source" | "peer_access")
+                        && (!matches!(key, "output" | "audio_sync_reference") || self.effective_bool("execute")),
+                    "execute" => !matches!(key, "proposal_id" | "peer_access" | "execute"),
+                    _ => false,
+                }
+            });
+        }
         if self.kind == "color_scopes" {
             if let Ok(allowed) = crate::color_scopes::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -7569,6 +8150,7 @@ impl OperationPanel {
                 | "dvd_remote"
                 | "network_delivery"
                 | "memory_budget"
+                | "autopilot"
                 | "library_catalog"
                 | "preview_viewport"
                 | "per_app_audio"
@@ -7583,8 +8165,11 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "spherical_video"
+                | "clip_color_match"
                 | "captions"
                 | "timecode_slate"
+                | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
                 | "jpeg2000"
@@ -7592,6 +8177,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "radio_podcast"
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
@@ -7644,7 +8230,7 @@ impl OperationPanel {
                     }
                     OperationValue::Array(ids)
                 }
-                "choice" if self.kind == "color_scopes" && key == "output_depth" => OperationValue::from(
+                "choice" if matches!(self.kind, "color_scopes" | "clip_color_match") && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
                 "int" => OperationValue::from(
@@ -7998,6 +8584,12 @@ impl OperationPanel {
             {
                 continue;
             }
+            if self.kind == "clip_color_match"
+                && !crate::clip_color_match::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
             if self.kind == "audio_track_splitter" && !matches!(self.action, "analyze" | "split") { continue; }
             if self.kind == "streaming_outputs" {
                 let keep_rows = match self.action {
@@ -8071,6 +8663,20 @@ impl OperationPanel {
                         );
                     }
                     values.insert(key.clone(), OperationValue::Object(map));
+                } else if self.kind == "chroma_key" && key == "key_colors" {
+                    let colours: Vec<OperationValue> = rows
+                        .iter()
+                        .map(|row| {
+                            OperationValue::String(
+                                row.as_object()
+                                    .and_then(|entry| entry.get("color"))
+                                    .and_then(OperationValue::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            )
+                        })
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(colours));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
             }
         }
@@ -8659,6 +9265,7 @@ impl App {
             } else if value == "network_delivery" {
                 "deliver"
             } else if value == "memory_budget"
+                || value == "autopilot"
                 || value == "library_catalog"
                 || value == "per_app_audio"
                 || value == "output_projector"
@@ -8683,10 +9290,16 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "spherical_video" {
+                "preview"
+            } else if value == "clip_color_match" {
+                "analyze"
             } else if value == "timecode_slate" {
                 "burn"
             } else if value == "captions" {
                 "report"
+            } else if value == "render_delay" {
+                "set"
             } else if value == "legacy_intake" {
                 "probe"
             } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
@@ -8701,13 +9314,28 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "time_remap" {
+            self.operation.remap_defaults = if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
+            } else {
+                OperationValue::Null
+            };
+            self.operation.clip_defaults = if value == "clip_color_match" {
+                let mut defaults = crate::engine_cli::operation_input(value, r#"{"action":"match"}"#, true)?;
+                let lut = crate::engine_cli::operation_input(value, r#"{"action":"export_lut"}"#, true)?;
+                defaults["lut_edge"] = lut["lut_edge"].clone();
+                defaults
             } else {
                 OperationValue::Null
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "spherical_video" {
+                self.operation.workers.clear();
+                for name in ["write_metadata", "swapped_eyes", "stereo_half_size"] {
+                    let enabled = self.operation.remap_defaults[name].as_bool().unwrap_or(name == "write_metadata");
+                    self.operation.bool_defaults.insert(name.into(), enabled);
+                }
+            }
             if value == "midi_control" {
                 // The feedback switch belongs to the mapping. The panel
                 // shows it as on so an untouched request never switches the
@@ -8742,6 +9370,10 @@ impl App {
                 self.operation.bool_defaults.insert("include_menu".into(), true);
                 self.operation.bool_defaults.insert("write_cdtext_binary".into(), true);
                 self.operation.bool_defaults.insert("write_playlist".into(), true);
+            }
+            if value == "autopilot" {
+                let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
+                self.operation.bool_defaults.insert("peer_access".into(), defaults["peer_access"] == true);
             }
             if matches!(
                 value,
@@ -8841,6 +9473,18 @@ impl App {
                     self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
+            if value == "chroma_key" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [("enabled", true), ("invert", false)] {
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
             if value == "cd_rip" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -8927,6 +9571,24 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+            }
+            if value == "video_stabilizer" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                let built_in = crate::settings_registry::OPERATIONS.iter()
+                    .find(|row| row.0 == value).ok_or("Missing stabilisation settings")?.2;
+                let mut defaults: OperationValue = serde_json::from_str(built_in)
+                    .map_err(|e| e.to_string())?;
+                if let (Some(fields), Some(saved)) = (defaults.as_object_mut(), configured.as_object()) {
+                    fields.extend(saved.clone());
+                }
+                // This is an editable per-job default, just like the border
+                // and estimator. Only explicit changes go into the payload.
+                let key = "rolling_shutter";
+                self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(false));
+                self.operation.remap_defaults = defaults;
             }
             if value == "restore_presets" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -9163,6 +9825,12 @@ impl App {
                 self.operation.result = format!("{field} is set in saved operation settings; change that setting to edit it here");
                 return Ok(());
             }
+            if self.operation.kind == "autopilot" && field == "constant_frame_rate"
+                && self.operation.field(field) == "false"
+            {
+                self.operation.fields.remove(field);
+                return Ok(());
+            }
             let next = if self.operation.effective_bool(field) {
                 "false"
             } else {
@@ -9182,7 +9850,30 @@ impl App {
                 self.operation.result.clear();
                 self.operation.picture_open = false;
             }
-            if self.operation.kind == "per_app_audio" && self.operation.action != value {
+            if self.operation.kind == "autopilot" {
+                // A new action must not inherit execution consent or override a
+                // reviewed proposal with fields from a previous request.
+                if self.operation.action != value {
+                    let last = self.operation.last_response.as_ref();
+                    let id = last.filter(|r| r["status"] == "pending_acceptance")
+                        .and_then(|r| r["proposal_id"].as_str()).map(str::to_owned);
+                    let subject = last.and_then(|r| r["subject"].as_str()).map(str::to_owned);
+                    self.operation.fields.clear();
+                    self.operation.output.clear();
+                    if value == "accept" {
+                        if let Some(id) = id {
+                            self.operation.fields.insert("proposal_id".into(), id);
+                        }
+                    } else if value == "execute" {
+                        if let Some(subject) = subject {
+                            self.operation.source.clear();
+                            self.operation.fields.insert("subject".into(), subject);
+                        }
+                    }
+                }
+                self.operation.last_response = None;
+                self.operation.result.clear();
+            } else if self.operation.kind == "per_app_audio" && self.operation.action != value {
                 self.operation.fields.remove("overwrite");
                 self.operation.last_response = None;
                 self.operation.result.clear();
@@ -9221,6 +9912,10 @@ impl App {
                 "list_sessions" => "list_sessions",
                 "play" => "play",
                 "menu_picture" if self.operation.kind == "dvd_nav" => "menu_picture",
+                "propose" if self.operation.kind == "autopilot" => "propose",
+                "accept" if self.operation.kind == "autopilot" => "accept",
+                "execute" if self.operation.kind == "autopilot" => "execute",
+                "undo" if self.operation.kind == "autopilot" => "undo",
                 "inspect" if self.operation.kind == "dvd_remote" => "inspect",
                 "press" if self.operation.kind == "dvd_remote" => "press",
                 "jump" if self.operation.kind == "dvd_remote" => "jump",
@@ -9360,9 +10055,10 @@ impl App {
             if !is_path {
                 return Err("Unknown path field".into());
             }
-            let color_report = self.operation.kind == "color_scopes" && field == "report";
+            let clip_report = self.operation.kind == "clip_color_match" && field == "report";
+            let color_report = clip_report || (self.operation.kind == "color_scopes" && field == "report");
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = self.operation.kind == "photo_slideshow" && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
@@ -9379,7 +10075,11 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if movie {
+                if self.operation.kind == "video_stabilizer" && movie {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    path.push(format!("{stem}-stabilised.mp4"));
+                } else if movie {
                     let mov = self.operation.field("container") == "mov"
                         || self.operation.field("codec") == "prores";
                     path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
@@ -9388,6 +10088,8 @@ impl App {
                     if color_report || timecode_report {
                         let stem = if timecode_report {
                             "timecode-slate-report"
+                        } else if clip_report {
+                            "clip-match-report"
                         } else {
                             "color-report"
                         };
@@ -9650,7 +10352,26 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
-        let hint = if self.operation.kind == "time_remap" {
+        let hint = if self.operation.kind == "spherical_video" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "height" | "width" | "fps" if saved.as_f64().unwrap_or_default() == 0.0 => "Source".into(),
+                "workers" | "bitrate_kbps" if saved.as_u64().unwrap_or_default() == 0 => "Automatic".into(),
+                _ if saved.is_number() => format!("Default   {saved}"),
+                "view_fov" => "90 degrees".into(),
+                _ => "Click to enter".into(),
+            }
+        } else if self.operation.kind == "video_stabilizer" {
+            let default = &self.operation.remap_defaults[key];
+            match key {
+                "source" => "MP4, MOV, MKV or AVI".into(),
+                "output" => "New MP4, MOV or MKV path".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                "audio_bitrate_kbps" if default == 0 => "Automatic (0)".into(),
+                _ if default.is_number() => format!("Default   {default}"),
+                _ => "Click to enter".into(),
+            }
+        } else if self.operation.kind == "time_remap" {
             let defaults = &self.operation.remap_defaults;
             match key {
                 "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
@@ -9671,6 +10392,14 @@ impl App {
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
                 _ => "Click to enter".to_owned(),
             }
+        } else if self.operation.kind == "clip_color_match" {
+            match &self.operation.clip_defaults[key] {
+                OperationValue::Number(value) => format!("Default   {value}"),
+                OperationValue::String(value) => format!("Default   {value}"),
+                OperationValue::Array(names) => names.iter().filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>().join(", "),
+                _ => "Click to enter".to_owned(),
+            }
         } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
             "Source or fps (e.g. 24)".to_owned()
         } else {
@@ -9679,7 +10408,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
@@ -10384,27 +11113,30 @@ impl App {
             true,
             WHITE,
         );
-        c.txt(
-            x + 24,
-            140,
-            width - 48,
-            match (self.operation.kind, self.operation.action) {
-                ("preview_viewport", "compare") => "Choose two videos or pictures (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Set compare align to match different sizes.",
-                ("preview_viewport", "transform") => "Choose a video or picture (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Leave output blank for interactive preview.",
-                ("preview_viewport", "guides") => "Choose a video or picture, or enter width and height to calculate broadcast safe-area guides.",
-                ("preview_viewport", "scopes") => "Choose a video or picture to measure 16-bit RGB parade, luma waveform, vectorscope and histogram.",
-                ("preview_viewport", _) => "Choose a video or picture, or enter width and height to inspect framing, colour and timing metadata.",
-                ("per_app_audio", "start") => "Enter one target or pick from Sessions. Use Fields for audio quality, duration and speaker mute.",
-                ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
-                ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
-                ("per_app_audio", "list_sessions") => "Run the operation to find applications playing audio. Selecting a session prepares a recording.",
-                ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
-                _ => "Choose an operation. Run it now or add a step for the next render or recording.",
-            },
-            14,
-            false,
-            SOFT,
-        );
+        // The declaration carries what the chosen operation does, so the panel
+        // says it rather than repeating the chooser's own instruction.
+        let hint = match (self.operation.kind, self.operation.action) {
+            ("autopilot", "status") => "Review active plans, pending proposals, verified outputs, and compute topology.",
+            ("autopilot", "propose") => "Measure a source and stage a reviewable proposal without writing to the library.",
+            ("autopilot", "accept") => "Accept or edit a pending proposal to authorize deterministic execution.",
+            ("autopilot", "execute") => "Convert and verify media through the multicore and hardware-accelerated pipeline.",
+            ("autopilot", "plan") => "Save a measured recipe. Leave fields blank for automatic choices. Peer suggestions require review.",
+            ("autopilot", "undo") => "Restore the previous plan. Completed exports stay in place.",
+            ("preview_viewport", "compare") => "Choose two videos or pictures (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Set compare align to match different sizes.",
+            ("preview_viewport", "transform") => "Choose a video or picture (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Leave output blank for interactive preview.",
+            ("preview_viewport", "guides") => "Choose a video or picture, or enter width and height to calculate broadcast safe-area guides.",
+            ("preview_viewport", "scopes") => "Choose a video or picture to measure 16-bit RGB parade, luma waveform, vectorscope and histogram.",
+            ("preview_viewport", _) => "Choose a video or picture, or enter width and height to inspect framing, colour and timing metadata.",
+            ("per_app_audio", "start") => "Enter one target or pick from Sessions. Use Fields for audio quality, duration and speaker mute.",
+            ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
+            ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
+            ("per_app_audio", "list_sessions") => "Run the operation to find applications playing audio. Selecting a session prepares a recording.",
+            ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
+            _ => operation_widget()["controls"][self.operation.kind]["description"]
+                .as_str()
+                .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
+        };
+        c.txt(x + 24, 140, width - 48, hint, 14, false, SOFT);
         let operations = operation_names();
         let page = self.operation.choices_page;
         let previous_page = format!("op:page:{}", page.saturating_sub(1));
@@ -10477,6 +11209,12 @@ impl App {
             };
         for (i, a) in actions.iter().enumerate() {
             let label = match (self.operation.kind, *a) {
+                ("autopilot", "status") => "Status",
+                ("autopilot", "propose") => "Propose",
+                ("autopilot", "accept") => "Accept",
+                ("autopilot", "execute") => "Execute",
+                ("autopilot", "plan") => "Plan",
+                ("autopilot", "undo") => "Undo",
                 ("preview_viewport", "inspect") => "Inspect",
                 ("preview_viewport", "transform") => "Transform",
                 ("preview_viewport", "compare") => "Compare",
@@ -10525,6 +11263,10 @@ impl App {
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
+                ("clip_color_match", "analyze") => "Analyse",
+                ("clip_color_match", "preview") => "Preview",
+                ("clip_color_match", "match") => "Match",
+                ("clip_color_match", "export_lut") => "Export LUT",
                 ("captions", "report") => "Report",
                 ("legacy_intake", "probe") => "Probe",
                 ("legacy_intake", "inspect") => "Inspect",
@@ -10586,6 +11328,9 @@ impl App {
                 ("timecode_slate", "burn") => "Burn in",
                 ("timecode_slate", "slate") => "Slate card",
                 ("timecode_slate", "guides") => "Safe areas",
+                ("render_delay", "set") => "Set delay",
+                ("render_delay", "clear") => "Clear delay",
+                ("render_delay", "list") => "List sources",
                 ("restore_presets", "list") => "List",
                 ("restore_presets", "show") => "Show",
                 ("restore_presets", "plan") => "Plan",
@@ -10754,6 +11499,8 @@ impl App {
                     .to_owned()
                 } else if self.operation.kind == "photo_slideshow" {
                     "Photos in order".into()
+                } else if self.operation.kind == "clip_color_match" {
+                    "Target clips or pictures".into()
                 } else {
                     key.replace('_', " ")
                 };
@@ -10768,7 +11515,35 @@ impl App {
                     &format!("Edit list   ·   {rows} rows"),
                     0,
                 );
+            } else if self.operation.kind == "autopilot" && kind == "bool" {
+                let label = match key {
+                    "peer_access" => "Peer access for this plan",
+                    "constant_frame_rate" => "Constant frame rate",
+                    "execute" => "Export after filing",
+                    _ => key,
+                };
+                let state = match (key, self.operation.field(key)) {
+                    ("constant_frame_rate", "") => "Use plan",
+                    _ if self.operation.effective_bool(key) => "On",
+                    _ => "Off",
+                };
+                c.txt(fx, fy, col, label, 14, true, SOFT);
+                self.btn(
+                    c, fx, fy + 22, col, 35, &format!("op:toggle:{key}"),
+                    state, if state == "On" { 2 } else { 0 },
+                );
             } else if kind == "bool" {
+                let enabled = self.operation.effective_bool(key);
+                let label = if self.operation.kind == "video_stabilizer" && key == "rolling_shutter" {
+                    format!("Rolling shutter   ·   {}", if enabled { "On" } else { "Off" })
+                } else {
+                    format!(
+                        "{}: {}{}",
+                        key.replace('_', " "),
+                        enabled,
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
+                    )
+                };
                 self.btn(
                     c,
                     fx,
@@ -10776,17 +11551,8 @@ impl App {
                     col,
                     35,
                     &format!("op:toggle:{key}"),
-                    &format!(
-                        "{}: {}{}",
-                        key.replace('_', " "),
-                        self.operation.effective_bool(key),
-                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
-                    ),
-                    if self.operation.effective_bool(key) {
-                        2
-                    } else {
-                        0
-                    },
+                    &label,
+                    if enabled { 2 } else { 0 },
                 );
             } else if kind == "choice" {
                 let label = if self.operation.kind == "time_remap" {
@@ -10808,6 +11574,9 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("clip_color_match", "alpha") => "Alpha".into(),
+                        ("clip_color_match", "output_depth") => "Output depth (bits)".into(),
+                        ("clip_color_match", "consistency") => "Consistency".into(),
                         ("preview_viewport", "fit") => "Framing".to_owned(),
                         ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
                         ("preview_viewport", "compare_align") => "Dimension align".to_owned(),
@@ -10824,6 +11593,8 @@ impl App {
                         ("photo_slideshow", "motion") => "Motion".into(),
                         ("photo_slideshow", "codec") => "Video codec".into(),
                         ("photo_slideshow", "container") => "Container".into(),
+                        ("video_stabilizer", "border") => "Border".into(),
+                        ("video_stabilizer", "estimator") => "Motion estimator".into(),
                         _ => key.replace('_', " "),
                     }
                 };
@@ -10858,7 +11629,8 @@ impl App {
                     });
                 }
                 let compact_segmented =
-                    (self.operation.kind == "streaming_outputs" && key == "protocol")
+                    self.operation.kind == "spherical_video"
+                    || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.field(key);
@@ -10922,7 +11694,25 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "preview_viewport" {
+                    let choice_label = if self.operation.kind == "spherical_video" {
+                        match *choice {
+                            "auto" => "Auto", "equirectangular" => "360°", "half_equirectangular" => "180°",
+                            "cubemap" => "Cube", "mesh" => "Mesh", "monoscopic" => "Mono",
+                            "top_bottom" => "Top / bottom", "side_by_side" => "Side by side",
+                            "smooth" => "Smooth", "bezier" => "Bezier", "hold" => "Hold", "linear" => "Linear",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "video_stabilizer" {
+                        match *choice {
+                            "crop" => "Crop",
+                            "zoom" => "Zoom",
+                            "mirror" => "Mirror",
+                            "phase" => "Phase",
+                            "block" => "Block",
+                            "both" => "Both",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "preview_viewport" {
                         match *choice {
                             "fit" => "Fit",
                             "fill" => "Fill",
@@ -10970,7 +11760,17 @@ impl App {
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
                         if self.operation.field(key) == *choice
-                            || (self.operation.kind == "time_remap"
+                            || (self.operation.kind == "spherical_video"
+                                && self.operation.field(key).is_empty()
+                                && self.operation.remap_defaults[key].as_str().unwrap_or(choices[0]) == *choice)
+                            || (self.operation.kind == "clip_color_match"
+                                && self.operation.field(key).is_empty()
+                                && match &self.operation.clip_defaults[key] {
+                                    OperationValue::String(s) => s == *choice,
+                                    OperationValue::Number(n) => n.to_string() == *choice,
+                                    _ => false,
+                                })
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer")
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
                         {
@@ -10981,7 +11781,9 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "preview_viewport" {
+                let label = if self.operation.kind == "autopilot" && key == "source" {
+                    "Source file".to_owned()
+                } else if self.operation.kind == "preview_viewport" {
                     match key {
                         "source" => "Source media or image",
                         "source_a" => "Before media or image",
@@ -11018,6 +11820,31 @@ impl App {
                         "duration_ms" => "Duration in ms (blank for manual stop)".to_owned(),
                         _ => key.replace('_', " "),
                     }
+                } else if self.operation.kind == "video_stabilizer" {
+                    let label = match key {
+                        "source" => "Source",
+                        "output" => "Output",
+                        "smoothing_window" => "Smoothing window (frames)",
+                        "strength" => "Strength (0–1)",
+                        "max_shift" => "Maximum shift (px)",
+                        "readout_ms" => "Sensor readout (ms)",
+                        "block_size" => "Block size (px)",
+                        "search_range" => "Search range (px)",
+                        "estimator_scale" => "Estimator downsampling factor",
+                        "workers" => "Workers",
+                        "bitrate_kbps" => "Video bitrate (kbps)",
+                        "audio_bitrate_kbps" => "Audio bitrate (kbps)",
+                        _ => key,
+                    };
+                    // Keep the filename visible even when a long directory
+                    // fills the editable path control.
+                    let path = std::path::Path::new(self.operation.field(key));
+                    match path.file_name().and_then(|s| s.to_str()) {
+                        Some(name) if matches!(key, "source" | "output") && path.components().count() > 1 => {
+                            format!("{label}   ·   {name}")
+                        }
+                        _ => label.to_owned(),
+                    }
                 } else if self.operation.kind == "time_remap" {
                     match key {
                         "source" => "Source",
@@ -11052,6 +11879,28 @@ impl App {
                         "hidden" => "Hidden window",
                         "default_audio_language" => "Audio language",
                         "default_subtitle_language" => "Subtitle language",
+                        _ => key,
+                    }.to_owned()
+                } else if self.operation.kind == "clip_color_match" {
+                    match key {
+                        "reference" => "Reference clip or picture",
+                        "output" if self.operation.action == "export_lut" => "LUT file (.cube)",
+                        "output" => "Output file (.mov, .png or .ppm)",
+                        "output_dir" => "Output folder for automatic names",
+                        "report" => "Optional report (.json)",
+                        "match_strength" => "Match strength (0 to 1)",
+                        "attributes" => "Attributes (comma separated)",
+                        "consistency_window" => "Smoothing window (shots)",
+                        "distribution_bins" => "Hue distribution bins",
+                        "analysis_frames" => "Analysis frames per clip",
+                        "iterations" => "Solver passes",
+                        "damping" => "Correction per pass (above 0 to 1)",
+                        "contrast_damping" => "Contrast per pass (above 0 to 1)",
+                        "lut_edge" => "LUT samples per edge",
+                        "workers" => "Workers (0 for automatic)",
+                        "frame" => "Frame (from zero)",
+                        "timestamp_ms" => "Timestamp (ms)",
+                        "timestamp_seconds" => "Timestamp (seconds)",
                         _ => key,
                     }.to_owned()
                 } else if self.operation.kind == "photo_slideshow" {
@@ -11143,6 +11992,17 @@ impl App {
             },
             if self.operation.running {
                 "Running…"
+            } else if self.operation.kind == "autopilot" {
+                match self.operation.action {
+                    "propose" => "Stage proposal",
+                    "accept" if self.operation.effective_bool("execute") => "Accept and export",
+                    "plan" if self.operation.effective_bool("execute") => "Save and export",
+                    "accept" => "Accept plan",
+                    "execute" => "Convert media",
+                    "plan" => "Save plan",
+                    "undo" => "Undo last plan",
+                    _ => "Show status",
+                }
             } else if self.operation.kind == "per_app_audio" && self.operation.action == "stop"
                 && self.operation.field("label").is_empty()
             {
@@ -11485,6 +12345,7 @@ impl App {
                                     | "workload_scheduler"
                                     | "accel_kernels"
                                     | "codec_widgets"
+                                    | "autopilot"
                                     | "library_catalog"
                                     | "per_app_audio"
                                     | "output_projector"
@@ -11495,7 +12356,10 @@ impl App {
                                     | "radio_podcast"
                                     | "restore_presets"
                                     | "color_scopes"
+                                    | "clip_color_match"
+                                    | "video_stabilizer"
                                     | "timecode_slate"
+                                    | "render_delay"
                                     | "streaming_outputs"
                                     | "transport_rist"
                                     | "disc_mastering"
@@ -12414,6 +13278,70 @@ fn format_memory_budget_lines(
 #[cfg(test)]
 mod operation_tests {
     #[test]
+    fn spherical_video_controls_render_and_recover() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("spherical-panel");
+        let source = data.path.join("panorama.mp4");
+        let output = data.path.join("mesh.mp4");
+        let clip = crate::footage::Clip {
+            width: 96, height: 64, fps: (25, 1), audio: Vec::new(),
+            frames: (0..4).map(|t| (0..96*64*3).map(|i| ((i/3 + t*9)%256) as u8).collect()).collect(),
+        };
+        crate::footage::write(&source, &clip, 500).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_SPHERICAL_SNAPSHOTS") {
+                fs::write(PathBuf::from(dir).join(name), crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+            }
+        };
+        app.action("operations_page").unwrap();
+        app.action("op:kind:spherical_video").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:action:convert", "op:action:reframe", "op:choice:source_projection:equirectangular",
+            "op:choice:projection:mesh", "op:choice:projection:cubemap", "op:field:source", "op:field:output"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(app.operation.effective_bool("write_metadata"));
+        app.action("op:action:convert").unwrap();
+        app.action("op:choice:source_projection:equirectangular").unwrap();
+        app.action("op:choice:projection:mesh").unwrap();
+        for (key, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap())] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"projections.png");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:field:view_fov"));
+        app.action("op:field:view_fov").unwrap();
+        app.input("200");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"refusal.png");
+        assert!(app.operation.result.contains("view_fov"), "{}",app.operation.result);
+        assert!(!app.operation.running && !output.exists());
+        app.operation.field_mut("view_fov").unwrap().clear();
+        app.action("op:field:view_fov").unwrap();
+        app.input("90");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"conversion.png");
+        assert!(!app.operation.running && output.exists(), "{}",app.operation.result);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"details.png");
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
+        app.action("op:jobs:0").unwrap();
+        let movie = crate::footage::read(&output).unwrap();
+        assert_eq!((movie.width,movie.height,movie.frames.len()),(96,64,4));
+        let inspected = crate::spherical_video::operation(&serde_json::json!({"source":output,"action":"inspect"})).unwrap();
+        assert_eq!(inspected["metadata"]["projection"], "mesh");
+    }
+
+    #[test]
     fn photo_slideshow_controls_export_and_recover() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("photo-movie");
@@ -12584,6 +13512,164 @@ mod operation_tests {
             app.draw(canvas);
         }
     }
+
+    #[test]
+    fn autopilot_controls_file_a_measured_plan_and_undo_it() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-panel");
+        let clip = data.path.join("Studio reel.m2v");
+        std::fs::write(&clip, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64,
+            height: 32,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: 3,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 100,
+        })).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("settings_page").unwrap();
+        app.action("cfg:tab:4").unwrap();
+        app.action("cfg:search").unwrap();
+        app.input("autopilot");
+        app.draw(&mut canvas);
+        let off = r#"cfg:set:autopilot:{"peer_access":false}"#;
+        assert!(app.hits.iter().any(|hit| hit.action == off));
+        app.action(off).unwrap();
+        app.action("cfg:search_clear").unwrap();
+        assert!(app.apply_studio_json_setting("autopilot", r#"{"peer_access":0}"#).is_err());
+        app.action("operations_page").unwrap();
+        let index = operation_names().iter().position(|s| *s == "autopilot").unwrap();
+        app.action(&format!("op:page:{}", index / 4)).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:kind:autopilot"));
+        app.action("op:kind:autopilot").unwrap();
+        app.draw(&mut canvas);
+        for action in [
+            "op:action:status",
+            "op:action:propose",
+            "op:action:accept",
+            "op:action:execute",
+            "op:action:plan",
+            "op:action:undo",
+            "op:execute",
+        ] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["filed"], 0);
+        app.action("op:action:plan").unwrap();
+        app.draw(&mut canvas);
+        if let Some(root) = std::env::var_os("DISC_AUTOPILOT_SNAPSHOTS") {
+            let path = PathBuf::from(root).join("autopilot.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Autopilot");
+        }
+        for field in ["op:pick:source", "op:field:source", "op:toggle:peer_access"] {
+            assert!(app.hits.iter().any(|hit| hit.action == field), "{field}");
+        }
+        execute(&mut app, &mut canvas);
+        assert!(app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("no source file"), "{}", app.operation.result);
+        assert!(!app.operation.effective_bool("peer_access"));
+        app.action("op:toggle:peer_access").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["peer_access"], true);
+        let doc = PathBuf::from(response["decision_document"].as_str().unwrap());
+        assert!(doc.is_file());
+        let lines = format_autopilot_lines(response);
+        assert!(lines[0].contains("32 lines"), "{lines:?}");
+        assert!(lines.iter().all(|s| s.chars().count() <= 108 && !s.contains('{')));
+        app.action("op:action:status").unwrap();
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        let status = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(status["filed"], 1);
+        assert_eq!(status["peer_access"], false);
+        assert!(format_autopilot_lines(status).iter().any(|s| s.contains("Studio reel")));
+        app.action("op:action:undo").unwrap();
+        assert!(app.operation.visible_fields().is_empty());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["undone"], "Studio reel");
+        assert!(!doc.exists());
+        assert!(clip.is_file());
+    }
+
+    #[test]
+    fn autopilot_panel_reviews_and_exports_a_real_clip_with_typed_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-export");
+        let clip = data.path.join("Review.m2v");
+        std::fs::write(&clip, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 32, aspect: VideoAspect::Ratio4x3, frame_count: 4,
+            telecined: false, letterboxed: false, luma_level: 104,
+        })).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:autopilot").unwrap();
+        app.action("op:action:propose").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        app.action("op:choice:target:keep").unwrap();
+        app.action("op:choice:encoder:software").unwrap();
+        app.action("op:toggle:peer_access").unwrap();
+        execute(&mut app, &mut canvas);
+        let staged = app.operation.last_response.clone().expect(&app.operation.result);
+        assert_eq!(staged["status"], "pending_acceptance");
+        assert!(format_autopilot_lines(&staged).iter().any(|line| line.contains("MP4") && line.contains("h264")));
+        app.action("op:action:accept").unwrap();
+        assert_eq!(app.operation.field("proposal_id"), staged["proposal_id"].as_str().unwrap());
+        let fields = app.operation.visible_fields();
+        let mut reached = std::collections::BTreeSet::new();
+        for page in 0..fields.len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        for action in ["op:field:crf", "op:field:frame_rate", "op:field:target_bitrate_kbps",
+            "op:toggle:constant_frame_rate", "op:toggle:execute"] {
+            assert!(reached.contains(action), "{action}");
+        }
+        for expected in [Some(true), Some(false), None] {
+            app.action("op:toggle:constant_frame_rate").unwrap();
+            let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(request["constant_frame_rate"].as_bool(), expected);
+        }
+        app.action("op:choice:rate_control:crf").unwrap();
+        app.action("op:field:crf").unwrap();
+        app.input("19.7");
+        app.action("op:field:frame_rate").unwrap();
+        app.input("24000/1001");
+        app.action("op:toggle:execute").unwrap();
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:output"));
+        let output = data.path.join("Reviewed.mp4");
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.draw(&mut canvas);
+        if let Some(root) = std::env::var_os("DISC_AUTOPILOT_SNAPSHOTS") {
+            let path = PathBuf::from(root).join("review.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Review");
+        }
+        execute(&mut app, &mut canvas);
+        let saved = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(saved["execution"]["verified"], true);
+        assert_eq!(saved["execution"]["export"]["rate_control"], "crf");
+        assert_eq!(saved["execution"]["export"]["frame_rate"], "24000/1001");
+        assert_eq!(saved["plan"]["crf"], 19.7);
+        assert!(crate::media_pipeline::mp4::read_tracks(&output).unwrap().iter()
+            .any(|t| t.is_video() && t.sizes.len() >= 2));
+        app.action("op:action:plan").unwrap();
+        assert!(!app.operation.effective_bool("execute"));
+        assert_eq!(app.operation.field("output"), "");
+    }
+
     fn audio_panel_snapshot(canvas: &mut Canvas, name: &str) {
         if let Some(root) = std::env::var_os("DISC_AUDIO_PANEL_SNAPSHOTS") {
             let path = PathBuf::from(root).join(format!("{name}.png"));
@@ -12790,7 +13876,6 @@ mod operation_tests {
         assert_eq!(lines.iter().filter(|s| s.starts_with("Recording stopped")).count(), 2);
         assert!(lines.iter().any(|s| s.contains("Another recording")));
     }
-
     #[test]
     fn dvd_remote_panel_navigates_the_disc_and_recovers_after_a_refused_jump() {
         let _lock = crate::overrides::test_env_lock();
@@ -13189,6 +14274,106 @@ mod operation_tests {
         let rendered = crate::footage::read(&out_path).unwrap();
         assert_eq!(rendered.frames.len(), 100);
         assert_eq!(rendered.audio.len(), 0);
+    }
+    #[test]
+    fn the_nested_sequences_control_composites_secondary_video_track_on_real_media() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("nested-sequences-gui-track1");
+        let dir = &data.path;
+
+        let dark_path = dir.join("dark.mp4");
+        let bright_path = dir.join("bright.mp4");
+        let out_path = dir.join("gui_track1.mp4");
+        let make_movie = |path: &std::path::Path, level: u8| {
+            let clip = crate::footage::Clip {
+                width: 64,
+                height: 32,
+                fps: (25, 1),
+                frames: (0..50).map(|_| vec![level; 64 * 32 * 3]).collect(),
+                audio: vec![],
+            };
+            crate::footage::write(path, &clip, 600).unwrap();
+        };
+        make_movie(&dark_path, 40);
+        make_movie(&bright_path, 200);
+
+        let root_xml = dir.join("RootMultiTrack.xml");
+        let inner_edl = dir.join("InnerTrack1.edl");
+        std::fs::write(
+            &root_xml,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <timeline format=\"timeline.interchange\" title=\"Root\" frame-rate=\"25/1\">\n\
+               <track kind=\"video\" name=\"Picture 1\" timebase=\"25/1\">\n\
+                 <clip name=\"Base\" reel=\"REEL01\" source-in=\"0/1\" source-out=\"2/1\" timeline-in=\"0/1\"/>\n\
+               </track>\n\
+               <track kind=\"video\" name=\"Picture 2\" timebase=\"25/1\"></track>\n\
+             </timeline>\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &inner_edl,
+            "TITLE: Inner\nFCM: NON-DROP FRAME\n\n\
+             001  REEL03   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n",
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        app.action("op:kind:nested_sequences").unwrap();
+
+        app.action("op:field:source").unwrap();
+        app.input(&dark_path.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&out_path.to_string_lossy());
+        app.action("op:field:root").unwrap();
+        app.input("Root");
+        app.action("op:field:fps").unwrap();
+        app.input("25");
+        app.action("op:field:bitrate_kbps").unwrap();
+        app.input("600");
+
+        for (name, path) in [("Root", &root_xml), ("Inner", &inner_edl)] {
+            app.action("op:list:sequences").unwrap();
+            app.action("op:cell:name").unwrap();
+            app.input(name);
+            app.action("op:cell:text_file").unwrap();
+            app.input(&path.to_string_lossy());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+        }
+        app.action("op:list:placements").unwrap();
+        for (col, val) in [("parent", "Root"), ("sequence", "Inner"), ("track", "1"), ("at", "2.0")] {
+            app.action(&format!("op:cell:{col}")).unwrap();
+            app.input(val);
+        }
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        for (reel, path) in [("REEL01", &dark_path), ("REEL03", &bright_path)] {
+            app.action("op:list:sources").unwrap();
+            app.action("op:cell:reel").unwrap();
+            app.input(reel);
+            app.action("op:cell:path").unwrap();
+            app.input(&path.to_string_lossy());
+            app.action("op:row").unwrap();
+            app.action("op:row-close").unwrap();
+        }
+
+        let payload = app.operation.payload().unwrap();
+        let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
+        assert_eq!(parsed["placements"][0]["track"], serde_json::json!(1));
+
+        let receipt = crate::engine_cli::gui_operation("nested_sequences", &payload).unwrap();
+        assert_eq!(receipt["frames"], serde_json::json!(100), "{receipt}");
+        assert_eq!(receipt["clips"], serde_json::json!(2), "{receipt}");
+
+        let rendered = crate::footage::read(&out_path).unwrap();
+        assert_eq!(rendered.frames.len(), 100);
+        let mean = |frame: &Vec<u8>| -> f64 {
+            frame.iter().map(|v| *v as f64).sum::<f64>() / frame.len() as f64
+        };
+        assert!(mean(&rendered.frames[10]) < 80.0);
+        assert!(mean(&rendered.frames[75]) > 160.0);
     }
     #[test]
     fn streaming_shortcut_and_macro_rows_keep_endpoint() {
@@ -14359,6 +15544,84 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    #[test]
+    fn video_stabilizer_panel_applies_live_defaults_and_publishes_a_movie() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stabilisation-panel");
+        let source = data.path.join("input.mp4");
+        let output = data.path.join("output.mkv");
+        let mut movie = crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
+        for shift in [0, 2, 0, 2] {
+            let mut pixels = Vec::new();
+            for y in 0..48 {
+                for x in 0..64 {
+                    let v = ((x + shift) * 19 + y * 13 + x * y) as u8;
+                    pixels.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            movie.push_bgra(&pixels).unwrap();
+        }
+        movie.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:video_stabilizer:{"smoothing_window":5,"border":"zoom","rolling_shutter":true,"workers":2}"#).unwrap();
+        assert!(app.action(r#"cfg:set:video_stabilizer:{"output":"elsewhere.mkv"}"#).is_err());
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "video_stabilizer").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:video_stabilizer"));
+        app.action("op:kind:video_stabilizer").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.remap_defaults["border"], "zoom");
+        assert_eq!(app.operation.remap_defaults["estimator"], "both");
+        for key in ["op:field:source", "op:field:output", "op:choice:border:mirror",
+                    "op:toggle:rolling_shutter", "op:choice:estimator:block", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        for (key, path) in [("source", &source), ("output", &output)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(path.to_str().unwrap());
+        }
+        app.action("op:choice:border:mirror").unwrap();
+        assert!(app.operation.effective_bool("rolling_shutter"));
+        let initial: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert!(initial.get("rolling_shutter").is_none());
+        app.action("op:toggle:rolling_shutter").unwrap();
+        let edited: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(edited["rolling_shutter"], false);
+        app.action("op:choice:estimator:block").unwrap();
+        app.draw(&mut canvas);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_STABILIZER_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(), name);
+            }
+        };
+        snapshot(&mut canvas, "stabilisation-controls");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["block_size", "search_range", "estimator_scale", "workers", "bitrate_kbps", "audio_bitrate_kbps"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")), "{key}");
+        }
+        app.action("op:field:block_size").unwrap();
+        app.input("8");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["frames"], 4, "{response}");
+        assert_eq!(response["border"], "mirror");
+        assert_eq!(response["estimator"], "block");
+        assert_eq!(response["block_size"], 8);
+        assert_eq!(response["rolling_shutter"], false);
+        assert_eq!(response["workers"], 2);
+        assert_eq!(response["smoothing_window"], 5);
+        let lines = format_video_stabilizer_lines(response);
+        assert!(lines.iter().any(|line| line.contains("4 pictures")));
+        assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 4);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "stabilisation-output");
     }
 
     #[test]
@@ -18213,6 +19476,190 @@ mod operation_tests {
     }
 
     #[test]
+    fn render_delay_operations_panel_payloads_and_formatter_match_backend() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("render-delay-op-panel");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+
+        assert!(
+            operation_names().contains(&"render_delay"),
+            "render_delay must be listed in Operations"
+        );
+        app.action("op:kind:render_delay").unwrap();
+        assert_eq!(app.operation.kind, "render_delay");
+        assert_eq!(app.operation.action, "set");
+
+        // Every action the .dzv3 declaration names must be reachable from the
+        // panel, and the panel must not offer an action the declaration does
+        // not name. The two surfaces are the same list.
+        let declared: Vec<String> = operation_widget()["controls"]["render_delay"]["actions"]
+            .as_array()
+            .expect("render_delay actions")
+            .iter()
+            .filter_map(OperationValue::as_str)
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(declared, vec!["set", "clear", "status", "list"]);
+        for action in &declared {
+            app.action(&format!("op:action:{action}")).unwrap();
+            assert_eq!(app.operation.action, action.as_str());
+            let payload: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(payload["action"], action.as_str());
+        }
+
+        // Each action reads its own fields. The panel shows and sends exactly
+        // the set the engine accepts for that action, and nothing another
+        // action's fields leak across the switch.
+        let expect_fields = |app: &App, action: &str, expected: &[&str]| {
+            let shown: Vec<&str> = app
+                .operation
+                .visible_fields()
+                .iter()
+                .filter_map(|spec| spec.split(':').next())
+                .collect();
+            assert_eq!(shown, expected, "render_delay/{action} shows the wrong fields");
+        };
+        app.action("op:action:set").unwrap();
+        expect_fields(
+            &app,
+            "set",
+            &[
+                "source",
+                "delay_ms",
+                "delay_frames",
+                "unit",
+                "enabled",
+                "frame_rate_num",
+                "frame_rate_den",
+            ],
+        );
+        app.action("op:action:clear").unwrap();
+        expect_fields(&app, "clear", &["source"]);
+        app.action("op:action:status").unwrap();
+        expect_fields(&app, "status", &[]);
+        app.action("op:action:list").unwrap();
+        expect_fields(&app, "list", &[]);
+
+        // A set payload carries the fields the panel filled in and nothing else.
+        app.action("op:action:set").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input("studio-1");
+        app.action("op:field:delay_ms").unwrap();
+        app.input("120");
+        app.action("op:choice:unit:frames").unwrap();
+        app.action("op:field:delay_frames").unwrap();
+        app.input("3");
+        let set_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            set_payload,
+            serde_json::json!({
+                "action": "set",
+                "source": "studio-1",
+                "delay_ms": 120,
+                "unit": "frames",
+                "delay_frames": 3
+            })
+        );
+
+        // A clear payload names only the source it clears. The panel keeps the
+        // value the field already carries, and the fields the clear action
+        // does not read do not travel with it.
+        app.action("op:action:clear").unwrap();
+        let clear_payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(
+            clear_payload,
+            serde_json::json!({"action": "clear", "source": "studio-1"})
+        );
+
+        // The formatter must read the real backend response shapes and never
+        // leak raw JSON or an unwrapped line into the panel.
+        let assert_clean = |lines: Vec<String>, label: &str| {
+            assert!(!lines.is_empty(), "{label}: the formatter produced no lines");
+            for line in &lines {
+                assert!(
+                    !line.trim_start().starts_with('{'),
+                    "{label}: raw JSON line {line:?}"
+                );
+                assert!(line.chars().count() <= 108, "{label}: unwrapped line {line:?}");
+            }
+        };
+        assert_clean(
+            format_render_delay_lines(&serde_json::json!({
+                "action": "status",
+                "capture_running": false,
+                "default": {
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120
+                },
+                "source": "studio-1",
+                "delay": {
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120
+                },
+                "sources": [{
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120,
+                    "source": "studio-1"
+                }],
+                "capture_sources": []
+            })),
+            "status",
+        );
+        assert_clean(
+            format_render_delay_lines(&serde_json::json!({
+                "action": "clear",
+                "capture_running": true,
+                "default": {
+                    "enabled": false,
+                    "delay_ms": 0,
+                    "delay_frames": 0,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 0
+                },
+                "source": "studio-1",
+                "removed": true,
+                "sources": [],
+                "capture_sources": [{
+                    "enabled": true,
+                    "delay_ms": 120,
+                    "delay_frames": 3,
+                    "unit": "milliseconds",
+                    "frame_rate_num": 25,
+                    "frame_rate_den": 1,
+                    "effective_delay_ms": 120,
+                    "source": "studio-1",
+                    "queued_frames": 3,
+                    "buffered_bytes": 12288,
+                    "released_frames": 2,
+                    "dropped_frames": 0
+                }]
+            })),
+            "clear",
+        );
+    }
+
+    #[test]
     fn format_scene_collections_lines_renders_neutral_labels_and_zero_raw_json() {
         let samples = vec![
             serde_json::json!({
@@ -19415,6 +20862,197 @@ mod operation_tests {
     }
 
     #[test]
+    fn clip_color_match_ui_controls_and_readable_results() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("clip-color-match-ui");
+        let reference = data.path.join("reference.ppm");
+        let target = data.path.join("target.ppm");
+        let matched = data.path.join("matched.ppm");
+        let mut warm = b"P6\n4 2\n255\n".to_vec();
+        for (r, g, b) in [
+            (220u8, 205u8, 185u8),
+            (200, 185, 165),
+            (170, 155, 135),
+            (140, 125, 105),
+            (230, 215, 195),
+            (185, 170, 150),
+            (160, 145, 125),
+            (110, 95, 75),
+        ] {
+            warm.extend_from_slice(&[r, g, b]);
+        }
+        fs::write(&reference, warm).unwrap();
+        let mut cool = b"P6\n4 2\n255\n".to_vec();
+        for (r, g, b) in [
+            (70u8, 85u8, 110u8),
+            (60, 75, 100),
+            (80, 95, 120),
+            (50, 65, 90),
+            (90, 105, 130),
+            (55, 70, 95),
+            (75, 90, 115),
+            (45, 60, 85),
+        ] {
+            cool.extend_from_slice(&[r, g, b]);
+        }
+        fs::write(&target, cool).unwrap();
+
+        // Live edits must win over saved defaults. Untouched controls still
+        // inherit them, including settings specific to a different action.
+        let defaults = serde_json::json!({
+            "distribution_bins": 12, "analysis_frames": 2, "iterations": 3,
+            "damping": 0.3, "contrast_damping": 0.2, "workers": 1, "lut_edge": 7
+        });
+        fs::write(
+            data.path.join("studio.json"),
+            serde_json::json!({"overrides":{"clip_color_match":defaults.to_string()}}).to_string(),
+        ).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:clip_color_match").unwrap();
+        app.draw(&mut canvas);
+
+        assert_eq!(app.operation.action, "analyze");
+        assert_eq!(app.operation.clip_defaults["analysis_frames"], 2);
+        assert_eq!(app.operation.clip_defaults["lut_edge"], 7);
+        assert_eq!(app.operation.clip_defaults["workers"], 1);
+        for action in [
+            "op:action:analyze",
+            "op:action:preview",
+            "op:action:match",
+            "op:action:export_lut",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == action),
+                "missing action button {action}"
+            );
+        }
+
+        // The panel's request carries the reference and the target the user named.
+        app.action("op:field:reference").unwrap();
+        app.input(reference.to_str().unwrap());
+        app.action("op:list:targets").unwrap();
+        app.action("op:cell:path").unwrap();
+        app.input(target.to_str().unwrap());
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "analyze");
+        assert_eq!(payload["reference"], reference.to_str().unwrap());
+        assert_eq!(payload["targets"][0]["path"], target.to_str().unwrap());
+
+        for (key, value) in [
+            ("distribution_bins", "360"),
+            ("analysis_frames", "300"),
+            ("iterations", "70"),
+            ("damping", "0.85"),
+            ("contrast_damping", "0.5"),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        // The panel runs the real operation over the real pictures.
+        execute(&mut app, &mut canvas);
+        let (lines, label) = operation_result_lines(
+            "clip_color_match",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the match formats readable lines");
+        let response = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(response["distribution_bins"], 360);
+        assert_eq!(response["analysis_frames"], 300);
+        assert_eq!(response["iterations"], 70);
+        assert_eq!(response["damping"], 0.85);
+        assert_eq!(response["contrast_damping"], 0.5);
+        assert_eq!(response["workers"], 1);
+        assert_eq!(label, "Match");
+        assert!(lines[0].starts_with("Clip colour match"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Reference:")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("Exposure")), "{lines:?}");
+        let balance = &response["reference"]["signature"]["white_balance"];
+        let expected = format!(
+            "Balance R {:.3} G {:.3} B {:.3}",
+            balance["red"].as_f64().unwrap(),
+            balance["green"].as_f64().unwrap(),
+            balance["blue"].as_f64().unwrap(),
+        );
+        assert!(lines.join(" ").contains(&expected), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "must never render raw JSON: {lines:?}"
+        );
+
+        app.action("op:action:preview").unwrap();
+        app.action("op:field:frame").unwrap();
+        app.input("0");
+        execute(&mut app, &mut canvas);
+        let lines = format_clip_color_match_lines(app.operation.last_response.as_ref().unwrap());
+        assert!(lines.iter().any(|l| l.contains("Frame 0") && l.contains("0 ms")), "{lines:?}");
+
+        // The match action carries the output the user named and writes the picture.
+        app.action("op:action:match").unwrap();
+        app.action("op:field:output").unwrap();
+        app.input(matched.to_str().unwrap());
+        let payload: OperationValue =
+            serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["action"], "match");
+        assert_eq!(payload["output"], matched.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert!(matched.exists(), "the panel's match must write the picture");
+        let (lines, _) = operation_result_lines(
+            "clip_color_match",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the match formats readable lines");
+        assert!(
+            lines.iter().any(|l| l.starts_with("Matched clip:")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("1 frame")), "{lines:?}");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:fields:1"));
+        if let Some(folder) = std::env::var_os("DISC_CLIP_MATCH_SNAPSHOTS") {
+            let path = PathBuf::from(folder).join("clip-match.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Clip colour match");
+        }
+        app.action("op:fields:1").unwrap();
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        for key in [
+            "distribution_bins", "analysis_frames", "iterations",
+            "damping", "contrast_damping", "workers",
+        ] {
+            let action = format!("op:field:{key}");
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(app.hits.iter().any(|hit| hit.action == "op:choice:output_depth:16"));
+        if let Some(folder) = std::env::var_os("DISC_CLIP_MATCH_SNAPSHOTS") {
+            let path = PathBuf::from(folder).join("clip-controls.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Clip colour match controls");
+        }
+        app.action("op:fields:0").unwrap();
+        app.action("op:jobs:0").unwrap();
+
+        app.action("op:action:export_lut").unwrap();
+        app.operation.output.clear();
+        let table = data.path.join("match.cube");
+        app.action("op:field:output").unwrap();
+        app.input(table.to_str().unwrap());
+        app.action("op:field:lut_edge").unwrap();
+        app.input("5");
+        execute(&mut app, &mut canvas);
+        assert!(fs::read_to_string(table).unwrap().contains("LUT_3D_SIZE 5"));
+    }
+
+    #[test]
     fn color_scopes_execute_payload_parse_error_and_traversal_clear_stale_success() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("color-scopes-ui-stale-clear");
@@ -20089,6 +21727,216 @@ mod operation_tests {
     }
 
     #[test]
+    fn chroma_key_gui_panel_input_takes_precedence_over_saved_defaults_on_real_still() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("chroma-key-gui-precedence");
+        let source = data.path.join("real-backdrop.ppm");
+        let mut ppm = b"P6\n4 1\n255\n".to_vec();
+        // pure green, pure blue, warm subject, green edge
+        ppm.extend_from_slice(&[0, 255, 0, 0, 0, 255, 200, 160, 140, 64, 255, 0]);
+        std::fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        app.action(
+            r##"cfg:set:chroma_key:{"space":"ycbcr","key_color":"#0000ff","key_colors":["#0000ff"],"similarity":0.45,"smoothness":0.25,"spill_strength":0.9,"spill_mode":"blue","preview":"matte","invert":true,"workers":1}"##,
+        )
+        .unwrap();
+
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = std::fs::read(&studio_path).unwrap();
+        for invalid in [
+            r##"cfg:set:chroma_key:{"key_color":"nothex"}"##,
+            r##"cfg:set:chroma_key:{"clip_black":0.8,"clip_white":0.2}"##,
+            r##"cfg:set:chroma_key:{"enabled":false,"clip_black":0.9,"clip_white":0.1}"##,
+        ] {
+            assert!(
+                app.action(invalid).is_err(),
+                "Settings tab must reject invalid chroma_key default: {invalid}"
+            );
+            assert_eq!(
+                std::fs::read(&studio_path).unwrap(),
+                saved_bytes,
+                "rejected settings write must leave studio.json unchanged"
+            );
+        }
+
+        // 1. Omitting panel overrides inherits the saved defaults.
+        let inherited = data.path.join("gui-inherited.png");
+        app.action("operations_page").unwrap();
+        app.action("op:kind:chroma_key").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(inherited.to_str().unwrap());
+        let inherited_payload = app.operation.payload().unwrap();
+        let inherited_res =
+            crate::engine_cli::gui_operation("chroma_key", &inherited_payload).unwrap();
+        assert_eq!(inherited_res["key"]["space"], "ycbcr");
+        assert_eq!(inherited_res["key"]["key"], "#0000ff");
+        assert_eq!(inherited_res["key"]["preview"], "matte");
+        assert_eq!(inherited_res["key"]["workers"], 1);
+        assert!(inherited.exists());
+
+        // 2. Explicit values entered in the native Operations panel must take
+        // precedence over saved defaults, including alias pairs (key_color over
+        // saved key_colors, spill over saved spill_strength) and bool toggles.
+        let overridden = data.path.join("gui-overridden.png");
+        let mut app2 = App::new(start(true));
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:chroma_key").unwrap();
+        app2.action("op:field:source").unwrap();
+        app2.input(source.to_str().unwrap());
+        app2.action("op:field:output").unwrap();
+        app2.input(overridden.to_str().unwrap());
+        app2.action("op:field:key_color").unwrap();
+        app2.input("#00ff00");
+        app2.action("op:choice:space:chebyshev").unwrap();
+        app2.action("op:field:similarity").unwrap();
+        app2.input("0.2");
+        app2.action("op:field:smoothness").unwrap();
+        app2.input("0.1");
+        app2.action("op:field:spill").unwrap();
+        app2.input("0.0");
+        app2.action("op:choice:spill_mode:none").unwrap();
+        app2.action("op:choice:preview:keyed").unwrap();
+        app2.action("op:toggle:invert").unwrap();
+        app2.action("op:field:workers").unwrap();
+        app2.input("2");
+
+        let payload2 = app2.operation.payload().unwrap();
+        let res2 = crate::engine_cli::gui_operation("chroma_key", &payload2).unwrap();
+        assert_eq!(res2["key"]["space"], "chebyshev");
+        assert_eq!(res2["key"]["key"], "#00ff00");
+        assert_eq!(res2["key"]["preview"], "keyed");
+        assert_eq!(res2["key"]["keyed"], 1);
+        assert_eq!(res2["key"]["kept"], 2);
+        assert_eq!(res2["key"]["partial"], 1);
+        assert_eq!(res2["key"]["spill_corrected"], 0);
+        assert_eq!(res2["alpha"], true);
+        assert!(overridden.exists());
+    }
+
+    #[test]
+    fn chroma_key_gui_bitrate_kbps_inherits_saved_setting_and_overrides_on_real_video() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("chroma-key-gui-bitrate");
+
+        // Build a real multi-frame textured MP4 source (green backdrop + varied subject).
+        let width = 64usize;
+        let height = 64usize;
+        let mut frames = Vec::with_capacity(12);
+        for f in 0..12usize {
+            let mut rgb = vec![0u8; width * height * 3];
+            for y in 0..height {
+                for x in 0..width {
+                    let off = (y * width + x) * 3;
+                    if x < 24 {
+                        rgb[off] = 0;
+                        rgb[off + 1] = 255;
+                        rgb[off + 2] = 0;
+                    } else {
+                        let checker = ((x / 2 + y / 2 + f) & 1) as u8;
+                        rgb[off] = if checker == 0 {
+                            220u8.saturating_sub(((x * 7 + f * 13) % 90) as u8)
+                        } else {
+                            80u8.saturating_add(((y * 5 + f * 11) % 110) as u8)
+                        };
+                        rgb[off + 1] = ((x * 3 + y * 5 + f * 17) % 140) as u8;
+                        rgb[off + 2] = 190u8.saturating_sub(((x * 11 + y * 3 + f * 7) % 130) as u8);
+                    }
+                }
+            }
+            frames.push(rgb);
+        }
+        let clip = crate::footage::Clip {
+            width,
+            height,
+            fps: (24, 1),
+            frames,
+            audio: Vec::new(),
+        };
+        let source = data.path.join("textured-backdrop.mp4");
+        crate::footage::write_with_audio(
+            &source,
+            &clip,
+            12_000,
+            &crate::media_pipeline::types::MediaTags::default(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Save high default bitrate in Settings and confirm invalid bitrates are refused.
+        let mut app = App::new(start(true));
+        app.action(r##"cfg:set:chroma_key:{"key_color":"#00ff00","bitrate_kbps":12000}"##)
+            .unwrap();
+        let studio_path = data.path.join("studio.json");
+        let saved_bytes = std::fs::read(&studio_path).unwrap();
+        for invalid in [
+            r##"cfg:set:chroma_key:{"bitrate_kbps":0}"##,
+            r##"cfg:set:chroma_key:{"bitrate_kbps":-500}"##,
+            r##"cfg:set:chroma_key:{"bitrate_kbps":"fast"}"##,
+        ] {
+            assert!(
+                app.action(invalid).is_err(),
+                "Settings tab must reject invalid chroma_key bitrate_kbps: {invalid}"
+            );
+            assert_eq!(std::fs::read(&studio_path).unwrap(), saved_bytes);
+        }
+
+        // Verify the native Operations panel exposes bitrate_kbps:uint.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:chroma_key").unwrap();
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|spec| *spec == "bitrate_kbps:uint"),
+            "chroma_key Operations panel must expose bitrate_kbps:uint"
+        );
+
+        // 1. Omitting bitrate_kbps inherits saved 12,000 kbps default on real MP4.
+        let high_out = data.path.join("gui-high-bitrate.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(high_out.to_str().unwrap());
+        let high_payload = app.operation.payload().unwrap();
+        let high_res = crate::engine_cli::gui_operation("chroma_key", &high_payload).unwrap();
+        assert_eq!(high_res["bitrate_kbps"], 12_000);
+        assert_eq!(high_res["frames"], 12);
+
+        // 2. Typing bitrate_kbps in the native Operations panel overrides saved default.
+        let low_out = data.path.join("gui-low-bitrate.mp4");
+        let mut app2 = App::new(start(true));
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:chroma_key").unwrap();
+        app2.action("op:field:source").unwrap();
+        app2.input(source.to_str().unwrap());
+        app2.action("op:field:output").unwrap();
+        app2.input(low_out.to_str().unwrap());
+        app2.action("op:field:bitrate_kbps").unwrap();
+        app2.input("150");
+        let low_payload = app2.operation.payload().unwrap();
+        let low_res = crate::engine_cli::gui_operation("chroma_key", &low_payload).unwrap();
+        assert_eq!(low_res["bitrate_kbps"], 150);
+        assert_eq!(low_res["frames"], 12);
+
+        // Measure actual encoded video payload bytes in both MP4 files.
+        let video_bytes = |path: &std::path::Path| -> u64 {
+            let tracks = crate::media_pipeline::mp4::read_tracks(path).unwrap();
+            let vtrack = tracks.iter().find(|t| t.is_video()).expect("video track");
+            vtrack.sizes.iter().map(|&n| u64::from(n)).sum()
+        };
+        let high_video_bytes = video_bytes(&high_out);
+        let low_video_bytes = video_bytes(&low_out);
+        assert!(
+            low_video_bytes < high_video_bytes,
+            "GUI-configured 150 kbps MP4 ({low_video_bytes} B) must encode smaller than saved 12000 kbps MP4 ({high_video_bytes} B)"
+        );
+    }
+
+    #[test]
     fn premiere_ingest_gui_accepts_preset_and_arbitrary_rational_frame_rates() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("premiere-ingest-gui-fps");
@@ -20491,5 +22339,117 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn webp_sequence_gui_writes_the_sequence_and_formats_pictures() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("webp-sequence-gui");
+        let source = data.path.join("webp-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:webp_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the WebP sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the WebP sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:mode:lossless"),
+            "the WebP sequence panel exposes the encoding choice"
+        );
+
+        let output = data.path.join("gui-webp-sequence");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:mode:lossless").unwrap();
+        app.action("op:choice:alpha:keep").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            output.join("frame0001.webp").is_file(),
+            "the GUI WebP sequence export must write the pictures"
+        );
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the WebP sequence response");
+        assert_eq!(response["source_has_alpha"], true);
+        assert_eq!(response["alpha_written"], true);
+        assert_eq!(response["mode"], "lossless");
+        assert_eq!(response["frames"], 3);
+
+        let (lines, label) =
+            operation_result_lines("webp_sequence", Some(response), "")
+                .expect("the WebP sequence pictures format");
+        assert_eq!(label, "Pictures");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(lines[0].contains("3 pictures"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Alpha channel written")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the pictures must never render raw JSON: {lines:?}"
+        );
+        app.action("op:choice:alpha:discard").unwrap();
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(response["alpha_written"], false);
+        let (lines, _) = operation_result_lines("webp_sequence", Some(response), "").unwrap();
+        assert!(lines.iter().any(|line| line.contains("Alpha channel discarded")));
+        let bytes = std::fs::read(output.join("frame0002.webp")).unwrap();
+        let picture = disc_library::preview_stills::decode_webp_bytes(&bytes, 0).unwrap();
+        assert!(!picture.has_alpha);
+        assert!(picture.rgba16.chunks_exact(4).all(|px| px[3] == u16::MAX));
     }
 }

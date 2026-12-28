@@ -3451,10 +3451,18 @@ mod active_topology_tests {
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
         let perf_topo = active_topology(false);
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
+        let expected_perf = perf_topo
+            .memory
+            .total_system_bytes
+            .saturating_sub(crate::memory_budget::DEFAULT_RESERVE_BYTES)
+            .max(perf_topo.memory.total_system_bytes / 2);
+        assert_eq!(perf_topo.memory.resident_ceiling_bytes, expected_perf);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
             crate::memory_budget::shared_system_policy().system_ceiling()
         );
+        assert!(perf_topo.memory.resident_ceiling_bytes > std_topo.memory.resident_ceiling_bytes);
+        assert!(perf_topo.memory.resident_ceiling_bytes < perf_topo.memory.total_system_bytes);
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         let yolo_topo = active_topology(false);
@@ -3672,6 +3680,9 @@ mod readers {
 #[cfg(windows)]
 use readers::legacy_footage;
 #[cfg(windows)]
+#[path = "../src/color_scopes.rs"]
+mod color_scopes;
+#[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
 #[cfg(windows)]
@@ -3705,6 +3716,11 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    pub(crate) fn sync_memory_budget_settings() -> Result<(), String> {
+        let _ = runtime_settings()?;
+        Ok(())
     }
 
     #[cfg(windows)]

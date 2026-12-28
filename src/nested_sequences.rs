@@ -453,9 +453,51 @@ impl SequenceLibrary {
             let job_flat_start = job.window_in.checked_add(&job.offset).ok_or_else(|| {
                 SequenceError::InvalidWindow("the window does not fit in the cut".to_owned())
             })?;
+            let mut video_layer = 0usize;
+            let mut last_picture_track = job.picture;
             for (index, lane) in sequence.tracks.iter().enumerate() {
                 match lane.kind {
                     TrackKind::Video => {
+                        let current_layer = video_layer;
+                        video_layer += 1;
+                        let mut target_picture: Option<usize> = if current_layer == 0 {
+                            Some(job.picture)
+                        } else {
+                            None
+                        };
+                        let mut resolve_picture_track = |flat: &mut Timeline,
+                                                         jobs: &mut VecDeque<Job>,
+                                                         sound: &mut Vec<CarriedSound>|
+                         -> usize {
+                            if let Some(track) = target_picture {
+                                return track;
+                            }
+                            let insert_at = ((last_picture_track + 1)..flat.tracks.len())
+                                .find(|&candidate| flat.tracks[candidate].kind == TrackKind::Video)
+                                .unwrap_or(flat.tracks.len());
+                            flat.tracks.insert(
+                                insert_at,
+                                crate::timeline_edl::Track {
+                                    kind: TrackKind::Video,
+                                    name: lane.name.clone(),
+                                    timebase: lane.timebase,
+                                    clips: Vec::new(),
+                                },
+                            );
+                            for pending in jobs.iter_mut() {
+                                if pending.picture >= insert_at {
+                                    pending.picture += 1;
+                                }
+                            }
+                            for carried in sound.iter_mut() {
+                                if carried.track >= insert_at {
+                                    carried.track += 1;
+                                }
+                            }
+                            last_picture_track = insert_at;
+                            target_picture = Some(insert_at);
+                            insert_at
+                        };
                         for (place, piece) in lane.clips.iter().enumerate() {
                             if let Some(held) = &piece.sequence {
                                 let window = self.window(held, piece, options)?;
@@ -517,6 +559,7 @@ impl SequenceLibrary {
                                     } else {
                                         piece.transition.clone()
                                     };
+                                let picture = resolve_picture_track(&mut flat, &mut jobs, &mut sound);
                                 instances.push(Instance {
                                     parent: job.sequence.clone(),
                                     track: index,
@@ -534,7 +577,7 @@ impl SequenceLibrary {
                                     window_in: clipped_in,
                                     window_out: clipped_out,
                                     offset,
-                                    picture: job.picture,
+                                    picture,
                                     transition: child_transition,
                                 });
                             } else if let Some(mut mapped) = map_piece(piece, &job) {
@@ -544,7 +587,8 @@ impl SequenceLibrary {
                                 {
                                     mapped.transition = job.transition.clone();
                                 }
-                                flat.add_clip(job.picture, mapped)?;
+                                let picture = resolve_picture_track(&mut flat, &mut jobs, &mut sound);
+                                flat.add_clip(picture, mapped)?;
                             }
                         }
                     }

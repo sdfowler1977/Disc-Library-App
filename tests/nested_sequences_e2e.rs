@@ -60,6 +60,8 @@ mod readers {
     pub mod legacy_footage;
 }
 use readers::legacy_footage;
+#[path = "../src/color_scopes.rs"]
+mod color_scopes;
 #[path = "../src/footage.rs"]
 mod footage;
 
@@ -729,4 +731,289 @@ fn invalid_preview_and_env_precedence_over_saved_defaults_are_enforced() {
         json!(0),
         "env var must beat saved operation default: {receipt}"
     );
+}
+
+#[test]
+fn nested_placement_on_secondary_track_with_empty_first_track_renders_and_decodes_pixels() {
+    let work = Work::new("secondary-track-empty-first");
+    let dark = flat_movie(&work, "dark.mp4", 40);
+    let bright = flat_movie(&work, "bright.mp4", 200);
+    let sound = tone(&work, "tone.wav");
+    let output = work.file("track1_only.mp4");
+    let preview = work.file("track1_only.png");
+
+    let root_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<timeline format=\"timeline.interchange\" title=\"Root\" frame-rate=\"25/1\">\n\
+  <track kind=\"video\" name=\"Picture 1\" timebase=\"25/1\"></track>\n\
+  <track kind=\"video\" name=\"Picture 2\" timebase=\"25/1\"></track>\n\
+</timeline>\n";
+
+    let receipt = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": output,
+            "preview": preview,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {"Root": root_xml, "Inner": INNER},
+            "placements": [{"parent": "Root", "track": 1, "sequence": "Inner", "at": 0.0}],
+            "sources": {
+                "REEL01": dark,
+                "REEL02": sound,
+                "REEL03": bright,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+
+    assert_eq!(receipt["instances"], json!(1), "{receipt}");
+    assert_eq!(receipt["clips"], json!(1), "{receipt}");
+    assert_eq!(receipt["frames"], json!(50), "{receipt}");
+    assert_eq!(receipt["audio_tracks"], json!(1), "{receipt}");
+
+    let rendered = footage::read(&output).unwrap();
+    assert_eq!(rendered.frames.len(), 50);
+    let mean = |frame: &Vec<u8>| -> f64 {
+        frame.iter().map(|v| *v as f64).sum::<f64>() / frame.len() as f64
+    };
+    let first_mean = mean(&rendered.frames[5]);
+    let last_mean = mean(&rendered.frames[45]);
+    assert!(
+        first_mean > 150.0 && last_mean > 150.0,
+        "secondary track nested pixels must be present in exported MP4: first={first_mean}, last={last_mean}"
+    );
+    assert_eq!(rendered.audio.len(), 1);
+    let energy: f32 = rendered.audio[0].samples.iter().map(|s| s.abs()).sum();
+    assert!(energy > 1.0, "secondary track nested audio must be carried");
+    let png = fs::read(&preview).unwrap();
+    assert_eq!(&png[1..4], b"PNG");
+
+    // Also verify the same secondary-track render through the served MCP bridge,
+    // placed after a leading gap so leading frames are black and nested frames are bright.
+    let mcp_output = work.file("track1_gap_mcp.mp4");
+    let server = Server::start(&work);
+    let mcp_receipt = server.tool_direct(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": mcp_output,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {"Root": root_xml, "Inner": INNER},
+            "placements": [{"parent": "Root", "track": 1, "sequence": "Inner", "at": 1.0}],
+            "sources": {
+                "REEL01": dark,
+                "REEL02": sound,
+                "REEL03": bright,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(mcp_receipt["frames"], json!(75), "{mcp_receipt}");
+    let mcp_rendered = footage::read(&mcp_output).unwrap();
+    assert_eq!(mcp_rendered.frames.len(), 75);
+    assert!(
+        mean(&mcp_rendered.frames[5]) < 25.0,
+        "gap before secondary-track nested clip must be black"
+    );
+    assert!(
+        mean(&mcp_rendered.frames[50]) > 150.0,
+        "nested clip on secondary track over MCP must decode bright pixels"
+    );
+}
+
+#[test]
+fn root_clip_on_track_0_and_nested_clip_on_track_1_composite_in_order_on_real_media() {
+    let work = Work::new("track0-and-track1-composite");
+    let dark = flat_movie(&work, "dark.mp4", 40);
+    let mid = flat_movie(&work, "mid.mp4", 125);
+    let bright = flat_movie(&work, "bright.mp4", 210);
+    let sound = tone(&work, "tone.wav");
+
+    let mean = |frame: &Vec<u8>| -> f64 {
+        frame.iter().map(|v| *v as f64).sum::<f64>() / frame.len() as f64
+    };
+
+    // 1. Sequential: Root clip on track 0 (0..2s) + nested clip on track 1 (2..4s).
+    let root_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<timeline format=\"timeline.interchange\" title=\"Root\" frame-rate=\"25/1\">\n\
+  <track kind=\"video\" name=\"Picture 1\" timebase=\"25/1\">\n\
+    <clip name=\"RootBase\" reel=\"REEL01\" source-in=\"0/1\" source-out=\"2/1\" timeline-in=\"0/1\"/>\n\
+  </track>\n\
+  <track kind=\"video\" name=\"Picture 2\" timebase=\"25/1\"></track>\n\
+</timeline>\n";
+
+    let seq_output = work.file("track0_then_track1.mp4");
+    let seq_receipt = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": seq_output,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {"Root": root_xml, "Inner": INNER},
+            "placements": [{"parent": "Root", "track": 1, "sequence": "Inner", "at": 2.0}],
+            "sources": {
+                "REEL01": dark,
+                "REEL02": sound,
+                "REEL03": bright,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(seq_receipt["instances"], json!(1), "{seq_receipt}");
+    assert_eq!(seq_receipt["clips"], json!(2), "{seq_receipt}");
+    assert_eq!(seq_receipt["frames"], json!(100), "{seq_receipt}");
+    let seq_rendered = footage::read(&seq_output).unwrap();
+    assert_eq!(seq_rendered.frames.len(), 100);
+    assert!(
+        mean(&seq_rendered.frames[10]) < 80.0,
+        "track 0 root frames must remain dark: {}",
+        mean(&seq_rendered.frames[10])
+    );
+    assert!(
+        mean(&seq_rendered.frames[75]) > 160.0,
+        "track 1 nested frames must appear after track 0: {}",
+        mean(&seq_rendered.frames[75])
+    );
+
+    // 2. Overlapping compositing order: track 0 dark (0..2s) with 1s nested bright on
+    //    track 1 at 0.4..1.4s (frames 10..35). Track 1 composites over track 0, and
+    //    track 0 shows through before and after track 1.
+    let short_inner = "TITLE: InnerShort\nFCM: NON-DROP FRAME\n\n\
+        001  REEL03   V     C      01:00:00:00 01:00:01:00 00:00:00:00 00:00:01:00\n";
+    let overlap_output = work.file("track1_over_track0.mp4");
+    let overlap_receipt = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": overlap_output,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {"Root": root_xml, "InnerShort": short_inner},
+            "placements": [{"parent": "Root", "track": 1, "sequence": "InnerShort", "at": 0.4}],
+            "sources": {
+                "REEL01": dark,
+                "REEL03": bright,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(overlap_receipt["frames"], json!(50), "{overlap_receipt}");
+    assert_eq!(overlap_receipt["clips"], json!(2), "{overlap_receipt}");
+    let overlap_rendered = footage::read(&overlap_output).unwrap();
+    assert_eq!(overlap_rendered.frames.len(), 50);
+    assert!(
+        mean(&overlap_rendered.frames[5]) < 80.0,
+        "before track 1 clip, track 0 dark must show through: {}",
+        mean(&overlap_rendered.frames[5])
+    );
+    assert!(
+        mean(&overlap_rendered.frames[22]) > 160.0,
+        "during track 1 clip, track 1 bright must composite over track 0: {}",
+        mean(&overlap_rendered.frames[22])
+    );
+    assert!(
+        mean(&overlap_rendered.frames[42]) < 80.0,
+        "after track 1 clip ends, track 0 dark must show through again: {}",
+        mean(&overlap_rendered.frames[42])
+    );
+
+    // 3. Multi-video-track nested sequence inside Root track 0, below Root track 1:
+    //    Inner base (dark 0..2s) < Inner overlay (bright 0.4..1.6s) < Root upper (mid 0.8..1.2s).
+    let inner_two_tracks = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<timeline format=\"timeline.interchange\" title=\"InnerMulti\" frame-rate=\"25/1\">\n\
+  <track kind=\"video\" name=\"Inner Base\" timebase=\"25/1\">\n\
+    <clip name=\"Dark\" reel=\"REEL01\" source-in=\"0/1\" source-out=\"2/1\" timeline-in=\"0/1\"/>\n\
+  </track>\n\
+  <track kind=\"video\" name=\"Inner Overlay\" timebase=\"25/1\">\n\
+    <clip name=\"Bright\" reel=\"REEL03\" source-in=\"0/1\" source-out=\"6/5\" timeline-in=\"2/5\"/>\n\
+  </track>\n\
+</timeline>\n";
+    let root_with_top = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<timeline format=\"timeline.interchange\" title=\"RootTop\" frame-rate=\"25/1\">\n\
+  <track kind=\"video\" name=\"Root Base\" timebase=\"25/1\"></track>\n\
+  <track kind=\"video\" name=\"Root Upper\" timebase=\"25/1\">\n\
+    <clip name=\"MidTop\" reel=\"REEL04\" source-in=\"0/1\" source-out=\"2/5\" timeline-in=\"4/5\"/>\n\
+  </track>\n\
+</timeline>\n";
+    let stack_output = work.file("multi_track_stack.mp4");
+    let stack_receipt = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": stack_output,
+            "fps": 25,
+            "denominator": 1,
+            "root": "RootTop",
+            "sequences": {"RootTop": root_with_top, "InnerMulti": inner_two_tracks},
+            "placements": [{"parent": "RootTop", "track": 0, "sequence": "InnerMulti", "at": 0.0}],
+            "sources": {
+                "REEL01": dark,
+                "REEL03": bright,
+                "REEL04": mid,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(stack_receipt["frames"], json!(50), "{stack_receipt}");
+    assert_eq!(stack_receipt["clips"], json!(3), "{stack_receipt}");
+    let stack_rendered = footage::read(&stack_output).unwrap();
+    assert_eq!(stack_rendered.frames.len(), 50);
+    let m5 = mean(&stack_rendered.frames[5]);
+    let m15 = mean(&stack_rendered.frames[15]);
+    let m25 = mean(&stack_rendered.frames[25]);
+    let m35 = mean(&stack_rendered.frames[35]);
+    let m45 = mean(&stack_rendered.frames[45]);
+    assert!(m5 < 75.0, "frame 5 should be InnerV1 dark: {m5}");
+    assert!(m15 > 165.0, "frame 15 should be InnerV2 bright over InnerV1: {m15}");
+    assert!(
+        (90.0..155.0).contains(&m25),
+        "frame 25 should be RootV2 mid over InnerV2 and InnerV1: {m25}"
+    );
+    assert!(m35 > 165.0, "frame 35 should return to InnerV2 bright: {m35}");
+    assert!(m45 < 75.0, "frame 45 should return to InnerV1 dark: {m45}");
+
+    // 4. Cross-track dissolve: Root clip on track 0 (0..2s) + nested clip on track 1
+    //    at 1.0s with transition="D" dissolves across frames 25..50.
+    let dissolve_output = work.file("cross_track_dissolve.mp4");
+    let dissolve_receipt = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": dissolve_output,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "sequences": {"Root": root_xml, "Inner": INNER},
+            "placements": [{
+                "parent": "Root",
+                "track": 1,
+                "sequence": "Inner",
+                "at": 1.0,
+                "transition": "D",
+            }],
+            "sources": {
+                "REEL01": dark,
+                "REEL02": sound,
+                "REEL03": bright,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    assert_eq!(dissolve_receipt["frames"], json!(75), "{dissolve_receipt}");
+    let dissolve_rendered = footage::read(&dissolve_output).unwrap();
+    assert_eq!(dissolve_rendered.frames.len(), 75);
+    assert!(mean(&dissolve_rendered.frames[5]) < 80.0);
+    let mid_dissolve = mean(&dissolve_rendered.frames[37]);
+    assert!(
+        (80.0..175.0).contains(&mid_dissolve),
+        "cross-track dissolve midpoint should blend dark and bright: {mid_dissolve}"
+    );
+    assert!(mean(&dissolve_rendered.frames[65]) > 160.0);
 }
