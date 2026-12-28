@@ -7255,6 +7255,107 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }
                 }
                 entry["inputSchema"]["properties"] = props;
+            } else if name == "crash_safe_recover" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "path": {"type": "string", "minLength": 1}
+                });
+            } else if name == "recording_recovery_prompt" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::recording_recovery_prompt::ACTIONS},
+                    "path": {"type": "string", "minLength": 1}
+                });
+            } else if name == "radio_recorder" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                if let Some(m) = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": [
+                        "status", "stations_list", "station_add", "station_remove",
+                        "record_station", "record", "record_multi",
+                        "wishlist_list", "wishlist_add", "wishlist_remove",
+                        "schedule_list", "schedule_add", "schedule_remove",
+                        "schedule_due", "schedule_run_due",
+                        "scheduler_status", "scheduler_start", "scheduler_stop",
+                        "history"
+                    ]},
+                    "id": {"type": ["string", "integer"]},
+                    "station_id": {"type": "string"},
+                    "station_ids": {"type": "array", "items": {"type": "string"}},
+                    "name": {"type": "string"},
+                    "url": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "country": {"type": "string"},
+                    "language": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "codec": {"type": "string"},
+                    "notes": {"type": "string"},
+                    "query": {"type": "string"},
+                    "artist": {"type": "string"},
+                    "title": {"type": "string"},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "duration_seconds": {"type": "integer", "minimum": 1, "maximum": 86400},
+                    "duration_secs": {"type": "integer", "minimum": 1}
+                }).as_object() {
+                    props.extend(m.clone());
+                }
+                if let Some(m) = json!({
+                    "max_bytes": {"type": "integer", "minimum": 1024},
+                    "max_tracks": {"type": "integer", "minimum": 1},
+                    "split_on_metadata": {"type": "boolean"},
+                    "split_on_silence": {"type": "boolean"},
+                    "split_songs": {"type": "boolean"},
+                    "wishlist_only": {"type": "boolean"},
+                    "write_tags": {"type": "boolean"},
+                    "max_parallel_stations": {"type": "integer", "minimum": 1},
+                    "max_concurrent": {"type": "integer", "minimum": 1},
+                    "poll_interval_ms": {"type": "integer", "minimum": 1},
+                    "store_path": {"type": "string"},
+                    "stream_url": {"type": "string"},
+                    "station_name": {"type": "string"},
+                    "start_utc": {"type": "string"},
+                    "now_utc": {"type": "string"},
+                    "start_epoch_secs": {"type": "integer", "minimum": 0},
+                    "now_epoch_secs": {"type": "integer", "minimum": 0},
+                    "recurrence": {"type": "string", "enum": crate::radio_podcast::SCHEDULE_RECURRENCES},
+                    "repeat": {"type": "string", "enum": ["once", "daily", "weekly"]},
+                    "days_of_week": {"type": "array", "items": {"type": "string"}},
+                    "stations": {"type": "array", "items": {"type": "object"}},
+                    "enabled": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
+                }).as_object() {
+                    props.extend(m.clone());
+                }
+                entry["inputSchema"]["properties"] = serde_json::Value::Object(props);
+            } else if name == "podcast_manager" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::radio_podcast::PODCAST_ACTIONS},
+                    "id": {"type": "string"},
+                    "subscription_id": {"type": "string"},
+                    "feed_url": {"type": "string"},
+                    "url": {"type": "string"},
+                    "guid": {"type": "string"},
+                    "episode_index": {"type": "integer", "minimum": 0},
+                    "output_dir": {"type": "string"},
+                    "output_format": {"type": "string", "enum": crate::radio_podcast::AUDIO_OUTPUT_FORMATS},
+                    "write_tags": {"type": "boolean"},
+                    "poll_interval_minutes": {"type": "integer", "minimum": 5, "maximum": 43200},
+                    "auto_download": {"type": "boolean"},
+                    "auto_download_limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                    "max_episodes_retained": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "schedule_enabled": {"type": "boolean"},
+                    "now_utc": {"type": "string"},
+                    "downloaded_only": {"type": "boolean"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "resource_mode": {"type": "string", "enum": ["standard", "performance", "yolo"]}
+                });
             } else if name == "per_app_audio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -9377,11 +9478,30 @@ impl App for Desktop {
             "recover_recording" => {
                 let path = Path::new(field(x, "path")?);
                 let recover = x["recover"].as_bool().unwrap_or(true);
-                let summary =
-                    crate::container_recording::inspect_or_recover_hybrid_mp4(path, recover)?;
+                if recover && crate::recording_recovery_prompt::is_active_recording(path) {
+                    return Err(format!("{}: recording is still active", path.display()));
+                }
+                let before =
+                    crate::container_recording::inspect_or_recover_hybrid_mp4(path, false)?;
+                let had_fragments = before.fragments > 0;
+                let had_samples = before.tracks.iter().any(|t| t.samples > 0);
+                let (summary, did_recover, verified, journal_cleared) =
+                    if recover && had_fragments && had_samples {
+                        let summary =
+                            crate::container_recording::inspect_or_recover_hybrid_mp4(path, true)?;
+                        let (verified, journal_cleared) =
+                            crate::recording_recovery_prompt::verify_and_reconcile_iso_recovery(
+                                path,
+                            )?;
+                        (summary, verified, verified, journal_cleared)
+                    } else {
+                        (before, false, false, false)
+                    };
                 Ok(json!({
                     "path": path.display().to_string(),
-                    "recovered": recover,
+                    "recovered": did_recover,
+                    "verified": verified,
+                    "journal_cleared": journal_cleared,
                     "fragments": summary.fragments,
                     "dropped_bytes": summary.dropped_bytes,
                     "tracks": summary.tracks.iter().map(|t| json!({
@@ -9750,6 +9870,7 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 pub fn headless(port: Option<u64>) -> R<()> {
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
     let _radio_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
@@ -9763,6 +9884,10 @@ pub fn headless(port: Option<u64>) -> R<()> {
         None
     };
     let (s, rx) = State::start_headless(port.map(|p| p as u16))?;
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "headless_server",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
     let mut queue = crate::queue::history();
     {
         use std::io::Write as _;

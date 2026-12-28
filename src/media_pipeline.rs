@@ -1,7 +1,7 @@
 //! Pure-Rust media pipeline: probe, decode, encode, mux.
 //!
 //! Everything the rip, convert, mux and probe stages need runs inside this
-//! process. No stage spawns `ffmpeg` or `ffprobe`; the codecs below are owned
+//! process. No stage spawns external media or probe executables; the codecs below are owned
 //! Rust implementations and the only operating-system calls live in
 //! `disc-os-ffi`, where the unsafe code is isolated.
 //!

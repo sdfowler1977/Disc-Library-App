@@ -1503,6 +1503,10 @@ impl std::error::Error for RegistryError {}
 /// The key the running mode is stored under.
 pub const MODE_KEY: &str = "capture.mode";
 
+/// Defaults for durable boundaries during fragmented and hybrid capture.
+pub const CAPTURE_FRAGMENT_FRAMES: i64 = 6;
+pub const CAPTURE_FRAGMENT_BYTES: i64 = 256 * 1024;
+
 /// The key the assistant switch is stored under.
 pub const ASSISTANT_KEY: &str = "cap.ai";
 
@@ -4501,11 +4505,6 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
-        "radio_recorder",
-        "Scheduled Internet radio recorder with Icecast/SHOUTcast ICY song splitting, playback tagging, wishlist auto-capture, parallel multi-station recording, and unattended scheduler",
-        r#"{"output_format":"flac","split_songs":true,"write_tags":true,"bitrate_kbps":192}"#,
-    ),
-    (
         "radio_hub",
         "Internet radio catalog, ICY/Shoutcast/Icecast live stream recording, automatic song splitting, ad filtering, wishlist auto-capture, parallel multi-station recording, and scheduled recordings",
         r#"{"output_format":"source","split_songs":true,"skip_ads":true}"#,
@@ -4529,6 +4528,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "crash_safe_recover",
         "Crash-safe MP4 recovery (finish the interrupted hybrid recordings at a path, then report what each holds)",
         r#"{}"#,
+    ),
+    (
+        "recording_recovery_prompt",
+        "Crash recovery prompt and unfinished-recording list (action list, recover, keep_partial, discard or restore; path)",
+        "{}",
     ),
     (
         "hw_encoder_tuning",
@@ -4613,6 +4617,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "live_chapter_markers",
         "Live recording chapter markers and manual split (add_marker, list_markers, rename_marker, remove_marker, split_now, pause, resume, status; embed_chapters and recover offline)",
+        "{}",
+    ),
+    (
+        "radio_recorder",
+        "Internet radio station recording, multi-station capture, ICY track splitting, wishlist matching, history, and scheduled radio recordings (status, stations_list, station_add, station_remove, record_station, record_multi, wishlist_list, wishlist_add, wishlist_remove, schedule_list, schedule_add, schedule_remove, schedule_run_due, history)",
+        "{}",
+    ),
+    (
+        "podcast_manager",
+        "Podcast feed subscriptions, RSS/Atom episode discovery, episode download/transcoding, and scheduled polling (status, list_subscriptions, subscribe, unsubscribe, refresh, episodes, download_episode, schedule_set, schedule_run_due)",
         "{}",
     ),
     (
@@ -5924,16 +5938,37 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
-    // First-class Internet Radio, Podcast, and Audiobook hub defaults.
+    // Internet radio recording, scheduled capture, and media hub defaults.
+    const RADIO_PODCAST_OUTPUT_FORMATS: &[&str] = &crate::radio_podcast::AUDIO_OUTPUT_FORMATS;
+    entries.push(descriptor(
+        "radio.output_dir",
+        "Default radio recording folder (empty uses data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
     entries.push(descriptor(
         "radio.output_format",
-        "Radio recording output format",
+        "Radio recording output audio format",
         ValueType::Text,
         Unit::Choice,
         SettingValue::Text("source".into()),
-        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        Rule::Choice(RADIO_PODCAST_OUTPUT_FORMATS),
         BOTH_MODES,
-        1,
+        3,
+    ));
+    entries.push(descriptor(
+        "radio.split_on_metadata",
+        "Split radio streams automatically on ICY track metadata changes",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
     ));
     entries.push(descriptor(
         "radio.split_songs",
@@ -5966,24 +6001,75 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
-        "podcast.output_format",
-        "Podcast download output format",
-        ValueType::Text,
-        Unit::Choice,
-        SettingValue::Text("source".into()),
-        Rule::Choice(crate::media_hub::MEDIA_HUB_OUTPUT_FORMATS),
+        "radio.max_parallel_stations",
+        "Maximum simultaneous radio stations recorded in parallel",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(100),
+        Rule::Positive,
         BOTH_MODES,
-        1,
+        2,
     ));
     entries.push(descriptor(
-        "podcast.auto_download",
-        "Automatically download new subscribed podcast episodes on schedule",
+        "radio.write_tags",
+        "Embed artist, title, and station tags in recorded radio tracks",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
         BOTH_MODES,
+        2,
+    ));
+    // Podcast subscription, polling, and episode download defaults.
+    entries.push(descriptor(
+        "podcast.output_dir",
+        "Default podcast episode folder (empty uses data directory)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::OutputFolder,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.output_format",
+        "Podcast episode output audio format",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(RADIO_PODCAST_OUTPUT_FORMATS),
+        BOTH_MODES,
+        3,
+    ));
+    entries.push(descriptor(
+        "podcast.poll_interval_minutes",
+        "Default podcast feed polling interval in minutes",
+        ValueType::Int,
+        Unit::Minutes,
+        SettingValue::Int(60),
+        Rule::Positive,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "podcast.refresh_interval_minutes",
+        "Podcast feed scheduled refresh interval in minutes",
+        ValueType::Int,
+        Unit::Minutes,
+        SettingValue::Int(60),
+        Rule::Positive,
+        BOTH_MODES,
         1,
+    ));
+    entries.push(descriptor(
+        "podcast.auto_download",
+        "Automatically download new podcast episodes during scheduled polls",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        3,
     ));
     entries.push(descriptor(
         "podcast.keep_latest",
@@ -5996,14 +6082,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         1,
     ));
     entries.push(descriptor(
-        "podcast.refresh_interval_minutes",
-        "Podcast feed scheduled refresh interval in minutes",
+        "podcast.max_episodes_retained",
+        "Maximum episodes tracked per podcast subscription",
         ValueType::Int,
-        Unit::Minutes,
-        SettingValue::Int(60),
+        Unit::Count,
+        SettingValue::Int(20),
         Rule::Positive,
         BOTH_MODES,
-        1,
+        2,
     ));
     entries.push(descriptor(
         "audiobook.output_format",
@@ -6591,6 +6677,39 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The crash recovery prompt: whether the unfinished-recording prompt
+    // offers its decisions, which folders the scan looks in beyond the
+    // journal, and where discarded recordings are reviewed.
+    entries.push(descriptor(
+        "recording.recovery_prompt_enabled",
+        "Offer unfinished recordings for recovery",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "recording.recovery_scan_dirs",
+        "Folders the recovery scan looks in, ';' separated (empty scans the product recordings folder)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "recording.recovery_review_dir",
+        "Review area discarded recordings move into (empty uses the product state folder)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     for (key, label, value) in [
         (
             "studio.audio_tracks",
@@ -6781,7 +6900,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             "output.container",
             "Recording container format",
             "mp4",
-            &["hybrid_mp4", "mp4", "mkv", "mov", "ts", "flv", "fmp4"],
+            &["hybrid_mp4", "mp4", "mkv", "webm", "mov", "ts", "flv", "fmp4"],
         ),
         (
             "output.video_encoder",
@@ -6794,6 +6913,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "avc_intra",
                 "hevc",
                 "av1",
+                "vp8",
                 "prores",
                 "prores_proxy",
                 "prores_lt",
@@ -7370,6 +7490,8 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("output.lookahead_frames", "Encoder lookahead frames", 4, Unit::Count, Rule::NonNegative),
         ("output.split_minutes", "Split recording interval", 0, Unit::Minutes, Rule::NonNegative),
         ("output.split_megabytes", "Split recording file size", 0, Unit::Megabytes, Rule::NonNegative),
+        ("output.fragment_frames", "Capture fragment flush interval", CAPTURE_FRAGMENT_FRAMES, Unit::Count, Rule::Positive),
+        ("output.fragment_bytes", "Capture fragment flush size", CAPTURE_FRAGMENT_BYTES, Unit::Bytes, Rule::Positive),
         ("output.audio_bitrate_kbps", "Recording audio bitrate", 320, Unit::KilobitsPerSecond, Rule::Positive),
         ("audio.sample_rate_hz", "Audio sample rate", 48000, Unit::Hertz, Rule::Positive),
         ("audio.bit_depth", "Audio sample bit depth", 24, Unit::Count, Rule::Positive),
@@ -7406,7 +7528,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("captions.timing_offset_ms", "Caption timing shift", 0, Unit::Milliseconds, Rule::AnyInt),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
-        ("radio.max_parallel_stations", "Concurrent radio station streams", 100, Unit::Count, Rule::Positive),
         ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
         ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
         ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),

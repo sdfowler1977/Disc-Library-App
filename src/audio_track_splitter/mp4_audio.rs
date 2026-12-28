@@ -681,13 +681,25 @@ fn pack_language(code: &[u8; 3]) -> u16 {
     ((norm(code[0]) & 0x1F) << 10) | ((norm(code[1]) & 0x1F) << 5) | (norm(code[2]) & 0x1F)
 }
 
-/// The `ftyp` box every MP4 file opens with.
+/// The `ftyp` box every M4A / MP4 audio file opens with.
 fn build_ftyp() -> Vec<u8> {
     let mut body = Vec::with_capacity(20);
     body.extend_from_slice(b"isom");
     body.extend_from_slice(&0x0000_0200u32.to_be_bytes());
     body.extend_from_slice(b"isom");
     body.extend_from_slice(b"mp41");
+    box_wrap(b"ftyp", &body)
+}
+
+/// The `ftyp` box an M4B audiobook / chaptered audio container opens with.
+fn build_ftyp_m4b() -> Vec<u8> {
+    let mut body = Vec::with_capacity(24);
+    body.extend_from_slice(b"M4B ");
+    body.extend_from_slice(&0u32.to_be_bytes());
+    body.extend_from_slice(b"M4B ");
+    body.extend_from_slice(b"M4A ");
+    body.extend_from_slice(b"mp42");
+    body.extend_from_slice(b"isom");
     box_wrap(b"ftyp", &body)
 }
 
@@ -1420,6 +1432,22 @@ pub fn write_m4a(
     codec: M4aCodec,
     bitrate_kbps: u32,
 ) -> R<Vec<u8>> {
+    write_mp4_audio_with_ftyp(track, tags, codec, bitrate_kbps, build_ftyp())
+}
+
+/// Encode one PCM track into the bytes of an M4B audiobook / podcast file
+/// carrying AAC-LC audio, an `M4B ` `ftyp` major brand, and playback tags.
+pub fn write_m4b(track: &PcmTrack, tags: &TrackTags, bitrate_kbps: u32) -> R<Vec<u8>> {
+    write_mp4_audio_with_ftyp(track, tags, M4aCodec::Aac, bitrate_kbps, build_ftyp_m4b())
+}
+
+fn write_mp4_audio_with_ftyp(
+    track: &PcmTrack,
+    tags: &TrackTags,
+    codec: M4aCodec,
+    bitrate_kbps: u32,
+    ftyp: Vec<u8>,
+) -> R<Vec<u8>> {
     if track.frames() == 0 || track.channels == 0 {
         return Err("M4A track has no audio frames".into());
     }
@@ -1433,7 +1461,6 @@ pub fn write_m4a(
         u32::try_from((encoded.media_duration.saturating_mul(1000)) / u64::from(media_timescale.max(1)))
             .map_err(|_| "M4A duration overflow")?;
 
-    let ftyp = build_ftyp();
     let udta = build_udta(tags);
 
     let mut mvhd_body = Vec::with_capacity(96);
