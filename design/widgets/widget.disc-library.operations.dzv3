@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a68628db60db33ec7b4e792b0e871b57f6c961d83d9ce4d158793f6c678f290e",
+  "content_digest": "sha256:bf94b6c02cb009d4e055d4a668426db8db0caae5f48fb8e2caf705df59fdd186",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2400,6 +2400,11 @@
         "genre:text",
         "year:text"
       ]
+    },
+    "desktop_audio_loopback": {
+      "label": "Desktop audio loopback",
+      "actions": ["list", "select", "start", "stop", "status"],
+      "fields": ["device:text", "device_name:text", "kind:choice:monitor|application", "enabled:bool", "output:path", "native_format:bool", "sample_rate:uint", "channels:uint", "bit_depth:uint", "sync_offset_ms:float", "duration_ms:uint", "queue_limit_ms:uint", "chunk_frames:uint", "write_buffer_bytes:uint", "poll_interval_ms:uint", "resource_mode:choice:auto|standard|performance|yolo", "wav_format:choice:auto|wav|rf64", "label:text"]
     },
     "autopilot": {
       "label": "Autopilot",
