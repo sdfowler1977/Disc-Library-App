@@ -434,6 +434,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "restore_presets"
                 | "recording_pause"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "clip_color_match"
                 | "streaming_outputs"
                 | "transport_rist"

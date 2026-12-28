@@ -1390,9 +1390,16 @@ fn run(
             labels.as_deref(),
             &audio_dsp,
         )?;
+        let rec_enc_cfg = *session.encoder_config();
+        let caption_recording_sink = crate::caption_burn_in::CaptionBurnInPacketSink::live(
+            recording.sink,
+            rec_enc_cfg.width,
+            rec_enc_cfg.height,
+            Some(recording.output.clone()),
+        );
         session.add_sink(Box::new(AdGateSink {
             inner: Box::new(PausingSink {
-                inner: recording.sink,
+                inner: Box::new(caption_recording_sink),
                 pause: pause.clone(),
             }),
             paused: ad_skip_gate.clone(),

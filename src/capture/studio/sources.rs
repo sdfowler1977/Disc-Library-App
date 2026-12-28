@@ -790,6 +790,17 @@ impl FrameSource for NetworkStreamFrameSource {
                     }
                 }
                 if let Some(dec) = self.decoder.as_mut() {
+                    let sei_triplets = crate::captions_operation::extract_length_prefixed_sei_triplets(
+                        &packed.avcc_sample,
+                        4,
+                        false,
+                    );
+                    if !sei_triplets.is_empty() {
+                        crate::caption_burn_in::ingest_active_live_sei_triplets(
+                            &sei_triplets,
+                            self.pts_ms,
+                        );
+                    }
                     if let Ok(decoded) = dec.decode_avcc_sample(&packed.avcc_sample) {
                         if let Ok(rgb) = yuv420p_to_rgb24(
                             &decoded.y,

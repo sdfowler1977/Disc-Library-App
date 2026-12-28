@@ -1545,7 +1545,7 @@ fn pes_pts(pes: &[u8]) -> Option<u64> {
 }
 
 /// Extract caption triplets from Annex B H.264 or HEVC SEI NAL units.
-fn extract_annexb_sei_triplets(stream: &[u8], is_hevc: bool) -> Vec<[u8; 3]> {
+pub(crate) fn extract_annexb_sei_triplets(stream: &[u8], is_hevc: bool) -> Vec<[u8; 3]> {
     let mut out = Vec::new();
     for nal in annexb_nal_units(stream) {
         extract_sei_nal_triplets(nal, is_hevc, &mut out);
@@ -1555,7 +1555,7 @@ fn extract_annexb_sei_triplets(stream: &[u8], is_hevc: bool) -> Vec<[u8; 3]> {
 
 /// Extract caption triplets from length-prefixed (AVCC / HVCC) MP4 samples
 /// without copying the whole picture into an Annex B buffer.
-fn extract_length_prefixed_sei_triplets(
+pub(crate) fn extract_length_prefixed_sei_triplets(
     sample: &[u8],
     length_size: usize,
     is_hevc: bool,
