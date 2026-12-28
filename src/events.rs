@@ -83,9 +83,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
-                let kind = if operation == "render" { "render_queue" } else { operation };
+                let kind = match operation {
+                    "render" => "render_queue",
+                    "autopilot-plan" => "autopilot",
+                    _ => operation,
+                };
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    if operation == "autopilot-plan" {
+                        a.operation_action("op:action:plan")?;
+                    }
                     a.operation.choices_page = index / 4;
                 }
             }
@@ -228,11 +235,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
-                    if msg.id == 0x200 && a.preview_pointer_drag(&c, a.hover.0, a.hover.1) {
+                    if msg.id == 0x200
+                        && (a.preview_pointer_drag(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_drag(&c, a.hover.0, a.hover.1))
+                    {
                         dirty = true;
                     }
                     if msg.id == 0x201 {
-                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1) {
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_press(&c, a.hover.0, a.hover.1)
+                        {
                             down = None;
                             dirty = true;
                         } else {
@@ -240,8 +252,21 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             down_pt = a.hover;
                         }
                     }
+                    if msg.id == 0x200 && down.as_deref() == Some("op:ab:split") {
+                        if let Some(view) = a.operation.ab_view.as_mut() {
+                            let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                            a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            dirty = true;
+                        }
+                    }
                     if msg.id == 0x202 {
-                        if a.preview_pointer_release() {
+                        if a.preview_pointer_release() || a.spectral_pointer_release() {
+                            dirty = true;
+                        } else if down.as_deref() == Some("op:ab:split") {
+                            if let Some(view) = a.operation.ab_view.as_mut() {
+                                let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                                a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            }
                             dirty = true;
                         } else if down.as_deref() == Some("cap_overlay_preview")
                             && ((a.hover.0 - down_pt.0).abs() >= 4
@@ -522,7 +547,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
-    if a.capture.is_some() {
+    if a.has_active_capture() {
         a.stop_real_capture();
     }
     a.tray_replay
@@ -535,6 +560,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         crate::output_projector::close_all_native_windows_on_exit();
     }
     crate::dvd_remote_window::close_active_window();
+    crate::desktop_audio_loopback::shutdown();
     crate::per_app_audio::shutdown()
 }
 #[cfg(target_os = "linux")]

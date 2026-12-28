@@ -1929,7 +1929,7 @@ pub(crate) const MEDIA_OPERATIONS: &[&str] = &[
     "studio_audio_mixer", "scene_transitions", "time_remap", "multicam_sync",
     "rolling_shutter",
     "video_filters", "keyframe_motion", "motion_graphics", "interchange_atoms",
-    "audio_restoration", "mixer_widgets", "media_organizer",
+    "audio_restoration", "live_voice_chain", "mixer_widgets", "media_organizer",
 ];
 
 /// A media chain owns its input and output paths. Validate the entire list
@@ -1951,8 +1951,14 @@ pub(crate) fn media_steps(value: &V) -> R<Vec<(&str, serde_json::Map<String, V>)
         if ["source", "source_path", "output"].iter().any(|k| options.contains_key(*k)) {
             return Err(format!("The pipeline supplies the paths for {name}"));
         }
-        crate::operation_contract::check(name, &V::Object(options.clone()), false)
+        // The voice operation requires paths for a direct invocation. A
+        // pipeline owns both paths and supplies them at execution time.
+        crate::operation_contract::check(name, &V::Object(options.clone()), name == "live_voice_chain")
             .map_err(|e| format!("steps[{i}]: {e}"))?;
+        if name == "live_voice_chain" {
+            crate::sound::validate_saved_audio_operation_defaults(name, &options)
+                .map_err(|e| format!("Voice chain in step {}: {e}", i + 1))?;
+        }
         if name == "time_remap" {
             crate::sound::validate_remap_options(&options)
                 .map_err(|e| format!("Time remap in step {}: {e}", i + 1))?;

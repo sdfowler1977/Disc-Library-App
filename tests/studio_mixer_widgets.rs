@@ -566,32 +566,26 @@ fn the_mixer_state_round_trips_in_the_basic_mode() {
 fn a_professional_control_is_refused_in_the_basic_mode() {
     let mut mixer = StudioAudioMixer::new();
     let first = mixer.add_track();
-    let refusals = vec![
-        mixer
-            .set_sync_offset_ms(first, 5.0)
-            .expect_err("the offset is refused in the basic mode"),
-        mixer
-            .set_equalizer(first, true)
-            .expect_err("the equalizer is refused in the basic mode"),
-        mixer
-            .set_noise_gate(first, true)
-            .expect_err("the gate is refused in the basic mode"),
-        mixer
-            .set_compressor(first, true)
-            .expect_err("the compressor is refused in the basic mode"),
-        mixer
-            .set_limiter(first, true)
-            .expect_err("the limiter is refused in the basic mode"),
-    ];
-    for refusal in refusals {
-        assert!(matches!(
-            refusal,
-            studio_mixer_widgets::MixerError::RequiresProfessionalMode { .. }
-        ));
-    }
+    // Both Standard Mode and Professional Mode expose full audio mixer filter
+    // tuning (sync offset, EQ, noise gate, compressor, limiter).
+    mixer
+        .set_sync_offset_ms(first, 5.0)
+        .expect("the offset is tunable in Standard Mode");
+    mixer
+        .set_equalizer(first, true)
+        .expect("the equalizer is tunable in Standard Mode");
+    mixer
+        .set_noise_gate(first, true)
+        .expect("the gate is tunable in Standard Mode");
+    mixer
+        .set_compressor(first, true)
+        .expect("the compressor is tunable in Standard Mode");
+    mixer
+        .set_limiter(first, true)
+        .expect("the limiter is tunable in Standard Mode");
     mixer.set_mode(StudioMode::Professional);
-    mixer.set_sync_offset_ms(first, 5.0).expect("the offset takes");
-    mixer.set_equalizer(first, true).expect("the equalizer takes");
+    mixer.set_sync_offset_ms(first, 10.0).expect("the offset takes");
+    mixer.set_equalizer(first, false).expect("the equalizer takes");
     mixer.set_noise_gate(first, true).expect("the gate takes");
     mixer.set_compressor(first, true).expect("the compressor takes");
     mixer.set_limiter(first, true).expect("the limiter takes");

@@ -32,7 +32,7 @@ use disc_os_ffi::encode_settings::{
     VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
-use super::sources::{FrameSource, SourceKind, ColorSource};
+use super::sources::{FrameSource, SourceKind, SourceRegistry, ColorSource};
 use super::sources::application_audio::{self, ApplicationFrame, ApplicationSources};
 use disc_library::studio_audio_mixer::application_inputs;
 use super::stream::{
@@ -43,6 +43,7 @@ use super::StudioSession;
 use crate::live_chapter_markers;
 use crate::recording_pause::{PauseController, PauseState, PauseStatus};
 use crate::replay_buffer::{ReplayBuffer, ReplayPacket, PacketKind as ReplayKind};
+use disc_library::render_delay_filter::RenderDelayControl;
 
 /// Independent streaming encoder configuration resolved from the `stream.*`
 /// keys in `SettingsRegistry`, completely decoupled from local recording
@@ -437,6 +438,22 @@ fn replay_aux_kind_for_studio_track(track_id: u64) -> Option<ReplayKind> {
     }
 }
 
+// The stream can select a single source while the archive contains the
+// whole mix minus its excluded source. Use the same aligned archive as the
+// recording, even during the final drain. Never fill a delay gap with the
+// selected stream.
+fn replay_archive_bytes(
+    dsp: &AudioMixDspConfig,
+    tracks: &std::collections::BTreeMap<u64, AudioChunk>,
+    stream: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    if dsp.vod_track_enabled {
+        tracks.get(&dsp.vod_track_index).map(super::encoder::audio_packet_bytes)
+    } else {
+        stream.map(<[u8]>::to_vec)
+    }
+}
+
 /// Collect all auxiliary replay audio packets for one live capture tick so
 /// every enabled isolated track (Mic, VOD Clean, Desktop, and all active or
 /// configured scene source tracks `4..=N`, uncapped) flows into both the
@@ -622,7 +639,14 @@ pub(super) fn scene_audio_inputs(scene: Option<&super::scene::Scene>) -> Vec<Str
             if layer.visible && layer.source.kind == SourceKind::Camera && layer.source.id == super::deck::ID {
                 return true;
             }
-            layer.visible && matches!(layer.source.kind, SourceKind::MediaFile | SourceKind::Srt)
+            layer.visible
+                && matches!(
+                    layer.source.kind,
+                    SourceKind::MediaFile
+                        | SourceKind::Srt
+                        | SourceKind::AudioOutput
+                        | SourceKind::ApplicationAudio
+                )
         })
         .filter(|layer| seen.insert(&layer.source.id))
         .map(|layer| layer.source.id.clone()).collect()
@@ -983,6 +1007,7 @@ pub fn start_studio_capture_with_pause(
     let stop_c = stop.clone();
     let frames_c = frames.clone();
     let pause_c = pause.clone();
+    let is_guided = settings.guided.is_some();
     let settings = settings.clone();
     let name = name.to_string();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -1009,10 +1034,33 @@ pub fn start_studio_capture_with_pause(
             .err()
             .unwrap_or_else(|| "Studio stopped before opening application audio".to_owned()));
     }
-    // Wait until one-time platform encoder/audio initialization completes (or
-    // exits early on error / blocking SRT listener wait) so callers immediately
-    // receive live frames and replay packets once `start_capture` returns.
-    let _ = ready_rx.recv_timeout(Duration::from_secs(10));
+    // Guided live launches start asynchronously ("state": "starting") so
+    // playback-waiting or an unreadable source transitions to "finished" in
+    // studio_status and can be reaped by the next start.
+    // Standard Studio captures wait until one-time source/encoder/audio
+    // initialization completes (or fails early) so a successful start means
+    // the worker is genuinely running and `studio_status` immediately reports
+    // `capture.running == true`.
+    if !is_guided {
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return match worker.join() {
+                    Ok(Err(err)) => Err(err),
+                    Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
+                    Err(_) => Err("The studio capture worker panicked".into()),
+                };
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if worker.is_finished() {
+            return match worker.join() {
+                Ok(Err(err)) => Err(err),
+                Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
+                Err(_) => Err("The studio capture worker panicked".into()),
+            };
+        }
+    }
     Ok(StudioHandle {
         stop,
         started: Instant::now(),
@@ -1163,8 +1211,31 @@ fn run(
     if let Some((id, source)) = media {
         session.registry_mut().register(&id, source);
     }
-    register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+    let mut scene_notes = register_scene_sources(
+        &mut session,
+        settings,
+        &clock,
+        pre_resolved_display,
+        &stop,
+        Some(&registry),
+    )?;
     let runtime_reg = Some(registry);
+    let _ = crate::engine_cli::sync_memory_budget_settings();
+    // The delay each source carries. The control is published so a command
+    // that runs in this process changes the delay while the capture runs;
+    // the capture applies the change on its next frame.
+    let delay_control = Arc::new(Mutex::new(RenderDelayControl::new()));
+    if let Some(reg) = runtime_reg.as_ref() {
+        let default = disc_library::settings_registry::render_delay_spec(reg)?;
+        let sources = disc_library::settings_registry::render_delay_sources(reg)?;
+        if let Ok(mut held) = delay_control.lock() {
+            held.set_default(default);
+            for (id, spec) in sources {
+                held.set(&id, spec);
+            }
+        }
+    }
+    disc_library::render_delay_filter::register_active(&delay_control);
     let mut audio_dsp = AudioMixDspConfig::try_from_registry(runtime_reg.as_ref())?;
     if settings.guided.as_ref().is_some_and(GuidedInput::is_tape) {
         audio_dsp.mic_1_disabled = !embedded_sound;
@@ -1175,17 +1246,27 @@ fn run(
     if embedded_sound {
         audio_dsp.mic_1_disabled = false;
     }
+    let studio_desktop_selectors = audio_dsp.effective_desktop_selectors();
     let mic_device = runtime_reg
         .as_ref()
         .and_then(|r| r.get_text("audio.mic_device_1").ok());
-    let mut audio = (!embedded_sound).then(|| {
-        AudioSource::open(
+    let enable_loopback = inputs.is_empty();
+    let mut audio = if embedded_sound {
+        None
+    } else {
+        Some(AudioSource::open_selected_with_mic(
+            if enable_loopback {
+                &studio_desktop_selectors
+            } else {
+                &[]
+            },
             !audio_dsp.mic_1_disabled,
-            inputs.is_empty(),
+            enable_loopback,
             mic_device.as_deref(),
             audio_dsp.channel_count,
-        )
-    });
+            audio_dsp.desktop_sync_offset_ms,
+        )?)
+    };
     let mut applications = if inputs.is_empty() {
         None
     } else {
@@ -1213,6 +1294,11 @@ fn run(
         )?)
     };
     let labels = applications.as_ref().map(|app| app.desk.labels());
+    if applications.is_some() {
+        // The labelled application desk supplies stereo blocks at its own clock.
+        audio_dsp.sample_rate = 48_000;
+        audio_dsp.channel_count = 2;
+    }
     let mut initial_tracks = std::collections::BTreeMap::new();
     let mut initial_solo = std::collections::BTreeSet::new();
     for (index, input) in inputs.iter().enumerate() {
@@ -1225,6 +1311,11 @@ fn run(
     let mut input_offset = 0;
     let mut crop = None;
     if settings.automation.start || settings.automation.crop {
+        // Sources and display bounds have already been validated; release
+        // callers before entering the unbounded playback/audio probe wait.
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.try_send(());
+        }
         let mut probe = guidance::Probe::default();
         let armed = Instant::now();
         let source_ids = audio_sources(session.scenes());
@@ -1235,7 +1326,7 @@ fn run(
             let pts = armed.elapsed().as_millis() as u64;
             clock.store(pts, Ordering::Relaxed);
             let canvas = session.render_scene_frame(session.scenes().active, pts)?;
-            let (desktop, mic) = audio.as_mut().map(AudioSource::read_inputs).unwrap_or_default();
+            let (desktop, mic) = audio.as_mut().map(AudioSource::read_inputs).transpose()?.unwrap_or_default();
             let mut sound = audio_dsp.desktop_capture_enabled && desktop.is_some_and(|a| a.is_active(-420))
                 || mic.is_some_and(|a| a.is_active(-360));
             for id in &source_ids {
@@ -1260,7 +1351,9 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file, optionally gated by automatic ad auto-skip.
-    let recording = open_recording(&mut session, settings, &out_dir, name, &pause, labels.as_deref())?;
+    let recording = open_recording(
+        &mut session, settings, &out_dir, name, &pause, labels.as_deref(), &audio_dsp,
+    )?;
     if let Some(control) = &control {
         let mut ctrl = control.lock().map_err(|_| "Capture control lock failed")?;
         ctrl.recording_labels.clear();
@@ -1423,28 +1516,141 @@ fn run(
         video_codec: active_rtmp_codec,
     };
     let whip_feedback = Arc::new(Mutex::new(super::whip::WhipEncoderFeedback::default()));
+    let backup_endpoint_text = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("stream.backup_endpoint").ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let default_failover_policy = {
+        let mut policy = disc_library::simulcast_failover::FailoverPolicy::default();
+        if let Some(reg) = runtime_reg.as_ref() {
+            if let Ok(promote) = reg.get_int("stream.failover_promote_after_failures") {
+                if let Ok(v) = u32::try_from(promote) {
+                    if v >= 1 {
+                        policy.promote_after_failures = v;
+                    }
+                }
+            }
+            if let Ok(hold) = reg.get_int("stream.failover_hold_ms") {
+                if let Ok(v) = u64::try_from(hold) {
+                    policy.hold_ms = v;
+                }
+            }
+            if let Ok(fb) = reg.get_text("stream.failover_failback") {
+                if let Some(parsed) =
+                    disc_library::simulcast_failover::FailbackPolicy::parse(&fb.trim().to_ascii_lowercase())
+                {
+                    policy.failback = parsed;
+                }
+            }
+        }
+        policy
+    };
+    let configured_failover_targets: Vec<disc_library::streaming_outputs::TargetRecord> =
+        runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_text("streaming_outputs").ok())
+            .and_then(|raw| disc_library::streaming_outputs::OperationState::from_text(&raw).ok())
+            .map(|mut state| {
+                if let Ok(secrets) = crate::engine_cli::load_streaming_outputs_secrets_snapshot() {
+                    state.hydrate_secrets(&secrets);
+                }
+                state.targets
+            })
+            .unwrap_or_default();
     let mut live_dests = 0usize;
-    for target_url in &endpoints {
+    for (dest_idx, target_url) in endpoints.iter().enumerate() {
         let dest_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let matched_record = configured_failover_targets.iter().find(|t| {
+            let norm = t.url.trim();
+            !norm.is_empty()
+                && (target_url.trim().eq_ignore_ascii_case(norm)
+                    || target_url.trim().starts_with(norm))
+        });
+        let backup_url_for_dest = matched_record
+            .filter(|t| t.has_backup())
+            .map(|t| {
+                let base = t.backup_url.trim().to_string();
+                let key = if t.backup_stream_key.is_empty() {
+                    t.stream_key.as_str()
+                } else {
+                    t.backup_stream_key.as_str()
+                };
+                if matches!(
+                    t.protocol,
+                    disc_library::streaming_outputs::StreamProtocol::Rtmp
+                        | disc_library::streaming_outputs::StreamProtocol::Rtmps
+                ) && !key.is_empty()
+                    && !base.ends_with(key)
+                {
+                    format!("{}/{}", base.trim_end_matches('/'), key)
+                } else {
+                    base
+                }
+            })
+            .or_else(|| {
+                (dest_idx == 0 && !backup_endpoint_text.is_empty())
+                    .then(|| backup_endpoint_text.clone())
+            });
+        let backup_passphrase_for_dest = matched_record
+            .filter(|t| t.has_backup())
+            .map(|t| {
+                if t.backup_stream_key.is_empty() {
+                    t.stream_key.clone()
+                } else {
+                    t.backup_stream_key.clone()
+                }
+            })
+            .unwrap_or_default();
+        let dest_policy = matched_record
+            .map(|t| t.failover_policy.clone())
+            .unwrap_or_else(|| default_failover_policy.clone());
+        let dest_record = matched_record
+            .map(|t| t.failover.clone())
+            .unwrap_or_default();
         let connected = (|| -> R<Box<dyn PacketSink>> {
             let endpoint = Endpoint::parse(target_url)?;
+            let backup_ep = match backup_url_for_dest.as_deref() {
+                Some(b_url) => Some(Endpoint::parse(b_url)?),
+                None => None,
+            };
             let sink: Box<dyn PacketSink> = match &endpoint {
-                Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
-                    &endpoint,
-                    StreamTracks::BOTH,
-                    Duration::from_secs(20),
-                )?),
+                Endpoint::Srt { .. } => {
+                    let primary_pass = matched_record
+                        .map(|t| t.stream_key.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| crate::engine_cli::stream_passphrase().ok().flatten())
+                        .unwrap_or_default();
+                    let backup_pass = if backup_passphrase_for_dest.is_empty() {
+                        primary_pass.as_str()
+                    } else {
+                        backup_passphrase_for_dest.as_str()
+                    };
+                    Box::new(SrtStreamSink::connect_with_failover(
+                        &endpoint,
+                        &primary_pass,
+                        backup_ep.as_ref().map(|b| (b, backup_pass)),
+                        dest_policy,
+                        dest_record,
+                        StreamTracks::BOTH,
+                        Duration::from_secs(20),
+                    )?)
+                }
                 Endpoint::Rist { .. } => Box::new(RistStreamSink::connect(
                     &endpoint,
                     StreamTracks::BOTH,
                     Duration::from_secs(20),
                 )?),
                 Endpoint::Rtmp { .. } | Endpoint::Rtmps { .. } => {
-                    Box::new(RtmpStreamSink::connect_with_metadata(
+                    Box::new(RtmpStreamSink::connect_with_failover(
                         &endpoint,
+                        backup_ep.as_ref(),
+                        dest_policy,
+                        dest_record,
                         StreamTracks::BOTH,
                         rtmp_meta,
                         RtmpAudioMode::AacLc,
+                        1,
                         Duration::from_secs(10),
                     )?)
                 }
@@ -1598,18 +1804,20 @@ fn run(
     // The frame rate is a runtime value: any positive rate works and the
     // machine and the encoder bound it, never a product ceiling.
     let mut audio_dsp_state = AudioMixDspState::default();
-    let lookahead_frames = audio_dsp.lookahead_frames();
+    let lookahead_frames = audio_dsp.try_lookahead_frames()?;
+    let align_app_voice = applications.is_some() && audio_dsp.voice_chain.is_some();
+    let mut app_delays = Vec::<std::collections::VecDeque<f32>>::new();
     let mut program_aligner = LiveAudioTimelineAligner::new(
         lookahead_frames,
         audio_dsp.sync_offset_ms,
         audio_dsp.channel_count,
-        48_000,
+        audio_dsp.sample_rate,
     );
     let mut stream_aligner = LiveAudioTimelineAligner::new(
         lookahead_frames,
         audio_dsp.sync_offset_ms,
         audio_dsp.channel_count,
-        48_000,
+        audio_dsp.sample_rate,
     );
     let extra_track_ids = studio_extra_audio_track_ids(runtime_reg.as_ref());
     let mut extra_track_aligners: std::collections::BTreeMap<u64, ExtraTrackTimelineAligner> =
@@ -1624,14 +1832,14 @@ fn run(
                         lookahead_frames,
                         audio_dsp.sync_offset_ms,
                         audio_dsp.channel_count,
-                        48_000,
+                        audio_dsp.sample_rate,
                     )
                 } else {
                     ExtraTrackTimelineAligner::new(
                         lookahead_frames,
                         audio_dsp.sync_offset_ms,
                         audio_dsp.channel_count,
-                        48_000,
+                        audio_dsp.sample_rate,
                     )
                 };
                 (tid, aligner)
@@ -1680,7 +1888,7 @@ fn run(
     // were initializing so Frame 1 starts aligned with `pts = 0` and never dumps
     // seconds of pre-start PCM into the first live packet.
     if let Some(input) = audio.as_mut() {
-        let _ = input.read_inputs();
+        let _ = input.read_inputs()?;
     }
     if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
@@ -1701,6 +1909,7 @@ fn run(
     let mut chapter_markers: Vec<CaptureChapterMarker> = Vec::new();
     let mut last_visual_kind: Option<VisualKind> = None;
     let mut step_iters = 0u64;
+    let mut delay_applied: Option<(u64, usize)> = None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
         step_iters += 1;
         let tick = Instant::now();
@@ -1733,7 +1942,15 @@ fn run(
             }
             *session.scenes_mut() = scenes;
             resize_active_scene_canvas(session.scenes_mut(), pinned_canvas.0, pinned_canvas.1);
-            register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+            scene_notes.extend(register_scene_sources(
+                &mut session,
+                settings,
+                &clock,
+                pre_resolved_display,
+                &stop,
+                runtime_reg.as_ref(),
+            )?);
+            delay_applied = None;
             if auto_chapter_markers {
                 chapter_markers.push(CaptureChapterMarker {
                     pts_ms: pts,
@@ -1747,8 +1964,11 @@ fn run(
                 session.active_transition = None;
             }
         }
+        // A delay set while the capture runs reaches the compositor here, on
+        // the next frame.
+        apply_render_delay(session.registry_mut(), &delay_control, &mut delay_applied);
         let (loopback_chunk, mut mic_chunk) =
-            audio.as_mut().map(AudioSource::read_inputs).unwrap_or_default();
+            audio.as_mut().map(AudioSource::read_inputs).transpose()?.unwrap_or_default();
         let app_frame = if let Some(app) = &mut applications {
             app.read(pts, mic_chunk.take(), &tracks, &solo_tracks)?
         } else {
@@ -1765,7 +1985,8 @@ fn run(
             &mut audio_dsp_state,
             app_frame.as_ref(),
         )?;
-        let mix_channels = audio_dsp.channel_count.clamp(1, 8);
+        let mix_channels = audio_dsp.channel_count.max(1);
+        let raw_samples = mixed.program.as_ref().map_or(0, |audio| audio.samples.len());
         let mut aligned_extra_tracks = std::collections::BTreeMap::new();
         let (
             aligned_program,
@@ -1774,7 +1995,14 @@ fn run(
             chunk,
             stream_bytes,
             vod_replay_bytes,
-        ) = if applications.is_some() {
+        ) = if align_app_voice {
+            let program = mixed.program.and_then(|c| program_aligner.align_chunk(c));
+            let stream = mixed.stream_override.and_then(|c| stream_aligner.align_chunk(c));
+            let chunk = program.as_ref().map(|(_, c)| c.clone());
+            let stream_chunk = stream.as_ref().map(|(_, c)| c.clone());
+            let bytes = stream_chunk.as_ref().map(super::encoder::audio_packet_bytes);
+            (program, stream, stream_chunk, chunk, bytes, None)
+        } else if applications.is_some() {
             let chunk = mixed.program.filter(|_| app_frame.is_some());
             let stream_bytes = mixed
                 .stream_override
@@ -1805,7 +2033,9 @@ fn run(
             let stream_bytes = aligned_stream
                 .as_ref()
                 .map(|(_, c)| super::encoder::audio_packet_bytes(c));
-            let vod_replay_bytes = stream_bytes.clone();
+            let vod_replay_bytes = replay_archive_bytes(
+                &audio_dsp, &aligned_extra_tracks, stream_bytes.as_deref(),
+            );
             (
                 aligned_program,
                 aligned_stream,
@@ -1845,10 +2075,15 @@ fn run(
             (Some(app), Some(signals)) => app.desk.stems(signals),
             _ => Vec::new(),
         };
-        if let Some(vod) = &mixed.vod {
+        let aligned_stems;
+        if align_app_voice && raw_samples > 0 {
+            aligned_stems = aligned_application_stems(&mut app_delays, &stems, mixed.vod.as_deref(),
+                lookahead_frames * mix_channels, raw_samples, chunk.as_ref().map_or(0, |c| c.samples.len()))?;
+            stems = aligned_stems.iter().map(Vec::as_slice).collect();
+        } else if let Some(vod) = &mixed.vod {
             stems.push(vod);
         }
-        let replay_audio_pts = if applications.is_some() {
+        let replay_audio_pts = if applications.is_some() && !align_app_voice {
             pts
         } else {
             aligned_program
@@ -1873,7 +2108,9 @@ fn run(
             Vec::new()
         };
         let step_started = Instant::now();
-        let frame = if applications.is_some() {
+        let frame = if align_app_voice {
+            session.step_with_audio_pts_and_stems(pts, aligned_program.as_ref().map(|(at, c)| (*at, c)), &stems)?
+        } else if applications.is_some() {
             session.step_with_stems(pts, chunk.as_ref(), &stems)?
         } else {
             // Queue the paired isolated-track block BEFORE stepping sinks so that
@@ -1914,14 +2151,14 @@ fn run(
                     let mut app_packets = Vec::with_capacity(1 + stems.len());
                     app_packets.push(ReplayPacket {
                         kind: ReplayKind::Audio,
-                        pts_ms: pts,
+                        pts_ms: replay_audio_pts,
                         bytes: super::encoder::audio_packet_bytes(program),
                     });
                     for (index, samples) in stems.iter().enumerate() {
                         if let Ok(track_idx) = u32::try_from(index + 1) {
                             app_packets.push(ReplayPacket {
                                 kind: ReplayKind::AudioAux(track_idx),
-                                pts_ms: pts,
+                                pts_ms: replay_audio_pts,
                                 bytes: samples
                                     .iter()
                                     .flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes())
@@ -2118,7 +2355,7 @@ fn run(
                     }
                     ctrl.latest_program_audio.push_back(LiveProgramAudioFrame {
                         pts_ms: replay_audio_pts,
-                        sample_rate: 48_000,
+                        sample_rate: audio_dsp.sample_rate,
                         channels: audio_dsp.channel_count as u16,
                         tracks: live_audio_tracks,
                     });
@@ -2225,28 +2462,28 @@ fn run(
     // program and stream/VOD/extra-track mixes) before closing sinks so zero
     // audio is lost at stop and A/V timestamps stay aligned end-to-end.
     // Never flush held lookahead audio when stopping while paused or ad-gated.
-    if !gated_at_stop && applications.is_none() {
+    if !gated_at_stop && (applications.is_none() || align_app_voice) {
         if let Some((tail_pts_ms, tail_chunk, tail_stream_override)) = drain_audio_dsp_tail(
             &mut audio_dsp_state,
             &audio_dsp,
             &mut program_aligner,
             &mut stream_aligner,
-        ) {
-            let vod_tail_bytes = tail_stream_override
+        )? {
+            let stream_tail_bytes = tail_stream_override
                 .as_ref()
                 .map(super::encoder::audio_packet_bytes);
             if let Ok(mut guard) = stream_audio_override.lock() {
-                *guard = vod_tail_bytes.clone();
+                *guard = stream_tail_bytes.clone();
             }
             let mut tail_tracks = std::collections::BTreeMap::new();
-            if extra_track_bus.is_some() || replay_aux.is_some() {
-                let ch = audio_dsp.channel_count.clamp(1, 8);
+            if !align_app_voice && (extra_track_bus.is_some() || replay_aux.is_some()) {
+                let ch = audio_dsp.channel_count.max(1);
                 for (&tid, aligner) in extra_track_aligners.iter_mut() {
                     let is_vod_archive =
                         audio_dsp.vod_track_enabled && tid == audio_dsp.vod_track_index;
                     let chunk = if is_vod_archive {
                         if audio_dsp.stream_audio_track > 1 {
-                            drain_limiter_tail(&mut audio_dsp_state.vod_limiter, &audio_dsp, ch)
+                            drain_archive_tail(&mut audio_dsp_state, &audio_dsp, ch)?
                                 .and_then(|c| aligner.align_pre_delayed_tail(c))
                         } else {
                             tail_stream_override.clone()
@@ -2271,14 +2508,39 @@ fn run(
                     }
                 }
             }
-            session.flush_audio(tail_pts_ms, &tail_chunk)?;
+            let mut app_tail = Vec::new();
+            if align_app_voice {
+                let ch = audio_dsp.channel_count;
+                let vod = drain_archive_tail(&mut audio_dsp_state, &audio_dsp, ch)?
+                    .map(|audio| audio.samples.into_iter().map(|s| f32::from(s) / 32768.0).collect::<Vec<_>>());
+                app_tail = aligned_application_stems(&mut app_delays, &[], vod.as_deref(),
+                    lookahead_frames * ch, lookahead_frames * ch, tail_chunk.samples.len())?;
+                let stems = app_tail.iter().map(Vec::as_slice).collect::<Vec<_>>();
+                session.flush_audio_with_stems(tail_pts_ms, &tail_chunk, &stems)?;
+            } else {
+                session.flush_audio(tail_pts_ms, &tail_chunk)?;
+            }
             if let Some(ref replay_ring) = replay_aux {
                 let mut tail_replay_packets = Vec::new();
-                if let Some(ref vod_bytes) = vod_tail_bytes {
+                if align_app_voice {
+                    tail_replay_packets.push(ReplayPacket {
+                        kind: ReplayKind::Audio, pts_ms: tail_pts_ms,
+                        bytes: super::encoder::audio_packet_bytes(&tail_chunk),
+                    });
+                    for (index, stem) in app_tail.iter().enumerate() {
+                        tail_replay_packets.push(ReplayPacket {
+                            kind: ReplayKind::AudioAux(u32::try_from(index + 1).map_err(|e| e.to_string())?),
+                            pts_ms: tail_pts_ms,
+                            bytes: stem.iter().flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes()).collect(),
+                        });
+                    }
+                } else if let Some(vod_bytes) = replay_archive_bytes(
+                    &audio_dsp, &tail_tracks, stream_tail_bytes.as_deref(),
+                ) {
                     tail_replay_packets.push(ReplayPacket {
                         kind: ReplayKind::AudioAux(2),
                         pts_ms: tail_pts_ms,
-                        bytes: vod_bytes.clone(),
+                        bytes: vod_bytes,
                     });
                 }
                 for (tid, chunk) in tail_tracks {
@@ -2358,6 +2620,7 @@ fn run(
             }
         })
         .collect();
+    warnings.extend(scene_notes);
     let stream_failure = (!failed_notes.is_empty()).then(|| failed_notes.join(" | "));
     if let Some(reason) = &stream_failure {
         backend.push_str(&format!("; the stream stopped: {reason}"));
@@ -2370,6 +2633,8 @@ fn run(
         .lock()
         .map(|controller| controller.recorded_duration().as_millis() as u64)
         .unwrap_or_else(|_| start.elapsed().as_millis() as u64);
+    // The capture is over, so the delays it carried are no longer live.
+    disc_library::render_delay_filter::clear_active(&delay_control);
     Ok(StudioSummary {
         output,
         frames: count,
@@ -2423,9 +2688,13 @@ fn redact_stream_url(url: &str) -> String {
 #[derive(Clone, Debug)]
 struct AudioMixDspConfig {
     enabled_tracks: Option<std::collections::BTreeSet<u64>>,
+    sample_rate: u32,
     channel_count: usize,
     sync_offset_ms: i64,
     desktop_capture_enabled: bool,
+    desktop_device_1: String,
+    desktop_device_2: String,
+    desktop_sync_offset_ms: f64,
     mic_1_disabled: bool,
     mic_2_disabled: bool,
     stream_audio_track: u64,
@@ -2474,6 +2743,10 @@ struct AudioMixDspConfig {
     restoration_preset: String,
     meter_type: String,
     meter_decay_factor: f32,
+    /// The live voice chain, once the user has chosen a voice setting. The
+    /// chain is off until then, so the default mix keeps the output it has
+    /// always had.
+    voice_chain: Option<disc_library::live_voice_chain::VoiceChainSettings>,
 }
 
 /// Filter topology for a parametric equalizer biquad band (Robert Bristow-Johnson cookbook).
@@ -2662,11 +2935,11 @@ impl BiquadCoeffs {
     }
 }
 
-/// Direct Form II Transposed per-band, per-channel state for up to 16 bands x 8 channels.
+/// Direct Form II Transposed per-band, per-channel state (uncapped channels).
 #[derive(Clone, Debug, Default)]
 struct ParametricEqState {
-    z1: Vec<[f64; 8]>,
-    z2: Vec<[f64; 8]>,
+    z1: Vec<Vec<f64>>,
+    z2: Vec<Vec<f64>>,
 }
 
 fn apply_parametric_eq(
@@ -2676,14 +2949,22 @@ fn apply_parametric_eq(
     bands: &[ParametricEqBand],
     state: &mut ParametricEqState,
 ) {
-    let ch = channels.clamp(1, 8);
+    let ch = channels.max(1);
     if samples.len() < ch || bands.is_empty() {
         return;
     }
     let count = bands.len();
     if state.z1.len() != count {
-        state.z1.resize(count, [0.0; 8]);
-        state.z2.resize(count, [0.0; 8]);
+        state.z1.resize(count, vec![0.0; ch]);
+        state.z2.resize(count, vec![0.0; ch]);
+    }
+    for band_idx in 0..count {
+        if state.z1[band_idx].len() < ch {
+            state.z1[band_idx].resize(ch, 0.0);
+        }
+        if state.z2[band_idx].len() < ch {
+            state.z2[band_idx].resize(ch, 0.0);
+        }
     }
     for (band_idx, band) in bands.iter().enumerate() {
         if !band.enabled || band.filter_type == ParametricEqFilterType::Off {
@@ -2792,9 +3073,9 @@ struct SourceFilterChainState {
     ns_band_floor: [f64; 4],
     ns_band_env: [f64; 4],
     ns_band_gain: [f64; 4],
-    ns_lp1: [f64; 8],
-    ns_lp2: [f64; 8],
-    ns_lp3: [f64; 8],
+    ns_lp1: Vec<f64>,
+    ns_lp2: Vec<f64>,
+    ns_lp3: Vec<f64>,
     ns_initialized: bool,
     gate_open: bool,
     gate_hold_remaining: usize,
@@ -2812,9 +3093,9 @@ impl Default for SourceFilterChainState {
             ns_band_floor: [1e-4; 4],
             ns_band_env: [0.0; 4],
             ns_band_gain: [1.0; 4],
-            ns_lp1: [0.0; 8],
-            ns_lp2: [0.0; 8],
-            ns_lp3: [0.0; 8],
+            ns_lp1: Vec::new(),
+            ns_lp2: Vec::new(),
+            ns_lp3: Vec::new(),
             ns_initialized: false,
             gate_open: false,
             gate_hold_remaining: 0,
@@ -2833,7 +3114,7 @@ fn apply_source_filter_chain(
     cfg: &SourceFilterChainConfig,
     state: &mut SourceFilterChainState,
 ) -> AudioChunk {
-    let ch = usize::from(chunk.channels).clamp(1, 8);
+    let ch = usize::from(chunk.channels).max(1);
     if chunk.samples.len() < ch {
         return chunk;
     }
@@ -2854,13 +3135,14 @@ fn apply_source_filter_chain(
             ns_band_floor: state.ns_band_floor,
             ns_band_env: state.ns_band_env,
             ns_band_gain: state.ns_band_gain,
-            ns_lp1: state.ns_lp1,
-            ns_lp2: state.ns_lp2,
-            ns_lp3: state.ns_lp3,
+            ns_lp1: std::mem::take(&mut state.ns_lp1),
+            ns_lp2: std::mem::take(&mut state.ns_lp2),
+            ns_lp3: std::mem::take(&mut state.ns_lp3),
             ns_initialized: state.ns_initialized,
             ..AudioMixDspState::default()
         };
         let mut ns_cfg = AudioMixDspConfig::from_registry(None);
+        ns_cfg.sample_rate = chunk.sample_rate.max(1);
         ns_cfg.noise_suppression_enabled = true;
         ns_cfg.noise_suppression_method = cfg.noise_suppression_method.clone();
         ns_cfg.noise_suppression_level_db = cfg.noise_suppression_level_db;
@@ -3014,13 +3296,15 @@ fn apply_source_filter_chain(
 }
 
 fn parse_channel_layout_count(layout: &str) -> usize {
-    match layout.trim().to_ascii_lowercase().as_str() {
+    let trimmed = layout.trim().to_ascii_lowercase();
+    match trimmed.as_str() {
         "mono" | "1" | "1.0" => 1,
+        "stereo" | "2" | "2.0" => 2,
         "surround_2_1" | "2.1" | "3" => 3,
         "surround_4_0" | "4.0" | "quad" | "4" => 4,
         "surround_5_1" | "5.1" | "6" => 6,
         "surround_7_1" | "7.1" | "8" => 8,
-        _ => 2,
+        other => other.parse::<usize>().ok().filter(|&n| n > 0).unwrap_or(2),
     }
 }
 
@@ -3041,12 +3325,26 @@ impl AudioMixDspConfig {
         self.compressor_release_ms.unwrap_or(self.release_ms)
     }
 
+    #[cfg(test)]
     fn lookahead_frames(&self) -> usize {
-        if self.limiter_enabled {
-            (self.lookahead_ms.max(0.0) * 48.0).round() as usize
+        self.try_lookahead_frames().expect("valid mix timing")
+    }
+
+    fn try_lookahead_frames(&self) -> R<usize> {
+        let rate = self.sample_rate.max(1);
+        let desk = if self.limiter_enabled {
+            (self.lookahead_ms.max(0.0) * (f64::from(rate) / 1_000.0)).round() as usize
         } else {
             0
-        }
+        };
+        // The voice chain carries the delay of its own suppressor and of the
+        // limiter lookahead behind it, so the timeline aligner has to
+        // compensate that too or the audio lags the video once the chain
+        // runs.
+        let chain = self.voice_chain.as_ref()
+            .map(|settings| settings.latency_frames(rate, self.channel_count))
+            .transpose()?.unwrap_or(0);
+        desk.checked_add(chain).ok_or_else(|| "Audio delay overflow".to_owned())
     }
 
     fn from_registry(reg: Option<&disc_library::settings_registry::SettingsRegistry>) -> Self {
@@ -3054,15 +3352,64 @@ impl AudioMixDspConfig {
             .expect("AudioMixDspConfig::from_registry requires valid audio settings")
     }
 
+    fn effective_desktop_selectors(&self) -> Vec<String> {
+        let is_disabled = |s: &str| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "disabled" | "none" | "off"
+            )
+        };
+        let sel = disc_library::desktop_audio_loopback::selected_studio_source();
+        if !sel.enabled {
+            return Vec::new();
+        }
+        let is_app_kind = sel
+            .kind
+            .as_deref()
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("application"));
+        let mut out = Vec::new();
+        if sel.has_explicit_selector() {
+            if let Some(id) = sel.device.or(sel.device_name) {
+                let formatted = if is_app_kind
+                    && !id.trim().starts_with("app_audio:")
+                    && !id.trim().starts_with("application_audio:")
+                {
+                    format!("app_audio:{}", id.trim())
+                } else {
+                    id
+                };
+                out.push(formatted);
+            }
+        } else if is_app_kind {
+            out.push("app_audio".to_string());
+        } else if !is_disabled(&self.desktop_device_1) {
+            out.push(self.desktop_device_1.clone());
+        }
+        if !is_disabled(&self.desktop_device_2) && !out.iter().any(|existing| existing == &self.desktop_device_2) {
+            out.push(self.desktop_device_2.clone());
+        }
+        out
+    }
+
     fn try_from_registry(
         reg: Option<&disc_library::settings_registry::SettingsRegistry>,
     ) -> R<Self> {
+        let studio_sel = disc_library::desktop_audio_loopback::selected_studio_source();
+        let selected_sample_rate = (studio_sel.sample_rate > 0).then_some(studio_sel.sample_rate);
+        let selected_channels = (studio_sel.channels > 0).then_some(usize::from(studio_sel.channels));
         let Some(r) = reg else {
             return Ok(Self {
                 enabled_tracks: None,
-                channel_count: 2,
+                sample_rate: selected_sample_rate.unwrap_or(48_000),
+                channel_count: selected_channels.unwrap_or(2),
                 sync_offset_ms: 0,
-                desktop_capture_enabled: true,
+                desktop_capture_enabled: studio_sel.enabled,
+                desktop_device_1: studio_sel
+                    .device
+                    .or(studio_sel.device_name)
+                    .unwrap_or_else(|| "Default".into()),
+                desktop_device_2: "Disabled".into(),
+                desktop_sync_offset_ms: studio_sel.sync_offset_ms,
                 mic_1_disabled: false,
                 mic_2_disabled: false,
                 stream_audio_track: 1,
@@ -3103,6 +3450,7 @@ impl AudioMixDspConfig {
                 restoration_preset: "off".into(),
                 meter_type: "true_peak".into(),
                 meter_decay_factor: 0.72,
+                voice_chain: None,
             });
         };
         use disc_library::settings_registry::Origin;
@@ -3123,7 +3471,9 @@ impl AudioMixDspConfig {
         let d2 = r
             .get_text("audio.desktop_device_2")
             .unwrap_or_else(|_| "Disabled".into());
-        let desktop_capture_enabled = !(is_disabled_label(&d1) && is_disabled_label(&d2));
+        let desktop_capture_enabled = studio_sel.enabled
+            && (studio_sel.has_explicit_selector()
+                || !(is_disabled_label(&d1) && is_disabled_label(&d2)));
         let mic_1_disabled = is_explicit("audio.mic_device_1")
             && r.get_text("audio.mic_device_1")
                 .is_ok_and(|v| is_disabled_label(&v));
@@ -3133,11 +3483,19 @@ impl AudioMixDspConfig {
         let stream_audio_track = r.get_int("stream.audio_track").unwrap_or(1).max(1) as u64;
         let vod_track_enabled = r.get_bool("stream.vod_track_enabled").unwrap_or(false);
         let vod_track_index = r.get_int("stream.vod_track_index").unwrap_or(2).max(1) as u64;
-        let channel_count = r
-            .get_text("audio.channels")
-            .ok()
-            .map(|layout| parse_channel_layout_count(&layout))
-            .unwrap_or(2);
+        let sample_rate = selected_sample_rate.unwrap_or_else(|| {
+            r.get_int("audio.sample_rate_hz")
+                .ok()
+                .and_then(|v| u32::try_from(v).ok())
+                .filter(|&v| v > 0)
+                .unwrap_or(48_000)
+        });
+        let channel_count = selected_channels.unwrap_or_else(|| {
+            r.get_text("audio.channels")
+                .ok()
+                .map(|layout| parse_channel_layout_count(&layout))
+                .unwrap_or(2)
+        });
         let sync_offset_ms = r.get_int("audio.sync_offset_ms").unwrap_or(0);
         let enabled_tracks = r.get_with_origin("output.record_audio_tracks").ok().and_then(|(v, o)| {
             if !matches!(o, Origin::UserOverride | Origin::Profile | Origin::CliOrServeSession) {
@@ -3186,6 +3544,8 @@ impl AudioMixDspConfig {
             "medium" => 0.82,
             _ => 0.70,
         };
+        let voice = disc_library::live_voice_chain::VoiceChainSettings::from_registry(r);
+        let voice_chain = voice.active().then_some(voice);
         let eq_bands_raw = r.get_text("audio.eq_bands_json").unwrap_or_default();
         let eq_bands: Vec<ParametricEqBand> = if eq_bands_raw.trim().is_empty() {
             let defaults = default_parametric_eq_bands();
@@ -3231,9 +3591,13 @@ impl AudioMixDspConfig {
             };
         Ok(Self {
             enabled_tracks,
+            sample_rate,
             channel_count,
             sync_offset_ms,
             desktop_capture_enabled,
+            desktop_device_1: d1,
+            desktop_device_2: d2,
+            desktop_sync_offset_ms: studio_sel.sync_offset_ms,
             mic_1_disabled,
             mic_2_disabled,
             stream_audio_track,
@@ -3287,6 +3651,7 @@ impl AudioMixDspConfig {
                 .unwrap_or_else(|_| "off".into()),
             meter_type: r.get_text("audio.meter_type").unwrap_or_else(|_| "true_peak".into()),
             meter_decay_factor: decay_factor,
+            voice_chain,
         })
     }
 }
@@ -3295,13 +3660,13 @@ struct AudioMixDspState {
     desktop: guidance::Level,
     sources: std::collections::BTreeMap<String, guidance::Level>,
     microphone: guidance::Level,
-    /// Four-band adaptive minimum-statistics noise suppressor state (48 kHz, up to 8 ch).
+    /// Four-band adaptive minimum-statistics noise suppressor state (uncapped channels).
     ns_band_floor: [f64; 4],
     ns_band_env: [f64; 4],
     ns_band_gain: [f64; 4],
-    ns_lp1: [f64; 8],
-    ns_lp2: [f64; 8],
-    ns_lp3: [f64; 8],
+    ns_lp1: Vec<f64>,
+    ns_lp2: Vec<f64>,
+    ns_lp3: Vec<f64>,
     ns_initialized: bool,
     gate_open: bool,
     /// Remaining frames in the noise gate hold window before release begins.
@@ -3319,6 +3684,13 @@ struct AudioMixDspState {
     program_limiter: LimiterState,
     stream_limiter: LimiterState,
     vod_limiter: LimiterState,
+    /// The live voice chain of the programme, built from the settings the
+    /// user chose. It carries its state from chunk to chunk.
+    voice_chain: Option<disc_library::live_voice_chain::VoiceChain>,
+    /// The live voice chain of the stream output, built the same way when
+    /// the stream is carried separately from the programme.
+    voice_stream_chain: Option<disc_library::live_voice_chain::VoiceChain>,
+    voice_vod_chain: Option<disc_library::live_voice_chain::VoiceChain>,
 }
 
 impl Default for AudioMixDspState {
@@ -3330,9 +3702,9 @@ impl Default for AudioMixDspState {
             ns_band_floor: [1e-4; 4],
             ns_band_env: [0.0; 4],
             ns_band_gain: [1.0; 4],
-            ns_lp1: [0.0; 8],
-            ns_lp2: [0.0; 8],
-            ns_lp3: [0.0; 8],
+            ns_lp1: Vec::new(),
+            ns_lp2: Vec::new(),
+            ns_lp3: Vec::new(),
             ns_initialized: false,
             gate_open: false,
             gate_hold_remaining: 0,
@@ -3345,6 +3717,9 @@ impl Default for AudioMixDspState {
             program_limiter: LimiterState::default(),
             stream_limiter: LimiterState::default(),
             vod_limiter: LimiterState::default(),
+            voice_chain: None,
+            voice_stream_chain: None,
+            voice_vod_chain: None,
         }
     }
 }
@@ -3372,7 +3747,7 @@ impl LiveAudioTimelineAligner {
             (0, net_shift.min(usize::MAX as i128) as usize)
         };
         Self {
-            channels: channels.clamp(1, 8),
+            channels: channels.max(1),
             sample_rate: sr,
             drop_frames,
             prepend_frames,
@@ -3452,7 +3827,7 @@ impl ExtraTrackTimelineAligner {
         channels: usize,
         sample_rate: u32,
     ) -> Self {
-        let ch = channels.clamp(1, 8);
+        let ch = channels.max(1);
         let mut delay_buf = std::collections::VecDeque::with_capacity(lookahead_frames * ch);
         delay_buf.resize(lookahead_frames * ch, 0);
         Self {
@@ -3473,7 +3848,7 @@ impl ExtraTrackTimelineAligner {
         channels: usize,
         sample_rate: u32,
     ) -> Self {
-        let ch = channels.clamp(1, 8);
+        let ch = channels.max(1);
         Self {
             channels: ch,
             sample_rate: sample_rate.max(1),
@@ -3648,14 +4023,21 @@ pub fn measure_k_weighted_lufs(audio: &AudioChunk) -> f64 {
 /// stages (impulse de-clicker, 60 Hz mains hum harmonic notch bank, sibilance de-esser, plus
 /// smooth broadband floor suppression on ultra-quiet room noise — deliberately disabling
 /// whole-file self-learning spectral subtraction so short live buffers never cancel active speech).
-fn apply_live_audio_restoration(samples: &mut [f64], channels: usize, preset: &str) {
+fn apply_live_audio_restoration(
+    samples: &mut [f64],
+    channels: usize,
+    sample_rate: u32,
+    preset: &str,
+) {
     let preset_lc = preset.trim().to_ascii_lowercase();
-    let ch = channels.clamp(1, 8);
+    let ch = channels.max(1);
     if preset_lc.is_empty() || preset_lc == "off" || samples.len() < 64 * ch {
         return;
     }
     let frames = samples.len() / ch;
-    let Ok(mut program) = disc_library::audio_restoration::AudioProgram::new(48_000, ch) else {
+    let Ok(mut program) =
+        disc_library::audio_restoration::AudioProgram::new(sample_rate.max(1), ch)
+    else {
         return;
     };
     for c in 0..ch {
@@ -3717,31 +4099,37 @@ fn apply_live_audio_restoration(samples: &mut [f64], channels: usize, preset: &s
 }
 
 /// Real-time 4-band adaptive subband noise suppression (`audio.noise_suppression_*`),
-/// channel-linked across 1..=8 channels so spatial imaging never drifts.
+/// channel-linked across all active channels so spatial imaging never drifts.
 fn apply_live_noise_suppression(
     samples: &mut [f64],
     channels: usize,
     dsp: &AudioMixDspConfig,
     state: &mut AudioMixDspState,
 ) {
-    let ch = channels.clamp(1, 8);
+    let ch = channels.max(1);
     if !dsp.noise_suppression_enabled || samples.len() < ch {
         return;
     }
+    if state.ns_lp1.len() < ch {
+        state.ns_lp1.resize(ch, 0.0);
+        state.ns_lp2.resize(ch, 0.0);
+        state.ns_lp3.resize(ch, 0.0);
+    }
+    let sr = f64::from(dsp.sample_rate.max(1));
     let min_gain = 10.0_f64.powf(dsp.noise_suppression_level_db.clamp(-70.0, 0.0) / 20.0);
-    // 4-band one-pole crossover coefficients at 48 kHz: ~250 Hz, ~1200 Hz, ~4500 Hz.
-    let a1 = 1.0 - (-2.0 * std::f64::consts::PI * 250.0 / 48_000.0).exp();
-    let a2 = 1.0 - (-2.0 * std::f64::consts::PI * 1_200.0 / 48_000.0).exp();
-    let a3 = 1.0 - (-2.0 * std::f64::consts::PI * 4_500.0 / 48_000.0).exp();
-    let env_coeff = one_pole_coefficient(8.0);
-    let floor_fall = one_pole_coefficient(15.0);
-    let floor_rise = one_pole_coefficient(1_200.0);
-    let gain_attack = one_pole_coefficient(4.0);
-    let gain_release = one_pole_coefficient(45.0);
+    // 4-band one-pole crossover coefficients: ~250 Hz, ~1200 Hz, ~4500 Hz.
+    let a1 = 1.0 - (-2.0 * std::f64::consts::PI * 250.0 / sr).exp();
+    let a2 = 1.0 - (-2.0 * std::f64::consts::PI * 1_200.0 / sr).exp();
+    let a3 = 1.0 - (-2.0 * std::f64::consts::PI * 4_500.0 / sr).exp();
+    let env_coeff = one_pole_coefficient_at(8.0, dsp.sample_rate);
+    let floor_fall = one_pole_coefficient_at(15.0, dsp.sample_rate);
+    let floor_rise = one_pole_coefficient_at(1_200.0, dsp.sample_rate);
+    let gain_attack = one_pole_coefficient_at(4.0, dsp.sample_rate);
+    let gain_release = one_pole_coefficient_at(45.0, dsp.sample_rate);
     let method = dsp.noise_suppression_method.trim().to_ascii_lowercase();
+    let mut bands = vec![[0.0f64; 4]; ch];
 
     for frame in samples.chunks_exact_mut(ch) {
-        let mut bands = [[0.0f64; 4]; 8];
         let mut band_peak = [0.0f64; 4];
         for c in 0..ch {
             let x = frame[c] / 32768.0;
@@ -3835,14 +4223,30 @@ struct MixedSceneAudio {
 
 fn remap_pcm_chunk_channels(audio: &AudioChunk, target_channels: usize, level: f64) -> AudioChunk {
     let in_ch = usize::from(audio.channels).max(1);
-    let out_ch = target_channels.clamp(1, 8);
+    let out_ch = target_channels.max(1);
     let frames = audio.samples.len() / in_ch;
     let mut samples = Vec::with_capacity(frames * out_ch);
+    let mut out = vec![0.0f64; out_ch];
     for frame in audio.samples.chunks_exact(in_ch) {
-        let mut out = [0.0f64; 8];
+        out.fill(0.0);
         if in_ch == out_ch {
             for c in 0..out_ch {
                 out[c] = f64::from(frame[c]) * level;
+            }
+        } else if in_ch > 8 || out_ch > 8 {
+            // Preserve all lower channels directly without capping at 8;
+            // fold excess channels only when downmixing.
+            let copy = in_ch.min(out_ch);
+            for c in 0..copy {
+                out[c] = f64::from(frame[c]) * level;
+            }
+            if out_ch == 1 {
+                let sum: f64 = frame.iter().map(|&s| f64::from(s) * level).sum();
+                out[0] = sum / in_ch as f64;
+            } else if in_ch > out_ch {
+                for c in copy..in_ch {
+                    out[c % out_ch] += f64::from(frame[c]) * level * 0.7071;
+                }
             }
         } else {
             let l = f64::from(frame[0]) * level;
@@ -3921,6 +4325,39 @@ fn remap_pcm_chunk_channels(audio: &AudioChunk, target_channels: usize, level: f
     }
 }
 
+fn conform_pcm_chunk_format(
+    audio: &AudioChunk,
+    target_sample_rate: u32,
+    target_channels: usize,
+    level: f64,
+) -> AudioChunk {
+    let dst_rate = target_sample_rate.max(1);
+    let src_rate = audio.sample_rate.max(1);
+    let remapped = remap_pcm_chunk_channels(audio, target_channels, level);
+    if src_rate == dst_rate {
+        return remapped;
+    }
+    let ch = usize::from(remapped.channels).max(1);
+    let as_f32: Vec<f32> = remapped
+        .samples
+        .iter()
+        .map(|&s| f32::from(s) / 32_768.0)
+        .collect();
+    let mut resampler =
+        disc_library::desktop_audio_loopback::StreamingResampler::new(src_rate, dst_rate, ch);
+    let mut resampled = resampler.process(&as_f32);
+    resampled.extend(resampler.finish());
+    let samples = resampled
+        .into_iter()
+        .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+        .collect();
+    AudioChunk {
+        sample_rate: dst_rate,
+        channels: remapped.channels,
+        samples,
+    }
+}
+
 fn scale_pcm_chunk(audio: &AudioChunk, level: f64) -> AudioChunk {
     remap_pcm_chunk_channels(audio, usize::from(audio.channels).max(1), level)
 }
@@ -3936,7 +4373,8 @@ fn mix_scene_audio(
     dsp_state: &mut AudioMixDspState,
     app: Option<&ApplicationFrame>,
 ) -> R<MixedSceneAudio> {
-    let out_channels = dsp.channel_count.clamp(1, 8);
+    let out_channels = dsp.channel_count.max(1);
+    let out_sample_rate = dsp.sample_rate.max(1);
     let any_solo = !solo_tracks.is_empty();
     let any_input_solo = solo_tracks.iter().any(|&t| t >= 2);
     let track_allowed = |track: u64| -> bool {
@@ -3984,12 +4422,14 @@ fn mix_scene_audio(
     let mut vod = app.and_then(|a| a.vod.as_ref()).map(to_mix);
     let mut vod_archive_samples = Vec::<f64>::new();
     let mut isolated_desktop: Option<AudioChunk> = None;
+    let mut voice_mic = None;
     let mut isolated_mic: Option<AudioChunk> = None;
     if let Some(app) = app {
         for (id, block) in &app.channels {
             let pcm = application_audio::pcm(block);
             measured.insert(*id, measure_pcm_meter(&pcm, 1.0, &dsp.meter_type));
             if *id == 2 {
+                if dsp.voice_chain.is_some() { voice_mic = Some(to_mix(block)); }
                 isolated_mic = Some(AudioChunk { sample_rate: 48_000, channels: 2, samples: pcm });
             }
         }
@@ -4002,14 +4442,14 @@ fn mix_scene_audio(
                   envelope: Option<(disc_library::scene_transitions::AudioPlan, u64, u64, bool)>|
      -> R<()> {
         let in_ch = usize::from(audio.channels);
-        if audio.sample_rate != 48_000 || !(1..=8).contains(&in_ch) {
-            return Err("Scene audio source must provide 1-8 channel PCM at 48 kHz".into());
+        if audio.sample_rate == 0 || in_ch == 0 {
+            return Err("Scene audio source must provide positive sample rate and channel count".into());
         }
         let mapped_storage;
-        let samples_slice: &[i16] = if in_ch == out_channels {
+        let samples_slice: &[i16] = if audio.sample_rate == out_sample_rate && in_ch == out_channels {
             &audio.samples
         } else {
-            mapped_storage = remap_pcm_chunk_channels(audio, out_channels, 1.0);
+            mapped_storage = conform_pcm_chunk_format(audio, out_sample_rate, out_channels, 1.0);
             &mapped_storage.samples
         };
         if buf.len() < samples_slice.len() {
@@ -4020,7 +4460,7 @@ fn mix_scene_audio(
         for frame_idx in 0..frames {
             if let Some((plan, duration, start, incoming)) = envelope {
                 // take_audio_since returns the PCM interval ending at this PTS.
-                let remaining = (frames - frame_idx) as f64 / 48.0;
+                let remaining = (frames - frame_idx) as f64 * 1000.0 / f64::from(out_sample_rate);
                 let elapsed = pts_ms as f64 - start as f64 - remaining;
                 let (out, next) = if elapsed < 0.0 {
                     (u16::MAX, 0)
@@ -4058,13 +4498,19 @@ fn mix_scene_audio(
         if auto_levels {
             dsp_state.desktop.balance(&mut audio, -22.0);
         }
+        let track3_gain = match tracks.get(&3) {
+            Some((true, _)) => 0.0,
+            Some((false, db)) => 10.0_f64.powf(db / 20.0),
+            None => 1.0,
+        };
         let loop_gain = if !dsp.desktop_capture_enabled
             || (any_input_solo && !solo_tracks.contains(&1) && !solo_tracks.contains(&3))
         {
             0.0
         } else {
-            1.0
+            track3_gain
         };
+        measured.insert(3, measure_pcm_meter(&audio.samples, loop_gain, &dsp.meter_type));
         add_to(&mut samples, &audio, loop_gain, None)?;
         if need_separate_stream {
             let include_in_stream = if dsp.stream_audio_track > 1 {
@@ -4080,7 +4526,7 @@ fn mix_scene_audio(
             add_to(&mut vod_archive_samples, &audio, loop_gain, None)?;
         }
         if loop_gain > 0.0 {
-            let scaled = remap_pcm_chunk_channels(&audio, out_channels, loop_gain);
+            let scaled = conform_pcm_chunk_format(&audio, out_sample_rate, out_channels, loop_gain);
             track_chunks.insert(3, scaled.clone());
             isolated_desktop = Some(scaled);
         }
@@ -4094,8 +4540,13 @@ fn mix_scene_audio(
         let mic_gain = gain(2);
         measured.insert(2, measure_pcm_meter(&mic_audio.samples, mic_gain, &dsp.meter_type));
         add_to(&mut samples, &mic_audio, mic_gain, None)?;
+        if dsp.voice_chain.is_some() {
+            let mut mic = Vec::new();
+            add_to(&mut mic, &mic_audio, mic_gain, None)?;
+            voice_mic = Some(mic);
+        }
         if mic_gain > 0.0 {
-            let scaled = remap_pcm_chunk_channels(&mic_audio, out_channels, mic_gain);
+            let scaled = conform_pcm_chunk_format(&mic_audio, out_sample_rate, out_channels, mic_gain);
             track_chunks.insert(2, scaled.clone());
             isolated_mic = Some(scaled);
         }
@@ -4170,6 +4621,9 @@ fn mix_scene_audio(
             .filter(|_| !incoming || !previous.contains(&id))
             .map(|(plan, duration, start)| (plan, duration, start, incoming));
         if let Some(app) = app {
+            if audio.sample_rate != out_sample_rate || usize::from(audio.channels) != out_channels {
+                audio = conform_pcm_chunk_format(&audio, out_sample_rate, out_channels, 1.0);
+            }
             audio.samples.resize(app.program.samples().len(), 0);
         }
         let tr_gain = gain(track_id);
@@ -4181,7 +4635,7 @@ fn mix_scene_audio(
             }
         }
         if tr_gain > 0.0 {
-            let scaled = remap_pcm_chunk_channels(&audio, out_channels, tr_gain);
+            let scaled = conform_pcm_chunk_format(&audio, out_sample_rate, out_channels, tr_gain);
             track_chunks.insert(track_id, scaled.clone());
             isolated_sources.push((track_id, scaled));
         }
@@ -4234,18 +4688,241 @@ fn mix_scene_audio(
         }
     }
 
-    // Apply live 5-stage pure-Rust Audio Restoration Rack (`audio.restoration_preset`) before dynamics.
-    apply_live_audio_restoration(&mut samples, out_channels, &dsp.restoration_preset);
+    // Remove only the microphone contribution, process it, then restore it
+    // over the equally delayed desktop and media. Isolated tracks stay dry.
+    if let Some(settings) = dsp.voice_chain.as_ref() {
+        let mic = voice_mic.as_deref().unwrap_or_default();
+        voice_front(&mut dsp_state.voice_chain, settings, out_sample_rate, out_channels, &mut samples, mic, master)?;
+        if need_separate_stream {
+            let routed = if app.is_some() {
+                matches!(dsp.stream_audio_track, 1 | 2)
+            } else if dsp.stream_audio_track > 1 {
+                dsp.stream_audio_track == 2
+            } else {
+                !(dsp.vod_track_enabled && dsp.vod_track_index == 2)
+            };
+            voice_front(&mut dsp_state.voice_stream_chain, settings, out_sample_rate, out_channels,
+                &mut stream_samples, if routed { mic } else { &[] }, master)?;
+            voice_rear(&mut dsp_state.voice_stream_chain, &mut stream_samples)?;
+        }
+        if need_dedicated_vod_archive || vod.is_some() {
+            let archive = if let Some(bus) = vod.as_mut() {
+                bus.resize(samples.len(), 0.0);
+                for v in bus.iter_mut() { *v *= master; }
+                bus
+            } else { &mut vod_archive_samples };
+            voice_front(&mut dsp_state.voice_vod_chain, settings, out_sample_rate, out_channels, archive,
+                if dsp.vod_track_index != 2 { mic } else { &[] }, master)?;
+            voice_rear(&mut dsp_state.voice_vod_chain, archive)?;
+        }
+    }
+    apply_live_audio_restoration(&mut samples, out_channels, out_sample_rate, &dsp.restoration_preset);
+    program_dynamics(&mut samples, out_channels, out_sample_rate, dsp, dsp_state, &track_chunks);
+    voice_rear(&mut dsp_state.voice_chain, &mut samples)?;
 
+    // Stage 6: Lookahead peak limiter (channel-linked across 1..=8 channels).
+    let ceiling = if dsp.limiter_enabled {
+        limit_samples_with_lookahead_channels(
+            &mut samples,
+            out_channels,
+            &mut dsp_state.program_limiter,
+            dsp,
+        );
+        if need_separate_stream {
+            limit_samples_with_lookahead_channels(
+                &mut stream_samples,
+                out_channels,
+                &mut dsp_state.stream_limiter,
+                dsp,
+            );
+        }
+        if let Some(bus) = vod.as_mut().filter(|_| dsp.voice_chain.is_some()) {
+            limit_samples_with_lookahead_channels(bus, out_channels, &mut dsp_state.vod_limiter, dsp);
+        }
+        if need_dedicated_vod_archive {
+            limit_samples_with_lookahead_channels(
+                &mut vod_archive_samples,
+                out_channels,
+                &mut dsp_state.vod_limiter,
+                dsp,
+            );
+        }
+        limiter_ceiling(dsp.ceiling_db)
+    } else {
+        f64::from(i16::MAX)
+    };
+    let out_samples: Vec<i16> = samples
+        .into_iter()
+        .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
+        .collect();
+    let stream_out = need_separate_stream.then(|| AudioChunk {
+        sample_rate: out_sample_rate,
+        channels: out_channels as u16,
+        samples: stream_samples
+            .into_iter()
+            .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
+            .collect(),
+    });
+    let vod_archive_out = if !dsp.vod_track_enabled {
+        None
+    } else if need_dedicated_vod_archive {
+        Some(AudioChunk {
+            sample_rate: out_sample_rate,
+            channels: out_channels as u16,
+            samples: vod_archive_samples
+                .into_iter()
+                .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
+                .collect(),
+        })
+    } else {
+        stream_out.clone()
+    };
+    measured.insert(1, measure_pcm_meter(&out_samples, 1.0, &dsp.meter_type));
+    let program_chunk = AudioChunk {
+        sample_rate: out_sample_rate,
+        channels: out_channels as u16,
+        samples: out_samples,
+    };
+
+    // Assemble isolated output buses (Tracks 1..=N; uncapped).
+    let mut recorded_tracks = std::collections::BTreeMap::new();
+    let track_enabled = |id: u64| -> bool {
+        dsp.enabled_tracks
+            .as_ref()
+            .map_or(true, |set| set.contains(&id))
+    };
+    if track_enabled(1) {
+        recorded_tracks.insert(1, program_chunk.clone());
+    }
+    for (tid, ch_chunk) in track_chunks {
+        if tid >= 2 && track_enabled(tid) {
+            recorded_tracks.insert(tid, ch_chunk);
+        }
+    }
+    // Only populate the archive track when `stream.vod_track_enabled` is true,
+    // and always bind it to the true archive/VOD mix (never to an unrelated
+    // `stream.audio_track` override or a flip-flopping source fallback).
+    if dsp.vod_track_enabled {
+        if let Some(vod) = vod_archive_out {
+            if dsp.vod_track_index >= 2 {
+                recorded_tracks.insert(dsp.vod_track_index, vod);
+            }
+        }
+    }
+
+    Ok(MixedSceneAudio {
+        program: Some(program_chunk),
+        stream_override: stream_out,
+        vod: vod.map(|bus| bus.into_iter().map(|v| {
+            let level = if dsp.voice_chain.is_some() { v } else { v * master };
+            (level.clamp(-ceiling, ceiling) / 32768.0) as f32
+        }).collect()),
+        isolated_mic,
+        isolated_desktop,
+        isolated_sources,
+        recorded_tracks,
+        measured,
+    })
+}
+
+/// Isolated application stems are dry f32 PCM. Give them the program delay
+/// without changing their precision. A routed archive already has that delay.
+fn aligned_application_stems(
+    lines: &mut Vec<std::collections::VecDeque<f32>>,
+    dry: &[&[f32]],
+    archive: Option<&[f32]>,
+    delay: usize,
+    input: usize,
+    output: usize,
+) -> R<Vec<Vec<f32>>> {
+    while lines.len() < dry.len() {
+        let mut line = std::collections::VecDeque::new();
+        line.try_reserve_exact(delay).map_err(|e| e.to_string())?;
+        line.resize(delay, 0.0);
+        lines.push(line);
+    }
+    let align = |mut block: Vec<f32>| {
+        if output < input {
+            block.drain(..input - output);
+        } else if output > input {
+            block.resize(output, 0.0);
+            block.rotate_right(output - input);
+        }
+        block
+    };
+    let mut result = Vec::new();
+    for (index, line) in lines.iter_mut().enumerate() {
+        let src = dry.get(index).copied().unwrap_or_default();
+        line.extend(src.iter().copied().take(input));
+        line.resize(delay + input, 0.0);
+        result.push(align(line.drain(..input).collect()));
+    }
+    if let Some(wet) = archive {
+        let mut block = wet.to_vec();
+        block.resize(input, 0.0);
+        result.push(align(block));
+    }
+    Ok(result)
+}
+
+fn voice_front(
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    settings: &disc_library::live_voice_chain::VoiceChainSettings,
+    sample_rate: u32,
+    channels: usize,
+    bus: &mut [f64],
+    mic: &[f64],
+    master: f64,
+) -> R<()> {
+    if slot.is_none() {
+        *slot = Some(disc_library::live_voice_chain::VoiceChain::new(sample_rate.max(1), channels, settings)?);
+    }
+    let chain = slot.as_mut().ok_or("Missing voice processor")?;
+    if chain.settings() != settings { chain.apply(settings)?; }
+    let mut voice = vec![0.0; bus.len()];
+    for ((mix, sample), &input) in bus.iter_mut().zip(&mut voice).zip(mic) {
+        *mix -= input * master;
+        *sample = input * master / 32768.0;
+    }
+    chain.process_source(0, &mut voice)?;
+    chain.process_bypass(0, bus)?;
+    for (mix, sample) in bus.iter_mut().zip(voice) {
+        *mix += sample * 32768.0;
+    }
+    Ok(())
+}
+
+fn voice_rear(
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    bus: &mut [f64],
+) -> R<()> {
+    if let Some(chain) = slot {
+        for value in bus.iter_mut() { *value /= 32768.0; }
+        chain.process_programme(bus)?;
+        for value in bus.iter_mut() { *value *= 32768.0; }
+    }
+    Ok(())
+}
+
+fn program_dynamics(
+    samples: &mut [f64],
+    out_channels: usize,
+    out_sample_rate: u32,
+    dsp: &AudioMixDspConfig,
+    dsp_state: &mut AudioMixDspState,
+    track_chunks: &std::collections::BTreeMap<u64, AudioChunk>,
+) {
     // Stage 1: Real-time adaptive noise suppression (`audio.noise_suppression_*`).
-    apply_live_noise_suppression(&mut samples, out_channels, dsp, dsp_state);
+    apply_live_noise_suppression(samples, out_channels, dsp, dsp_state);
 
     // Stage 2: Noise gate with separately tunable attack, hold, and release.
     if dsp.noise_gate_enabled && !samples.is_empty() {
         let peak_norm = samples
             .iter()
             .fold(0.0f64, |m, &s| m.max(s.abs() / 32768.0));
-        let hold_frames = (dsp.noise_gate_hold_ms.max(0.0) * 48.0).round() as usize;
+        let hold_frames =
+            (dsp.noise_gate_hold_ms.max(0.0) * (f64::from(out_sample_rate) / 1_000.0)).round()
+                as usize;
         let block_frames = samples.len() / out_channels;
         if dsp_state.gate_open {
             if peak_norm >= dsp.noise_gate_close_lin {
@@ -4319,12 +4996,12 @@ fn mix_scene_audio(
     }
 
     // Stage 4: True multi-band parametric channel equalizer (64-bit RBJ biquad cascade)
-    // across all 1..=8 output channels with per-band type, frequency, gain dB, and Q.
+    // across all active output channels with per-band type, frequency, gain dB, and Q.
     if dsp.eq_enabled {
         apply_parametric_eq(
-            &mut samples,
+            samples,
             out_channels,
-            48_000.0,
+            f64::from(out_sample_rate),
             &dsp.eq_bands,
             &mut dsp_state.eq_state,
         );
@@ -4372,113 +5049,19 @@ fn mix_scene_audio(
             }
         }
     }
+}
 
-    // Stage 6: Lookahead peak limiter (channel-linked across 1..=8 channels).
-    let ceiling = if dsp.limiter_enabled {
-        limit_samples_with_lookahead_channels(
-            &mut samples,
-            out_channels,
-            &mut dsp_state.program_limiter,
-            dsp,
-        );
-        if need_separate_stream {
-            limit_samples_with_lookahead_channels(
-                &mut stream_samples,
-                out_channels,
-                &mut dsp_state.stream_limiter,
-                dsp,
-            );
-        }
-        if need_dedicated_vod_archive {
-            limit_samples_with_lookahead_channels(
-                &mut vod_archive_samples,
-                out_channels,
-                &mut dsp_state.vod_limiter,
-                dsp,
-            );
-        }
-        limiter_ceiling(dsp.ceiling_db)
-    } else {
-        f64::from(i16::MAX)
-    };
-    let out_samples: Vec<i16> = samples
-        .into_iter()
-        .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
-        .collect();
-    let stream_out = need_separate_stream.then(|| AudioChunk {
-        sample_rate: 48_000,
-        channels: out_channels as u16,
-        samples: stream_samples
-            .into_iter()
-            .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
-            .collect(),
-    });
-    let vod_archive_out = if !dsp.vod_track_enabled {
-        None
-    } else if need_dedicated_vod_archive {
-        Some(AudioChunk {
-            sample_rate: 48_000,
-            channels: out_channels as u16,
-            samples: vod_archive_samples
-                .into_iter()
-                .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
-                .collect(),
-        })
-    } else {
-        stream_out.clone()
-    };
-    measured.insert(1, measure_pcm_meter(&out_samples, 1.0, &dsp.meter_type));
-    let program_chunk = AudioChunk {
-        sample_rate: 48_000,
-        channels: out_channels as u16,
-        samples: out_samples,
-    };
-
-    // Assemble isolated output buses (Tracks 1..=N; uncapped).
-    let mut recorded_tracks = std::collections::BTreeMap::new();
-    let track_enabled = |id: u64| -> bool {
-        dsp.enabled_tracks
-            .as_ref()
-            .map_or(true, |set| set.contains(&id))
-    };
-    if track_enabled(1) {
-        recorded_tracks.insert(1, program_chunk.clone());
-    }
-    for (tid, ch_chunk) in track_chunks {
-        if tid >= 2 && track_enabled(tid) {
-            recorded_tracks.insert(tid, ch_chunk);
-        }
-    }
-    // Only populate the archive track when `stream.vod_track_enabled` is true,
-    // and always bind it to the true archive/VOD mix (never to an unrelated
-    // `stream.audio_track` override or a flip-flopping source fallback).
-    if dsp.vod_track_enabled {
-        if let Some(vod) = vod_archive_out {
-            if dsp.vod_track_index >= 2 {
-                recorded_tracks.insert(dsp.vod_track_index, vod);
-            }
-        }
-    }
-
-    Ok(MixedSceneAudio {
-        program: Some(program_chunk),
-        stream_override: stream_out,
-        vod: vod.map(|bus| bus.into_iter().map(|v| {
-            ((v * master).clamp(-ceiling, ceiling) / 32768.0) as f32
-        }).collect()),
-        isolated_mic,
-        isolated_desktop,
-        isolated_sources,
-        recorded_tracks,
-        measured,
-    })
+/// The one-pole smoothing coefficient for one frame at `sample_rate` Hz for a
+/// time constant given in milliseconds.
+fn one_pole_coefficient_at(time_ms: f64, sample_rate: u32) -> f64 {
+    let frames_per_ms = f64::from(sample_rate.max(1)) / 1_000.0;
+    1.0 - (-1.0 / (time_ms.max(0.01) * frames_per_ms)).exp()
 }
 
 /// The one-pole smoothing coefficient for one frame at 48 kHz for a time
-/// constant given in milliseconds. The live audio chain runs at 48 kHz, so 48
-/// frames make up one millisecond.
+/// constant given in milliseconds.
 fn one_pole_coefficient(time_ms: f64) -> f64 {
-    1.0 - (-1.0 / (time_ms.max(0.01) * 48.0)).exp()
+    one_pole_coefficient_at(time_ms, 48_000)
 }
 
 /// The linear output ceiling for a ceiling given in decibels below full scale.
@@ -4498,7 +5081,7 @@ fn limit_samples_with_lookahead(
     limit_samples_with_lookahead_channels(samples, 2, dsp_state, dsp);
 }
 
-/// Apply the product's lookahead peak limiter to one 1..=8 channel mixed block.
+/// Apply the product's lookahead peak limiter to an uncapped multichannel mixed block.
 /// The configured lookahead (`audio.lookahead_ms`) delays the signal so the gain
 /// envelope sees the peaks coming; `audio.attack_ms` and `audio.release_ms`
 /// shape how fast the gain moves; `audio.ceiling_db` is the maximum peak above
@@ -4510,11 +5093,13 @@ fn limit_samples_with_lookahead_channels(
     dsp_state: &mut LimiterState,
     dsp: &AudioMixDspConfig,
 ) {
-    let ch = channels.clamp(1, 8);
+    let ch = channels.max(1);
     let ceiling_lin = limiter_ceiling(dsp.ceiling_db);
-    let lookahead_frames = (dsp.lookahead_ms.max(0.0) * 48.0).round() as usize;
-    let attack = one_pole_coefficient(dsp.attack_ms);
-    let release = one_pole_coefficient(dsp.release_ms);
+    let lookahead_frames =
+        (dsp.lookahead_ms.max(0.0) * (f64::from(dsp.sample_rate.max(1)) / 1_000.0)).round()
+            as usize;
+    let attack = one_pole_coefficient_at(dsp.attack_ms, dsp.sample_rate);
+    let release = one_pole_coefficient_at(dsp.release_ms, dsp.sample_rate);
     let move_gain = |state: &mut LimiterState, peak: f64| -> f64 {
         let target_db = if peak > ceiling_lin {
             20.0 * (ceiling_lin / peak).log10()
@@ -4553,8 +5138,8 @@ fn limit_samples_with_lookahead_channels(
         dsp_state.limiter_delay.push_back((0.0, seq));
         push_peak_candidate(dsp_state, 0.0, seq);
     }
+    let mut popped = vec![0.0f64; ch];
     for frame in samples.chunks_exact_mut(ch) {
-        let mut popped = [0.0f64; 8];
         let mut seq_left = 0u64;
         for c in 0..ch {
             let seq = dsp_state.limiter_seq;
@@ -4591,7 +5176,7 @@ fn drain_limiter_tail(
     if !dsp.limiter_enabled || dsp_state.limiter_delay.is_empty() {
         return None;
     }
-    let ch = channels.clamp(1, 8);
+    let ch = channels.max(1);
     let queued_samples = (dsp_state.limiter_delay.len() / ch) * ch;
     if queued_samples == 0 {
         dsp_state.limiter_delay.clear();
@@ -4608,27 +5193,78 @@ fn drain_limiter_tail(
         .map(|value| value.round().clamp(-ceiling, ceiling) as i16)
         .collect();
     Some(AudioChunk {
-        sample_rate: 48_000,
+        sample_rate: dsp.sample_rate.max(1),
         channels: ch as u16,
         samples: out_samples,
     })
 }
 
-/// Drain both the program and separate stream/VOD lookahead limiters at stop
-/// and align them through their respective timeline aligners.
+/// Advance delayed microphone and bypass audio together before draining the
+/// desk limiter. Taking each processor ensures stop can only emit its tail once.
+fn voice_tail(
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    sample_rate: u32,
+    ch: usize,
+) -> R<Vec<f64>> {
+    let Some(chain) = slot.as_ref() else { return Ok(Vec::new()) };
+    let settings = chain.settings().clone();
+    let mut tail = Vec::new();
+    let count = chain.latency().checked_mul(ch).ok_or("Voice delay overflow")?;
+    tail.try_reserve_exact(count).map_err(|e| e.to_string())?;
+    tail.resize(count, 0.0);
+    voice_front(slot, &settings, sample_rate, ch, &mut tail, &[], 1.0)?;
+    Ok(tail)
+}
+
+fn finish_audio_bus(
+    mut tail: Vec<f64>,
+    slot: &mut Option<disc_library::live_voice_chain::VoiceChain>,
+    limiter: &mut LimiterState,
+    dsp: &AudioMixDspConfig,
+    ch: usize,
+) -> R<Option<AudioChunk>> {
+    voice_rear(slot, &mut tail)?;
+    *slot = None;
+    if tail.is_empty() {
+        return Ok(drain_limiter_tail(limiter, dsp, ch));
+    }
+    let ceiling = if dsp.limiter_enabled {
+        limit_samples_with_lookahead_channels(&mut tail, ch, limiter, dsp);
+        limiter_ceiling(dsp.ceiling_db)
+    } else { f64::from(i16::MAX) };
+    let mut samples: Vec<i16> = tail.into_iter()
+        .map(|v| v.round().clamp(-ceiling, ceiling) as i16).collect();
+    if let Some(desk) = drain_limiter_tail(limiter, dsp, ch) {
+        samples.extend(desk.samples);
+    }
+    Ok(Some(AudioChunk { sample_rate: dsp.sample_rate.max(1), channels: ch as u16, samples }))
+}
+
+fn drain_archive_tail(state: &mut AudioMixDspState, dsp: &AudioMixDspConfig, ch: usize) -> R<Option<AudioChunk>> {
+    let tail = voice_tail(&mut state.voice_vod_chain, dsp.sample_rate.max(1), ch)?;
+    finish_audio_bus(tail, &mut state.voice_vod_chain, &mut state.vod_limiter, dsp, ch)
+}
+
 fn drain_audio_dsp_tail(
-    dsp_state: &mut AudioMixDspState,
+    state: &mut AudioMixDspState,
     dsp: &AudioMixDspConfig,
     program_aligner: &mut LiveAudioTimelineAligner,
     stream_aligner: &mut LiveAudioTimelineAligner,
-) -> Option<(u64, AudioChunk, Option<AudioChunk>)> {
-    let ch = dsp.channel_count.clamp(1, 8);
-    let prog_tail = drain_limiter_tail(&mut dsp_state.program_limiter, dsp, ch)
+) -> R<Option<(u64, AudioChunk, Option<AudioChunk>)>> {
+    let ch = dsp.channel_count.max(1);
+    let rate = dsp.sample_rate.max(1);
+    let mut program = voice_tail(&mut state.voice_chain, rate, ch)?;
+    if !program.is_empty() {
+        apply_live_audio_restoration(&mut program, ch, rate, &dsp.restoration_preset);
+        program_dynamics(&mut program, ch, rate, dsp, state, &Default::default());
+    }
+    let prog_tail = finish_audio_bus(program, &mut state.voice_chain, &mut state.program_limiter, dsp, ch)?
         .and_then(|chunk| program_aligner.align_chunk(chunk));
-    let stream_tail = drain_limiter_tail(&mut dsp_state.stream_limiter, dsp, ch)
+    let stream = voice_tail(&mut state.voice_stream_chain, rate, ch)?;
+    let stream_tail = finish_audio_bus(stream, &mut state.voice_stream_chain, &mut state.stream_limiter, dsp, ch)?
         .and_then(|chunk| stream_aligner.align_chunk(chunk))
         .map(|(_, chunk)| chunk);
-    prog_tail.map(|(pts_ms, chunk)| (pts_ms, chunk, stream_tail))
+    Ok(prog_tail.map(|(pts_ms, chunk)| (pts_ms, chunk, stream_tail)))
 }
 
 /// Record one frame's peak in the limiter's sliding window maximum. A
@@ -4735,6 +5371,7 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
             }
         }
     }
+    let runtime_reg = crate::engine_cli::runtime_settings().ok();
     for (kind, id) in target_layers {
         match kind {
             SourceKind::Color => {
@@ -4766,12 +5403,54 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     .register_browser(&id, &id, w, h, stop_preview);
             }
             SourceKind::GameCapture => {
-                session.registry_mut().register_game_capture(&id, &id);
+                let _ = session.registry_mut().register_game_capture_with_settings(
+                    &id,
+                    &id,
+                    clock.clone(),
+                    runtime_reg.as_ref(),
+                );
             }
             _ => {}
         }
     }
     session.render_scene_frame(scene_index, 0).ok()
+}
+
+/// Give every registered source the delay it carries.
+///
+/// The delays come from the control the operation writes to, so a delay set
+/// while the capture runs reaches the compositor on the next frame. The work
+/// is skipped when neither the delays nor the set of sources has changed
+/// since the last frame.
+fn apply_render_delay(
+    registry: &mut SourceRegistry,
+    control: &Arc<Mutex<RenderDelayControl>>,
+    applied: &mut Option<(u64, usize)>,
+) {
+    let (generation, count) = {
+        let Ok(held) = control.lock() else {
+            return;
+        };
+        (held.generation(), registry.len())
+    };
+    if !applied.is_some_and(|(seen, seen_count)| seen == generation && seen_count == count) {
+        let (default, sources) = {
+            let Ok(held) = control.lock() else {
+                return;
+            };
+            (*held.default_spec(), held.specs().clone())
+        };
+        for id in registry.ids() {
+            let spec = sources.get(&id).copied().unwrap_or(default);
+            registry.set_render_delay(&id, &spec);
+        }
+        *applied = Some((generation, count));
+    }
+    // The state of the delays is what the surfaces report.
+    let reports = registry.render_delay_reports();
+    if let Ok(mut held) = control.lock() {
+        held.set_reports(reports);
+    }
 }
 
 fn register_scene_sources(
@@ -4780,7 +5459,9 @@ fn register_scene_sources(
     clock: &Clock,
     pre_resolved: Option<CaptureRect>,
     stop: &Arc<AtomicBool>,
-) -> R<()> {
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+) -> R<Vec<String>> {
+    let mut game_capture_notes = Vec::new();
     let active_idx = session.scenes().active;
     let all_visible: Vec<_> = session
         .scenes()
@@ -4846,10 +5527,28 @@ fn register_scene_sources(
             }
             SourceKind::MediaFile => {
                 if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register(
-                        &id,
-                        Box::new(MediaFileSource::open(Path::new(&id), clock.clone())?),
-                    );
+                    // `source_switch` without an explicit `id` creates an unbound
+                    // placeholder slot whose id equals `SourceKind::MediaFile.name()`
+                    // (`"media"`). Only open a file when an actual path is bound
+                    // (or a file literally exists at that path); bound paths on
+                    // the active scene still fail honestly if unreadable.
+                    let is_unbound_placeholder =
+                        id == SourceKind::MediaFile.name() && !Path::new(&id).is_file();
+                    if !is_unbound_placeholder {
+                        match MediaFileSource::open(Path::new(&id), clock.clone()) {
+                            Ok(src) => {
+                                session.registry_mut().register(&id, Box::new(src));
+                            }
+                            Err(err) if is_active => return Err(err),
+                            Err(_) => {
+                                // Only an inactive scene references a missing or
+                                // unreadable media file; do not fail the active
+                                // scene. Switching to that scene re-runs
+                                // `register_scene_sources` with `is_active = true`
+                                // and reports the error honestly.
+                            }
+                        }
+                    }
                 }
             }
             SourceKind::Image => {
@@ -4869,9 +5568,18 @@ fn register_scene_sources(
                         .register_browser(&id, &id, width, height, stop.clone())?;
                 }
             }
-            SourceKind::GameCapture => {
-                if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register_game_capture(&id, &id);
+            SourceKind::GameCapture if !session.registry_mut().contains(&id) => {
+                // The layer's identity names the window to follow, layered over
+                // the saved game-capture settings. A desktop that reports no
+                // window falls back only when `fallback` is enabled, and the
+                // studio summary carries the reason instead of hiding it.
+                if let Some(note) = session.registry_mut().register_game_capture_with_settings(
+                    &id,
+                    &id,
+                    clock.clone(),
+                    registry,
+                )? {
+                    game_capture_notes.push(format!("game capture '{id}': {note}"));
                 }
             }
             SourceKind::Srt if is_active => {
@@ -4939,11 +5647,36 @@ fn register_scene_sources(
                     }
                 }
             }
+            SourceKind::AudioOutput | SourceKind::ApplicationAudio if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let sel = disc_library::desktop_audio_loopback::selected_studio_source();
+                let mode_override = sel
+                    .resource_mode
+                    .as_deref()
+                    .and_then(disc_library::memory_budget::ResourceMode::parse);
+                let target_kind = if kind == SourceKind::ApplicationAudio {
+                    disc_library::desktop_audio_loopback::SourceTargetKind::Application
+                } else {
+                    disc_library::desktop_audio_loopback::SourceTargetKind::Monitor
+                };
+                let source = DesktopAudioFrameSource::open_for_kind_with_budget_and_format(
+                    target_kind,
+                    &id,
+                    sel.queue_limit_ms,
+                    mode_override,
+                    sel.sync_offset_ms,
+                    sel.sample_rate,
+                    sel.channels,
+                )?;
+                session.registry_mut().register(&id, Box::new(source));
+            }
             _ => {}
         }
     }
 
-    Ok(())
+    Ok(game_capture_notes)
 }
 
 struct MediaFileSource { clip: crate::footage::Clip, clock: Clock, audio_at: u64 }
@@ -5044,6 +5777,9 @@ impl PacketSink for ProgramOutputs {
             Some(err) => Err(err),
             None => Ok(()),
         }
+    }
+    fn wants_keyframe(&self) -> bool {
+        self.0.iter().any(|sink| sink.wants_keyframe())
     }
 }
 
@@ -6058,7 +6794,8 @@ impl PacketSink for EncodedStreamSink {
                 if packet.bytes.len() != self.width * self.height * 4 {
                     return Err("Stream picture size differs from canvas".into());
                 }
-                let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame);
+                let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame)
+                    || self.inner.wants_keyframe();
                 if let Some(ref fb_arc) = self.whip_feedback {
                     if let Ok(mut fb) = fb_arc.lock() {
                         if fb.take_keyframe_request() {
@@ -6503,6 +7240,10 @@ impl PacketSink for ResilientSink {
     fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
         self.inner.telemetry_counters()
     }
+
+    fn wants_keyframe(&self) -> bool {
+        self.inner.wants_keyframe()
+    }
 }
 
 impl ResilientSink {
@@ -6558,16 +7299,334 @@ impl PacketSink for AdGateSink {
     }
 }
 
-/// The sound the studio records: the system desktop loopback (Track 1) AND live
-/// microphone input (Track 2) where the platform offers them (Windows WASAPI or
-/// Linux PipeWire / PulseAudio / ALSA).
+/// Live desktop/application audio loopback adapter that implements `FrameSource`
+/// so any OS monitor device, per-application audio stream, or deterministic
+/// `CaptureSource` fixture can feed directly into the live Studio mixer,
+/// multi-track isolator, meters, and recorder.
+pub struct DesktopAudioFrameSource {
+    source: Box<dyn disc_library::desktop_audio_loopback::CaptureSource>,
+    resampler: disc_library::desktop_audio_loopback::StreamingResampler,
+    target_sample_rate: u32,
+    target_channels: u16,
+    pending_delay_frames: u64,
+    skip_frames_remaining: u64,
+}
+
+impl DesktopAudioFrameSource {
+    /// Open a live desktop monitor or application audio source by selector,
+    /// computing the queue limit from the **actual opened source's** native
+    /// sample rate and channel count.
+    pub fn open_with_budget(
+        selector: &str,
+        queue_limit_ms: Option<u64>,
+        mode_override: Option<disc_library::memory_budget::ResourceMode>,
+        sync_offset_ms: f64,
+    ) -> R<Self> {
+        Self::open_for_kind_with_budget_and_format(
+            disc_library::desktop_audio_loopback::SourceTargetKind::Any,
+            selector,
+            queue_limit_ms,
+            mode_override,
+            sync_offset_ms,
+            0,
+            0,
+        )
+    }
+
+    /// Open a live desktop monitor or application audio source by selector,
+    /// applying an explicit target `sample_rate` (`0` = 48 kHz Studio default)
+    /// and uncapped target `channels` (`0` = native device channel count).
+    pub fn open_with_budget_and_format(
+        selector: &str,
+        queue_limit_ms: Option<u64>,
+        mode_override: Option<disc_library::memory_budget::ResourceMode>,
+        sync_offset_ms: f64,
+        target_sample_rate: u32,
+        target_channels: u16,
+    ) -> R<Self> {
+        Self::open_for_kind_with_budget_and_format(
+            disc_library::desktop_audio_loopback::SourceTargetKind::Any,
+            selector,
+            queue_limit_ms,
+            mode_override,
+            sync_offset_ms,
+            target_sample_rate,
+            target_channels,
+        )
+    }
+
+    /// Open a live desktop monitor or application audio source with an explicit
+    /// `SourceTargetKind`, computing the queue limit from the opened source's
+    /// actual native sample rate and channel count.
+    pub fn open_for_kind_with_budget(
+        target_kind: disc_library::desktop_audio_loopback::SourceTargetKind,
+        selector: &str,
+        queue_limit_ms: Option<u64>,
+        mode_override: Option<disc_library::memory_budget::ResourceMode>,
+        sync_offset_ms: f64,
+    ) -> R<Self> {
+        Self::open_for_kind_with_budget_and_format(
+            target_kind,
+            selector,
+            queue_limit_ms,
+            mode_override,
+            sync_offset_ms,
+            0,
+            0,
+        )
+    }
+
+    /// Open a live desktop monitor or application audio source with an explicit
+    /// `SourceTargetKind`, target `sample_rate` (`0` = 48 kHz), and uncapped
+    /// target `channels` (`0` = preserve native channels without any 8ch cap).
+    pub fn open_for_kind_with_budget_and_format(
+        target_kind: disc_library::desktop_audio_loopback::SourceTargetKind,
+        selector: &str,
+        queue_limit_ms: Option<u64>,
+        mode_override: Option<disc_library::memory_budget::ResourceMode>,
+        sync_offset_ms: f64,
+        target_sample_rate: u32,
+        target_channels: u16,
+    ) -> R<Self> {
+        let trimmed = selector.trim();
+        let (effective_kind, stripped) = if let Some(rest) = trimmed
+            .strip_prefix("app_audio:")
+            .or_else(|| trimmed.strip_prefix("application_audio:"))
+        {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Application,
+                rest.trim(),
+            )
+        } else if let Some(rest) = trimmed.strip_prefix("audio_output:") {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Monitor,
+                rest.trim(),
+            )
+        } else if trimmed.eq_ignore_ascii_case("app_audio")
+            || trimmed.eq_ignore_ascii_case("application_audio")
+        {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Application,
+                "",
+            )
+        } else if trimmed.eq_ignore_ascii_case("audio_output") {
+            (
+                disc_library::desktop_audio_loopback::SourceTargetKind::Monitor,
+                "",
+            )
+        } else {
+            (target_kind, trimmed)
+        };
+
+        let source = if effective_kind
+            == disc_library::desktop_audio_loopback::SourceTargetKind::Application
+        {
+            if stripped.is_empty() || stripped.eq_ignore_ascii_case("default") {
+                return Err(
+                    "application audio source requires a process id (pid:<pid>) or application name"
+                        .into(),
+                );
+            }
+            disc_library::desktop_audio_loopback::open_source_with_budget_and_format(
+                Some(stripped),
+                Some(stripped),
+                effective_kind,
+                queue_limit_ms,
+                mode_override,
+                target_channels,
+                target_sample_rate,
+            )?
+        } else if stripped.is_empty() || stripped.eq_ignore_ascii_case("default") {
+            disc_library::desktop_audio_loopback::open_source_with_budget_and_format(
+                None,
+                None,
+                effective_kind,
+                queue_limit_ms,
+                mode_override,
+                target_channels,
+                target_sample_rate,
+            )?
+        } else {
+            disc_library::desktop_audio_loopback::open_source_with_budget_and_format(
+                Some(stripped),
+                Some(stripped),
+                effective_kind,
+                queue_limit_ms,
+                mode_override,
+                target_channels,
+                target_sample_rate,
+            )?
+        };
+        Ok(Self::from_source_with_format(
+            source,
+            sync_offset_ms,
+            target_sample_rate,
+            target_channels,
+        ))
+    }
+
+    /// Open a live desktop monitor or application audio source by selector with
+    /// an explicit interleaved sample queue limit.
+    pub fn open(
+        selector: &str,
+        sample_limit: Option<usize>,
+        sync_offset_ms: f64,
+    ) -> R<Self> {
+        let frame_src = Self::open_with_budget(selector, Some(0), None, sync_offset_ms)?;
+        frame_src.source.set_queue_limit_samples(sample_limit);
+        Ok(frame_src)
+    }
+
+    /// Wrap an already-opened desktop/app `CaptureSource` (real OS loopback or
+    /// deterministic fixture) as a Studio `FrameSource` at 48 kHz preserving
+    /// all native channels (no 8-channel cap).
+    pub fn from_source(
+        source: Box<dyn disc_library::desktop_audio_loopback::CaptureSource>,
+        sync_offset_ms: f64,
+    ) -> Self {
+        Self::from_source_with_format(source, sync_offset_ms, 0, 0)
+    }
+
+    /// Wrap an already-opened desktop/app `CaptureSource` as a Studio
+    /// `FrameSource`, applying `target_sample_rate` (`0` = 48 kHz) and uncapped
+    /// `target_channels` (`0` = preserve native channels without any 8ch cap).
+    pub fn from_source_with_format(
+        source: Box<dyn disc_library::desktop_audio_loopback::CaptureSource>,
+        sync_offset_ms: f64,
+        target_sample_rate: u32,
+        target_channels: u16,
+    ) -> Self {
+        let src_rate = source.sample_rate().max(1);
+        let src_channels = usize::from(source.channels().max(1));
+        let out_rate = if target_sample_rate > 0 {
+            target_sample_rate
+        } else {
+            48_000
+        };
+        let out_channels = if target_channels > 0 {
+            target_channels
+        } else {
+            source.channels().max(1)
+        };
+        let offset_frames = ((sync_offset_ms / 1_000.0) * f64::from(out_rate)).round() as i64;
+        Self {
+            source,
+            resampler: disc_library::desktop_audio_loopback::StreamingResampler::new(
+                src_rate,
+                out_rate,
+                src_channels,
+            ),
+            target_sample_rate: out_rate,
+            target_channels: out_channels,
+            pending_delay_frames: offset_frames.max(0) as u64,
+            skip_frames_remaining: offset_frames.min(0).unsigned_abs(),
+        }
+    }
+
+    pub fn describe(&self) -> String {
+        self.source.describe()
+    }
+
+    pub fn channels(&self) -> u16 {
+        self.target_channels.max(1)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.target_sample_rate.max(1)
+    }
+
+    pub fn native_channels(&self) -> u16 {
+        self.source.channels().max(1)
+    }
+
+    pub fn native_sample_rate(&self) -> u32 {
+        self.source.sample_rate().max(1)
+    }
+
+    pub fn queue_limit_samples(&self) -> Option<usize> {
+        self.source.queue_limit_samples()
+    }
+
+    /// Drain available samples resampled to `target_sample_rate` preserving or
+    /// converting to `target_channels` without any eight-channel ceiling.
+    pub fn read_chunk(&mut self) -> R<Option<AudioChunk>> {
+        let raw = self.source.read()?;
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let src_rate = self.source.sample_rate().max(1);
+        let src_ch = usize::from(self.source.channels().max(1));
+        let resampled = if src_rate == self.target_sample_rate {
+            let usable = (raw.len() / src_ch) * src_ch;
+            let mut passthrough = raw;
+            passthrough.truncate(usable);
+            passthrough
+        } else {
+            self.resampler.process(&raw)
+        };
+        let out_ch = usize::from(self.target_channels.max(1));
+        let mapped = if src_ch == out_ch {
+            resampled
+        } else {
+            disc_library::desktop_audio_loopback::convert_channels(&resampled, src_ch, out_ch)
+        };
+        let frames_in = (mapped.len() / out_ch) as u64;
+        if frames_in == 0 {
+            return Ok(None);
+        }
+        let slice: &[f32] = if self.skip_frames_remaining > 0 {
+            if frames_in <= self.skip_frames_remaining {
+                self.skip_frames_remaining -= frames_in;
+                return Ok(None);
+            }
+            let drop_samples = (self.skip_frames_remaining as usize) * out_ch;
+            self.skip_frames_remaining = 0;
+            &mapped[drop_samples..]
+        } else {
+            &mapped[..]
+        };
+        let delay = (self.pending_delay_frames as usize).checked_mul(out_ch)
+            .ok_or("Desktop audio delay exceeds the address space")?;
+        let mut samples = Vec::new();
+        samples.try_reserve_exact(slice.len().checked_add(delay).ok_or("Audio block overflow")?)
+            .map_err(|e| format!("Desktop audio delay: {e}"))?;
+        if self.pending_delay_frames > 0 {
+            samples.resize(delay, 0i16);
+            self.pending_delay_frames = 0;
+        }
+        for &s in slice {
+            samples.push((s.clamp(-1.0, 1.0) * 32_767.0).round() as i16);
+        }
+        if samples.len() < out_ch {
+            return Ok(None);
+        }
+        Ok(Some(AudioChunk {
+            sample_rate: self.target_sample_rate,
+            channels: out_ch as u16,
+            samples,
+        }))
+    }
+}
+
+impl FrameSource for DesktopAudioFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        Ok(None)
+    }
+
+    fn take_audio(&mut self, _pts_ms: u64) -> R<Option<AudioChunk>> {
+        self.read_chunk()
+    }
+}
+
+/// The sound the studio records: one or more selected desktop/app loopback
+/// sources (Track 3 / Program bus) AND live microphone input (Track 2) where
+/// the platform offers them (Windows WASAPI or Linux PipeWire / PulseAudio / ALSA).
 struct AudioSource {
-    #[cfg(windows)]
-    loopback: Option<disc_os_ffi::capture_win::WasapiLoopback>,
+    loopback_sources: Vec<DesktopAudioFrameSource>,
+    #[cfg(target_os = "linux")]
+    linux_fallback_loopback: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
     #[cfg(windows)]
     mic: Option<disc_os_ffi::capture_win::WasapiMicCapture>,
-    #[cfg(target_os = "linux")]
-    loopback: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
     #[cfg(target_os = "linux")]
     mic: Option<disc_os_ffi::audio_linux::LinuxAudioCapture>,
 }
@@ -6584,40 +7643,111 @@ impl AudioSource {
         }
     }
 
-    fn open(
+    #[allow(dead_code)]
+    fn open(enable_mic: bool, requested_channels: usize) -> R<Self> {
+        Self::open_selected(&["Default".to_string()], enable_mic, requested_channels, 0.0)
+    }
+
+    fn open_selected(
+        desktop_selectors: &[String],
+        enable_mic: bool,
+        requested_channels: usize,
+        sync_offset_ms: f64,
+    ) -> R<Self> {
+        Self::open_selected_with_mic(
+            desktop_selectors,
+            enable_mic,
+            !desktop_selectors.is_empty(),
+            None,
+            requested_channels,
+            sync_offset_ms,
+        )
+    }
+
+    fn open_selected_with_mic(
+        desktop_selectors: &[String],
         enable_mic: bool,
         enable_loopback: bool,
         mic_device: Option<&str>,
         requested_channels: usize,
-    ) -> Self {
-        let req_ch = requested_channels.clamp(1, 8) as u8;
+        sync_offset_ms: f64,
+    ) -> R<Self> {
+        #[cfg(target_os = "linux")]
+        let req_ch = requested_channels.clamp(1, 255) as u8;
+        #[cfg(not(target_os = "linux"))]
+        let _ = requested_channels;
+        let sel = disc_library::desktop_audio_loopback::selected_studio_source();
+        let mode_override = sel
+            .resource_mode
+            .as_deref()
+            .and_then(disc_library::memory_budget::ResourceMode::parse);
+        let mut loopback_sources = Vec::new();
+        if enable_loopback {
+            for selector in desktop_selectors {
+                let trimmed = selector.trim();
+                let is_implicit_default =
+                    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default");
+                match DesktopAudioFrameSource::open_with_budget_and_format(
+                    selector,
+                    sel.queue_limit_ms,
+                    mode_override,
+                    sync_offset_ms,
+                    sel.sample_rate,
+                    sel.channels,
+                ) {
+                    Ok(src) => loopback_sources.push(src),
+                    Err(err) => {
+                        if !is_implicit_default {
+                            return Err(format!(
+                                "failed to open selected desktop audio source '{trimmed}': {err}"
+                            ));
+                        }
+                        // On headless systems with no audio hardware attached, an
+                        // implicit Default selector falls back cleanly below (and
+                        // Linux may still open its PulseAudio/ALSA fallback).
+                    }
+                }
+            }
+        }
+        #[cfg(target_os = "linux")]
+        let linux_fallback_loopback = if loopback_sources.is_empty()
+            && desktop_selectors
+                .iter()
+                .any(|s| s.trim().is_empty() || s.trim().eq_ignore_ascii_case("default"))
+        {
+            disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_channels(req_ch)
+        } else {
+            None
+        };
         #[cfg(windows)]
         {
-            let _ = req_ch;
-            Self {
-                loopback: enable_loopback
-                    .then(disc_os_ffi::capture_win::WasapiLoopback::open)
-                    .flatten(),
+            Ok(Self {
+                loopback_sources,
                 mic: match mic_device.map(str::trim) {
                     _ if !enable_mic => None,
-                    Some(id) if !enable_loopback && !id.eq_ignore_ascii_case("default") => {
+                    Some(id)
+                        if !enable_loopback
+                            && !id.is_empty()
+                            && !id.eq_ignore_ascii_case("default") =>
+                    {
                         disc_os_ffi::capture_win::WasapiMicCapture::open_endpoint(id)
                     }
                     _ => disc_os_ffi::capture_win::WasapiMicCapture::open(),
                 },
-            }
+            })
         }
         #[cfg(target_os = "linux")]
         {
-            Self {
-                loopback: enable_loopback
-                    .then(|| {
-                        disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_channels(req_ch)
-                    })
-                    .flatten(),
+            Ok(Self {
+                loopback_sources,
+                linux_fallback_loopback,
                 mic: match mic_device.map(str::trim) {
                     _ if !enable_mic => None,
-                    Some(name) if !enable_loopback && !name.eq_ignore_ascii_case("default") => {
+                    Some(name)
+                        if !enable_loopback
+                            && !name.is_empty()
+                            && !name.eq_ignore_ascii_case("default") =>
+                    {
                         disc_os_ffi::audio_linux::LinuxAudioCapture::open_named_microphone_channels(
                             name, req_ch,
                         )
@@ -6626,58 +7756,138 @@ impl AudioSource {
                         req_ch,
                     ),
                 },
-            }
+            })
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = (enable_mic, enable_loopback, mic_device, req_ch);
-            Self {}
+            let _ = (enable_mic, enable_loopback, mic_device);
+            Ok(Self { loopback_sources })
         }
     }
 
-    /// Describe which live OS audio capture channels opened (e.g. WASAPI or PipeWire/ALSA)
-    /// along with their native captured channel counts (1..=8ch).
+    #[cfg(test)]
+    fn from_loopback_source(
+        source: Box<dyn disc_library::desktop_audio_loopback::CaptureSource>,
+        sync_offset_ms: f64,
+    ) -> Self {
+        Self {
+            loopback_sources: vec![DesktopAudioFrameSource::from_source(source, sync_offset_ms)],
+            #[cfg(target_os = "linux")]
+            linux_fallback_loopback: None,
+            #[cfg(windows)]
+            mic: None,
+            #[cfg(target_os = "linux")]
+            mic: None,
+        }
+    }
+
+    /// Describe which live OS audio capture channels opened (selected desktop/app
+    /// loopback and microphone) along with their native captured channel counts (`1..=8ch`).
     fn backend_note(&self) -> Option<String> {
-        #[cfg(windows)]
-        {
-            match (self.loopback.as_ref(), self.mic.as_ref()) {
-                (Some(l), Some(m)) => Some(format!(
-                    "WASAPI Desktop ({}ch) + Mic ({}ch)",
-                    l.channels(),
-                    m.channels()
-                )),
-                (Some(l), None) => Some(format!("WASAPI Desktop ({}ch)", l.channels())),
-                (None, Some(m)) => Some(format!("WASAPI Mic ({}ch)", m.channels())),
-                (None, None) => None,
+        let mut parts: Vec<String> = Vec::new();
+        if !self.loopback_sources.is_empty() {
+            let desc = self
+                .loopback_sources
+                .iter()
+                .map(|src| src.describe())
+                .collect::<Vec<_>>()
+                .join(" + ");
+            parts.push(desc);
+        } else {
+            #[cfg(target_os = "linux")]
+            if let Some(l) = self.linux_fallback_loopback.as_ref() {
+                parts.push(format!("{} Desktop ({}ch)", l.backend().label(), l.channels()));
             }
+        }
+        #[cfg(windows)]
+        if let Some(m) = self.mic.as_ref() {
+            parts.push(format!("WASAPI Mic ({}ch)", m.channels()));
         }
         #[cfg(target_os = "linux")]
-        {
-            match (self.loopback.as_ref(), self.mic.as_ref()) {
-                (Some(l), Some(m)) => Some(format!(
-                    "{} Desktop ({}ch) + {} Mic ({}ch)",
-                    l.backend().label(),
-                    l.channels(),
-                    m.backend().label(),
-                    m.channels()
-                )),
-                (Some(l), None) => Some(format!("{} Desktop ({}ch)", l.backend().label(), l.channels())),
-                (None, Some(m)) => Some(format!("{} Mic ({}ch)", m.backend().label(), m.channels())),
-                (None, None) => None,
-            }
+        if let Some(m) = self.mic.as_ref() {
+            parts.push(format!("{} Mic ({}ch)", m.backend().label(), m.channels()));
         }
-        #[cfg(not(any(windows, target_os = "linux")))]
-        {
+        if parts.is_empty() {
             None
+        } else {
+            Some(parts.join(" + "))
         }
     }
 
-    /// Whatever desktop loopback and microphone audio were captured since the last read,
-    /// preserving all native device channels (`1..=8`) end-to-end without stereo folding.
-    fn read_inputs(&mut self) -> (Option<AudioChunk>, Option<AudioChunk>) {
-        #[cfg(any(windows, target_os = "linux"))]
-        let decode_chunk = |channels: u16, bytes: Vec<u8>| -> Option<AudioChunk> {
-            let ch = channels.clamp(1, 8);
+    /// Whatever desktop/app loopback and microphone audio were captured since the last read,
+    /// preserving the selected layout and reporting failed capture reads.
+    fn read_inputs(&mut self) -> R<(Option<AudioChunk>, Option<AudioChunk>)> {
+        let mut loop_chunks: Vec<AudioChunk> = Vec::new();
+        for src in &mut self.loopback_sources {
+            if let Some(chunk) = src.read_chunk()? {
+                loop_chunks.push(chunk);
+            }
+        }
+        let loop_chunk = if loop_chunks.len() == 1 {
+            loop_chunks.pop()
+        } else if loop_chunks.len() > 1 {
+            let target_rate = loop_chunks[0].sample_rate.max(1);
+            let target_ch = loop_chunks
+                .iter()
+                .map(|c| usize::from(c.channels).max(1))
+                .max()
+                .unwrap_or(2);
+            let mut sum = Vec::<f64>::new();
+            for chunk in &loop_chunks {
+                let mapped = if chunk.sample_rate == target_rate
+                    && usize::from(chunk.channels) == target_ch
+                {
+                    chunk.clone()
+                } else {
+                    conform_pcm_chunk_format(chunk, target_rate, target_ch, 1.0)
+                };
+                if sum.len() < mapped.samples.len() {
+                    sum.resize(mapped.samples.len(), 0.0);
+                }
+                for (dst, &s) in sum.iter_mut().zip(mapped.samples.iter()) {
+                    *dst += f64::from(s);
+                }
+            }
+            let samples: Vec<i16> = sum
+                .into_iter()
+                .map(|v| v.round().clamp(-32768.0, 32767.0) as i16)
+                .collect();
+            Some(AudioChunk {
+                sample_rate: target_rate,
+                channels: target_ch as u16,
+                samples,
+            })
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                self.linux_fallback_loopback.as_ref().and_then(|l| {
+                    let (ch, bytes) = l.read_multichannel_48k_pcm();
+                    let ch = ch.max(1);
+                    if bytes.is_empty() {
+                        return None;
+                    }
+                    let samples: Vec<i16> = bytes
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    (samples.len() >= usize::from(ch)).then_some(AudioChunk {
+                        sample_rate: 48_000,
+                        channels: ch,
+                        samples,
+                    })
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None
+            }
+        };
+
+        #[cfg(windows)]
+        let mic_chunk = self.mic.as_ref().and_then(|m| {
+            let (ch, bytes) =
+                m.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
+            let ch = ch.max(1);
             if bytes.is_empty() {
                 return None;
             }
@@ -6685,45 +7895,33 @@ impl AudioSource {
                 .chunks_exact(2)
                 .map(|c| i16::from_le_bytes([c[0], c[1]]))
                 .collect();
-            if samples.len() < usize::from(ch) {
-                return None;
-            }
-            Some(AudioChunk {
+            (samples.len() >= usize::from(ch)).then_some(AudioChunk {
                 sample_rate: 48_000,
                 channels: ch,
                 samples,
             })
-        };
-        #[cfg(windows)]
-        {
-            let loop_chunk = self.loopback.as_ref().and_then(|l| {
-                let (ch, bytes) =
-                    l.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
-                decode_chunk(ch, bytes)
-            });
-            let mic_chunk = self.mic.as_ref().and_then(|m| {
-                let (ch, bytes) =
-                    m.read_multichannel_48k_pcm(crate::capture::resample_multichannel_i16);
-                decode_chunk(ch, bytes)
-            });
-            (loop_chunk, mic_chunk)
-        }
+        });
         #[cfg(target_os = "linux")]
-        {
-            let loop_chunk = self.loopback.as_ref().and_then(|l| {
-                let (ch, bytes) = l.read_multichannel_48k_pcm();
-                decode_chunk(ch, bytes)
-            });
-            let mic_chunk = self.mic.as_ref().and_then(|m| {
-                let (ch, bytes) = m.read_multichannel_48k_pcm();
-                decode_chunk(ch, bytes)
-            });
-            (loop_chunk, mic_chunk)
-        }
+        let mic_chunk = self.mic.as_ref().and_then(|m| {
+            let (ch, bytes) = m.read_multichannel_48k_pcm();
+            let ch = ch.max(1);
+            if bytes.is_empty() {
+                return None;
+            }
+            let samples: Vec<i16> = bytes
+                .chunks_exact(2)
+                .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            (samples.len() >= usize::from(ch)).then_some(AudioChunk {
+                sample_rate: 48_000,
+                channels: ch,
+                samples,
+            })
+        });
         #[cfg(not(any(windows, target_os = "linux")))]
-        {
-            (None, None)
-        }
+        let mic_chunk = None;
+
+        Ok((loop_chunk, mic_chunk))
     }
 }
 
@@ -6781,7 +7979,7 @@ impl Mp4Sink {
             nv12: vec![0u8; width * height * 3 / 2],
             picture: Vec::new(),
             audio_samples: 0,
-            audio_channels: audio_channels.clamp(1, 8),
+            audio_channels: audio_channels.max(1),
         }
     }
 }
@@ -6970,8 +8168,8 @@ fn configure_studio_extra_tracks(
                 source: crate::container_recording::AudioTrackSource::MixBus(label.clone()),
                 name: label,
                 language,
-                sample_rate: 48_000,
-                channels: channels.clamp(1, 8),
+                sample_rate: opts.audio_format.map_or(48_000, |(rate, _)| rate),
+                channels: channels.max(1),
             });
     }
     Some(Arc::new(Mutex::new(std::collections::VecDeque::new())))
@@ -6985,6 +8183,7 @@ fn open_recording(
     name: &str,
     pause: &Arc<Mutex<PauseController>>,
     labels: Option<&[String]>,
+    audio_dsp: &AudioMixDspConfig,
 ) -> R<Recording> {
     use std::time::SystemTime;
 
@@ -7002,11 +8201,7 @@ fn open_recording(
     let live_settings = live_chapter_markers::LiveSettings::from_registry(
         registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
     );
-    let audio_channels = registry
-        .as_ref()
-        .and_then(|r| r.get_text("audio.channels").ok())
-        .map(|layout| parse_channel_layout_count(&layout))
-        .unwrap_or(2);
+    let audio_channels = audio_dsp.channel_count;
     let extra_track_ids = studio_extra_audio_track_ids(registry.as_ref());
     let effective_channels = if labels.is_some() { 2 } else { audio_channels };
     let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
@@ -7015,11 +8210,13 @@ fn open_recording(
         config.height as usize,
         (settings.studio.fps.max(1), 1),
         settings.studio.video_bitrate_kbps,
-        Some((48_000, effective_channels)),
+        Some((audio_dsp.sample_rate, effective_channels)),
     );
     if let Some(reg) = registry.as_ref() {
         opts.apply_registry(reg)?;
     }
+    opts.target_audio_channels = Some(effective_channels);
+    opts.target_sample_rate_hz = Some(audio_dsp.sample_rate);
     opts.container = parsed_container;
     opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
     opts.encoder_preference = match settings.studio.encoder {
@@ -7123,6 +8320,7 @@ fn open_recording(
     name: &str,
     pause: &Arc<Mutex<PauseController>>,
     labels: Option<&[String]>,
+    audio_dsp: &AudioMixDspConfig,
 ) -> R<Recording> {
     let config = *session.encoder_config();
     std::fs::create_dir_all(out_dir).map_err(|error| error.to_string())?;
@@ -7130,11 +8328,7 @@ fn open_recording(
         .unwrap_or(crate::container_recording::RecordingContainer::Mp4);
     let output = out_dir.join(format!("{name}.{}", container.extension()));
     let registry = crate::engine_cli::runtime_settings().ok();
-    let audio_channels = registry
-        .as_ref()
-        .and_then(|r| r.get_text("audio.channels").ok())
-        .map(|layout| parse_channel_layout_count(&layout))
-        .unwrap_or(2);
+    let audio_channels = audio_dsp.channel_count;
     let extra_track_ids = studio_extra_audio_track_ids(registry.as_ref());
     let effective_channels = if labels.is_some() { 2 } else { audio_channels };
     let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
@@ -7143,11 +8337,13 @@ fn open_recording(
         config.height as usize,
         (settings.studio.fps.max(1), 1),
         settings.studio.video_bitrate_kbps,
-        Some((48_000, effective_channels)),
+        Some((audio_dsp.sample_rate, effective_channels)),
     );
     if let Some(reg) = registry.as_ref() {
         opts.apply_registry(reg)?;
     }
+    opts.target_audio_channels = Some(effective_channels);
+    opts.target_sample_rate_hz = Some(audio_dsp.sample_rate);
     opts.container = container;
     opts.encoder_preference = match settings.studio.encoder {
         super::super::config::EncoderPreference::Auto => {
@@ -7294,8 +8490,8 @@ impl OwnedContainerSink {
             .and_then(|bus| bus.lock().ok().and_then(|mut g| g.pop_front()));
         let ch = block
             .as_ref()
-            .map(|b| b.channels.clamp(1, 8))
-            .unwrap_or_else(|| self.audio_channels.clamp(1, 8));
+            .map(|b| b.channels.max(1))
+            .unwrap_or_else(|| self.audio_channels.max(1));
         let needed_samples = primary_frames * ch;
         for (extra_idx, &tid) in self.extra_track_ids.iter().enumerate() {
             if let Some(chunk) = block.as_ref().and_then(|b| b.tracks.get(&tid)) {
@@ -7360,7 +8556,7 @@ impl PacketSink for OwnedContainerSink {
                     .push_bgra(&packet.bytes)?;
             }
             super::encoder::PacketKind::Audio => {
-                let bytes_per_frame = self.audio_channels.clamp(1, 8) * 2;
+                let bytes_per_frame = self.audio_channels.max(1) * 2;
                 let primary_frames = packet.bytes.len() / bytes_per_frame;
                 self.sink
                     .as_mut()
@@ -8735,6 +9931,260 @@ mod tests {
     }
 
     #[test]
+    fn live_voice_application_stems_follow_program_delay_and_archive() {
+        let mut queues = Vec::new();
+        let first = aligned_application_stems(&mut queues, &[&[0.12, -0.22]], Some(&[0.0; 2]), 4, 2, 0).unwrap();
+        assert!(first.iter().all(Vec::is_empty));
+        let second = aligned_application_stems(&mut queues, &[&[0.3, 0.4, 0.5, 0.6]],
+            Some(&[0.0, 0.0, 0.7, 0.8]), 4, 4, 2).unwrap();
+        assert_eq!(second, [vec![0.12, -0.22], vec![0.7, 0.8]]);
+        let tail = aligned_application_stems(&mut queues, &[], Some(&[1.0; 4]), 4, 4, 4).unwrap();
+        assert_eq!(tail, [vec![0.3, 0.4, 0.5, 0.6], vec![1.0; 4]]);
+    }
+
+    #[test]
+    fn live_voice_replay_uses_the_archive_mix_through_the_last_frame() {
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        let mut settings = disc_library::live_voice_chain::VoicePreset::Streaming.settings();
+        settings.loudness.enabled = false;
+        dsp.voice_chain = Some(settings);
+        dsp.limiter_enabled = false;
+        dsp.stream_audio_track = 2;
+        dsp.vod_track_enabled = true;
+        dsp.vod_track_index = 2;
+        let mut state = AudioMixDspState::default();
+        let delay = dsp.lookahead_frames();
+        let mut archive = ExtraTrackTimelineAligner::new_pre_delayed(delay, 0, 2, 48_000);
+        let mut program = LiveAudioTimelineAligner::new(delay, 0, 2, 48_000);
+        let mut stream = LiveAudioTimelineAligner::new(delay, 0, 2, 48_000);
+        let frames = delay + 77;
+        let chunk = |level| AudioChunk {
+            sample_rate: 48_000, channels: 2, samples: vec![level; frames * 2],
+        };
+        let desktop = chunk(1234);
+        let expected = super::super::encoder::audio_packet_bytes(&desktop);
+        let mixed = mix_scene_audio(&mut session, 0, Some(desktop), Some(chunk(-700)),
+            &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
+        let mut tracks = std::collections::BTreeMap::new();
+        program.align_chunk(mixed.program.unwrap()).unwrap();
+        let (_, selected) = stream.align_chunk(mixed.stream_override.unwrap()).unwrap();
+        let selected = super::super::encoder::audio_packet_bytes(&selected);
+        assert!(replay_archive_bytes(&dsp, &tracks, Some(&selected)).is_none());
+        tracks.insert(2, archive.process_block(mixed.recorded_tracks.get(&2), frames).unwrap());
+        let mut bytes = replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap();
+        assert_ne!(bytes, selected);
+        let (_, _, separate) = drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream)
+            .unwrap().unwrap();
+        let selected = super::super::encoder::audio_packet_bytes(&separate.unwrap());
+        let tail = drain_archive_tail(&mut state, &dsp, 2).unwrap().unwrap();
+        tracks.insert(2, archive.align_pre_delayed_tail(tail).unwrap());
+        bytes.extend(replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap());
+        assert_eq!(bytes, expected);
+        dsp.vod_track_enabled = false;
+        assert_eq!(replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap(), selected);
+    }
+
+    #[test]
+    fn live_voice_chain_drains_short_mixes_once_and_keeps_desktop_dry() {
+        for desk in [false, true] {
+            let mut session = session();
+            let mut dsp = AudioMixDspConfig::from_registry(None);
+            let mut settings = disc_library::live_voice_chain::VoicePreset::Podcast.settings();
+            settings.loudness.max_cut_db = 0.0;
+            settings.loudness.max_boost_db = 0.0;
+            dsp.voice_chain = Some(settings);
+            dsp.limiter_enabled = desk;
+            dsp.lookahead_ms = 4.0;
+            dsp.stream_audio_track = 3;
+            dsp.vod_track_enabled = true;
+            dsp.vod_track_index = 2;
+            let mut state = AudioMixDspState::default();
+            let mut pcm = vec![0; 116];
+            pcm[0] = 1800;
+            pcm[115] = -2500;
+            let desktop = AudioChunk { sample_rate: 48_000, channels: 2, samples: pcm.clone() };
+            let mixed = mix_scene_audio(&mut session, 0, Some(desktop), None,
+                &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
+            let aligner = || LiveAudioTimelineAligner::new(dsp.lookahead_frames(), 0, 2, 48_000);
+            let (mut program, mut stream, mut archive) = (aligner(), aligner(), aligner());
+            assert!(program.align_chunk(mixed.program.unwrap()).is_none());
+            assert!(stream.align_chunk(mixed.stream_override.unwrap()).is_none());
+            assert!(archive.align_chunk(mixed.recorded_tracks[&2].clone()).is_none());
+            let (pts, main, separate) = drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream).unwrap().unwrap();
+            assert_eq!(pts, 0);
+            assert_eq!(main.samples, pcm);
+            assert_eq!(separate.unwrap().samples, pcm);
+            let vod = drain_archive_tail(&mut state, &dsp, 2).unwrap().unwrap();
+            assert_eq!(archive.align_chunk(vod).unwrap().1.samples, pcm);
+            assert!(drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn live_voice_chain_settings_drive_the_live_mix() {
+        use disc_library::settings_registry::{Origin, SettingValue, SettingsRegistry};
+        let untouched = SettingsRegistry::new();
+        assert!(
+            AudioMixDspConfig::from_registry(Some(&untouched)).voice_chain.is_none(),
+            "the built-in defaults must leave the live voice chain off"
+        );
+        let mut chosen = SettingsRegistry::new();
+        chosen
+            .set(
+                "audio.voice_preset",
+                SettingValue::Text("broadcast".into()),
+                Origin::UserOverride,
+            )
+            .unwrap();
+        let settings = AudioMixDspConfig::from_registry(Some(&chosen))
+            .voice_chain
+            .expect("the chosen voice preset must build the live voice chain");
+        assert!(settings.active());
+        assert_eq!(settings.loudness.target_lufs, -23.0);
+        let mut off = SettingsRegistry::new();
+        off.set(
+            "audio.voice_preset",
+            SettingValue::Text("off".into()),
+            Origin::UserOverride,
+        )
+        .unwrap();
+        assert!(
+            AudioMixDspConfig::from_registry(Some(&off))
+                .voice_chain
+                .is_none(),
+            "the off preset must leave the live voice chain off"
+        );
+    }
+
+    #[test]
+    fn live_voice_chain_suppresses_rides_and_limits_the_live_mix() {
+        use disc_library::live_voice_chain::{VoiceChainSettings, VoicePreset};
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        let mut settings = VoiceChainSettings::from_preset(VoicePreset::Broadcast);
+        // A low ceiling and a quick ride so the work of both stages is
+        // measurable inside a couple of live chunks.
+        settings.loudness.ceiling_dbtp = -14.0;
+        settings.loudness.ride_ms = 400.0;
+        dsp.voice_chain = Some(settings);
+        // The desk clamp is off so the measurement proves the voice chain's
+        // limiter and not the desk's brickwall.
+        dsp.limiter_enabled = false;
+        // The stream is carried separately so the stream chain is proved too.
+        dsp.stream_audio_track = 2;
+        let mut state = AudioMixDspState::default();
+
+        // One second of room noise followed by one second of a hot voice, in
+        // two live chunks so the chain is proved to carry its state across
+        // buffer boundaries.
+        let chunk = |seconds: f64, voice: bool| -> AudioChunk {
+            let count = (48_000.0 * seconds) as usize;
+            let mut samples = Vec::with_capacity(count * 2);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            for index in 0..count {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let noise = (seed as f64 / u64::MAX as f64 * 2.0 - 1.0) * 0.02;
+                let voice_sample = if voice {
+                    0.9 * (2.0 * std::f64::consts::PI * 220.0 * index as f64 / 48_000.0).sin()
+                } else {
+                    0.0
+                };
+                let sample = ((noise + voice_sample) * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+                samples.push(sample);
+                samples.push(sample);
+            }
+            AudioChunk {
+                sample_rate: 48_000,
+                channels: 2,
+                samples,
+            }
+        };
+
+        let noise_result = mix_scene_audio(
+            &mut session,
+            0,
+            None,
+            Some(chunk(1.0, false)),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut state,
+            None,
+        )
+        .unwrap();
+        assert!(noise_result.program.is_some(), "the noise chunk must mix");
+        let voice_result = mix_scene_audio(
+            &mut session,
+            1000,
+            None,
+            Some(chunk(1.0, true)),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut state,
+            None,
+        )
+        .unwrap();
+        let voice = voice_result.program.expect("the voice chunk must mix");
+
+        let chain = state
+            .voice_chain
+            .as_ref()
+            .expect("the live mix must build the voice chain");
+        let report = chain.report();
+        assert!(
+            report.noise_floor_db < -30.0,
+            "the chain must learn the room noise floor, it holds {:.1} dB",
+            report.noise_floor_db
+        );
+        assert!(
+            report.noise_reduction_db > 0.0,
+            "the chain must hold the noise down, it holds {:.1} dB",
+            report.noise_reduction_db
+        );
+
+        let lufs = measure_k_weighted_lufs(&voice);
+        assert!(
+            lufs > -26.0 && lufs < -10.0,
+            "the live mix must ride toward its target, it sits at {lufs:.1} LUFS"
+        );
+        let ceiling = 10f64.powf(-14.0 / 20.0);
+        let peak = voice
+            .samples
+            .iter()
+            .map(|&sample| f64::from(sample).abs() / 32768.0)
+            .fold(0.0f64, f64::max);
+        assert!(
+            peak <= ceiling + 0.01,
+            "the voice chain limiter must hold the ceiling, the peak was {peak:.3} over {ceiling:.3}"
+        );
+
+        let stream = voice_result
+            .stream_override
+            .expect("the separate stream must be produced");
+        assert_eq!((stream.sample_rate, stream.channels), (48_000, 2));
+        let stream_peak = stream
+            .samples
+            .iter()
+            .map(|&sample| f64::from(sample).abs() / 32768.0)
+            .fold(0.0f64, f64::max);
+        assert!(
+            stream_peak <= ceiling + 0.01,
+            "the stream chain must hold the ceiling too, the peak was {stream_peak:.3}"
+        );
+        assert!(
+            state
+                .voice_stream_chain
+                .as_ref()
+                .is_some_and(|chain| chain.report().noise_reduction_db > 0.0),
+            "the stream chain must hold the noise down as well"
+        );
+    }
+
+    #[test]
     fn ad_gate_sink_skips_commercial_packets_while_preserving_config_and_resume() {
         struct CountSink {
             configs: u32,
@@ -9083,7 +10533,7 @@ mod tests {
 
             // Drain buffered tail at stop and verify zero audio loss & zero PTS shift.
             let (tail_pts, tail_chunk, _) =
-                drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner)
+                drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner).unwrap()
                     .expect("lookahead tail must drain on stop");
             first_pts_ms.get_or_insert(tail_pts);
             for pair in tail_chunk.samples.chunks_exact(2) {
@@ -9136,7 +10586,7 @@ mod tests {
         .unwrap();
         assert!(mixed.program.and_then(|c| prog_aligner.align_chunk(c)).is_none());
         let (tail_pts, tail_chunk, _) =
-            drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner)
+            drain_audio_dsp_tail(&mut state, &dsp, &mut prog_aligner, &mut stream_aligner).unwrap()
                 .expect("short capture must emit all frames at drain");
         assert_eq!(tail_pts, 0);
         assert_eq!(tail_chunk.samples.len(), 960 * 2);
@@ -9191,7 +10641,7 @@ mod tests {
             out.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
         if let Some((_, c, _)) =
-            drain_audio_dsp_tail(&mut state, &dsp_pos, &mut aligner, &mut stream_aligner)
+            drain_audio_dsp_tail(&mut state, &dsp_pos, &mut aligner, &mut stream_aligner).unwrap()
         {
             out.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
@@ -9238,7 +10688,7 @@ mod tests {
             out_neg.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
         if let Some((_, c, _)) =
-            drain_audio_dsp_tail(&mut state_neg, &dsp_neg, &mut aligner_neg, &mut stream_neg)
+            drain_audio_dsp_tail(&mut state_neg, &dsp_neg, &mut aligner_neg, &mut stream_neg).unwrap()
         {
             out_neg.extend(c.samples.chunks_exact(2).map(|p| [p[0], p[1]]));
         }
@@ -9756,6 +11206,56 @@ mod tests {
     }
 
     #[test]
+    fn desktop_audio_loopback_preserves_twelve_channel_pcm_in_both_recorded_tracks() {
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
+        };
+        let path = std::env::temp_dir().join(format!(
+            "desktop-surround-{}-{}.mkv", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut options = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska, 32, 32, (50, 1), 512, Some((96_000, 12)),
+        );
+        options.audio_codec = RecordingAudioCodec::Pcm;
+        options.audio_bit_depth = 16;
+        let bus = configure_studio_extra_tracks(&mut options, &[3], 12, None).unwrap();
+        let mut sink = OwnedContainerSink {
+            sink: Some(ContainerMediaSink::create(&path, options).unwrap()),
+            audio_channels: 12,
+            extra_track_ids: vec![3],
+            extra_track_bus: Some(bus.clone()),
+        };
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame, pts_ms: 0, bytes: vec![48; 32 * 32 * 4],
+        }).unwrap();
+        let mut pcm = vec![0i16; 1920 * 12];
+        for (index, frame) in pcm.chunks_exact_mut(12).enumerate() {
+            frame[11] = if index % 2 == 0 { 8192 } else { -8192 };
+        }
+        let desktop = AudioChunk { sample_rate: 96_000, channels: 12, samples: pcm };
+        let bytes = super::super::encoder::audio_packet_bytes(&desktop);
+        bus.lock().unwrap().push_back(ExtraTrackBlock {
+            frame_count: 1920, channels: 12, tracks: [(3, desktop)].into_iter().collect(),
+        });
+        sink.write_packet(&Packet { kind: PacketKind::Audio, pts_ms: 0, bytes }).unwrap();
+        let writer = sink.sink.as_ref().unwrap();
+        assert_eq!(writer.primary_audio_frames_pushed(), 1920);
+        assert_eq!(writer.extra_audio_frames_pushed(0), 1920);
+        sink.finish().unwrap();
+        let file = std::fs::read(path).unwrap();
+        let mut format = vec![0xB5, 0x88];
+        format.extend_from_slice(&96_000_f64.to_be_bytes());
+        format.extend_from_slice(&[0x9F, 0x81, 12]);
+        assert_eq!(file.windows(format.len()).filter(|w| *w == format).count(), 2);
+        // Both PCM streams must carry the alternating signal on the last channel.
+        let mut frame_pair = [0u8; 48];
+        frame_pair[22..24].copy_from_slice(&8192i16.to_le_bytes());
+        frame_pair[46..48].copy_from_slice(&(-8192i16).to_le_bytes());
+        assert!(file.windows(frame_pair.len()).filter(|w| *w == frame_pair).count() >= 1900);
+    }
+
+    #[test]
     fn isolated_tracks_stay_sample_synced_across_mute_and_inactivity_in_mp4_and_mkv() {
         use crate::container_recording::{
             ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
@@ -9909,7 +11409,7 @@ mod tests {
                 &dsp,
                 &mut program_aligner,
                 &mut stream_aligner,
-            ) {
+            ).unwrap() {
                 let mut tail_extras = std::collections::BTreeMap::new();
                 for (&tid, aligner) in extra_aligners.iter_mut() {
                     if let Some(c) = aligner.drain_tail() {
@@ -10534,6 +12034,395 @@ mod tests {
         assert_eq!(dsp.eq_bands.len(), 1);
         assert_eq!(dsp.eq_bands[0].freq_hz, 1200.0);
         assert!(dsp.source_filters.contains_key("mic"));
+    }
+
+    #[test]
+    fn selected_desktop_and_app_audio_sources_wire_into_live_studio_mixer_and_tracks() {
+        use disc_library::desktop_audio_loopback::{
+            clear_studio_source, select_studio_source, CaptureSource, StudioDesktopSelection,
+        };
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        // Test-only local multichannel source for deterministic Studio mixer routing checks.
+        struct TestToneSource {
+            buffer: Vec<f32>,
+            rate: u32,
+            channels: u16,
+            pos: AtomicUsize,
+            captured: AtomicU64,
+            desc: String,
+        }
+        impl TestToneSource {
+            fn multichannel(seconds: f32, rate: u32, channels: u16, base_hz: f32, amp: f32) -> Self {
+                let ch = channels.max(1) as usize;
+                let frames = (rate as f32 * seconds).round().max(1.0) as usize;
+                let mut buffer = Vec::with_capacity(frames * ch);
+                for frame in 0..frames {
+                    let t = frame as f32 / rate as f32;
+                    for c in 0..ch {
+                        let freq = base_hz * (c + 1) as f32;
+                        let scale = amp * (1.0 - (c as f32 * 0.08)).max(0.2);
+                        buffer.push((2.0 * std::f32::consts::PI * freq * t).sin() * scale);
+                    }
+                }
+                Self {
+                    buffer,
+                    rate,
+                    channels: channels.max(1),
+                    pos: AtomicUsize::new(0),
+                    captured: AtomicU64::new(0),
+                    desc: format!("test multichannel ({} ch @ {rate} Hz)", channels.max(1)),
+                }
+            }
+        }
+        impl CaptureSource for TestToneSource {
+            fn read(&self) -> Result<Vec<f32>, String> {
+                let ch = usize::from(self.channels);
+                let total = self.buffer.len() / ch;
+                let chunk_frames = 1_024usize;
+                let mut out = Vec::with_capacity(chunk_frames * ch);
+                for _ in 0..chunk_frames {
+                    let idx = self.pos.fetch_add(1, Ordering::Relaxed) % total;
+                    out.extend_from_slice(&self.buffer[idx * ch..(idx + 1) * ch]);
+                }
+                self.captured.fetch_add(chunk_frames as u64, Ordering::Relaxed);
+                Ok(out)
+            }
+            fn frames_captured(&self) -> u64 {
+                self.captured.load(Ordering::Relaxed)
+            }
+            fn is_running(&self) -> bool {
+                true
+            }
+            fn sample_rate(&self) -> u32 {
+                self.rate
+            }
+            fn channels(&self) -> u16 {
+                self.channels
+            }
+            fn describe(&self) -> String {
+                self.desc.clone()
+            }
+        }
+
+        struct ClearGuard;
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                clear_studio_source();
+            }
+        }
+        let _guard = ClearGuard;
+
+        // 1. AudioMixDspConfig honors explicit Studio desktop/app selection AND
+        //    falls back to audio.desktop_device_1 / audio.desktop_device_2 settings.
+        let mut reg = SettingsRegistry::new();
+        reg.set_user(
+            "audio.desktop_device_1",
+            SettingValue::Text("Speakers (6ch)".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            "audio.desktop_device_2",
+            SettingValue::Text("Headphones".into()),
+        )
+        .unwrap();
+        reg.set_user("audio.channels", SettingValue::Text("surround_5_1".into()))
+            .unwrap();
+        clear_studio_source();
+        let dsp_from_settings = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+        assert!(dsp_from_settings.desktop_capture_enabled);
+        assert_eq!(
+            dsp_from_settings.effective_desktop_selectors(),
+            vec!["Speakers (6ch)".to_string(), "Headphones".to_string()]
+        );
+
+        select_studio_source(StudioDesktopSelection {
+            enabled: true,
+            device: Some("app-node-42".into()),
+            device_name: Some("MediaPlayer".into()),
+            kind: Some("application".into()),
+            sync_offset_ms: 0.0,
+            sample_rate: 96_000,
+            channels: 6,
+            queue_limit_ms: None,
+            resource_mode: Some("yolo".into()),
+        });
+        let dsp_selected = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+        assert!(dsp_selected.desktop_capture_enabled);
+        assert_eq!(dsp_selected.channel_count, 6);
+        assert_eq!(
+            dsp_selected.effective_desktop_selectors()[0],
+            "app_audio:app-node-42"
+        );
+
+        // Explicit missing monitor and application selectors must surface errors instead of
+        // silently skipping open failures.
+        assert!(
+            AudioSource::open_selected(
+                &["nonexistent-monitor-device-xyz".to_string()],
+                false,
+                2,
+                0.0,
+            )
+            .is_err(),
+            "missing selected desktop monitor must return an error"
+        );
+        assert!(
+            AudioSource::open_selected(
+                &["app_audio:pid:4294967292".to_string()],
+                false,
+                2,
+                0.0,
+            )
+            .is_err(),
+            "dead/missing selected app_audio PID must return an error"
+        );
+        assert!(
+            DesktopAudioFrameSource::open_for_kind_with_budget(
+                disc_library::desktop_audio_loopback::SourceTargetKind::Application,
+                "default",
+                None,
+                None,
+                0.0,
+            )
+            .is_err(),
+            "ApplicationAudio without an explicit process/app target must not fall back to default monitor"
+        );
+
+        #[cfg(windows)]
+        {
+            let pid_selector = format!("app_audio:pid:{}", std::process::id());
+            let app_src = DesktopAudioFrameSource::open_with_budget(
+                &pid_selector,
+                None,
+                Some(disc_library::memory_budget::ResourceMode::Standard),
+                0.0,
+            )
+            .expect("Windows per-process loopback frame source should open for current PID");
+            let (_, expected_limit) =
+                disc_library::desktop_audio_loopback::resolve_queue_limit_samples(
+                    app_src.native_sample_rate(),
+                    app_src.native_channels(),
+                    None,
+                    Some(disc_library::memory_budget::ResourceMode::Standard),
+                );
+            assert_eq!(app_src.queue_limit_samples(), expected_limit);
+            assert!(app_src.describe().contains("wasapi application audio loopback"));
+        }
+
+        // 2. Live AudioSource wrapping a 6ch 96 kHz desktop/app fixture preserves
+        //    all 6 discrete channels into the Studio mixer, updates Track 3 meter,
+        //    and respects Track 3 mute/gain faders.
+        let mut settings = EngineSettings::default();
+        settings.automation.levels = false;
+        let mut scenes = super::super::scene::SceneSet::default_set();
+        let (w, h) = (scenes.scenes[0].width, scenes.scenes[0].height);
+        scenes.scenes[0].layers.push(Layer::full_canvas(
+            "AppAudio",
+            SourceSpec {
+                kind: SourceKind::ApplicationAudio,
+                id: "app_audio:player".into(),
+            },
+            w,
+            h,
+        ));
+        scenes.scenes[0].layers.push(Layer::full_canvas(
+            "DesktopMonitor",
+            SourceSpec {
+                kind: SourceKind::AudioOutput,
+                id: "audio_output:speakers".into(),
+            },
+            w,
+            h,
+        ));
+        let discovered = audio_sources(&scenes);
+        assert!(discovered.contains(&"app_audio:player".to_string()));
+        assert!(discovered.contains(&"audio_output:speakers".to_string()));
+
+        let mut session = StudioSession::load_with_scenes(&settings, scenes).unwrap();
+        session.registry_mut().register(
+            "app_audio:player",
+            Box::new(DesktopAudioFrameSource::from_source(
+                Box::new(TestToneSource::multichannel(0.5, 48_000, 6, 440.0, 0.35)),
+                0.0,
+            )),
+        );
+        session.registry_mut().register(
+            "audio_output:speakers",
+            Box::new(DesktopAudioFrameSource::from_source(
+                Box::new(TestToneSource::multichannel(0.5, 96_000, 6, 220.0, 0.25)),
+                0.0,
+            )),
+        );
+
+        let mut audio = AudioSource::from_loopback_source(
+            Box::new(TestToneSource::multichannel(0.5, 96_000, 6, 330.0, 0.45)),
+            0.0,
+        );
+        assert!(
+            audio.backend_note().is_some_and(|n| n.contains("6 ch")),
+            "backend_note should describe the active multichannel desktop source"
+        );
+        let (loop_chunk, _) = audio.read_inputs().unwrap();
+        let loop_chunk = loop_chunk.expect("loopback chunk delivered");
+        assert_eq!(loop_chunk.channels, 6);
+        assert_eq!(loop_chunk.sample_rate, 48_000);
+
+        let mut dsp_state = AudioMixDspState::default();
+        let tracks = std::collections::BTreeMap::new();
+        let solos = std::collections::BTreeSet::new();
+        let mixed = mix_scene_audio(
+            &mut session,
+            100,
+            Some(loop_chunk.clone()),
+            None,
+            &tracks,
+            &solos,
+            &dsp_selected,
+            &mut dsp_state,
+            None,
+        )
+        .unwrap();
+        let program = mixed.program.expect("program bus mixed");
+        assert_eq!(program.channels, 6, "5.1 desktop mix must preserve 6 channels");
+        assert!(
+            program.samples.iter().any(|&s| s.abs() > 1000),
+            "mixed program audio must carry real desktop/app energy"
+        );
+        assert!(
+            mixed.measured.get(&3).is_some_and(|&(lvl, pk)| lvl > 0.0 && pk > 0.0),
+            "Track 3 (Desktop / Loopback) meter must report live level"
+        );
+        assert!(mixed.isolated_desktop.is_some());
+        assert_eq!(mixed.isolated_sources.len(), 2, "both app_audio and audio_output layers mixed");
+
+        // Muting Track 3 silences the desktop loopback bus cleanly.
+        let mut muted_tracks = std::collections::BTreeMap::new();
+        muted_tracks.insert(3u64, (true, 0.0));
+        let mixed_muted = mix_scene_audio(
+            &mut session,
+            200,
+            Some(loop_chunk),
+            None,
+            &muted_tracks,
+            &solos,
+            &dsp_selected,
+            &mut dsp_state,
+            None,
+        )
+        .unwrap();
+        assert!(mixed_muted.isolated_desktop.is_none());
+        assert_eq!(mixed_muted.measured.get(&3), Some(&(0.0, 0.0)));
+
+        // 2. Selected sample_rate and >8 channels (12ch @ 96 kHz) are applied
+        //    end-to-end by AudioMixDspConfig, DesktopAudioFrameSource, and
+        //    mix_scene_audio without any eight-channel ceiling.
+        select_studio_source(StudioDesktopSelection {
+            enabled: true,
+            device: Some("atmos-bus".into()),
+            device_name: Some("Atmos 12ch Bus".into()),
+            kind: Some("monitor".into()),
+            sync_offset_ms: 0.0,
+            sample_rate: 96_000,
+            channels: 12,
+            queue_limit_ms: Some(0),
+            resource_mode: Some("yolo".into()),
+        });
+        let dsp_12ch = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+        assert_eq!(
+            dsp_12ch.sample_rate, 96_000,
+            "StudioDesktopSelection.sample_rate must be applied to AudioMixDspConfig"
+        );
+        assert_eq!(
+            dsp_12ch.channel_count, 12,
+            "StudioDesktopSelection.channels (>8) must be applied without an 8-channel cap"
+        );
+        let dsp_12ch_no_reg = AudioMixDspConfig::try_from_registry(None).unwrap();
+        assert_eq!(dsp_12ch_no_reg.sample_rate, 96_000);
+        assert_eq!(dsp_12ch_no_reg.channel_count, 12);
+
+        // Native 12-channel source wrapped without explicit format preserves all 12 channels.
+        let mut native_12ch = DesktopAudioFrameSource::from_source(
+            Box::new(TestToneSource::multichannel(0.2, 96_000, 12, 330.0, 0.4)),
+            0.0,
+        );
+        assert_eq!(
+            native_12ch.channels(),
+            12,
+            "DesktopAudioFrameSource::channels must not clamp 12ch to 8"
+        );
+        let native_12ch_chunk = native_12ch.read_chunk().unwrap().expect("12ch chunk");
+        assert_eq!(
+            native_12ch_chunk.channels, 12,
+            "DesktopAudioFrameSource::read_chunk must not clamp 12ch to 8"
+        );
+
+        // Explicit format selection (96 kHz, 12ch) applies both rate and uncapped channels.
+        let mut formatted_12ch = DesktopAudioFrameSource::from_source_with_format(
+            Box::new(TestToneSource::multichannel(0.2, 48_000, 12, 440.0, 0.45)),
+            0.0,
+            96_000,
+            12,
+        );
+        assert_eq!(formatted_12ch.sample_rate(), 96_000);
+        assert_eq!(formatted_12ch.channels(), 12);
+        let chunk_12ch_96k = formatted_12ch
+            .read_chunk()
+            .unwrap()
+            .expect("96 kHz 12ch chunk");
+        assert_eq!(chunk_12ch_96k.sample_rate, 96_000);
+        assert_eq!(chunk_12ch_96k.channels, 12);
+
+        // Verify channel 11 (above 8ch ceiling) carries real energy before and after mix_scene_audio
+        // with EQ, noise suppression, and lookahead limiter active.
+        let ch11_in_peak = chunk_12ch_96k
+            .samples
+            .chunks_exact(12)
+            .fold(0i16, |m, f| m.max(f[11].abs()));
+        assert!(ch11_in_peak > 1000, "ch11 input energy missing: {ch11_in_peak}");
+
+        let mut dsp_12ch_fx = dsp_12ch.clone();
+        dsp_12ch_fx.eq_enabled = true;
+        dsp_12ch_fx.noise_suppression_enabled = true;
+        dsp_12ch_fx.limiter_enabled = true;
+        let mut dsp_12ch_state = AudioMixDspState::default();
+        // Run two blocks so lookahead delay line flushes active samples.
+        let _ = mix_scene_audio(
+            &mut session,
+            300,
+            Some(chunk_12ch_96k.clone()),
+            None,
+            &tracks,
+            &solos,
+            &dsp_12ch_fx,
+            &mut dsp_12ch_state,
+            None,
+        )
+        .unwrap();
+        let mixed_12ch = mix_scene_audio(
+            &mut session,
+            350,
+            Some(chunk_12ch_96k),
+            None,
+            &tracks,
+            &solos,
+            &dsp_12ch_fx,
+            &mut dsp_12ch_state,
+            None,
+        )
+        .unwrap();
+        let prog_12ch = mixed_12ch.program.expect("12ch 96 kHz program mix");
+        assert_eq!(prog_12ch.sample_rate, 96_000);
+        assert_eq!(prog_12ch.channels, 12);
+        let ch11_out_peak = prog_12ch
+            .samples
+            .chunks_exact(12)
+            .fold(0i16, |m, f| m.max(f[11].abs()));
+        assert!(
+            ch11_out_peak > 500,
+            "12ch mix_scene_audio lost channel 11 energy (peak={ch11_out_peak})"
+        );
     }
 
     #[test]

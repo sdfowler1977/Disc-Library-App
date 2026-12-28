@@ -66,6 +66,8 @@ mod readers {
     pub mod legacy_footage;
 }
 use readers::legacy_footage;
+#[path = "../src/color_scopes.rs"]
+mod color_scopes;
 #[path = "../src/footage.rs"]
 mod footage;
 
