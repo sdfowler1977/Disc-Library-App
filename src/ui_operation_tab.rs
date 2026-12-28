@@ -3874,6 +3874,112 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// The panel lines of one beat and tempo analysis: the source, the detected
+/// tempo with its confidence, the onset, beat and downbeat counts, every
+/// tempo run and change, and the files an export or split wrote.
+fn format_beat_analysis_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(input) = response["input"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Analyzed: {input}"));
+    }
+    let tempo = match response["tempo_bpm"].as_f64() {
+        Some(bpm) => format!("{bpm:.2} BPM"),
+        None => "no tempo found".to_owned(),
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{tempo}  ·  confidence {:.2}  ·  {} onsets  ·  {} beats  ·  {} downbeats",
+            response["tempo_confidence"].as_f64().unwrap_or(0.0),
+            response["onset_count"].as_u64().unwrap_or(0),
+            response["beat_count"].as_u64().unwrap_or(0),
+            response["downbeat_count"].as_u64().unwrap_or(0),
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{:.1}s at {} Hz / {} ch",
+            response["duration_seconds"].as_f64().unwrap_or(0.0),
+            response["sample_rate"].as_u64().unwrap_or(0),
+            response["channels"].as_u64().unwrap_or(0),
+        ),
+    );
+    if let Some(runs) = response["tempo_runs"].as_array() {
+        for run in runs {
+            let index = run["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Tempo run {index}: {:.2} BPM  ·  {:.1}s - {:.1}s  ·  {} onsets",
+                    run["bpm"].as_f64().unwrap_or(0.0),
+                    run["start_seconds"].as_f64().unwrap_or(0.0),
+                    run["end_seconds"].as_f64().unwrap_or(0.0),
+                    run["onset_count"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    if let Some(changes) = response["tempo_changes"].as_array() {
+        for change in changes {
+            let index = change["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Tempo change {index}: {:.2} -> {:.2} BPM at {:.1}s",
+                    change["from_bpm"].as_f64().unwrap_or(0.0),
+                    change["to_bpm"].as_f64().unwrap_or(0.0),
+                    change["at_seconds"].as_f64().unwrap_or(0.0),
+                ),
+            );
+        }
+    }
+    if let Some(sidecar) = response["bpm_sidecar"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("BPM tag: {sidecar}"));
+    }
+    if let Some(files) = response["files"].as_array() {
+        let mode = response["split_mode"].as_str().unwrap_or("beats");
+        let format = response["split_format"].as_str().unwrap_or("pcm16");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Split by {mode} as {format}: {} segment(s)",
+                files.len()
+            ),
+        );
+        for file in files {
+            let index = file["index"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Segment {index}: {}  ·  {:.1}s - {:.1}s  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["start_seconds"].as_f64().unwrap_or(0.0),
+                    file["end_seconds"].as_f64().unwrap_or(0.0),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    if let Some(exports) = response["exports"].as_array() {
+        push_wrapped(
+            &mut lines,
+            format!("{} export(s) written", exports.len()),
+        );
+        for file in exports {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Wrote {}  ·  {} bytes",
+                    file["file"].as_str().unwrap_or(""),
+                    file["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
 /// The lines the music video ripper's own report is read as.
 fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -9881,6 +9987,12 @@ fn operation_result_lines(
                 return Some((lines, "Cut list"));
             }
         }
+        if kind == "beat_analysis" {
+            let lines = format_beat_analysis_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Beats"));
+            }
+        }
         if kind == "watch_folder_auto_convert" {
             let lines = format_watch_folder_convert_lines(resp);
             if !lines.is_empty() {
@@ -11732,6 +11844,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "beat_analysis" {
+            if let Ok(allowed) = crate::beat_analysis::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "library_export" {
             if let Ok(allowed) = crate::library_export::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -12554,6 +12674,12 @@ impl OperationPanel {
             }
             if self.kind == "scene_cut"
                 && !crate::scene_cut::allowed_fields_for_action(self.action)
+                    .is_ok_and(|allowed| allowed.contains(&key.as_str()))
+            {
+                continue;
+            }
+            if self.kind == "beat_analysis"
+                && !crate::beat_analysis::allowed_fields_for_action(self.action)
                     .is_ok_and(|allowed| allowed.contains(&key.as_str()))
             {
                 continue;

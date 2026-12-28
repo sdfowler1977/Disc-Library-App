@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:41c6322cbd35e406ad99fd6c50c96efb670239c423434d0d9cf9a76fcdc843ed",
+  "content_digest": "sha256:bea763cdec78d1b5d1db31254855854618e4629322c9ed6f2dea6efa0ceef29a",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2456,6 +2456,11 @@
         "workers:uint",
         "yolo:bool"
       ]
+    },
+    "beat_analysis": {
+      "label": "Beat and tempo analysis",
+      "actions": ["analyze", "export", "split"],
+      "fields": ["input:path", "output:path", "overwrite:bool", "sensitivity:float", "tempo_min_bpm:uint", "tempo_max_bpm:uint", "window_ms:float", "beats_per_bar:uint", "tempo_window_seconds:float", "tempo_change_tolerance_percent:uint", "split_mode:choice:beats|bars", "split_format:choice:pcm16|float32", "write_bpm_tag:bool", "workers:uint"]
     },
     "scene_cut": {
       "label": "Scene cut detection",
