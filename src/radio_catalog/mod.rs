@@ -178,6 +178,8 @@ pub(super) fn entry_from_catalog(row: &RadioCatalogEntry) -> Entry {
         duration: row.duration.clone(),
         favorite: row.favorite,
         subscribed: row.subscribed,
+        country: row.country.clone(),
+        language: row.language.clone(),
     }
 }
 
@@ -186,15 +188,15 @@ fn catalog_entry_from(row: Entry, catalog_id: u64, existing_id: Option<String>) 
         .tags
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2)
-        .map(|t| t.to_ascii_lowercase())
+        .map(|t| t.to_lowercase())
         .collect();
     RadioCatalogEntry {
         id: existing_id.unwrap_or_else(|| format!("{}-{catalog_id}", row.kind)),
         name: row.title,
         url: row.url,
         genre: row.tags.clone(),
-        country: String::new(),
-        language: String::new(),
+        country: row.country,
+        language: row.language,
         codec: row.codec,
         bitrate_kbps: row.bitrate_kbps.min(u32::MAX as u64) as u32,
         tags: tag_tokens,
@@ -269,6 +271,12 @@ pub(super) fn merge_catalog_entries(
             if row.tags.is_empty() {
                 row.tags = old_entry.tags;
             }
+            if row.country.is_empty() {
+                row.country = old.country.clone();
+            }
+            if row.language.is_empty() {
+                row.language = old.language.clone();
+            }
             urls.remove(&index(&old.kind, &old.feed, &old.url));
             data.entries[i] = catalog_entry_from(row, cid, Some(existing_str_id));
             i
@@ -287,6 +295,26 @@ pub(super) fn merge_catalog_entries(
     ids.dedup();
     data.rebuild_index();
     Ok(ids)
+}
+
+pub(crate) fn import_text_with_base(
+    data: &mut RadioStationCatalog,
+    text: &str,
+    base_url: Option<&str>,
+) -> R<usize> {
+    if text.trim().is_empty() {
+        return Ok(0);
+    }
+    let base = match base_url.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => location(raw)?,
+        None => directory::inline_base_url(),
+    };
+    let listing = directory::parse(text, &base, &base)?;
+    let subscribe = listing.format == "opml";
+    let before = data.entries.len();
+    let ids = merge_catalog_entries(data, listing.rows, subscribe)?;
+    data.recent = ids;
+    Ok(data.entries.len().saturating_sub(before))
 }
 
 #[derive(Clone)]
@@ -717,10 +745,18 @@ pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> 
             Ok(report)
         }
         "search" => {
+            if !matches!(
+                req.kind.as_str(),
+                "" | "station" | "feed" | "episode" | "favorite" | "subscription" | "recent"
+            ) {
+                return Err("Unknown directory filter".into());
+            }
             let mut data = store.read()?;
-            let mut report = req.browse(&data, None)?;
+            let feed_url = req.find_entry(&data)?.map(|f| f.url.clone());
             let query = RadioCatalogQuery {
                 query: (!req.query.is_empty()).then(|| req.query.clone()),
+                kind: (!req.kind.is_empty()).then(|| req.kind.clone()),
+                feed: feed_url,
                 genre: req.genre.clone(),
                 country: req.country.clone(),
                 language: req.language.clone(),
@@ -731,12 +767,17 @@ pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> 
                 offset: Some(req.offset),
             };
             let (total_matches, results) = data.search(&query);
-            report["catalog_total"] = data.entries.len().into();
-            report["total_matches"] = total_matches.into();
-            report["results"] = serde_json::to_value(&results).map_err(err)?;
-            report["catalog_path"] = store.path().display().to_string().into();
-            report["catalog_loaded"] = store.path().is_file().into();
-            Ok(report)
+            let entries: Vec<Entry> = results.iter().map(entry_from_catalog).collect();
+            Ok(json!({
+                "total": total_matches,
+                "total_matches": total_matches,
+                "offset": req.offset,
+                "entries": entries,
+                "results": results,
+                "catalog_total": data.entries.len(),
+                "catalog_path": store.path().display().to_string(),
+                "catalog_loaded": store.path().is_file(),
+            }))
         }
         "add" => {
             let url = req
@@ -807,32 +848,35 @@ pub(crate) fn operation_with_settings(input: &Value, reg: &SettingsRegistry) -> 
             })
         }
         "discover" | "import" => {
-            if let Some(ref text) = req.text {
-                return store.update(|data| {
-                    let added = data.import_text(text)?;
-                    data.ensure_catalog_ids()?;
-                    let mut report = req.browse(data, None)?;
-                    report["added"] = added.into();
-                    report["imported"] = added.into();
-                    report["catalog_total"] = data.entries.len().into();
-                    report["catalog_path"] = store.path().display().to_string().into();
-                    Ok(report)
-                });
-            }
-            let raw_source = if !req.source.is_empty() {
-                req.source.as_str()
-            } else if let Some(ref f) = req.file {
-                f.as_str()
-            } else if let Some(ref u) = req.url {
-                u.as_str()
-            } else if req.action == "import" {
-                return Err("radio_catalog import requires `source`, `text`, `file`, or `url`".into());
+            let listing = if let Some(ref text) = req.text {
+                let raw_base = if !req.source.is_empty() {
+                    Some(req.source.as_str())
+                } else if let Some(ref u) = req.url {
+                    Some(u.as_str())
+                } else {
+                    req.file.as_deref()
+                };
+                let base = match raw_base.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => location(&resolve_directory_source(raw, reg)?)?,
+                    None => directory::inline_base_url(),
+                };
+                directory::parse(text, &base, &base)?
             } else {
-                ""
+                let raw_source = if !req.source.is_empty() {
+                    req.source.as_str()
+                } else if let Some(ref f) = req.file {
+                    f.as_str()
+                } else if let Some(ref u) = req.url {
+                    u.as_str()
+                } else if req.action == "import" {
+                    return Err("radio_catalog import requires `source`, `text`, `file`, or `url`".into());
+                } else {
+                    ""
+                };
+                let resolved_source = resolve_directory_source(raw_source, reg)?;
+                let url = location(&resolved_source)?;
+                recording::listing(&url)?
             };
-            let resolved_source = resolve_directory_source(raw_source, reg)?;
-            let url = location(&resolved_source)?;
-            let listing = recording::listing(&url)?;
             let subscribe = req.action == "import" && listing.format == "opml";
             store.update(|data| {
                 let before = data.entries.len();

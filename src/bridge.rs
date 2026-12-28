@@ -9416,6 +9416,91 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 }
                 props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "audio_reverb" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": ["render", "monitor"]}),
+                );
+                for path_key in [
+                    "source",
+                    "output",
+                    "output_directory",
+                    "report",
+                    "impulse_response",
+                ] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "engine".into(),
+                    json!({"type": "string", "enum": ["algorithmic", "convolution"]}),
+                );
+                props.insert(
+                    "room".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "studio",
+                            "room",
+                            "chamber",
+                            "hall",
+                            "cathedral",
+                            "plate",
+                            "spring"
+                        ]
+                    }),
+                );
+                props.insert("room_size".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("decay_s".into(), json!({"type": "number", "minimum": 0.1, "maximum": 20}));
+                props.insert("damping".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("diffusion".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert(
+                    "predelay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 500}),
+                );
+                props.insert("mix".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert(
+                    "reverb_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 24}),
+                );
+                props.insert(
+                    "low_cut_hz".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 20000}),
+                );
+                props.insert(
+                    "stereo_width".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert("early_reflections".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "peak_ceiling_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 0}),
+                );
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -9571,6 +9656,28 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }},
                     "silence_threshold_db": {"type": "number"},
                     "min_silence_seconds": {"type": "number"}
+                });
+            } else if name == "dlna" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "start", "stop", "discover", "renderers",
+                                 "browse", "search", "send", "control"]
+                    },
+                    "renderer": {"type": "string", "minLength": 1},
+                    "source": {"type": "string", "minLength": 1},
+                    "object_id": {"type": "string", "minLength": 1},
+                    "filter": {"type": "string", "minLength": 1},
+                    "command": {
+                        "type": "string",
+                        "enum": ["play", "pause", "stop", "next", "previous", "seek",
+                                 "volume", "transport_info", "position_info"]
+                    },
+                    "position": {"type": "string", "minLength": 1},
+                    "volume": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "timeout_ms": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string"}
                 });
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -11227,13 +11334,13 @@ impl App for Desktop {
                                 let v = n.as_i64().ok_or_else(|| {
                                     format!("Setting '{key}' expects an integer")
                                 })?;
-                                crate::settings_registry::SettingValue::Int(v)
+                                crate::settings_registry::SettingValue::Int(i128::from(v))
                             }
                             V::String(s) => {
                                 let v = s.trim().parse::<i64>().map_err(|_| {
                                     format!("Setting '{key}' expects an integer")
                                 })?;
-                                crate::settings_registry::SettingValue::Int(v)
+                                crate::settings_registry::SettingValue::Int(i128::from(v))
                             }
                             _ => return Err(format!("Setting '{key}' expects an integer")),
                         },
@@ -14518,6 +14625,23 @@ mod tests {
         let id = &entries["entries"][0]["id"];
         assert!(call(json!({"action":"resolve","id":9999})).is_err());
         assert_eq!(call(json!({"action":"search","query":"workshop"})).unwrap()["total"], 1);
+        let inline_rss = call(json!({
+            "action": "import",
+            "text": "<rss version=\"2.0\"><channel><title>RPC Cast</title><item><guid>rpc-ep-1</guid><title>Studio Dispatch</title><pubDate>2026-08-22</pubDate><enclosure url=\"http://127.0.0.1:18130/rpc-ep1.mp3\" type=\"audio/mpeg\"/></item></channel></rss>"
+        })).unwrap();
+        assert_eq!(inline_rss["format"], "rss");
+        let rpc_feed_id = inline_rss["entries"][0]["id"].as_u64().unwrap();
+        let scoped = call(json!({
+            "action": "search",
+            "kind": "episode",
+            "id": rpc_feed_id,
+            "query": "2026-08-22 rpc-ep1.mp3"
+        })).unwrap();
+        assert_eq!(scoped["total"], 1);
+        assert_eq!(scoped["total_matches"], 1);
+        assert_eq!(scoped["entries"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["results"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["results"][0]["url"], "http://127.0.0.1:18130/rpc-ep1.mp3");
         let result = call(json!({"action":"record","id":id,"duration":30})).unwrap();
         assert_eq!(result["job"]["state"], "completed");
         let output_path = Path::new(result["job"]["output"]["path"].as_str().unwrap());

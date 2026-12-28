@@ -611,3 +611,262 @@ fn runtime_configurable_directory_endpoints_and_sequence_free_unique_filenames()
         assert!(name.ends_with(".wav"), "{name}");
     }
 }
+
+#[test]
+fn inline_text_import_handles_all_supported_catalog_formats() {
+    let app = Library::new();
+
+    // 1. Inline OPML: `discover` does not subscribe, `import` subscribes.
+    let opml = r#"<?xml version="1.0"?>
+<opml version="2.0">
+  <body>
+    <outline text="Science">
+      <outline title="Orbit Cast" xmlUrl="http://127.0.0.1:18101/orbit.rss"/>
+    </outline>
+  </body>
+</opml>"#;
+    let opml_disc = app.call(json!({"action": "discover", "text": opml}));
+    assert_eq!(opml_disc["format"], "opml");
+    assert_eq!(opml_disc["imported"], 1);
+    assert_eq!(opml_disc["entries"][0]["kind"], "feed");
+    assert_eq!(opml_disc["entries"][0]["subscribed"], false);
+
+    let opml_imp = app.call(json!({"action": "import", "text": opml}));
+    assert_eq!(opml_imp["format"], "opml");
+    assert_eq!(opml_imp["imported"], 1);
+    assert_eq!(opml_imp["entries"][0]["kind"], "feed");
+    assert_eq!(opml_imp["entries"][0]["subscribed"], true);
+
+    // 2. Inline RSS (no external file/URL): feed + episode persist and stay linked.
+    let rss = r#"<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Inline Science Radio</title>
+    <language>en</language>
+    <item>
+      <guid>inline-rss-ep-1</guid>
+      <title>Quantum Optics</title>
+      <pubDate>Tue, 10 Mar 2026 12:00:00 GMT</pubDate>
+      <itunes:duration>18:45</itunes:duration>
+      <enclosure url="http://127.0.0.1:18102/quantum-optics.mp3" type="audio/mpeg"/>
+    </item>
+  </channel>
+</rss>"#;
+    let rss_imp = app.call(json!({"action": "import", "text": rss}));
+    assert_eq!(rss_imp["format"], "rss");
+    assert_eq!(rss_imp["imported"], 2);
+    assert_eq!(rss_imp["added"], 2);
+    assert_eq!(rss_imp["entries"][0]["kind"], "feed");
+    assert_eq!(rss_imp["entries"][0]["title"], "Inline Science Radio");
+    assert_eq!(rss_imp["entries"][1]["kind"], "episode");
+    assert_eq!(rss_imp["entries"][1]["title"], "Quantum Optics");
+    assert_eq!(rss_imp["entries"][1]["published"], "Tue, 10 Mar 2026 12:00:00 GMT");
+
+    // 3. Inline Atom with self link and enclosure.
+    let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Field Notes Atom</title>
+  <link rel="self" href="http://127.0.0.1:18103/field-notes.atom"/>
+  <entry>
+    <id>atom-ep-7</id>
+    <title>Alpine Acoustic Survey</title>
+    <published>2026-07-19</published>
+    <link rel="enclosure" type="audio/mp4" href="http://127.0.0.1:18103/alpine-survey.m4a"/>
+  </entry>
+</feed>"#;
+    let atom_imp = app.call(json!({"action": "import", "text": atom}));
+    assert_eq!(atom_imp["format"], "atom");
+    assert_eq!(atom_imp["imported"], 2);
+    assert_eq!(atom_imp["entries"][0]["url"], "http://127.0.0.1:18103/field-notes.atom");
+    assert_eq!(atom_imp["entries"][1]["url"], "http://127.0.0.1:18103/alpine-survey.m4a");
+    assert_eq!(atom_imp["entries"][1]["published"], "2026-07-19");
+
+    // 4. Inline HLS master and media playlists.
+    let hls_master = concat!(
+        "#EXTM3U\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=128000,CODECS=\"mp4a.40.2\"\n",
+        "http://127.0.0.1:18104/low.m3u8\n",
+        "#EXT-X-STREAM-INF:BANDWIDTH=320000,CODECS=\"mp4a.40.2\"\n",
+        "http://127.0.0.1:18104/high.m3u8\n"
+    );
+    let hls_m_imp = app.call(json!({"action": "import", "text": hls_master}));
+    assert_eq!(hls_m_imp["format"], "hls_master");
+    assert_eq!(hls_m_imp["imported"], 2);
+    assert!(hls_m_imp["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|e| e["url"] == "http://127.0.0.1:18104/high.m3u8" && e["bitrate_kbps"] == 320));
+
+    let hls_media = concat!(
+        "#EXTM3U\n",
+        "#EXT-X-TARGETDURATION:4\n",
+        "#EXTINF:4,\n",
+        "http://127.0.0.1:18105/seg-one.aac\n",
+        "#EXTINF:4,\n",
+        "http://127.0.0.1:18105/seg-two.aac\n",
+        "#EXT-X-ENDLIST\n"
+    );
+    let hls_media_imp = app.call(json!({"action": "import", "text": hls_media}));
+    assert_eq!(hls_media_imp["format"], "hls_media");
+    assert_eq!(hls_media_imp["imported"], 1);
+    assert_eq!(hls_media_imp["entries"][0]["codec"], "HLS");
+
+    // 5. Inline M3U, PLS, XSPF, Icecast XML, and JSON (including country/language).
+    let m3u = "#EXTM3U\n#EXTINF:-1 group-title=\"Jazz\" tvg-country=\"Japan\" tvg-language=\"Japanese\",Tokyo Quartet FM\nhttp://127.0.0.1:18106/tokyo-jazz.mp3\n";
+    let m3u_imp = app.call(json!({"action": "import", "text": m3u}));
+    assert_eq!(m3u_imp["format"], "m3u");
+    assert_eq!(m3u_imp["imported"], 1);
+
+    let pls = "[playlist]\nNumberOfEntries=1\nFile1=http://127.0.0.1:18107/folk-pls.aac\nTitle1=Harbor Folk PLS\n";
+    let pls_imp = app.call(json!({"action": "import", "text": pls}));
+    assert_eq!(pls_imp["format"], "pls");
+    assert_eq!(pls_imp["imported"], 1);
+
+    let xspf = "<playlist><trackList><track><location>http://127.0.0.1:18108/chamber.ogg</location><title>Chamber XSPF</title><annotation>Classical</annotation></track></trackList></playlist>";
+    let xspf_imp = app.call(json!({"action": "import", "text": xspf}));
+    assert_eq!(xspf_imp["format"], "xspf");
+    assert_eq!(xspf_imp["imported"], 1);
+
+    let icecast = "<directory><entry><server_name>Nordic Ambient</server_name><listen_url>http://127.0.0.1:18109/ambient.mp3</listen_url><genre>Ambient</genre><bitrate>256</bitrate><server_type>audio/mpeg</server_type></entry></directory>";
+    let ice_imp = app.call(json!({"action": "import", "text": icecast}));
+    assert_eq!(ice_imp["format"], "directory");
+    assert_eq!(ice_imp["imported"], 1);
+
+    let json_dir = r#"[{"name":"Berlin Synth JSON","url":"http://127.0.0.1:18110/synth.flac","genre":"Electronic","country":"Germany","language":"German","codec":"flac","bitrate":512,"tags":["modular","live"]}]"#;
+    let json_imp = app.call(json!({"action": "import", "text": json_dir}));
+    assert_eq!(json_imp["format"], "json");
+    assert_eq!(json_imp["imported"], 1);
+
+    // Scoped failure: malformed inline XML must fail without disturbing persisted catalog entries.
+    assert!(app
+        .failure(json!({"action": "import", "text": "<opml><body></opml>"}))
+        .contains("XML"));
+    assert_eq!(app.call(json!({"action": "list"}))["total"], 13);
+}
+
+#[test]
+fn search_aligns_entries_and_results_scope_and_matches_urls_and_dates() {
+    let app = Library::new();
+
+    let feed_a_rss = r#"<rss version="2.0">
+  <channel>
+    <title>Alpha Journal</title>
+    <link rel="self" href="http://127.0.0.1:18120/alpha.rss"/>
+    <item>
+      <guid>alpha-1</guid>
+      <title>Signal Briefing</title>
+      <pubDate>2026-04-12</pubDate>
+      <enclosure url="http://127.0.0.1:18120/media/alpha-briefing.mp3" type="audio/mpeg"/>
+    </item>
+  </channel>
+</rss>"#;
+    let feed_b_atom = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Beta Dispatch</title>
+  <link rel="self" href="http://127.0.0.1:18121/beta.atom"/>
+  <entry>
+    <id>beta-1</id>
+    <title>Signal Briefing</title>
+    <published>2025-11-03</published>
+    <link rel="enclosure" type="audio/mp4" href="http://127.0.0.1:18121/archive/beta-briefing.m4a"/>
+  </entry>
+</feed>"#;
+    let station_json = r#"[{"name":"Signal Briefing FM","url":"http://127.0.0.1:18122/live/signal-fm.aac","genre":"News","country":"Canada","language":"English","codec":"aac","bitrate":192}]"#;
+
+    let alpha = app.call(json!({"action": "import", "text": feed_a_rss}));
+    let alpha_feed_id = alpha["entries"][0]["id"].as_u64().unwrap();
+    let beta = app.call(json!({"action": "import", "text": feed_b_atom}));
+    let beta_feed_id = beta["entries"][0]["id"].as_u64().unwrap();
+    let st = app.call(json!({"action": "import", "text": station_json}));
+    let station_id = st["entries"][0]["id"].as_u64().unwrap();
+
+    app.call(json!({"action": "subscribe", "id": alpha_feed_id, "enabled": true}));
+    app.call(json!({"action": "favorite", "id": station_id, "enabled": true}));
+
+    let assert_aligned = |resp: &Value, expected_count: usize| {
+        assert_eq!(resp["total"], expected_count, "{resp}");
+        assert_eq!(resp["total_matches"], expected_count, "{resp}");
+        let entries = resp["entries"].as_array().unwrap();
+        let results = resp["results"].as_array().unwrap();
+        assert_eq!(entries.len(), expected_count, "{resp}");
+        assert_eq!(results.len(), expected_count, "{resp}");
+        let entry_ids: Vec<u64> = entries.iter().map(|e| e["id"].as_u64().unwrap()).collect();
+        let result_ids: Vec<u64> = results
+            .iter()
+            .map(|r| r["catalog_id"].as_u64().unwrap())
+            .collect();
+        assert_eq!(entry_ids, result_ids, "entries and results diverged: {resp}");
+    };
+
+    // Kind scopes must match identically in both `entries` and `results`.
+    let stations = app.call(json!({"action": "search", "kind": "station", "query": "Signal"}));
+    assert_aligned(&stations, 1);
+    assert_eq!(stations["results"][0]["kind"], "station");
+
+    let feeds = app.call(json!({"action": "search", "kind": "feed"}));
+    assert_aligned(&feeds, 2);
+
+    let subs = app.call(json!({"action": "search", "kind": "subscription"}));
+    assert_aligned(&subs, 1);
+    assert_eq!(subs["results"][0]["catalog_id"], alpha_feed_id);
+
+    let favs = app.call(json!({"action": "search", "kind": "favorite"}));
+    assert_aligned(&favs, 1);
+    assert_eq!(favs["results"][0]["catalog_id"], station_id);
+
+    // Feed `id` scope must constrain BOTH `entries` and `results` to that feed's episodes.
+    let alpha_eps = app.call(json!({
+        "action": "search",
+        "kind": "episode",
+        "id": alpha_feed_id,
+        "query": "Signal Briefing"
+    }));
+    assert_aligned(&alpha_eps, 1);
+    assert_eq!(
+        alpha_eps["results"][0]["url"],
+        "http://127.0.0.1:18120/media/alpha-briefing.mp3"
+    );
+
+    let beta_eps = app.call(json!({
+        "action": "search",
+        "kind": "episode",
+        "id": beta_feed_id,
+        "query": "Signal Briefing"
+    }));
+    assert_aligned(&beta_eps, 1);
+    assert_eq!(
+        beta_eps["results"][0]["url"],
+        "http://127.0.0.1:18121/archive/beta-briefing.m4a"
+    );
+
+    // URL matching must work in both `entries` and `results`.
+    let by_url = app.call(json!({"action": "search", "query": "archive/beta-briefing.m4a"}));
+    assert_aligned(&by_url, 1);
+    assert_eq!(by_url["results"][0]["feed"], "http://127.0.0.1:18121/beta.atom");
+
+    let by_station_url = app.call(json!({"action": "search", "query": "127.0.0.1:18122/live/signal-fm"}));
+    assert_aligned(&by_station_url, 1);
+    assert_eq!(by_station_url["results"][0]["name"], "Signal Briefing FM");
+
+    // Publication date matching must work in both `entries` and `results`.
+    let by_date_alpha = app.call(json!({"action": "search", "query": "2026-04-12"}));
+    assert_aligned(&by_date_alpha, 1);
+    assert_eq!(by_date_alpha["results"][0]["published"], "2026-04-12");
+
+    let by_date_beta = app.call(json!({"action": "search", "kind": "episode", "query": "2025-11-03"}));
+    assert_aligned(&by_date_beta, 1);
+    assert_eq!(by_date_beta["results"][0]["published"], "2025-11-03");
+
+    // Structured country filter must also align `entries` and `results`.
+    let by_country = app.call(json!({"action": "search", "country": "Canada", "min_bitrate_kbps": 192}));
+    assert_aligned(&by_country, 1);
+    assert_eq!(by_country["results"][0]["catalog_id"], station_id);
+
+    // Scoped failure: unknown kind or unknown feed id fails cleanly without breaking valid search.
+    assert!(app
+        .failure(json!({"action": "search", "kind": "nonexistent"}))
+        .contains("Unknown directory filter"));
+    assert!(app
+        .failure(json!({"action": "search", "kind": "episode", "id": 999999}))
+        .contains("No catalog entry"));
+    let still_ok = app.call(json!({"action": "search", "kind": "station", "query": "Signal"}));
+    assert_aligned(&still_ok, 1);
+}

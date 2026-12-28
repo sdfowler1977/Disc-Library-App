@@ -18,7 +18,7 @@
 //!   catches DRM blackouts immediately and files finished captures into canonical
 //!   `Movies/` or `TV/<Show>/Season XX/` library folders via `media_organizer`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
@@ -6246,6 +6246,10 @@ pub struct RadioCatalogEntry {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct RadioCatalogQuery {
     pub query: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub feed: Option<String>,
     pub genre: Option<String>,
     pub country: Option<String>,
     pub language: Option<String>,
@@ -6279,17 +6283,8 @@ pub struct RadioStationCatalog {
 fn catalog_tokens(s: &str) -> Vec<String> {
     s.split(|c: char| !c.is_alphanumeric())
         .filter(|t| t.len() >= 2)
-        .map(|t| t.to_ascii_lowercase())
+        .map(|t| t.to_lowercase())
         .collect()
-}
-
-fn parse_m3u_attr(line: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    let start = line.find(&needle)? + needle.len();
-    let rest = &line[start..];
-    let end = rest.find('"')?;
-    let val = rest[..end].trim();
-    (!val.is_empty()).then(|| val.to_owned())
 }
 
 fn xml_unescape_radio(s: &str) -> String {
@@ -6490,6 +6485,10 @@ impl RadioStationCatalog {
             entry.country.as_str(),
             entry.language.as_str(),
             entry.codec.as_str(),
+            entry.raw_tags.as_str(),
+            entry.url.as_str(),
+            entry.published.as_str(),
+            entry.feed.as_str(),
         ]
         .into_iter()
         .chain(entry.tags.iter().map(String::as_str))
@@ -6555,292 +6554,11 @@ impl RadioStationCatalog {
         }
     }
 
-    /// Import stations from M3U/M3U8, PLS, XSPF, Icecast YP XML, or JSON/NDJSON directory text.
+    /// Import stations, feeds, and episodes from OPML, RSS, Atom, HLS, M3U/M3U8,
+    /// PLS, XSPF, Icecast YP XML, or JSON/NDJSON directory text using the unified
+    /// format-aware parser and merge path.
     pub fn import_text(&mut self, text: &str) -> R<usize> {
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            return Ok(0);
-        }
-        let mut parsed = Vec::<RadioCatalogEntry>::new();
-        if trimmed.to_ascii_lowercase().starts_with("[playlist]")
-            || trimmed.to_ascii_lowercase().contains("\n[playlist]")
-        {
-            // Shoutcast PLS format (`File1=...`, `Title1=...`)
-            let mut files: BTreeMap<usize, String> = BTreeMap::new();
-            let mut titles: BTreeMap<usize, String> = BTreeMap::new();
-            for line in trimmed.lines() {
-                if let Some((k, v)) = line.split_once('=') {
-                    let kl = k.trim().to_ascii_lowercase();
-                    let val = v.trim().to_owned();
-                    if let Some(num) = kl.strip_prefix("file").and_then(|n| n.parse::<usize>().ok()) {
-                        files.insert(num, val);
-                    } else if let Some(num) =
-                        kl.strip_prefix("title").and_then(|n| n.parse::<usize>().ok())
-                    {
-                        titles.insert(num, val);
-                    }
-                }
-            }
-            for (num, url) in files {
-                let name = titles
-                    .get(&num)
-                    .cloned()
-                    .unwrap_or_else(|| format!("PLS Station {num}"));
-                let codec = radio_extension_for_content_type("", &url).to_owned();
-                parsed.push(RadioCatalogEntry {
-                    id: format!("pls-{}", self.entries.len() + parsed.len() + 1),
-                    name,
-                    url,
-                    genre: String::new(),
-                    country: String::new(),
-                    language: String::new(),
-                    codec,
-                    bitrate_kbps: 128,
-                    tags: Vec::new(),
-                    favorite: false,
-                    homepage: None,
-                    ..RadioCatalogEntry::default()
-                });
-            }
-        } else if trimmed.starts_with('[') || trimmed.starts_with('{') {
-            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(trimmed) {
-                for (i, item) in arr.into_iter().enumerate() {
-                    if let Some(entry) = Self::entry_from_json(&item, i) {
-                        parsed.push(entry);
-                    }
-                }
-            } else if let Ok(obj) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if let Some(arr) = obj.get("stations").or_else(|| obj.get("entries")).and_then(|v| v.as_array()) {
-                    for (i, item) in arr.iter().enumerate() {
-                        if let Some(entry) = Self::entry_from_json(item, i) {
-                            parsed.push(entry);
-                        }
-                    }
-                } else if let Some(entry) = Self::entry_from_json(&obj, 0) {
-                    parsed.push(entry);
-                }
-            } else {
-                // NDJSON: one JSON object per line
-                for (i, line) in trimmed.lines().enumerate() {
-                    let l = line.trim();
-                    if l.is_empty() {
-                        continue;
-                    }
-                    if let Ok(item) = serde_json::from_str::<serde_json::Value>(l) {
-                        if let Some(entry) = Self::entry_from_json(&item, i) {
-                            parsed.push(entry);
-                        }
-                    }
-                }
-            }
-        } else if trimmed.starts_with('<') {
-            // Icecast YP XML `<entry>` or XSPF `<track>`
-            let icecast_entries = extract_xml_blocks(trimmed, "entry");
-            if !icecast_entries.is_empty() {
-                for (i, block) in icecast_entries.into_iter().enumerate() {
-                    let Some(url) = extract_xml_tag(block, "listen_url") else {
-                        continue;
-                    };
-                    let name = extract_xml_tag(block, "server_name")
-                        .unwrap_or_else(|| format!("Station {}", i + 1));
-                    let genre = extract_xml_tag(block, "genre").unwrap_or_default();
-                    let bitrate = extract_xml_tag(block, "bitrate")
-                        .and_then(|b| b.parse::<u32>().ok())
-                        .unwrap_or(128);
-                    let stype = extract_xml_tag(block, "server_type").unwrap_or_default();
-                    let codec = radio_extension_for_content_type(&stype, &url).to_owned();
-                    parsed.push(RadioCatalogEntry {
-                        id: format!("icecast-{}", self.entries.len() + parsed.len() + 1),
-                        name,
-                        url,
-                        genre: genre.clone(),
-                        country: String::new(),
-                        language: String::new(),
-                        codec,
-                        bitrate_kbps: bitrate,
-                        tags: catalog_tokens(&genre),
-                        favorite: false,
-                        homepage: None,
-                        ..RadioCatalogEntry::default()
-                    });
-                }
-            }
-            let xspf_tracks = extract_xml_blocks(trimmed, "track");
-            for (i, block) in xspf_tracks.into_iter().enumerate() {
-                let Some(url) = extract_xml_tag(block, "location") else {
-                    continue;
-                };
-                let name = extract_xml_tag(block, "title")
-                    .unwrap_or_else(|| format!("Station {}", i + 1));
-                let genre = extract_xml_tag(block, "annotation").unwrap_or_default();
-                let codec = radio_extension_for_content_type("", &url).to_owned();
-                parsed.push(RadioCatalogEntry {
-                    id: format!("xspf-{}", self.entries.len() + parsed.len() + 1),
-                    name,
-                    url,
-                    genre: genre.clone(),
-                    country: String::new(),
-                    language: String::new(),
-                    codec,
-                    bitrate_kbps: 128,
-                    tags: catalog_tokens(&genre),
-                    favorite: false,
-                    homepage: extract_xml_tag(block, "info"),
-                    ..RadioCatalogEntry::default()
-                });
-            }
-        } else {
-            // M3U / M3U8 playlist (`#EXTINF:-1 group-title="..." tvg-country="...",Station Name`)
-            let mut pending_name: Option<String> = None;
-            let mut pending_genre = String::new();
-            let mut pending_country = String::new();
-            let mut pending_lang = String::new();
-            for line in trimmed.lines() {
-                let l = line.trim();
-                if l.is_empty() {
-                    continue;
-                }
-                if l.starts_with("#EXTINF:") {
-                    pending_genre = parse_m3u_attr(l, "group-title").unwrap_or_default();
-                    pending_country = parse_m3u_attr(l, "tvg-country").unwrap_or_default();
-                    pending_lang = parse_m3u_attr(l, "tvg-language").unwrap_or_default();
-                    if let Some((_, title)) = l.rsplit_once(',') {
-                        let t = title.trim();
-                        if !t.is_empty() {
-                            pending_name = Some(t.to_owned());
-                        }
-                    }
-                } else if !l.starts_with('#') {
-                    let url = l.to_owned();
-                    let name = pending_name
-                        .take()
-                        .unwrap_or_else(|| format!("Station {}", self.entries.len() + parsed.len() + 1));
-                    let codec = radio_extension_for_content_type("", &url).to_owned();
-                    parsed.push(RadioCatalogEntry {
-                        id: format!("m3u-{}", self.entries.len() + parsed.len() + 1),
-                        name,
-                        url,
-                        genre: std::mem::take(&mut pending_genre),
-                        country: std::mem::take(&mut pending_country),
-                        language: std::mem::take(&mut pending_lang),
-                        codec,
-                        bitrate_kbps: 128,
-                        tags: Vec::new(),
-                        favorite: false,
-                        homepage: None,
-                        ..RadioCatalogEntry::default()
-                    });
-                }
-            }
-        }
-
-        let mut existing_urls: HashSet<String> =
-            self.entries.iter().map(|e| e.url.clone()).collect();
-        let mut added = 0usize;
-        for entry in parsed {
-            if !is_capturable_radio_url(&entry.url) || !existing_urls.insert(entry.url.clone()) {
-                continue;
-            }
-            let idx = self.entries.len();
-            self.entries.push(entry);
-            self.index_entry(idx);
-            added += 1;
-        }
-        self.indexed_len = self.entries.len();
-        Ok(added)
-    }
-
-    fn entry_from_json(item: &serde_json::Value, idx: usize) -> Option<RadioCatalogEntry> {
-        let url = item
-            .get("url_resolved")
-            .or_else(|| item.get("url"))
-            .or_else(|| item.get("stream_url"))
-            .and_then(|v| v.as_str())?
-            .trim()
-            .to_owned();
-        if url.is_empty() {
-            return None;
-        }
-        let name = item
-            .get("name")
-            .or_else(|| item.get("title"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("Radio Station")
-            .trim()
-            .to_owned();
-        let id = item
-            .get("stationuuid")
-            .or_else(|| item.get("id"))
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("json-{}", idx + 1));
-        let tags: Vec<String> = match item.get("tags") {
-            Some(serde_json::Value::Array(arr)) => arr
-                .iter()
-                .filter_map(|v| v.as_str())
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            Some(serde_json::Value::String(s)) => s
-                .split(',')
-                .map(|t| t.trim().to_owned())
-                .filter(|t| !t.is_empty())
-                .collect(),
-            _ => Vec::new(),
-        };
-        let genre = item
-            .get("genre")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| tags.first().cloned())
-            .unwrap_or_default();
-        let country = item
-            .get("country")
-            .or_else(|| item.get("countrycode"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let language = item
-            .get("language")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned();
-        let codec = item
-            .get("codec")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.trim().to_ascii_lowercase())
-            .unwrap_or_else(|| radio_extension_for_content_type("", &url).to_owned());
-        let bitrate_kbps = item
-            .get("bitrate_kbps")
-            .or_else(|| item.get("bitrate"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(128) as u32;
-        let favorite = item.get("favorite").and_then(|v| v.as_bool()).unwrap_or(false);
-        let homepage = item
-            .get("homepage")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
-        Some(RadioCatalogEntry {
-            id,
-            name,
-            url,
-            genre,
-            country,
-            language,
-            codec,
-            bitrate_kbps,
-            tags,
-            favorite,
-            homepage,
-            ..RadioCatalogEntry::default()
-        })
+        crate::radio_catalog::import_text_with_base(self, text, None)
     }
 
     pub fn import_url(
@@ -6851,11 +6569,11 @@ impl RadioStationCatalog {
     ) -> R<usize> {
         let bytes = fetch_url(url, headers, timeout)?;
         let text = String::from_utf8_lossy(&bytes);
-        self.import_text(&text)
+        crate::radio_catalog::import_text_with_base(self, &text, Some(url))
     }
 
-    /// Search across up to 100,000+ stations using the inverted token index plus
-    /// structured genre/country/language/codec/min_bitrate/favorite filters.
+    /// Search across up to 100,000+ entries using the inverted token index plus
+    /// kind/feed scope and structured genre/country/language/codec/min_bitrate/favorite filters.
     pub fn search(&mut self, query: &RadioCatalogQuery) -> (usize, Vec<RadioCatalogEntry>) {
         self.ensure_index();
         let mut query_tokens = Vec::new();
@@ -6864,7 +6582,7 @@ impl RadioStationCatalog {
                 query_tokens.extend(catalog_tokens(t));
             }
         }
-        let candidates: Vec<usize> = if !query_tokens.is_empty() {
+        let candidates: Vec<usize> = if self.entries.len() > 4096 && !query_tokens.is_empty() {
             // Intersect posting lists starting from the smallest posting list for O(min-posting) speed.
             let mut lists: Vec<&[usize]> = Vec::with_capacity(query_tokens.len());
             for tok in &query_tokens {
@@ -6911,19 +6629,43 @@ impl RadioStationCatalog {
                 return true;
             };
             let nt = n.trim();
-            nt.is_empty() || hay.to_ascii_lowercase().contains(&nt.to_ascii_lowercase())
+            nt.is_empty() || hay.to_lowercase().contains(&nt.to_lowercase())
         };
         let q_terms: Vec<String> = query
             .query
             .as_deref()
             .unwrap_or("")
             .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
+            .map(|t| t.to_lowercase())
             .collect();
 
         let mut matched = Vec::new();
         for idx in candidates {
             let e = &self.entries[idx];
+            if let Some(ref kind) = query.kind {
+                let kind_ok = match kind.as_str() {
+                    "" => true,
+                    "favorite" => e.favorite,
+                    "recent" => self.recent.contains(&e.catalog_id),
+                    "subscription" => e.subscribed,
+                    other => {
+                        let entry_kind = if e.kind.is_empty() {
+                            "station"
+                        } else {
+                            e.kind.as_str()
+                        };
+                        entry_kind == other
+                    }
+                };
+                if !kind_ok {
+                    continue;
+                }
+            }
+            if let Some(ref feed_url) = query.feed {
+                if e.feed != *feed_url {
+                    continue;
+                }
+            }
             if query.favorites_only && !e.favorite {
                 continue;
             }
@@ -6946,15 +6688,19 @@ impl RadioStationCatalog {
             }
             if !q_terms.is_empty() {
                 let hay = format!(
-                    "{} {} {} {} {} {}",
+                    "{} {} {} {} {} {} {} {} {} {}",
                     e.name,
                     e.genre,
                     e.country,
                     e.language,
                     e.codec,
-                    e.tags.join(" ")
+                    e.tags.join(" "),
+                    e.raw_tags,
+                    e.url,
+                    e.published,
+                    e.feed,
                 )
-                .to_ascii_lowercase();
+                .to_lowercase();
                 if !q_terms.iter().all(|term| hay.contains(term)) {
                     continue;
                 }
@@ -7569,7 +7315,7 @@ pub fn load_radio_podcast_settings() -> crate::settings_registry::SettingsRegist
                         }
                     }
                     crate::settings_registry::ValueType::Int => {
-                        raw_env.trim().parse::<i64>().ok().map(SettingValue::Int)
+                        raw_env.trim().parse::<i128>().ok().map(SettingValue::Int)
                     }
                     crate::settings_registry::ValueType::Float => {
                         raw_env.trim().parse::<f64>().ok().map(SettingValue::Float)
@@ -9150,6 +8896,33 @@ seg0.ts
         });
         assert_eq!(fav_total, 1);
         assert_eq!(favs[0].id, "dir-42000");
+
+        // Verify inline OPML, RSS, Atom, and HLS text imports plus kind/feed/URL/date search.
+        let opml = r#"<opml version="2.0"><body><outline text="News"><outline title="Daily Wire" xmlUrl="http://127.0.0.1/wire.rss"/></outline></body></opml>"#;
+        let rss = r#"<rss version="2.0"><channel><title>Signal Lab</title><link rel="self" href="http://127.0.0.1/signallab.rss"/><item><guid>sl-1</guid><title>Acoustic Check</title><pubDate>2026-09-15</pubDate><enclosure url="http://127.0.0.1/media/acoustic-check.mp3" type="audio/mpeg"/></item></channel></rss>"#;
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom"><title>Atom Bench</title><link rel="self" href="http://127.0.0.1/bench.atom"/><entry><id>ab-1</id><title>Room Modes</title><published>2026-10-01</published><link rel="enclosure" type="audio/mp4" href="http://127.0.0.1/media/room-modes.m4a"/></entry></feed>"#;
+        let hls = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=192000,CODECS=\"mp4a.40.2\"\nhttp://127.0.0.1/hls/stream.m3u8\n";
+        assert_eq!(catalog.import_text(opml).unwrap(), 1);
+        assert_eq!(catalog.import_text(rss).unwrap(), 2);
+        assert_eq!(catalog.import_text(atom).unwrap(), 2);
+        assert_eq!(catalog.import_text(hls).unwrap(), 1);
+
+        let (ep_total, ep_hits) = catalog.search(&RadioCatalogQuery {
+            kind: Some("episode".into()),
+            feed: Some("http://127.0.0.1/signallab.rss".into()),
+            query: Some("2026-09-15 acoustic-check.mp3".into()),
+            ..Default::default()
+        });
+        assert_eq!(ep_total, 1);
+        assert_eq!(ep_hits[0].name, "Acoustic Check");
+
+        let (atom_total, atom_hits) = catalog.search(&RadioCatalogQuery {
+            kind: Some("episode".into()),
+            query: Some("2026-10-01".into()),
+            ..Default::default()
+        });
+        assert_eq!(atom_total, 1);
+        assert_eq!(atom_hits[0].url, "http://127.0.0.1/media/room-modes.m4a");
     }
 
     #[test]

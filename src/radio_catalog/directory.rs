@@ -21,6 +21,10 @@ pub(crate) struct Entry {
     pub duration: String,
     pub favorite: bool,
     pub subscribed: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub country: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub language: String,
 }
 
 impl Entry {
@@ -40,8 +44,15 @@ impl Entry {
 
     pub fn matches(&self, query: &str) -> bool {
         let fields = format!(
-            "{} {} {} {} {} {}",
-            self.title, self.tags, self.url, self.codec, self.published, self.feed
+            "{} {} {} {} {} {} {} {}",
+            self.title,
+            self.tags,
+            self.country,
+            self.language,
+            self.url,
+            self.codec,
+            self.published,
+            self.feed
         )
         .to_lowercase();
         query
@@ -49,6 +60,10 @@ impl Entry {
             .split_whitespace()
             .all(|word| fields.contains(word))
     }
+}
+
+pub(super) fn inline_base_url() -> RadioUrl {
+    RadioUrl::parse("http://inline.invalid/").expect("valid inline sentinel URL")
 }
 
 pub(super) struct Listing {
@@ -191,6 +206,20 @@ fn collect_enclosures<'a>(
     }
 }
 
+fn feed_self_url(channel: &XmlElement, base: &RadioUrl) -> Option<RadioUrl> {
+    channel.child_elements().find_map(|el| {
+        if !el.has_local_name("link") || !el.attr("rel").eq_ignore_ascii_case("self") {
+            return None;
+        }
+        let href = el.attr("href");
+        if href.is_empty() {
+            return None;
+        }
+        let url = join(base, href).ok()?;
+        is_usable_url(&url).then_some(url)
+    })
+}
+
 fn feed(root: &XmlElement, base: &RadioUrl, identity: &RadioUrl) -> R<Listing> {
     let root_base = effective_base(root, base);
     let atom = root.has_local_name("feed");
@@ -205,9 +234,8 @@ fn feed(root: &XmlElement, base: &RadioUrl, identity: &RadioUrl) -> R<Listing> {
         (ch, cb)
     };
     let name = channel.child_text(&["title"]);
-    let mut show = Entry::new("feed", &name, identity);
-    show.tags = channel.child_text(&["language"]);
-    let mut rows = vec![show];
+    let lang = channel.child_text(&["language"]);
+    let mut episodes = Vec::new();
     let mut items = 0usize;
     let item_tag = if atom { "entry" } else { "item" };
     for item in channel
@@ -224,18 +252,47 @@ fn feed(root: &XmlElement, base: &RadioUrl, identity: &RadioUrl) -> R<Listing> {
             continue;
         };
         let mut episode = Entry::new("episode", &item.child_text(&["title"]), &url);
-        episode.feed = identity.to_string();
         episode.tags = name.clone();
         episode.guid = item.child_text(&["guid", "id"]);
         episode.published = item.child_text(&["pubDate", "published", "updated", "date"]);
         episode.duration = item.child_text(&["duration"]);
         episode.bitrate_kbps = rate;
         episode.codec = mime.into();
-        rows.push(episode);
+        episodes.push(episode);
     }
-    if items > 0 && rows.len() == 1 {
+    if items > 0 && episodes.is_empty() {
         return Err("Feed contains no usable media enclosures".into());
     }
+    let resolved_identity = if is_usable_url(identity) {
+        identity.clone()
+    } else if let Some(self_url) = feed_self_url(channel, &channel_base) {
+        self_url
+    } else {
+        let fallback_hint = channel.child_text(&["id", "link"]);
+        let first_ep_url = episodes.first().map(|e| e.url.as_str()).unwrap_or("");
+        let seed = format!(
+            "{}|{}|{}|{}",
+            if atom { "atom" } else { "rss" },
+            name,
+            fallback_hint,
+            if name.is_empty() && fallback_hint.is_empty() {
+                first_ep_url
+            } else {
+                ""
+            }
+        );
+        RadioUrl::parse(&format!("file:///inline-feed/{}.xml", safe_unique_tag(&seed)))?
+    };
+    let identity_str = resolved_identity.to_string();
+    let mut show = Entry::new("feed", &name, &resolved_identity);
+    show.tags = lang.clone();
+    show.language = lang;
+    for ep in &mut episodes {
+        ep.feed = identity_str.clone();
+    }
+    let mut rows = Vec::with_capacity(1 + episodes.len());
+    rows.push(show);
+    rows.extend(episodes);
     Listing::new(if atom { "atom" } else { "rss" }, rows)
 }
 
@@ -343,25 +400,47 @@ fn xml_document(text: &str, base: &RadioUrl, identity: &RadioUrl) -> R<Listing> 
 }
 
 fn json_directory(text: &str, base: &RadioUrl) -> R<Listing> {
-    let data: Value = serde_json::from_str(text).map_err(err)?;
-    let list = data
-        .as_array()
-        .or_else(|| {
-            ["stations", "feeds", "results", "podcasts", "entries"]
+    let mut default_podcast = false;
+    let items: Vec<Value> = match serde_json::from_str::<Value>(text) {
+        Ok(data) => {
+            default_podcast = data["feeds"].is_array() || data["podcasts"].is_array();
+            if let Some(arr) = data.as_array() {
+                arr.clone()
+            } else if let Some(arr) = ["stations", "feeds", "results", "podcasts", "entries"]
                 .iter()
                 .find_map(|k| data[k].as_array())
-        })
-        .ok_or("Missing directory array")?;
+            {
+                arr.clone()
+            } else if data.is_object() {
+                vec![data]
+            } else {
+                return Err("Missing directory array".into());
+            }
+        }
+        Err(first_err) => {
+            // Support newline-delimited JSON (NDJSON) objects.
+            let mut ndjson = Vec::new();
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                let item = serde_json::from_str::<Value>(line).map_err(|_| err(&first_err))?;
+                if item.is_object() {
+                    ndjson.push(item);
+                }
+            }
+            if ndjson.is_empty() {
+                return Err(err(first_err));
+            }
+            ndjson
+        }
+    };
     let mut rows = Vec::new();
-    for item in list {
+    for item in &items {
         let field = |keys: &[&str]| {
             keys.iter()
                 .find_map(|k| item[k].as_str().filter(|s| !s.is_empty()))
                 .unwrap_or("")
         };
         let feed_url = field(&["feedUrl", "feed_url", "xmlUrl", "feedURL"]);
-        let podcast =
-            !feed_url.is_empty() || data["feeds"].is_array() || data["podcasts"].is_array();
+        let podcast = !feed_url.is_empty() || default_podcast;
         let link = if feed_url.is_empty() {
             field(&["url_resolved", "url", "stream_url", "stream", "listen_url"])
         } else {
@@ -378,8 +457,19 @@ fn json_directory(text: &str, base: &RadioUrl) -> R<Listing> {
             field(&["name", "title", "collectionName", "trackName"]),
             &url,
         );
-        row.tags = [
-            "tags",
+        let mut tag_parts: Vec<&str> = Vec::new();
+        match &item["tags"] {
+            Value::String(s) if !s.trim().is_empty() => tag_parts.push(s.trim()),
+            Value::Array(arr) => {
+                for v in arr {
+                    if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        tag_parts.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+        for k in [
             "country",
             "countrycode",
             "language",
@@ -387,11 +477,14 @@ fn json_directory(text: &str, base: &RadioUrl) -> R<Listing> {
             "primaryGenreName",
             "author",
             "artistName",
-        ]
-        .iter()
-        .filter_map(|k| item[k].as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
+        ] {
+            if let Some(s) = item[k].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                tag_parts.push(s);
+            }
+        }
+        row.tags = tag_parts.join(" ");
+        row.country = field(&["country", "countrycode"]).into();
+        row.language = field(&["language"]).into();
         row.codec = field(&["codec", "type"]).into();
         row.bitrate_kbps = item["bitrate_kbps"]
             .as_u64()
@@ -439,20 +532,27 @@ fn hls(text: &str, base: &RadioUrl) -> R<Listing> {
                         .unwrap_or("")
                 };
                 if field("TYPE") == "AUDIO" && !field("URI").is_empty() {
-                    let uri = join(base, field("URI"))?;
-                    let row = Entry::new("station", field("NAME"), &uri);
-                    if field("DEFAULT") == "YES" {
-                        rows.insert(0, row);
-                    } else {
-                        rows.push(row);
+                    if let Ok(uri) = join(base, field("URI")) {
+                        if is_usable_url(&uri) {
+                            let row = Entry::new("station", field("NAME"), &uri);
+                            if field("DEFAULT") == "YES" {
+                                rows.insert(0, row);
+                            } else {
+                                rows.push(row);
+                            }
+                        }
                     }
                 }
             }
             for v in variants {
-                let mut row = Entry::new("station", "", &location(&v.uri)?);
-                row.bitrate_kbps = v.bandwidth / 1000;
-                row.codec = v.codecs.unwrap_or_default();
-                rows.push(row);
+                if let Ok(url) = location(&v.uri) {
+                    if is_usable_url(&url) {
+                        let mut row = Entry::new("station", "", &url);
+                        row.bitrate_kbps = v.bandwidth / 1000;
+                        row.codec = v.codecs.unwrap_or_default();
+                        rows.push(row);
+                    }
+                }
             }
             Listing::new("hls_master", rows)
         }
@@ -476,7 +576,17 @@ fn hls(text: &str, base: &RadioUrl) -> R<Listing> {
                     return Err(reason.clone());
                 }
             }
-            let mut row = Entry::new("station", "", base);
+            let parsed_segments = media_segments(text, segments)?;
+            let target_url = if is_usable_url(base) {
+                base.clone()
+            } else {
+                parsed_segments
+                    .iter()
+                    .filter_map(|s| location(&s.data.uri).ok())
+                    .find(is_usable_url)
+                    .ok_or("No usable entries in hls_media")?
+            };
+            let mut row = Entry::new("station", "", &target_url);
             row.codec = "HLS".into();
             Ok(Listing {
                 format: "hls_media",
@@ -484,11 +594,18 @@ fn hls(text: &str, base: &RadioUrl) -> R<Listing> {
                 media: Some(Media {
                     target_duration,
                     endlist,
-                    segments: media_segments(text, segments)?,
+                    segments: parsed_segments,
                 }),
             })
         }
     }
+}
+
+fn m3u_attr<'a>(info: &'a str, key: &str) -> &'a str {
+    let needle = format!("{key}=\"");
+    info.split_once(&needle)
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .map_or("", |(val, _)| val.trim())
 }
 
 pub(super) fn parse(text: &str, base: &RadioUrl, identity: &RadioUrl) -> R<Listing> {
@@ -529,16 +646,17 @@ pub(super) fn parse(text: &str, base: &RadioUrl, identity: &RadioUrl) -> R<Listi
     }
     let mut title = "";
     let mut tags = "";
+    let mut country = "";
+    let mut language = "";
     let mut bitrate = 0;
     let playlist =
         text.starts_with("#EXTM3U") || matches!(extension(base).as_str(), "m3u" | "m3u8");
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         if let Some(info) = line.strip_prefix("#EXTINF:") {
             title = info.split_once(',').map_or("", |p| p.1);
-            tags = info
-                .split_once("group-title=\"")
-                .and_then(|(_, s)| s.split_once('"'))
-                .map_or("", |p| p.0);
+            tags = m3u_attr(info, "group-title");
+            country = m3u_attr(info, "tvg-country");
+            language = m3u_attr(info, "tvg-language");
         } else if let Some(value) = line.strip_prefix("#EXTGRP:") {
             tags = value;
         } else if let Some(value) = line.strip_prefix("#EXTBR:") {
@@ -551,12 +669,16 @@ pub(super) fn parse(text: &str, base: &RadioUrl, identity: &RadioUrl) -> R<Listi
                 if is_usable_url(&url) {
                     let mut row = Entry::new("station", title, &url);
                     row.tags = tags.into();
+                    row.country = country.into();
+                    row.language = language.into();
                     row.bitrate_kbps = bitrate;
                     rows.push(row);
                 }
             }
             title = "";
             tags = "";
+            country = "";
+            language = "";
             bitrate = 0;
         }
     }
