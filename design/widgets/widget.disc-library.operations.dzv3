@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8f086fdcc1e6a323b1547f82a61054527de7d32d058fd52443fd950d78709aae",
+  "content_digest": "sha256:c33c3552b50627ddc52e4838526699aa54434f4929d465e011b9903a0c5159fb",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -205,6 +205,31 @@
         "accelerator:choice:auto|gpu|npu|cpu",
         "audio_sync_max_offset_ms:uint",
         "audio_resync_horizon_ms:uint"
+      ]
+    },
+    "ab_compare": {
+      "label": "A/B comparison",
+      "fields": [
+        "source:path",
+        "second:path",
+        "output:path",
+        "mode:choice:side_by_side|split_horizontal|split_vertical|difference|heatmap",
+        "alignment:choice:frame|time",
+        "reference:choice:first|second",
+        "split_ratio:float",
+        "difference_gain:float",
+        "metrics:bool",
+        "video_codec:choice:auto|h264|h264_intra|hevc|prores|prores_hq|prores_lt|prores_proxy",
+        "rate_control:choice:vbr|cbr|crf|cqp|lossless|abr",
+        "multipass:choice:single|quarter_res|full_res",
+        "video_bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "qp_crf:uint",
+        "cfr:bool",
+        "keyframe_interval:uint",
+        "preset:choice:ultrafast|fast|balanced|quality|max_quality|low_latency",
+        "profile:choice:baseline|main|high",
+        "output_fps:text"
       ]
     },
     "alpha_channel_export": {

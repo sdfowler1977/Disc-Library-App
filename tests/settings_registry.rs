@@ -1659,6 +1659,32 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
 }
 
 #[test]
+fn ab_compare_and_child_keys_map_to_nle_color_category() {
+    let registry = SettingsRegistry::new();
+    for key in [
+        "ab_compare",
+        "ab_compare.mode",
+        "ab_compare.reference",
+        "ab_compare.alignment",
+        "ab_compare.split_ratio",
+        "ab_compare.difference_gain",
+        "ab_compare.metrics",
+    ] {
+        assert!(
+            registry.descriptor(key).is_some(),
+            "{key} must be registered in SettingsRegistry"
+        );
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "nle_color",
+            "{key} must belong to the nle_color Settings category"
+        );
+    }
+    assert_eq!(registry.get_text("ab_compare.reference").unwrap(), "first");
+    assert_eq!(registry.get_text("ab_compare.alignment").unwrap(), "frame");
+}
+
+#[test]
 fn broadcast_streaming_discovery_and_ingest_settings_are_accessible_and_tunable_in_both_modes() {
     let required_both_mode_keys = [
         // Streaming / Broadcast Studio floor

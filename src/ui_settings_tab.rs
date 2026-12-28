@@ -403,6 +403,9 @@ impl App {
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
         }
+        if key == "ab_compare" || key.starts_with("ab_compare.") {
+            self.sync_ab_compare_bool_defaults();
+        }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
         Ok(())
@@ -1712,6 +1715,7 @@ impl App {
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.sync_ab_compare_bool_defaults();
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
@@ -1748,6 +1752,7 @@ impl App {
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.enforce_preview_cache_budget();
                     self.sync_window_scale();
+                    self.sync_ab_compare_bool_defaults();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
                 }));
@@ -2016,6 +2021,9 @@ impl App {
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();
+                }
+                if setting_key == "ab_compare" || setting_key.starts_with("ab_compare.") {
+                    self.sync_ab_compare_bool_defaults();
                 }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");

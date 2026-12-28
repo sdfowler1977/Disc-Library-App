@@ -85,6 +85,8 @@ pub mod media_pipeline {
     pub mod av1_cdf;
     #[path = "av1_dsp.rs"]
     pub mod av1_dsp;
+    #[path = "av1_comparison_codec.rs"]
+    pub mod av1_comparison_codec;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]

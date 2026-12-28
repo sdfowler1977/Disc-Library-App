@@ -2145,6 +2145,55 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "ab_compare" => {
+            let allowed: &[&str] = &[
+                "source",
+                "second",
+                "output",
+                "reference",
+                "alignment",
+                "mode",
+                "split_ratio",
+                "difference_gain",
+                "metrics",
+                "video_codec",
+                "rate_control",
+                "multipass",
+                "video_bitrate_kbps",
+                "max_bitrate_kbps",
+                "qp_crf",
+                "cfr",
+                "output_fps",
+                "keyframe_interval",
+                "preset",
+                "profile",
+            ];
+            reject_unknown_fields(&Value::Object(fields.clone()), "ab_compare", allowed)?;
+            for (field, choices) in [("reference", ["first", "second"]), ("alignment", ["frame", "time"])] {
+                if fields.get(field).is_some_and(|v| !v.as_str().is_some_and(|s| choices.contains(&s))) {
+                    return Err(format!("Invalid comparison {field}"));
+                }
+            }
+            for required in ["source", "second", "output"] {
+                let value = fields
+                    .get(required)
+                    .ok_or_else(|| format!("The A/B comparison needs {required}"))?;
+                let text = value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .ok_or_else(|| format!("The ab_compare {required} must name a file"))?;
+                if Path::new(text)
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return Err(format!(
+                        "The ab_compare {required} path must not contain parent directory traversal ('..')"
+                    ));
+                }
+            }
+            validate_ab_compare_option_fields(fields, true)?;
+        }
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
@@ -2663,6 +2712,201 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         _ => {}
     }
     Ok(())
+}
+
+fn validate_ab_compare_option_fields(
+    fields: &serde_json::Map<String, Value>,
+    allow_null: bool,
+) -> R<()> {
+    for (field, choices) in [
+        ("reference", &["first", "second"][..]),
+        ("alignment", &["frame", "time"][..]),
+    ] {
+        if let Some(val) = fields.get(field) {
+            if !(allow_null && val.is_null())
+                && !val.as_str().is_some_and(|s| choices.contains(&s))
+            {
+                return Err(format!("Invalid comparison {field}"));
+            }
+        }
+    }
+    if let Some(mode) = fields.get("mode") {
+        if !(allow_null && mode.is_null()) {
+            mode.as_str()
+                .and_then(|text| {
+                    [
+                        "side_by_side",
+                        "split_horizontal",
+                        "split_vertical",
+                        "difference",
+                        "heatmap",
+                    ]
+                    .contains(&text)
+                    .then_some(())
+                })
+                .ok_or("The ab_compare mode must be side_by_side, split_horizontal, split_vertical, difference or heatmap")?;
+        }
+    }
+    if let Some(ratio) = fields.get("split_ratio") {
+        if !(allow_null && ratio.is_null()) {
+            let number = ratio
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or("The ab_compare split_ratio must be a finite number")?;
+            if !(0.0..=1.0).contains(&number) {
+                return Err("The ab_compare split_ratio must sit between 0 and 1".into());
+            }
+        }
+    }
+    if let Some(gain) = fields.get("difference_gain") {
+        if !(allow_null && gain.is_null()) {
+            let number = gain
+                .as_f64()
+                .filter(|n| n.is_finite())
+                .ok_or("The ab_compare difference_gain must be a finite number")?;
+            if number <= 0.0 {
+                return Err("The ab_compare difference_gain must be larger than zero".into());
+            }
+        }
+    }
+    if let Some(metrics) = fields.get("metrics") {
+        if !(allow_null && metrics.is_null()) {
+            metrics
+                .as_bool()
+                .ok_or("The ab_compare metrics flag must be a switch")?;
+        }
+    }
+    for (field, choices) in [
+        (
+            "video_codec",
+            &[
+                "auto",
+                "h264",
+                "h264_intra",
+                "hevc",
+                "prores",
+                "prores_hq",
+                "prores_lt",
+                "prores_proxy",
+            ][..],
+        ),
+        (
+            "rate_control",
+            &["vbr", "cbr", "crf", "cqp", "lossless", "abr"][..],
+        ),
+        ("multipass", &["single", "quarter_res", "full_res"][..]),
+        (
+            "preset",
+            &[
+                "ultrafast",
+                "fast",
+                "balanced",
+                "quality",
+                "max_quality",
+                "low_latency",
+            ][..],
+        ),
+        (
+            "profile",
+            &["baseline", "main", "high"][..],
+        ),
+    ] {
+        if let Some(val) = fields.get(field) {
+            if !(allow_null && val.is_null()) {
+                let text = val
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .ok_or_else(|| format!("The ab_compare {field} must be text"))?;
+                if !choices.contains(&text.as_str()) {
+                    return Err(format!(
+                        "Unknown ab_compare {field} {text:?}; expected one of {}",
+                        choices.join(", ")
+                    ));
+                }
+            }
+        }
+    }
+    let mut target_kbps: Option<u64> = None;
+    if let Some(val) = fields.get("video_bitrate_kbps") {
+        if !(allow_null && val.is_null()) {
+            let n = val
+                .as_u64()
+                .filter(|&v| v > 0 && v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare video_bitrate_kbps must be a positive integer")?;
+            target_kbps = Some(n);
+        }
+    }
+    if let Some(val) = fields.get("max_bitrate_kbps") {
+        if !(allow_null && val.is_null()) {
+            let n = val
+                .as_u64()
+                .filter(|&v| v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare max_bitrate_kbps must be a non-negative integer")?;
+            if n > 0 {
+                let effective_target = target_kbps.unwrap_or(6000);
+                if n < effective_target {
+                    return Err(format!(
+                        "The ab_compare max_bitrate_kbps ({n}) must be at least video_bitrate_kbps ({effective_target})"
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(val) = fields.get("qp_crf") {
+        if !(allow_null && val.is_null()) {
+            val.as_u64()
+                .filter(|&v| v <= 51)
+                .ok_or("The ab_compare qp_crf must be an integer between 0 and 51")?;
+        }
+    }
+    if let Some(val) = fields.get("cfr") {
+        if !(allow_null && val.is_null()) {
+            val.as_bool()
+                .ok_or("The ab_compare cfr flag must be a switch")?;
+        }
+    }
+    if let Some(val) = fields.get("output_fps") {
+        if !(allow_null && val.is_null()) {
+            crate::comparison::parse_output_fps(val)?;
+        }
+    }
+    if let Some(val) = fields.get("keyframe_interval") {
+        if !(allow_null && val.is_null()) {
+            val.as_u64()
+                .filter(|&v| v <= u64::from(u32::MAX))
+                .ok_or("The ab_compare keyframe_interval must be a non-negative integer")?;
+        }
+    }
+    Ok(())
+}
+
+const AB_COMPARE_SAVED_FIELDS: &[&str] = &[
+    "reference",
+    "alignment",
+    "mode",
+    "split_ratio",
+    "difference_gain",
+    "metrics",
+    "video_codec",
+    "rate_control",
+    "multipass",
+    "video_bitrate_kbps",
+    "max_bitrate_kbps",
+    "qp_crf",
+    "cfr",
+    "output_fps",
+    "keyframe_interval",
+    "preset",
+    "profile",
+];
+
+fn validate_ab_compare_defaults(values: &serde_json::Map<String, Value>) -> R<()> {
+    reject_unknown_fields(
+        &Value::Object(values.clone()),
+        "ab_compare",
+        AB_COMPARE_SAVED_FIELDS,
+    )?;
+    validate_ab_compare_option_fields(values, false)
 }
 
 static LAST_MEMORY_BUDGET_SYNC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -6546,6 +6790,9 @@ fn operation_defaults_inner(
     if name == "accel_kernels" {
         crate::accel_kernels::validate_defaults(&values)?;
     }
+    if name == "ab_compare" {
+        validate_ab_compare_defaults(&values)?;
+    }
     if name == "library_catalog" {
         reject_unknown_fields(
             &Value::Object(values.clone()),
@@ -6647,6 +6894,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if key == "ab_compare.output_fps" {
+        crate::comparison::parse_output_fps(&value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
@@ -6899,7 +7149,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
-        "captions" | "streaming_outputs" | "recording_pause" =>
+        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" =>
             validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
@@ -7047,6 +7297,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
+            | "ab_compare"
             | "color_scopes"
             | "spherical_video"
             | "clip_color_match"
@@ -7217,11 +7468,14 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections"
-            || name == "audio_track_splitter"
-            || name == "radio_recorder"
-            || name == "podcast_manager"
-        {
+        } else if matches!(
+            name,
+            "scene_collections"
+                | "ab_compare"
+                | "audio_track_splitter"
+                | "radio_recorder"
+                | "podcast_manager"
+        ) {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -7251,6 +7505,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "memory_budget"
                 | "library_catalog"
                 | "restore_presets"
+                | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
                 | "cd_rip"
@@ -7260,6 +7515,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     &["chunk_bytes", "max_attempts", "retry_backoff_ms", "reserve_bytes"]
                 }
                 "memory_budget" => &["mode", "ceiling_bytes", "reserve_bytes"],
+                "ab_compare" => AB_COMPARE_SAVED_FIELDS,
                 "restore_presets" => &[
                     "default_preset",
                     "target_height",
@@ -7358,6 +7614,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "spherical_video" => Some("spherical_video."),
         "cd_rip" => Some("cd_rip."),
         "layout_scaling" => Some("layout."),
+        "ab_compare" => Some("ab_compare."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "legacy_intake" => Some("legacy_intake."),
         "preview_viewport" => Some("preview_viewport."),
@@ -8036,6 +8293,7 @@ pub(crate) fn run_operation(
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
         | "audio_route" => sound::operation(name, &x),
+        "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside

@@ -4607,6 +4607,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"speed":1}"#,
     ),
     (
+        "ab_compare",
+        "A/B Comparison (side-by-side, split, difference and heatmap picture comparison with quality metrics)",
+        r#"{"mode":"side_by_side","reference":"first","alignment":"frame","split_ratio":0.5,"difference_gain":1.0,"metrics":false}"#,
+    ),
+    (
         "alpha_channel_export",
         "Alpha channel export (source, output, format, container, alpha, source_alpha, background)",
         "{}",
@@ -4923,6 +4928,23 @@ pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
+    entries.push(descriptor("ab_compare.mode", "A/B comparison view: side by side, horizontal or vertical split, amplified difference, or a false-colour error heatmap", ValueType::Text, Unit::Choice, SettingValue::Text("side_by_side".into()), Rule::Choice(&["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.reference", "A/B comparison reference input: first or second source governs output dimensions and timing", ValueType::Text, Unit::Choice, SettingValue::Text("first".into()), Rule::Choice(&["first", "second"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.alignment", "A/B comparison frame pairing: align video inputs by frame index or presentation time", ValueType::Text, Unit::Choice, SettingValue::Text("frame".into()), Rule::Choice(&["frame", "time"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.split_ratio", "Split position: the fraction of the picture showing the first input", ValueType::Float, Unit::Fraction, SettingValue::Float(0.5), Rule::Fraction, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.difference_gain", "Amplification applied to the pixel difference in difference and heatmap views", ValueType::Float, Unit::None, SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.metrics", "Write a JSON metrics summary beside the comparison output", ValueType::Bool, Unit::None, SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.video_codec", "Comparison video export codec (H.264, H.264 All-Intra, HEVC, or ProRes 422 mezzanine)", ValueType::Text, Unit::Choice, SettingValue::Text("h264".into()), Rule::Choice(&["auto", "h264", "h264_intra", "hevc", "prores", "prores_hq", "prores_lt", "prores_proxy"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.rate_control", "Comparison video rate control mode (VBR, CBR, CRF, CQP, lossless, ABR)", ValueType::Text, Unit::Choice, SettingValue::Text("vbr".into()), Rule::Choice(&["vbr", "cbr", "crf", "cqp", "lossless", "abr"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.multipass", "Comparison video multipass mode (single, quarter_res, or full_res two-pass)", ValueType::Text, Unit::Choice, SettingValue::Text("single".into()), Rule::Choice(&["single", "quarter_res", "full_res"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.video_bitrate_kbps", "Comparison video target bitrate in kilobits per second", ValueType::Int, Unit::KilobitsPerSecond, SettingValue::Int(6000), Rule::Positive, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.max_bitrate_kbps", "Comparison video peak bitrate ceiling in kilobits per second (zero auto)", ValueType::Int, Unit::KilobitsPerSecond, SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.qp_crf", "Comparison video constant quality QP / CRF level", ValueType::Int, Unit::Level, SettingValue::Int(18), Rule::NonNegative, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.cfr", "Force constant frame rate output on comparison video export", ValueType::Bool, Unit::None, SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.output_fps", "Comparison video export frame rate as a rational or number (e.g. 30000/1001, 60; empty keeps video source cadence or 25 fps for stills)", ValueType::Text, Unit::FramesPerSecond, SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.keyframe_interval", "Comparison video keyframe interval in frames (zero auto, one for all-intra)", ValueType::Int, Unit::Count, SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.preset", "Comparison video encoder preset", ValueType::Text, Unit::Choice, SettingValue::Text("balanced".into()), Rule::Choice(&["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"]), BOTH_MODES, 2));
+    entries.push(descriptor("ab_compare.profile", "Comparison video H.264 bitstream profile (baseline, main, high)", ValueType::Text, Unit::Choice, SettingValue::Text("high".into()), Rule::Choice(&["baseline", "main", "high"]), BOTH_MODES, 2));
     entries.push(descriptor(
         "burn.write_speed",
         "Optical write speed (zero for maximum)",
@@ -8397,6 +8419,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
+        || key == "ab_compare"
+        || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
         || key == "webp_sequence"

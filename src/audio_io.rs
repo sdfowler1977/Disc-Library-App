@@ -1126,6 +1126,7 @@ mod tests {
 
     #[test]
     fn write_media_rejects_multitrack_on_single_stream_formats_and_verifies_written_stream_count() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-multitrack-and-bitrate");
         let three_tracks = MediaProgram::audio_only(vec![
             make_track(440.0, *b"eng", "English"),
@@ -1187,6 +1188,7 @@ mod tests {
 
     #[test]
     fn read_and_write_media_reject_parent_dir_traversal() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-parent-dir-guard");
         let sub = dir.path.join("sub");
         fs::create_dir_all(&sub).unwrap();

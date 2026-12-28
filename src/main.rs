@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod comparison;
 mod output_audit;
 mod accelerator;
 mod frame_bench;

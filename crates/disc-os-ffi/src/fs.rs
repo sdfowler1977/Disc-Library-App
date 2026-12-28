@@ -1,6 +1,22 @@
 //! Thin safe wrappers for OS filesystem, network share, shell-open, and process-group calls.
 
 use std::path::Path;
+/// Stable Windows file identity from an open handle, independent of path reuse.
+#[cfg(windows)]
+pub fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    use crate::win_kernel::{ByHandleFileInformation, GetFileInformationByHandle};
+    use std::os::windows::io::AsRawHandle;
+
+    let mut info = ByHandleFileInformation::zeroed();
+    // SAFETY: the file remains open and `info` is a valid writable Win32 structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        info.volume_serial_number,
+        (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+    ))
+}
 #[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
 

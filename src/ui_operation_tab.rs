@@ -6369,6 +6369,188 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mode = response["mode"].as_str().unwrap_or("");
+    let output = response["output"].as_str().unwrap_or("");
+    if mode.is_empty() && output.is_empty() {
+        return lines;
+    }
+    let format = response["format"]
+        .as_str()
+        .unwrap_or("unknown")
+        .to_ascii_uppercase();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let mode_label = match mode {
+        "side_by_side" => "Side by side",
+        "split_horizontal" => "Split horizontal",
+        "split_vertical" => "Split vertical",
+        "difference" => "Difference",
+        "heatmap" => "Heatmap",
+        other if !other.is_empty() => other,
+        _ => "Comparison",
+    };
+
+    let mut header = format!(
+        "A/B comparison ({mode_label})  ·  {format}  ·  {width}x{height}  ·  {frames} frame(s)"
+    );
+    if matches!(mode, "split_horizontal" | "split_vertical") {
+        if let Some(ratio) = response["split_ratio"].as_f64() {
+            header.push_str(&format!("  ·  Split {:.0}%", ratio * 100.0));
+        }
+    } else if matches!(mode, "difference" | "heatmap") {
+        if let Some(gain) = response["difference_gain"].as_f64() {
+            header.push_str(&format!("  ·  Gain {gain:.2}x"));
+        }
+    }
+    push_wrapped(&mut lines, header);
+
+    if response["dimension_mismatch"] == true {
+        let fw = response["first"]["width"].as_u64().unwrap_or(0);
+        let fh = response["first"]["height"].as_u64().unwrap_or(0);
+        let sw = response["second"]["width"].as_u64().unwrap_or(0);
+        let sh = response["second"]["height"].as_u64().unwrap_or(0);
+        let rw = response["dimension_alignment"]["reference_dimensions"][0]
+            .as_u64()
+            .unwrap_or(width);
+        let rh = response["dimension_alignment"]["reference_dimensions"][1]
+            .as_u64()
+            .unwrap_or(height);
+        let resampled = response["dimension_alignment"]["resampled_input"]
+            .as_str()
+            .unwrap_or("second");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Dimension mismatch: {fw}x{fh} vs {sw}x{sh} (resampled {resampled} to {rw}x{rh} via Lanczos-3) · {} reference",
+                response["reference"].as_str().unwrap_or("first")
+            ),
+        );
+    }
+    if response["timing_mismatch"] == true
+        || (response["mismatch"] == true && response["dimension_mismatch"] != true)
+    {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Cadence or length mismatch · {} reference · {} alignment",
+                response["reference"].as_str().unwrap_or("first"),
+                response["alignment"].as_str().unwrap_or("frame")
+            ),
+        );
+    }
+    if response["metrics"]["samples"].is_string() {
+        let display = response["metrics"]["display"]
+            .as_str()
+            .unwrap_or("8-bit RGB");
+        push_wrapped(
+            &mut lines,
+            format!("Source samples measured at full precision · SSIM on luma · {display} view"),
+        );
+    }
+    if !output.is_empty() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+
+    for (label, key) in [("First input", "first"), ("Second input", "second")] {
+        if let Some(input) = response.get(key).filter(|v| v.is_object()) {
+            let path = input["path"].as_str().unwrap_or("");
+            if !path.is_empty() {
+                let iw = input["width"].as_u64().unwrap_or(0);
+                let ih = input["height"].as_u64().unwrap_or(0);
+                let ifr = input["frames"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("{label}: {iw}x{ih} ({ifr} frame(s))  ·  {path}"),
+                );
+            }
+        }
+    }
+
+    if let Some(metrics) = response.get("metrics").filter(|v| v.is_object()) {
+        let compared = metrics["frames_compared"].as_u64().unwrap_or(frames);
+        let identical = metrics["identical_frames"].as_u64().unwrap_or(0);
+        let psnr = match metrics["mean_psnr_db"].as_f64() {
+            Some(db) => format!("{db:.2} dB"),
+            None if identical == compared && compared > 0 => "identical (inf dB)".to_owned(),
+            None => "—".to_owned(),
+        };
+        let ssim = metrics["mean_ssim"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let mse = metrics["mean_mse"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let rmse = metrics["mean_rmse"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let mae = metrics["mean_mae"]
+            .as_f64()
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "—".to_owned());
+        let max_delta = metrics["max_delta"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Metrics: PSNR {psnr}  ·  SSIM {ssim}  ·  Identical {identical}/{compared}"),
+        );
+        push_wrapped(
+            &mut lines,
+            format!("Error stats: MSE {mse}  ·  RMSE {rmse}  ·  MAE {mae}  ·  Max delta {max_delta}"),
+        );
+    }
+
+    if let Some(encode) = response.get("encode").filter(|v| v.is_object()) {
+        let codec = encode["video_codec"].as_str().unwrap_or("h264");
+        let rc = encode["rate_control"].as_str().unwrap_or("vbr");
+        let passes = encode["passes_executed"].as_u64().unwrap_or(1);
+        let multipass = encode["multipass"].as_str().unwrap_or("single");
+        let target_kbps = encode["target_bitrate_kbps"].as_u64().unwrap_or(0);
+        let achieved_kbps = encode["achieved_bitrate_kbps"].as_u64().unwrap_or(0);
+        let timing = if encode["cfr"].as_bool().unwrap_or(true) {
+            "CFR"
+        } else {
+            "VFR"
+        };
+        let mut parts = vec![
+            format!("Codec {codec}"),
+            format!("Rate {rc}"),
+            format!("Passes {passes} ({multipass})"),
+            format!("Bitrate {achieved_kbps} kbps (target {target_kbps} kbps)"),
+            timing.to_owned(),
+        ];
+        if let Some(fps_arr) = encode["fps"].as_array() {
+            if let (Some(num), Some(den)) = (
+                fps_arr.first().and_then(OperationValue::as_u64),
+                fps_arr.get(1).and_then(OperationValue::as_u64),
+            ) {
+                if den == 1 {
+                    parts.push(format!("{num} fps"));
+                } else if den > 1 {
+                    parts.push(format!("{num}/{den} fps"));
+                }
+            }
+        }
+        if let Some(max_kbps) = encode["max_bitrate_kbps"].as_u64() {
+            parts.push(format!("Max {max_kbps} kbps"));
+        }
+        push_wrapped(&mut lines, format!("Encode: {}", parts.join("  ·  ")));
+    }
+
+    if let Some(sidecar) = response["metrics_path"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+    {
+        push_wrapped(&mut lines, format!("Metrics sidecar: {sidecar}"));
+    }
+
+    lines
+}
+
 fn viewport_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let area = response.get("viewport").unwrap_or(&response["picture"]);
@@ -6777,6 +6959,12 @@ fn operation_result_lines(
         if kind == "render_queue" && resp["jobs"].is_array() {
             return Some((crate::queue_widgets::render_lines(resp), "Jobs"));
         }
+        if kind == "ab_compare" {
+            let lines = format_ab_compare_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
             if !lines.is_empty() {
@@ -7126,7 +7314,6 @@ fn operation_result_lines(
                 | "output_projector"
                 | "audio_track_splitter"
                 | "cd_rip"
-                | "radio_recorder"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -7136,6 +7323,7 @@ fn operation_result_lines(
                 | "legacy_intake"
                 | "radio_podcast"
                 | "restore_presets"
+                | "ab_compare"
                 | "color_scopes"
                 | "clip_color_match"
                 | "video_stabilizer"
@@ -7260,6 +7448,9 @@ fn operation_names() -> Vec<&'static str> {
 }
 
 struct OperationPanel {
+    ab_view: Option<crate::preview_viewport::PreviewView>,
+    ab_pair: Option<crate::comparison::PreviewPair>,
+    ab_open: bool,
     kind: &'static str,
     last_remote_key: Option<(usize, Instant)>,
     remote_repeat_ms: u64,
@@ -7338,6 +7529,9 @@ impl Drop for OperationPanel {
 impl Default for OperationPanel {
     fn default() -> Self {
         Self {
+            ab_view: None,
+            ab_pair: None,
+            ab_open: false,
             kind: "transport_srt",
             last_remote_key: None,
             remote_repeat_ms: crate::settings_registry::DVD_REMOTE_REPEAT_DELAY_MS as u64,
@@ -8862,7 +9056,160 @@ impl OperationPanel {
         serde_json::to_string(&OperationValue::Object(values)).map_err(|e| e.to_string())
     }
 }
+fn ab_compare_effective_output_fps_default(
+    settings: &crate::settings_registry::SettingsRegistry,
+) -> Option<String> {
+    let mut effective: Option<String> = None;
+    let format_fps = |val: &OperationValue| -> Option<String> {
+        match val {
+            OperationValue::String(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("auto")
+                    || trimmed.eq_ignore_ascii_case("source")
+                {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            }
+            OperationValue::Number(num) => Some(num.to_string()),
+            OperationValue::Array(items) if items.len() == 2 => {
+                Some(format!("{}/{}", items[0], items[1]))
+            }
+            _ => None,
+        }
+    };
+    if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            if let Some(raw) = defaults.as_text() {
+                if let Ok(parsed) = serde_json::from_str::<OperationValue>(raw) {
+                    if let Some(fps_val) = parsed.get("output_fps") {
+                        effective = format_fps(fps_val);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.output_fps") {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            effective = format_fps(&saved.to_json());
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment("ab_compare.output_fps") {
+        if crate::comparison::parse_output_fps(&OperationValue::String(raw.clone())).is_ok() {
+            effective = format_fps(&OperationValue::String(raw));
+        }
+    }
+    effective
+}
+
+fn ab_compare_effective_bool_default(
+    settings: &crate::settings_registry::SettingsRegistry,
+    field: &str,
+    builtin: bool,
+) -> bool {
+    let mut effective = builtin;
+    if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            if let Some(raw) = defaults.as_text() {
+                if let Ok(parsed) = serde_json::from_str::<OperationValue>(raw) {
+                    if let Some(flag) = parsed[field].as_bool() {
+                        effective = flag;
+                    }
+                }
+            }
+        }
+    }
+    let dotted = format!("ab_compare.{field}");
+    if let Ok((saved, origin)) = settings.get_with_origin(&dotted) {
+        if origin != crate::settings_registry::Origin::BuiltInDefault {
+            if let Some(flag) = saved.to_json().as_bool() {
+                effective = flag;
+            }
+        }
+    }
+    if let Ok(Some((_, raw))) = crate::overrides::studio_environment(&dotted) {
+        if let Ok(crate::settings_registry::SettingValue::Bool(parsed)) =
+            crate::settings_registry::parse_text_value(
+                crate::settings_registry::ValueType::Bool,
+                &raw,
+            )
+        {
+            effective = parsed;
+        }
+    }
+    effective
+}
+
 impl App {
+    fn sync_ab_compare_bool_defaults(&mut self) {
+        if self.operation.kind != "ab_compare" {
+            return;
+        }
+        let effective_metrics =
+            ab_compare_effective_bool_default(&self.studio_settings, "metrics", false);
+        let effective_cfr = ab_compare_effective_bool_default(&self.studio_settings, "cfr", true);
+        self.operation
+            .bool_defaults
+            .insert("metrics".into(), effective_metrics);
+        self.operation
+            .bool_defaults
+            .insert("cfr".into(), effective_cfr);
+    }
+
+    fn refresh_ab_compare_bool_defaults(&mut self) {
+        if self.operation.kind != "ab_compare" {
+            return;
+        }
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            let effective_metrics = ab_compare_effective_bool_default(&settings, "metrics", false);
+            let effective_cfr = ab_compare_effective_bool_default(&settings, "cfr", true);
+            self.operation
+                .bool_defaults
+                .insert("metrics".into(), effective_metrics);
+            self.operation
+                .bool_defaults
+                .insert("cfr".into(), effective_cfr);
+        }
+    }
+
+    fn ab_preview_refresh(&mut self) -> R<()> {
+        self.operation.ab_pair = None;
+        let index = self.operation.ab_view.as_ref().map_or(0, |view| view.transport.position.frame as usize);
+        let mut input: OperationValue = serde_json::from_str(&self.operation.payload()?)
+            .map_err(|e| e.to_string())?;
+        if let Some(object) = input.as_object_mut() {
+            object.retain(|key,_|matches!(key.as_str(),"source"|"second"));
+            object.insert("alignment".into(), self.operation.field("alignment").to_owned().into());
+            object.insert("reference".into(), self.operation.field("reference").to_owned().into());
+            let fps_field = self.operation.field("output_fps").trim();
+            if !fps_field.is_empty() {
+                object.insert("output_fps".into(), fps_field.to_owned().into());
+            }
+        }
+        match crate::comparison::preview(&input, index) {
+            Ok(pair) => {
+                let view = self.operation.ab_view.as_mut().expect("open inspection view");
+                view.set_picture(crate::preview_viewport::Picture {
+                    size: crate::preview_viewport::Size::new(pair.width as u32, pair.height as u32),
+                    pixel_aspect: (1, 1),
+                    duration_ms: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1)
+                        .time_at(pair.frames as u64),
+                    cadence: crate::preview_viewport::Cadence::from_parts(pair.fps.0, pair.fps.1),
+                });
+                view.transport.seek_frame(pair.index as u64);
+                self.operation.ab_pair = Some(pair);
+                self.operation.result.clear();
+            }
+            Err(error) => {
+                self.operation.ab_pair = None;
+                self.operation.result = format!("Preview: {error}");
+            }
+        }
+        Ok(())
+    }
+
     fn offer_recording_recovery(&mut self) -> R<()> {
         if !crate::recording_recovery_prompt::prompt_enabled() {
             return Ok(());
@@ -8884,6 +9231,55 @@ impl App {
             self.status = format!("Recording recovery: {warning}");
         }
         Ok(())
+    }
+
+    fn draw_ab_preview(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        let x = 54;
+        self.btn(c, x, 94, 120, 38, "op:ab:close", "‹ Fields", 0);
+        c.txt(x + 140, 100, w - x - 160, "A/B input inspection", 22, true, WHITE);
+        let reference = if self.operation.field("reference") == "second" { "Second" } else { "First" };
+        let alignment = if self.operation.field("alignment") == "time" { "Time" } else { "Frame" };
+        self.btn(c, x, 140, 184, 36, "op:ab:reference", &format!("Reference: {reference}"), 0);
+        self.btn(c, x + 194, 140, 184, 36, "op:ab:alignment", &format!("Align by: {alignment}"), 0);
+        if let Some(pair) = &self.operation.ab_pair {
+            let (fw, fh) = pair.first_dimensions;
+            let (sw, sh) = pair.second_dimensions;
+            let status = match (pair.dimension_mismatch, pair.timing_mismatch) {
+                (true, true) => {
+                    format!("Dimension ({fw}x{fh} vs {sw}x{sh}) & timing mismatch")
+                }
+                (true, false) => {
+                    format!("Dimension mismatch ({fw}x{fh} vs {sw}x{sh}, resampled)")
+                }
+                (false, true) => "Cadence or length mismatch".to_owned(),
+                (false, false) => "Sources aligned".to_owned(),
+            };
+            let (a,b)=if reference=="Second" {(pair.second_index,pair.index)}else{(pair.index,pair.second_index)};
+            let units=if pair.frames==1 {"pair"} else {"pairs"};
+            c.txt(x + 390, 148, w - x - 410,
+                &format!("{status} · A frame {} · B frame {} · {} {units}", a + 1, b + 1, pair.frames),
+                14, false, if pair.mismatch { AMBER } else { SOFT });
+        }
+        if let Some(view) = self.operation.ab_view.as_mut() {
+            view.viewport.area = crate::preview_viewport::Rect::new(x, 188, (w - x * 2).max(320), (h - 285).max(180));
+            let labels=if reference=="Second" {("B","A")}else{("A","B")};
+            let regions = view.draw_labeled(c,
+                self.operation.ab_pair.as_ref().map(|pair| pair.first.as_slice()),
+                self.operation.ab_pair.as_ref().map(|pair| pair.second.as_slice()),Some(labels));
+            for (control, rect) in regions {
+                let action = match control {
+                    crate::preview_viewport::Control::StepBack => "op:ab:back",
+                    crate::preview_viewport::Control::StepForward => "op:ab:forward",
+                    crate::preview_viewport::Control::Scrub => "op:ab:scrub",
+                    crate::preview_viewport::Control::Split => "op:ab:split",
+                    crate::preview_viewport::Control::Compare => "op:ab:compare",
+                };
+                self.hits.push(Hit { x: rect.x, y: rect.y, w: rect.w, h: rect.h, action: action.into() });
+            }
+        }
+        if !self.operation.result.is_empty() {
+            c.txt(x, h - 36, w - x * 2, &self.operation.result, 13, false, AMBER);
+        }
     }
 
     fn set_recovery_selection(&mut self, response: &OperationValue) {
@@ -8936,8 +9332,54 @@ impl App {
         res
     }
     fn operation_action_inner(&mut self, key: &str) -> R<()> {
+        if key == "op:ab:close" {
+            self.operation.ab_open = false;
+            self.operation.ab_pair = None;
+            self.operation.ab_view = None;
+            crate::comparison::clear_preview();
+            return Ok(());
+        }
+        if key == "op:ab:open" {
+            self.operation.ab_open = true;
+            self.operation.ab_pair = None;
+            let mut view=crate::preview_viewport::PreviewView::new(
+                crate::preview_viewport::Rect::new(62, 154, 800, 420),
+            );
+            view.comparison.enabled=true;
+            view.comparison.divider=self.operation.field("split_ratio").parse::<f64>().ok().filter(|v|v.is_finite()).unwrap_or(0.5).clamp(0.,1.);
+            self.operation.ab_view=Some(view);
+            return self.ab_preview_refresh();
+        }
+        if self.operation.ab_open && key.starts_with("op:ab:") {
+            if key == "op:ab:reference" || key == "op:ab:alignment" {
+                let field = if key == "op:ab:reference" { "reference" } else { "alignment" };
+                let next = if field == "reference" {
+                    if self.operation.field(field) == "second" { "first" } else { "second" }
+                } else if self.operation.field(field) == "time" { "frame" } else { "time" };
+                self.operation.fields.insert(field.into(), next.into());
+                return self.ab_preview_refresh();
+            }
+            let Some(view) = self.operation.ab_view.as_mut() else { return Ok(()) };
+            match key {
+                "op:ab:back" => { view.transport.step(-1); }
+                "op:ab:forward" => { view.transport.step(1); }
+                "op:ab:scrub" => { view.transport.seek(view.transport.position_at(self.hover.0)); }
+                "op:ab:split" => {
+                    let rect = view.viewport.area;
+                    let ratio = view.comparison.drag_to(self.hover.0, rect);
+                    self.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                }
+                "op:ab:compare" => { view.comparison.toggle(); }
+                _ => return Ok(()),
+            }
+            if matches!(key, "op:ab:back" | "op:ab:forward" | "op:ab:scrub") {
+                return self.ab_preview_refresh();
+            }
+            return Ok(());
+        }
         if key == "operations_page" {
             self.page = Page::Operations;
+            self.refresh_ab_compare_bool_defaults();
             return Ok(());
         }
         if key == "op:menu-close" || key == "op:menu-view" {
@@ -9258,6 +9700,12 @@ impl App {
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:kind:") {
+            if self.operation.ab_open || self.operation.ab_pair.is_some() {
+                crate::comparison::clear_preview();
+            }
+            self.operation.ab_open = false;
+            self.operation.ab_pair = None;
+            self.operation.ab_view = None;
             self.operation.picture_frame = None;
             self.operation.picture_open = false;
             self.operation.menu_frame = None;
@@ -9658,6 +10106,82 @@ impl App {
                     .unwrap_or(false);
                 self.operation.bool_defaults.insert("ask".into(), default_ask);
             }
+            if value == "ab_compare" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let mut effective_alignment = "frame".to_owned();
+                let mut effective_reference = "first".to_owned();
+                if let Ok((defaults, origin)) = settings.get_with_origin("ab_compare") {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(raw) = defaults.as_text() {
+                            if let Ok(parsed) = serde_json::from_str::<OperationValue>(raw) {
+                                if let Some(a) = parsed["alignment"]
+                                    .as_str()
+                                    .filter(|v| matches!(*v, "frame" | "time"))
+                                {
+                                    effective_alignment = a.to_owned();
+                                }
+                                if let Some(r) = parsed["reference"]
+                                    .as_str()
+                                    .filter(|v| matches!(*v, "first" | "second"))
+                                {
+                                    effective_reference = r.to_owned();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.alignment") {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(a) = saved
+                            .as_text()
+                            .filter(|v| matches!(*v, "frame" | "time"))
+                        {
+                            effective_alignment = a.to_owned();
+                        }
+                    }
+                }
+                if let Ok((saved, origin)) = settings.get_with_origin("ab_compare.reference") {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(r) = saved
+                            .as_text()
+                            .filter(|v| matches!(*v, "first" | "second"))
+                        {
+                            effective_reference = r.to_owned();
+                        }
+                    }
+                }
+                if let Ok(Some((_, raw))) =
+                    crate::overrides::studio_environment("ab_compare.alignment")
+                {
+                    let trimmed = raw.trim();
+                    if matches!(trimmed, "frame" | "time") {
+                        effective_alignment = trimmed.to_owned();
+                    }
+                }
+                if let Ok(Some((_, raw))) =
+                    crate::overrides::studio_environment("ab_compare.reference")
+                {
+                    let trimmed = raw.trim();
+                    if matches!(trimmed, "first" | "second") {
+                        effective_reference = trimmed.to_owned();
+                    }
+                }
+                let effective_metrics =
+                    ab_compare_effective_bool_default(&settings, "metrics", false);
+                let effective_cfr = ab_compare_effective_bool_default(&settings, "cfr", true);
+                self.operation
+                    .fields
+                    .insert("alignment".into(), effective_alignment);
+                self.operation
+                    .fields
+                    .insert("reference".into(), effective_reference);
+                self.operation
+                    .bool_defaults
+                    .insert("metrics".into(), effective_metrics);
+                self.operation
+                    .bool_defaults
+                    .insert("cfr".into(), effective_cfr);
+            }
             if value == "per_app_audio" {
                 // This operation always starts with application audio. Leave
                 // the global source used by system recordings untouched.
@@ -9864,6 +10388,10 @@ impl App {
             self.operation
                 .fields
                 .insert(field.to_owned(), choice.to_owned());
+            if self.operation.kind == "ab_compare" && matches!(field, "reference" | "alignment") {
+                self.operation.ab_pair = None;
+                crate::comparison::clear_preview();
+            }
             return Ok(());
         }
         if let Some(field) = key.strip_prefix("op:toggle:") {
@@ -9883,6 +10411,9 @@ impl App {
             {
                 self.operation.fields.remove(field);
                 return Ok(());
+            }
+            if self.operation.kind == "ab_compare" {
+                self.refresh_ab_compare_bool_defaults();
             }
             let next = if self.operation.effective_bool(field) {
                 "false"
@@ -10156,6 +10687,10 @@ impl App {
                     } else {
                         *target = path.to_string_lossy().into_owned();
                     }
+                }
+                if self.operation.kind == "ab_compare" && matches!(field, "source" | "second") {
+                    self.operation.ab_pair = None;
+                    crate::comparison::clear_preview();
                 }
             }
             return Ok(());
@@ -10470,6 +11005,15 @@ impl App {
                     .collect::<Vec<_>>().join(", "),
                 _ => "Click to enter".to_owned(),
             }
+        } else if self.operation.kind == "ab_compare" && key == "output_fps" {
+            let live = match crate::engine_cli::runtime_settings() {
+                Ok(s) => ab_compare_effective_output_fps_default(&s),
+                Err(_) => ab_compare_effective_output_fps_default(&self.studio_settings),
+            };
+            match live {
+                Some(saved) => format!("Default   {saved}"),
+                None => "Auto (source / 25 fps)".to_owned(),
+            }
         } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
             "Source or fps (e.g. 24)".to_owned()
         } else {
@@ -10658,6 +11202,10 @@ impl App {
         }
         if let Some(movie) = &self.operation.movie {
             self.operation.result = movie.status();
+        }
+        if self.operation.kind == "ab_compare" && self.operation.ab_open {
+            self.draw_ab_preview(c, w, h);
+            return;
         }
         if let Some(prx) = &self.operation.progress_rx {
             while let Ok(update) = prx.try_recv() {
@@ -11561,6 +12109,7 @@ impl App {
                 }
             });
         }
+        self.refresh_ab_compare_bool_defaults();
         let start = self.operation.field_page * 9;
         let visible = fields.len().saturating_sub(start).min(9);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
@@ -12000,6 +12549,18 @@ impl App {
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
                         "menu_number" => "Menu number", _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "ab_compare" {
+                    match key {
+                        "output_fps" => "Output frame rate",
+                        "video_bitrate_kbps" => "Video bitrate (kbps)",
+                        "max_bitrate_kbps" => "Max bitrate (kbps)",
+                        "qp_crf" => "Quality (QP / CRF)",
+                        "keyframe_interval" => "Keyframe interval",
+                        "split_ratio" => "Split ratio (0..1)",
+                        "difference_gain" => "Difference gain",
+                        _ => key,
+                    }
+                    .replace('_', " ")
                 } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
                     "Frame rate (fps or num/den)".to_owned()
                 } else if self.operation.kind == "premiere_ingest"
@@ -12115,6 +12676,8 @@ impl App {
                 "View menu"
             };
             self.btn(c, x + 198, submit_y, 160, 40, "op:menu-view", view_label, 0);
+        } else if self.operation.kind == "ab_compare" {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:ab:open", "Inspect inputs", 0);
         } else if self.operation.preview.is_some() {
             self.btn(
                 c,
@@ -12438,6 +13001,7 @@ impl App {
                                     | "legacy_intake"
                                     | "radio_podcast"
                                     | "restore_presets"
+                                    | "ab_compare"
                                     | "color_scopes"
                                     | "clip_color_match"
                                     | "video_stabilizer"
@@ -18817,6 +19381,650 @@ mod operation_tests {
             "op:row invalid numeric input must clear last_response"
         );
         assert_eq!(app.operation.result, "Error: Invalid at_seconds");
+    }
+
+    #[test]
+    fn ab_compare_operations_tab_formats_human_readable_lines_and_errors() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ab-compare-ops-tab");
+        let first = data.path.join("first.png");
+        let second = data.path.join("second.png");
+        let output = data.path.join("cmp.png");
+
+        let mut px_a = Vec::with_capacity(32 * 32);
+        let mut px_b = Vec::with_capacity(32 * 32);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let r = (x * 4) & 0x7f;
+                let g = (y * 4) & 0x7f;
+                let b = ((x + y) * 2) & 0x7f;
+                px_a.push((r << 16) | (g << 8) | b);
+                px_b.push(((r + 32) << 16) | (g << 8) | b);
+            }
+        }
+        fs::write(&first, crate::snapshot_png::encode(32, 32, &px_a, &[])).unwrap();
+        fs::write(&second, crate::snapshot_png::encode(32, 32, &px_b, &[])).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "ab_compare");
+
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:mode:split_vertical").unwrap();
+        app.action("op:field:split_ratio").unwrap();
+        app.input("0.5");
+        app.action("op:toggle:metrics").unwrap();
+
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:ab:open"));
+        if let Some(path) = std::env::var_os("DISC_AB_PREVIEW_SNAPSHOT") {
+            let form=std::path::PathBuf::from(path).with_file_name("form.png");
+            canvas.save_snapshot(form.to_str().unwrap(), "operations-ab-form");
+        }
+        app.action("op:ab:open").unwrap();
+        assert!(app.operation.ab_pair.is_some(), "{}", app.operation.result);
+        app.draw(&mut canvas);
+        if let Some(path) = std::env::var_os("DISC_AB_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(path.to_str().expect("snapshot path"), "operations-ab-preview");
+        }
+        assert!(app.hits.iter().any(|hit| hit.action == "op:ab:split"));
+        assert!(app.hits.iter().any(|hit| hit.action == "op:ab:scrub"));
+        app.action("op:ab:reference").unwrap();
+        assert_eq!(app.operation.field("reference"), "second");
+        app.action("op:ab:alignment").unwrap();
+        assert_eq!(app.operation.field("alignment"), "time");
+        assert!(app.operation.ab_pair.is_some(), "{}", app.operation.result);
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request["alignment"], "time");
+        assert_eq!(request["reference"], "second");
+        app.action("op:ab:close").unwrap();
+        assert!(app.operation.output == output.to_string_lossy());
+
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_some(),
+            "ab_compare GUI run should succeed, got: {}",
+            app.operation.result
+        );
+        let (lines, label) = operation_result_lines(
+            "ab_compare",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("ab_compare formats human-readable lines");
+        assert_eq!(label, "Details");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "ab_compare must not dump raw JSON: {lines:?}"
+        );
+
+        // Verify explicit dimension mismatch and 16-bit display formatting.
+        let mismatch_resp = serde_json::json!({
+            "mode": "difference",
+            "format": "png",
+            "width": 24,
+            "height": 16,
+            "frames": 1,
+            "difference_gain": 1.0,
+            "reference": "first",
+            "alignment": "frame",
+            "mismatch": true,
+            "dimension_mismatch": true,
+            "timing_mismatch": false,
+            "dimension_alignment": {
+                "matched": false,
+                "reference": "first",
+                "reference_dimensions": [24, 16],
+                "first_dimensions": [24, 16],
+                "second_dimensions": [36, 24],
+                "resampled_input": "second",
+                "resampler": "lanczos3"
+            },
+            "output": "diff16.png",
+            "first": {"path": "a.png", "width": 24, "height": 16, "frames": 1},
+            "second": {"path": "b.png", "width": 36, "height": 24, "frames": 1},
+            "metrics": {
+                "samples": "unassociated source RGB and nonopaque alpha, normalized to 0..255",
+                "display": "16-bit RGB",
+                "frames_compared": 1,
+                "identical_frames": 0
+            }
+        });
+        let mismatch_lines = format_ab_compare_lines(&mismatch_resp);
+        let joined = mismatch_lines.join("\n");
+        assert!(
+            joined.contains("Dimension mismatch: 24x16 vs 36x24"),
+            "GUI lines must explicitly surface dimension mismatch: {joined}"
+        );
+        assert!(
+            joined.contains("16-bit RGB view"),
+            "GUI lines must reflect 16-bit display depth: {joined}"
+        );
+        assert!(
+            lines.iter().all(|l| l.chars().count() <= 108),
+            "wrapped lines must fit Operations panel: {lines:?}"
+        );
+        assert!(lines[0].contains("Split vertical") && lines[0].contains("32x32"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("PSNR") && l.contains("SSIM")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("MSE") && l.contains("MAE") && l.contains("Max delta")),
+            "{lines:?}"
+        );
+        let joined_lines: String = lines.concat();
+        assert!(
+            lines.iter().any(|l| l.starts_with("Metrics sidecar:")),
+            "{lines:?}"
+        );
+        assert!(
+            joined_lines.contains("cmp.metrics.json"),
+            "wrapped lines must preserve the full metrics sidecar filename: {lines:?}"
+        );
+        assert!(
+            joined_lines.contains("cmp.png"),
+            "wrapped lines must preserve the output filename: {lines:?}"
+        );
+
+        let (err_lines, err_label) = operation_result_lines(
+            "ab_compare",
+            None,
+            "Error: Refusing to overwrite existing comparison output",
+        )
+        .expect("ab_compare error formats cleanly");
+        assert_eq!(err_label, "Details");
+        assert!(err_lines[0].starts_with("Error:"), "{err_lines:?}");
+        assert!(err_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{err_lines:?}");
+    }
+
+    #[test]
+    fn ab_compare_gui_explicit_inputs_override_saved_composite_and_child_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ab-compare-gui-precedence");
+        let first = data.path.join("first.png");
+        let second = data.path.join("second.png");
+        let output = data.path.join("gui_override.png");
+
+        let mut px_a = Vec::with_capacity(32 * 32);
+        let mut px_b = Vec::with_capacity(32 * 32);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                let r = (x * 4) & 0x7f;
+                let g = (y * 4) & 0x7f;
+                let b = ((x + y) * 2) & 0x7f;
+                px_a.push((r << 16) | (g << 8) | b);
+                px_b.push(((r + 32) << 16) | (g << 8) | b);
+            }
+        }
+        fs::write(&first, crate::snapshot_png::encode(32, 32, &px_a, &[])).unwrap();
+        fs::write(&second, crate::snapshot_png::encode(32, 32, &px_b, &[])).unwrap();
+
+        // Persist BOTH composite `ab_compare` defaults and child `ab_compare.*` overrides.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare={\"mode\":\"heatmap\",\"reference\":\"second\",\"alignment\":\"time\",\"split_ratio\":0.2,\"difference_gain\":4.0,\"metrics\":true}".to_owned(),
+        ])
+        .expect("save composite ab_compare defaults");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.mode=difference".to_owned(),
+        ])
+        .expect("save child ab_compare.mode");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.metrics=true".to_owned(),
+        ])
+        .expect("save child ab_compare.metrics");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.reference=second".to_owned(),
+        ])
+        .expect("save child ab_compare.reference");
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.alignment=time".to_owned(),
+        ])
+        .expect("save child ab_compare.alignment");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+        app.draw(&mut canvas);
+
+        // Operations form exposes clickable alignment and reference controls and reflects saved settings.
+        for expected_hit in [
+            "op:choice:alignment:frame",
+            "op:choice:alignment:time",
+            "op:choice:reference:first",
+            "op:choice:reference:second",
+        ] {
+            assert!(
+                app.hits.iter().any(|hit| hit.action == expected_hit),
+                "Operations tab must expose {expected_hit} button"
+            );
+        }
+        assert_eq!(
+            app.operation.field("alignment"),
+            "time",
+            "GUI should reflect saved ab_compare.alignment=time"
+        );
+        assert_eq!(
+            app.operation.field("reference"),
+            "second",
+            "GUI should reflect saved ab_compare.reference=second"
+        );
+
+        // Toggle default reflects persisted metrics=true so a single click turns it off.
+        assert!(
+            app.operation.effective_bool("metrics"),
+            "GUI should reflect saved ab_compare.metrics=true before toggling"
+        );
+
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        // Explicitly select split_vertical, reference=first, split_ratio=0.75, and toggle metrics OFF;
+        // leave alignment and difference_gain untouched so saved defaults (`time`, 4.0) still apply.
+        app.action("op:choice:mode:split_vertical").unwrap();
+        app.action("op:choice:reference:first").unwrap();
+        app.action("op:field:split_ratio").unwrap();
+        app.input("0.75");
+        app.action("op:toggle:metrics").unwrap();
+
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare GUI run should succeed, got: {}", app.operation.result));
+        assert_eq!(
+            resp["mode"].as_str(),
+            Some("split_vertical"),
+            "explicit GUI mode must override saved ab_compare and ab_compare.mode: {resp}"
+        );
+        assert_eq!(
+            resp["reference"].as_str(),
+            Some("first"),
+            "explicit GUI reference must override saved ab_compare.reference=second: {resp}"
+        );
+        assert_eq!(
+            resp["alignment"].as_str(),
+            Some("time"),
+            "untouched GUI alignment must inherit saved ab_compare.alignment=time: {resp}"
+        );
+        assert!(
+            (resp["split_ratio"].as_f64().unwrap() - 0.75).abs() < 1e-9,
+            "explicit GUI split_ratio must override saved composite default: {resp}"
+        );
+        assert!(
+            (resp["difference_gain"].as_f64().unwrap() - 4.0).abs() < 1e-9,
+            "untouched GUI field must still inherit saved default: {resp}"
+        );
+        assert!(
+            resp["metrics_path"].is_null(),
+            "explicit GUI metrics=false must override saved ab_compare.metrics=true: {resp}"
+        );
+        assert!(
+            !data.path.join("gui_override.metrics.json").exists(),
+            "sidecar must not be written when GUI explicitly turned metrics off"
+        );
+    }
+
+    #[test]
+    fn ab_compare_gui_cfr_toggle_reflects_saved_and_live_defaults() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _env_guard = EnvGuard("DISC_LIBRARY_AB_COMPARE_CFR");
+        std::env::remove_var("DISC_LIBRARY_AB_COMPARE_CFR");
+        let data = crate::overrides::TestDataDir::new("ab-compare-gui-cfr-toggle");
+
+        // Build two real VFR MP4 clips so GUI execution validates actual video export CFR/VFR behavior.
+        let write_vfr_mp4 = |path: &std::path::Path, shade: u8| {
+            let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+                crate::container_recording::RecordingContainer::Mp4,
+                32,
+                32,
+                (25, 1),
+                1200,
+                None,
+            );
+            opts.cfr = false;
+            let mut writer =
+                crate::container_recording::ContainerMediaSink::create(path, opts).unwrap();
+            let mut frame = vec![0u8; 32 * 32 * 4];
+            for px in frame.chunks_exact_mut(4) {
+                px[0] = shade;
+                px[1] = shade.saturating_add(24);
+                px[2] = shade.saturating_add(48);
+                px[3] = 255;
+            }
+            writer.push_bgra_vfr(&frame, 0, 20_000).unwrap();
+            writer.push_bgra_vfr(&frame, 20_000, 100_000).unwrap();
+            writer.finish().unwrap();
+        };
+        let first = data.path.join("first_vfr.mp4");
+        let second = data.path.join("second_vfr.mp4");
+        let out_inherited = data.path.join("inherited_vfr.mp4");
+        let out_overridden = data.path.join("overridden_cfr.mp4");
+        write_vfr_mp4(&first, 64);
+        write_vfr_mp4(&second, 112);
+
+        let sample_cfr_button_bg = |app: &mut App, canvas: &mut Canvas| -> u32 {
+            app.draw(canvas);
+            let hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "op:toggle:cfr")
+                .expect("ab_compare page 1 must render op:toggle:cfr button");
+            let x = (hit.x + 6).clamp(0, canvas.w - 1) as usize;
+            let y = (hit.y + 6).clamp(0, canvas.h - 1) as usize;
+            canvas.flush();
+            let stride = canvas.w as usize;
+            canvas.data()[y * stride + x] & 0x00ff_ffff
+        };
+
+        // 1. Saved ab_compare.cfr=false before selecting ab_compare must initialize the toggle to false.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.cfr=false".to_owned(),
+        ])
+        .expect("save ab_compare.cfr=false");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+        app.action("op:fields:1").unwrap();
+
+        assert!(
+            !app.operation.effective_bool("cfr"),
+            "GUI must initialize cfr from saved ab_compare.cfr=false"
+        );
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            PANEL_HEAD,
+            "cfr toggle must render inactive when saved ab_compare.cfr=false"
+        );
+
+        // Executing without toggling cfr inherits saved ab_compare.cfr=false on real VFR video export.
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_inherited.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let resp_vfr = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare VFR run should succeed: {}", app.operation.result));
+        assert_eq!(
+            resp_vfr["encode"]["cfr"],
+            serde_json::json!(false),
+            "untouched GUI cfr must inherit saved ab_compare.cfr=false: {resp_vfr}"
+        );
+
+        // 2. Live default changes while ab_compare stays open (via Settings tab actions & external CLI writes).
+        app.action("cfg:toggle:ab_compare.cfr").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "cfg:toggle:ab_compare.cfr must update open ab_compare cfr default live to true"
+        );
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            CYAN_DIM,
+            "cfr toggle must render active after live change to true"
+        );
+
+        // External write (CLI/MCP) while ab_compare stays open updates on draw.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.cfr=false".to_owned(),
+        ])
+        .expect("external update ab_compare.cfr=false");
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            PANEL_HEAD,
+            "external ab_compare.cfr=false write must reflect in rendered button live"
+        );
+        assert!(
+            !app.operation.effective_bool("cfr"),
+            "external ab_compare.cfr=false write must update effective_bool live"
+        );
+
+        // 3. Precedence: composite ab_compare < child ab_compare.cfr < DISC_LIBRARY_AB_COMPARE_CFR env.
+        app.action(r#"cfg:set:ab_compare:{"cfr":false}"#).unwrap();
+        app.action("cfg:clear:ab_compare.cfr").unwrap();
+        assert!(
+            !app.operation.effective_bool("cfr"),
+            "clearing child ab_compare.cfr falls back to saved composite cfr=false"
+        );
+        app.action("cfg:set:ab_compare.cfr:true").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "child ab_compare.cfr=true overrides composite cfr=false"
+        );
+        std::env::set_var("DISC_LIBRARY_AB_COMPARE_CFR", "false");
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            PANEL_HEAD,
+            "DISC_LIBRARY_AB_COMPARE_CFR=false must override saved settings in rendered toggle"
+        );
+        assert!(!app.operation.effective_bool("cfr"));
+        std::env::remove_var("DISC_LIBRARY_AB_COMPARE_CFR");
+
+        // Clearing both reverts to built-in default true.
+        app.action("cfg:clear:ab_compare.cfr").unwrap();
+        app.action("cfg:clear:ab_compare").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "clearing composite and child ab_compare.cfr reverts live to built-in default true"
+        );
+
+        // 4. Single toggle click flips live false default to explicit true, survives later default changes,
+        //    and exports real CFR video.
+        app.action("cfg:set:ab_compare.cfr:false").unwrap();
+        assert!(!app.operation.effective_bool("cfr"));
+        app.action("op:toggle:cfr").unwrap();
+        assert!(
+            app.operation.effective_bool("cfr"),
+            "single toggle click on live cfr=false default must turn cfr explicitly true"
+        );
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            CYAN_DIM,
+            "explicitly toggled cfr=true must render active"
+        );
+        // Subsequent live default change must not clobber the explicit GUI toggle.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.cfr=false".to_owned(),
+        ])
+        .expect("rewrite ab_compare.cfr=false");
+        assert_eq!(
+            sample_cfr_button_bg(&mut app, &mut canvas),
+            CYAN_DIM,
+            "live default change must not overwrite explicit GUI cfr toggle"
+        );
+
+        app.operation.output = out_overridden.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        let resp_cfr = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare CFR override run should succeed: {}", app.operation.result));
+        assert_eq!(
+            resp_cfr["encode"]["cfr"],
+            serde_json::json!(true),
+            "explicit GUI cfr=true must override saved ab_compare.cfr=false: {resp_cfr}"
+        );
+    }
+
+    #[test]
+    fn ab_compare_gui_output_fps_control_and_saved_defaults() {
+        struct EnvGuard(&'static str);
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                std::env::remove_var(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _env_guard = EnvGuard("DISC_LIBRARY_AB_COMPARE_OUTPUT_FPS");
+        std::env::remove_var("DISC_LIBRARY_AB_COMPARE_OUTPUT_FPS");
+        let data = crate::overrides::TestDataDir::new("ab-compare-gui-output-fps");
+
+        let write_bmp = |path: &std::path::Path, shade: u8| {
+            let (w, h) = (32u32, 32u32);
+            let stride = w * 3;
+            let image_size = stride * h;
+            let total = 54 + image_size;
+            let mut bmp = vec![0u8; total as usize];
+            bmp[0..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&total.to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&w.to_le_bytes());
+            bmp[22..26].copy_from_slice(&h.to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+            bmp[34..38].copy_from_slice(&image_size.to_le_bytes());
+            for px in bmp[54..].chunks_exact_mut(3) {
+                px[0] = shade;
+                px[1] = shade.saturating_add(20);
+                px[2] = shade.saturating_add(40);
+            }
+            fs::write(path, &bmp).unwrap();
+        };
+        let first = data.path.join("first.bmp");
+        let second = data.path.join("second.bmp");
+        write_bmp(&first, 50);
+        write_bmp(&second, 120);
+
+        // Save rational default via settings CLI before opening ab_compare.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".to_owned(),
+            "ab_compare.output_fps=30000/1001".to_owned(),
+        ])
+        .expect("save ab_compare.output_fps=30000/1001");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let ab_index = operation_names()
+            .iter()
+            .position(|name| *name == "ab_compare")
+            .expect("ab_compare listed in Operations");
+        for step in 1..=(ab_index / 4) {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:ab_compare").unwrap();
+
+        // Navigate to page 2 where output_fps is rendered and verify hit target exists.
+        app.action("op:fields:2").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output_fps"),
+            "ab_compare page 2 must render op:field:output_fps control"
+        );
+
+        // 1. Untouched GUI output_fps inherits saved 30000/1001 on real MP4 export.
+        let out_saved = data.path.join("gui_saved_ntsc.mp4");
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(first.to_str().unwrap());
+        app.action("op:field:second").unwrap();
+        app.input(second.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(out_saved.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let resp_saved = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare GUI run should succeed: {}", app.operation.result));
+        assert_eq!(resp_saved["encode"]["fps"], serde_json::json!([30_000, 1001]));
+        let lines_saved = format_ab_compare_lines(resp_saved);
+        assert!(
+            lines_saved.iter().any(|l| l.contains("30000/1001 fps")),
+            "formatted GUI summary must show rational fps: {lines_saved:?}"
+        );
+
+        // 2. Explicit GUI output_fps="60" overrides saved 30000/1001.
+        let out_explicit = data.path.join("gui_explicit_60.mp4");
+        app.action("op:fields:2").unwrap();
+        app.action("op:field:output_fps").unwrap();
+        app.input("60");
+        app.operation.output = out_explicit.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        let resp_explicit = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare explicit 60 fps run should succeed: {}", app.operation.result));
+        assert_eq!(resp_explicit["encode"]["fps"], serde_json::json!([60, 1]));
+        let lines_explicit = format_ab_compare_lines(resp_explicit);
+        assert!(
+            lines_explicit.iter().any(|l| l.contains("60 fps")),
+            "formatted GUI summary must show integer fps: {lines_explicit:?}"
+        );
+
+        // 3. Explicit GUI output_fps="auto" overrides saved 30000/1001 back to 25 fps still default.
+        let out_auto = data.path.join("gui_auto_still.mp4");
+        app.operation.fields.insert("output_fps".into(), "auto".into());
+        app.operation.output = out_auto.to_str().unwrap().to_owned();
+        execute(&mut app, &mut canvas);
+        let resp_auto = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("ab_compare auto fps run should succeed: {}", app.operation.result));
+        assert_eq!(resp_auto["encode"]["fps"], serde_json::json!([25, 1]));
     }
 
     #[test]
