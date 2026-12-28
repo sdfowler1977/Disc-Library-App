@@ -2292,12 +2292,18 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let depth = response["bit_depth"].as_u64().unwrap_or(16);
     let alpha = response["alpha"].as_str().unwrap_or("source");
-    let compression = response["compression"].as_u64().unwrap_or(6);
+    let encoding = response["encoding"].as_str().unwrap_or("raw");
+    let compression = response["compression"].as_u64().unwrap_or(0);
+    let encoding_label = if encoding == "zlib" {
+        format!("encoding zlib  ·  compression {compression}")
+    } else {
+        "encoding raw".to_owned()
+    };
     if response["action"].as_str() == Some("status") {
         push_wrapped(
             &mut lines,
             format!(
-                "Farbfeld sequence ready  ·  {depth} bit  ·  alpha {alpha}  ·  compression {compression}"
+                "Farbfeld sequence ready  ·  {depth} bit  ·  alpha {alpha}  ·  {encoding_label}"
             ),
         );
         if let Some(prefix) = response["prefix"].as_str() {
@@ -2338,7 +2344,7 @@ fn format_farbfeld_sequence_lines(response: &OperationValue) -> Vec<String> {
     push_wrapped(
         &mut lines,
         format!(
-            "{frames} frame{} written  ·  {width} × {height}  ·  {depth} bit  ·  alpha {alpha}  ·  compression {compression}",
+            "{frames} frame{} written  ·  {width} × {height}  ·  {depth} bit  ·  alpha {alpha}  ·  {encoding_label}",
             if frames == 1 { "" } else { "s" }
         ),
     );
@@ -32194,6 +32200,11 @@ mod operation_tests {
             "the farbfeld sequence panel exposes the output field"
         );
         assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:encoding:raw")
+                && app.hits.iter().any(|h| h.action == "op:choice:encoding:zlib"),
+            "the export action offers standard raw and optional zlib encoding"
+        );
+        assert!(
             app.hits.iter().any(|h| h.action == "op:field:compression"),
             "the export action offers the compression level"
         );
@@ -32229,6 +32240,10 @@ mod operation_tests {
         assert!(
             app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
             "the import action offers the overwrite policy"
+        );
+        assert!(
+            !app.hits.iter().any(|h| h.action == "op:choice:encoding:raw"),
+            "the import action carries no writer encoding option"
         );
         assert!(
             !app.hits.iter().any(|h| h.action == "op:field:compression"),
@@ -32274,14 +32289,26 @@ mod operation_tests {
         assert_eq!(response["width"], 8);
         assert_eq!(response["height"], 4);
         assert_eq!(
+            response["encoding"], "raw",
+            "default GUI farbfeld export writes standard raw farbfeld"
+        );
+        assert_eq!(
             response["bit_depth"], 16,
             "the depth the panel chooses outranks the saved setting"
         );
         for number in 1..=3u16 {
+            let frame_path = output.join(format!("frame{number:04}.ff"));
             assert!(
-                output.join(format!("frame{number:04}.ff")).is_file(),
+                frame_path.is_file(),
                 "the GUI farbfeld sequence export must write frame {number}"
             );
+            let frame_bytes = fs::read(&frame_path).unwrap();
+            assert_eq!(
+                frame_bytes.len(),
+                16 + 8 * 4 * 8,
+                "default GUI farbfeld frame {number} must have exact raw payload size"
+            );
+            assert_eq!(&frame_bytes[0..8], b"farbfeld");
         }
         assert!(
             !output.join("frame0004.ff").is_file(),

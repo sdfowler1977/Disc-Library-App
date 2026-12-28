@@ -6172,7 +6172,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "farbfeld_sequence",
-        "Farbfeld image sequence export and import (source, timeline, sources, output, compression, alpha, bit_depth, conversion, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, queue_depth, memory_budget_mb, yolo)",
+        "Farbfeld image sequence export and import (source, timeline, sources, output, encoding, compression, alpha, bit_depth, conversion, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, queue_depth, memory_budget_mb, yolo)",
         "{}",
     ),
     (
@@ -7574,7 +7574,13 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
-        "farbfeld_sequence.compression", "Compression level of a written farbfeld stream (zero stores the bytes)", ValueType::Int, Unit::None,
+        "farbfeld_sequence.encoding", "Payload encoding of written farbfeld files (raw writes standard farbfeld; zlib writes the optional compressed variant)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("raw".into()),
+        Rule::Choice(&["raw", "zlib"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "farbfeld_sequence.compression", "DEFLATE compression level when farbfeld_sequence.encoding is zlib (zero stores the bytes, 1 to 9 compresses)", ValueType::Int, Unit::None,
         SettingValue::Int(6), Rule::BoundedInt { min: 0, max: 9 }, BOTH_MODES, 2,
     ));
     entries.push(descriptor(

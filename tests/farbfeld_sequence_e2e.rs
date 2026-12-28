@@ -392,8 +392,37 @@ fn inflate_zlib(stream: &[u8], expected: usize) -> Vec<u8> {
     out
 }
 
-/// Read a farbfeld file and pull it apart.
+/// Read a standard raw farbfeld file and verify its header and raw RGBA16
+/// payload directly against the published farbfeld specification.
 fn read_farbfeld(path: &Path) -> Farbfeld {
+    let bytes = fs::read(path).expect("the file is read");
+    assert!(bytes.len() > 16, "{} holds a header", path.display());
+    assert_eq!(&bytes[0..8], b"farbfeld", "{} opens with the magic", path.display());
+    let width = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let height = u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let expected = width as usize * height as usize * 8;
+    let payload = &bytes[16..];
+    assert_eq!(
+        payload.len(),
+        expected,
+        "{} must carry standard raw farbfeld RGBA16 payload ({expected} bytes, got {})",
+        path.display(),
+        payload.len()
+    );
+    let samples = payload
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    Farbfeld {
+        width,
+        height,
+        samples,
+        stream: payload.to_vec(),
+    }
+}
+
+/// Read an explicitly zlib-compressed farbfeld file and inflate its stream.
+fn read_farbfeld_zlib(path: &Path) -> Farbfeld {
     let bytes = fs::read(path).expect("the file is read");
     assert!(bytes.len() > 16, "{} holds a header", path.display());
     assert_eq!(&bytes[0..8], b"farbfeld", "{} opens with the magic", path.display());
@@ -453,6 +482,7 @@ fn command(data: &Path, args: &[&str]) -> Command {
     command.env("XDG_CACHE_HOME", data.join("xdg-cache"));
     for name in [
         "DISC_LIBRARY_FARBFELD_SEQUENCE",
+        "DISC_LIBRARY_FARBFELD_SEQUENCE_ENCODING",
         "DISC_LIBRARY_FARBFELD_SEQUENCE_COMPRESSION",
         "DISC_LIBRARY_FARBFELD_SEQUENCE_BIT_DEPTH",
         "DISC_LIBRARY_FARBFELD_SEQUENCE_CONVERSION",
@@ -466,6 +496,9 @@ fn command(data: &Path, args: &[&str]) -> Command {
         "DISC_LIBRARY_FARBFELD_SEQUENCE_DIGITS",
         "DISC_LIBRARY_FARBFELD_SEQUENCE_OVERWRITE",
         "DISC_LIBRARY_FARBFELD_SEQUENCE_WORKERS",
+        "DISC_LIBRARY_FARBFELD_SEQUENCE_QUEUE_DEPTH",
+        "DISC_LIBRARY_FARBFELD_SEQUENCE_MEMORY_BUDGET_MB",
+        "DISC_LIBRARY_FARBFELD_SEQUENCE_YOLO",
     ] {
         command.env_remove(name);
     }
@@ -545,7 +578,13 @@ fn the_export_writes_one_farbfeld_a_frame() {
     assert_eq!(answer["height"], json!(HEIGHT as u64));
     assert_eq!(answer["bit_depth"], json!(16));
     assert_eq!(answer["alpha"], json!("source"));
-    assert_eq!(answer["compression"], json!(6));
+    assert_eq!(answer["encoding"], json!("raw"));
+    assert_eq!(answer["compression"], json!(0));
+    assert_eq!(
+        answer["bytes"],
+        json!(FRAMES as u64 * (16 + WIDTH as u64 * HEIGHT as u64 * 8)),
+        "default export writes exact standard raw farbfeld byte count"
+    );
     assert_eq!(answer["first_file"], json!("frame0001.ff"));
     assert_eq!(answer["last_file"], json!("frame0004.ff"));
 
@@ -589,14 +628,16 @@ fn every_compression_level_carries_every_sample() {
             json!({
                 "source": source.to_string_lossy(),
                 "output": output.to_string_lossy(),
+                "encoding": "zlib",
                 "compression": level,
             }),
         );
+        assert_eq!(answer["encoding"], json!("zlib"));
         assert_eq!(answer["compression"], json!(level));
         let names = files_in(&output);
         assert_eq!(names.len(), FRAMES, "level {level} writes one file a frame");
         for (index, name) in names.iter().enumerate() {
-            let file = read_farbfeld(&output.join(name));
+            let file = read_farbfeld_zlib(&output.join(name));
             assert_eq!(
                 file.samples,
                 fixture_samples(index),
@@ -939,6 +980,9 @@ fn the_settings_carry_the_shape_of_the_sequence() {
     let output = root.join("out");
 
     // The saved settings supply the shape when the request leaves it out.
+    let answer = cli_ok(&data, &["--settings-set", "farbfeld_sequence.encoding=raw"]);
+    assert_eq!(answer["key"], json!("farbfeld_sequence.encoding"));
+    assert_eq!(answer["value"], json!("raw"));
     let answer = cli_ok(&data, &["--settings-set", "farbfeld_sequence.compression=0"]);
     assert_eq!(answer["key"], json!("farbfeld_sequence.compression"));
     assert_eq!(answer["value"], json!(0));
@@ -955,6 +999,7 @@ fn the_settings_carry_the_shape_of_the_sequence() {
     // The status answers with the shape the settings carry.
     let status = farbfeld(&data, json!({"action": "status"}));
     assert_eq!(status["action"], json!("status"));
+    assert_eq!(status["encoding"], json!("raw"));
     assert_eq!(status["compression"], json!(0));
     assert_eq!(status["bit_depth"], json!(8));
     assert_eq!(status["conversion"], json!("shift"));
@@ -1395,6 +1440,7 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
         "timeline",
         "timeline_text",
         "sources",
+        "encoding",
         "compression",
         "alpha",
         "bit_depth",
@@ -1411,6 +1457,7 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
     }
+    assert_eq!(properties["encoding"]["enum"], json!(["raw", "zlib"]));
     assert_eq!(properties["bit_depth"]["enum"], json!(["8", "16"]));
     assert_eq!(
         properties["alpha"]["enum"],
@@ -1444,6 +1491,8 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
         panic!("the answer is JSON: {e}: {text}");
     });
     assert_eq!(result["frames"], json!(FRAMES as u64));
+    assert_eq!(result["encoding"], json!("raw"));
+    assert_eq!(result["compression"], json!(0));
     assert_eq!(result["queue_depth"], json!(6));
     assert_eq!(result["queue_uncapped"], json!(false));
     assert_eq!(result["resource_mode"], json!("standard"));
@@ -1455,6 +1504,33 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
 
     let file = read_farbfeld(&output.join("frame0001.ff"));
     assert_eq!(file.samples, fixture_samples(0), "the served export keeps every sample");
+
+    let zlib_output = root.join("out-zlib");
+    let zlib_answer = server.call(
+        "farbfeld_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": zlib_output.to_string_lossy(),
+            "encoding": "zlib",
+            "compression": 6,
+        }),
+    );
+    let zlib_text = zlib_answer["content"]
+        .as_array()
+        .expect("the zlib answer carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    let zlib_result: Value = serde_json::from_str(&zlib_text).unwrap_or_else(|e| {
+        panic!("the zlib answer is JSON: {e}: {zlib_text}");
+    });
+    assert_eq!(zlib_result["encoding"], json!("zlib"));
+    assert_eq!(zlib_result["compression"], json!(6));
+    assert_eq!(
+        read_farbfeld_zlib(&zlib_output.join("frame0001.ff")).samples,
+        fixture_samples(0),
+        "the served zlib export keeps every sample"
+    );
 
     let yolo_output = root.join("out-yolo");
     let yolo_answer = server.call(
@@ -1580,6 +1656,7 @@ fn the_operations_widget_carries_the_farbfeld_sequence_control_and_a_valid_diges
         "timeline",
         "sources",
         "output",
+        "encoding",
         "compression",
         "alpha",
         "bit_depth",
@@ -1737,4 +1814,282 @@ fn yolo_setting_ram_budget_and_configurable_queue_work_end_to_end() {
         fixture_samples(0),
         "YOLO export writes identical lossless samples"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Adjudicated defect regression tests.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn standard_raw_farbfeld_import_and_default_raw_export_interoperate() {
+    let scratch = Scratch::new("raw-interop");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1. Hand-craft a standard raw farbfeld file directly from the published
+    // specification (16-byte header + raw big-endian RGBA16 payload), with a
+    // pixel whose first two bytes (0x789C) match a zlib header so we prove
+    // standard raw input is never misclassified.
+    let raw_dir = root.join("raw-in");
+    fs::create_dir_all(&raw_dir).expect("raw input folder created");
+    let w = 4u32;
+    let h = 2u32;
+    let mut expected_samples = Vec::with_capacity((w * h * 4) as usize);
+    for idx in 0..(w * h) {
+        expected_samples.push(if idx == 0 { 0x789C } else { 0x1000 + idx as u16 * 0x0500 });
+        expected_samples.push(0x2200 + idx as u16 * 0x0300);
+        expected_samples.push(0x9900 + idx as u16 * 0x0100);
+        expected_samples.push(if idx % 2 == 0 { 0xFFFF } else { 0x8000 });
+    }
+    let mut raw_bytes = Vec::with_capacity(16 + (w * h * 8) as usize);
+    raw_bytes.extend_from_slice(b"farbfeld");
+    raw_bytes.extend_from_slice(&w.to_be_bytes());
+    raw_bytes.extend_from_slice(&h.to_be_bytes());
+    for s in &expected_samples {
+        raw_bytes.extend_from_slice(&s.to_be_bytes());
+    }
+    let raw_file = raw_dir.join("frame0001.ff");
+    fs::write(&raw_file, &raw_bytes).expect("hand-crafted raw farbfeld written");
+
+    // 2. Import the standard raw farbfeld file into a movie.
+    let imported = root.join("imported.mov");
+    let import_ans = farbfeld(
+        &data,
+        json!({
+            "action": "import",
+            "source": raw_file.to_string_lossy(),
+            "output": imported.to_string_lossy(),
+        }),
+    );
+    assert_eq!(import_ans["frames"], json!(1));
+    assert_eq!(import_ans["width"], json!(w));
+    assert_eq!(import_ans["height"], json!(h));
+
+    // 3. Re-export with default settings and verify the exported file is
+    // byte-for-byte identical standard raw farbfeld (no zlib framing).
+    let reexported = root.join("reexported");
+    let export_ans = farbfeld(
+        &data,
+        json!({
+            "source": imported.to_string_lossy(),
+            "output": reexported.to_string_lossy(),
+        }),
+    );
+    assert_eq!(export_ans["encoding"], json!("raw"));
+    assert_eq!(export_ans["compression"], json!(0));
+    let out_bytes = fs::read(reexported.join("frame0001.ff")).expect("exported raw file read");
+    assert_eq!(
+        out_bytes, raw_bytes,
+        "default export must write standard raw farbfeld identical to the specification"
+    );
+
+    // 4. Explicitly selecting zlib encoding via CLI works and imports back
+    // losslessly into an identical raw re-export.
+    let zlib_out = root.join("zlib-out");
+    let zlib_ans = farbfeld(
+        &data,
+        json!({
+            "source": imported.to_string_lossy(),
+            "output": zlib_out.to_string_lossy(),
+            "encoding": "zlib",
+            "compression": 6,
+        }),
+    );
+    assert_eq!(zlib_ans["encoding"], json!("zlib"));
+    assert_eq!(zlib_ans["compression"], json!(6));
+    let zlib_parsed = read_farbfeld_zlib(&zlib_out.join("frame0001.ff"));
+    assert_eq!(zlib_parsed.samples, expected_samples);
+    let zlib_movie = root.join("zlib-imported.mov");
+    let zlib_imp = farbfeld(
+        &data,
+        json!({
+            "action": "import",
+            "source": zlib_out.to_string_lossy(),
+            "output": zlib_movie.to_string_lossy(),
+        }),
+    );
+    assert_eq!(zlib_imp["frames"], json!(1));
+}
+
+#[test]
+fn unpadded_sequence_filenames_import_in_natural_chronological_order() {
+    let scratch = Scratch::new("natural-sort");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a 12-frame movie where each frame carries a unique red channel
+    // `(frame_index + 1) * 1000`.
+    let total_frames = 12usize;
+    let pictures: Vec<Picture> = (0..total_frames)
+        .map(|index| {
+            let red = ((index + 1) * 1000) as u16;
+            Picture::with_alpha(
+                8,
+                4,
+                vec![Colour::new(red, 2000, 3000); 8 * 4],
+                Some(vec![65_535; 8 * 4]),
+            )
+            .expect("frame picture built")
+        })
+        .collect();
+    let source = root.join("twelve.mov");
+    write_uncompressed_rgba(&source, &pictures);
+
+    // Export with unpadded filenames (`digits = 1`): frame1.ff .. frame12.ff.
+    let unpadded = root.join("unpadded");
+    let exported = farbfeld(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": unpadded.to_string_lossy(),
+            "digits": 1,
+        }),
+    );
+    assert_eq!(exported["frames"], json!(12));
+    assert_eq!(exported["first_file"], json!("frame1.ff"));
+    assert_eq!(exported["last_file"], json!("frame12.ff"));
+
+    // Import the unpadded folder back into a movie and re-export with 4-digit
+    // padding so every frame's chronological slot can be verified directly.
+    let imported = root.join("imported.mov");
+    let imp = farbfeld(
+        &data,
+        json!({
+            "action": "import",
+            "source": unpadded.to_string_lossy(),
+            "output": imported.to_string_lossy(),
+        }),
+    );
+    assert_eq!(imp["frames"], json!(12));
+
+    let checked = root.join("checked");
+    farbfeld(
+        &data,
+        json!({
+            "source": imported.to_string_lossy(),
+            "output": checked.to_string_lossy(),
+            "digits": 4,
+        }),
+    );
+    let reds: Vec<u16> = (1..=total_frames)
+        .map(|n| read_farbfeld(&checked.join(format!("frame{n:04}.ff"))).samples[0])
+        .collect();
+    let expected_reds: Vec<u16> = (1..=total_frames).map(|n| (n * 1000) as u16).collect();
+    assert_eq!(
+        reds, expected_reds,
+        "unpadded frames must import in chronological natural order 1..=12, not lexical order"
+    );
+}
+
+#[test]
+fn mixed_size_timeline_is_rejected_without_leaving_partial_output() {
+    let scratch = Scratch::new("mixed-timeline");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let clip_a = root.join("clip-a.mov");
+    let pic_a = Picture::with_alpha(
+        8,
+        4,
+        vec![Colour::new(10_000, 20_000, 30_000); 8 * 4],
+        Some(vec![65_535; 8 * 4]),
+    )
+    .expect("8x4 picture built");
+    write_uncompressed_rgba(&clip_a, &[pic_a]);
+
+    let clip_b = root.join("clip-b.mov");
+    let pic_b = Picture::with_alpha(
+        4,
+        2,
+        vec![Colour::new(40_000, 50_000, 60_000); 4 * 2],
+        Some(vec![65_535; 4 * 2]),
+    )
+    .expect("4x2 picture built");
+    write_uncompressed_rgba(&clip_b, &[pic_b]);
+
+    let timeline = root.join("mixed.xml");
+    fs::write(
+        &timeline,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <timeline format=\"timeline.interchange\" title=\"Mixed\" frame-rate=\"24/1\">\n\
+           <track kind=\"video\" name=\"Picture\" timebase=\"24/1\">\n\
+             <clip name=\"Large\" reel=\"REEL_A\" source-in=\"0/1\" source-out=\"1/24\" timeline-in=\"0/1\"/>\n\
+             <clip name=\"Small\" reel=\"REEL_B\" source-in=\"0/1\" source-out=\"1/24\" timeline-in=\"1/24\"/>\n\
+           </track>\n\
+         </timeline>\n",
+    )
+    .expect("mixed timeline written");
+
+    let output = root.join("mixed-out");
+    let error = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "action": "export_timeline",
+                "timeline": timeline.to_string_lossy(),
+                "sources": {
+                    "REEL_A": clip_a.to_string_lossy(),
+                    "REEL_B": clip_b.to_string_lossy(),
+                },
+                "output": output.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        error.contains("4x2") && error.contains("8x4"),
+        "refusal must explain differing timeline source dimensions: {error}"
+    );
+    assert!(
+        !output.exists(),
+        "mixed-size timeline refusal must not create destination folder or leave frame0001.ff behind"
+    );
+}
+
+#[test]
+fn standard_memory_budget_accounts_for_decoder_cache_on_large_frames() {
+    let scratch = Scratch::new("cache-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Create a 1024x1024 movie (8 MiB per decoded RGBA16 frame, 6 frames).
+    let w = 1024u32;
+    let h = 1024u32;
+    let pictures: Vec<Picture> = (0..6u16)
+        .map(|f| {
+            Picture::with_alpha(
+                w,
+                h,
+                vec![Colour::new(1000 + f * 500, 2000, 3000); (w * h) as usize],
+                Some(vec![65_535; (w * h) as usize]),
+            )
+            .expect("1024x1024 picture built")
+        })
+        .collect();
+    let source = root.join("large.mov");
+    write_uncompressed_rgba(&source, &pictures);
+
+    let output = root.join("out-64mb");
+    let ans = farbfeld(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "memory_budget_mb": 64,
+            "workers": 1,
+            "queue_depth": 16,
+        }),
+    );
+    assert_eq!(ans["frames"], json!(6));
+    assert_eq!(ans["workers"], json!(1));
+    assert_eq!(ans["queue_depth"], json!(3));
+    assert_eq!(ans["reader_cache_frames"], json!(2));
+    assert!(
+        ans["reserved_bytes"].as_u64().unwrap() <= 64 * (1 << 20),
+        "reserved bytes including decoder cache must fit within 64 MiB budget: {ans}"
+    );
+    let first = read_farbfeld(&output.join("frame0001.ff"));
+    assert_eq!((first.width, first.height), (w, h));
+    assert_eq!(first.samples[0], 1000);
 }

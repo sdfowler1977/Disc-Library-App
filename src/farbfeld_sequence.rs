@@ -2,29 +2,33 @@
 //!
 //! The module writes farbfeld pictures, one file per frame, from a decoded
 //! source or from an edit list, and reads a folder or a single farbfeld
-//! picture back into a source movie. The compression level, the alpha
-//! handling, the sample depth, the frame range, the frame rate and the file
-//! naming are all chosen by the caller, and every choice is checked before a
-//! file is written.
+//! picture back into a source movie. The payload encoding, compression level,
+//! alpha handling, sample depth, frame range, frame rate and file naming are
+//! all chosen by the caller, and every choice is checked before a file is
+//! published.
 //!
-//! The writer is written from the published format: an eight byte magic, the
-//! width and the height as big-endian 32-bit numbers, and one zlib stream
-//! that carries the red, green, blue and alpha sample of every pixel as a
-//! big-endian 16-bit number, row after row from the top down. The samples are
+//! By default the writer emits standard raw farbfeld files per the published
+//! specification: an eight-byte `"farbfeld"` magic, the width and height as
+//! big-endian 32-bit unsigned integers, and immediately thereafter the raw
+//! row-major red, green, blue and alpha samples of every pixel as big-endian
+//! 16-bit unsigned integers (`width * height * 8` bytes). The samples are
 //! straight and never premultiplied, so a picture whose alpha is multiplied
 //! into its colour is divided back before it is written.
 //!
-//! The zlib stream is written by this crate's own DEFLATE encoder. Level zero
-//! stores the bytes in RFC 1951 stored blocks; every higher level walks a
-//! longer hash chain and takes a lazy match, so the level decides how much
-//! work the compressor does and how small the file becomes. The stream is
-//! read back by the inflater the colour scopes carry, which checks the header,
-//! the block types, the length and the Adler-32 checksum.
+//! When the caller explicitly selects `encoding = "zlib"`, the writer emits
+//! the optional zlib-compressed variant using this crate's own DEFLATE
+//! encoder. Level zero stores the bytes in RFC 1951 stored blocks; every
+//! higher level walks a longer hash chain and takes a lazy match, so the
+//! level decides how much work the compressor does and how small the file
+//! becomes. The reader accepts standard raw farbfeld files by default and
+//! also expands the optional zlib variant via the crate's inflater, checking
+//! the header, block types, length and Adler-32 checksum.
 
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::thread;
@@ -52,6 +56,7 @@ pub const ACTIONS: &[&str] = &["export", "export_timeline", "import", "status"];
 
 /// The fields the configuration of the sequence is read from.
 pub const CONFIG_FIELDS: &[&str] = &[
+    "encoding",
     "compression",
     "alpha",
     "bit_depth",
@@ -125,6 +130,36 @@ const DIST_EXTRA: [u8; 30] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12,
     13, 13,
 ];
+
+/// The payload encoding a written farbfeld file uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Encoding {
+    /// Standard farbfeld: raw row-major big-endian RGBA16 samples immediately
+    /// after the 16-byte header.
+    Raw,
+    /// Optional compressed variant: an RFC 1950 zlib stream carrying the
+    /// big-endian RGBA16 samples after the 16-byte header.
+    Zlib,
+}
+
+impl Encoding {
+    /// The encoding a name chooses.
+    pub fn from_name(name: &str) -> Option<Encoding> {
+        match name {
+            "raw" => Some(Encoding::Raw),
+            "zlib" => Some(Encoding::Zlib),
+            _ => None,
+        }
+    }
+
+    /// The name the encoding answers to.
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Raw => "raw",
+            Encoding::Zlib => "zlib",
+        }
+    }
+}
 
 /// The sample depth a farbfeld picture carries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,7 +254,10 @@ impl AlphaMode {
 /// The settings that shape the written sequence and the read back movie.
 #[derive(Clone, Debug)]
 pub struct SequenceConfig {
-    /// The DEFLATE compression level, zero stores the bytes.
+    /// Payload encoding: standard raw farbfeld by default, or optional zlib.
+    pub encoding: Encoding,
+    /// The DEFLATE compression level when `encoding` is `Encoding::Zlib`
+    /// (zero stores the bytes, 1 to 9 compresses them).
     pub compression: u32,
     /// Where the alpha of a written picture comes from.
     pub alpha: AlphaMode,
@@ -260,6 +298,7 @@ pub struct SequenceConfig {
 impl Default for SequenceConfig {
     fn default() -> Self {
         SequenceConfig {
+            encoding: Encoding::Raw,
             compression: 6,
             alpha: AlphaMode::Source,
             bit_depth: BitDepth::Sixteen,
@@ -327,6 +366,14 @@ pub fn allowed_fields_for_action(action: &str) -> Result<Vec<&'static str>, Stri
 /// Reads the configuration of the sequence from the fields of a request.
 pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig, String> {
     let mut config = SequenceConfig::default();
+    if let Some(value) = fields.get("encoding") {
+        let name = value
+            .as_str()
+            .ok_or("encoding must name the farbfeld payload encoding (raw or zlib)")?;
+        config.encoding = Encoding::from_name(name).ok_or_else(|| {
+            format!("encoding {name} is not a farbfeld encoding; use raw or zlib")
+        })?;
+    }
     if let Some(value) = fields.get("compression") {
         let level = value
             .as_u64()
@@ -778,15 +825,25 @@ fn fixed_deflate(raw: &[u8], level: u32) -> Vec<u8> {
 
 /// Compresses `raw` into a complete RFC 1950 zlib stream at `level`.
 fn zlib_stream(raw: &[u8], level: u32) -> Vec<u8> {
-    let deflate = if level == 0 {
+    let mut deflate = if level == 0 {
         stored_deflate(raw)
     } else {
         fixed_deflate(raw, level)
     };
+    // A zlib-encoded payload must never have the exact byte length of the
+    // standard raw farbfeld payload (`raw.len()`), so `read` always
+    // distinguishes raw files unambiguously without misinterpreting pixel
+    // bytes. `stored_deflate` plus 6 bytes of zlib framing is always strictly
+    // larger than `raw.len()`.
+    let mut use_stored = level == 0;
+    if deflate.len() + 6 == raw.len() {
+        deflate = stored_deflate(raw);
+        use_stored = true;
+    }
     let mut stream = Vec::with_capacity(deflate.len() + 6);
     // The fidelity field of the header tells a reader how hard the writer
     // worked; a stored stream asks for none of it.
-    stream.extend_from_slice(if level == 0 {
+    stream.extend_from_slice(if use_stored {
         &[0x78u8, 0x01]
     } else {
         &[0x78u8, 0x9C]
@@ -829,45 +886,71 @@ impl FarbfeldFile {
     }
 }
 
-/// Writes one picture as a farbfeld file.
+/// Writes one picture as a standard raw farbfeld file.
 ///
-/// The samples are given as one big-endian compatible sixteen bit number per
-/// channel, red, green, blue and alpha per pixel, row after row from the top
-/// down. `compression` is the DEFLATE level: zero stores the bytes and every
-/// higher level compresses them.
-pub fn encode_farbfeld(
-    width: u32,
-    height: u32,
-    samples: &[u16],
-    compression: u32,
-) -> Result<Vec<u8>, String> {
+/// The format carries the 8-byte `"farbfeld"` magic, big-endian 32-bit width
+/// and height, and immediately thereafter the raw big-endian 16-bit red,
+/// green, blue and alpha samples of every pixel, row after row from top to
+/// bottom (`16 + width * height * 8` bytes).
+pub fn encode_farbfeld(width: u32, height: u32, samples: &[u16]) -> Result<Vec<u8>, String> {
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("the picture is too large to write")?;
     if width == 0 || height == 0 {
         return Err("the picture has no pixels".to_owned());
     }
-    if samples.len() != pixels * 4 {
+    let expected_samples = pixels
+        .checked_mul(4)
+        .ok_or("the picture is too large to write")?;
+    if samples.len() != expected_samples {
         return Err(format!(
-            "the picture carries {} samples but {pixels} pixels need {}",
+            "the picture carries {} samples but {pixels} pixels need {expected_samples}",
             samples.len(),
-            pixels * 4
         ));
     }
-    let raw: Vec<u8> = samples
-        .iter()
-        .flat_map(|sample| sample.to_be_bytes())
-        .collect();
-    let stream = zlib_stream(&raw, compression);
-    let mut out = Vec::with_capacity(16 + stream.len());
+    let raw_bytes = expected_samples
+        .checked_mul(2)
+        .ok_or("the picture is too large to write")?;
+    let mut out = Vec::with_capacity(16 + raw_bytes);
     out.extend_from_slice(b"farbfeld");
     out.extend_from_slice(&width.to_be_bytes());
     out.extend_from_slice(&height.to_be_bytes());
-    out.extend_from_slice(&stream);
+    for sample in samples {
+        out.extend_from_slice(&sample.to_be_bytes());
+    }
     Ok(out)
 }
 
-/// Reads one farbfeld file and expands its pixel stream.
+/// Writes one picture as a farbfeld file using the selected payload encoding.
+///
+/// `Encoding::Raw` produces standard raw farbfeld (`16 + width * height * 8`
+/// bytes). `Encoding::Zlib` writes the optional RFC 1950 zlib-compressed
+/// variant at `compression` (0 stores blocks, 1..=9 compresses).
+pub fn encode_farbfeld_with_encoding(
+    width: u32,
+    height: u32,
+    samples: &[u16],
+    encoding: Encoding,
+    compression: u32,
+) -> Result<Vec<u8>, String> {
+    match encoding {
+        Encoding::Raw => encode_farbfeld(width, height, samples),
+        Encoding::Zlib => {
+            let raw_file = encode_farbfeld(width, height, samples)?;
+            let stream = zlib_stream(&raw_file[16..], compression);
+            let mut out = Vec::with_capacity(16 + stream.len());
+            out.extend_from_slice(&raw_file[..16]);
+            out.extend_from_slice(&stream);
+            Ok(out)
+        }
+    }
+}
+
+/// Reads one farbfeld file and decodes its pixels.
+///
+/// Accepts standard raw farbfeld files directly (exact `width * height * 8`
+/// payload bytes immediately following the 16-byte header) and also accepts
+/// the optional zlib-compressed variant.
 pub fn read(path: &Path) -> Result<FarbfeldFile, String> {
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() < 16 {
@@ -896,14 +979,27 @@ pub fn read(path: &Path) -> Result<FarbfeldFile, String> {
         .checked_mul(height as usize)
         .and_then(|pixels| pixels.checked_mul(8))
         .ok_or_else(|| format!("{} carries a picture too large to expand", path.display()))?;
-    let stream = zlib_decompress(&bytes[16..], expected)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    // The stream carries every sample as two big-endian bytes, red, green,
-    // blue and alpha per pixel, row after row from the top down.
-    let samples = stream
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
-        .collect();
+    let payload = &bytes[16..];
+    let samples = if payload.len() == expected {
+        // Standard raw farbfeld: big-endian RGBA16 samples directly after header.
+        payload
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect()
+    } else {
+        // Optional zlib-compressed variant.
+        let stream = zlib_decompress(payload, expected).map_err(|e| {
+            format!(
+                "{}: expected {expected} raw farbfeld payload bytes (got {}) or a valid zlib stream ({e})",
+                path.display(),
+                payload.len()
+            )
+        })?;
+        stream
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect()
+    };
     Ok(FarbfeldFile {
         width,
         height,
@@ -984,7 +1080,7 @@ struct Reader {
 impl Reader {
     /// Opens a source and reads its header.
     fn open(path: &Path, cache_frames: usize) -> Result<Reader, String> {
-        let reader = PrecisionVideoReader::open(path, cache_frames.max(2))
+        let reader = PrecisionVideoReader::open(path, cache_frames.max(MIN_READER_CACHE_FRAMES))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let header = reader.header().clone();
         if header.frame_count == 0 {
@@ -998,6 +1094,12 @@ impl Reader {
             frame_count: header.frame_count,
             has_alpha: header.has_alpha,
         })
+    }
+
+    /// Applies the planned decoder frame cache capacity before decoding frames.
+    fn with_cache_capacity(mut self, cache_frames: usize) -> Self {
+        self.reader = self.reader.with_cache_capacity(cache_frames);
+        self
     }
 
     /// Reads one picture of the source as farbfeld samples.
@@ -1059,10 +1161,16 @@ fn frame_range(config: &SequenceConfig, available: u64) -> Result<(u64, u64), St
     Ok((config.frame_start, last))
 }
 
+/// Minimum decoded-frame cache capacity enforced by `PrecisionVideoReader`.
+const MIN_READER_CACHE_FRAMES: usize = 2;
+
+/// Unique staging-directory counter within the current process.
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Approximate MatchFinder hash-table working memory per active worker when
-/// DEFLATE compression is enabled (`head` + `prev`).
-fn worker_deflate_scratch_bytes(compression: u32) -> u64 {
-    if compression == 0 {
+/// zlib DEFLATE compression is enabled (`head` + `prev`).
+fn worker_deflate_scratch_bytes(config: &SequenceConfig) -> u64 {
+    if config.encoding == Encoding::Raw || config.compression == 0 {
         0
     } else {
         (((1usize << HASH_BITS) + WINDOW) * std::mem::size_of::<usize>()) as u64
@@ -1162,27 +1270,6 @@ fn resolve_workers(config: &SequenceConfig, mode: ResourceMode, host_cores: usiz
     }
 }
 
-/// Chooses the `PrecisionVideoReader` frame cache depth from the resolved R16
-/// policy without imposing a hardcoded low cap in YOLO mode.
-fn reader_cache_frames(resources: &ResolvedResources, config: &SequenceConfig) -> usize {
-    if resources.is_yolo() {
-        let base = if config.queue_depth > 0 {
-            config.queue_depth
-        } else {
-            resources.workers.saturating_mul(2)
-        };
-        return base.max(8);
-    }
-    let ceiling = resources.system_ceiling();
-    if ceiling != UNBOUNDED_CEILING && ceiling < 64 * BYTES_PER_MIB {
-        2
-    } else if config.queue_depth > 0 {
-        config.queue_depth.max(2)
-    } else {
-        resources.workers.max(2)
-    }
-}
-
 /// Queue strategy for frame dispatch between the reader and encoder workers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QueueMode {
@@ -1208,7 +1295,8 @@ impl FrameSender {
     }
 }
 
-/// Planned worker, queue, and memory-reservation sizing for an export run.
+/// Planned worker, queue, decoder-cache, and memory-reservation sizing for an
+/// export run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ExportPlan {
     /// Effective worker count reported for the run.
@@ -1217,19 +1305,23 @@ struct ExportPlan {
     spawned_workers: usize,
     /// Bounded or uncapped queue strategy.
     queue_mode: QueueMode,
+    /// Decoded-frame cache capacity applied to each `PrecisionVideoReader`.
+    reader_cache_frames: usize,
     /// Resident bytes reserved in the R16 ledger for this run (`0` in YOLO).
     reserved_bytes: u64,
     /// Active resident memory ceiling in bytes (`None` when unbounded / YOLO).
     memory_budget_bytes: Option<u64>,
 }
 
-/// Plans workers, queue capacity, and resident memory budget for an export.
+/// Plans workers, queue capacity, decoder frame cache, and resident memory
+/// budget for an export with `reader_count` open source decoders.
 fn plan_export(
     config: &SequenceConfig,
     resources: &ResolvedResources,
     width: usize,
     height: usize,
     count: u64,
+    reader_count: usize,
 ) -> Result<ExportPlan, String> {
     let raw_frame_bytes = u64::try_from(width)
         .ok()
@@ -1238,16 +1330,24 @@ fn plan_export(
         .ok_or("the picture is too large for resident memory accounting")?;
     let per_worker_bytes = raw_frame_bytes
         .saturating_mul(3)
-        .saturating_add(worker_deflate_scratch_bytes(config.compression));
+        .saturating_add(worker_deflate_scratch_bytes(config));
     let count_usize = usize::try_from(count.max(1)).unwrap_or(usize::MAX);
+    let reader_count_u64 = u64::try_from(reader_count.max(1)).unwrap_or(1);
 
     if resources.is_yolo() {
         let workers = resources.workers.max(1);
         let spawned_workers = workers.min(count_usize);
+        let reader_cache_frames = if config.queue_depth > 0 {
+            config.queue_depth
+        } else {
+            workers.saturating_mul(2)
+        }
+        .max(8);
         return Ok(ExportPlan {
             workers,
             spawned_workers,
             queue_mode: QueueMode::Unbounded,
+            reader_cache_frames,
             reserved_bytes: 0,
             memory_budget_bytes: None,
         });
@@ -1255,10 +1355,15 @@ fn plan_export(
 
     let ceiling = resources.system_ceiling();
     let memory_budget_bytes = resources.memory_budget_bytes();
-    let min_working_bytes = per_worker_bytes.saturating_add(raw_frame_bytes);
+    let min_cache_bytes = raw_frame_bytes
+        .saturating_mul(MIN_READER_CACHE_FRAMES as u64)
+        .saturating_mul(reader_count_u64);
+    let min_working_bytes = per_worker_bytes
+        .saturating_add(raw_frame_bytes)
+        .saturating_add(min_cache_bytes);
     if ceiling != UNBOUNDED_CEILING && min_working_bytes > ceiling {
         return Err(format!(
-            "farbfeld_sequence export requires at least {min_working_bytes} bytes of resident memory for {width}x{height} frames, which exceeds the active {} memory budget of {ceiling} bytes",
+            "farbfeld_sequence export requires at least {min_working_bytes} bytes of resident memory (including decoder cache) for {width}x{height} frames, which exceeds the active {} memory budget of {ceiling} bytes",
             resources.mode.label()
         ));
     }
@@ -1266,17 +1371,18 @@ fn plan_export(
     let mut workers = resources.workers.max(1);
     let mut spawned_workers = workers.min(count_usize);
     if ceiling != UNBOUNDED_CEILING {
-        let max_workers_by_ram =
-            usize::try_from(ceiling.saturating_sub(raw_frame_bytes) / per_worker_bytes.max(1))
-                .unwrap_or(usize::MAX)
-                .max(1);
+        let worker_headroom = ceiling.saturating_sub(raw_frame_bytes.saturating_add(min_cache_bytes));
+        let max_workers_by_ram = usize::try_from(worker_headroom / per_worker_bytes.max(1))
+            .unwrap_or(usize::MAX)
+            .max(1);
         if spawned_workers > max_workers_by_ram {
             if config.workers > 0 {
                 let required = per_worker_bytes
                     .saturating_mul(spawned_workers as u64)
-                    .saturating_add(raw_frame_bytes);
+                    .saturating_add(raw_frame_bytes)
+                    .saturating_add(min_cache_bytes);
                 return Err(format!(
-                    "farbfeld_sequence export with {workers} requested workers requires {required} bytes of resident memory, which exceeds the active {} memory budget of {ceiling} bytes; lower workers, raise memory_budget_mb, or enable yolo",
+                    "farbfeld_sequence export with {workers} requested workers requires {required} bytes of resident memory (including decoder cache), which exceeds the active {} memory budget of {ceiling} bytes; lower workers, raise memory_budget_mb, or enable yolo",
                     resources.mode.label()
                 ));
             }
@@ -1291,22 +1397,55 @@ fn plan_export(
     } else {
         spawned_workers.saturating_mul(2).max(1)
     };
-    let effective_queue = if ceiling == UNBOUNDED_CEILING {
-        desired_queue.max(1)
+    let desired_reader_cache = if config.queue_depth > 0 {
+        config.queue_depth.max(MIN_READER_CACHE_FRAMES)
     } else {
-        let queue_budget = ceiling.saturating_sub(workers_bytes);
+        spawned_workers.max(MIN_READER_CACHE_FRAMES)
+    };
+
+    let (effective_queue, effective_reader_cache) = if ceiling == UNBOUNDED_CEILING {
+        (
+            desired_queue.max(1),
+            desired_reader_cache.max(MIN_READER_CACHE_FRAMES),
+        )
+    } else {
+        // Reserve at least the mandatory decoder cache first, then size the
+        // in-flight queue within remaining RAM, and finally allocate any
+        // remaining headroom to additional decoder cache slots up to the
+        // requested depth.
+        let queue_budget = ceiling
+            .saturating_sub(workers_bytes)
+            .saturating_sub(min_cache_bytes);
         let max_queue_by_ram = usize::try_from(queue_budget / raw_frame_bytes.max(1))
             .unwrap_or(usize::MAX)
             .max(1);
-        desired_queue.min(max_queue_by_ram).max(1)
+        let queue = desired_queue.min(max_queue_by_ram).max(1);
+        let cache_budget = ceiling
+            .saturating_sub(workers_bytes)
+            .saturating_sub(raw_frame_bytes.saturating_mul(queue as u64));
+        let per_cache_slot_bytes = raw_frame_bytes.saturating_mul(reader_count_u64);
+        let max_cache_by_ram = usize::try_from(cache_budget / per_cache_slot_bytes.max(1))
+            .unwrap_or(usize::MAX)
+            .max(MIN_READER_CACHE_FRAMES);
+        let cache = desired_reader_cache
+            .min(max_cache_by_ram)
+            .max(MIN_READER_CACHE_FRAMES);
+        (queue, cache)
     };
-    let reserved_bytes =
-        workers_bytes.saturating_add(raw_frame_bytes.saturating_mul(effective_queue as u64));
+
+    let queue_bytes = raw_frame_bytes.saturating_mul(effective_queue as u64);
+    let cache_bytes = raw_frame_bytes
+        .saturating_mul(effective_reader_cache as u64)
+        .saturating_mul(reader_count_u64);
+    let reserved_bytes = workers_bytes
+        .saturating_add(queue_bytes)
+        .saturating_add(cache_bytes);
 
     Ok(ExportPlan {
         workers,
         spawned_workers,
         queue_mode: QueueMode::Bounded(effective_queue),
+        reader_cache_frames: effective_reader_cache,
         reserved_bytes,
         memory_budget_bytes,
     })
@@ -1328,15 +1467,123 @@ struct Written {
     plan: ExportPlan,
 }
 
+/// Manages a staging folder so failed exports never leave a partial sequence
+/// or empty destination directory behind.
+struct StagingDir {
+    path: PathBuf,
+    output_existed: bool,
+    created_parent: Option<PathBuf>,
+    parent: PathBuf,
+}
+
+impl StagingDir {
+    fn create(output: &Path) -> Result<Self, String> {
+        let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let output_existed = output.exists();
+        if output_existed {
+            if !output.is_dir() {
+                return Err(format!("{} is not a folder", output.display()));
+            }
+            let staging = output.join(format!(".farbfeld-staging-{pid}-{seq}"));
+            fs::create_dir(&staging).map_err(|e| format!("{}: {e}", staging.display()))?;
+            return Ok(StagingDir {
+                path: staging,
+                output_existed: true,
+                created_parent: None,
+                parent: output.to_path_buf(),
+            });
+        }
+
+        let parent = output
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let mut created_parent = None;
+        if !parent.exists() {
+            let mut cursor = parent.clone();
+            while let Some(up) = cursor.parent() {
+                if up.as_os_str().is_empty() || up.exists() {
+                    break;
+                }
+                cursor = up.to_path_buf();
+            }
+            fs::create_dir_all(&parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            created_parent = Some(cursor);
+        }
+        let base = output
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("farbfeld");
+        let staging = parent.join(format!(".{base}.staging-{pid}-{seq}"));
+        if let Err(e) = fs::create_dir(&staging) {
+            if let Some(ref top) = created_parent {
+                remove_empty_ancestors(&parent, top);
+            }
+            return Err(format!("{}: {e}", staging.display()));
+        }
+        Ok(StagingDir {
+            path: staging,
+            output_existed: false,
+            created_parent,
+            parent,
+        })
+    }
+
+    fn cleanup(&self) {
+        let _ = fs::remove_dir_all(&self.path);
+        if let Some(ref top) = self.created_parent {
+            remove_empty_ancestors(&self.parent, top);
+        }
+    }
+
+    fn publish(self, output: &Path, file_names: &[String]) -> Result<(), String> {
+        if !self.output_existed {
+            if let Err(e) = fs::rename(&self.path, output) {
+                self.cleanup();
+                return Err(format!("{}: {e}", output.display()));
+            }
+            return Ok(());
+        }
+        for name in file_names {
+            let from = self.path.join(name);
+            let to = output.join(name);
+            if let Err(e) = fs::rename(&from, &to) {
+                self.cleanup();
+                return Err(format!("publishing {name}: {e}"));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.path);
+        Ok(())
+    }
+}
+
+/// Removes empty directories from `leaf` up to and including `top`.
+fn remove_empty_ancestors(leaf: &Path, top: &Path) {
+    let mut cursor = Some(leaf);
+    while let Some(dir) = cursor {
+        if fs::remove_dir(dir).is_err() {
+            break;
+        }
+        if dir == top {
+            break;
+        }
+        cursor = dir.parent();
+    }
+}
+
 /// Writes the frames of the sequence into the output folder.
 ///
-/// The frames are read one at a time and written by a worker pool governed by
-/// the active R16 RAM budget and queue policy (bounded under Standard and
-/// Performance modes, uncapped in YOLO mode).
+/// The frames are read one at a time, written into a staging folder by a
+/// worker pool governed by the active R16 RAM budget and queue policy, and
+/// published into `output` only after every frame succeeds. On any failure,
+/// the staging folder is removed so no partial sequence is left behind.
 fn write_sequence(
     output: &Path,
     config: &SequenceConfig,
     resources: &ResolvedResources,
+    plan: ExportPlan,
     width: usize,
     height: usize,
     mut frames: impl FnMut(u64) -> Result<Vec<u16>, String>,
@@ -1344,16 +1591,33 @@ fn write_sequence(
 ) -> Result<Written, String> {
     // The file numbers run from start_number upward, one per frame. Refuse a
     // sequence whose last number would pass the largest number there is
-    // before the output folder or any picture is created.
-    if count > 0 && config.start_number.checked_add(count - 1).is_none() {
-        return Err(format!(
-            "start_number {} plus {} frames passes the largest frame number {}; lower start_number or export fewer frames",
-            config.start_number,
-            count,
-            u64::MAX
-        ));
+    // before any staging folder or picture is created.
+    if count > 0 {
+        let Some(last_number) = config.start_number.checked_add(count - 1) else {
+            return Err(format!(
+                "start_number {} plus {} frames passes the largest frame number {}; lower start_number or export fewer frames",
+                config.start_number,
+                count,
+                u64::MAX
+            ));
+        };
+        let last_name = frame_file_name(&config.prefix, last_number, config.digits);
+        if last_name.len() > 255 {
+            return Err(format!(
+                "the file name {last_name} is longer than a file system accepts"
+            ));
+        }
+        if output.exists() && !config.overwrite {
+            for index in 0..count {
+                let name = frame_file_name(&config.prefix, config.start_number + index, config.digits);
+                if output.join(&name).exists() {
+                    return Err(format!(
+                        "{name} is already there; the export refuses to write over it"
+                    ));
+                }
+            }
+        }
     }
-    let plan = plan_export(config, resources, width, height, count)?;
     let _local_budget = resources
         .overrides_shared
         .then(|| memory_budget::enter_local_config(resources.budget_config));
@@ -1362,7 +1626,7 @@ fn write_sequence(
         plan.reserved_bytes,
         resources.is_yolo(),
     )?;
-    fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
+    let staging = StagingDir::create(output)?;
     let (sender, receiver) = match plan.queue_mode {
         QueueMode::Bounded(capacity) => {
             let (tx, rx) = mpsc::sync_channel::<Frame>(capacity);
@@ -1378,6 +1642,7 @@ fn write_sequence(
     let written = Mutex::new(Vec::with_capacity(count as usize));
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
+    let staging_path = staging.path.as_path();
     thread::scope(|scope| {
         for _ in 0..plan.spawned_workers {
             let receiver = &receiver;
@@ -1395,7 +1660,7 @@ fn write_sequence(
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
-                match write_frame(output, config, width, height, &frame) {
+                match write_frame(staging_path, output, config, width, height, &frame) {
                     Ok(bytes) => {
                         let mut list = written.lock().expect("the written list is not poisoned");
                         list.push((frame.index, frame.number, bytes));
@@ -1453,29 +1718,37 @@ fn write_sequence(
         drop(sender);
     });
     if let Some(error) = failure.lock().expect("the failure is not poisoned").take() {
+        staging.cleanup();
         return Err(error);
     }
     let mut list = written.lock().expect("the written list is not poisoned").clone();
     list.sort_by_key(|(index, _, _)| *index);
     if list.is_empty() {
+        staging.cleanup();
         return Err("no frame was written".to_owned());
     }
+    let file_names: Vec<String> = list
+        .iter()
+        .map(|(_, number, _)| frame_file_name(&config.prefix, *number, config.digits))
+        .collect();
+    staging.publish(output, &file_names)?;
     let bytes = list.iter().map(|(_, _, bytes)| *bytes).sum();
-    let first = list.first().map(|(_, number, _)| *number).unwrap_or(0);
-    let last = list.last().map(|(_, number, _)| *number).unwrap_or(0);
+    let first_file = file_names.first().cloned().unwrap_or_default();
+    let last_file = file_names.last().cloned().unwrap_or_default();
     let stored = list.len() as u64 * u64::try_from(width * height * 8).unwrap_or(0);
     Ok(Written {
         frames: list.len() as u64,
         bytes,
         stored,
-        first_file: frame_file_name(&config.prefix, first, config.digits),
-        last_file: frame_file_name(&config.prefix, last, config.digits),
+        first_file,
+        last_file,
         plan,
     })
 }
 
-/// Writes one frame of the sequence into the output folder.
+/// Writes one frame of the sequence into the staging folder.
 fn write_frame(
+    staging: &Path,
     output: &Path,
     config: &SequenceConfig,
     width: usize,
@@ -1488,18 +1761,19 @@ fn write_frame(
             "the file name {name} is longer than a file system accepts"
         ));
     }
-    let path = output.join(&name);
-    if path.exists() && !config.overwrite {
+    if !config.overwrite && output.join(&name).exists() {
         return Err(format!(
             "{name} is already there; the export refuses to write over it"
         ));
     }
-    let bytes = encode_farbfeld(
+    let bytes = encode_farbfeld_with_encoding(
         width as u32,
         height as u32,
         &frame.samples,
+        config.encoding,
         config.compression,
     )?;
+    let path = staging.join(&name);
     fs::write(&path, &bytes).map_err(|e| format!("writing {name}: {e}"))?;
     Ok(bytes.len() as u64)
 }
@@ -1548,8 +1822,7 @@ fn export_source(
         return Err(format!("{} is not a file", source.display()));
     }
     let resources = ResolvedResources::resolve(config);
-    let cache_frames = reader_cache_frames(&resources, config);
-    let mut reader = Reader::open(source, cache_frames)?;
+    let reader = Reader::open(source, MIN_READER_CACHE_FRAMES)?;
     let source_rate = reader.fps;
     let sequence_rate = if config.fps_num == 0 {
         source_rate
@@ -1562,10 +1835,13 @@ fn export_source(
     let width = reader.width;
     let height = reader.height;
     let has_alpha = reader.has_alpha;
+    let plan = plan_export(config, &resources, width, height, count, 1)?;
+    let mut reader = reader.with_cache_capacity(plan.reader_cache_frames);
     let written = write_sequence(
         output,
         config,
         &resources,
+        plan,
         width,
         height,
         |index| {
@@ -1577,6 +1853,11 @@ fn export_source(
     let (queue_depth_json, queue_uncapped) = match written.plan.queue_mode {
         QueueMode::Bounded(capacity) => (json!(capacity), false),
         QueueMode::Unbounded => (json!(null), true),
+    };
+    let applied_compression = if config.encoding == Encoding::Zlib {
+        config.compression
+    } else {
+        0
     };
     Ok(json!({
         "operation": "farbfeld_sequence",
@@ -1593,7 +1874,8 @@ fn export_source(
         "conversion": config.conversion.name(),
         "alpha": config.alpha.name(),
         "source_has_alpha": has_alpha,
-        "compression": config.compression,
+        "encoding": config.encoding.name(),
+        "compression": applied_compression,
         "fps": format!("{}/{}", sequence_rate.0, sequence_rate.1),
         "source_fps": format!("{}/{}", source_rate.0, source_rate.1),
         "frame_start": first,
@@ -1606,6 +1888,7 @@ fn export_source(
         "workers": written.plan.workers,
         "queue_depth": queue_depth_json,
         "queue_uncapped": queue_uncapped,
+        "reader_cache_frames": written.plan.reader_cache_frames,
         "memory_budget_mb": config.memory_budget_mb,
         "memory_budget_bytes": written.plan.memory_budget_bytes,
         "reserved_bytes": written.plan.reserved_bytes,
@@ -1622,10 +1905,8 @@ fn export_timeline(
     output: &Path,
 ) -> Result<Value, String> {
     let resources = ResolvedResources::resolve(config);
-    let cache_frames = reader_cache_frames(&resources, config);
     let mut readers: BTreeMap<String, Reader> = BTreeMap::new();
-    let mut width = 0usize;
-    let mut height = 0usize;
+    let mut expected_dims: Option<(usize, usize, String)> = None;
     let mut source_rates: BTreeMap<String, (u32, u32)> = BTreeMap::new();
     for track in &timeline.tracks {
         if track.kind != TrackKind::Video {
@@ -1638,16 +1919,24 @@ fn export_timeline(
             let path = sources.get(&clip.reel).ok_or_else(|| {
                 format!("the reel {} has no source file", clip.reel)
             })?;
-            let reader = Reader::open(path, cache_frames)?;
-            width = width.max(reader.width);
-            height = height.max(reader.height);
+            let reader = Reader::open(path, MIN_READER_CACHE_FRAMES)?;
+            if let Some((first_w, first_h, first_reel)) = &expected_dims {
+                if (reader.width, reader.height) != (*first_w, *first_h) {
+                    return Err(format!(
+                        "reel {} carries a {}x{} picture while reel {first_reel} carries {first_w}x{first_h}; timeline sources must share one picture size",
+                        clip.reel, reader.width, reader.height
+                    ));
+                }
+            } else {
+                expected_dims = Some((reader.width, reader.height, clip.reel.clone()));
+            }
             source_rates.insert(clip.reel.clone(), reader.fps);
             readers.insert(clip.reel.clone(), reader);
         }
     }
-    if readers.is_empty() {
+    let Some((width, height, _)) = expected_dims else {
         return Err("the timeline holds no picture on a picture track".to_owned());
-    }
+    };
     let sequence_rate = if config.fps_num == 0 {
         (timeline.frame_rate.num() as u32, timeline.frame_rate.den() as u32)
     } else {
@@ -1658,11 +1947,17 @@ fn export_timeline(
         .floor() as u64;
     let (first, last) = frame_range(config, available)?;
     let count = last - first + 1;
+    let plan = plan_export(config, &resources, width, height, count, readers.len())?;
+    let mut readers: BTreeMap<String, Reader> = readers
+        .into_iter()
+        .map(|(reel, reader)| (reel, reader.with_cache_capacity(plan.reader_cache_frames)))
+        .collect();
     let readers = &mut readers;
     let written = write_sequence(
         output,
         config,
         &resources,
+        plan,
         width,
         height,
         |index| {
@@ -1692,6 +1987,11 @@ fn export_timeline(
         QueueMode::Bounded(capacity) => (json!(capacity), false),
         QueueMode::Unbounded => (json!(null), true),
     };
+    let applied_compression = if config.encoding == Encoding::Zlib {
+        config.compression
+    } else {
+        0
+    };
     Ok(json!({
         "operation": "farbfeld_sequence",
         "action": "export_timeline",
@@ -1706,7 +2006,8 @@ fn export_timeline(
         "pixel_format": format!("rgba{}", config.bit_depth.bits()),
         "conversion": config.conversion.name(),
         "alpha": config.alpha.name(),
-        "compression": config.compression,
+        "encoding": config.encoding.name(),
+        "compression": applied_compression,
         "fps": format!("{}/{}", sequence_rate.0, sequence_rate.1),
         "frame_start": first,
         "frame_end": last,
@@ -1718,6 +2019,7 @@ fn export_timeline(
         "workers": written.plan.workers,
         "queue_depth": queue_depth_json,
         "queue_uncapped": queue_uncapped,
+        "reader_cache_frames": written.plan.reader_cache_frames,
         "memory_budget_mb": config.memory_budget_mb,
         "memory_budget_bytes": written.plan.memory_budget_bytes,
         "reserved_bytes": written.plan.reserved_bytes,
@@ -1798,9 +2100,75 @@ fn read_header(path: &Path) -> Result<(u32, u32), String> {
     Ok((width, height))
 }
 
-/// Collects the sorted farbfeld file paths from a folder or single file and
-/// validates that every header carries matching non-zero dimensions without
-/// loading every picture into memory at once.
+/// Compares two strings in natural numeric order so embedded unsigned integer
+/// runs (`frame1.ff` .. `frame12.ff`) sort by numeric value rather than
+/// lexically. Ties (such as `"frame01.ff"` vs `"frame1.ff"`) fall back to
+/// exact lexical order so the comparator defines a strict total order.
+fn natural_cmp_str(a: &str, b: &str) -> CmpOrdering {
+    let mut ai = a;
+    let mut bi = b;
+    while !ai.is_empty() && !bi.is_empty() {
+        let a_digit = ai.as_bytes()[0].is_ascii_digit();
+        let b_digit = bi.as_bytes()[0].is_ascii_digit();
+        if a_digit && b_digit {
+            let a_len = ai
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let b_len = bi
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            let a_num = ai[..a_len].trim_start_matches('0');
+            let b_num = bi[..b_len].trim_start_matches('0');
+            let ord = a_num.len().cmp(&b_num.len()).then_with(|| a_num.cmp(b_num));
+            if ord != CmpOrdering::Equal {
+                return ord;
+            }
+            ai = &ai[a_len..];
+            bi = &bi[b_len..];
+        } else {
+            let ca = ai.chars().next().unwrap();
+            let cb = bi.chars().next().unwrap();
+            // Comparing a non-digit against any ASCII digit ('0'..='9') always
+            // agrees with comparing against '0', preserving transitivity.
+            let ord = if a_digit {
+                '0'.cmp(&cb)
+            } else if b_digit {
+                ca.cmp(&'0')
+            } else {
+                ca.cmp(&cb)
+            };
+            if ord != CmpOrdering::Equal {
+                return ord;
+            }
+            ai = &ai[ca.len_utf8()..];
+            bi = &bi[cb.len_utf8()..];
+        }
+    }
+    ai.is_empty()
+        .cmp(&bi.is_empty())
+        .reverse()
+        .then_with(|| a.cmp(b))
+}
+
+/// Compares two sequence file paths by natural numeric order on their file
+/// names, breaking ties by full path.
+fn natural_cmp_paths(a: &Path, b: &Path) -> CmpOrdering {
+    let an = a
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    let bn = b
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    natural_cmp_str(&an, &bn).then_with(|| a.cmp(b))
+}
+
+/// Collects the naturally sorted farbfeld file paths from a folder or single
+/// file and validates that every header carries matching non-zero dimensions
+/// without loading every picture into memory at once.
 fn collect_sequence_files(source: &Path) -> Result<(Vec<PathBuf>, u32, u32), String> {
     let files = if source.is_dir() {
         let mut entries: Vec<PathBuf> = fs::read_dir(source)
@@ -1814,7 +2182,7 @@ fn collect_sequence_files(source: &Path) -> Result<(Vec<PathBuf>, u32, u32), Str
                         .is_some_and(|extension| extension.eq_ignore_ascii_case(EXTENSION))
             })
             .collect();
-        entries.sort();
+        entries.sort_by(|a, b| natural_cmp_paths(a, b));
         if entries.is_empty() {
             return Err(format!(
                 "{} holds no farbfeld picture",
@@ -1972,6 +2340,7 @@ fn status(config: &SequenceConfig) -> Value {
     json!({
         "operation": "farbfeld_sequence",
         "action": "status",
+        "encoding": config.encoding.name(),
         "compression": config.compression,
         "alpha": config.alpha.name(),
         "bit_depth": config.bit_depth.bits(),
@@ -2080,21 +2449,51 @@ mod tests {
     }
 
     #[test]
-    fn a_farbfeld_file_carries_the_magic_the_size_and_the_stream() {
+    fn a_farbfeld_file_carries_the_magic_the_size_and_the_raw_samples() {
         let samples = vec![1u16, 2, 3, 65_535, 4, 5, 6, 32_768];
-        let bytes = encode_farbfeld(2, 1, &samples, 6).expect("the picture is written");
+        let bytes = encode_farbfeld(2, 1, &samples).expect("the picture is written");
+        assert_eq!(bytes.len(), 16 + 2 * 1 * 8);
         assert_eq!(&bytes[0..8], b"farbfeld");
         assert_eq!(u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 2);
         assert_eq!(u32::from_be_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]), 1);
-        // The zlib header names deflate with a 32 KiB window.
-        assert_eq!(bytes[16], 0x78);
-        assert_eq!((u16::from(bytes[16]) << 8 | u16::from(bytes[17])) % 31, 0);
+        let decoded: Vec<u16> = bytes[16..]
+            .chunks_exact(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        assert_eq!(decoded, samples);
     }
 
     #[test]
-    fn a_stored_stream_carries_the_bytes_unchanged() {
+    fn default_raw_farbfeld_file_imports_even_when_pixels_begin_with_zlib_magic() {
+        let dir = std::env::temp_dir().join("farbfeld-sequence-unit-raw-magic");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the folder is made");
+        // First pixel's R channel is 0x789C, which matches a zlib header if
+        // misclassified; standard raw farbfeld must still decode by exact length.
+        let samples = vec![0x789Cu16, 0x1234, 0xABCD, 0xFFFF, 0x7801, 0x0000, 0x5555, 0x8000];
+        let mut raw_file = Vec::with_capacity(16 + samples.len() * 2);
+        raw_file.extend_from_slice(b"farbfeld");
+        raw_file.extend_from_slice(&2u32.to_be_bytes());
+        raw_file.extend_from_slice(&1u32.to_be_bytes());
+        for s in &samples {
+            raw_file.extend_from_slice(&s.to_be_bytes());
+        }
+        let path = dir.join("standard.ff");
+        fs::write(&path, &raw_file).expect("raw farbfeld file is written");
+        let parsed = read(&path).expect("standard raw farbfeld file imports cleanly");
+        assert_eq!(parsed.width, 2);
+        assert_eq!(parsed.height, 1);
+        assert_eq!(parsed.samples, samples);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_zlib_stored_stream_carries_the_bytes_unchanged() {
         let samples: Vec<u16> = (0..400u16).collect();
-        let bytes = encode_farbfeld(10, 10, &samples, 0).expect("the picture is written");
+        let bytes = encode_farbfeld_with_encoding(10, 10, &samples, Encoding::Zlib, 0)
+            .expect("the picture is written");
+        assert_eq!(bytes[16], 0x78);
+        assert_eq!((u16::from(bytes[16]) << 8 | u16::from(bytes[17])) % 31, 0);
         let expanded = zlib_decompress(&bytes[16..], 10 * 10 * 8).expect("the stream expands");
         assert_eq!(expanded.len(), 800);
         for (index, byte) in expanded.iter().enumerate() {
@@ -2114,7 +2513,7 @@ mod tests {
             samples.push(if index % 3 == 0 { 0 } else { 65_535 });
         }
         for level in 0..=9 {
-            let bytes = encode_farbfeld(16, 8, &samples, level)
+            let bytes = encode_farbfeld_with_encoding(16, 8, &samples, Encoding::Zlib, level)
                 .unwrap_or_else(|e| panic!("level {level} is written: {e}"));
             let expanded = zlib_decompress(&bytes[16..], samples.len() * 2)
                 .unwrap_or_else(|e| panic!("level {level} expands: {e}"));
@@ -2141,7 +2540,7 @@ mod tests {
             }
         }
         let size = |level| {
-            encode_farbfeld(64, 64, &samples, level)
+            encode_farbfeld_with_encoding(64, 64, &samples, Encoding::Zlib, level)
                 .expect("the picture is written")
                 .len()
         };
@@ -2180,10 +2579,22 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("the folder is made");
         let samples = vec![7u16; 4 * 4 * 4];
-        let mut bytes = encode_farbfeld(4, 4, &samples, 6).expect("the picture is written");
-        bytes.truncate(bytes.len() - 3);
+        let mut raw_bytes = encode_farbfeld(4, 4, &samples).expect("raw picture is written");
+        raw_bytes.truncate(raw_bytes.len() - 3);
+        let raw_path = dir.join("short-raw.ff");
+        fs::write(&raw_path, &raw_bytes).expect("the raw file is written");
+        let raw_error = read(&raw_path).expect_err("truncated raw file is refused");
+        assert!(
+            raw_error.contains("short-raw.ff"),
+            "the refusal names the raw file: {raw_error}"
+        );
+
+        let mut zlib_bytes =
+            encode_farbfeld_with_encoding(4, 4, &samples, Encoding::Zlib, 6)
+                .expect("zlib picture is written");
+        zlib_bytes.truncate(zlib_bytes.len() - 3);
         let path = dir.join("short.ff");
-        fs::write(&path, &bytes).expect("the file is written");
+        fs::write(&path, &zlib_bytes).expect("the file is written");
         let error = read(&path).expect_err("the file is refused");
         assert!(
             error.contains("short.ff"),
@@ -2366,33 +2777,66 @@ mod tests {
         assert_eq!(standard.mode, ResourceMode::Standard);
         assert_eq!(standard.memory_budget_bytes(), Some(16u64 << 30));
         assert_eq!(standard.workers, 4);
-        let plan = plan_export(&config, &standard, 64, 32, 20).expect("standard plan fits");
+        let plan = plan_export(&config, &standard, 64, 32, 20, 1).expect("standard plan fits");
         assert_eq!(plan.queue_mode, QueueMode::Bounded(12));
+        assert_eq!(plan.reader_cache_frames, 12);
         assert!(plan.reserved_bytes > 0);
         assert!(plan.reserved_bytes <= (16u64 << 30));
 
-        // Tight RAM ceiling bounds the in-flight queue to stay inside the budget.
-        // For 256x256 frames (512 KiB/frame) with compression=0 (0 scratch):
-        // 1 worker uses 3 * 512 KiB = 1.5 MiB; under a 3 MiB budget, 1.5 MiB
-        // remains for the queue => at most 3 queued frames.
+        // Tight RAM ceiling bounds BOTH the in-flight queue AND the decoder
+        // cache so total reserved memory never exceeds the Standard budget.
+        // For 256x256 frames (512 KiB/frame) in raw mode (0 deflate scratch):
+        // 1 worker uses 3 * 512 KiB = 1.5 MiB; mandatory 2-frame decoder cache
+        // uses 2 * 512 KiB = 1.0 MiB; under a 3 MiB budget, 0.5 MiB remains
+        // for the queue => 1 queued frame and 2 cached frames (total = 3.0 MiB).
         let mut tight = SequenceConfig::default();
-        tight.compression = 0;
         tight.workers = 1;
         tight.queue_depth = 16;
         tight.memory_budget_mb = 3;
         let tight_res = ResolvedResources::resolve_with_capacity(&tight, host_32g, 8);
         assert_eq!(tight_res.memory_budget_bytes(), Some(3 * BYTES_PER_MIB));
-        let tight_plan = plan_export(&tight, &tight_res, 256, 256, 20).expect("tight plan fits");
-        assert_eq!(tight_plan.queue_mode, QueueMode::Bounded(3));
-        assert!(tight_plan.reserved_bytes <= 3 * BYTES_PER_MIB);
+        let tight_plan = plan_export(&tight, &tight_res, 256, 256, 20, 1).expect("tight plan fits");
+        assert_eq!(tight_plan.queue_mode, QueueMode::Bounded(1));
+        assert_eq!(tight_plan.reader_cache_frames, 2);
+        assert_eq!(tight_plan.reserved_bytes, 3 * BYTES_PER_MIB);
+
+        // Audit regression: 1024x1024 frames (8 MiB/frame), 64 MiB Standard
+        // budget, 1 worker, requested queue_depth=16.
+        // 1 worker = 24 MiB, mandatory 2-frame decoder cache = 16 MiB, leaving
+        // 24 MiB (3 frames) for queue => queue=3, reader_cache_frames=2,
+        // reserved=64 MiB <= 64 MiB (never retains 16 frames = 128 MiB).
+        let mut hd_tight = SequenceConfig::default();
+        hd_tight.workers = 1;
+        hd_tight.queue_depth = 16;
+        hd_tight.memory_budget_mb = 64;
+        let hd_res = ResolvedResources::resolve_with_capacity(&hd_tight, host_32g, 8);
+        let hd_plan =
+            plan_export(&hd_tight, &hd_res, 1024, 1024, 18, 1).expect("1024x1024 plan fits 64 MiB");
+        assert_eq!(hd_plan.workers, 1);
+        assert_eq!(hd_plan.queue_mode, QueueMode::Bounded(3));
+        assert_eq!(hd_plan.reader_cache_frames, 2);
+        assert!(
+            hd_plan.reserved_bytes <= 64 * BYTES_PER_MIB,
+            "reserved bytes {} must respect 64 MiB budget",
+            hd_plan.reserved_bytes
+        );
+
+        // Multi-reader timeline accounts for every open reader's decoder cache:
+        // with 3 open 1024x1024 readers (min 2 frames each = 48 MiB) plus 1
+        // worker (24 MiB) plus 1 queued frame (8 MiB) = 80 MiB > 64 MiB.
+        let multi_err = plan_export(&hd_tight, &hd_res, 1024, 1024, 18, 3)
+            .expect_err("3 readers' decoder caches exceed 64 MiB budget");
+        assert!(
+            multi_err.contains("decoder cache") && multi_err.contains("memory budget"),
+            "refusal explains decoder cache budget: {multi_err}"
+        );
 
         // A frame whose minimum working set exceeds the active RAM budget is
         // refused cleanly in Standard mode, and succeeds uncapped in YOLO mode.
         let mut too_small = SequenceConfig::default();
-        too_small.compression = 0;
         too_small.memory_budget_mb = 1;
         let small_res = ResolvedResources::resolve_with_capacity(&too_small, host_32g, 8);
-        let err = plan_export(&too_small, &small_res, 512, 512, 4)
+        let err = plan_export(&too_small, &small_res, 512, 512, 4, 1)
             .expect_err("512x512 frame working set exceeds 1 MiB Standard budget");
         assert!(
             err.contains("memory budget"),
@@ -2404,22 +2848,138 @@ mod tests {
         assert_eq!(yolo_res.mode, ResourceMode::Yolo);
         assert_eq!(yolo_res.workers, 8);
         assert_eq!(yolo_res.memory_budget_bytes(), None);
-        let yolo_plan =
-            plan_export(&too_small, &yolo_res, 512, 512, 4).expect("YOLO lifts memory and queue caps");
+        let yolo_plan = plan_export(&too_small, &yolo_res, 512, 512, 4, 1)
+            .expect("YOLO lifts memory and queue caps");
         assert_eq!(yolo_plan.queue_mode, QueueMode::Unbounded);
+        assert_eq!(yolo_plan.reader_cache_frames, 16);
         assert_eq!(yolo_plan.memory_budget_bytes, None);
         assert_eq!(yolo_plan.reserved_bytes, 0);
     }
 
     #[test]
-    fn queue_depth_and_memory_budget_mb_are_read_from_the_request() {
+    fn queue_depth_encoding_and_memory_budget_mb_are_read_from_the_request() {
         let mut fields = Map::new();
+        fields.insert("encoding".into(), json!("zlib"));
         fields.insert("queue_depth".into(), json!(9));
         fields.insert("memory_budget_mb".into(), json!(256));
         fields.insert("yolo".into(), json!(true));
         let config = config_from_request(&fields).expect("request fields parse");
+        assert_eq!(config.encoding, Encoding::Zlib);
         assert_eq!(config.queue_depth, 9);
         assert_eq!(config.memory_budget_mb, 256);
         assert!(config.yolo);
+
+        let mut bad = Map::new();
+        bad.insert("encoding".into(), json!("lz4"));
+        let err = config_from_request(&bad).expect_err("unknown encoding is refused");
+        assert!(err.contains("lz4"), "refusal names bad encoding: {err}");
+    }
+
+    #[test]
+    fn collect_sequence_files_sorts_unpadded_names_in_natural_numeric_order() {
+        let dir = std::env::temp_dir().join("farbfeld-sequence-unit-natural-sort");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("the folder is made");
+        let samples = vec![100u16, 200, 300, 65_535];
+        let raw = encode_farbfeld(1, 1, &samples).expect("raw frame encodes");
+        for number in [12u32, 2, 10, 1, 11, 3, 9, 4, 8, 5, 7, 6] {
+            fs::write(dir.join(format!("frame{number}.ff")), &raw).expect("frame writes");
+        }
+        let (files, width, height) =
+            collect_sequence_files(&dir).expect("unpadded sequence collects");
+        assert_eq!((width, height), (1, 1));
+        let names: Vec<String> = files
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let expected: Vec<String> = (1..=12).map(|n| format!("frame{n}.ff")).collect();
+        assert_eq!(names, expected, "unpadded sequence must sort naturally");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_sequence_failure_leaves_no_partial_output() {
+        let _lock = crate::overrides::test_env_lock();
+        let root = std::env::temp_dir().join("farbfeld-sequence-unit-atomic-failure");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root folder created");
+
+        let mut config = SequenceConfig::default();
+        config.workers = 1;
+        let resources = ResolvedResources::resolve(&config);
+        let plan = plan_export(&config, &resources, 4, 2, 3, 1).expect("plan fits");
+
+        // Case 1: output folder does not exist yet; failure on frame 1 leaves
+        // no output folder and no frame0001.ff behind.
+        let fresh_output = root.join("fresh-out");
+        let err = write_sequence(
+            &fresh_output,
+            &config,
+            &resources,
+            plan,
+            4,
+            2,
+            |index| {
+                if index == 0 {
+                    Ok(vec![1000u16; 4 * 2 * 4])
+                } else {
+                    Err("simulated second-frame decode error".to_owned())
+                }
+            },
+            3,
+        )
+        .err()
+        .expect("mid-sequence error must fail");
+        assert!(err.contains("simulated second-frame decode error"));
+        assert!(
+            !fresh_output.exists(),
+            "failed export must not leave output directory behind"
+        );
+        let leftovers: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "failed export must not leave staging folders behind: {leftovers:?}"
+        );
+
+        // Case 2: output folder already exists with an unrelated file; failure
+        // on frame 1 preserves the existing file and leaves no frame0001.ff or
+        // staging folder behind.
+        let existing_output = root.join("existing-out");
+        fs::create_dir_all(&existing_output).expect("existing folder created");
+        fs::write(existing_output.join("keep.txt"), b"keep").expect("sentinel written");
+        let err = write_sequence(
+            &existing_output,
+            &config,
+            &resources,
+            plan,
+            4,
+            2,
+            |index| {
+                if index == 0 {
+                    Ok(vec![1000u16; 4 * 2 * 4])
+                } else {
+                    // Wrong sample count simulating mixed-size clip failure.
+                    Ok(vec![1000u16; 2 * 1 * 4])
+                }
+            },
+            2,
+        )
+        .err()
+        .expect("wrong sample count on second frame must fail");
+        assert!(err.contains("samples"));
+        let entries: Vec<String> = fs::read_dir(&existing_output)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec!["keep.txt".to_owned()],
+            "failed export into existing directory must leave no partial frames or staging dir"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
