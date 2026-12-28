@@ -552,6 +552,19 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
             }
+            "nested_sequences" => {
+                props["source_path"] = json!({"type":"string"});
+                props["sources"] = json!({"type":["object","array"]});
+                props["sequences"] = json!({"type":"object"});
+                props["changes"] = json!({"type":"object"});
+                props["placements"] = json!({"type":"array","items":{"type":"object"}});
+                props["root"] = json!({"type":"string"});
+                props["preview"] = json!({"type":"string"});
+                props["carry_markers"] = json!({"type":"boolean"});
+                props["carry_effects"] = json!({"type":"boolean"});
+                props["mix_audio"] = json!({"type":"boolean"});
+                props["follow_source_length"] = json!({"type":"boolean"});
+            }
             "qoi_sequence" => {
                 props["sources"] = json!({"type":["object","array"]});
                 // An edit decision list spans lines, so the timeline text is
