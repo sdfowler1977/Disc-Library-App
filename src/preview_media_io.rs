@@ -1601,6 +1601,22 @@ pub fn read_source_frame_with_chunk(
             .max(frame.retained_bytes().saturating_add(file_len));
         return Ok(frame);
     }
+    if head_len >= 4
+        && magic[0] == crate::pcx::MANUFACTURER
+        && matches!(magic[1], 0 | 2 | 3 | 4 | 5)
+        && magic[2] <= 1
+        && matches!(magic[3], 1 | 2 | 4 | 8)
+    {
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
+        let file_len = bytes.len();
+        let mut frame = crate::preview_stills::decode_pcx_bytes(&bytes, resident_bytes)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
+    }
 
     // Specialized video / broadcast / VHS container magic signatures.
     if head_len >= 9 && &magic[0..9] == b"DISCTAPE1" {

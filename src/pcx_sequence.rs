@@ -1,0 +1,1123 @@
+//! PCX image-sequence export and import.
+//!
+//! The exporter reads the pictures of a source movie and writes one PCX
+//! picture per frame; the importer reads a written PCX sequence back as a
+//! source the product can use. The pixel format, the way the picture data is
+//! stored, the frame range, the rate the sequence runs at, the way the
+//! written files are named and numbered and the overwrite policy are the
+//! caller's to choose, and every one of them is set at run time.
+//!
+//! The pictures are written by the product's own codec in
+//! [`disc_library::pcx`]; no third-party library takes part in it.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::footage::{probe_precision_header, PrecisionFrame, PrecisionVideoReader};
+use crate::media_pipeline::compute;
+use crate::media_pipeline::mp4::Mp4Writer;
+use crate::media_pipeline::types::MediaTags;
+use crate::memory_budget::reserve_host_memory;
+use crate::time_remap::Picture;
+use disc_library::pcx::{self, Compression, Image, PixelFormat};
+
+/// The name the operation is published under.
+pub const OPERATION_NAME: &str = "pcx_sequence";
+
+/// The actions the operation carries out.
+pub const ACTIONS: &[&str] = &["export", "import"];
+
+/// The pixel formats a picture can be written with.
+pub const PIXEL_FORMATS: &[&str] = &["palette8", "rgb24", "rgba32"];
+
+/// The ways the picture data can be stored.
+pub const COMPRESSIONS: &[&str] = &["rle", "none"];
+
+/// The choices for the alpha channel.
+pub const ALPHA_MODES: &[&str] = &["keep", "discard"];
+
+/// The number of digits a written file name carries when the caller names
+/// none.
+const DEFAULT_DIGITS: u32 = 4;
+
+/// The number a written file name starts from when the caller names none.
+const DEFAULT_START_NUMBER: u32 = 1;
+
+/// The prefix a written file name carries when the caller names none.
+const DEFAULT_PREFIX: &str = "frame";
+
+/// The rate an imported sequence runs at when neither the caller nor the
+/// written sequence names one.
+const DEFAULT_RATE: (u32, u32) = (25, 1);
+
+/// The name of the manifest that names the files the operation wrote.
+const MANIFEST_NAME: &str = ".pcx-sequence.json";
+
+/// What the operation does with the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Write the pictures of the source as a PCX sequence.
+    Export,
+    /// Read a PCX sequence back as a source the product can use.
+    Import,
+}
+
+impl Action {
+    /// The name the operation uses for this action.
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Export => "export",
+            Action::Import => "import",
+        }
+    }
+}
+
+/// What happens to the alpha channel of the source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlphaChoice {
+    /// The alpha channel of the source is written with the picture.
+    Keep,
+    /// The alpha channel of the source is dropped.
+    Discard,
+}
+
+impl AlphaChoice {
+    /// The name the operation uses for this choice.
+    pub fn label(self) -> &'static str {
+        match self {
+            AlphaChoice::Keep => "keep",
+            AlphaChoice::Discard => "discard",
+        }
+    }
+}
+
+/// The options the operation runs with.
+#[derive(Clone, Debug)]
+pub struct Options {
+    /// What the operation does with the source.
+    pub action: Action,
+    /// The source the pictures are read from.
+    pub source: PathBuf,
+    /// The folder the sequence is written into, or the file the imported
+    /// source is written to.
+    pub output: PathBuf,
+    /// The pixel format the pictures are written with.
+    pub pixel_format: PixelFormat,
+    /// The way the picture data is stored.
+    pub compression: Compression,
+    /// What happens to the alpha channel of the source.
+    pub alpha: AlphaChoice,
+    /// The first picture of the source the sequence holds.
+    pub frame_start: u32,
+    /// The number of pictures of the source the sequence holds; zero holds
+    /// every picture from the first one on.
+    pub frame_count: u32,
+    /// The rate the sequence runs at; the rate of the source when the caller
+    /// names none.
+    pub frame_rate: Option<(u32, u32)>,
+    /// The prefix a written file name carries.
+    pub prefix: String,
+    /// The number the first written file name carries.
+    pub start_number: u32,
+    /// The number of digits a written file name carries.
+    pub digits: u32,
+    /// Whether a file the operation wrote before may be replaced.
+    pub overwrite: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            action: Action::Export,
+            source: PathBuf::new(),
+            output: PathBuf::new(),
+            pixel_format: PixelFormat::Rgb24,
+            compression: Compression::Rle,
+            alpha: AlphaChoice::Keep,
+            frame_start: 0,
+            frame_count: 0,
+            frame_rate: None,
+            prefix: DEFAULT_PREFIX.to_owned(),
+            start_number: DEFAULT_START_NUMBER,
+            digits: DEFAULT_DIGITS,
+            overwrite: false,
+        }
+    }
+}
+
+/// What the operation did.
+#[derive(Clone, Debug)]
+pub struct Report {
+    /// What the operation did with the source.
+    pub action: Action,
+    /// The folder the sequence was written into, or the file the imported
+    /// source was written to.
+    pub output: PathBuf,
+    /// The files the operation wrote or read.
+    pub files: Vec<PathBuf>,
+    /// The number of pictures the sequence holds.
+    pub frames: usize,
+    /// The width of the pictures.
+    pub width: u32,
+    /// The height of the pictures.
+    pub height: u32,
+    /// The pixel format the pictures carry.
+    pub pixel_format: PixelFormat,
+    /// The way the picture data is stored.
+    pub compression: Compression,
+    /// What happened to the alpha channel of the source.
+    pub alpha: AlphaChoice,
+    /// Whether the source carried an alpha channel.
+    pub source_has_alpha: bool,
+    /// Whether the written pictures carry an alpha plane.
+    pub alpha_written: bool,
+    /// Whether every picture kept every one of its samples.
+    pub exact: bool,
+    /// The rate the sequence runs at.
+    pub fps: (u32, u32),
+    /// The number of bytes written.
+    pub bytes_written: u64,
+}
+
+impl Report {
+    /// The report as the operation result.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "action": self.action.label(),
+            "output": self.output.to_string_lossy(),
+            "files": self.files,
+            "frames": self.frames,
+            "width": self.width,
+            "height": self.height,
+            "pixel_format": self.pixel_format.name(),
+            "compression": self.compression.name(),
+            "alpha": self.alpha.label(),
+            "source_has_alpha": self.source_has_alpha,
+            "alpha_written": self.alpha_written,
+            "exact": self.exact,
+            "fps": self.fps.0,
+            "fps_denominator": self.fps.1,
+            "bytes_written": self.bytes_written,
+        })
+    }
+}
+
+/// The manifest that names the files the operation wrote.
+///
+/// The manifest is what makes the overwrite policy safe: a file may only be
+/// replaced when the manifest still names it and the file on disk still
+/// holds what the operation wrote.
+struct Manifest {
+    /// Where the manifest lives.
+    path: PathBuf,
+    /// The digest of every file the operation wrote.
+    files: BTreeMap<String, String>,
+    /// The rate the written sequence runs at.
+    rate: Option<(u32, u32)>,
+}
+
+impl Manifest {
+    /// The manifest of a folder of written pictures.
+    fn folder(folder: &Path) -> Manifest {
+        Manifest {
+            path: folder.join(MANIFEST_NAME),
+            files: BTreeMap::new(),
+            rate: None,
+        }
+    }
+
+    /// The manifest of a written source file.
+    fn file(path: &Path) -> Manifest {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let folder = path.parent().unwrap_or_else(|| Path::new("."));
+        Manifest {
+            path: folder.join(format!(".{name}.pcx-sequence.json")),
+            files: BTreeMap::new(),
+            rate: None,
+        }
+    }
+
+    /// Read the manifest, which may not be there yet.
+    fn load(mut manifest: Manifest) -> Result<Manifest, String> {
+        let text = match fs::read_to_string(&manifest.path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(manifest),
+            Err(error) => {
+                return Err(format!(
+                    "{OPERATION_NAME}: cannot read {}: {error}",
+                    manifest.path.display()
+                ))
+            }
+        };
+        let value: Value = serde_json::from_str(&text).map_err(|error| {
+            format!(
+                "{OPERATION_NAME}: cannot read {}: {error}",
+                manifest.path.display()
+            )
+        })?;
+        if let Some(files) = value.get("files").and_then(Value::as_object) {
+            for (name, digest) in files {
+                if let Some(digest) = digest.as_str() {
+                    manifest.files.insert(name.clone(), digest.to_owned());
+                }
+            }
+        }
+        if let Some(rate) = value.get("rate").and_then(Value::as_array) {
+            if rate.len() == 2 {
+                if let (Some(numerator), Some(denominator)) =
+                    (rate[0].as_u64(), rate[1].as_u64())
+                {
+                    if let (Ok(numerator), Ok(denominator)) =
+                        (u32::try_from(numerator), u32::try_from(denominator))
+                    {
+                        if numerator > 0 && denominator > 0 {
+                            manifest.rate = Some((numerator, denominator));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(manifest)
+    }
+
+    /// Whether the file is one the operation wrote and still holds what it
+    /// wrote.
+    fn owns(&self, name: &str, digest: &str) -> bool {
+        self.files.get(name).is_some_and(|written| written == digest)
+    }
+
+    /// Name a file the operation wrote.
+    fn record(&mut self, name: &str, digest: &str) {
+        self.files.insert(name.to_owned(), digest.to_owned());
+    }
+
+    /// Write the manifest.
+    fn save(&self) -> Result<(), String> {
+        let files: BTreeMap<&String, &String> = self.files.iter().collect();
+        let value = json!({
+            "files": files,
+            "rate": self.rate.map(|(numerator, denominator)| json!([numerator, denominator])),
+        });
+        let text = serde_json::to_string_pretty(&value)
+            .map_err(|error| format!("{OPERATION_NAME}: cannot write the manifest: {error}"))?;
+        let nonce = getrandom::u64().map_err(|error| {
+            format!("{OPERATION_NAME}: cannot write the manifest: {error}")
+        })?;
+        let staging = self.path.with_file_name(format!(
+            ".{MANIFEST_NAME}-{nonce:016x}.tmp"
+        ));
+        let result = fs::write(&staging, text.as_bytes()).and_then(|()| fs::rename(&staging, &self.path));
+        if result.is_err() {
+            let _ = fs::remove_file(&staging);
+        }
+        result.map_err(|error| {
+            format!(
+                "{OPERATION_NAME}: cannot write {}: {error}",
+                self.path.display()
+            )
+        })
+    }
+}
+
+/// The digest of the bytes a file holds.
+fn digest(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let mut text = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        use std::fmt::Write;
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Replace the directory entry only after the complete file has been written.
+/// Opening the destination directly could truncate a hard link or follow a
+/// pre-existing symlink outside the requested directory.
+fn publish(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let nonce = getrandom::u64().map_err(|e| std::io::Error::other(e.to_string()))?;
+    let staging = path.with_file_name(format!(".pcx-{nonce:016x}.tmp"));
+    let mut file = fs::File::create_new(&staging)?;
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&staging, path));
+    if result.is_err() {
+        let _ = fs::remove_file(staging);
+    }
+    result
+}
+
+/// Write a file, replacing it only when the operation wrote it before.
+fn write_file(
+    path: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    manifest: &mut Manifest,
+) -> Result<(), String> {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(format!(
+                "{OPERATION_NAME}: cannot read {}: {error}",
+                path.display()
+            ))
+        }
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                return Err(format!(
+                    "{OPERATION_NAME}: refuses to replace {}: it is not a regular file",
+                    path.display()
+                ));
+            }
+            if !overwrite {
+                return Err(format!(
+                    "{OPERATION_NAME}: refuses to replace {}: the file is already there",
+                    path.display()
+                ));
+            }
+            let existing = fs::read(path).map_err(|error| {
+                format!("{OPERATION_NAME}: cannot read {}: {error}", path.display())
+            })?;
+            if !manifest.owns(&name, &digest(&existing)) {
+                return Err(format!(
+                    "{OPERATION_NAME}: refuses to destroy {}: it is not a file this operation wrote",
+                    path.display()
+                ));
+            }
+        }
+    }
+    publish(path, bytes)
+        .map_err(|error| format!("{OPERATION_NAME}: cannot write {}: {error}", path.display()))?;
+    manifest.record(&name, &digest(bytes));
+    Ok(())
+}
+
+/// The name a written picture carries.
+fn file_name(options: &Options, number: u64) -> String {
+    format!(
+        "{}{:0width$}.pcx",
+        options.prefix,
+        number,
+        width = options.digits as usize
+    )
+}
+
+/// The pictures a sequence holds when it runs at another rate than its source.
+struct Rate {
+    /// The number of pictures the sequence holds.
+    len: usize,
+    /// The number of pictures the source holds.
+    count: usize,
+    /// The source ticks one output picture spans.
+    source_ticks: u128,
+    /// The output ticks one source picture spans.
+    output_ticks: u128,
+}
+
+/// The pictures a sequence holds when it runs at another rate than its source.
+///
+/// The products of two rational rates and a source index can need all 128
+/// bits even for representable sequences.
+fn rate(count: usize, source: (u32, u32), output: (u32, u32)) -> Result<Rate, String> {
+    let source_ticks = u128::from(source.0) * u128::from(output.1);
+    let output_ticks = u128::from(output.0) * u128::from(source.1);
+    if count == 0 || source_ticks == 0 || output_ticks == 0 {
+        return Err(format!(
+            "{OPERATION_NAME}: needs pictures and positive frame rates"
+        ));
+    }
+    let written = (count as u128 * output_ticks).div_ceil(source_ticks);
+    let len = usize::try_from(written).map_err(|_| "the sequence length overflows".to_owned())?;
+    Ok(Rate {
+        len,
+        count,
+        source_ticks,
+        output_ticks,
+    })
+}
+
+impl Rate {
+    /// The source picture the output picture at `step` shows.
+    fn offset(&self, step: usize) -> usize {
+        let numerator = step as u128 * self.source_ticks;
+        // Nearest picture when downsampling, hold the current picture when
+        // upsampling.
+        let rounding = if self.output_ticks < self.source_ticks {
+            self.output_ticks / 2
+        } else {
+            0
+        };
+        (((numerator + rounding) / self.output_ticks) as usize).min(self.count - 1)
+    }
+}
+
+/// The greatest common divisor of two whole numbers.
+fn greatest_common_divisor(a: u32, b: u32) -> u32 {
+    let mut a = a;
+    let mut b = b;
+    while b != 0 {
+        let rest = b;
+        b = a % b;
+        a = rest;
+    }
+    a.max(1)
+}
+
+/// A rate as the smallest whole numbers that hold it.
+fn reduce_rate(rate: (u32, u32)) -> (u32, u32) {
+    if rate.0 == 0 || rate.1 == 0 {
+        return rate;
+    }
+    let divisor = greatest_common_divisor(rate.0, rate.1);
+    (rate.0 / divisor, rate.1 / divisor)
+}
+
+/// The picture of a source frame as the exporter writes it.
+fn frame_to_image(frame: &PrecisionFrame, alpha: AlphaChoice) -> Result<Image, String> {
+    let converted;
+    let picture: &Picture = match frame {
+        PrecisionFrame::Rgb16(picture) => picture,
+        PrecisionFrame::Yuv(picture) => {
+            converted = picture.to_picture16();
+            &converted
+        }
+    };
+    let rgb = picture.to_rgb24();
+    let plane = match alpha {
+        AlphaChoice::Discard => None,
+        AlphaChoice::Keep => picture.alpha().map(|plane| {
+            plane
+                .iter()
+                .map(|&sample| (sample >> 8) as u8)
+                .collect::<Vec<_>>()
+        }),
+    };
+    Image::new(picture.width(), picture.height(), rgb, plane)
+}
+
+/// The clip reader retains packet indexes and may decode a whole legacy clip
+/// before returning. Its fallback holds packed RGB and precision frames
+/// together during conversion, plus the source bytes and decoded audio.
+fn reader_peak(
+    header: &crate::footage::PrecisionHeader,
+    source_len: u64,
+) -> Result<u64, String> {
+    let pixels = header.width as u128 * header.height as u128;
+    let count = header.frame_count as u128;
+    let frame = pixels * 8 + std::mem::size_of::<PrecisionFrame>() as u128;
+    let decoder = 3 * frame;
+    if header.supports_streaming {
+        bytes(decoder + count * 160 + 2 * frame)
+    } else {
+        let audio = u128::from(header.estimated_audio_bytes);
+        bytes(
+            decoder
+                + frame
+                + 2 * u128::from(source_len)
+                + 2 * audio
+                + count * (frame + pixels * 3 + 24),
+        )
+    }
+}
+
+/// The bytes a working size holds.
+fn bytes(value: u128) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| format!("{OPERATION_NAME}: working size overflow"))
+}
+
+/// The pictures the exporter reads and writes.
+fn validate_name(prefix: &str, digits: u32, width: u64) -> Result<(), String> {
+    if prefix.is_empty()
+        || prefix.contains('/')
+        || prefix.contains('\\')
+        || prefix.contains('\0')
+        || prefix == "."
+        || prefix == ".."
+    {
+        return Err(format!(
+            "{OPERATION_NAME}: the prefix must be a plain name without a path"
+        ));
+    }
+    #[cfg(windows)]
+    let units = prefix.encode_utf16().count();
+    #[cfg(not(windows))]
+    let units = prefix.len();
+    if digits == 0 || units as u64 + u64::from(width) + ".pcx".len() as u64 > 255 {
+        return Err(format!(
+            "{OPERATION_NAME}: prefix and digits must fit a filename (1 or more digits)"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_options(options: &Options) -> Result<(), String> {
+    if options.start_number == 0 {
+        return Err(format!(
+            "{OPERATION_NAME}: start_number must be a positive number"
+        ));
+    }
+    validate_name(&options.prefix, options.digits, u64::from(options.start_number))
+}
+
+/// The pictures the exporter reads.
+fn selection(
+    options: &Options,
+    header: &crate::footage::PrecisionHeader,
+) -> Result<(Rate, (u32, u32)), String> {
+    let first = options.frame_start as usize;
+    if first >= header.frame_count {
+        return Err(format!(
+            "{OPERATION_NAME}: the first picture {first} lies past the end of the source, which holds {} pictures",
+            header.frame_count
+        ));
+    }
+    let remaining = header.frame_count - first;
+    let count = match options.frame_count {
+        0 => remaining,
+        n => remaining.min(n as usize),
+    };
+    let fps = reduce_rate(options.frame_rate.unwrap_or(header.fps));
+    let rate = rate(count, header.fps, fps)?;
+    Ok((rate, fps))
+}
+
+/// Write the pictures of a source as a PCX sequence.
+pub fn export(options: &Options) -> Result<Report, String> {
+    validate_options(options)?;
+    let probe = probe_precision_header(&options.source)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot probe the source: {e}"))?;
+    let source_len = fs::metadata(&options.source)
+        .map_err(|e| e.to_string())?
+        .len();
+    let reader_lease = reserve_host_memory(reader_peak(&probe, source_len)?, 0)
+        .map_err(|e| format!("{OPERATION_NAME}: source: {e}"))?;
+
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
+    let reader = PrecisionVideoReader::open(
+        &options.source,
+        topology.resolve_workers(0, probe.frame_count),
+    )
+    .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
+    let header = reader.header();
+    if (header.width, header.height, header.supports_streaming)
+        != (probe.width, probe.height, probe.supports_streaming)
+    {
+        return Err(format!("{OPERATION_NAME}: source changed during preparation"));
+    }
+    drop(probe);
+    let (rate, fps) = selection(options, header)?;
+    let last = u64::from(options.start_number)
+        .checked_add(rate.len as u64 - 1)
+        .ok_or_else(|| format!("{OPERATION_NAME}: the file number overflows"))?;
+    validate_name(&options.prefix, options.digits, last)?;
+
+    let (width, height) = (header.width as u32, header.height as u32);
+    let source_has_alpha = header.has_alpha;
+    if source_has_alpha
+        && options.alpha == AlphaChoice::Keep
+        && options.pixel_format != PixelFormat::Rgba32
+    {
+        // The paletted and the true colour formats carry no alpha plane, so
+        // a picture written with one of them cannot keep the alpha channel
+        // the source holds. The caller chooses the format and the fate of
+        // the alpha channel, so the two must agree before anything is
+        // written.
+        return Err(format!(
+            "{OPERATION_NAME}: the {} format cannot carry an alpha channel; choose the rgba32 format or discard the alpha",
+            options.pixel_format.name()
+        ));
+    }
+
+    fs::create_dir_all(&options.output).map_err(|e| {
+        format!(
+            "{OPERATION_NAME}: cannot open the output folder {}: {e}",
+            options.output.display()
+        )
+    })?;
+    let mut manifest = Manifest::load(Manifest::folder(&options.output))?;
+    manifest.rate = Some(fps);
+
+    let mut reader = reader.with_cache_capacity(topology.resolve_workers(0, rate.len));
+    let mut files = Vec::new();
+    files
+        .try_reserve_exact(rate.len)
+        .map_err(|e| format!("{OPERATION_NAME}: the file list: {e}"))?;
+    let mut batch = Vec::new();
+    batch
+        .try_reserve_exact(topology.resolve_workers(0, rate.len))
+        .map_err(|e| format!("{OPERATION_NAME}: the picture batch: {e}"))?;
+
+    let mut bytes_written = 0u64;
+    let mut alpha_written = false;
+    let mut exact = true;
+    while files.len() < rate.len {
+        let start = files.len();
+        let batch_len = topology
+            .resolve_workers(0, rate.len)
+            .min(rate.len - start);
+        batch.clear();
+        for step in start..start + batch_len {
+            let index = options.frame_start as usize + rate.offset(step);
+            batch.push(
+                reader
+                    .load_frame(index)
+                    .map_err(|e| format!("{OPERATION_NAME}: cannot read picture {index}: {e}"))?,
+            );
+        }
+        let (encoded, _receipt) = compute::parallel_map(
+            &topology,
+            OPERATION_NAME,
+            &batch,
+            |frame| -> Result<(Vec<u8>, bool, bool), String> {
+                let image = frame_to_image(frame, options.alpha)?;
+                let encoded = pcx::encode(&image, options.pixel_format, options.compression)?;
+                Ok((encoded.bytes, encoded.exact, image.alpha.is_some()))
+            },
+        );
+        for result in encoded {
+            let (bytes, frame_exact, frame_alpha) = result?;
+            let number = u64::from(options.start_number) + files.len() as u64;
+            let path = options.output.join(file_name(options, number));
+            write_file(&path, &bytes, options.overwrite, &mut manifest)?;
+            bytes_written = bytes_written
+                .checked_add(bytes.len() as u64)
+                .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
+            alpha_written |= frame_alpha;
+            exact &= frame_exact;
+            files.push(path);
+        }
+    }
+    manifest.save()?;
+    drop(reader_lease);
+    Ok(Report {
+        action: Action::Export,
+        output: options.output.clone(),
+        files,
+        frames: rate.len,
+        width,
+        height,
+        pixel_format: options.pixel_format,
+        compression: options.compression,
+        alpha: options.alpha,
+        source_has_alpha,
+        alpha_written,
+        exact,
+        fps,
+        bytes_written,
+    })
+}
+
+/// The PCX files of a folder, or the one file that was named.
+fn collect_pcx_files(source: &Path) -> Result<Vec<PathBuf>, String> {
+    let metadata = fs::symlink_metadata(source)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
+    if !metadata.is_dir() {
+        return Ok(vec![source.to_path_buf()]);
+    }
+    let mut paths = Vec::new();
+    let entries = fs::read_dir(source)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
+    for entry in entries {
+        let entry = entry
+            .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", source.display()))?;
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pcx"))
+        {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+    Ok(paths)
+}
+
+/// The pictures of one PCX file.
+fn read_pcx(path: &Path) -> Result<pcx::Decoded, String> {
+    let bytes = fs::read(path)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", path.display()))?;
+    pcx::decode(&bytes).map_err(|e| format!("{OPERATION_NAME}: {}: {e}", path.display()))
+}
+
+/// The samples of one picture as the imported source carries them.
+fn source_sample(image: &Image) -> Vec<u8> {
+    let mut sample = Vec::with_capacity(image.pixels() * 8);
+    for pixel in 0..image.pixels() {
+        let alpha = image.alpha.as_ref().map_or(255, |plane| plane[pixel]);
+        let colour = image.colour(pixel);
+        sample.extend_from_slice(&(u16::from(alpha) * 257).to_be_bytes());
+        sample.extend_from_slice(&(u16::from(colour[0]) * 257).to_be_bytes());
+        sample.extend_from_slice(&(u16::from(colour[1]) * 257).to_be_bytes());
+        sample.extend_from_slice(&(u16::from(colour[2]) * 257).to_be_bytes());
+    }
+    sample
+}
+
+/// Read a PCX sequence back as a source the product can use.
+pub fn import(options: &Options) -> Result<Report, String> {
+    let paths = collect_pcx_files(&options.source)?;
+    if paths.is_empty() {
+        return Err(format!(
+            "{OPERATION_NAME}: {} holds no PCX pictures",
+            options.source.display()
+        ));
+    }
+    let mut manifest = Manifest::load(Manifest::file(&options.output))?;
+    // A folder of written pictures carries the rate the sequence runs at in
+    // its own manifest; a caller who names another rate still wins.
+    let written = if options.source.is_dir() {
+        Some(Manifest::load(Manifest::folder(&options.source))?)
+    } else {
+        None
+    };
+    let fps = options
+        .frame_rate
+        .or_else(|| written.as_ref().and_then(|manifest| manifest.rate))
+        .or(manifest.rate)
+        .map(reduce_rate)
+        .unwrap_or(DEFAULT_RATE);
+
+    let first = read_pcx(&paths[0])?;
+    let (width, height) = (first.image.width, first.image.height);
+    let pixel_format = first.format;
+    let compression = first.compression;
+    let alpha_written = first.image.alpha.is_some();
+
+    let staging = staging_path(&options.output)?;
+    let mut writer = Mp4Writer::create_exclusive(
+        &staging,
+        width,
+        height,
+        fps.0,
+        &MediaTags::default(),
+        &[],
+    )
+    .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
+    writer
+        .set_picture_rate(fps.0, fps.1)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+
+    let mut bytes_written = 0u64;
+    for path in &paths {
+        let decoded = read_pcx(path)?;
+        if decoded.image.width != width || decoded.image.height != height {
+            return Err(format!(
+                "{OPERATION_NAME}: {}: the picture is {} x {}, the sequence is {width} x {height}",
+                path.display(),
+                decoded.image.width,
+                decoded.image.height
+            ));
+        }
+        if decoded.format != pixel_format {
+            return Err(format!(
+                "{OPERATION_NAME}: {}: the picture is a {} picture, the sequence is a {} picture",
+                path.display(),
+                decoded.format.name(),
+                pixel_format.name()
+            ));
+        }
+        let sample = source_sample(&decoded.image);
+        writer
+            .write_video_sample(&sample, true)
+            .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", path.display()))?;
+        bytes_written = bytes_written
+            .checked_add(sample.len() as u64)
+            .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
+    }
+    writer
+        .finish()
+        .map_err(|e| format!("{OPERATION_NAME}: cannot write {}: {e}", options.output.display()))?;
+
+    let name = options
+        .output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    match fs::symlink_metadata(&options.output) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            let _ = fs::remove_file(&staging);
+            return Err(format!(
+                "{OPERATION_NAME}: cannot read {}: {error}",
+                options.output.display()
+            ));
+        }
+        Ok(metadata) => {
+            if !metadata.is_file() {
+                let _ = fs::remove_file(&staging);
+                return Err(format!(
+                    "{OPERATION_NAME}: refuses to replace {}: it is not a regular file",
+                    options.output.display()
+                ));
+            }
+            if !options.overwrite {
+                let _ = fs::remove_file(&staging);
+                return Err(format!(
+                    "{OPERATION_NAME}: refuses to replace {}: the file is already there",
+                    options.output.display()
+                ));
+            }
+            let existing = fs::read(&options.output).map_err(|error| {
+                format!(
+                    "{OPERATION_NAME}: cannot read {}: {error}",
+                    options.output.display()
+                )
+            })?;
+            if !manifest.owns(&name, &digest(&existing)) {
+                let _ = fs::remove_file(&staging);
+                return Err(format!(
+                    "{OPERATION_NAME}: refuses to destroy {}: it is not a file this operation wrote",
+                    options.output.display()
+                ));
+            }
+        }
+    }
+    fs::rename(&staging, &options.output).map_err(|error| {
+        let _ = fs::remove_file(&staging);
+        format!(
+            "{OPERATION_NAME}: cannot write {}: {error}",
+            options.output.display()
+        )
+    })?;
+    let written = fs::read(&options.output).map_err(|error| {
+        format!(
+            "{OPERATION_NAME}: cannot read {}: {error}",
+            options.output.display()
+        )
+    })?;
+    manifest.record(&name, &digest(&written));
+    manifest.rate = Some(fps);
+    manifest.save()?;
+
+    let frames = paths.len();
+    Ok(Report {
+        action: Action::Import,
+        output: options.output.clone(),
+        files: paths,
+        frames,
+        width,
+        height,
+        pixel_format,
+        compression,
+        alpha: AlphaChoice::Keep,
+        source_has_alpha: alpha_written,
+        alpha_written,
+        exact: true,
+        fps,
+        bytes_written,
+    })
+}
+
+/// The file the imported source is written to before it takes the place of
+/// the file the caller named.
+fn staging_path(output: &Path) -> Result<PathBuf, String> {
+    let nonce = getrandom::u64().map_err(|error| {
+        format!("{OPERATION_NAME}: cannot write {}: {error}", output.display())
+    })?;
+    let name = output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "source".to_owned());
+    Ok(output.with_file_name(format!(".{name}-{nonce:016x}.tmp")))
+}
+
+/// The action the request names.
+fn parse_action(text: &str) -> Option<Action> {
+    match text {
+        "export" => Some(Action::Export),
+        "import" => Some(Action::Import),
+        _ => None,
+    }
+}
+
+/// The pixel format the request names.
+fn parse_pixel_format(text: &str) -> Option<PixelFormat> {
+    match text {
+        "palette8" => Some(PixelFormat::Palette8),
+        "rgb24" => Some(PixelFormat::Rgb24),
+        "rgba32" => Some(PixelFormat::Rgba32),
+        _ => None,
+    }
+}
+
+/// The way the picture data is stored.
+fn parse_compression(text: &str) -> Option<Compression> {
+    match text {
+        "rle" => Some(Compression::Rle),
+        "none" => Some(Compression::None),
+        _ => None,
+    }
+}
+
+/// What happens to the alpha channel.
+fn parse_alpha_choice(text: &str) -> Option<AlphaChoice> {
+    match text {
+        "keep" => Some(AlphaChoice::Keep),
+        "discard" => Some(AlphaChoice::Discard),
+        _ => None,
+    }
+}
+
+/// The options the request asks for.
+fn settings(request: &Value) -> Result<Options, String> {
+    let text = |key: &str| -> Result<Option<&str>, String> {
+        request
+            .get(key)
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .ok_or_else(|| format!("{OPERATION_NAME}: {key} must be text"))
+            })
+            .transpose()
+    };
+    let number = |key: &str, default: u32| -> Result<u32, String> {
+        match request.get(key) {
+            None => Ok(default),
+            Some(value) => value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    format!("{OPERATION_NAME}: {key} must be an unsigned 32-bit integer")
+                }),
+        }
+    };
+    let action = text("action")?.unwrap_or("export");
+    let pixel_format = text("pixel_format")?.unwrap_or("rgb24");
+    let compression = text("compression")?.unwrap_or("rle");
+    let alpha = text("alpha")?.unwrap_or("keep");
+    let options = Options {
+        action: parse_action(action).ok_or_else(|| {
+            format!(
+                "unknown {OPERATION_NAME} action {action}; expected one of {}",
+                ACTIONS.join(", ")
+            )
+        })?,
+        pixel_format: parse_pixel_format(pixel_format).ok_or_else(|| {
+            format!(
+                "unknown {OPERATION_NAME} pixel format {pixel_format}; expected one of {}",
+                PIXEL_FORMATS.join(", ")
+            )
+        })?,
+        compression: parse_compression(compression).ok_or_else(|| {
+            format!(
+                "unknown {OPERATION_NAME} compression {compression}; expected one of {}",
+                COMPRESSIONS.join(", ")
+            )
+        })?,
+        alpha: parse_alpha_choice(alpha).ok_or_else(|| {
+            format!(
+                "unknown {OPERATION_NAME} alpha choice {alpha}; expected one of {}",
+                ALPHA_MODES.join(", ")
+            )
+        })?,
+        frame_start: number("frame_start", 0)?,
+        frame_count: number("frame_count", 0)?,
+        frame_rate: text("frame_rate")?
+            .filter(|rate| !rate.is_empty())
+            .map(|rate| {
+                crate::autopilot::parse_frame_rate(rate).ok_or_else(|| {
+                    format!("{OPERATION_NAME}: invalid frame rate {rate}")
+                })
+            })
+            .transpose()?,
+        prefix: text("prefix")?
+            .filter(|prefix| !prefix.is_empty())
+            .unwrap_or(DEFAULT_PREFIX)
+            .to_owned(),
+        start_number: number("start_number", DEFAULT_START_NUMBER)?,
+        digits: number("digits", DEFAULT_DIGITS)?,
+        overwrite: match request.get("overwrite") {
+            None => Ok(false),
+            Some(value) => value.as_bool().ok_or_else(|| {
+                format!("{OPERATION_NAME}: overwrite must be true or false")
+            }),
+        }?,
+        ..Options::default()
+    };
+    validate_options(&options)?;
+    Ok(options)
+}
+
+/// Check the request without running the operation.
+pub(crate) fn validate_defaults(request: &Value) -> Result<(), String> {
+    settings(request).map(|_| ())
+}
+
+/// The options the operation request asks for.
+pub fn options_from_request(request: &Value) -> Result<Options, String> {
+    let path = |key: &str| {
+        request
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("{OPERATION_NAME}: needs a {key} path"))
+    };
+    Ok(Options {
+        source: path("source")?,
+        output: path("output")?,
+        ..settings(request)?
+    })
+}
+
+/// Run the operation for a request.
+pub fn operation(request: &Value) -> Result<Value, String> {
+    let options = options_from_request(request)?;
+    let report = match options.action {
+        Action::Export => export(&options)?,
+        Action::Import => import(&options)?,
+    };
+    Ok(report.to_json())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_choice_is_refused() {
+        assert!(parse_action("copy").is_none());
+        assert!(parse_pixel_format("jpeg").is_none());
+        assert!(parse_compression("zip").is_none());
+        assert!(parse_alpha_choice("mix").is_none());
+        assert_eq!(parse_action("export"), Some(Action::Export));
+        assert_eq!(parse_pixel_format("rgba32"), Some(PixelFormat::Rgba32));
+    }
+
+    #[test]
+    fn a_prefix_that_names_a_path_is_refused() {
+        assert!(validate_name("../", 4, 1).is_err());
+        assert!(validate_name("dir/", 4, 1).is_err());
+        assert!(validate_name("", 4, 1).is_err());
+        assert!(validate_name("frame", 0, 1).is_err());
+        assert!(validate_name("frame", 4, 1).is_ok());
+    }
+
+    #[test]
+    fn a_rate_holds_the_pictures_it_samples() {
+        let held = rate(4, (25, 1), (25, 1)).unwrap();
+        assert_eq!(held.len, 4);
+        assert_eq!(held.offset(0), 0);
+        assert_eq!(held.offset(3), 3);
+        let doubled = rate(4, (25, 1), (50, 1)).unwrap();
+        assert_eq!(doubled.len, 8);
+        assert_eq!(doubled.offset(7), 3);
+        assert!(rate(0, (25, 1), (25, 1)).is_err());
+    }
+}

@@ -24,6 +24,18 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
             }
         }
+        "pcx_sequence" => {
+            props["action"]["enum"] = json!(["export", "import"]);
+            props["pixel_format"]["enum"] = json!(["palette8", "rgb24", "rgba32"]);
+            props["compression"]["enum"] = json!(["rle", "none"]);
+            props["alpha"]["enum"] = json!(["keep", "discard"]);
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+            props["overwrite"] = json!({"type":"boolean"});
+        }
         "vhs_restore" => {
             props["field_order"]["enum"] = json!([
                 "auto",

@@ -6026,6 +6026,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "premiere_ingest"
             | "per_app_audio"
             | "broadcast_capture"
+            | "pcx_sequence"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -6504,6 +6505,9 @@ fn operation_defaults_inner(
     if name == "webp_sequence" {
         crate::webp_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "pcx_sequence" {
+        crate::pcx_sequence::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -6652,6 +6656,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("webp_sequence.") {
         crate::webp_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
+    }
+    if let Some(field) = key.strip_prefix("pcx_sequence.") {
+        crate::pcx_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
     }
     if let Some(field) = key.strip_prefix("premiere_ingest.") {
         crate::premiere_ingest::validate_default_field(field, value.to_json())?;
@@ -7288,6 +7295,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "webp_sequence" => Some("webp_sequence."),
+        "pcx_sequence" => Some("pcx_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "cd_rip" => Some("cd_rip."),
@@ -7956,6 +7964,7 @@ pub(crate) fn run_operation(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
+        "pcx_sequence" => crate::pcx_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))

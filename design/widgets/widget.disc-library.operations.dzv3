@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6da6f7034012f9fed09ddb2108b4cbb67405656ecd7c626b8d7bef2b6e8125cd",
+  "content_digest": "sha256:543b3d9cb589167a3019c41da20480a066d6e52be6e6247f9eb4656011289b71",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -233,6 +233,24 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "pcx_sequence": {
+      "label": "PCX image sequence",
+      "fields": [
+        "action:choice:export|import",
+        "source:path",
+        "output:path",
+        "pixel_format:choice:palette8|rgb24|rgba32",
+        "compression:choice:rle|none",
+        "alpha:choice:keep|discard",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint",
+        "overwrite:bool"
       ]
     },
     "keyframe_motion": {
