@@ -26822,6 +26822,137 @@ mod operation_tests {
     }
 
     #[test]
+    fn the_room_acoustics_panel_reverbs_a_programme_and_shows_the_room() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-audio-reverb");
+        let source = data.path.join("src.flac");
+        let track = disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: (0..48_000usize)
+                .flat_map(|i| {
+                    let v = (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() as f32
+                        * 0.08;
+                    [v, v]
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &source,
+            disc_library::audio_codecs::flac::encode_flac(&track).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_reverb").unwrap();
+
+        // Every parameter the room publishes is offered by the panel, on
+        // whichever page of fields it sits.
+        let fields = app.operation.visible_fields();
+        let mut reached = std::collections::BTreeSet::new();
+        let mut room_page = 0usize;
+        let mut room_hit = String::new();
+        for page in 0..fields.len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+            // The room offers seven choices, so the panel steps through them
+            // with a single button rather than seven.
+            if let Some(hit) = app
+                .hits
+                .iter()
+                .find(|hit| hit.action.starts_with("op:choice:room:"))
+            {
+                room_page = page;
+                room_hit = hit.action.clone();
+            }
+        }
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:diffusion",
+            "op:field:decay_s",
+            "op:field:predelay_ms",
+            "op:field:damping",
+            "op:field:stereo_width",
+            "op:field:mix",
+            "op:choice:action:monitor",
+        ] {
+            assert!(reached.contains(action), "{action}");
+        }
+        assert!(!room_hit.is_empty(), "the panel offers the room choices");
+
+        app.action("op:fields:0").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let out = data.path.join("room.wav");
+        app.action("op:field:output").unwrap();
+        app.input(out.to_str().unwrap());
+        app.action(&format!("op:fields:{room_page}")).unwrap();
+        for _ in 0..8 {
+            if app.operation.field("room") == "cathedral" {
+                break;
+            }
+            app.action(&room_hit).unwrap();
+            app.draw(&mut canvas);
+            if let Some(hit) = app
+                .hits
+                .iter()
+                .find(|hit| hit.action.starts_with("op:choice:room:"))
+            {
+                room_hit = hit.action.clone();
+            }
+        }
+        assert_eq!(app.operation.field("room"), "cathedral");
+        app.operation.fields.insert("diffusion".into(), "0.9".into());
+        execute(&mut app, &mut canvas);
+        assert!(out.is_file(), "{}", app.operation.result);
+        let reverb: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(reverb["room"], serde_json::json!("cathedral"));
+        assert_eq!(
+            reverb["files"][0]["report"]["diffusion"],
+            serde_json::json!(0.9)
+        );
+        let (lines, _) = operation_result_lines(
+            "audio_reverb",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_reverb formats human-readable lines");
+        assert!(lines[0].starts_with("Room acoustics:"), "{lines:?}");
+        assert!(
+            lines.iter().any(|line| line.contains("Diffusion 0.90")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|line| !line.trim_start().starts_with('{')),
+            "{lines:?}"
+        );
+
+        // An out-of-range diffusion is refused, names the field, and leaves
+        // no delivery behind.
+        let bad = data.path.join("bad.wav");
+        app.operation.output = bad.to_str().unwrap().to_owned();
+        app.operation.fields.insert("diffusion".into(), "1.5".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            !bad.exists(),
+            "an out-of-range diffusion must not write a delivery"
+        );
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("diffusion"),
+            "{}",
+            app.operation.result
+        );
+    }
+
+    #[test]
     fn payload_validation_error_after_success_clears_stale_response_and_shows_error() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("ops-payload-error-after-success");
