@@ -14360,11 +14360,11 @@ mod tests {
                 .unwrap();
                 reg.set_user(
                     "output.qp_crf",
-                    disc_library::settings_registry::SettingValue::Int(match expected_rc {
+                    disc_library::settings_registry::SettingValue::Int(i128::from(match expected_rc {
                         RateControlMode::Crf { crf } => i64::from(crf),
                         RateControlMode::Cqp { qp } => i64::from(qp),
                         _ => 22,
-                    }),
+                    })),
                 )
                 .unwrap();
                 reg.set_user(

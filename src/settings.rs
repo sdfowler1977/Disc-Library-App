@@ -240,7 +240,7 @@ pub fn apply_studio(
         )
         .then_some(val)
     };
-    let pixels_or_rate = |key: &str, n: i64| {
+    let pixels_or_rate = |key: &str, n: i128| {
         u32::try_from(n).map_err(|_| format!("studio.json: {key} exceeds the encoder field range"))
     };
 
@@ -297,6 +297,8 @@ pub fn apply_studio(
     }
     for &(setting_key, ..) in &super::analysis::FrameAnalysisConfig::SPECS {
         if let Some(SettingValue::Int(v)) = is_explicit(setting_key) {
+            let v = i64::try_from(v)
+                .map_err(|_| format!("studio.json: {setting_key} exceeds 64-bit integer range"))?;
             engine
                 .studio
                 .ad_skip_analysis
@@ -329,7 +331,7 @@ pub fn apply_studio(
             }
             _ => (num / den).max(1),
         };
-        let fps = pixels_or_rate("video.fps_num", resolved_fps)?;
+        let fps = pixels_or_rate("video.fps_num", i128::from(resolved_fps))?;
         engine.basic.fps = fps;
         engine.studio.fps = fps;
     }
