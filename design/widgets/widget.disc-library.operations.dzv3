@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b6f3dd4a2287ea3f4439913fce5843430e7aad3d43dc9e82fe69fff6f82f0985",
+  "content_digest": "sha256:4c38cb6810d413ca5f74c41f6bbd520066d8cdd029484061a9507500cba36ad2",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -262,6 +262,36 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "tiff_sequence_export": {
+      "label": "TIFF sequence export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "start:int",
+        "end:int",
+        "count:uint",
+        "step:uint",
+        "start_time_ms:uint",
+        "end_time_ms:uint",
+        "bits_per_sample:choice:1|8|16|32|64",
+        "sample_format:choice:unsigned|signed|float",
+        "channel_bits:text",
+        "channel_sample_formats:text",
+        "compression:choice:none|lzw|deflate|deflate_legacy|packbits",
+        "compression_level:uint",
+        "predictor:bool",
+        "planar:bool",
+        "big_tiff:bool",
+        "big_endian:bool",
+        "rows_per_strip:uint",
+        "pixel_format:choice:auto|gray|rgb|rgba|cmyk",
+        "resolution_x:float",
+        "resolution_y:float",
+        "resolution_unit:choice:1|2|3",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "cineon_sequence_export": {
@@ -1719,6 +1749,11 @@
         "token:secret",
         "yolo:bool"
       ]
+    },
+    "sdi_input": {
+      "label": "SDI input & key/fill",
+      "actions": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"],
+      "fields": ["device:text", "key_device:text", "input_format:text", "key_fill_mode:choice:off|internal_key|external_key_fill|external_key_inverted|premultiplied_key_fill", "audio_channels:text", "timecode_source:choice:auto|rp188_vitc|rp188_ltc|ltc|free_run|record_run|off", "timecode_drop_frame:choice:auto|drop_frame|non_drop_frame", "start_timecode:text", "fixture_path:path", "key_fixture_path:path", "loop_fixture:bool", "backdrop_color:text", "output:path", "key_output:path", "audio_output:path", "width:uint", "height:uint", "fps_num:uint", "fps_den:uint", "frames:uint", "bitrate_kbps:uint", "pixel_format:choice:bgra8|uyvy8|v210|r210|y210|y212|bgra16", "include_key:bool", "embedded_audio_channels:uint", "scene:text", "layer:text", "source_id:text", "workers:uint", "yolo:bool", "key_fill_max_skew_ms:uint", "key_fill_sync_policy:choice:align|strict|nearest", "key_pts_offset_ms:int", "key_pts_drift_ms_per_frame:int"]
     },
     "broadcast_capture": {
       "label": "Broadcast radio and podcast capture",
