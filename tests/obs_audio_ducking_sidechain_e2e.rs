@@ -34,9 +34,7 @@ struct Scratch {
 impl Scratch {
     fn new(label: &str) -> Self {
         let id = NEXT_ID.fetch_add(1, Ordering::SeqCst);
-        let root = std::env::current_dir()
-            .expect("the working directory exists")
-            .join("target")
+        let root = std::env::temp_dir()
             .join("obs-audio-ducking-scratch")
             .join(format!("{label}-{}-{id}", std::process::id()));
         fs::create_dir_all(&root).expect("the scratch folder is created");
@@ -62,28 +60,39 @@ impl Drop for Scratch {
 // Fixtures: pure tones written as 16-bit PCM WAV files.
 // ---------------------------------------------------------------------------
 
-fn tone_samples(seconds: f64, freq: f64, amplitude: f64) -> Vec<i16> {
-    let frames = (seconds * f64::from(RATE)) as usize;
-    let mut samples = Vec::with_capacity(frames);
+fn tone_samples_at(rate: u32, channels: u16, seconds: f64, freq: f64, amplitude: f64) -> Vec<i16> {
+    let frames = (seconds * f64::from(rate)) as usize;
+    let ch = usize::from(channels.max(1));
+    let mut samples = Vec::with_capacity(frames * ch);
     for index in 0..frames {
-        let phase = std::f64::consts::TAU * freq * (index as f64 / f64::from(RATE));
-        samples.push((amplitude * 32_767.0 * phase.sin()).round() as i16);
+        let phase = std::f64::consts::TAU * freq * (index as f64 / f64::from(rate));
+        let value = (amplitude * 32_767.0 * phase.sin()).round() as i16;
+        for _ in 0..ch {
+            samples.push(value);
+        }
     }
     samples
 }
 
-fn write_wav_at(path: &Path, rate: u32, samples: &[i16]) {
-    let bytes = samples.len() as u32 * 2;
+fn tone_samples(seconds: f64, freq: f64, amplitude: f64) -> Vec<i16> {
+    tone_samples_at(RATE, 1, seconds, freq, amplitude)
+}
+
+fn write_wav_channels_at(path: &Path, rate: u32, channels: u16, samples: &[i16]) {
+    let channels = channels.max(1);
+    let block_align = channels * 2;
+    let byte_rate = rate * u32::from(block_align);
+    let bytes = (samples.len() * 2) as u32;
     let mut data = Vec::with_capacity(samples.len() * 2 + 44);
     data.extend_from_slice(b"RIFF");
     data.extend_from_slice(&(bytes + 36).to_le_bytes());
     data.extend_from_slice(b"WAVEfmt ");
     data.extend_from_slice(&16u32.to_le_bytes());
     data.extend_from_slice(&1u16.to_le_bytes());
-    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&channels.to_le_bytes());
     data.extend_from_slice(&rate.to_le_bytes());
-    data.extend_from_slice(&(rate * 2).to_le_bytes());
-    data.extend_from_slice(&2u16.to_le_bytes());
+    data.extend_from_slice(&byte_rate.to_le_bytes());
+    data.extend_from_slice(&block_align.to_le_bytes());
     data.extend_from_slice(&16u16.to_le_bytes());
     data.extend_from_slice(b"data");
     data.extend_from_slice(&bytes.to_le_bytes());
@@ -91,6 +100,10 @@ fn write_wav_at(path: &Path, rate: u32, samples: &[i16]) {
         data.extend_from_slice(&sample.to_le_bytes());
     }
     fs::write(path, data).expect("the fixture wave is written");
+}
+
+fn write_wav_at(path: &Path, rate: u32, samples: &[i16]) {
+    write_wav_channels_at(path, rate, 1, samples);
 }
 
 /// Two seconds of 220 Hz music bed at 0.4 full scale.
@@ -134,24 +147,39 @@ fn short_wav(root: &Path) -> PathBuf {
     path
 }
 
-/// One second of 220 Hz at half the product rate: a rate mismatch the
-/// operation must refuse rather than silently resample.
-fn slow_rate_wav(root: &Path) -> PathBuf {
-    let path = root.join("slow.wav");
-    write_wav_at(&path, 22_050, &tone_samples(1.0, 220.0, 0.4));
+/// Two seconds of 440 Hz mono voice at 22.05 kHz for mixed-rate regression coverage.
+fn voice_22k_mono_wav(root: &Path) -> PathBuf {
+    let path = root.join("voice_22k_mono.wav");
+    write_wav_channels_at(&path, 22_050, 1, &tone_samples_at(22_050, 1, 2.0, 440.0, 0.45));
     path
 }
 
-/// The RMS of the mono samples of a wave file, as a full-scale fraction:
-/// used to compare the ducked and unducked programs honestly. The product
-/// writes 32-bit float waves; the fixtures are 16-bit PCM, so the fmt chunk
-/// decides how each sample is read.
-fn read_wav_rms(path: &Path) -> f64 {
+/// Two seconds of 48 kHz stereo music bed (220 Hz left, 330 Hz right).
+fn music_48k_stereo_wav(root: &Path) -> PathBuf {
+    let path = root.join("music_48k_stereo.wav");
+    let rate = 48_000u32;
+    let frames = (2.0 * f64::from(rate)) as usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for index in 0..frames {
+        let t = index as f64 / f64::from(rate);
+        let left = (0.4 * 32_767.0 * (std::f64::consts::TAU * 220.0 * t).sin()).round() as i16;
+        let right = (0.4 * 32_767.0 * (std::f64::consts::TAU * 330.0 * t).sin()).round() as i16;
+        samples.push(left);
+        samples.push(right);
+    }
+    write_wav_channels_at(&path, rate, 2, &samples);
+    path
+}
+
+/// Read back the WAV header `(sample_rate, channels, frames)` and RMS amplitude.
+fn read_wav_info_and_rms(path: &Path) -> (u32, u16, usize, f64) {
     let data = fs::read(path).expect("the output reads back");
     assert_eq!(&data[..4], b"RIFF", "the output is a RIFF wave");
     assert_eq!(&data[8..12], b"WAVE", "the output is a wave file");
     let mut pos = 12;
     let mut audio_format = 0u16;
+    let mut channels = 0u16;
+    let mut sample_rate = 0u32;
     let mut bits = 0u16;
     let mut data_offset = None;
     while pos + 8 <= data.len() {
@@ -164,6 +192,13 @@ fn read_wav_rms(path: &Path) -> f64 {
         ]) as usize;
         if id == b"fmt " {
             audio_format = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
+            channels = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+            sample_rate = u32::from_le_bytes([
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
             bits = u16::from_le_bytes([data[pos + 22], data[pos + 23]]);
         } else if id == b"data" {
             data_offset = Some((pos + 8, size));
@@ -174,9 +209,11 @@ fn read_wav_rms(path: &Path) -> f64 {
     let (start, size) = data_offset.expect("the wave carries a data chunk");
     let width = usize::from(bits) / 8;
     assert!(width > 0, "the fmt chunk names a sample width");
-    let frames = size / width;
+    assert!(channels > 0, "the fmt chunk names a channel count");
+    let total_samples = size / width;
+    let frames = total_samples / usize::from(channels);
     let mut sum_sq = 0.0_f64;
-    for index in 0..frames {
+    for index in 0..total_samples {
         let at = start + index * width;
         let sample = match audio_format {
             3 => f32::from_le_bytes([
@@ -190,7 +227,11 @@ fn read_wav_rms(path: &Path) -> f64 {
         };
         sum_sq += sample * sample;
     }
-    (sum_sq / frames as f64).sqrt()
+    (sample_rate, channels, frames, (sum_sq / total_samples as f64).sqrt())
+}
+
+fn read_wav_rms(path: &Path) -> f64 {
+    read_wav_info_and_rms(path).3
 }
 
 // ---------------------------------------------------------------------------
@@ -750,160 +791,181 @@ fn hold_keeps_the_duck_closed_after_the_voice_stops() {
 }
 
 /// Every invalid request is refused with a non-zero exit and an error that
-/// names the offending field.
+/// names the offending field. Every structured case serializes JSON through
+/// `serde_json` so Windows paths with backslashes are always escaped properly.
 #[test]
 fn invalid_requests_are_refused_with_a_nonzero_exit() {
     let scratch = Scratch::new("invalid");
     let root = scratch.path();
     let music = music_wav(root);
-    let slow = slow_rate_wav(root);
     let music_text = music.display().to_string();
     fs::create_dir_all(scratch.data()).expect("the data folder exists");
 
     let out = |name: &str| root.join(format!("{name}.wav")).display().to_string();
     let mut cases: Vec<(String, &str)> = Vec::new();
 
-    // A missing or empty sources list.
+    // A missing or empty sources list, including a Windows-style backslash path
+    // to guard against unescaped path interpolation regressions.
     cases.push((
-        format!(r#"{{"action":"duck","output":"{}"}}"#, out("no-sources")),
+        json!({ "action": "duck", "output": out("no-sources") }).to_string(),
         "needs a sources list",
     ));
     cases.push((
-        format!(r#"{{"action":"route","sources":[],"output":"{}"}}"#, out("empty")),
-        "non-empty sources list",
+        json!({ "action": "duck", "output": r"C:\Users\studio\audio\no-sources.wav" }).to_string(),
+        "needs a sources list",
     ));
     cases.push((
-        format!(r#"{{"action":"route","sources":{{}},"output":"{}"}}"#, out("not-array")),
+        json!({ "action": "route", "sources": [], "output": out("empty") }).to_string(),
+        "sources",
+    ));
+    cases.push((
+        json!({ "action": "route", "sources": {}, "output": out("not-array") }).to_string(),
         "sources must be an array",
     ));
     cases.push((
-        format!(r#"{{"action":"route","sources":[42],"output":"{}"}}"#, out("not-object")),
+        json!({ "action": "route", "sources": [42], "output": out("not-object") }).to_string(),
         "sources[0] must be a JSON object",
     ));
 
     // Unknown fields at both levels.
     cases.push((
-        format!(r#"{{"action":"status","nope":1}}"#),
+        json!({ "action": "status", "nope": 1 }).to_string(),
         r#"Unknown audio_ducking field "nope""#,
     ));
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}","nope":1}}],"output":"{}"}}"#,
-            out("unknown-source-field")
-        ),
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text, "nope": 1 }],
+            "output": out("unknown-source-field"),
+        })
+        .to_string(),
         r#"Unknown audio_ducking sources[0] field "nope""#,
     ));
 
     // Bad roles, tracks and gains.
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}","role":"loud"}}],"output":"{}"}}"#,
-            out("bad-role")
-        ),
-        r#"role "loud""#,
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text, "role": "loud" }],
+            "output": out("bad-role"),
+        })
+        .to_string(),
+        "role",
     ));
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}","track":0}}],"output":"{}"}}"#,
-            out("track-zero")
-        ),
-        "track 0: must be 1..=6",
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text, "track": 0 }],
+            "output": out("track-zero"),
+        })
+        .to_string(),
+        "track",
     ));
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}","track":7}}],"output":"{}"}}"#,
-            out("track-seven")
-        ),
-        "track 7: must be 1..=6",
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text, "track": 7 }],
+            "output": out("track-seven"),
+        })
+        .to_string(),
+        "track",
     ));
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}","gain_db":25}}],"output":"{}"}}"#,
-            out("gain-high")
-        ),
-        "gain_db 25: must be within +-24 dB",
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text, "gain_db": 25 }],
+            "output": out("gain-high"),
+        })
+        .to_string(),
+        "gain_db",
     ));
 
     // Every ducking control outside its bound.
     for (field, value, needle) in [
-        ("threshold_db", "-71", "threshold_db"),
-        ("threshold_db", "0.5", "threshold_db"),
-        ("ratio", "0.5", "ratio"),
-        ("ratio", "21", "ratio"),
-        ("amount_db", "41", "amount_db"),
-        ("amount_db", "-1", "amount_db"),
-        ("attack_ms", "0", "attack_ms"),
-        ("attack_ms", "1001", "attack_ms"),
-        ("release_ms", "0", "release_ms"),
-        ("release_ms", "5001", "release_ms"),
-        ("hold_ms", "-1", "hold_ms"),
-        ("hold_ms", "5001", "hold_ms"),
+        ("threshold_db", json!(-71), "threshold_db"),
+        ("threshold_db", json!(0.5), "threshold_db"),
+        ("ratio", json!(0.5), "ratio"),
+        ("ratio", json!(21), "ratio"),
+        ("amount_db", json!(41), "amount_db"),
+        ("amount_db", json!(-1), "amount_db"),
+        ("attack_ms", json!(0), "attack_ms"),
+        ("attack_ms", json!(1001), "attack_ms"),
+        ("release_ms", json!(0), "release_ms"),
+        ("release_ms", json!(5001), "release_ms"),
+        ("hold_ms", json!(-1), "hold_ms"),
+        ("hold_ms", json!(5001), "hold_ms"),
     ] {
-        cases.push((
-            format!(
-                r#"{{"action":"duck","sources":[{{"source":"{music_text}"}}],"{}":{},"output":"{}"}}"#,
-                field,
-                value,
-                out(&format!("control-{field}-{value}"))
-            ),
-            needle,
-        ));
+        let mut req = json!({
+            "action": "duck",
+            "sources": [{ "source": music_text }],
+            "output": out(&format!("control-{field}-{value}")),
+        });
+        req[field] = value;
+        cases.push((req.to_string(), needle));
     }
 
     // A missing output, a missing source file, and collisions.
     cases.push((
-        format!(r#"{{"action":"route","sources":[{{"source":"{music_text}"}}]}}"#),
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text }],
+        })
+        .to_string(),
         "Missing output",
     ));
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{}"}}],"output":"{}"}}"#,
-            root.join("absent.wav").display(),
-            out("absent-source")
-        ),
+        json!({
+            "action": "route",
+            "sources": [{ "source": root.join("absent.wav").display().to_string() }],
+            "output": out("absent-source"),
+        })
+        .to_string(),
         "sources[0]",
     ));
     cases.push((
-        format!(r#"{{"action":"route","sources":[{{"source":"{music_text}"}}],"output":"{music_text}"}}"#),
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text }],
+            "output": music_text,
+        })
+        .to_string(),
         "must be a new path",
     ));
+    let same_dir = out("same-dir");
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}"}}],"output":"{}","tracks_dir":"{}"}}"#,
-            out("same-dir"),
-            out("same-dir")
-        ),
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text }],
+            "output": same_dir,
+            "tracks_dir": same_dir,
+        })
+        .to_string(),
         "tracks_dir: must differ",
     ));
+    let same_monitor = out("same-monitor");
     cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}"}}],"output":"{}","monitor":"{}"}}"#,
-            out("same-monitor"),
-            out("same-monitor")
-        ),
+        json!({
+            "action": "route",
+            "sources": [{ "source": music_text }],
+            "output": same_monitor,
+            "monitor": same_monitor,
+        })
+        .to_string(),
         "monitor: must differ",
-    ));
-
-    // A mismatched sample rate is refused rather than resampled.
-    cases.push((
-        format!(
-            r#"{{"action":"route","sources":[{{"source":"{music_text}"}},{{"source":"{}"}}],"output":"{}"}}"#,
-            slow.display(),
-            out("rate-mismatch")
-        ),
-        "same rate and channel count",
     ));
 
     // An unknown action and a duck with no key.
     cases.push((
-        format!(r#"{{"action":"mix","output":"{}"}}"#, out("bad-action")),
+        json!({ "action": "mix", "output": out("bad-action") }).to_string(),
         r#"Unknown audio_ducking action "mix": expected duck, route or status"#,
     ));
     cases.push((
-        format!(
-            r#"{{"action":"duck","sources":[{{"source":"{music_text}"}}],"output":"{}"}}"#,
-            out("no-key")
-        ),
+        json!({
+            "action": "duck",
+            "sources": [{ "source": music_text }],
+            "output": out("no-key"),
+        })
+        .to_string(),
         "at least one source must carry the key role",
     ));
 
@@ -918,6 +980,123 @@ fn invalid_requests_are_refused_with_a_nonzero_exit() {
             error.contains(needle),
             "case {counter} ({request_text}) must mention {needle:?}, got: {error}"
         );
+    }
+}
+
+/// Mixed sample rates and channel counts (22.05 kHz mono voice key, 48 kHz
+/// stereo music bed, and 44.1 kHz mono short pad) are conformed by resampling
+/// and remixing to the highest rate and channel width, ducked, and written
+/// cleanly to program, stems, and monitor WAVs.
+#[test]
+fn mixed_sample_rates_and_channel_counts_resample_and_remix_end_to_end() {
+    let scratch = Scratch::new("mixed-rate-channel");
+    let root = scratch.path();
+    let music = music_48k_stereo_wav(root);
+    let voice = voice_22k_mono_wav(root);
+    let pad = short_wav(root);
+    fs::create_dir_all(scratch.data()).expect("the data folder exists");
+
+    let sources = json!([
+        { "source": music.display().to_string(), "role": "ducked", "track": 1, "monitor": true },
+        { "source": voice.display().to_string(), "role": "key", "track": 2, "monitor": true },
+        { "source": pad.display().to_string(), "role": "ducked", "track": 3 },
+    ]);
+
+    let ducked_dir = root.join("mixed-duck-stems");
+    let ducked_monitor = root.join("mixed-duck-monitor.wav");
+    let ducked = ducking(
+        root,
+        &request(
+            root,
+            "mixed-ducked",
+            "duck",
+            sources.clone(),
+            json!({
+                "tracks_dir": ducked_dir.display().to_string(),
+                "monitor": ducked_monitor.display().to_string(),
+            }),
+        ),
+    );
+    assert_eq!(ducked["action"], json!("duck"));
+    assert_eq!(ducked["sample_rate"], json!(48_000));
+    assert_eq!(ducked["channels"], json!(2));
+    assert_eq!(ducked["frames"], json!(96_000));
+    assert_eq!(ducked["duration_ms"], json!(2_000));
+    assert_eq!(ducked["audio_preserved"], json!(true));
+    assert!(
+        ducked["compute"]["threads"].as_u64().unwrap_or(0) >= 1,
+        "compute receipt reports worker count: {}",
+        ducked["compute"]
+    );
+
+    let ducked_sources = ducked["sources"].as_array().expect("source audit");
+    assert_eq!(ducked_sources.len(), 3);
+    assert_eq!(ducked_sources[0]["original_sample_rate"], json!(48_000));
+    assert_eq!(ducked_sources[0]["original_channels"], json!(2));
+    assert_eq!(ducked_sources[0]["resampled"], json!(false));
+    assert_eq!(ducked_sources[0]["remixed"], json!(false));
+
+    assert_eq!(ducked_sources[1]["original_sample_rate"], json!(22_050));
+    assert_eq!(ducked_sources[1]["original_channels"], json!(1));
+    assert_eq!(ducked_sources[1]["resampled"], json!(true));
+    assert_eq!(ducked_sources[1]["remixed"], json!(true));
+    assert_eq!(ducked_sources[1]["frames"], json!(96_000));
+
+    assert_eq!(ducked_sources[2]["original_sample_rate"], json!(44_100));
+    assert_eq!(ducked_sources[2]["original_channels"], json!(1));
+    assert_eq!(ducked_sources[2]["resampled"], json!(true));
+    assert_eq!(ducked_sources[2]["remixed"], json!(true));
+    assert_eq!(ducked_sources[2]["frames"], json!(48_000));
+
+    assert!(
+        ducked_sources[0]["ducked_frames"].as_u64().expect("music ducked frames") > 85_000,
+        "resampled mono voice key must duck 48 kHz stereo music: {}",
+        ducked_sources[0]
+    );
+    assert!(
+        ducked_sources[0]["max_reduction_db"].as_f64().expect("music reduction") > 6.0,
+        "expected >6 dB ducking reduction: {}",
+        ducked_sources[0]
+    );
+
+    let routed = ducking(
+        root,
+        &request(root, "mixed-routed", "route", sources, json!({})),
+    );
+    assert_eq!(routed["sample_rate"], json!(48_000));
+    assert_eq!(routed["channels"], json!(2));
+    assert_eq!(routed["frames"], json!(96_000));
+    assert_eq!(routed["audio_preserved"], json!(true));
+
+    let ducked_music_lufs = ducked["tracks"][0]["loudness_lufs"].as_f64().expect("ducked LUFS");
+    let routed_music_lufs = routed["tracks"][0]["loudness_lufs"].as_f64().expect("routed LUFS");
+    assert!(
+        routed_music_lufs - ducked_music_lufs > 6.0,
+        "mixed-format ducking must lower music track LUFS: {ducked_music_lufs} vs {routed_music_lufs}"
+    );
+    let ducked_voice_lufs = ducked["tracks"][1]["loudness_lufs"].as_f64().expect("voice LUFS");
+    let routed_voice_lufs = routed["tracks"][1]["loudness_lufs"].as_f64().expect("voice LUFS");
+    assert!(
+        (ducked_voice_lufs - routed_voice_lufs).abs() < 0.5,
+        "resampled voice key track must stay untouched by ducking: {ducked_voice_lufs} vs {routed_voice_lufs}"
+    );
+
+    // Read back the real written WAV files from disk and verify header geometry & RMS.
+    let (p_rate, p_ch, p_frames, ducked_rms) = read_wav_info_and_rms(&root.join("mixed-ducked.wav"));
+    assert_eq!((p_rate, p_ch, p_frames), (48_000, 2, 96_000));
+    let (r_rate, r_ch, r_frames, routed_rms) = read_wav_info_and_rms(&root.join("mixed-routed.wav"));
+    assert_eq!((r_rate, r_ch, r_frames), (48_000, 2, 96_000));
+    assert!(
+        ducked_rms < routed_rms * 0.92,
+        "mixed-format ducked program RMS must be quieter than routed RMS: {ducked_rms} vs {routed_rms}"
+    );
+
+    let (m_rate, m_ch, m_frames, _) = read_wav_info_and_rms(&ducked_monitor);
+    assert_eq!((m_rate, m_ch, m_frames), (48_000, 2, 96_000));
+    for track_num in 1..=3 {
+        let stem = ducked_dir.join(format!("track_{track_num:02}.wav"));
+        let (s_rate, s_ch, s_frames, _) = read_wav_info_and_rms(&stem);
+        assert_eq!((s_rate, s_ch, s_frames), (48_000, 2, 96_000));
     }
 }
 

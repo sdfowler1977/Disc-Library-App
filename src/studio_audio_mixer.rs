@@ -39,6 +39,106 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::thread;
 
+/// One labelled input on the live desk. A source has four independent sends.
+/// App faders are stable for a recording even when a process reconnects.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApplicationInput {
+    pub label: String,
+    pub pid: Option<u32>,
+    pub window: Option<String>,
+    pub executable: Option<String>,
+    pub mode: Option<String>,
+    pub match_priority: Option<String>,
+    #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default)]
+    pub mute: bool,
+    #[serde(default)]
+    pub solo: bool,
+    #[serde(default = "route_enabled")]
+    pub program: bool,
+    #[serde(default = "route_enabled")]
+    pub stream: bool,
+    #[serde(default = "route_enabled")]
+    pub vod: bool,
+    #[serde(default = "route_enabled")]
+    pub isolated: bool,
+}
+
+fn route_enabled() -> bool { true }
+
+impl ApplicationInput {
+    pub fn target(&self) -> serde_json::Value {
+        let mut value = serde_json::json!({});
+        if let Some(pid) = self.pid {
+            value["pid"] = pid.into();
+        }
+        for (key, text) in [
+            ("window", &self.window),
+            ("executable", &self.executable),
+            ("mode", &self.mode),
+            ("match_priority", &self.match_priority),
+        ] {
+            if let Some(text) = text {
+                value[key] = text.clone().into();
+            }
+        }
+        value
+    }
+}
+
+/// Shared by persisted settings, the live desk and the recording worker.
+pub fn application_inputs(text: &str) -> Result<Vec<ApplicationInput>, String> {
+    let inputs: Vec<ApplicationInput> = serde_json::from_str(text)
+        .map_err(|e| format!("capture.app_audio_inputs expects an array of labelled inputs: {e}"))?;
+    let mut names = std::collections::BTreeSet::new();
+    names.extend(["program mix".to_owned(), "microphone".to_owned(), "vod clean".to_owned()]);
+    for (i, input) in inputs.iter().enumerate() {
+        let error = |cause: &str| format!("capture.app_audio_inputs[{i}]: {cause}");
+        let name = input.label.trim();
+        if name.is_empty() || input.label.chars().any(char::is_control)
+            || !names.insert(name.to_lowercase())
+        {
+            return Err(error("label must be unique, nonempty and contain no control characters"));
+        }
+        if usize::from(input.pid.is_some()) + usize::from(input.window.is_some())
+            + usize::from(input.executable.is_some()) != 1 || input.pid == Some(0)
+        {
+            return Err(error("choose exactly one positive pid, window or executable"));
+        }
+        if let Some(window) = &input.window {
+            let mut parts = window.rsplitn(3, ':');
+            let executable = parts.next().unwrap_or_default();
+            let class = parts.next();
+            let title = parts.next();
+            let fallback = match input.match_priority.as_deref().unwrap_or("executable") {
+                "class" => class.unwrap_or_default(),
+                "executable" => executable,
+                _ => "",
+            };
+            if window.contains('\0') || title.is_none()
+                || (title.unwrap_or_default().trim().is_empty() && fallback.trim().is_empty())
+            {
+                return Err(error("window must have the form title:class:executable"));
+            }
+        }
+        if input.executable.as_deref().is_some_and(|s| s.trim().is_empty() || s.contains('\0')) {
+            return Err(error("executable must be nonempty and contain no NUL"));
+        }
+        if !matches!(input.mode.as_deref(), None | Some("include_tree" | "single_pid" | "exclude_from_system_mix")) {
+            return Err(error("invalid process mode"));
+        }
+        if !matches!(input.match_priority.as_deref(), None | Some("class" | "executable" | "title")) {
+            return Err(error("invalid match_priority"));
+        }
+        if !input.gain_db.is_finite() || !(10f32.powf(input.gain_db as f32 / 20.0)).is_finite() {
+            return Err(error("gain_db is outside the representable audio range"));
+        }
+    }
+    Ok(inputs)
+}
+
 /// The loudness offset the recommendation applies to every measurement, in
 /// loudness units.
 const LOUDNESS_OFFSET: f64 = -0.691;
@@ -844,12 +944,14 @@ impl Mixer {
         self.output_limiter = settings;
     }
 
-    /// Mixes one block of every source and returns the two mixes.
-    ///
-    /// The sources are the tracks in order. A track without a source plays
-    /// silence. Every source must carry the channel count its track expects
-    /// and the same number of frames as the other sources.
-    pub fn mix(&mut self, sources: &[Block]) -> Result<MixReport, MixerError> {
+    /// Process the input chains and collect sends without summing isolated
+    /// recording buses back into the program or driving the loudness meters.
+    pub fn mix_buses(&mut self, sources: &[Block]) -> Result<Vec<Block>, MixerError> {
+        self.routed_signals(sources)
+            .map(|buses| buses.iter().map(|channels| block_from(channels)).collect())
+    }
+
+    fn routed_signals(&mut self, sources: &[Block]) -> Result<Vec<Vec<Vec<f64>>>, MixerError> {
         if sources.len() > self.tracks.len() {
             return Err(MixerError::TooManyInputs {
                 found: sources.len(),
@@ -940,6 +1042,14 @@ impl Mixer {
             });
         }
 
+        Ok(bus_signals)
+    }
+
+    /// Mix one block per track in order. Missing tracks are silent. All
+    /// supplied blocks must have the same frame count and match their track.
+    pub fn mix(&mut self, sources: &[Block]) -> Result<MixReport, MixerError> {
+        let frames = sources.first().map_or(0, Block::frames);
+        let bus_signals = self.routed_signals(sources)?;
         // The two mixes collect the buses.
         let monitor_channels = self
             .buses

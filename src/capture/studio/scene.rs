@@ -13,6 +13,7 @@ use super::filters::{ChromaKey, ColorCorrection, FitMode};
 use super::super::frame::R;
 use super::sources::SourceKind;
 use crate::queue;
+use disc_library::chroma_key::{KeySpace, MattePreview, SpillMode};
 
 /// Where a layer sits on the scene canvas.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,6 +84,8 @@ pub struct Scene {
     pub width: u32,
     pub height: u32,
     pub layers: Vec<Layer>,
+    /// Sparse destination settings. Assets are opened only on a take or preview.
+    pub transition_override: Option<Value>,
 }
 
 impl Scene {
@@ -92,6 +95,7 @@ impl Scene {
             width,
             height,
             layers: Vec::new(),
+            transition_override: None,
         }
     }
 
@@ -167,10 +171,27 @@ impl SceneSet {
         Self::load_from(&Self::path())
     }
 
+    /// The collection a session starts from: the persisted file when it is
+    /// there, and the starting collection when the file does not exist yet. A
+    /// file that exists but cannot be read is refused with its real reason, so
+    /// corruption is never silently replaced by a fresh studio.
+    pub fn load_or_default() -> R<Self> {
+        let path = Self::path();
+        match std::fs::read_to_string(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default_set()),
+            Err(e) => Err(format!("Could not read the scene file: {e}")),
+            Ok(text) => Self::parse(&text),
+        }
+    }
+
     pub fn load_from(path: &std::path::Path) -> R<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| format!("Could not read the scene file: {e}"))?;
-        let value: Value = serde_json::from_str(&text)
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> R<Self> {
+        let value: Value = serde_json::from_str(text)
             .map_err(|e| format!("The scene file holds unreadable JSON: {e}"))?;
         Self::from_json(&value)
     }
@@ -182,7 +203,8 @@ impl SceneSet {
     pub fn save_to(&self, path: &std::path::Path) -> R<()> {
         let text = serde_json::to_string_pretty(&self.to_json())
             .map_err(|e| format!("Could not serialise the scenes: {e}"))?;
-        std::fs::write(path, text).map_err(|e| format!("Could not save the scene file: {e}"))
+        disc_library::scene_collections::write_atomic(path, &text)
+            .map_err(|e| format!("Could not save the scene file: {e}"))
     }
 
     pub fn to_json(&self) -> Value {
@@ -221,12 +243,16 @@ impl SceneSet {
 impl Scene {
     pub fn to_json(&self) -> Value {
         let layers: Vec<Value> = self.layers.iter().map(Layer::to_json).collect();
-        json!({
+        let mut scene = json!({
             "name": self.name,
             "width": self.width,
             "height": self.height,
             "layers": layers,
-        })
+        });
+        if let Some(settings) = &self.transition_override {
+            scene["transition_override"] = settings.clone();
+        }
+        scene
     }
 
     pub fn from_json(value: &Value) -> R<Self> {
@@ -259,6 +285,7 @@ impl Scene {
             width,
             height,
             layers,
+            transition_override: value.get("transition_override").filter(|v| !v.is_null()).cloned(),
         };
         scene.validate()?;
         Ok(scene)
@@ -270,8 +297,21 @@ impl Layer {
         let chroma_key = self.chroma_key.as_ref().map(|key| {
             json!({
                 "color": key.color,
+                "colours": key.colours,
+                "space": key.space.key(),
                 "similarity": key.similarity,
                 "smoothing": key.smoothing,
+                "invert": key.invert,
+                "clip_black": key.clip_black,
+                "clip_white": key.clip_white,
+                "shadow": key.shadow,
+                "highlight": key.highlight,
+                "choke": key.choke,
+                "feather": key.feather,
+                "spill_mode": key.spill_mode.key(),
+                "spill_strength": key.spill_strength,
+                "preview": key.preview.key(),
+                "workers": key.workers,
             })
         });
         let color = self.color.as_ref().map(|cc| {
@@ -347,27 +387,177 @@ impl Layer {
         let chroma_key = match value.get("chroma_key") {
             Some(Value::Null) | None => None,
             Some(key_value) => {
-                let color = {
-                    let array = key_value
-                        .get("color")
-                        .and_then(Value::as_array)
-                        .ok_or(format!("The layer '{name}' chroma key holds no colour"))?;
+                let colour_array = |entry: &Value| -> R<[u8; 4]> {
+                    let array = entry
+                        .as_array()
+                        .ok_or(format!("The layer '{name}' chroma key colour needs four channels"))?;
                     if array.len() != 4 {
-                        return Err(format!("The layer '{name}' chroma key colour needs four channels"));
+                        return Err(format!(
+                            "The layer '{name}' chroma key colour needs four channels"
+                        ));
                     }
                     let mut out = [0u8; 4];
-                    for (slot, channel) in out.iter_mut().zip(array.iter()) {
-                        *slot = channel.as_u64().unwrap_or(0) as u8;
+                    for (index, (slot, channel)) in out.iter_mut().zip(array.iter()).enumerate() {
+                        let byte = channel
+                            .as_u64()
+                            .and_then(|n| u8::try_from(n).ok())
+                            .ok_or_else(|| {
+                                format!(
+                                    "The layer '{name}' chroma key colour channel {index} must be an integer from 0 to 255, got {channel}"
+                                )
+                            })?;
+                        *slot = byte;
                     }
-                    out
+                    Ok(out)
                 };
-                let similarity = key_value.get("similarity").and_then(Value::as_f64).unwrap_or(0.2) as f32;
-                let smoothing = key_value.get("smoothing").and_then(Value::as_f64).unwrap_or(0.1) as f32;
-                Some(ChromaKey {
+                let color = colour_array(
+                    key_value
+                        .get("color")
+                        .ok_or(format!("The layer '{name}' chroma key holds no colour"))?,
+                )?;
+                let colours = match key_value.get("colours") {
+                    Some(Value::Null) | None => Vec::new(),
+                    Some(list) => {
+                        let entries = list.as_array().ok_or(format!(
+                            "The layer '{name}' chroma key colours must be a list"
+                        ))?;
+                        if entries.is_empty() {
+                            Vec::new()
+                        } else {
+                            let bytes = u64::try_from(
+                                entries
+                                    .len()
+                                    .checked_mul(std::mem::size_of::<[u8; 4]>())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "The layer '{name}' chroma key colours list byte size overflows"
+                                        )
+                                    })?,
+                            )
+                            .map_err(|_| {
+                                format!(
+                                    "The layer '{name}' chroma key colours list byte size overflows"
+                                )
+                            })?;
+                            let policy = disc_library::memory_budget::shared_system_policy();
+                            let _lease = disc_library::memory_budget::reserve_dispatch(
+                                &policy, bytes, None,
+                            )
+                            .map_err(|err| {
+                                format!(
+                                    "The layer '{name}' chroma key colours ({} entries, {bytes} bytes) requires {bytes} bytes under the {} memory policy: {err}",
+                                    entries.len(),
+                                    policy.mode.label()
+                                )
+                            })?;
+                            let mut out = Vec::new();
+                            out.try_reserve_exact(entries.len()).map_err(|err| {
+                                format!(
+                                    "The layer '{name}' chroma key could not allocate colours list: {err}"
+                                )
+                            })?;
+                            for entry in entries {
+                                out.push(colour_array(entry)?);
+                            }
+                            out
+                        }
+                    }
+                };
+                let mut key = ChromaKey {
                     color,
-                    similarity,
-                    smoothing,
-                })
+                    colours,
+                    ..ChromaKey::default()
+                };
+                let optional = |field: &str| key_value.get(field).filter(|item| !item.is_null());
+                let share = |field: &str, slot: &mut f32| -> R<()> {
+                    match optional(field) {
+                        Some(number) => {
+                            *slot = number.as_f64().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a number"
+                            ))? as f32;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let count = |field: &str, slot: &mut usize| -> R<()> {
+                    match optional(field) {
+                        Some(number) => {
+                            *slot = number.as_u64().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a whole number"
+                            ))? as usize;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let flag = |field: &str, slot: &mut bool| -> R<()> {
+                    match optional(field) {
+                        Some(state) => {
+                            *slot = state.as_bool().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be a switch"
+                            ))?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let space = |field: &str, slot: &mut KeySpace| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = KeySpace::parse(text)
+                                .map_err(|error| format!("The layer '{name}' chroma key: {error}"))?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let spill_mode = |field: &str, slot: &mut SpillMode| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = SpillMode::parse(text).map_err(|error| {
+                                format!("The layer '{name}' chroma key: {error}")
+                            })?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                let preview = |field: &str, slot: &mut MattePreview| -> R<()> {
+                    match optional(field) {
+                        Some(text) => {
+                            let text = text.as_str().ok_or(format!(
+                                "The layer '{name}' chroma key {field} must be text"
+                            ))?;
+                            *slot = MattePreview::parse(text).map_err(|error| {
+                                format!("The layer '{name}' chroma key: {error}")
+                            })?;
+                        }
+                        None => {}
+                    }
+                    Ok(())
+                };
+                share("similarity", &mut key.similarity)?;
+                share("smoothing", &mut key.smoothing)?;
+                share("clip_black", &mut key.clip_black)?;
+                share("clip_white", &mut key.clip_white)?;
+                share("shadow", &mut key.shadow)?;
+                share("highlight", &mut key.highlight)?;
+                share("choke", &mut key.choke)?;
+                share("feather", &mut key.feather)?;
+                share("spill_strength", &mut key.spill_strength)?;
+                count("workers", &mut key.workers)?;
+                flag("invert", &mut key.invert)?;
+                space("space", &mut key.space)?;
+                spill_mode("spill_mode", &mut key.spill_mode)?;
+                preview("preview", &mut key.preview)?;
+                Some(key)
             }
         };
         let color = match value.get("color") {
@@ -624,5 +814,136 @@ mod tests {
         let path = SceneSet::path();
         assert!(path.ends_with("capture-scenes"));
         assert_eq!(path.parent().unwrap(), queue::home().as_path());
+    }
+
+    #[test]
+    fn load_or_default_starts_fresh_without_a_file_and_refuses_corruption() {
+        let _env = crate::overrides::test_env_lock();
+        let dir = crate::overrides::TestDataDir::new("scene-load-or-default");
+        // No file yet: a fresh studio, not an error.
+        let set = SceneSet::load_or_default().unwrap();
+        assert_eq!(set.scenes.len(), 1);
+        assert_eq!(set.scenes[0].name, "Untitled");
+        // A file that exists but holds garbage is refused with its real reason.
+        std::fs::write(dir.path.join("capture-scenes"), "not json at all").unwrap();
+        let err = SceneSet::load_or_default().unwrap_err();
+        assert!(err.contains("unreadable JSON"), "{err}");
+        // A persisted collection loads back exactly.
+        let set = sample_set();
+        set.save().unwrap();
+        let restored = SceneSet::load_or_default().unwrap();
+        assert_eq!(restored, set);
+    }
+
+    #[test]
+    fn chroma_key_colour_channels_refuse_out_of_range_and_non_integers() {
+        let make_scene = |color: Value, colours: Value| {
+            json!({
+                "version": 1,
+                "active": 0,
+                "scenes": [{
+                    "name": "Stage",
+                    "width": 64,
+                    "height": 64,
+                    "layers": [{
+                        "name": "KeyedCamera",
+                        "source": {"kind": "color", "id": "c"},
+                        "chroma_key": {
+                            "color": color,
+                            "colours": colours
+                        }
+                    }]
+                }]
+            })
+        };
+
+        // Boundary 0..=255 integers succeed and keep exact bytes.
+        let valid = make_scene(json!([0, 255, 128, 0]), json!([[255, 0, 1, 254]]));
+        let parsed = SceneSet::from_json(&valid).expect("valid 0..=255 channels load");
+        let key = parsed.scenes[0].layers[0]
+            .chroma_key
+            .as_ref()
+            .expect("chroma_key present");
+        assert_eq!(key.color, [0, 255, 128, 0]);
+        assert_eq!(key.colours, vec![[255, 0, 1, 254]]);
+
+        let invalid_channels: [Value; 8] = [
+            json!([0, 256, 0, 255]),
+            json!([300, 0, 0, 255]),
+            json!([-1, 255, 0, 255]),
+            json!([0, 12.5, 0, 255]),
+            json!([0, 1.0, 0, 255]),
+            json!([0, "255", 0, 255]),
+            json!([0, null, 0, 255]),
+            json!([0, true, 0, 255]),
+        ];
+
+        for bad in &invalid_channels {
+            let err = SceneSet::from_json(&make_scene(bad.clone(), json!([])))
+                .expect_err(&format!("color={bad} must be refused"));
+            assert!(
+                err.contains("KeyedCamera") && err.contains("0") && err.contains("255"),
+                "scoped error for color={bad} must name layer and 0..255 range, got: {err}"
+            );
+
+            let err = SceneSet::from_json(&make_scene(json!([0, 255, 0, 255]), json!([bad])))
+                .expect_err(&format!("colours=[{bad}] must be refused"));
+            assert!(
+                err.contains("KeyedCamera") && err.contains("0") && err.contains("255"),
+                "scoped error for colours=[{bad}] must name layer and 0..255 range, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn chroma_key_scene_colours_honor_memory_policy_and_yolo() {
+        let _lock = crate::overrides::test_env_lock();
+        let saved = disc_library::memory_budget::shared_config();
+        let make_large_scene = || {
+            let colours = vec![json!([0, 255, 0, 255]); 2048];
+            json!({
+                "version": 1,
+                "active": 0,
+                "scenes": [{
+                    "name": "Stage",
+                    "width": 64,
+                    "height": 64,
+                    "layers": [{
+                        "name": "KeyedCamera",
+                        "source": {"kind": "color", "id": "c"},
+                        "chroma_key": {
+                            "color": [0, 255, 0, 255],
+                            "colours": colours
+                        }
+                    }]
+                }]
+            })
+        };
+
+        let mut tight = saved.clone();
+        tight.mode = disc_library::memory_budget::ResourceMode::Standard;
+        tight.ceiling = disc_library::memory_budget::Ceiling::Bytes(1024);
+        disc_library::memory_budget::set_shared_config(tight);
+        let err = SceneSet::from_json(&make_large_scene())
+            .expect_err("Standard 1 KiB ceiling must refuse 8 KiB scene chroma_key.colours");
+        assert!(err.contains("Standard") && err.contains("ceiling"), "{err}");
+
+        let mut yolo = saved.clone();
+        yolo.mode = disc_library::memory_budget::ResourceMode::Yolo;
+        yolo.ceiling = disc_library::memory_budget::Ceiling::Bytes(1024);
+        disc_library::memory_budget::set_shared_config(yolo);
+        let parsed = SceneSet::from_json(&make_large_scene())
+            .expect("YOLO must remain uncapped for scene chroma_key.colours");
+        assert_eq!(
+            parsed.scenes[0].layers[0]
+                .chroma_key
+                .as_ref()
+                .unwrap()
+                .colours
+                .len(),
+            2048
+        );
+
+        disc_library::memory_budget::set_shared_config(saved);
     }
 }

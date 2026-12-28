@@ -1,3 +1,20 @@
+/// Return the activated control, or move the focus ring without activating it.
+fn keyboard_target(app: &mut App, key: usize, shift: bool) -> Option<usize> {
+    match key {
+        9 => {
+            let len = app.hits.len().max(1);
+            app.focus = if shift {
+                app.focus.min(len).checked_sub(1).unwrap_or(len - 1)
+            } else {
+                app.focus.wrapping_add(1) % len
+            };
+            None
+        }
+        13 | 32 if app.focus < app.hits.len() => Some(app.focus),
+        _ => None,
+    }
+}
+
 pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) -> R<()> {
     let startup_target = crate::engine_cli::gui_layout_target()?;
     let win = start_scaled(
@@ -66,9 +83,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
-                let kind = if operation == "render" { "render_queue" } else { operation };
+                let kind = match operation {
+                    "render" => "render_queue",
+                    "autopilot-plan" => "autopilot",
+                    _ => operation,
+                };
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    if operation == "autopilot-plan" {
+                        a.operation_action("op:action:plan")?;
+                    }
                     a.operation.choices_page = index / 4;
                 }
             }
@@ -144,8 +168,38 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    if let Err(error) = a.offer_recording_recovery() {
+        a.status = format!("Recording recovery: {error}");
+    }
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "native_ui",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
+    if a.studio_settings
+        .get_bool("output.tray_replay_enabled")
+        .unwrap_or(true)
+    {
+        let _ = a
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .show_tray();
+    }
+    let _radio_podcast_scheduler = crate::radio_podcast::SchedulerGuard::start(
+        crate::queue::home(),
+        crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+    );
+    let _radio_recorder_scheduler = crate::radio_recorder::attach_global_scheduler_default();
+    {
+        let poll_ms = crate::bridge::configured_broadcast_schedule_poll_ms();
+        let mode = crate::engine_cli::effective_memory_budget_policy()
+            .map(|p| p.mode)
+            .unwrap_or(crate::memory_budget::ResourceMode::Standard);
+        let _ = crate::broadcast_capture::ensure_schedule_runner(&home(), poll_ms, mode);
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     thread::spawn(move || loop {
         if tx.send(drives()).is_err() {
@@ -159,7 +213,13 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
     let mut down_pt = (-1i32, -1i32);
     let mut msg = Msg::default();
     let mut last = Instant::now();
+    #[cfg(target_os = "linux")]
+    let mut last_preedit = String::new();
     loop {
+        #[cfg(target_os = "linux")]
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
+        }
         while peek_message(&mut msg) {
             let mut hit = None;
             let ctrl = get_key_state(17) < 0;
@@ -175,12 +235,40 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
+                    if msg.id == 0x200
+                        && (a.preview_pointer_drag(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_drag(&c, a.hover.0, a.hover.1))
+                    {
+                        dirty = true;
+                    }
                     if msg.id == 0x201 {
-                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
-                        down_pt = a.hover;
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_press(&c, a.hover.0, a.hover.1)
+                        {
+                            down = None;
+                            dirty = true;
+                        } else {
+                            down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
+                            down_pt = a.hover;
+                        }
+                    }
+                    if msg.id == 0x200 && down.as_deref() == Some("op:ab:split") {
+                        if let Some(view) = a.operation.ab_view.as_mut() {
+                            let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                            a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            dirty = true;
+                        }
                     }
                     if msg.id == 0x202 {
-                        if down.as_deref() == Some("cap_overlay_preview")
+                        if a.preview_pointer_release() || a.spectral_pointer_release() {
+                            dirty = true;
+                        } else if down.as_deref() == Some("op:ab:split") {
+                            if let Some(view) = a.operation.ab_view.as_mut() {
+                                let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                                a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            }
+                            dirty = true;
+                        } else if down.as_deref() == Some("cap_overlay_preview")
                             && ((a.hover.0 - down_pt.0).abs() >= 4
                                 || (a.hover.1 - down_pt.1).abs() >= 4)
                         {
@@ -267,7 +355,11 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     } else if msg.id == 0x100 {
                         dirty = true;
                         let shift = get_key_state(16) < 0;
-                        if !a.handle_capture_key(msg.wp, ctrl, shift) {
+                        let remote = !ctrl && !shift && a.remote_key(msg.wp, msg.lp & (1 << 30) != 0);
+                        if !remote
+                            && !a.handle_capture_key(msg.wp, ctrl, shift)
+                            && !(!ctrl && a.handle_text_cursor_key(msg.wp))
+                        {
                             match msg.wp {
                                 27 if a.page == Page::Settings && a.settings_editing.is_some() => {
                                     a.settings_editing = None;
@@ -284,16 +376,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                                 13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                     if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
                                 }
-                                9 => {
-                                    let len = a.hits.len().max(1);
-                                    a.focus = if shift {
-                                        a.focus.min(len).checked_sub(1).unwrap_or(len - 1)
-                                    } else {
-                                        a.focus.wrapping_add(1) % len
-                                    }
-                                }
-                                13 | 32 if a.focus < a.hits.len() => {
-                                    hit = Some(a.focus);
+                                37 if a.preview_view_command("pv:step_back") => {}
+                                39 if a.preview_view_command("pv:step_forward") => {}
+                                9 | 13 | 32 if msg.wp == 9 || a.focus < a.hits.len() => {
+                                    hit = keyboard_target(&mut a, msg.wp, shift);
                                 }
                                 65 if ctrl => a.all = true,
                                 86 if ctrl => a.input(&clip(win, None)),
@@ -306,6 +392,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                             }
                         }
                     }
+                }
+                #[cfg(target_os="linux")]
+                0x8001 => {
+                    a.handle_wayland_text_commit_msg(win, &msg);
+                    dirty = true;
+                }
+                #[cfg(target_os = "linux")]
+                0x8002 => {
+                    a.status = "The compositor revoked a background shortcut.".into();
+                    dirty = true;
                 }
                 0x102 if !ctrl => {
                     if let Some(ch) = char::from_u32(msg.wp as u32) {
@@ -329,7 +425,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         } else if a.page == Page::Operations {
                             a.operation.preview = None;
                             a.operation.last_response = None;
-                            a.operation.menu_frame = None;
+                            a.operation.picture_frame = None;
                             a.operation.job_page = 0;
                             a.operation.result = format!("Error: {}", a.status);
                         } else if !matches!(
@@ -341,6 +437,10 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     }
                     dirty = true
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if sync_wayland_text_input(win, &a) {
+                dirty = true;
             }
         }
         if disc_os_ffi::fs::shutdown_requested() {
@@ -407,7 +507,15 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             initial_scan=false;
         }
         dirty |= a.poll();
-        if a.page == Page::Operations && a.operation.running { dirty = true; }
+        #[cfg(target_os = "linux")]
+        if sync_wayland_text_input(win, &a) {
+            dirty = true;
+        }
+        if a.page == Page::Operations && (a.operation.running || a.operation.color_preview_rx.is_some()) { dirty = true; }
+        #[cfg(target_os = "linux")]
+        if wayland::preedit(win) != last_preedit {
+            dirty = true;
+        }
         if dirty || last.elapsed().as_secs() >= 3 {
             let r = get_client_rect(win);
             if r.r > 16 && r.b > 16 {
@@ -417,6 +525,17 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                     c = Canvas::new_scaled(r.r, r.b, desired_scale);
                 }
                 a.draw(&mut c);
+                #[cfg(target_os = "linux")]
+                {
+                    let preview = wayland::preedit(win);
+                    let preedit_px = if !preview.is_empty() {
+                        a.draw_preedit(&mut c, &preview)
+                    } else {
+                        None
+                    };
+                    last_preedit = preview;
+                    wayland::set_cursor_rectangle(win, preedit_px.or_else(|| a.text_caret_px()));
+                }
                 c.show(win)
             }
             dirty = false;
@@ -428,9 +547,27 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    if a.has_active_capture() {
+        a.stop_real_capture();
+    }
+    a.tray_replay
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .hide_tray();
+    crate::broadcast_capture::stop_all_schedule_runners();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
         crate::output_projector::close_all_native_windows_on_exit();
     }
-    Ok(())
+    crate::dvd_remote_window::close_active_window();
+    crate::desktop_audio_loopback::shutdown();
+    crate::per_app_audio::shutdown()
 }
+#[cfg(target_os = "linux")]
+fn sync_wayland_text_input(win: H, app: &App) -> bool {
+    let focused_field = app.focused_text_field();
+    let surrounding = app.focused_surrounding_text();
+    wayland::editing(win, focused_field.as_deref(), surrounding)
+}
+
+include!("text_cursor.rs");

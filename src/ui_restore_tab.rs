@@ -8,13 +8,12 @@
 // segmented button groups, toggles, and layered sub-pages (no scrolling and no
 // dropdown menus).
 use crate::restore_widgets::{RecipeRow, RestorePresetsSurface, VhsRestoreSurface};
-use crate::legacy_intake;
 use crate::restore_presets::{Plan, Refinement};
 use crate::vhs_calibration;
 use crate::vhs_restore::{self, HeadSwitch, Report};
 
 /// Which of the four tape works the page carries.
-#[derive(PartialEq, Clone, Copy, Default)]
+#[derive(PartialEq, Clone, Copy, Default, Debug)]
 enum RestoreMode {
     /// The legacy intake survey of a tape or legacy disc media file.
     #[default]
@@ -466,7 +465,8 @@ impl App {
             self.restore.intake_result = "Enter the tape path first".into();
             return Ok(());
         }
-        match legacy_intake::operation(&serde_json::json!({"source": source})) {
+        let request = serde_json::json!({"source": source});
+        match crate::engine_cli::gui_operation("legacy_intake", &request.to_string()) {
             Ok(answer) => self.restore.intake_result = restore_intake_answer(&answer),
             Err(error) => self.restore.intake_result = error,
         }
@@ -1320,6 +1320,23 @@ impl App {
             },
             if active { 2 } else { 0 },
         );
+        if active {
+            self.record_text_caret(
+                c,
+                x,
+                y + 18,
+                w,
+                30,
+                x + 4,
+                y + 18,
+                (w - 8).max(20),
+                30,
+                &value,
+                13,
+                true,
+                true,
+            );
+        }
     }
 
     /// One row of choice buttons: the label above, the values below.

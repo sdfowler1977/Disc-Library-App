@@ -2663,7 +2663,7 @@ fn source_profile(source: &Path) -> R<crate::media_pipeline::profile::Profile> {
 /// scheduling (enabled by default unless user explicitly chose `"cpu"`) and
 /// R16 Standard/Performance/YOLO memory budgets.
 fn active_restore_topology() -> ComputeTopology {
-    let shared = crate::memory_budget::shared_policy();
+    let shared = crate::memory_budget::shared_system_policy();
     let policy = match shared.mode {
         crate::memory_budget::ResourceMode::Standard => MemoryPolicy::Standard,
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
@@ -3546,6 +3546,7 @@ pub fn apply_operation_with_control(
                 language: track.language,
                 sample_rate: track.sample_rate,
                 channels: track.channels,
+                source: crate::container_recording::AudioTrackSource::MixBus("source".into()),
             });
         }
         options.chapters = aux_ref.chapters.clone();
@@ -4241,6 +4242,16 @@ fn field_policy_deinterlacer(
     }
 }
 
+fn requested_container(text: &str) -> R<RecordingContainer> {
+    RecordingContainer::parse(text).ok_or_else(|| {
+        format!(
+            "The output container {text:?} is not one the apply action writes; \
+it writes {}",
+            containers().join(", ")
+        )
+    })
+}
+
 /// The container the work writes and the name it writes under. The request's
 /// container names the work when it gives one; otherwise the output name's
 /// extension decides. A name that carries no extension takes the container's
@@ -4273,13 +4284,7 @@ fn resolve_container_and_output(
         .and_then(|extension| extension.to_str())
         .and_then(RecordingContainer::parse);
     let container = match (&explicit, extension_container) {
-        (Some(text), _) => RecordingContainer::parse(text).ok_or_else(|| {
-            format!(
-                "The output container {text:?} is not one the apply action writes; \
-it writes {}",
-                containers().join(", ")
-            )
-        })?,
+        (Some(text), _) => requested_container(text)?,
         (None, Some(container)) => container,
         (None, None) => {
             return Err(format!(
@@ -4510,6 +4515,20 @@ fn output_path(fields: &Value) -> R<PathBuf> {
     reject_unsafe_path_syntax(&path, text, "output")?;
     validate_new_output_path(&path)?;
     Ok(path)
+}
+
+/// Recover the operation's detailed field diagnostics without opening a
+/// source, creating an output or consulting the user's preset catalog.
+pub(crate) fn validate_options(fields: &Value) -> R<()> {
+    preset_id_field(fields)?;
+    optional_u32(fields, "target_height")?;
+    optional_u32(fields, "frame_index")?;
+    bool_field(fields, "ai_refine")?;
+    bool_field(fields, "overwrite")?;
+    if let Some(container) = fields["container"].as_str().filter(|s| s.len() <= MAX_CONTAINER_LEN) {
+        requested_container(container.trim())?;
+    }
+    Ok(())
 }
 
 /// A whole number field the request may name. Zero is reported as it stands,

@@ -56,6 +56,10 @@ fn reserve<T>(items: &mut Vec<T>, count: usize, what: &str) -> Result<(), String
 }
 
 fn parse_header(bytes: &[u8]) -> Result<Header, String> {
+    parse_header_prefix(bytes, bytes.len())
+}
+
+fn parse_header_prefix(bytes: &[u8], file_len: usize) -> Result<Header, String> {
     if bytes.len() < 44 {
         return Err("Bink header is truncated".into());
     }
@@ -68,7 +72,7 @@ fn parse_header(bytes: &[u8]) -> Result<Header, String> {
     let revision = bytes[3];
     let declared_end = usize::try_from(le32(bytes, 4)? as u64 + 8)
         .map_err(|_| "Bink declared size exceeds address space")?;
-    if declared_end < 44 || declared_end > bytes.len() {
+    if declared_end < 44 || declared_end > file_len {
         return Err("Bink declared size is outside the available file".into());
     }
     let frame_count =
@@ -881,7 +885,12 @@ fn split_audio<'a>(
     Ok(&bytes[at..range.end])
 }
 
-fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<Clip, String> {
+fn decode_bink1(
+    header: &Header,
+    ranges: &[FrameRange],
+    mut load: impl FnMut(FrameRange) -> Result<Vec<u8>, String>,
+    mut emit: impl FnMut(&[u8], usize) -> Result<(), String>,
+) -> Result<(), String> {
     if !matches!(header.revision, b'd' | b'f' | b'g' | b'h' | b'i') {
         return Err(format!(
             "Bink 1 revision '{}' is not implemented",
@@ -894,11 +903,18 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
     if header.flags & SCALE_MASK != 0 {
         return Err("Bink picture scaling flags are not implemented".into());
     }
-    let mut frames = Vec::new();
-    reserve(&mut frames, ranges.len(), "decoded Bink pictures")?;
     let (mut previous_y, mut previous_u, mut previous_v) = (None, None, None);
     for (frame_index, range) in ranges.iter().copied().enumerate() {
-        let packet = split_audio(bytes, header, range)?;
+        let frame_bytes = load(range)?;
+        let packet = split_audio(
+            &frame_bytes,
+            header,
+            FrameRange {
+                start: 0,
+                end: frame_bytes.len(),
+                keyframe: range.keyframe,
+            },
+        )?;
         if packet.is_empty() {
             return Err(format!("Bink frame {} has no picture payload", frame_index));
         }
@@ -979,11 +995,127 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
             header.width,
             header.height,
         )?;
-        frames.push(rgb);
+        emit(&rgb, frame_index)?;
         previous_y = Some(y);
         previous_u = Some(u);
         previous_v = Some(v);
     }
+    Ok(())
+}
+
+pub(crate) fn stream_pictures(
+    bytes: &[u8],
+    mut emit: impl FnMut(usize, usize, (u32, u32), usize, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    let header = parse_header(bytes)?;
+    let ranges = frame_ranges(bytes, &header)?;
+    if header.second_generation {
+        return Err(format!(
+            "Bink 2 revision '{}' picture decoding is not implemented",
+            char::from(header.revision)
+        ));
+    }
+    decode_bink1(
+        &header,
+        &ranges,
+        |range| {
+            let mut packet = Vec::new();
+            reserve(&mut packet, range.end - range.start, "Bink frame packet")?;
+            packet.extend_from_slice(&bytes[range.start..range.end]);
+            Ok(packet)
+        },
+        |rgb, index| emit(header.width, header.height, header.fps, index, rgb),
+    )
+}
+
+pub(crate) fn stream_file<R: std::io::Read + std::io::Seek>(
+    file: &mut R,
+    file_len: u64,
+    mut admit: impl FnMut(usize, usize, usize) -> Result<(), String>,
+    mut poll: impl FnMut() -> Result<(), String>,
+    mut emit: impl FnMut(usize, usize, (u32, u32), usize, &[u8], usize) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::SeekFrom;
+    let length = usize::try_from(file_len).map_err(|_| "Bink file exceeds address space")?;
+    let mut first = [0u8; 44];
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    file.read_exact(&mut first).map_err(|e| e.to_string())?;
+    let tracks = usize::try_from(le32(&first, 40)?).map_err(|_| "Bink track count overflow")?;
+    let frames = usize::try_from(le32(&first, 8)?).map_err(|_| "Bink frame count overflow")?;
+    let table_end = 44usize
+        .checked_add(tracks.checked_mul(12).ok_or("Bink track table overflow")?)
+        .and_then(|n| n.checked_add(frames.checked_mul(4)?))
+        .ok_or("Bink frame table overflow")?;
+    if table_end > length {
+        return Err("Bink frame table exceeds file".into());
+    }
+    admit(table_end, 0, 0)?;
+    let mut prefix = Vec::new();
+    reserve(&mut prefix, table_end, "Bink header and frame index")?;
+    prefix.resize(table_end, 0);
+    prefix[..44].copy_from_slice(&first);
+    file.read_exact(&mut prefix[44..])
+        .map_err(|e| e.to_string())?;
+    let header = parse_header_prefix(&prefix, length)?;
+    let ranges = frame_ranges(&prefix, &header)?;
+    let largest = ranges
+        .iter()
+        .map(|range| range.end - range.start)
+        .max()
+        .unwrap_or(0);
+    admit(
+        table_end,
+        ranges.capacity() * std::mem::size_of::<FrameRange>(),
+        largest,
+    )?;
+    let packet_resident = std::cell::Cell::new(0usize);
+    decode_bink1(
+        &header,
+        &ranges,
+        |range| {
+            poll()?;
+            let count = range.end - range.start;
+            packet_resident.set(count);
+            admit(
+                table_end,
+                ranges.capacity() * std::mem::size_of::<FrameRange>(),
+                count,
+            )?;
+            let mut packet = Vec::new();
+            reserve(&mut packet, count, "Bink frame packet")?;
+            packet.resize(count, 0);
+            file.seek(SeekFrom::Start(range.start as u64))
+                .map_err(|e| e.to_string())?;
+            file.read_exact(&mut packet).map_err(|e| e.to_string())?;
+            Ok(packet)
+        },
+        |rgb, index| {
+            emit(
+                header.width,
+                header.height,
+                header.fps,
+                index,
+                rgb,
+                table_end
+                    .saturating_add(ranges.capacity() * std::mem::size_of::<FrameRange>())
+                    .saturating_add(packet_resident.get()),
+            )
+        },
+    )
+}
+
+/// Decode the supported picture path of a complete Bink container.
+pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
+    let header = parse_header(bytes)?;
+    let mut frames = Vec::new();
+    stream_pictures(bytes, |_, _, _, _, rgb| {
+        reserve(&mut frames, 1, "decoded Bink pictures")?;
+        let mut picture = Vec::new();
+        reserve(&mut picture, rgb.len(), "decoded Bink picture")?;
+        picture.extend_from_slice(rgb);
+        frames.push(picture);
+        Ok(())
+    })?;
     Ok(Clip {
         width: header.width,
         height: header.height,
@@ -993,22 +1125,9 @@ fn decode_bink1(bytes: &[u8], header: &Header, ranges: &[FrameRange]) -> Result<
     })
 }
 
-/// Decode the supported picture path of a complete Bink container.
-pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
-    let header = parse_header(bytes)?;
-    let ranges = frame_ranges(bytes, &header)?;
-    if header.second_generation {
-        return Err(format!(
-            "Bink 2 revision '{}' picture decoding is not implemented",
-            char::from(header.revision)
-        ));
-    }
-    decode_bink1(bytes, &header, &ranges)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{decode, parse_header};
+    use super::{decode, parse_header, stream_file, stream_pictures};
 
     struct Writer {
         bytes: Vec<u8>,
@@ -1136,6 +1255,48 @@ mod tests {
             .chunks_exact(3)
             .all(|pixel| pixel == [255, 255, 255]));
         assert!(clip.audio.is_empty());
+    }
+
+    #[test]
+    fn streamed_picture_matches_clip_and_timestamp_rate() {
+        let bytes = fixture();
+        let expected = decode(&bytes).unwrap();
+        let mut count = 0;
+        stream_pictures(&bytes, |width, height, fps, index, rgb| {
+            assert_eq!((width, height, fps, index), (16, 16, (30, 1), count));
+            assert_eq!(rgb, expected.frames[count]);
+            count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(count, expected.frames.len());
+    }
+
+    #[test]
+    fn seekable_reader_keeps_only_one_compressed_packet() {
+        let bytes = fixture();
+        let expected = decode(&bytes).unwrap();
+        let mut cursor = std::io::Cursor::new(&bytes);
+        let mut seen = 0;
+        stream_file(
+            &mut cursor,
+            bytes.len() as u64,
+            |header, index, packet| {
+                assert!(header <= bytes.len());
+                assert!(packet < bytes.len());
+                assert!(index <= bytes.len());
+                Ok(())
+            },
+            || Ok(()),
+            |w, h, fps, i, rgb, _| {
+                assert_eq!((w, h, fps, i), (16, 16, (30, 1), seen));
+                assert_eq!(rgb, expected.frames[seen]);
+                seen += 1;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, expected.frames.len());
     }
 
     #[test]

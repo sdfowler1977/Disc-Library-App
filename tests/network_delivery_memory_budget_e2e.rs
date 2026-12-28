@@ -330,6 +330,87 @@ impl Drop for Server {
 }
 
 #[test]
+fn conversion_profiles_served_ingest_and_scoped_errors() {
+    let scratch = Scratch::new("conversion-profiles");
+    seed_settings(&scratch.data(), None);
+    let server = Server::start(&scratch.data());
+    let tools = server.handshake();
+    let method = "conversion_profiles";
+    assert!(tools["tools"].as_array().unwrap().iter().any(|t| t["name"] == method
+        && t["inputSchema"]["properties"]["overrides"]["properties"]["codec"].is_object()));
+    assert!(server.rpc("settings.describe", json!({})).as_array().unwrap()
+        .iter().any(|row| row["key"] == method));
+    let src = scratch.path().join("program.m2v");
+    fs::write(&src, mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+        width: 64, height: 48, aspect: mpeg2::VideoAspect::Ratio4x3,
+        frame_count: 6, telecined: false, letterboxed: false, luma_level: 96,
+    })).unwrap();
+    let movie = scratch.path().join("editor.mov");
+    let saved = server.call(method, json!({"action":"save","profile":"edit","name":"daily",
+        "overrides":{"codec":"prores_422"}}));
+    assert_eq!(saved, server.rpc(method, json!({"action":"load","profile":"daily"})));
+    let bad = server.fails(method, json!({"action":"apply","profile":"daily","source":src,
+        "output":movie,"markers":[{"kind":"cut","frame":600,"label":"Outside"}]}));
+    assert!(bad.contains("timeline"), "{bad}");
+    assert!(!movie.exists());
+    let result = server.rpc(method, json!({"action":"apply","source":src,"output":movie,
+        "profile":"daily","markers":[{"kind":"chapter","label":"Act one","frame":1}]}));
+    assert_eq!(result["frames"], 6);
+    assert_eq!(result["profile"]["codec"], "prores_422");
+    let export = server.call(method, json!({"action":"export","source":movie,
+        "output":scratch.path().join("second.xml"),"start_frame":17982}));
+    let xml = fs::read_to_string(export["xml"].as_str().unwrap()).unwrap();
+    assert!(xml.contains("00:10:00;00") && xml.contains("<name>Act one</name>"));
+    assert!(server.fails(method, json!({"action":"validate","profile":"share",
+        "overrides":{"target_kbps":20000,"max_kbps":1000}})).contains("max_kbps"));
+    assert!(server.rpc("settings.describe", json!({})).is_array());
+    assert_eq!(server.call(method, json!({"action":"list"}))["saved"], json!(["daily"]));
+
+    // Mixed audio-only WAV + colliding video extensions over served MCP/RPC.
+    let batch_in = scratch.path().join("mixed_in");
+    let batch_out = scratch.path().join("mixed_out");
+    fs::create_dir_all(&batch_in).unwrap();
+    fs::copy(&src, batch_in.join("clip.m2v")).unwrap();
+    fs::copy(&movie, batch_in.join("clip.mov")).unwrap();
+    // Write a genuine 16-bit stereo RIFF WAV (48 kHz, 0.2 s tone).
+    let frames = 9_600usize;
+    let data_bytes = (frames * 4) as u32;
+    let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&(48_000u32 * 4).to_le_bytes());
+    wav.extend_from_slice(&4u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for i in 0..frames {
+        let s = (0.3 * (2.0 * std::f64::consts::PI * 440.0 * i as f64 / 48_000.0).sin() * 32767.0)
+            .round() as i16;
+        wav.extend_from_slice(&s.to_le_bytes());
+        wav.extend_from_slice(&s.to_le_bytes());
+    }
+    fs::write(batch_in.join("clip.wav"), &wav).unwrap();
+
+    let batch = server.call(
+        method,
+        json!({"action":"apply","profile":"daily","source":batch_in,"output":batch_out}),
+    );
+    assert_eq!(
+        (batch["converted"].as_u64(), batch["failed"].as_u64()),
+        (Some(3), Some(0)),
+        "MCP mixed colliding batch must convert all 3 files: {batch}"
+    );
+    assert!(batch_out.join("clip-m2v.mov").is_file());
+    assert!(batch_out.join("clip-mov.mov").is_file());
+    assert!(batch_out.join("clip-wav.mov").is_file());
+}
+
+#[test]
 fn cli_delivers_verifies_recovers_and_reports_an_empty_target() {
     let scratch = Scratch::new("delivery-cli");
     let data = scratch.data();
@@ -884,7 +965,10 @@ fn memory_budget_cli_settings_actions_and_refusals() {
     assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
     assert_eq!(uncapped["status"]["ceiling_bytes"], Value::Null);
     assert_eq!(uncapped["status"]["ceiling_source"], json!("configured"));
-    assert_eq!(uncapped["status"]["system_ceiling"], json!(u64::MAX));
+    assert_eq!(uncapped["status"]["mode"], "Performance");
+    assert_eq!(uncapped["status"]["mode_clamped"], true);
+    let measured = uncapped["status"]["measured"]["system_total"].as_u64().unwrap();
+    assert_eq!(uncapped["status"]["system_ceiling"], measured - 8192);
     let automatic = cli_ok(
         &data,
         &["--memory-budget", r#"{"action":"ceiling","ceiling_bytes":0}"#],
@@ -928,6 +1012,87 @@ fn memory_budget_cli_settings_actions_and_refusals() {
     assert!(failed.contains("names no byte count"), "{failed}");
     let failed = cli_fails(&data, &["--memory-budget", r#"{"action":"ceiling"}"#], &[]);
     assert!(failed.contains("names no byte count"), "{failed}");
+}
+
+#[test]
+fn served_cancellation_releases_reservations_and_job_identity() {
+    let scratch = Scratch::new("dispatch-cancellation");
+    let data = scratch.data();
+    seed_settings(&data, None);
+    let server = Server::start(&data);
+    server.handshake();
+    let headroom = || server.call("memory_budget", json!({"action":"status"}))["headroom_system"]
+        .as_u64().unwrap();
+    let before = headroom();
+    std::thread::scope(|scope| {
+        let active = scope.spawn(|| server.fails("accel_kernels", json!({
+            "action":"dispatch", "job_id":37, "width":2048, "height":2048,
+            "tile_width":1, "tile_height":1, "kernel":"lanczos3"
+        })));
+        let start = std::time::Instant::now();
+        while headroom() == before {
+            assert!(!active.is_finished() && start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let result = server.call("accel_kernels", json!({"action":"cancel","job_id":37}));
+        assert_eq!(result["cancellation_requested"], true);
+        assert!(active.join().unwrap().contains("cancelled"));
+    });
+    assert_eq!(headroom(), before);
+    let retry = server.call("accel_kernels", json!({
+        "action":"dispatch","job_id":37,"width":9,"height":9,
+        "tile_width":1,"tile_height":1,"kernel":"nearest","receipt_offset":256
+    }));
+    assert_eq!(retry["receipt"]["dispatches"][0]["id"], 256);
+    assert_eq!(retry["receipt"]["next_offset"], Value::Null);
+}
+
+#[test]
+fn served_resizes_and_tile_admission_share_committed_residency() {
+    let scratch = Scratch::new("resident-resize");
+    let data = scratch.data();
+    seed_settings(&data, None);
+    let server = Server::start(&data);
+    server.handshake();
+    let dispatch = json!({"action":"dispatch","width":9,"height":9,"kernel":"nearest"});
+    let footprint = server.call("accel_kernels", dispatch.clone())["receipt"]["working_set_bytes"]
+        .as_u64()
+        .unwrap();
+    server.call(
+        "memory_budget",
+        json!({"action":"configure","mode":"standard","ceiling_bytes":1000}),
+    );
+    let load = |name: &str, bytes: u64| json!({"action":"load","name":name,"system_bytes":bytes});
+    assert_eq!(
+        server.call("memory_budget", load("sample", 500))["resident_system"],
+        500
+    );
+    for name in ["sample", "other"] {
+        let err: Value =
+            serde_json::from_str(&server.fails("memory_budget", load(name, 2000))).unwrap();
+        assert_eq!(err["evicted"], json!([]));
+        let now = server.call("memory_budget", json!({"action":"status"}));
+        assert_eq!(now["modules"][0]["name"], "sample");
+        assert_eq!(now["resident_system"], 500);
+        assert!(server
+            .fails("accel_kernels", dispatch.clone())
+            .contains("ceiling"));
+    }
+    let ceiling = |bytes: u64| json!({"action":"ceiling","ceiling_bytes":bytes});
+    server.call("memory_budget", ceiling(footprint + 500));
+    assert_eq!(
+        server.call("accel_kernels", dispatch.clone())["receipt"]["deterministic"],
+        true
+    );
+    server.call("memory_budget", load("sample", 501));
+    assert!(server
+        .fails("accel_kernels", dispatch.clone())
+        .contains("ceiling"));
+    server.call("memory_budget", load("sample", 500));
+    assert_eq!(
+        server.call("accel_kernels", dispatch)["receipt"]["output"]["bytes"],
+        324
+    );
 }
 
 #[test]
@@ -1028,8 +1193,19 @@ fn served_rpc_exposes_delivery_and_budget_tools_with_their_state() {
     assert_eq!(reserved["status"]["reserve_bytes"], json!(8192));
     let uncapped = server.call("memory_budget", json!({ "action": "ceiling", "ceiling_bytes": null }));
     assert_eq!(uncapped["status"]["ceiling"], json!("Uncapped"));
-    assert_eq!(uncapped["status"]["system_ceiling"], json!(u64::MAX));
-    let automatic = server.call("memory_budget", json!({ "action": "ceiling", "ceiling_bytes": 0 }));
+    assert_eq!(uncapped["status"]["mode"], "Standard");
+    assert_eq!(uncapped["status"]["mode_clamped"], true);
+    assert_eq!(
+        uncapped["status"]["system_ceiling"],
+        uncapped["status"]["measured"]["system_total"]
+            .as_u64()
+            .unwrap()
+            / 2
+    );
+    let automatic = server.call(
+        "memory_budget",
+        json!({ "action": "ceiling", "ceiling_bytes": 0 }),
+    );
     assert_eq!(automatic["status"]["ceiling"], json!("Automatic"));
     let policy = server.call("memory_budget", json!({ "action": "policy", "mode": "performance" }));
     assert_eq!(policy["mode"], json!("Performance"));
@@ -1973,6 +2149,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         "width": mid_side,
         "height": mid_side,
         "channels": 3,
+        "preferred": "cpu",
     })
     .to_string();
     let ws_std_mid_err = cli_fails(&data, &["--workload-scheduler", &mid_payload], &[]);
@@ -2008,7 +2185,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         &data,
         &[
             "--workload-scheduler",
-            r#"{"action":"schedule","width":200000,"height":200000}"#,
+            r#"{"action":"schedule","width":200000,"height":200000,"preferred":"cpu"}"#,
         ],
         &[],
     );
@@ -2024,7 +2201,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
         &[
             "--yolo",
             "--workload-scheduler",
-            r#"{"action":"schedule","width":200000,"height":200000}"#,
+            r#"{"action":"schedule","width":200000,"height":200000,"preferred":"cpu"}"#,
         ],
         &[],
     );
@@ -2213,7 +2390,7 @@ fn workload_scheduler_accel_kernels_three_modes_and_all_consumers_yolo_walk() {
     server.handshake();
     let rpc_ws = server.call(
         "workload_scheduler",
-        json!({ "action": "schedule", "width": 200000, "height": 200000 }),
+        json!({ "action": "schedule", "width": 200000, "height": 200000, "preferred": "cpu" }),
     );
     assert_eq!(rpc_ws["budget"]["mode"], json!("yolo"));
     assert_eq!(rpc_ws["selected"], json!("CPU"));
@@ -2320,6 +2497,8 @@ fn saved_operation_defaults_three_surfaces_mcp_schemas_and_action_null_refusal()
             "height": {"type": "integer"},
             "kernel": {"type": "string"},
             "tile_width": {"type": "integer"},
+            "receipt_offset": {"type": "integer"},
+            "job_id": {"type": "integer"},
             "tile_height": {"type": "integer"}
         })
     );

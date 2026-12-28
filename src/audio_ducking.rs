@@ -8,14 +8,17 @@
 //! hears and what the recorder keeps come from one signal chain.
 //!
 //! The routing matrix sends every source to one of the six recording output
-//! tracks and to the monitoring bus. The module is self-contained pure Rust:
-//! it reaches no `crate::` path, spawns no subprocess, and never drops a
-//! sample. A source shorter than the program is zero-padded on its own track
+//! tracks and to the monitoring bus. Mixed sample rates and channel layouts
+//! are conformed via windowed-sinc resampling and channel-matrix remixing,
+//! independent ducked sources and output tracks execute in parallel across
+//! bounded CPU workers with deterministic ordering, and no sample is ever
+//! dropped. A source shorter than the program is zero-padded on its own track
 //! rather than truncated, a muted source still occupies its frames, and an
 //! invalid request is refused with a message naming the field instead of
 //! being silently repaired.
 
 use serde_json::{json, Value};
+use std::thread;
 
 /// The number of recording output tracks a source can be routed to.
 pub const MAX_OUTPUT_TRACKS: usize = 6;
@@ -244,6 +247,21 @@ pub struct SourceRoute {
 pub struct SourceInput<'a> {
     /// Interleaved f32 samples, full scale 1.0.
     pub samples: &'a [f32],
+    /// The sidechain role.
+    pub role: Role,
+    /// A readable label (the source path) the report echoes.
+    pub label: String,
+}
+
+/// One source with its own native sample rate and channel count, ready to be
+/// conformed by resampling and remixing before routing and ducking.
+pub struct MixedSourceInput<'a> {
+    /// Interleaved f32 samples, full scale 1.0.
+    pub samples: &'a [f32],
+    /// The source's native sample rate in Hz.
+    pub sample_rate: u32,
+    /// The source's native channel count.
+    pub channels: usize,
     /// The sidechain role.
     pub role: Role,
     /// A readable label (the source path) the report echoes.
@@ -498,13 +516,395 @@ fn validate_routes(inputs: usize, routes: &[SourceRoute]) -> Result<(), String> 
     Ok(())
 }
 
+/// Bounded worker count for parallelizing independent audio tasks without
+/// oversubscribing host CPU cores.
+fn worker_count(items: usize) -> usize {
+    let cores = thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(1);
+    cores.max(1).min(items.max(1))
+}
+
+/// Resample interleaved f32 audio from `src_rate` to `dst_rate` using the
+/// crate's windowed-sinc resampler.
+pub fn resample_interleaved(
+    samples: &[f32],
+    channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Result<Vec<f32>, String> {
+    if channels == 0 {
+        return Err("Invalid audio_ducking channels: expected at least 1".into());
+    }
+    if src_rate == 0 || dst_rate == 0 {
+        return Err("Invalid audio_ducking sample_rate: expected at least 1".into());
+    }
+    if samples.len() % channels != 0 {
+        return Err(format!(
+            "Invalid audio_ducking source: {} samples are not a whole number of {channels}-channel frames",
+            samples.len()
+        ));
+    }
+    if samples.is_empty() || src_rate == dst_rate {
+        return Ok(samples.to_vec());
+    }
+    Ok(crate::audio_codecs::resample_f32(
+        samples, channels, src_rate, dst_rate,
+    ))
+}
+
+/// Remix interleaved f32 audio from `src_channels` to `dst_channels`.
+///
+/// Mono-to-stereo preserves exact per-channel RMS (dual mono) so a mono voice
+/// key triggers the sidechain at the same dBFS threshold on a stereo bed.
+/// Stereo-to-mono averages L and R so dual-mono levels remain unchanged.
+/// Multi-channel layouts up to 8 channels use the ITU/broadcast fold matrix;
+/// wider layouts fold or zero-extend cleanly without dropping channels.
+pub fn remix_interleaved(
+    samples: &[f32],
+    src_channels: usize,
+    dst_channels: usize,
+) -> Result<Vec<f32>, String> {
+    if src_channels == 0 || dst_channels == 0 {
+        return Err("Invalid audio_ducking channels: expected at least 1".into());
+    }
+    if samples.len() % src_channels != 0 {
+        return Err(format!(
+            "Invalid audio_ducking source: {} samples are not a whole number of {src_channels}-channel frames",
+            samples.len()
+        ));
+    }
+    if samples.is_empty() || src_channels == dst_channels {
+        return Ok(samples.to_vec());
+    }
+    let frames = samples.len() / src_channels;
+    if src_channels == 1 && dst_channels == 2 {
+        let mut out = Vec::with_capacity(frames * 2);
+        for &s in samples {
+            out.push(s);
+            out.push(s);
+        }
+        return Ok(out);
+    }
+    if src_channels == 2 && dst_channels == 1 {
+        let mut out = Vec::with_capacity(frames);
+        for frame in samples.chunks_exact(2) {
+            out.push((frame[0] + frame[1]) * 0.5);
+        }
+        return Ok(out);
+    }
+    if src_channels <= 8 && dst_channels <= 8 {
+        const HALF_POWER: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RoleCh {
+            Left,
+            Right,
+            Center,
+            Lfe,
+            LeftSurround,
+            RightSurround,
+            BackCenter,
+            LeftBack,
+            RightBack,
+        }
+        let roles_of = |count: usize| -> Vec<RoleCh> {
+            (0..count)
+                .map(|idx| match (count, idx) {
+                    (1, _) => RoleCh::Center,
+                    (_, 0) => RoleCh::Left,
+                    (_, 1) => RoleCh::Right,
+                    (3, 2) | (5, 2) | (6, 2) | (7, 2) | (8, 2) => RoleCh::Center,
+                    (4, 2) | (5, 3) | (6, 4) | (7, 5) | (8, 4) => RoleCh::LeftSurround,
+                    (4, 3) | (5, 4) | (6, 5) | (7, 6) | (8, 5) => RoleCh::RightSurround,
+                    (6, 3) | (7, 3) | (8, 3) => RoleCh::Lfe,
+                    (7, 4) => RoleCh::BackCenter,
+                    (8, 6) => RoleCh::LeftBack,
+                    (8, 7) => RoleCh::RightBack,
+                    _ => RoleCh::Center,
+                })
+                .collect()
+        };
+        let src_roles = roles_of(src_channels);
+        let dst_roles = roles_of(dst_channels);
+        let has_center = dst_roles.contains(&RoleCh::Center);
+        let has_surrounds = dst_roles.contains(&RoleCh::LeftSurround)
+            && dst_roles.contains(&RoleCh::RightSurround);
+        let has_backs =
+            dst_roles.contains(&RoleCh::LeftBack) && dst_roles.contains(&RoleCh::RightBack);
+        let has_back_center = dst_roles.contains(&RoleCh::BackCenter);
+
+        let mut matrix: Vec<Vec<(usize, f64)>> = vec![Vec::new(); dst_channels];
+        if dst_channels == 1 {
+            matrix[0] = src_roles
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &role)| {
+                    let weight = match role {
+                        RoleCh::Left | RoleCh::Right => 0.5,
+                        RoleCh::Center => 0.353_553_390_593_273_73,
+                        RoleCh::LeftSurround
+                        | RoleCh::RightSurround
+                        | RoleCh::BackCenter
+                        | RoleCh::LeftBack
+                        | RoleCh::RightBack => 0.25,
+                        RoleCh::Lfe => 0.0,
+                    };
+                    (weight != 0.0).then_some((idx, weight))
+                })
+                .collect();
+        } else {
+            for (src_idx, &src_role) in src_roles.iter().enumerate() {
+                for (dst_idx, &dst_role) in dst_roles.iter().enumerate() {
+                    let weight = match (dst_role, src_role) {
+                        (RoleCh::Left, RoleCh::Left) | (RoleCh::Right, RoleCh::Right) => 1.0,
+                        (RoleCh::Left, RoleCh::Center) | (RoleCh::Right, RoleCh::Center)
+                            if !has_center =>
+                        {
+                            HALF_POWER
+                        }
+                        (RoleCh::Left, RoleCh::LeftSurround)
+                        | (RoleCh::Right, RoleCh::RightSurround)
+                            if !has_surrounds =>
+                        {
+                            HALF_POWER
+                        }
+                        (RoleCh::Left, RoleCh::LeftBack) | (RoleCh::Right, RoleCh::RightBack)
+                            if !has_backs && !has_surrounds =>
+                        {
+                            HALF_POWER
+                        }
+                        (RoleCh::Left, RoleCh::BackCenter) | (RoleCh::Right, RoleCh::BackCenter)
+                            if !has_back_center && !has_backs && !has_surrounds =>
+                        {
+                            0.5
+                        }
+                        (RoleCh::Center, RoleCh::Center)
+                        | (RoleCh::Lfe, RoleCh::Lfe)
+                        | (RoleCh::LeftSurround, RoleCh::LeftSurround)
+                        | (RoleCh::RightSurround, RoleCh::RightSurround)
+                        | (RoleCh::BackCenter, RoleCh::BackCenter)
+                        | (RoleCh::LeftBack, RoleCh::LeftBack)
+                        | (RoleCh::RightBack, RoleCh::RightBack) => 1.0,
+                        (RoleCh::LeftSurround, RoleCh::LeftBack)
+                        | (RoleCh::RightSurround, RoleCh::RightBack)
+                            if !has_backs =>
+                        {
+                            HALF_POWER
+                        }
+                        (RoleCh::LeftSurround, RoleCh::BackCenter)
+                        | (RoleCh::RightSurround, RoleCh::BackCenter)
+                            if !has_back_center && !has_backs =>
+                        {
+                            HALF_POWER
+                        }
+                        (RoleCh::LeftBack, RoleCh::BackCenter)
+                        | (RoleCh::RightBack, RoleCh::BackCenter)
+                            if !has_back_center =>
+                        {
+                            HALF_POWER
+                        }
+                        _ => 0.0,
+                    };
+                    if weight != 0.0 {
+                        matrix[dst_idx].push((src_idx, weight));
+                    }
+                }
+            }
+        }
+        let mut out = vec![0.0_f32; frames * dst_channels];
+        for frame in 0..frames {
+            let src_base = frame * src_channels;
+            let dst_base = frame * dst_channels;
+            for (dst_ch, taps) in matrix.iter().enumerate() {
+                let mut sum = 0.0_f64;
+                for &(src_ch, weight) in taps {
+                    sum += weight * f64::from(samples[src_base + src_ch]);
+                }
+                out[dst_base + dst_ch] = sum as f32;
+            }
+        }
+        return Ok(out);
+    }
+    let mut out = vec![0.0_f32; frames * dst_channels];
+    if src_channels == 1 {
+        for frame in 0..frames {
+            let s = samples[frame];
+            out[frame * dst_channels] = s;
+            if dst_channels >= 2 {
+                out[frame * dst_channels + 1] = s;
+            }
+        }
+    } else if dst_channels < src_channels {
+        let mut counts = vec![0.0_f64; dst_channels];
+        for c in 0..src_channels {
+            counts[c % dst_channels] += 1.0;
+        }
+        for frame in 0..frames {
+            let src_base = frame * src_channels;
+            let dst_base = frame * dst_channels;
+            for c in 0..src_channels {
+                let target = c % dst_channels;
+                out[dst_base + target] +=
+                    (f64::from(samples[src_base + c]) / counts[target]) as f32;
+            }
+        }
+    } else {
+        for frame in 0..frames {
+            let src_base = frame * src_channels;
+            let dst_base = frame * dst_channels;
+            out[dst_base..dst_base + src_channels]
+                .copy_from_slice(&samples[src_base..src_base + src_channels]);
+        }
+    }
+    Ok(out)
+}
+
+/// Conform one interleaved source to `(dst_rate, dst_channels)` by resampling
+/// and remixing in whichever order minimizes work while preserving linearity.
+pub fn conform_source(
+    samples: &[f32],
+    src_rate: u32,
+    src_channels: usize,
+    dst_rate: u32,
+    dst_channels: usize,
+) -> Result<Vec<f32>, String> {
+    if src_channels == 0 || dst_channels == 0 {
+        return Err("Invalid audio_ducking channels: expected at least 1".into());
+    }
+    if src_rate == 0 || dst_rate == 0 {
+        return Err("Invalid audio_ducking sample_rate: expected at least 1".into());
+    }
+    if samples.len() % src_channels != 0 {
+        return Err(format!(
+            "Invalid audio_ducking source: {} samples are not a whole number of {src_channels}-channel frames",
+            samples.len()
+        ));
+    }
+    if src_rate == dst_rate && src_channels == dst_channels {
+        return Ok(samples.to_vec());
+    }
+    if dst_channels < src_channels {
+        let remixed = remix_interleaved(samples, src_channels, dst_channels)?;
+        resample_interleaved(&remixed, dst_channels, src_rate, dst_rate)
+    } else {
+        let resampled = resample_interleaved(samples, src_channels, src_rate, dst_rate)?;
+        remix_interleaved(&resampled, src_channels, dst_channels)
+    }
+}
+
+/// Conform mixed-rate / mixed-channel sources in parallel to the highest
+/// sample rate and channel count present, then route and duck them.
+pub fn route_and_duck_mixed(
+    inputs: &[MixedSourceInput],
+    routes: &[SourceRoute],
+    settings: &DuckSettings,
+    duck: bool,
+) -> Result<RoutingOutput, String> {
+    if inputs.is_empty() {
+        return Err("audio_ducking needs at least one source".into());
+    }
+    for input in inputs {
+        if input.sample_rate == 0 {
+            return Err(format!(
+                "Invalid audio_ducking source {}: sample_rate must be at least 1",
+                input.label
+            ));
+        }
+        if input.channels == 0 {
+            return Err(format!(
+                "Invalid audio_ducking source {}: channels must be at least 1",
+                input.label
+            ));
+        }
+        if input.samples.len() % input.channels != 0 {
+            return Err(format!(
+                "Invalid audio_ducking source {}: {} samples are not a whole number of {}-channel frames",
+                input.label,
+                input.samples.len(),
+                input.channels
+            ));
+        }
+    }
+    let target_rate = inputs
+        .iter()
+        .map(|input| input.sample_rate)
+        .max()
+        .unwrap_or(48_000);
+    let target_channels = inputs.iter().map(|input| input.channels).max().unwrap_or(1);
+
+    let workers = worker_count(inputs.len());
+    let conformed: Vec<Vec<f32>> = if workers <= 1 || inputs.len() <= 1 {
+        inputs
+            .iter()
+            .map(|input| {
+                conform_source(
+                    input.samples,
+                    input.sample_rate,
+                    input.channels,
+                    target_rate,
+                    target_channels,
+                )
+            })
+            .collect::<Result<Vec<_>, String>>()?
+    } else {
+        let chunk_size = inputs.len().div_ceil(workers).max(1);
+        let mut results: Vec<Vec<f32>> = Vec::with_capacity(inputs.len());
+        thread::scope(|scope| -> Result<(), String> {
+            let mut handles = Vec::new();
+            for chunk in inputs.chunks(chunk_size) {
+                handles.push(scope.spawn(move || -> Result<Vec<Vec<f32>>, String> {
+                    chunk
+                        .iter()
+                        .map(|input| {
+                            conform_source(
+                                input.samples,
+                                input.sample_rate,
+                                input.channels,
+                                target_rate,
+                                target_channels,
+                            )
+                        })
+                        .collect()
+                }));
+            }
+            for handle in handles {
+                let batch = handle
+                    .join()
+                    .map_err(|_| "audio_ducking conform worker panicked".to_string())??;
+                results.extend(batch);
+            }
+            Ok(())
+        })?;
+        results
+    };
+
+    let shared_inputs: Vec<SourceInput> = inputs
+        .iter()
+        .zip(conformed.iter())
+        .map(|(input, samples)| SourceInput {
+            samples,
+            role: input.role,
+            label: input.label.clone(),
+        })
+        .collect();
+    route_and_duck(
+        &shared_inputs,
+        routes,
+        settings,
+        target_rate,
+        target_channels,
+        duck,
+    )
+}
+
 /// Route every source to its output track and monitor bus, ducking the
 /// `ducked` sources by the summed `key` sources when `duck` is set.
 ///
-/// Every source shares one sample rate and channel count. A source shorter
-/// than the longest is zero-padded on its own track: no sample is dropped,
-/// truncated, or silently resampled. The returned audit names every source,
-/// its track, its frames and the reduction the duck applied.
+/// Every source shares one sample rate and channel count (call
+/// [`route_and_duck_mixed`] or [`conform_source`] first for mixed formats).
+/// A source shorter than the longest is zero-padded on its own track.
+/// Independent ducked sources and output tracks execute in parallel across
+/// bounded CPU workers while preserving deterministic ordering.
 pub fn route_and_duck(
     inputs: &[SourceInput],
     routes: &[SourceRoute],
@@ -512,6 +912,19 @@ pub fn route_and_duck(
     sample_rate: u32,
     channels: usize,
     duck: bool,
+) -> Result<RoutingOutput, String> {
+    let max_workers = worker_count(inputs.len().max(MAX_OUTPUT_TRACKS + 1));
+    route_and_duck_with_workers(inputs, routes, settings, sample_rate, channels, duck, max_workers)
+}
+
+fn route_and_duck_with_workers(
+    inputs: &[SourceInput],
+    routes: &[SourceRoute],
+    settings: &DuckSettings,
+    sample_rate: u32,
+    channels: usize,
+    duck: bool,
+    max_workers: usize,
 ) -> Result<RoutingOutput, String> {
     if inputs.is_empty() {
         return Err("audio_ducking needs at least one source".into());
@@ -545,9 +958,9 @@ pub fn route_and_duck(
 
     let total = frames * channels;
     let mut engine = DuckEngine::new(settings, sample_rate);
-    // Ducked copies are made once so the detector can advance on the key
-    // before any target is scaled.
-    let mut ducked: Vec<Option<Vec<f32>>> = Vec::with_capacity(inputs.len());
+    // Ducked copies are scaled in parallel once the detector's sequential
+    // recurrence has produced the immutable gain trace.
+    let mut ducked: Vec<Option<Vec<f32>>> = vec![None; inputs.len()];
     if duck {
         let mut key = vec![0.0_f32; total];
         for input in inputs {
@@ -562,73 +975,192 @@ pub fn route_and_duck(
             }
         }
         engine.advance(&key, channels);
-        for input in inputs {
-            ducked.push(if input.role == Role::Ducked {
-                let mut copy = input.samples.to_vec();
+        let ducked_indices: Vec<usize> = inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, input)| (input.role == Role::Ducked).then_some(idx))
+            .collect();
+        let workers = max_workers.max(1).min(ducked_indices.len().max(1));
+        if workers <= 1 || ducked_indices.len() <= 1 {
+            for idx in ducked_indices {
+                let mut copy = inputs[idx].samples.to_vec();
                 engine.apply(&mut copy, channels);
-                Some(copy)
-            } else {
-                None
+                ducked[idx] = Some(copy);
+            }
+        } else {
+            let engine_ref = &engine;
+            let chunk_size = ducked_indices.len().div_ceil(workers).max(1);
+            thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for chunk in ducked_indices.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        let mut batch = Vec::with_capacity(chunk.len());
+                        for &idx in chunk {
+                            let mut copy = inputs[idx].samples.to_vec();
+                            engine_ref.apply(&mut copy, channels);
+                            batch.push((idx, copy));
+                        }
+                        batch
+                    }));
+                }
+                for handle in handles {
+                    let batch = handle
+                        .join()
+                        .expect("audio_ducking duck-apply worker finished");
+                    for (idx, copy) in batch {
+                        ducked[idx] = Some(copy);
+                    }
+                }
             });
         }
     }
 
-    // Group the sources by output track so the returned plan is ordered by
-    // track number and every track buffer is built exactly once.
+    // Index routes by source so track and monitor workers look up O(1) without
+    // scanning, and group sources by output track in deterministic order.
+    let mut route_by_source: Vec<Option<&SourceRoute>> = vec![None; inputs.len()];
     let mut plan: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
     for route in routes {
+        route_by_source[route.source] = Some(route);
         plan.entry(route.track).or_default().push(route.source);
     }
     for sources in plan.values_mut() {
         sources.sort_unstable();
     }
-
-    let mut tracks: Vec<TrackPlan> = Vec::new();
-    let mut track_samples: Vec<Vec<f32>> = Vec::new();
-    let mut monitor = vec![0.0_f32; total];
-    for (track, sources) in &plan {
-        let mut buffer = vec![0.0_f32; total];
+    let ordered_plan: Vec<(usize, Vec<usize>)> = plan.into_iter().collect();
+    // Validate every referenced source has a route before spawning workers.
+    for (_, sources) in &ordered_plan {
         for &index in sources {
-            let route = routes
-                .iter()
-                .find(|route| route.source == index)
-                .ok_or_else(|| {
-                    format!("Invalid audio_ducking route: source {index} is not routed")
-                })?;
-            let gain = if route.mute {
-                0.0
-            } else {
-                10.0_f64.powf(route.gain_db / 20.0) as f32
-            };
-            let samples: &[f32] = match ducked.get(index) {
-                Some(Some(copy)) => copy,
-                _ => &inputs[index].samples,
-            };
-            let source_frames = frames_per_source[index];
-            for i in 0..source_frames * channels {
-                buffer[i] += samples[i] * gain;
-            }
-            if route.monitor && !route.mute {
-                for i in 0..source_frames * channels {
-                    monitor[i] += samples[i] * gain;
-                }
+            if route_by_source[index].is_none() {
+                return Err(format!(
+                    "Invalid audio_ducking route: source {index} is not routed"
+                ));
             }
         }
-        tracks.push(TrackPlan {
-            track: *track,
-            sources: sources.clone(),
-        });
-        track_samples.push(buffer);
     }
+    for index in 0..inputs.len() {
+        if route_by_source[index].is_none() {
+            return Err(format!(
+                "Invalid audio_ducking route: source {index} is not routed"
+            ));
+        }
+    }
+
+    let source_samples = |index: usize| -> &[f32] {
+        match ducked.get(index) {
+            Some(Some(copy)) => copy,
+            _ => inputs[index].samples,
+        }
+    };
+
+    // Build all independent output tracks and the monitor bus in parallel
+    // while keeping deterministic source summation order per buffer.
+    let total_tasks = ordered_plan.len() + 1;
+    let workers = max_workers.max(1).min(total_tasks.max(1));
+    let (track_samples, monitor): (Vec<Vec<f32>>, Vec<f32>) = if workers <= 1 || total_tasks <= 1 {
+        let mut track_bufs = Vec::with_capacity(ordered_plan.len());
+        let mut monitor = vec![0.0_f32; total];
+        for (_, sources) in &ordered_plan {
+            let mut buffer = vec![0.0_f32; total];
+            for &index in sources {
+                let route = route_by_source[index].unwrap();
+                let gain = if route.mute {
+                    0.0
+                } else {
+                    10.0_f64.powf(route.gain_db / 20.0) as f32
+                };
+                let samples = source_samples(index);
+                let sample_count = frames_per_source[index] * channels;
+                for i in 0..sample_count {
+                    buffer[i] += samples[i] * gain;
+                }
+                if route.monitor && !route.mute {
+                    for i in 0..sample_count {
+                        monitor[i] += samples[i] * gain;
+                    }
+                }
+            }
+            track_bufs.push(buffer);
+        }
+        (track_bufs, monitor)
+    } else {
+        let ordered_ref = &ordered_plan;
+        let route_ref = &route_by_source;
+        let frames_ref = &frames_per_source;
+        let ducked_ref = &ducked;
+        let track_workers = (workers - 1).max(1).min(ordered_plan.len().max(1));
+        let chunk_size = ordered_plan.len().div_ceil(track_workers).max(1);
+        thread::scope(|scope| {
+            let monitor_handle = scope.spawn(move || {
+                let mut monitor = vec![0.0_f32; total];
+                for (_, sources) in ordered_ref {
+                    for &index in sources {
+                        let route = route_ref[index].unwrap();
+                        if !route.monitor || route.mute {
+                            continue;
+                        }
+                        let gain = 10.0_f64.powf(route.gain_db / 20.0) as f32;
+                        let samples: &[f32] = match ducked_ref.get(index) {
+                            Some(Some(copy)) => copy,
+                            _ => inputs[index].samples,
+                        };
+                        let sample_count = frames_ref[index] * channels;
+                        for i in 0..sample_count {
+                            monitor[i] += samples[i] * gain;
+                        }
+                    }
+                }
+                monitor
+            });
+            let mut handles = Vec::new();
+            for chunk in ordered_ref.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::with_capacity(chunk.len());
+                    for (_, sources) in chunk {
+                        let mut buffer = vec![0.0_f32; total];
+                        for &index in sources {
+                            let route = route_ref[index].unwrap();
+                            let gain = if route.mute {
+                                0.0
+                            } else {
+                                10.0_f64.powf(route.gain_db / 20.0) as f32
+                            };
+                            let samples: &[f32] = match ducked_ref.get(index) {
+                                Some(Some(copy)) => copy,
+                                _ => inputs[index].samples,
+                            };
+                            let sample_count = frames_ref[index] * channels;
+                            for i in 0..sample_count {
+                                buffer[i] += samples[i] * gain;
+                            }
+                        }
+                        out.push(buffer);
+                    }
+                    out
+                }));
+            }
+            let mut track_bufs = Vec::with_capacity(ordered_plan.len());
+            for handle in handles {
+                track_bufs.extend(
+                    handle
+                        .join()
+                        .expect("audio_ducking track worker finished"),
+                );
+            }
+            let monitor = monitor_handle
+                .join()
+                .expect("audio_ducking monitor worker finished");
+            (track_bufs, monitor)
+        })
+    };
+
+    let tracks: Vec<TrackPlan> = ordered_plan
+        .into_iter()
+        .map(|(track, sources)| TrackPlan { track, sources })
+        .collect();
 
     let mut stats = Vec::with_capacity(inputs.len());
     for (index, input) in inputs.iter().enumerate() {
-        let route = routes
-            .iter()
-            .find(|route| route.source == index)
-            .ok_or_else(|| {
-                format!("Invalid audio_ducking route: source {index} is not routed")
-            })?;
+        let route = route_by_source[index].unwrap();
         stats.push(SourceStats {
             index,
             label: input.label.clone(),
@@ -1190,5 +1722,120 @@ mod tests {
         saved.clear();
         saved.insert("enabled".into(), json!(true));
         assert!(validate_defaults(&saved).unwrap_err().contains("enabled"));
+    }
+
+    #[test]
+    fn mixed_sample_rates_and_channels_resample_and_remix_into_shared_program() {
+        // 22.05 kHz mono voice key + 48 kHz stereo music bed, 0.5 seconds each.
+        let voice_mono_22k = tone(11_025, 1, 0.5, 440.0, 22_050);
+        let music_stereo_48k = tone(24_000, 2, 0.4, 220.0, 48_000);
+        let inputs = vec![
+            MixedSourceInput {
+                samples: &music_stereo_48k,
+                sample_rate: 48_000,
+                channels: 2,
+                role: Role::Ducked,
+                label: "music_48k_stereo.wav".into(),
+            },
+            MixedSourceInput {
+                samples: &voice_mono_22k,
+                sample_rate: 22_050,
+                channels: 1,
+                role: Role::Key,
+                label: "voice_22k_mono.wav".into(),
+            },
+        ];
+        let mut r0 = route(0, 1);
+        r0.monitor = true;
+        let mut r1 = route(1, 2);
+        r1.monitor = true;
+        let out = route_and_duck_mixed(&inputs, &[r0, r1], &settings(), true).unwrap();
+        assert_eq!(out.sample_rate, 48_000);
+        assert_eq!(out.channels, 2);
+        assert_eq!(out.frames, 24_000);
+        assert_eq!(out.track_samples[0].len(), 24_000 * 2);
+        assert_eq!(out.track_samples[1].len(), 24_000 * 2);
+        assert!(
+            out.stats[0].ducked_frames > 20_000,
+            "resampled mono voice key must duck stereo music bed, got {}",
+            out.stats[0].ducked_frames
+        );
+        assert!(
+            out.stats[0].max_reduction_db > 6.0,
+            "expected >6 dB ducking reduction, got {}",
+            out.stats[0].max_reduction_db
+        );
+        // Mono voice upmixed to stereo must stay balanced across L and R.
+        for frame in (100..23_900).step_by(97) {
+            let l = out.track_samples[1][frame * 2];
+            let r = out.track_samples[1][frame * 2 + 1];
+            assert!(
+                (l - r).abs() < 1e-6,
+                "dual-mono upmix must match L and R at frame {frame}: {l} vs {r}"
+            );
+        }
+    }
+
+    #[test]
+    fn remix_interleaved_covers_stereo_to_mono_and_surround_layouts() {
+        // Stereo dual-mono -> mono preserves exact amplitude.
+        let stereo = tone(1_000, 2, 0.5, 440.0, 48_000);
+        let mono = remix_interleaved(&stereo, 2, 1).unwrap();
+        assert_eq!(mono.len(), 1_000);
+        for i in 0..1_000 {
+            assert!((mono[i] - stereo[i * 2]).abs() < 1e-6);
+        }
+        // Stereo -> 5.1 maps L/R to channels 0/1 cleanly.
+        let surround = remix_interleaved(&stereo, 2, 6).unwrap();
+        assert_eq!(surround.len(), 6_000);
+        for i in 0..1_000 {
+            assert!((surround[i * 6] - stereo[i * 2]).abs() < 1e-6);
+            assert!((surround[i * 6 + 1] - stereo[i * 2 + 1]).abs() < 1e-6);
+            assert_eq!(surround[i * 6 + 3], 0.0);
+        }
+        // 5.1 -> stereo folds without NaN or zeroing L/R.
+        let folded = remix_interleaved(&surround, 6, 2).unwrap();
+        assert_eq!(folded.len(), 2_000);
+        for i in 0..2_000 {
+            assert!((folded[i] - stereo[i]).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn parallel_track_routing_is_bit_identical_to_single_worker() {
+        let rate = 48_000;
+        let frames = 9_600;
+        let s0 = tone(frames, 2, 0.4, 220.0, rate);
+        let s1 = tone(frames, 2, 0.5, 440.0, rate);
+        let s2 = tone(frames, 2, 0.3, 330.0, rate);
+        let s3 = tone(frames / 2, 2, 0.25, 550.0, rate);
+        let s4 = tone(frames, 2, 0.35, 660.0, rate);
+        let s5 = tone(frames, 2, 0.2, 880.0, rate);
+        let inputs = vec![
+            SourceInput { samples: &s0, role: Role::Ducked, label: "s0".into() },
+            SourceInput { samples: &s1, role: Role::Key, label: "s1".into() },
+            SourceInput { samples: &s2, role: Role::Ducked, label: "s2".into() },
+            SourceInput { samples: &s3, role: Role::Ducked, label: "s3".into() },
+            SourceInput { samples: &s4, role: Role::Ducked, label: "s4".into() },
+            SourceInput { samples: &s5, role: Role::Ducked, label: "s5".into() },
+        ];
+        let routes = vec![
+            SourceRoute { source: 0, track: 1, monitor: true, gain_db: 0.0, mute: false },
+            SourceRoute { source: 1, track: 2, monitor: true, gain_db: -3.0, mute: false },
+            SourceRoute { source: 2, track: 3, monitor: false, gain_db: 1.5, mute: false },
+            SourceRoute { source: 3, track: 4, monitor: true, gain_db: 0.0, mute: false },
+            SourceRoute { source: 4, track: 5, monitor: false, gain_db: -6.0, mute: false },
+            SourceRoute { source: 5, track: 6, monitor: true, gain_db: 0.0, mute: true },
+        ];
+        let seq = route_and_duck_with_workers(&inputs, &routes, &settings(), rate, 2, true, 1).unwrap();
+        let par = route_and_duck_with_workers(&inputs, &routes, &settings(), rate, 2, true, 4).unwrap();
+        assert_eq!(seq.tracks.len(), par.tracks.len());
+        assert_eq!(seq.track_samples, par.track_samples);
+        assert_eq!(seq.monitor, par.monitor);
+        assert_eq!(seq.program(), par.program());
+        for (a, b) in seq.stats.iter().zip(par.stats.iter()) {
+            assert_eq!(a.ducked_frames, b.ducked_frames);
+            assert_eq!(a.max_reduction_db, b.max_reduction_db);
+        }
     }
 }
