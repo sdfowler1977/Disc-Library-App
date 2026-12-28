@@ -539,9 +539,12 @@ fn delivered_measure_memory_bytes(path: &Path) -> R<u64> {
     Ok(probe.read_peak_bytes.max(measure_peak))
 }
 
-/// Exact resident byte footprint of video payloads carried on a `MediaProgram`.
-fn video_program_bytes(program: &crate::audio_io::MediaProgram) -> u64 {
-    let compressed = program.video_compressed.as_ref().map_or(0u64, |v| {
+/// Exact resident byte footprint of carried video payloads.
+fn video_streams_bytes(
+    video_compressed: Option<&crate::audio_io::CompressedVideo>,
+    video_decoded: Option<&crate::audio_io::DecodedVideo>,
+) -> u64 {
+    let compressed = video_compressed.map_or(0u64, |v| {
         let samples: u64 = v
             .samples
             .iter()
@@ -557,12 +560,20 @@ fn video_program_bytes(program: &crate::audio_io::MediaProgram) -> u64 {
                     .map_or(0u64, |pts| (pts.len() as u64).saturating_mul(8)),
             )
     });
-    let decoded = program.video_decoded.as_ref().map_or(0u64, |v| {
+    let decoded = video_decoded.map_or(0u64, |v| {
         v.frames
             .iter()
             .fold(0u64, |acc, f| acc.saturating_add(f.len() as u64))
     });
     compressed.saturating_add(decoded)
+}
+
+/// Exact resident byte footprint of video payloads carried on a `MediaProgram`.
+fn video_program_bytes(program: &crate::audio_io::MediaProgram) -> u64 {
+    video_streams_bytes(
+        program.video_compressed.as_ref(),
+        program.video_decoded.as_ref(),
+    )
 }
 
 /// Lightweight header-only memory estimate computed before reading any audio
@@ -1663,7 +1674,9 @@ fn limit_to_ceiling(
     let limited_planes = split_planes(&limited, channels);
     let post_true_peak = true_peak_amplitude(&limited_planes, channels, &kernel, topology);
     let trim = if post_true_peak > ceiling && post_true_peak > 0.0 {
-        ceiling / post_true_peak
+        // Apply a tiny f32-rounding guard (~8.7e-6 dB) so casting `trim` to f32
+        // cannot nudge the post-trim true peak back slightly above `ceiling`.
+        (ceiling / post_true_peak) * (1.0 - 1e-6)
     } else {
         1.0
     };
@@ -2454,6 +2467,125 @@ fn write_report(path: &Path, document: &Value) -> R<()> {
     Ok(())
 }
 
+/// Normalize a path key for collision comparison (stripping Windows verbatim
+/// prefixes and case-folding on Windows).
+fn normalize_key_for_platform(path: PathBuf) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        let stripped = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        stripped.replace('/', "\\").to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+/// Resolve a path anchored at its deepest existing canonical ancestor while
+/// eliminating `.` segments and relative path drift.
+fn lexical_canonical_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let mut normalized = PathBuf::new();
+    for component in abs.components() {
+        if component != std::path::Component::CurDir {
+            normalized.push(component.as_os_str());
+        }
+    }
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor: &Path = normalized.as_path();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(cursor) {
+            let mut full = canon;
+            for part in tail.into_iter().rev() {
+                full.push(part);
+            }
+            return full;
+        }
+        match (cursor.parent(), cursor.file_name()) {
+            (Some(parent), Some(name)) if parent != cursor => {
+                tail.push(name.to_os_string());
+                cursor = parent;
+            }
+            _ => return normalized,
+        }
+    }
+}
+
+/// Return every alias key identifying `path` on disk: its canonical-parent
+/// directory entry path (covering non-existent outputs and symlink entries)
+/// plus its symlink-resolved target path when it exists.
+fn path_alias_keys(path: &Path) -> Vec<String> {
+    let mut keys = Vec::with_capacity(2);
+    let entry_path = if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let base = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        lexical_canonical_path(base).join(name)
+    } else {
+        lexical_canonical_path(path)
+    };
+    let entry_key = normalize_key_for_platform(entry_path);
+    keys.push(entry_key.clone());
+
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        let resolved_key = normalize_key_for_platform(resolved);
+        if resolved_key != entry_key {
+            keys.push(resolved_key);
+        }
+    }
+    keys
+}
+
+/// Verify before writing anything that no two sources land on the same output
+/// path and that no planned output aliases ANY source path in the batch
+/// (including cross-index collisions, relative/canonical aliases, and symlinks).
+fn validate_batch_paths(sources: &[PathBuf], outputs: &[PathBuf]) -> R<()> {
+    let mut source_keys: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    for (src_index, source) in sources.iter().enumerate() {
+        for key in path_alias_keys(source) {
+            source_keys.entry(key).or_insert(src_index);
+        }
+    }
+    let mut seen_outputs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for (index, output) in outputs.iter().enumerate() {
+        let output_keys = path_alias_keys(output);
+        for key in &output_keys {
+            if let Some(&src_index) = source_keys.get(key) {
+                if src_index == index {
+                    return Err(format!(
+                        "the output of {} is the source itself",
+                        sources[index].display()
+                    ));
+                }
+                return Err(format!(
+                    "the output {} of {} collides with batch source {}",
+                    output.display(),
+                    sources[index].display(),
+                    sources[src_index].display()
+                ));
+            }
+        }
+        if output_keys.iter().any(|key| seen_outputs.contains(key)) {
+            return Err(format!(
+                "two sources land on the same output: {}",
+                output.display()
+            ));
+        }
+        seen_outputs.extend(output_keys);
+    }
+    Ok(())
+}
+
 /// Normalize every source one request names and assemble the audit report.
 pub fn operation(input: &Value) -> R<Value> {
     let request = request_of(input)?;
@@ -2465,26 +2597,9 @@ pub fn operation(input: &Value) -> R<Value> {
         refuse_traversal(&output, "output")?;
         outputs.push(output);
     }
-    // Two sources must never land on one path, and no output may be a source.
-    let mut seen = std::collections::BTreeSet::new();
-    for (index, output) in outputs.iter().enumerate() {
-        let key = std::fs::canonicalize(output).unwrap_or_else(|_| output.clone());
-        if !seen.insert(key.clone()) {
-            return Err(format!(
-                "two sources land on the same output: {}",
-                output.display()
-            ));
-        }
-        if let Some(source) = request.sources.get(index) {
-            let source_key = std::fs::canonicalize(source).unwrap_or_else(|_| source.clone());
-            if source_key == key {
-                return Err(format!(
-                    "the output of {} is the source itself",
-                    source.display()
-                ));
-            }
-        }
-    }
+    // Two sources must never land on one path, and no output may alias any
+    // source anywhere in the batch.
+    validate_batch_paths(&request.sources, &outputs)?;
 
     let source_count = request.sources.len();
     let batch_workers = plan.effective_workers.min(source_count).max(1);
@@ -2637,6 +2752,45 @@ impl Drop for StagedFileGuard {
     }
 }
 
+/// Publish `staged` to a brand-new `destination` without ever overwriting an
+/// existing file or dangling symlink.
+fn publish_new_file(staged: &Path, destination: &Path) -> R<()> {
+    if destination.exists() || std::fs::symlink_metadata(destination).is_ok() {
+        return Err(format!(
+            "Output must be a new path: {} already exists or is a dangling symlink",
+            destination.display()
+        ));
+    }
+    #[cfg(unix)]
+    {
+        match std::fs::hard_link(staged, destination) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(staged);
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(format!(
+                "Output must be a new path: {} already exists or is a dangling symlink",
+                destination.display()
+            )),
+            Err(_) => {
+                if destination.exists() || std::fs::symlink_metadata(destination).is_ok() {
+                    return Err(format!(
+                        "Output must be a new path: {} already exists or is a dangling symlink",
+                        destination.display()
+                    ));
+                }
+                std::fs::rename(staged, destination)
+                    .map_err(|e| format!("Cannot write {}: {e}", destination.display()))
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::rename(staged, destination)
+            .map_err(|e| format!("Cannot write {}: {e}", destination.display()))
+    }
+}
+
 /// Atomically replace `destination` with `staged`, preserving any existing
 /// destination intact if replacement fails.
 fn replace_file_atomically(staged: &Path, destination: &Path) -> R<()> {
@@ -2750,7 +2904,8 @@ fn decode_and_reserve_source<'a>(
     }
 }
 
-/// Read, normalize, write, and re-measure the delivered file for one source.
+/// Read, normalize, write, verify encoded true peak before publishing, and
+/// return the measured delivery report for one source.
 fn normalize_source(
     source: &Path,
     output: &Path,
@@ -2761,7 +2916,7 @@ fn normalize_source(
 ) -> R<Value> {
     // Validate destination format/extension and destination path safety before
     // reading media or touching any existing file on disk.
-    let _output_format = AudioFormat::resolve_output(output, request.format.as_deref())?;
+    let output_format = AudioFormat::resolve_output(output, request.format.as_deref())?;
     if output.is_dir() || std::fs::symlink_metadata(output).is_ok_and(|m| m.is_dir()) {
         return Err(format!(
             "Output path {} is a directory and cannot be overwritten",
@@ -2775,11 +2930,19 @@ fn normalize_source(
         ));
     }
 
-    let (track, index, video_compressed, video_decoded, mut reservation) =
+    let (track, index, mut video_compressed, mut video_decoded, mut reservation) =
         decode_and_reserve_source(source, request, plan, memory)?;
+    let working_peak_bytes = reservation.reserved_bytes;
+    let video_bytes = video_streams_bytes(video_compressed.as_ref(), video_decoded.as_ref());
     let sample_rate = track.sample_rate;
     let language = track.language;
-    let track_name = track.name;
+    // A request that strips metadata leaves the track with no descriptive text
+    // at all, so an encoder string cannot travel into the delivery.
+    let track_name = if request.strip_metadata {
+        String::new()
+    } else {
+        track.name
+    };
     let (samples, channels) = if request.downmix && track.channels > 2 {
         let mixed = downmix(&track.samples, track.channels);
         drop(track.samples);
@@ -2787,99 +2950,269 @@ fn normalize_source(
     } else {
         (track.samples, track.channels)
     };
-    let (mut result, working) =
+    let (mut result, mut working) =
         normalize_programme(&samples, channels, sample_rate, request, topology)?;
     drop(samples);
     result.source = source.to_path_buf();
     result.output = Some(output.to_path_buf());
     result.track = index;
 
-    let mut normalized = crate::audio_mastering::Soundtrack::new(sample_rate, channels, working);
-    normalized.language = language;
-    // A request that strips metadata leaves the track with no descriptive text
-    // at all, so an encoder string cannot travel into the delivery.
-    normalized.name = if request.strip_metadata {
-        String::new()
-    } else {
-        track_name
-    };
-    let mut replacement = crate::audio_io::MediaProgram::audio_only(vec![normalized]);
-    // Carry the picture through unchanged so a video source stays a video
-    // source and only its sound is normalized.
-    replacement.video_compressed = video_compressed;
-    replacement.video_decoded = video_decoded;
+    if let Some(parent) = output.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Cannot create output directory: {e}"))?;
+        }
+    }
 
-    // When `overwrite` is true, stage and verify the delivery in a sibling
-    // temporary file with the same extension before replacing `output`, so any
-    // format, bitrate, codec, verification, or post-encode measurement failure
-    // leaves an existing destination completely untouched.
-    let (staged_path, mut staged_guard) = if request.overwrite {
-        if let Some(parent) = output.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Cannot create output directory: {e}"))?;
+    let ceiling_db = request.process.ceiling_db;
+    let base_ceiling_db = if result.after.true_peak_dbtp.is_finite() {
+        ceiling_db.min(result.after.true_peak_dbtp)
+    } else {
+        ceiling_db
+    };
+    let enforce_ceiling = request.process.limit;
+    let is_lossy = output_format.uses_lossy_bitrate();
+    // Tie the encoded ceiling-correction pass budget to the request's pass
+    // budget (with at least 8 attempts so low-bitrate codecs converge even when
+    // `max_passes` is 1).
+    let max_ceiling_attempts = if enforce_ceiling {
+        request.max_passes.max(8)
+    } else {
+        1
+    };
+
+    let mut headroom_db = 0.0f64;
+    let mut previous_overshoot_db = f64::INFINITY;
+    let mut stall_count = 0u32;
+    let mut applied_limiter_reduction_db = 0.0f64;
+    let mut applied_trim_db = 0.0f64;
+    let mut used_correction_passes = 0usize;
+    let mut attempts_run = 0usize;
+    let mut last_overshoot_reading: Option<f64> = None;
+    let mut final_delivery: Option<(
+        PathBuf,
+        StagedFileGuard,
+        crate::audio_io::WriteReceipt,
+        Measurement,
+        usize,
+        u32,
+    )> = None;
+
+    for attempt in 0..max_ceiling_attempts {
+        attempts_run = attempt + 1;
+        let (candidate, step_limiter_db, step_trim_db) = if attempt == 0 {
+            if enforce_ceiling {
+                (working.clone(), 0.0, 0.0)
+            } else {
+                (std::mem::take(&mut working), 0.0, 0.0)
+            }
+        } else {
+            if working_peak_bytes > 0 {
+                plan.check_working_memory(
+                    working_peak_bytes,
+                    "loudness_normalizer:ceiling_retry",
+                )?;
+                match reservation
+                    .resize("loudness_normalizer:ceiling_retry", working_peak_bytes)
+                {
+                    Ok(()) => {}
+                    Err(ResizeFailure::OverCeiling(err)) => return Err(err),
+                    Err(ResizeFailure::Contention) => {
+                        drop(reservation);
+                        reservation = memory
+                            .acquire("loudness_normalizer:ceiling_retry", working_peak_bytes)?;
+                    }
+                }
+            }
+            // First try re-limiting `working` to a deeper ceiling so dynamic
+            // programmes with sparse peaks preserve integrated loudness; if
+            // codec ringing stalls or persists past 2 retries, fall back to
+            // pure linear attenuation so decoded peak falls monotonically.
+            let use_relimit = attempt <= 2 && stall_count == 0;
+            if use_relimit {
+                let mut retry_process = request.process.clone();
+                retry_process.ceiling_db = base_ceiling_db - headroom_db;
+                let (relimited, retry_receipt) = limit_to_ceiling(
+                    &working,
+                    channels,
+                    sample_rate,
+                    &retry_process,
+                    &request.measure,
+                    topology,
+                )?;
+                (relimited, retry_receipt.reduction_db, retry_receipt.trim_db)
+            } else {
+                let scale = amplitude_of(-headroom_db) as f32;
+                let attenuated: Vec<f32> = working.iter().map(|v| *v * scale).collect();
+                (attenuated, 0.0, headroom_db)
+            }
+        };
+
+        let mut normalized =
+            crate::audio_mastering::Soundtrack::new(sample_rate, channels, candidate);
+        normalized.language = language;
+        normalized.name = track_name.clone();
+        let mut replacement = crate::audio_io::MediaProgram::audio_only(vec![normalized]);
+        // Carry the picture through unchanged so a video source stays a video
+        // source and only its sound is normalized.
+        replacement.video_compressed = video_compressed.take();
+        replacement.video_decoded = video_decoded.take();
+
+        // Always stage into a sibling file with the exact target extension so
+        // no destination is created or overwritten until format verification
+        // and post-encode true-peak verification both pass.
+        let staged = stage_output_path(output);
+        let staged_guard = StagedFileGuard::new(staged.clone());
+        let write_result = crate::audio_io::write_media(
+            &staged,
+            &replacement,
+            request.format.as_deref(),
+            request.bitrate_kbps,
+        );
+        // Reclaim carried video without cloning and release the temporary audio
+        // buffer before decoding the staged file for post-encode verification.
+        video_compressed = replacement.video_compressed.take();
+        video_decoded = replacement.video_decoded.take();
+        drop(replacement);
+        let receipt = write_result?;
+
+        let retained_bytes = (working.len() as u64)
+            .saturating_mul(4)
+            .saturating_add(video_bytes);
+        let post_bytes = delivered_measure_memory_bytes(&staged)?.saturating_add(retained_bytes);
+        plan.check_working_memory(post_bytes, "loudness_normalizer:verify")?;
+        match reservation.resize("loudness_normalizer:verify", post_bytes) {
+            Ok(()) => {}
+            Err(ResizeFailure::OverCeiling(err)) => return Err(err),
+            Err(ResizeFailure::Contention) => {
+                drop(reservation);
+                reservation = memory.acquire("loudness_normalizer:verify", post_bytes)?;
             }
         }
-        let staged = stage_output_path(output);
-        (Some(staged.clone()), Some(StagedFileGuard::new(staged)))
-    } else {
-        (None, None)
-    };
-    let write_target = staged_path.as_deref().unwrap_or(output);
-    let receipt = crate::audio_io::write_media(
-        write_target,
-        &replacement,
-        request.format.as_deref(),
-        request.bitrate_kbps,
-    )?;
-    // Release the working/encoded program buffers before re-reading the written
-    // file for post-encode verification.
-    drop(replacement);
 
-    let post_bytes = delivered_measure_memory_bytes(write_target)?;
-    plan.check_working_memory(post_bytes, "loudness_normalizer:verify")?;
-    match reservation.resize("loudness_normalizer:verify", post_bytes) {
-        Ok(()) => {}
-        Err(ResizeFailure::OverCeiling(err)) => return Err(err),
-        Err(ResizeFailure::Contention) => {
-            drop(reservation);
-            reservation = memory.acquire("loudness_normalizer:verify", post_bytes)?;
+        // Decode the encoded staged file and measure its actual loudness,
+        // range, and true peak before publishing.
+        let delivered_program = crate::audio_io::read_media(&staged)?;
+        let delivered_track = delivered_program.audio.first().ok_or_else(|| {
+            format!(
+                "{} carries no decodable audio track after writing",
+                output.display()
+            )
+        })?;
+        let delivered_after = measure_with_topology(
+            &delivered_track.samples,
+            delivered_track.channels,
+            delivered_track.sample_rate,
+            &request.measure,
+            topology,
+        )?;
+        let delivered_channels = delivered_track.channels;
+        let delivered_sample_rate = delivered_track.sample_rate;
+        // When the requested oversampled true peak sits close to the ceiling,
+        // also check the 8x mastering true-peak meter so finer inter-sample
+        // peaks (as reported by `--audio-master-check`) cannot breach the
+        // requested ceiling either.
+        let effective_true_peak_dbtp = if enforce_ceiling
+            && delivered_after.true_peak_dbtp.is_finite()
+            && delivered_after.true_peak_dbtp <= ceiling_db
+            && delivered_after.true_peak_dbtp > ceiling_db - 0.5
+        {
+            let master_tp = crate::audio_mastering::measure(delivered_track).max_true_peak;
+            if master_tp.is_finite() {
+                delivered_after.true_peak_dbtp.max(master_tp)
+            } else {
+                delivered_after.true_peak_dbtp
+            }
+        } else {
+            delivered_after.true_peak_dbtp
+        };
+        drop(delivered_program);
+
+        let within_ceiling = !enforce_ceiling
+            || effective_true_peak_dbtp == f64::NEG_INFINITY
+            || (effective_true_peak_dbtp.is_finite() && effective_true_peak_dbtp <= ceiling_db);
+
+        if within_ceiling {
+            applied_limiter_reduction_db = step_limiter_db;
+            applied_trim_db = step_trim_db;
+            used_correction_passes = attempt;
+            final_delivery = Some((
+                staged,
+                staged_guard,
+                receipt,
+                delivered_after,
+                delivered_channels,
+                delivered_sample_rate,
+            ));
+            break;
+        }
+
+        // The encoded delivery breached the requested true-peak ceiling:
+        // discard the staged file immediately and never publish it.
+        drop(staged_guard);
+        last_overshoot_reading = Some(effective_true_peak_dbtp);
+        if !effective_true_peak_dbtp.is_finite() {
+            return Err(format!(
+                "encoded {} delivery produced non-finite true peak ({}) and was not published",
+                receipt.format.extension(),
+                effective_true_peak_dbtp
+            ));
+        }
+
+        let overshoot_db = effective_true_peak_dbtp - ceiling_db;
+        if overshoot_db >= previous_overshoot_db - 1e-3 {
+            stall_count = stall_count.saturating_add(1);
+        }
+        previous_overshoot_db = overshoot_db;
+
+        let base_margin = if is_lossy { 0.05 } else { 0.002 };
+        let margin_db = base_margin * f64::from(1u32 << stall_count.min(6));
+        headroom_db += overshoot_db + margin_db;
+        if headroom_db > 120.0 {
+            break;
         }
     }
 
-    // Decode the encoded delivered file and measure its actual loudness, range,
-    // and true peak so the audit metrics reflect the written delivery (including
-    // quantization or lossy codec changes) rather than pre-encode working PCM.
-    let delivered_program = crate::audio_io::read_media(write_target)?;
-    let delivered_track = delivered_program.audio.first().ok_or_else(|| {
-        format!(
-            "{} carries no decodable audio track after writing",
-            output.display()
-        )
-    })?;
-    let delivered_after = measure_with_topology(
-        &delivered_track.samples,
-        delivered_track.channels,
-        delivered_track.sample_rate,
-        &request.measure,
-        topology,
-    )?;
-    let delivered_channels = delivered_track.channels;
-    let delivered_sample_rate = delivered_track.sample_rate;
-    drop(delivered_program);
+    drop(working);
+    drop(video_compressed);
+    drop(video_decoded);
     drop(reservation);
 
-    if let (Some(staged), Some(mut guard)) = (staged_path, staged_guard.take()) {
-        replace_file_atomically(&staged, output)?;
-        guard.disarm();
-    }
+    let Some((
+        staged,
+        mut guard,
+        receipt,
+        delivered_after,
+        delivered_channels,
+        delivered_sample_rate,
+    )) = final_delivery
+    else {
+        let reading = last_overshoot_reading
+            .map(|value| format!("{value:.3} dBTP"))
+            .unwrap_or_else(|| "above ceiling".to_owned());
+        return Err(format!(
+            "encoded {} delivery measured {reading} after {attempts_run} ceiling-correction pass(es), exceeding requested {ceiling_db:.2} dBTP ceiling; output was not published",
+            output_format.extension()
+        ));
+    };
 
-    if request.process.limit && delivered_after.true_peak_dbtp > request.process.ceiling_db + 0.05 {
+    if request.overwrite {
+        replace_file_atomically(&staged, output)?;
+    } else {
+        publish_new_file(&staged, output)?;
+    }
+    guard.disarm();
+
+    result.limiter_reduction_db += applied_limiter_reduction_db;
+    result.ceiling_trim_db += applied_trim_db;
+    if used_correction_passes > 0 {
         result.warnings.push(format!(
-            "encoded {} delivery measured {:.2} dBTP after codec quantization (ceiling {:.2} dBTP)",
+            "applied {:.2} dB post-encode ceiling headroom over {} pass(es) so encoded {} delivery measured {:.2} dBTP (ceiling {:.2} dBTP)",
+            headroom_db,
+            used_correction_passes,
             receipt.format.extension(),
             delivered_after.true_peak_dbtp,
-            request.process.ceiling_db
+            ceiling_db
         ));
     }
     result.channels = delivered_channels;
@@ -3395,6 +3728,162 @@ mod tests {
             std::fs::read(&preserve_mp3).unwrap(),
             b"EXISTING-MP3-SENTINEL"
         );
+
+        // No stray staging files remain in the directory.
+        let stray: Vec<_> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".loudness-stage-"))
+            .collect();
+        assert!(stray.is_empty(), "stray staging files left behind: {stray:?}");
+    }
+
+    #[test]
+    fn batch_cross_index_collision_is_refused_before_writing_anything() {
+        let dir = crate::overrides::TestDataDir::new("loudness-normalizer-batch-collision");
+        let a_wav = dir.path.join("a.wav");
+        let a_norm_wav = dir.path.join("a_norm.wav");
+        let a_samples = tone(2.0, 48_000, 2, 440.0, 0.035);
+        let a_norm_samples = tone(2.0, 48_000, 2, 1500.0, 0.22);
+        crate::audio_io::write_media(
+            &a_wav,
+            &crate::audio_io::MediaProgram::audio_only(vec![
+                crate::audio_mastering::Soundtrack::new(48_000, 2, a_samples),
+            ]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+        crate::audio_io::write_media(
+            &a_norm_wav,
+            &crate::audio_io::MediaProgram::audio_only(vec![
+                crate::audio_mastering::Soundtrack::new(48_000, 2, a_norm_samples),
+            ]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+        let original_a = std::fs::read(&a_wav).unwrap();
+        let original_a_norm = std::fs::read(&a_norm_wav).unwrap();
+
+        // Forward order: output of index 0 (`a_norm.wav`) aliases source at index 1.
+        let forward_err = operation(&json!({
+            "sources": [a_wav.display().to_string(), a_norm_wav.display().to_string()],
+            "output_directory": dir.path.display().to_string(),
+            "name_template": "{name}_norm",
+            "format": "wav",
+            "overwrite": true,
+            "workers": 1,
+        }))
+        .expect_err("cross-index batch collision must be refused before writing");
+        assert!(
+            forward_err.contains("collides with batch source"),
+            "unexpected forward collision error: {forward_err}"
+        );
+        assert_eq!(std::fs::read(&a_wav).unwrap(), original_a);
+        assert_eq!(std::fs::read(&a_norm_wav).unwrap(), original_a_norm);
+        assert!(!dir.path.join("a_norm_norm.wav").exists());
+
+        // Reversed order: output of index 1 (`a_norm.wav`) aliases source at index 0.
+        let reverse_err = operation(&json!({
+            "sources": [a_norm_wav.display().to_string(), a_wav.display().to_string()],
+            "output_directory": dir.path.display().to_string(),
+            "name_template": "{name}_norm",
+            "format": "wav",
+            "overwrite": true,
+            "workers": 1,
+        }))
+        .expect_err("reversed cross-index batch collision must be refused before writing");
+        assert!(
+            reverse_err.contains("collides with batch source"),
+            "unexpected reverse collision error: {reverse_err}"
+        );
+        assert_eq!(std::fs::read(&a_wav).unwrap(), original_a);
+        assert_eq!(std::fs::read(&a_norm_wav).unwrap(), original_a_norm);
+        assert!(!dir.path.join("a_norm_norm.wav").exists());
+
+        // Path spelling alias (`./` segment in output_directory) is caught too.
+        let alias_dir = dir.path.join(".");
+        let alias_err = operation(&json!({
+            "sources": [a_wav.display().to_string(), a_norm_wav.display().to_string()],
+            "output_directory": alias_dir.display().to_string(),
+            "name_template": "{name}_norm",
+            "format": "wav",
+            "overwrite": true,
+        }))
+        .expect_err("aliased cross-index batch collision must be refused");
+        assert!(alias_err.contains("collides with batch source"), "{alias_err}");
+        assert_eq!(std::fs::read(&a_norm_wav).unwrap(), original_a_norm);
+    }
+
+    #[test]
+    fn lossy_true_peak_ceiling_is_enforced_before_publishing() {
+        let dir = crate::overrides::TestDataDir::new("loudness-normalizer-lossy-ceiling");
+        let src = dir.path.join("hot.wav");
+        // Two-tone hot fixture (1000 Hz @ 0.52 + 250 Hz @ 0.47) at 48 kHz stereo.
+        let frames = 48_000 * 3;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / 48_000.0;
+            let v = (0.52 * (2.0 * PI * 1000.0 * t).sin() + 0.47 * (2.0 * PI * 250.0 * t).sin())
+                .clamp(-1.0, 1.0) as f32;
+            samples.push(v);
+            samples.push(v);
+        }
+        crate::audio_io::write_media(
+            &src,
+            &crate::audio_io::MediaProgram::audio_only(vec![
+                crate::audio_mastering::Soundtrack::new(48_000, 2, samples),
+            ]),
+            Some("wav"),
+            0,
+        )
+        .unwrap();
+
+        let ceiling = -0.5;
+        let topo = measurement_topology(1, false);
+        for (ext, bitrate) in [
+            ("mp3", 32u32),
+            ("mp3", 128),
+            ("aac", 96),
+            ("ogg", 96),
+            ("opus", 64),
+        ] {
+            let out = dir.path.join(format!("hot-{bitrate}.{ext}"));
+            let doc = operation(&json!({
+                "source": src.display().to_string(),
+                "output": out.display().to_string(),
+                "profile": "custom",
+                "target_lufs": -1.0,
+                "ceiling_db": ceiling,
+                "format": ext,
+                "bitrate_kbps": bitrate,
+            }))
+            .unwrap_or_else(|e| panic!("{ext}@{bitrate} failed: {e}"));
+            assert_eq!(doc["summary"]["written"], json!(1), "{ext}@{bitrate}: {doc}");
+            assert!(out.is_file(), "{ext}@{bitrate} output must exist");
+            let reported_tp = doc["files"][0]["true_peak_after_dbtp"].as_f64().unwrap();
+            assert!(
+                reported_tp <= ceiling,
+                "{ext}@{bitrate} reported true_peak_after_dbtp {reported_tp} exceeded ceiling {ceiling}"
+            );
+            // Independently decode and re-measure the published file on disk.
+            let decoded = crate::audio_io::read_media(&out).unwrap();
+            let tr = &decoded.audio[0];
+            let measured = measure_with_topology(
+                &tr.samples,
+                tr.channels,
+                tr.sample_rate,
+                &MeasureSettings::default(),
+                &topo,
+            )
+            .unwrap();
+            assert!(
+                measured.true_peak_dbtp <= ceiling,
+                "{ext}@{bitrate} published decoded true peak {} exceeded ceiling {ceiling}",
+                measured.true_peak_dbtp
+            );
+        }
 
         // No stray staging files remain in the directory.
         let stray: Vec<_> = std::fs::read_dir(&dir.path)

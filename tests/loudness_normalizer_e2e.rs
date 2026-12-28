@@ -1780,3 +1780,168 @@ fn standard_memory_budget_enforces_pre_read_and_aggregate_batch_while_yolo_lifts
     let status = cli_ok(&data, &["--memory-budget-status"], &[]);
     assert_eq!(status["mode"], json!("Standard"));
 }
+
+#[test]
+fn batch_cross_index_source_output_collision_refuses_without_modifying_sources() {
+    let scratch = Scratch::new("batch-cross-index-collision");
+    let root = scratch.path();
+    let a_wav = root.join("a.wav");
+    let a_norm_wav = root.join("a_norm.wav");
+
+    // Exact audit reproduction fixtures: 6s PCM16 stereo 48 kHz WAVs with
+    // distinct tones so any overwrite would be immediately visible.
+    write_wav(&a_wav, &stereo_programme(0.035, 440.0, 0.0, 250.0), 2, RATE);
+    write_wav(&a_norm_wav, &stereo_programme(0.22, 1_500.0, 0.0, 250.0), 2, RATE);
+    let original_a_bytes = fs::read(&a_wav).expect("a.wav reads");
+    let original_a_norm_bytes = fs::read(&a_norm_wav).expect("a_norm.wav reads");
+    let would_be_second = root.join("a_norm_norm.wav");
+
+    // Forward order with overwrite=true and workers=1: outputs[0] == sources[1].
+    let req_forward = json!({
+        "sources": [&a_wav, &a_norm_wav],
+        "output_directory": root,
+        "name_template": "{name}_norm",
+        "format": "wav",
+        "overwrite": true,
+        "workers": 1,
+    })
+    .to_string();
+    let forward_err = cli_fails(
+        &scratch.data(),
+        &["--loudness-normalizer", &req_forward],
+        &[],
+    );
+    assert!(
+        forward_err.contains("collides with batch source"),
+        "cross-index batch collision must be refused explicitly: {forward_err}"
+    );
+    assert_eq!(
+        fs::read(&a_wav).unwrap(),
+        original_a_bytes,
+        "a.wav must remain byte-for-byte untouched"
+    );
+    assert_eq!(
+        fs::read(&a_norm_wav).unwrap(),
+        original_a_norm_bytes,
+        "a_norm.wav must NEVER be overwritten by a.wav's output"
+    );
+    assert!(
+        !would_be_second.exists(),
+        "collision must be refused before writing any output in the batch"
+    );
+
+    // Reversed order with overwrite=true and multiple workers: outputs[1] == sources[0].
+    let req_reverse = json!({
+        "sources": [&a_norm_wav, &a_wav],
+        "output_directory": root,
+        "name_template": "{name}_norm",
+        "format": "wav",
+        "overwrite": true,
+        "workers": 2,
+    })
+    .to_string();
+    let reverse_err = cli_fails(
+        &scratch.data(),
+        &["--loudness-normalizer", &req_reverse],
+        &[],
+    );
+    assert!(
+        reverse_err.contains("collides with batch source"),
+        "reversed cross-index batch collision must be refused explicitly: {reverse_err}"
+    );
+    assert_eq!(fs::read(&a_wav).unwrap(), original_a_bytes);
+    assert_eq!(fs::read(&a_norm_wav).unwrap(), original_a_norm_bytes);
+    assert!(!would_be_second.exists());
+
+    // Served MCP surface must also refuse the collision and leave sources intact.
+    let server = Server::start(&scratch.data());
+    let served = server.call(
+        "loudness_normalizer",
+        json!({
+            "sources": [a_wav.display().to_string(), a_norm_wav.display().to_string()],
+            "output_directory": root.display().to_string(),
+            "name_template": "{name}_norm",
+            "format": "wav",
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(served["isError"], json!(true), "{served}");
+    assert_eq!(fs::read(&a_norm_wav).unwrap(), original_a_norm_bytes);
+    assert!(!would_be_second.exists());
+}
+
+#[test]
+fn lossy_deliveries_enforce_requested_true_peak_ceiling_across_formats() {
+    let scratch = Scratch::new("lossy-true-peak-ceiling");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Exact audit reproduction fixture: 6s PCM16 stereo 48 kHz two-tone
+    // (1000 Hz @ 0.52 + 250 Hz @ 0.47) normalized hot against -0.5 dBTP ceiling.
+    let source = hot_programme_wav(root);
+    let ceiling_db = -0.5f64;
+
+    let cases: &[(&str, u32)] = &[
+        ("mp3", 32),
+        ("mp3", 128),
+        ("mp2", 128),
+        ("aac", 96),
+        ("m4a", 96),
+        ("ac3", 128),
+        ("ogg", 96),
+        ("opus", 64),
+    ];
+
+    for &(fmt, bitrate) in cases {
+        let output = root.join(format!("hot-{fmt}-{bitrate}.{fmt}"));
+        let result = normalize(
+            &data,
+            &json!({
+                "source": &source,
+                "output": &output,
+                "profile": "custom",
+                "target_lufs": -1.0,
+                "ceiling_db": ceiling_db,
+                "format": fmt,
+                "bitrate_kbps": bitrate,
+            }),
+        );
+        assert_eq!(
+            result["summary"],
+            json!({"sources": 1, "written": 1, "failed": 0}),
+            "{fmt}@{bitrate} must succeed within ceiling: {result}"
+        );
+        assert!(output.is_file(), "{} must be published", output.display());
+
+        let file = &result["files"][0];
+        let reported_tp = file["true_peak_after_dbtp"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{fmt}@{bitrate} missing true_peak_after_dbtp: {file}"));
+        assert!(
+            reported_tp <= ceiling_db,
+            "{fmt}@{bitrate}: reported true_peak_after_dbtp ({reported_tp}) exceeded ceiling ({ceiling_db})"
+        );
+
+        // Independently verify the published lossy file on disk with --audio-master-check.
+        let check = cli_ok(
+            &data,
+            &["--audio-master-check", &output.display().to_string()],
+            &[],
+        );
+        let master_tp = check["loudness"]["max_true_peak"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("{fmt}@{bitrate} --audio-master-check missing max_true_peak: {check}"));
+        assert!(
+            master_tp <= ceiling_db,
+            "{fmt}@{bitrate}: --audio-master-check max_true_peak ({master_tp}) exceeded ceiling ({ceiling_db})"
+        );
+    }
+
+    // No stray temporary staging files remain in the output directory.
+    let stray: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".loudness-stage-"))
+        .collect();
+    assert!(stray.is_empty(), "stray staging files left behind: {stray:?}");
+}
