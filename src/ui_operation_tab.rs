@@ -6246,6 +6246,23 @@ fn operation_result_lines(
     raw_result: &str,
 ) -> Option<(Vec<String>, &'static str)> {
     if let Some(resp) = response {
+        if kind == "spherical_video" {
+            let layout = if resp["effective"].is_object() { &resp["effective"] } else { resp };
+            let projection = match resp["action"].as_str() {
+                Some("preview" | "still" | "reframe") => "Rectilinear view".to_owned(),
+                _ => format!("{}    {}", layout["projection"].as_str().unwrap_or_default().replace('_', " "),
+                    layout["stereo"].as_str().unwrap_or_default().replace('_', " ")),
+            };
+            let mut lines = vec![
+                format!("{} × {} pixels    {} frames    {}/{} fps",resp["width"],resp["height"],resp["frames"],resp["fps_num"],resp["fps_den"]),
+                projection,
+            ];
+            if let Some(count) = resp["audio_tracks"].as_u64() { lines.push(format!("{count} audio tracks")); }
+            if let Some(n) = resp["render_threads"].as_u64() { lines.push(format!("{n} render threads")); }
+            if let Some(rate) = resp["bitrate_kbps"].as_u64() { lines.push(format!("Target {rate} kbps")); }
+            if let Some(file) = resp["output"].as_str() { lines.push(file.to_owned()); }
+            return Some((lines, "Page"));
+        }
         if kind == "preview_viewport" {
             return Some((viewport_lines(resp), "Details"));
         }
@@ -7583,6 +7600,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "spherical_video"
                 | "captions"
                 | "timecode_slate"
                 | "streaming_outputs"
@@ -8656,6 +8674,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "spherical_video" {
+                "preview"
             } else if value == "timecode_slate" {
                 "burn"
             } else if value == "captions" {
@@ -8674,13 +8694,20 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "time_remap" {
+            self.operation.remap_defaults = if matches!(value, "time_remap" | "spherical_video") {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "spherical_video" {
+                self.operation.workers.clear();
+                for name in ["write_metadata", "swapped_eyes", "stereo_half_size"] {
+                    let enabled = self.operation.remap_defaults[name].as_bool().unwrap_or(name == "write_metadata");
+                    self.operation.bool_defaults.insert(name.into(), enabled);
+                }
+            }
             if value == "midi_control" {
                 // The feedback switch belongs to the mapping. The panel
                 // shows it as on so an untouched request never switches the
@@ -9610,7 +9637,16 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
-        let hint = if self.operation.kind == "time_remap" {
+        let hint = if self.operation.kind == "spherical_video" {
+            let saved = &self.operation.remap_defaults[key];
+            match key {
+                "height" | "width" | "fps" if saved.as_f64().unwrap_or_default() == 0.0 => "Source".into(),
+                "workers" | "bitrate_kbps" if saved.as_u64().unwrap_or_default() == 0 => "Automatic".into(),
+                _ if saved.is_number() => format!("Default   {saved}"),
+                "view_fov" => "90 degrees".into(),
+                _ => "Click to enter".into(),
+            }
+        } else if self.operation.kind == "time_remap" {
             let defaults = &self.operation.remap_defaults;
             match key {
                 "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
@@ -10818,7 +10854,8 @@ impl App {
                     });
                 }
                 let compact_segmented =
-                    (self.operation.kind == "streaming_outputs" && key == "protocol")
+                    self.operation.kind == "spherical_video"
+                    || (self.operation.kind == "streaming_outputs" && key == "protocol")
                     || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.field(key);
@@ -10882,7 +10919,15 @@ impl App {
                     continue;
                 }
                 for (n, choice) in choices.iter().enumerate() {
-                    let choice_label = if self.operation.kind == "preview_viewport" {
+                    let choice_label = if self.operation.kind == "spherical_video" {
+                        match *choice {
+                            "auto" => "Auto", "equirectangular" => "360°", "half_equirectangular" => "180°",
+                            "cubemap" => "Cube", "mesh" => "Mesh", "monoscopic" => "Mono",
+                            "top_bottom" => "Top / bottom", "side_by_side" => "Side by side",
+                            "smooth" => "Smooth", "bezier" => "Bezier", "hold" => "Hold", "linear" => "Linear",
+                            other => other,
+                        }
+                    } else if self.operation.kind == "preview_viewport" {
                         match *choice {
                             "fit" => "Fit",
                             "fill" => "Fill",
@@ -10940,6 +10985,9 @@ impl App {
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
                         if self.operation.field(key) == *choice
+                            || (self.operation.kind == "spherical_video"
+                                && self.operation.field(key).is_empty()
+                                && self.operation.remap_defaults[key].as_str().unwrap_or(choices[0]) == *choice)
                             || (self.operation.kind == "time_remap"
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
@@ -12383,6 +12431,70 @@ fn format_memory_budget_lines(
 
 #[cfg(test)]
 mod operation_tests {
+    #[test]
+    fn spherical_video_controls_render_and_recover() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("spherical-panel");
+        let source = data.path.join("panorama.mp4");
+        let output = data.path.join("mesh.mp4");
+        let clip = crate::footage::Clip {
+            width: 96, height: 64, fps: (25, 1), audio: Vec::new(),
+            frames: (0..4).map(|t| (0..96*64*3).map(|i| ((i/3 + t*9)%256) as u8).collect()).collect(),
+        };
+        crate::footage::write(&source, &clip, 500).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_SPHERICAL_SNAPSHOTS") {
+                fs::write(PathBuf::from(dir).join(name), crate::snapshot_png::encode(1440, 900, canvas.data(), &[])).unwrap();
+            }
+        };
+        app.action("operations_page").unwrap();
+        app.action("op:kind:spherical_video").unwrap();
+        app.draw(&mut canvas);
+        for action in ["op:action:convert", "op:action:reframe", "op:choice:source_projection:equirectangular",
+            "op:choice:projection:mesh", "op:choice:projection:cubemap", "op:field:source", "op:field:output"] {
+            assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
+        }
+        assert!(app.operation.effective_bool("write_metadata"));
+        app.action("op:action:convert").unwrap();
+        app.action("op:choice:source_projection:equirectangular").unwrap();
+        app.action("op:choice:projection:mesh").unwrap();
+        for (key, value) in [("source",source.to_str().unwrap()),("output",output.to_str().unwrap())] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(value);
+        }
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"projections.png");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:field:view_fov"));
+        app.action("op:field:view_fov").unwrap();
+        app.input("200");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"refusal.png");
+        assert!(app.operation.result.contains("view_fov"), "{}",app.operation.result);
+        assert!(!app.operation.running && !output.exists());
+        app.operation.field_mut("view_fov").unwrap().clear();
+        app.action("op:field:view_fov").unwrap();
+        app.input("90");
+        execute(&mut app, &mut canvas);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"conversion.png");
+        assert!(!app.operation.running && output.exists(), "{}",app.operation.result);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut canvas);
+        snapshot(&mut canvas,"details.png");
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
+        app.action("op:jobs:0").unwrap();
+        let movie = crate::footage::read(&output).unwrap();
+        assert_eq!((movie.width,movie.height,movie.frames.len()),(96,64,4));
+        let inspected = crate::spherical_video::operation(&serde_json::json!({"source":output,"action":"inspect"})).unwrap();
+        assert_eq!(inspected["metadata"]["projection"], "mesh");
+    }
+
     #[test]
     fn photo_slideshow_controls_export_and_recover() {
         let _lock = crate::overrides::test_env_lock();
