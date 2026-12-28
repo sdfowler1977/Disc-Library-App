@@ -2585,6 +2585,17 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         return Err(format!("Unsupported VP8L version {version}"));
     }
 
+    let pixels = decode_vp8l_pixels(br, orig_w, orig_h, resident)?;
+    vp8l_frame(pixels, orig_w, orig_h, has_alpha, resident)
+}
+
+// Compressed ALPH uses the same image stream, with dimensions supplied by VP8.
+fn decode_vp8l_pixels(
+    mut br: Vp8lBits<'_>,
+    orig_w: usize,
+    orig_h: usize,
+    resident: usize,
+) -> Result<LeasedU32, String> {
     let mut cur_w = orig_w;
     let mut transforms = Vec::new();
     while br.read_bits(1)? == 1 {
@@ -2724,6 +2735,16 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         }
     }
 
+    Ok(pixels)
+}
+
+fn vp8l_frame(
+    pixels: LeasedU32,
+    orig_w: usize,
+    orig_h: usize,
+    has_alpha: bool,
+    resident: usize,
+) -> Result<FrameData, String> {
     let mut rgba16 = reserve_u16_buffer(orig_w * orig_h * 4, resident)?;
     for (i, &argb) in pixels.iter().take(orig_w * orig_h).enumerate() {
         let a = ((argb >> 24) & 0xFF) as u16;
@@ -2757,11 +2778,51 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
     )
 }
 
+fn apply_webp_alpha(
+    chunk: &[u8],
+    rgba: &mut [u16],
+    width: usize,
+    height: usize,
+    resident: usize,
+) -> Result<(), String> {
+    let (&flags, payload) = chunk.split_first().ok_or("Empty WebP alpha chunk")?;
+    if flags & 0xc0 != 0 || (flags >> 4) & 3 > 1 {
+        return Err("Invalid WebP alpha flags".into());
+    }
+    let pixels = match flags & 3 {
+        0 if payload.len() == width * height => None,
+        0 => return Err("WebP alpha plane size mismatch".into()),
+        1 => Some(decode_vp8l_pixels(Vp8lBits::new(payload), width, height, resident)?),
+        _ => return Err("Unknown WebP alpha compression".into()),
+    };
+    let filter = (flags >> 2) & 3;
+    for i in 0..width * height {
+        let residual = match &pixels {
+            Some(argb) => (argb[i] >> 8) as u8,
+            None => payload[i],
+        };
+        let alpha = |j: usize| (rgba[j * 4 + 3] >> 8) as u8;
+        let prediction = match filter {
+            _ if i == 0 => 0,
+            0 => 0,
+            _ if i < width => alpha(i - 1),
+            _ if i % width == 0 => alpha(i - width),
+            1 => alpha(i - 1),
+            2 => alpha(i - width),
+            _ => (i16::from(alpha(i - 1)) + i16::from(alpha(i - width))
+                - i16::from(alpha(i - width - 1))).clamp(0, 255) as u8,
+        };
+        rgba[i * 4 + 3] = u16::from(residual.wrapping_add(prediction)) * 257;
+    }
+    Ok(())
+}
+
 /// Decode a RIFF WebP still (`VP8L` lossless or `VP8 ` lossy keyframe).
 pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return Err("Invalid WebP RIFF header".into());
     }
+    let mut alpha = None;
     let mut pos = 12usize;
     while pos + 8 <= data.len() {
         let fourcc = &data[pos..pos + 4];
@@ -2772,6 +2833,9 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         }
         let payload = &data[pos..pos + clen];
         pos += clen + (clen & 1);
+        if fourcc == b"ALPH" && alpha.replace(payload).is_some() {
+            return Err("Duplicate WebP alpha chunk".into());
+        }
         if fourcc == b"VP8L" {
             return decode_vp8l_chunk(payload, resident);
         }
@@ -2785,16 +2849,20 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 range: "limited".to_owned(),
                 ..Default::default()
             };
-            let rgba16 = crate::preview_media_io::yuv420p_to_rgba16_leased(
+            let mut rgba16 = crate::preview_media_io::yuv420p_to_rgba16_leased(
                 &y, &u, &v, w, h, &color, resident,
             )?;
+            drop((y, u, v));
+            if let Some(chunk) = alpha {
+                apply_webp_alpha(chunk, &mut rgba16, w, h, resident)?;
+            }
             let media = MediaMetadata {
                 kind: "image".to_owned(),
                 container: "webp".to_owned(),
                 codec: "vp8".to_owned(),
                 bit_depth: 8,
-                channels: 3,
-                has_alpha: false,
+                channels: if alpha.is_some() { 4 } else { 3 },
+                has_alpha: alpha.is_some(),
                 ..Default::default()
             };
             return FrameData::from_leased_rgba16(
@@ -2802,7 +2870,7 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 h as u32,
                 rgba16,
                 8,
-                false,
+                alpha.is_some(),
                 color,
                 media,
                 resident,
