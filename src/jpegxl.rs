@@ -437,8 +437,11 @@ fn huffman_lengths(counts: &[u64], used: &[usize]) -> Vec<u8> {
 /// Writes a prefix histogram: the code length code lengths, then the code
 /// lengths themselves.
 fn write_histogram(writer: &mut BitWriter, lengths: &[u8]) -> Result<(), String> {
-    // The code length code lengths are fixed and always complete.
-    const CLCL: [u8; 18] = [1, 2, 3, 4, 5, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    // The code length code lengths are fixed and always complete. They must
+    // cover every code length the histogram can carry (0 through 15), so the
+    // code spans sixteen symbols: unused entries stay one bit wide, the
+    // shortest present code length stays four bits, and the rest five.
+    const CLCL: [u8; 18] = [1, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 0, 0];
     // The format reads the code length codes in this order.
     const CODE_LENGTH_ORDER: [usize; 18] =
         [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -1369,9 +1372,16 @@ fn field_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|text| !text.is_empty())
 }
 
-/// Reads an optional unsigned field.
+/// Reads an optional unsigned field. A panel choice control answers with
+/// text and the command line and RPC answer with a number, so both spellings
+/// are honoured.
 fn field_u64(value: &Value, key: &str) -> Option<u64> {
-    value.get(key).and_then(Value::as_u64)
+    match value.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => number.as_u64(),
+        Some(Value::String(text)) => text.trim().parse::<u64>().ok(),
+        Some(_) => None,
+    }
 }
 
 /// Builds the options of one export from a request.
@@ -1546,12 +1556,13 @@ fn build_picture(
     let alpha = if source_alpha { picture.alpha() } else { None };
     let mut samples = vec![0u32; width * height * channels];
     for (index, colour) in pixels.iter().enumerate() {
-        samples[index * 3] = scale_sample(colour.r, bit_depth);
-        samples[index * 3 + 1] = scale_sample(colour.g, bit_depth);
-        samples[index * 3 + 2] = scale_sample(colour.b, bit_depth);
+        let base = index * channels;
+        samples[base] = scale_sample(colour.r, bit_depth);
+        samples[base + 1] = scale_sample(colour.g, bit_depth);
+        samples[base + 2] = scale_sample(colour.b, bit_depth);
         if channels == 4 {
             let value = alpha.map_or(0xffff, |plane| plane[index]);
-            samples[index * 4 + 3] = scale_sample(value, bit_depth);
+            samples[base + 3] = scale_sample(value, bit_depth);
         }
     }
     if let Some(step) = quantisation {

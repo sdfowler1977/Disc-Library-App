@@ -103,6 +103,15 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":"object","additionalProperties":text});
             props["timeline_text"] = json!({"type":"string","format":"multiline"});
         }
+        "jpeg_xl_sequence_export" => {
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            // Zero follows the source depth.
+            props["bit_depth"] = json!({
+                "type": ["integer", "string"],
+                "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
+            });
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
