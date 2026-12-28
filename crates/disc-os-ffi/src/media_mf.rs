@@ -114,6 +114,18 @@ pub fn ck(h: i32, ctx: &str) -> R<()> {
         Ok(())
     }
 }
+
+fn classify_native_media_type_hr(hr: i32, ptr: P) -> R<Option<P>> {
+    const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+    if hr == MF_E_NO_MORE_TYPES {
+        return Ok(None);
+    }
+    ck(hr, "Native media type")?;
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(ptr))
+}
 fn path(p: &Path) -> R<Vec<u16>> {
     Ok(std::path::absolute(p)
         .map_err(|e| e.to_string())?
@@ -342,6 +354,94 @@ impl C {
             return Default::default();
         }
         id.0
+    }
+    /// Read a 64-bit unsigned attribute (`IMFAttributes::GetUINT64`, slot 8).
+    pub fn u64_attr(&self, k: G) -> Option<u64> {
+        let mut val = 0u64;
+        if invoke!(self, Attributes, 8, *const G => &k, *mut u64 => &mut val) < 0 {
+            None
+        } else {
+            Some(val)
+        }
+    }
+    /// Read a binary blob attribute (`IMFAttributes::GetBlobSize` slot 14 +
+    /// `GetBlob` slot 15) from an `IMFAttributes`, `IMFMediaType`, or `IMFSample`.
+    pub fn blob(&self, k: G) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        if invoke!(self, Attributes, 14, *const G => &k, *mut u32 => &mut size) < 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut written = 0u32;
+        if invoke!(
+            self,
+            Attributes,
+            15,
+            *const G => &k,
+            *mut u8 => buf.as_mut_ptr(),
+            u32 => size,
+            *mut u32 => &mut written
+        ) < 0
+        {
+            return None;
+        }
+        buf.truncate(written as usize);
+        Some(buf)
+    }
+    /// Enumerate a native media type on an `IMFSourceReader` (`GetNativeMediaType`, slot 5).
+    /// Returns `Ok(None)` when `MF_E_NO_MORE_TYPES` (`0xC00D36B9`) is reached.
+    pub fn native_media_type(&self, stream: u32, index: u32) -> R<Option<Self>> {
+        let session = self.session()?.clone();
+        let mut ptr = nil();
+        let hr = invoke!(self, Reader, 5, u32 => stream, u32 => index, *mut P => &mut ptr);
+        let Some(ptr) = classify_native_media_type_hr(hr, ptr)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self(
+            ptr,
+            Interface::MediaType,
+            Some(session),
+            Cell::default(),
+        )))
+    }
+    /// Number of media buffers attached to an `IMFSample` (`GetBufferCount`, slot 39).
+    pub fn buffer_count(&self) -> u32 {
+        let mut count = 0u32;
+        if invoke!(self, Sample, 39, *mut u32 => &mut count) < 0 {
+            0
+        } else {
+            count
+        }
+    }
+    /// Read raw bytes from one indexed buffer on an `IMFSample` (`GetBufferByIndex`, slot 40).
+    /// Used to inspect secondary VANC/ancillary/timecode buffers without disturbing buffer 0.
+    pub fn buffer_bytes(&self, index: u32) -> R<Vec<u8>> {
+        self.available_sample()?;
+        let b = Self::output(
+            self.session()?,
+            Interface::Buffer,
+            "Read sample buffer",
+            |out| invoke!(self, Sample, 40, u32 => index, *mut P => out),
+        )?;
+        let (mut len, mut capacity) = (0u32, 0u32);
+        let mut raw: *mut u8 = nil();
+        ck(
+            invoke!(b, Buffer, 3, *mut *mut u8 => &mut raw, *mut u32 => &mut capacity, *mut u32 => &mut len),
+            "Lock sample buffer",
+        )?;
+        self.3.set(SampleState::Locked);
+        let mut lock = BufferLock {
+            buffer: Some(&b),
+            state: &self.3,
+        };
+        let result = if raw.is_null() || len > capacity || len as usize > isize::MAX as usize {
+            Err("Invalid sample buffer".into())
+        } else {
+            // SAFETY: Lock returned a non-null mapping with `len` initialized bytes.
+            Ok(unsafe { std::slice::from_raw_parts(raw, len as usize) }.to_vec())
+        };
+        lock.unlock()?;
+        result
     }
     /// # Safety
     /// The caller must hold a live IMFMediaSource on the current apartment
@@ -3340,5 +3440,20 @@ mod tests {
         assert!(keyframes >= 1, "expected at least one IDR keyframe");
         assert!(bytes > 2048, "expected compressed H.264 bytes");
         assert_eq!(seen_avcc.or_else(|| enc.config_record()).unwrap()[0], 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_media_type_signature_and_status_classification() {
+        let _sig: fn(&C, u32, u32) -> R<Option<C>> = C::native_media_type;
+        assert!(C::default().native_media_type(V, 0).is_err());
+
+        const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+        const MF_E_INVALIDSTREAMNUMBER: i32 = 0xC00D_36B3u32 as i32;
+        assert_eq!(classify_native_media_type_hr(MF_E_NO_MORE_TYPES, nil()), Ok(None));
+        assert_eq!(classify_native_media_type_hr(0, nil()), Ok(None));
+        let sentinel = 0x10usize as P;
+        assert_eq!(classify_native_media_type_hr(0, sentinel), Ok(Some(sentinel)));
+        assert!(classify_native_media_type_hr(MF_E_INVALIDSTREAMNUMBER, nil()).is_err());
     }
 }

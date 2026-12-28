@@ -1465,6 +1465,84 @@ pub fn checked_u16_buffer(samples: usize, resident_bytes: usize) -> Result<Vec<u
     Ok(buf)
 }
 
+/// Read per-frame presentation timestamps in milliseconds in display order when
+/// the media container carries a frame timestamp index (such as MP4/MOV
+/// `stts`/`ctts` or Matroska/WebM block timestamps), without decoding video
+/// pixels. Returns `Ok(None)` for containers or stills without a separate
+/// timestamp index.
+pub fn read_source_frame_timestamps_ms(
+    path: &Path,
+    resident_bytes: usize,
+) -> Result<Option<Vec<u64>>, String> {
+    let kind = match source::detect(path) {
+        Ok(kind) => kind,
+        Err(_) => return Ok(None),
+    };
+    match kind {
+        SourceKind::Mp4 => {
+            let tracks = mp4::read_tracks(path)?;
+            let Some(video) = tracks.iter().find(|t| t.is_video()) else {
+                return Ok(None);
+            };
+            if video.sizes.is_empty() || video.timescale == 0 {
+                return Ok(None);
+            }
+            let sample_delta = video.sample_delta.max(1);
+            let frame_count = video.sizes.len();
+            let mut order: Vec<(i128, usize)> = Vec::with_capacity(frame_count);
+            let mut dts = 0i128;
+            for i in 0..frame_count {
+                let cto = i128::from(video.composition_offsets.get(i).copied().unwrap_or(0));
+                order.push((dts + cto, i));
+                let dur = video
+                    .sample_durations
+                    .get(i)
+                    .copied()
+                    .unwrap_or(sample_delta)
+                    .max(1);
+                dts += i128::from(dur);
+            }
+            order.sort_by_key(|&(pts, idx)| (pts, idx));
+            let min_pts = order.first().map(|&(p, _)| p).unwrap_or(0);
+            let mut timestamps_ms = Vec::with_capacity(frame_count);
+            for &(pts, _) in &order {
+                let rel = (pts - min_pts).max(0) as u128;
+                let ms = rel
+                    .checked_mul(1000)
+                    .map(|v| v / u128::from(video.timescale))
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or("MP4 presentation timestamp overflows 64-bit milliseconds")?;
+                timestamps_ms.push(ms);
+            }
+            Ok(Some(timestamps_ms))
+        }
+        SourceKind::Matroska => {
+            let headroom = active_preview_headroom(resident_bytes)?;
+            let Some(track) = mkv::index_mkv_video_streaming(path, headroom)? else {
+                return Ok(None);
+            };
+            if track.packets.is_empty() {
+                return Ok(None);
+            }
+            let has_reordered_pts = track
+                .packets
+                .windows(2)
+                .any(|w| w[1].timestamp_ms < w[0].timestamp_ms);
+            let mut order: Vec<(u64, usize)> = track
+                .packets
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| (p.timestamp_ms, idx))
+                .collect();
+            if has_reordered_pts {
+                order.sort_by_key(|&(pts, idx)| (pts, idx));
+            }
+            Ok(Some(order.into_iter().map(|(pts, _)| pts).collect()))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Read any supported still image (PNG, PAM, PPM/PGM/PBM/PFM, BMP, JPEG, TIFF,
 /// TGA, QOI, GIF, DPX, WebP) or media video/mezzanine/legacy source (MP4/MOV/M4V,
 /// MKV/WebM, MPEG-2 PS/VOB/MPG, MPEG-2 TS/M2TS, MPEG-2 ES, IVF, Y4M, AVI, FLV,
@@ -1544,8 +1622,10 @@ pub fn read_source_frame_with_chunk(
         return Ok(frame);
     }
     if head_len >= 4
-        && ((&magic[0..2] == b"II" && u16::from_le_bytes([magic[2], magic[3]]) == 42)
-            || (&magic[0..2] == b"MM" && u16::from_be_bytes([magic[2], magic[3]]) == 42))
+        && ((&magic[0..2] == b"II"
+            && matches!(u16::from_le_bytes([magic[2], magic[3]]), 42 | 43))
+            || (&magic[0..2] == b"MM"
+                && matches!(u16::from_be_bytes([magic[2], magic[3]]), 42 | 43)))
     {
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
@@ -1600,6 +1680,28 @@ pub fn read_source_frame_with_chunk(
             .peak_bytes
             .max(frame.retained_bytes().saturating_add(file_len));
         return Ok(frame);
+    }
+    if head_len >= 4
+        && magic[0] == crate::pcx::MANUFACTURER
+        && matches!(magic[1], 0 | 2 | 3 | 4 | 5)
+        && magic[2] <= 1
+        && matches!(magic[3], 1 | 2 | 4 | 8)
+    {
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
+        let file_len = bytes.len();
+        let mut frame = crate::preview_stills::decode_pcx_bytes(&bytes, resident_bytes)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
+    }
+
+    if (head_len >= 10 && &magic[..10] == b"#?RADIANCE")
+        || (head_len >= 6 && &magic[..6] == b"#?RGBE")
+    {
+        return read_hdr(path, resident_bytes);
     }
 
     // Specialized video / broadcast / VHS container magic signatures.
@@ -3851,6 +3953,98 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
     Ok(frame)
 }
 
+/// Read a Radiance HDR picture as a still source. The decoded light values
+/// ride a 16-bit carrier: pictures that reach past 1.0 travel on the PQ curve
+/// against the 10000 nit reference, and pictures that stay at or below 1.0
+/// travel as linear light. Source CIE 1931 `PRIMARIES` are preserved when the
+/// header carries them.
+fn read_hdr(path: &Path, resident: usize) -> Result<FrameData, String> {
+    let bytes = reserve_file_within_budget(path, resident)?;
+    let decoded = crate::radiance_hdr::decode_with_resident(&bytes, resident)?;
+    let width = decoded.width as usize;
+    let height = decoded.height as usize;
+    let peak = decoded
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.iter().copied())
+        .fold(0.0f64, f64::max);
+    let hdr = peak > 1.0;
+    let pixels = decoded.pixels.len();
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
+    for dst_row in 0..height {
+        let src_row = if decoded.top_down {
+            dst_row
+        } else {
+            height - 1 - dst_row
+        };
+        for col in 0..width {
+            let channels = decoded.pixels[src_row * width + col];
+            let base = (dst_row * width + col) * 4;
+            for c in 0..3 {
+                let light = channels[c].max(0.0);
+                let signal = if hdr {
+                    TransferFunction::PerceptualQuantiser
+                        .from_linear(light / crate::hdr_color::QUANTISER_PEAK)
+                } else {
+                    light.min(1.0)
+                };
+                rgba16[base + c] = (signal * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+            }
+            rgba16[base + 3] = 65_535;
+        }
+    }
+    let peak_with_file = bytes
+        .len()
+        .saturating_add(decoded.leased_bytes() as usize)
+        .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()));
+    let decoded_width = decoded.width;
+    let decoded_height = decoded.height;
+    let decoded_primaries = decoded.primaries;
+    drop(decoded);
+    drop(bytes);
+    let primaries_name = decoded_primaries
+        .as_ref()
+        .and_then(crate::radiance_hdr::primaries_name)
+        .unwrap_or(if hdr { "bt2020" } else { "bt709" });
+    let space_name = if primaries_name == "bt709" && !hdr {
+        "srgb"
+    } else {
+        primaries_name
+    };
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "radiance_hdr".to_owned(),
+        codec: "rgbe".to_owned(),
+        bit_depth: 16,
+        channels: 3,
+        has_alpha: false,
+        ..Default::default()
+    };
+    let color = ColorMetadata {
+        primaries: primaries_name.to_owned(),
+        transfer: if hdr { "pq" } else { "linear" }.to_owned(),
+        matrix: "rgb".to_owned(),
+        range: "full".to_owned(),
+        space: space_name.to_owned(),
+        hdr: hdr || primaries_name == "bt2020",
+        content_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        ..Default::default()
+    };
+    let mut frame = FrameData::from_leased_rgba16(
+        decoded_width,
+        decoded_height,
+        rgba16,
+        16,
+        false,
+        color,
+        media,
+        resident,
+    )?;
+    frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+    Ok(frame)
+}
+
 /// Read uncompressed 24-bit BGR or 32-bit BGRA BMP into 16-bit RGBA.
 fn read_bmp(path: &Path, resident: usize) -> Result<FrameData, String> {
     let data = reserve_file_within_budget(path, resident)?;
@@ -4767,6 +4961,7 @@ pub enum OutputFormat {
     Pam,
     Png,
     Bmp,
+    Tiff,
 }
 
 impl OutputFormat {
@@ -4776,10 +4971,15 @@ impl OutputFormat {
             Some(ext) if ext.eq_ignore_ascii_case("pam") => Ok(Self::Pam),
             Some(ext) if ext.eq_ignore_ascii_case("png") => Ok(Self::Png),
             Some(ext) if ext.eq_ignore_ascii_case("bmp") => Ok(Self::Bmp),
+            Some(ext) if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") => {
+                Ok(Self::Tiff)
+            }
             Some(ext) => Err(format!(
-                "The preview output must use .ppm, .pam, .png, or .bmp, got .{ext}"
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff, got .{ext}"
             )),
-            None => Err("The preview output must use .ppm, .pam, .png, or .bmp".into()),
+            None => Err(
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff".into()
+            ),
         }
     }
 
@@ -4789,6 +4989,7 @@ impl OutputFormat {
             Self::Pam => "pam",
             Self::Png => "png",
             Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
         }
     }
 }
@@ -4808,8 +5009,9 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`, `.pam`,
-/// `.png`, or `.bmp`), never overwriting an existing file.
+/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`,
+/// `.pam`, `.png`, `.bmp`, `.tif` or `.tiff`), never overwriting an existing
+/// file.
 pub fn write_output_frame(
     path: &Path,
     frame: &FrameData,
@@ -4866,6 +5068,19 @@ pub fn write_output_frame(
         }
         OutputFormat::Bmp => {
             let bytes = encode_bmp_bgra(frame);
+            write_new_file(path, &bytes)?;
+        }
+        OutputFormat::Tiff => {
+            let bytes = crate::tiff::encode(
+                frame.width,
+                frame.height,
+                &frame.rgba16,
+                frame.has_alpha,
+                crate::tiff::PixelFormat::Rgba,
+                if depth == 16 { 16 } else { 8 },
+                crate::tiff::SampleFormat::Unsigned,
+                &crate::tiff::EncodeOptions::default(),
+            )?;
             write_new_file(path, &bytes)?;
         }
     }

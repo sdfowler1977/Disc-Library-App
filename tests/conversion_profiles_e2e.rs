@@ -947,9 +947,14 @@ fn conversion_profiles_batch_parallelizes_with_runtime_settings_and_yolo() {
         );
     }
 
-    // 1. Standard mode default uses multicore baseline (2 workers).
+    // 1. Standard mode default scales proportionally with usable CPU cores.
     d.cli(&["--settings-set", "memory_budget.mode=standard"]);
     d.cli(&["--settings-set", "compute.parallel_encodes=0"]);
+    let expected_std = disc_library::memory_budget::auto_parallel_encodes(
+        disc_library::memory_budget::ResourceMode::Standard,
+        disc_library::memory_budget::host_cpu_cores(),
+    )
+    .min(6) as u64;
     let out_std = d.0.join("out-std");
     let r_std = d.action(json!({
         "action": "apply",
@@ -964,7 +969,7 @@ fn conversion_profiles_batch_parallelizes_with_runtime_settings_and_yolo() {
             r_std["failed"].as_u64(),
             r_std["workers"].as_u64()
         ),
-        (Some(6), Some(0), Some(2)),
+        (Some(6), Some(0), Some(expected_std)),
         "{r_std}"
     );
     // Deterministic output order matches sorted inputs.

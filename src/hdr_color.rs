@@ -372,7 +372,7 @@ impl ColorMatrix {
 
 /// The peak light the perceptual quantiser curve carries, in candelas per
 /// square metre.
-const QUANTISER_PEAK: f64 = 10_000.0;
+pub const QUANTISER_PEAK: f64 = 10_000.0;
 /// The first exponent of the perceptual quantiser curve.
 const QUANTISER_M1: f64 = 2610.0 / 16384.0;
 /// The second exponent of the perceptual quantiser curve.
