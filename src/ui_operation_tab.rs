@@ -5214,6 +5214,66 @@ fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_radiance_hdr_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let unit = if frames == 1 { "frame" } else { "frames" };
+    let compression = if response["compression"].as_str() == Some("rle") {
+        "RLE"
+    } else {
+        "uncompressed"
+    };
+    lines.push(format!(
+        "Radiance HDR sequence   ·   {frames} {unit}   ·   {} × {}   ·   {}",
+        response["width"], response["height"], compression
+    ));
+    let output_dir = response["output_dir"].as_str().unwrap_or("?");
+    let names: Vec<&str> = response["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str())
+        .collect();
+    let name_list = match names.len() {
+        0 => String::new(),
+        1 => names[0].to_owned(),
+        _ => format!("{} … {}", names[0], names[names.len() - 1]),
+    };
+    let mut output = format!("Output: {output_dir}");
+    if !name_list.is_empty() {
+        output.push_str(&format!(" ({name_list})"));
+    }
+    push_wrapped(&mut lines, output);
+    let mut light = format!(
+        "Light   ·   exposure {}   ·   {} rows   ·   {} background",
+        response["exposure"],
+        if response["row_order"].as_str() == Some("bottom_up") {
+            "bottom-up"
+        } else {
+            "top-down"
+        },
+        response["background"].as_str().unwrap_or("?"),
+    );
+    if response["alpha_composited"] == true {
+        light.push_str("   ·   alpha composited");
+    }
+    lines.push(light);
+    let primaries = response["primaries"].as_str().unwrap_or("?");
+    lines.push(format!(
+        "Source   ·   {primaries}   ·   transfer {}   ·   {}   ·   peak {:.0} cd/m²",
+        response["transfer"].as_str().unwrap_or("?"),
+        if response["hdr"] == true { "HDR" } else { "SDR" },
+        response["content_peak_nits"].as_f64().unwrap_or(0.0),
+    ));
+    if response["verified"] == true {
+        lines.push(format!(
+            "Verified   ·   worst round-trip error {:.3}",
+            response["max_round_trip_error"].as_f64().unwrap_or(0.0),
+        ));
+    }
+    lines
+}
+
 fn format_png_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -9293,6 +9353,12 @@ fn operation_result_lines(
         }
         if kind == "dpx_sequence_export" {
             let lines = format_dpx_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "radiance_hdr_export" {
+            let lines = format_radiance_hdr_export_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -30563,6 +30629,158 @@ mod operation_tests {
         assert_eq!(live.dark_scene_luma_max, 64);
         assert_eq!(live.low_sat_chroma_max, 40);
         assert_eq!(live.audio_loud_dbfs_tenths, -130);
+    }
+
+    #[test]
+    fn radiance_hdr_export_gui_writes_an_hdr_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radiance-hdr-gui");
+        let source = data.path.join("radiance-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for _pixel in 0..32usize {
+                    rgba.extend_from_slice(&[60_000u16, 30_000, 8_000, 65_535]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    false,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    9,
+                    16,
+                    9,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let output_dir = data.path.join("hdr");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radiance_hdr_export").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:field:source",
+            "op:field:output_dir",
+            "op:choice:compression:rle",
+            "op:choice:compression:none",
+            "op:field:exposure",
+            "op:field:frame_rate",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == hit),
+                "the radiance HDR panel exposes {hit}"
+            );
+        }
+
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output_dir").unwrap();
+        app.input(output_dir.to_str().unwrap());
+        app.action("op:choice:compression:none").unwrap();
+        execute(&mut app, &mut canvas);
+
+        for index in 0..3u32 {
+            assert!(
+                output_dir.join(format!("frame{index:04}.hdr")).is_file(),
+                "the GUI radiance export writes frame {index}"
+            );
+        }
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the radiance HDR export response");
+        assert_eq!(response["frames"].as_u64(), Some(3));
+        assert_eq!(response["transfer"], "pq");
+        assert_eq!(response["primaries"], "bt2020");
+        assert_eq!(response["hdr"], true);
+        assert_eq!(response["compression"], "none");
+        assert_eq!(response["verified"], true);
+        let written_hdr = std::fs::read(output_dir.join("frame0000.hdr")).unwrap();
+        let decoded_hdr = disc_library::radiance_hdr::decode(&written_hdr).unwrap();
+        assert_eq!(
+            decoded_hdr
+                .primaries
+                .as_ref()
+                .and_then(disc_library::radiance_hdr::primaries_name),
+            Some("bt2020")
+        );
+
+        let (lines, label) =
+            operation_result_lines("radiance_hdr_export", Some(response), "")
+                .expect("the radiance HDR export details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("Radiance HDR sequence"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("bt2020")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Output:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Verified")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+
+        // Re-running into the same output directory with overwrite at its
+        // default (false) refuses cleanly and preserves the existing files.
+        app.operation.last_response = None;
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "refused overwrite must not record a success response"
+        );
+        assert!(
+            app.operation.result.contains("already exists")
+                && app.operation.result.contains("overwrite"),
+            "GUI refusal must explain the collision and overwrite option: {}",
+            app.operation.result
+        );
+        assert_eq!(
+            std::fs::read(output_dir.join("frame0000.hdr")).unwrap(),
+            written_hdr,
+            "refused GUI export must keep existing files intact"
+        );
+
+        // Enabling the Operations GUI overwrite toggle on page 2 allows
+        // replacing the sequence cleanly with new settings.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "the radiance HDR panel must expose op:toggle:overwrite on page 2"
+        );
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        app.action("op:fields:0").unwrap();
+        app.action("op:choice:compression:rle").unwrap();
+        execute(&mut app, &mut canvas);
+
+        let overwritten = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("explicit overwrite in GUI records a success response");
+        assert_eq!(overwritten["overwrite"], true);
+        assert_eq!(overwritten["compression"], "rle");
+        assert_eq!(overwritten["verified"], true);
+        let replaced_hdr = std::fs::read(output_dir.join("frame0000.hdr")).unwrap();
+        let decoded_replaced = disc_library::radiance_hdr::decode(&replaced_hdr).unwrap();
+        assert!(decoded_replaced.rle, "overwritten file reflects the new RLE setting");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub use disc_library::memory_budget;
 pub use disc_library::spectral_editor_defaults;
 pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
+pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
 
 #[path = "../src/settings_registry.rs"]
@@ -2088,6 +2089,176 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
             "premiere_ingest.mkv_metadata_limit_bytes must accept {valid_bytes}"
         );
     }
+}
+
+#[test]
+fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
+    use std::collections::BTreeSet;
+
+    // The dotted registry keys and the built-in operation defaults name the
+    // same fields, so a saved dotted value and a saved whole-operation default
+    // can never disagree about which fields exist.
+    let registry_fields: BTreeSet<&str> = built_in_descriptors()
+        .iter()
+        .filter_map(|d| d.key.strip_prefix("radiance_hdr_export."))
+        .collect();
+
+    let (_, _, built_in_json) = settings_registry::OPERATIONS
+        .iter()
+        .find(|(key, _, _)| *key == "radiance_hdr_export")
+        .expect("radiance_hdr_export registered in OPERATIONS");
+    let built_in_map: serde_json::Map<String, Value> =
+        serde_json::from_str(built_in_json).expect("valid built-in defaults JSON");
+    radiance_hdr::validate_defaults(&built_in_map)
+        .expect("built-in defaults pass validate_defaults");
+    let built_in_keys: BTreeSet<&str> = built_in_map.keys().map(String::as_str).collect();
+    assert_eq!(
+        built_in_keys, registry_fields,
+        "radiance_hdr_export.* registry keys must match the built-in defaults"
+    );
+
+    let mut registry = SettingsRegistry::new();
+
+    // Every supported compression and row order is accepted by the registry.
+    for choice in ["rle", "none"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.compression",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept compression={choice:?}: {e}"));
+    }
+    for choice in ["top_down", "bottom_up"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.row_order",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept row_order={choice:?}: {e}"));
+    }
+    for choice in ["black", "white"] {
+        registry
+            .set_user(
+                "radiance_hdr_export.background",
+                SettingValue::Text(choice.to_owned()),
+            )
+            .unwrap_or_else(|e| panic!("registry must accept background={choice:?}: {e}"));
+    }
+
+    // The number digits stay inside the one-to-twelve padding range and the
+    // exposure stays at zero or above.
+    assert!(
+        registry
+            .set_user("radiance_hdr_export.number_digits", SettingValue::Int(8))
+            .is_ok()
+    );
+    assert!(registry
+        .set_user("radiance_hdr_export.number_digits", SettingValue::Int(0))
+        .is_err());
+    assert!(registry
+        .set_user("radiance_hdr_export.number_digits", SettingValue::Int(13))
+        .is_err());
+    assert!(registry
+        .set_user("radiance_hdr_export.exposure", SettingValue::Float(2.5))
+        .is_ok());
+    assert!(registry
+        .set_user("radiance_hdr_export.exposure", SettingValue::Float(-1.0))
+        .is_err());
+
+    // Unsupported choices and out-of-range numbers are refused everywhere the
+    // settings can enter.
+    for bad in [
+        ("radiance_hdr_export.compression", "lz4"),
+        ("radiance_hdr_export.row_order", "sideways"),
+        ("radiance_hdr_export.background", "grey"),
+    ] {
+        assert!(
+            registry
+                .set_user(bad.0, SettingValue::Text(bad.1.to_owned()))
+                .is_err(),
+            "set_user must refuse {}={:?}",
+            bad.0,
+            bad.1
+        );
+        let doc = json!({"overrides": {bad.0: bad.1}}).to_string();
+        assert!(
+            SettingsRegistry::from_json(&doc).is_err(),
+            "from_json must refuse {}={:?}",
+            bad.0,
+            bad.1
+        );
+    }
+
+    // Valid dotted values persist, audit cleanly, and round-trip through JSON,
+    // including number_start values above u32::MAX (matching validate_defaults)
+    // and the overwrite boolean switch.
+    assert!(
+        registry
+            .set_user("radiance_hdr_export.number_start", SettingValue::Int(-1))
+            .is_err(),
+        "number_start must reject negative values"
+    );
+    let above_u32_max = i64::from(u32::MAX) + 1;
+    for valid_start in [0i64, 100, above_u32_max, 5_000_000_000, i64::MAX] {
+        registry
+            .set_user(
+                "radiance_hdr_export.number_start",
+                SettingValue::Int(valid_start),
+            )
+            .unwrap_or_else(|e| {
+                panic!("registry must accept radiance_hdr_export.number_start={valid_start}: {e}")
+            });
+    }
+    assert_eq!(
+        registry.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        false,
+        "overwrite must default to false"
+    );
+    assert!(
+        SettingsRegistry::from_json(r#"{"overrides":{"radiance_hdr_export.overwrite":"yes"}}"#)
+            .is_err(),
+        "overwrite must reject non-boolean values"
+    );
+    registry
+        .set_user(
+            "radiance_hdr_export.compression",
+            SettingValue::Text("none".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.row_order",
+            SettingValue::Text("bottom_up".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.name_prefix",
+            SettingValue::Text("radiance".to_owned()),
+        )
+        .unwrap();
+    registry
+        .set_user(
+            "radiance_hdr_export.number_start",
+            SettingValue::Int(above_u32_max),
+        )
+        .unwrap();
+    registry
+        .set_user("radiance_hdr_export.overwrite", SettingValue::Bool(true))
+        .unwrap();
+    assert!(registry.audit().is_empty(), "valid dotted values must audit cleanly");
+    let reloaded = SettingsRegistry::from_json(&registry.to_json_string()).unwrap();
+    assert_eq!(reloaded.get_text("radiance_hdr_export.compression").unwrap(), "none");
+    assert_eq!(reloaded.get_text("radiance_hdr_export.row_order").unwrap(), "bottom_up");
+    assert_eq!(reloaded.get_text("radiance_hdr_export.name_prefix").unwrap(), "radiance");
+    assert_eq!(
+        reloaded.get_int("radiance_hdr_export.number_start").unwrap(),
+        above_u32_max
+    );
+    assert_eq!(
+        reloaded.get_bool("radiance_hdr_export.overwrite").unwrap(),
+        true
+    );
 }
 
 #[test]
