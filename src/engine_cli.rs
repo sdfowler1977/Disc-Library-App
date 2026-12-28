@@ -1569,13 +1569,13 @@ fn render_delay_operation(x: &Value) -> R<Value> {
                     settings
                         .set_user(
                             "render_delay.frame_rate_num",
-                            SettingValue::Int(i64::from(spec.frame_rate_num)),
+                            SettingValue::Int(i128::from(spec.frame_rate_num)),
                         )
                         .map_err(|e| e.to_string())?;
                     settings
                         .set_user(
                             "render_delay.frame_rate_den",
-                            SettingValue::Int(i64::from(spec.frame_rate_den)),
+                            SettingValue::Int(i128::from(spec.frame_rate_den)),
                         )
                         .map_err(|e| e.to_string())?;
                     settings
@@ -1585,12 +1585,12 @@ fn render_delay_operation(x: &Value) -> R<Value> {
                         )
                         .map_err(|e| e.to_string())?;
                     settings
-                        .set_user("render_delay.delay_ms", SettingValue::Int(delay_ms))
+                        .set_user("render_delay.delay_ms", SettingValue::Int(i128::from(delay_ms)))
                         .map_err(|e| e.to_string())?;
                     settings
                         .set_user(
                             "render_delay.delay_frames",
-                            SettingValue::Int(delay_frames),
+                            SettingValue::Int(i128::from(delay_frames)),
                         )
                         .map_err(|e| e.to_string())?;
                     if spec.enabled {
@@ -4096,7 +4096,7 @@ fn persist_memory_budget_changes(
             crate::memory_budget::Ceiling::Bytes(bytes) => {
                 if let Ok(signed) = i64::try_from(bytes) {
                     settings
-                        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(signed))
+                        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(i128::from(signed)))
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -4106,7 +4106,7 @@ fn persist_memory_budget_changes(
     if let Some(r) = reserve {
         if let Ok(signed) = i64::try_from(r) {
             settings
-                .set_user("memory_budget.reserve_bytes", SettingValue::Int(signed))
+                .set_user("memory_budget.reserve_bytes", SettingValue::Int(i128::from(signed)))
                 .map_err(|e| e.to_string())?;
         }
     }
@@ -7375,7 +7375,7 @@ pub(crate) fn sync_daemon_endpoints_from_settings(
         ("daemon.advertise", SettingValue::Bool(cfg.advertise)),
         (
             "daemon.serve_port",
-            SettingValue::Int(i64::from(
+            SettingValue::Int(i128::from(
                 crate::overrides::resolve_serve_port(&cfg.extra)
                     .value
                     .unwrap_or(crate::serve_controls::SERVE_PORT),
@@ -7491,14 +7491,14 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         let parsed = raw
             .parse::<u32>()
             .map_err(|_| format!("Invalid --max-fanout-frames override: {raw:?}"))?;
-        reg.set_session("stream.max_fanout_frames", SettingValue::Int(i64::from(parsed)))
+        reg.set_session("stream.max_fanout_frames", SettingValue::Int(i128::from(parsed)))
             .map_err(|e| e.to_string())?;
     }
     if let Some((_, raw)) = crate::overrides::get_cli_override("stream_max_buffer_frames") {
         let parsed = raw
             .parse::<u32>()
             .map_err(|_| format!("Invalid --max-buffer-frames override: {raw:?}"))?;
-        reg.set_session("stream.max_buffer_frames", SettingValue::Int(i64::from(parsed)))
+        reg.set_session("stream.max_buffer_frames", SettingValue::Int(i128::from(parsed)))
             .map_err(|e| e.to_string())?;
     }
     for (setting_key, cli_key) in [
@@ -11371,10 +11371,10 @@ fn profile_settings(
         SettingValue::Text(profile.name.clone()),
     )];
     if profile.video.width >= 2 && profile.video.width % 2 == 0 {
-        updates.push(("video.canvas_width", SettingValue::Int(i64::from(profile.video.width))));
+        updates.push(("video.canvas_width", SettingValue::Int(i128::from(profile.video.width))));
     }
     if profile.video.height >= 2 && profile.video.height % 2 == 0 {
-        updates.push(("video.canvas_height", SettingValue::Int(i64::from(profile.video.height))));
+        updates.push(("video.canvas_height", SettingValue::Int(i128::from(profile.video.height))));
     }
     let out_w = if profile.video.output_width > 0 {
         profile.video.output_width
@@ -11387,25 +11387,25 @@ fn profile_settings(
         profile.video.height
     };
     if out_w >= 2 && out_w % 2 == 0 {
-        updates.push(("video.output_width", SettingValue::Int(i64::from(out_w))));
+        updates.push(("video.output_width", SettingValue::Int(i128::from(out_w))));
     }
     if out_h >= 2 && out_h % 2 == 0 {
-        updates.push(("video.output_height", SettingValue::Int(i64::from(out_h))));
+        updates.push(("video.output_height", SettingValue::Int(i128::from(out_h))));
     }
     if profile.video.frame_rate_numerator > 0 {
         updates.push((
             "video.fps_num",
-            SettingValue::Int(i64::from(profile.video.frame_rate_numerator)),
+            SettingValue::Int(i128::from(profile.video.frame_rate_numerator)),
         ));
         updates.push((
             "video.fps_den",
-            SettingValue::Int(i64::from(profile.video.frame_rate_denominator.max(1))),
+            SettingValue::Int(i128::from(profile.video.frame_rate_denominator.max(1))),
         ));
     }
     if profile.audio.sample_rate_hz > 0 {
         updates.push((
             "audio.sample_rate_hz",
-            SettingValue::Int(i64::from(profile.audio.sample_rate_hz)),
+            SettingValue::Int(i128::from(profile.audio.sample_rate_hz)),
         ));
     }
     if let Some(layout) = map_profile_audio_channels(profile.audio.channels) {
@@ -11433,7 +11433,7 @@ fn profile_settings(
     }
     if profile.encoder.video_bitrate_kbps > 0 {
         if let Ok(kbps) = i64::try_from(profile.encoder.video_bitrate_kbps) {
-            updates.push(("output.video_bitrate_kbps", SettingValue::Int(kbps)));
+            updates.push(("output.video_bitrate_kbps", SettingValue::Int(i128::from(kbps))));
         }
     }
     if let Some(preset) = map_profile_encoder_preset(&profile.encoder.preset) {
@@ -12622,6 +12622,8 @@ pub(crate) fn settings_rpc(method: &str, params: &Value) -> R<Value> {
                         ValueType::Int => s
                             .trim()
                             .parse::<i64>()
+                            .map(i128::from)
+                            .or_else(|_| s.trim().parse::<u64>().map(i128::from))
                             .ok()
                             .map(SettingValue::Int),
                         ValueType::Float => s

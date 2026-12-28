@@ -2966,12 +2966,12 @@ impl ProductDestinationSink {
                     None
                 }
             });
-            let raw = if stream_cfg.audio_bitrate_explicit {
-                i64::from(stream_cfg.audio_bitrate_kbps)
+            let raw: i128 = if stream_cfg.audio_bitrate_explicit {
+                i128::from(stream_cfg.audio_bitrate_kbps)
             } else if let Some(val) = output_explicit {
                 val
             } else {
-                i64::from(stream_cfg.audio_bitrate_kbps)
+                i128::from(stream_cfg.audio_bitrate_kbps)
             };
             if applications && raw > 576 {
                 return Err("48 kHz stereo AAC-LC supports at most 576 kbps".into());
