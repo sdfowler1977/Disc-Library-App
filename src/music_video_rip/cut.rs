@@ -169,7 +169,7 @@ fn cut_mp4(
     overwrite: bool,
     policy: &BudgetPolicy,
 ) -> R<CutOutcome> {
-    let tracks = mp4::read_tracks(source)?;
+    let tracks = super::mp4_tracks(source)?;
     let video = tracks
         .iter()
         .find(|track| track.is_video())
@@ -513,7 +513,7 @@ pub fn clip_bounds_ms(source: &Path, start_ms: u64, end_ms: u64) -> R<(u64, u64)
             Ok((cut_start, end_ms.max(cut_start)))
         }
         _ => {
-            let tracks = mp4::read_tracks(source)?;
+            let tracks = super::mp4_tracks(source)?;
             let video = tracks
                 .iter()
                 .find(|track| track.is_video())
@@ -619,12 +619,52 @@ pub fn clip_chapters(source: &Path, start_ms: u64, end_ms: u64) -> R<Vec<MarkerS
 
 /// Write the tags the writer itself does not hold into a finished file.
 pub fn apply_mp4_tags(target: &Path, tags: &TrackTags) -> R<()> {
+    use crate::audio_track_splitter::mp4_audio::{patched_movie_header, rebase_moof_box};
+    use std::io::{Read, Seek, SeekFrom, Write};
+
     if tags.is_empty() {
         return Ok(());
     }
-    let bytes = std::fs::read(target).map_err(|e| format!("Cannot read {}: {e}", target.display()))?;
-    let patched = crate::audio_track_splitter::mp4_audio::patch_mp4_tags(&bytes, tags)?;
-    std::fs::write(target, patched).map_err(|e| format!("Cannot write {}: {e}", target.display()))
+    super::check_output_target(target, true)?;
+    let io = |e: std::io::Error| format!("Cannot update {}: {e}", target.display());
+    let mut source = File::open(target).map_err(io)?;
+    let len = source.metadata().map_err(io)?.len();
+    let atoms = mp4::scan_top_level_atoms(&mut source, len)?;
+    if atoms.last().map(|a| a.pos + a.size) != Some(len) {
+        return Err("Incomplete MP4 box at end of file".into());
+    }
+    let movie = atoms.iter().find(|a| a.tag == *b"moov").ok_or("Missing movie header")?;
+    let policy = crate::memory_budget::shared_system_policy();
+    let art = tags.cover.as_ref().map_or(0, |image| image.data.len() as u64);
+    let fragment = atoms.iter().filter(|a| a.tag == *b"moof").map(|a| a.size).max().unwrap_or(0);
+    let working = movie.size.saturating_add(art).saturating_mul(6)
+        .saturating_add(fragment.saturating_mul(4));
+    let _lease = super::acquire_budget(&policy, "mp4_metadata", working)?;
+    let body = mp4::top_level_box(target, b"moov")?;
+    let end = movie.pos + movie.size;
+    let (header, delta) = patched_movie_header(&body, tags, len, movie.pos, end)?;
+    let staged = super::StagedOutput::new(target)?;
+    let mut out = File::create_new(&staged.path).map_err(io)?;
+    for atom in &atoms {
+        if atom.pos == movie.pos {
+            out.write_all(&header).map_err(io)?;
+            continue;
+        }
+        source.seek(SeekFrom::Start(atom.pos)).map_err(io)?;
+        if atom.tag == *b"moof" && atom.pos >= end && delta != 0 {
+            let size = usize::try_from(atom.size).map_err(|_| "MP4 fragment header too large")?;
+            let mut raw = vec![0; size];
+            source.read_exact(&mut raw).map_err(io)?;
+            let rebased = rebase_moof_box(&raw, &raw[atom.header_len as usize..], len, movie.pos, end, delta)?;
+            out.write_all(&rebased).map_err(io)?;
+        } else if std::io::copy(&mut (&mut source).take(atom.size), &mut out).map_err(io)? != atom.size {
+            return Err("Recording changed during tag update".into());
+        }
+    }
+    out.sync_all().map_err(io)?;
+    drop(out);
+    drop(source);
+    staged.publish(target, true)
 }
 
 /// Cut one clip out of an ISO base media recording and write it as

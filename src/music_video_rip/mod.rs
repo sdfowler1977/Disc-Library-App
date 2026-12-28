@@ -163,6 +163,17 @@ pub(crate) fn active_memory_policy() -> MemoryPolicy {
     }
 }
 
+fn mp4_tracks(path: &Path) -> R<crate::media_pipeline::mp4::BudgetedMp4Tracks> {
+    let yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    crate::media_pipeline::mp4::read_tracks_budgeted(path, yolo).map_err(|error| {
+        if error.contains("memory budget") {
+            format!("music_video_rip: MP4 memory budget ceiling: {error}")
+        } else {
+            error
+        }
+    })
+}
+
 /// Recognize the container format of `path` by reading only its leading 32
 /// bytes instead of loading the entire media file into memory.
 pub(crate) fn detect_file_format(path: &Path) -> Option<InputFormat> {

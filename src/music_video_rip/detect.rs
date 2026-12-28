@@ -346,7 +346,7 @@ struct TempoTracker {
 }
 
 impl TempoTracker {
-    const RECENT_CAP: usize = 64;
+    const INITIAL_RECENT_RESERVE: usize = 64;
     const INITIAL_BIN_RESERVE: usize = 64;
     const INITIAL_STEP_RESERVE: usize = 64;
     /// Log-period bin width (~0.5% per bin; exact period is recovered from the
@@ -360,7 +360,7 @@ impl TempoTracker {
         (std::mem::size_of::<i64>() + std::mem::size_of::<(f64, u64)>() + 32) as u64;
 
     fn estimate_bytes() -> u64 {
-        (Self::RECENT_CAP as u64)
+        (Self::INITIAL_RECENT_RESERVE as u64)
             .saturating_mul(std::mem::size_of::<u64>() as u64)
             .saturating_add(Self::BIN_ENTRY_BYTES.saturating_mul(Self::INITIAL_BIN_RESERVE as u64))
             .saturating_add(
@@ -406,7 +406,7 @@ impl TempoTracker {
             bins: BTreeMap::new(),
             step_best: BTreeMap::new(),
             step_best_reserved: 0,
-            recent: VecDeque::with_capacity(Self::RECENT_CAP),
+            recent: VecDeque::with_capacity(Self::INITIAL_RECENT_RESERVE),
             total_changes: 0,
         }
     }
@@ -422,6 +422,15 @@ impl TempoTracker {
         let max_useful_delta = self.max_period_ms * 1.51;
         let min_useful_delta = self.min_period_ms / 2.01;
 
+        // Retain every observation that can still support a configured tempo.
+        while self.recent.front().is_some_and(|&t| time_ms.saturating_sub(t) as f64 > max_useful_delta) {
+            self.recent.pop_front();
+        }
+        if self.recent.len() == self.recent.capacity() {
+            let additional = self.recent.capacity().max(1);
+            reserve((additional as u64).saturating_mul(std::mem::size_of::<u64>() as u64))?;
+            self.recent.try_reserve_exact(additional).map_err(|e| format!("Tempo history: {e}"))?;
+        }
         for &prev in &self.recent {
             let delta = time_ms.saturating_sub(prev);
             if delta == 0 {
@@ -497,9 +506,6 @@ impl TempoTracker {
         self.step_best.clear();
         self.total_changes += 1;
 
-        if self.recent.len() >= Self::RECENT_CAP {
-            self.recent.pop_front();
-        }
         self.recent.push_back(time_ms);
         Ok(())
     }
@@ -1210,9 +1216,7 @@ fn analyse_sound_mp4(
         spectral_hop_ms: settings.frame_hop_ms.max(1),
         ..SoundAnalysis::default()
     };
-    let Ok(tracks) = mp4::read_tracks(path) else {
-        return Ok(empty());
-    };
+    let tracks = super::mp4_tracks(path)?;
     let mut audio_tracks: Vec<&Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
     if audio_tracks.is_empty() {
         return Ok(empty());
@@ -1986,7 +1990,7 @@ fn analyse_pictures_mp4(
     settings: &DetectSettings,
     policy: &BudgetPolicy,
 ) -> R<PictureAnalysis> {
-    let tracks = mp4::read_tracks(path)?;
+    let tracks = super::mp4_tracks(path)?;
     let Some(video) = tracks.iter().find(|track| track.is_video()) else {
         return Ok(PictureAnalysis::default());
     };
@@ -2368,10 +2372,12 @@ fn extreme_share(grid: &[u8], black_luma: u32, title_card_extreme_percent: u32) 
 /// carries the confidence the evidence gives it, and one that is not strong
 /// enough is refused with the reason it was refused.
 fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSettings) -> Detection {
-    let mut candidates: Vec<u64> = Vec::new();
-    let push = |time: u64, candidates: &mut Vec<u64>| {
-        if !candidates.iter().any(|other| time.abs_diff(*other) <= settings.boundary_window_ms) {
-            candidates.push(time);
+    let mut candidates = std::collections::BTreeSet::new();
+    let push = |time: u64, candidates: &mut std::collections::BTreeSet<u64>| {
+        let lo = time.saturating_sub(settings.boundary_window_ms);
+        let hi = time.saturating_add(settings.boundary_window_ms);
+        if candidates.range(lo..=hi).next().is_none() {
+            candidates.insert(time);
         }
     };
     for (start, duration) in &sound.silence_runs {
@@ -2382,9 +2388,10 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
             // silence run, anchor the boundary on the shot change so the cut
             // starts cleanly on the new video's opening key frame rather than
             // snapping back into the previous clip.
-            let anchored = pictures
-                .shot_changes
+            let first = pictures.shot_changes.partition_point(|&shot| shot < *start);
+            let anchored = pictures.shot_changes[first..]
                 .iter()
+                .take_while(|&&shot| shot <= sil_end.saturating_add(settings.boundary_window_ms))
                 .copied()
                 .filter(|&shot| {
                     shot >= *start
@@ -2408,7 +2415,6 @@ fn join(sound: &SoundAnalysis, pictures: &PictureAnalysis, settings: &DetectSett
     for time in &pictures.overlay_changes {
         push(*time, &mut candidates);
     }
-    candidates.sort_unstable();
 
     let duration_ms = sound.duration_ms.max(pictures.duration_ms);
     let mut segments: Vec<Segment> = Vec::new();
@@ -2542,10 +2548,8 @@ fn audio_evidence(sound: &SoundAnalysis, time_ms: u64, settings: &DetectSettings
         evidence.spectral_change = (peak / 100.0).clamp(0.0, 1.0);
     }
     let onset_window = settings.onset_match_ms.max(hop);
-    evidence.onset_aligned = sound
-        .onsets
-        .iter()
-        .any(|onset| onset.abs_diff(time_ms) <= onset_window);
+    let first = sound.onsets.partition_point(|&t| t < time_ms.saturating_sub(onset_window));
+    evidence.onset_aligned = sound.onsets.get(first).is_some_and(|t| t.abs_diff(time_ms) <= onset_window);
     evidence.repeat_match = repeat_match(sound, time_ms, settings);
     evidence
 }
@@ -2582,9 +2586,8 @@ fn repeat_match(sound: &SoundAnalysis, time_ms: u64, settings: &DetectSettings) 
 /// little away from the boundary is the same change.
 fn video_evidence(pictures: &PictureAnalysis, time_ms: u64, window_ms: u64) -> VideoEvidence {
     let near = |times: &[u64]| {
-        times
-            .iter()
-            .any(|time| time.abs_diff(time_ms) <= window_ms)
+        let start = times.partition_point(|&t| t < time_ms.saturating_sub(window_ms));
+        times.get(start).is_some_and(|t| t.abs_diff(time_ms) <= window_ms)
     };
     VideoEvidence {
         available: pictures.available,
@@ -3019,7 +3022,7 @@ mod tests {
 
     #[test]
     fn tempo_tracker_accounts_for_scratch_map_before_allocating() {
-        let recent_and_bins_only = (TempoTracker::RECENT_CAP as u64)
+        let recent_and_bins_only = (TempoTracker::INITIAL_RECENT_RESERVE as u64)
             .saturating_mul(std::mem::size_of::<u64>() as u64)
             .saturating_add(TempoTracker::BIN_ENTRY_BYTES.saturating_mul(64));
         assert!(

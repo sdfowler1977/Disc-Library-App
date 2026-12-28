@@ -2638,14 +2638,14 @@ pub fn read_mp4_title(path: &Path) -> R<Option<String>> {
 }
 
 #[derive(Clone, Copy)]
-struct TopLevelAtom {
-    tag: [u8; 4],
-    pos: u64,
-    header_len: u64,
-    size: u64,
+pub(crate) struct TopLevelAtom {
+    pub(crate) tag: [u8; 4],
+    pub(crate) pos: u64,
+    pub(crate) header_len: u64,
+    pub(crate) size: u64,
 }
 
-fn scan_top_level_atoms(file: &mut File, file_len: u64) -> R<Vec<TopLevelAtom>> {
+pub(crate) fn scan_top_level_atoms(file: &mut File, file_len: u64) -> R<Vec<TopLevelAtom>> {
     let mut atoms = Vec::new();
     let mut pos = 0u64;
     while pos + 8 <= file_len {

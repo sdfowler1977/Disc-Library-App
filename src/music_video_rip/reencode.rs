@@ -128,7 +128,7 @@ pub(crate) fn cut_mp4_reencoded_with_options(
     overwrite: bool,
     policy: &BudgetPolicy,
 ) -> R<CutOutcome> {
-    let tracks = mp4::read_tracks(source)?;
+    let tracks = super::mp4_tracks(source)?;
     let video = tracks
         .iter()
         .find(|track| track.is_video())
@@ -313,7 +313,7 @@ fn cut_mp4_reencoded_to_mkv(
     track_tags: &TrackTags,
     policy: &BudgetPolicy,
 ) -> R<CutOutcome> {
-    let tracks = mp4::read_tracks(source)?;
+    let tracks = super::mp4_tracks(source)?;
     let video = tracks
         .iter()
         .find(|track| track.is_video())

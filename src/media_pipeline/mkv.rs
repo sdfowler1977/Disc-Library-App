@@ -1795,10 +1795,22 @@ fn read_file_ebml_size(file: &mut File, limit: u64) -> R<Option<(Option<u64>, u6
     Ok(Some((if all_ones { None } else { Some(val) }, after)))
 }
 
-fn read_file_exact_into(file: &mut File, len: usize, buf: &mut Vec<u8>) -> R<()> {
+fn read_file_exact_into(
+    file: &mut File,
+    len: usize,
+    buf: &mut Vec<u8>,
+    lease: &mut disc_library::memory_budget::BudgetLease,
+) -> R<()> {
     buf.clear();
-    buf.try_reserve(len)
-        .map_err(|_| format!("Cannot allocate {len} bytes for Matroska element"))?;
+    if len > buf.capacity() {
+        // The same scratch allocation is reused across clusters. Charge the
+        // peak once, before accepting an element length from the container.
+        lease.resize("mkv_element", len as u64, false)
+            .map_err(|e| format!("Matroska memory budget ceiling: {e}"))?;
+        buf.try_reserve_exact(len)
+            .map_err(|_| format!("Cannot allocate {len} bytes for Matroska element"))?;
+        lease.resize("mkv_element", buf.capacity() as u64, false)?;
+    }
     buf.resize(len, 0);
     file.read_exact(buf)
         .map_err(|e| format!("Read Matroska element ({len} bytes): {e}"))?;
@@ -1826,6 +1838,7 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
     };
     let mut duration_raw = 0f64;
     let mut buf = Vec::new();
+    let mut scratch_lease = disc_library::memory_budget::BudgetLease::empty();
 
     while let Some((id, _)) = read_file_ebml_id(&mut file, file_len)? {
         let Some((sz, data_start)) = read_file_ebml_size(&mut file, file_len)? else {
@@ -1859,23 +1872,23 @@ pub fn read_mkv_metadata(path: &Path) -> R<MkvMetadata> {
             let len = (cend.saturating_sub(cdata)) as usize;
             match cid {
                 0x1549_A966 => {
-                    read_file_exact_into(&mut file, len, &mut buf)?;
+                    read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
                     parse_mkv_info(&buf, &mut meta, &mut duration_raw);
                 }
                 0x1654_AE6B => {
-                    read_file_exact_into(&mut file, len, &mut buf)?;
+                    read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
                     meta.tracks = parse_mkv_track_entries(&buf);
                 }
                 0x1043_A770 => {
-                    read_file_exact_into(&mut file, len, &mut buf)?;
+                    read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
                     meta.chapters = parse_mkv_chapters(&buf);
                 }
                 0x1254_C367 => {
-                    read_file_exact_into(&mut file, len, &mut buf)?;
+                    read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
                     meta.tags.extend(parse_mkv_tags(&buf));
                 }
                 0x1941_A469 => {
-                    read_file_exact_into(&mut file, len, &mut buf)?;
+                    read_file_exact_into(&mut file, len, &mut buf, &mut scratch_lease)?;
                     meta.attachments.extend(parse_mkv_attachments(&buf));
                 }
                 _ => {
@@ -1915,6 +1928,7 @@ pub fn stream_mkv_blocks(
     let mut duration_raw = 0f64;
     let mut max_pts_ms = 0u64;
     let mut scratch = Vec::new();
+    let mut scratch_lease = disc_library::memory_budget::BudgetLease::empty();
     let mut stopped = false;
 
     while !stopped {
@@ -1946,27 +1960,27 @@ pub fn stream_mkv_blocks(
             match cid {
                 0x1549_A966 => {
                     let len = (cend.saturating_sub(cdata)) as usize;
-                    read_file_exact_into(&mut file, len, &mut scratch)?;
+                    read_file_exact_into(&mut file, len, &mut scratch, &mut scratch_lease)?;
                     parse_mkv_info(&scratch, &mut meta, &mut duration_raw);
                 }
                 0x1654_AE6B => {
                     let len = (cend.saturating_sub(cdata)) as usize;
-                    read_file_exact_into(&mut file, len, &mut scratch)?;
+                    read_file_exact_into(&mut file, len, &mut scratch, &mut scratch_lease)?;
                     meta.tracks = parse_mkv_track_entries(&scratch);
                 }
                 0x1043_A770 => {
                     let len = (cend.saturating_sub(cdata)) as usize;
-                    read_file_exact_into(&mut file, len, &mut scratch)?;
+                    read_file_exact_into(&mut file, len, &mut scratch, &mut scratch_lease)?;
                     meta.chapters = parse_mkv_chapters(&scratch);
                 }
                 0x1254_C367 => {
                     let len = (cend.saturating_sub(cdata)) as usize;
-                    read_file_exact_into(&mut file, len, &mut scratch)?;
+                    read_file_exact_into(&mut file, len, &mut scratch, &mut scratch_lease)?;
                     meta.tags.extend(parse_mkv_tags(&scratch));
                 }
                 0x1941_A469 => {
                     let len = (cend.saturating_sub(cdata)) as usize;
-                    read_file_exact_into(&mut file, len, &mut scratch)?;
+                    read_file_exact_into(&mut file, len, &mut scratch, &mut scratch_lease)?;
                     meta.attachments.extend(parse_mkv_attachments(&scratch));
                 }
                 0x1F43_B675 => {
@@ -1995,13 +2009,13 @@ pub fn stream_mkv_blocks(
                         let blen = (bend.saturating_sub(bdata)) as usize;
                         match bid {
                             0xE7 => {
-                                read_file_exact_into(&mut file, blen, &mut scratch)?;
+                                read_file_exact_into(&mut file, blen, &mut scratch, &mut scratch_lease)?;
                                 let raw_ts = read_ebml_uint_slice(&scratch);
                                 cluster_ts_ms =
                                     raw_ts.saturating_mul(meta.timestamp_scale) / 1_000_000;
                             }
                             0xA3 => {
-                                read_file_exact_into(&mut file, blen, &mut scratch)?;
+                                read_file_exact_into(&mut file, blen, &mut scratch, &mut scratch_lease)?;
                                 if let Some((tn, rel, flags, frames)) = parse_block_frames(&scratch) {
                                     let scaled_rel =
                                         (rel as i64 * meta.timestamp_scale as i64) / 1_000_000;
@@ -2020,7 +2034,7 @@ pub fn stream_mkv_blocks(
                                 }
                             }
                             0xA0 => {
-                                read_file_exact_into(&mut file, blen, &mut scratch)?;
+                                read_file_exact_into(&mut file, blen, &mut scratch, &mut scratch_lease)?;
                                 let mut block_slice: Option<&[u8]> = None;
                                 let mut dur_ms: Option<u64> = None;
                                 let mut has_ref = false;

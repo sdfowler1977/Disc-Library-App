@@ -232,7 +232,7 @@ fn stream_title(path: &Path) -> Option<String> {
             None
         }
         _ => {
-            let tracks = crate::media_pipeline::mp4::read_tracks(path).ok()?;
+            let tracks = super::mp4_tracks(path).ok()?;
             for track in tracks.iter().filter(|track| track.is_video()) {
                 let name = clean(&track.name);
                 if !name.is_empty() {

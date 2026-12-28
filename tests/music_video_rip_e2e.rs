@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 
 use disc_library::audio_track_splitter::audio_codecs::{ogg, opus, PcmTrack};
 use disc_library::audio_track_splitter::mkv_audio;
-use disc_library::audio_track_splitter::mp4_audio::{patch_mp4_tags, read_mp4_tags};
+use disc_library::audio_track_splitter::mp4_audio::read_mp4_tags;
 use disc_library::audio_track_splitter::stream::{detect_format, decode_input};
 use disc_library::audio_track_splitter::tags::TrackTags;
 use disc_library::media_pipeline::aac::AacEncoder;
@@ -370,9 +370,7 @@ fn company_for(capture: &Path) {
 
 /// Write the tags inside the capture, so the recording names itself.
 fn name_capture(path: &Path, tags: &TrackTags) {
-    let bytes = fs::read(path).expect("the capture is read");
-    let patched = patch_mp4_tags(&bytes, tags).expect("the tags are written");
-    fs::write(path, patched).expect("the capture is written back");
+    music_video_rip::cut::apply_mp4_tags(path, tags).expect("the tags are written");
 }
 
 /// A real PNG of one colour, written so the cover art on disk is a real

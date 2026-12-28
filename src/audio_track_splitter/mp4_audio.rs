@@ -1286,7 +1286,7 @@ fn rebase_container_box(
 
 /// Shift explicit `tfhd` `base_data_offset` entries inside a fragmented MP4
 /// `moof` box when `moof` follows `moov`.
-fn rebase_moof_box(
+pub(crate) fn rebase_moof_box(
     raw_moof: &[u8],
     body: &[u8],
     input_len: u64,
@@ -1390,38 +1390,9 @@ pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
         .ok_or("MP4 file carries no moov box")?;
     let moov_span = top[moov_idx];
     let moov_body = &bytes[moov_span.body_start..moov_span.end];
-    let old_moov_len = moov_span.end - moov_span.start;
-
-    let existing_udta_body = parse_boxes_strict(moov_body)?
-        .into_iter()
-        .find(|b| b.fourcc == *b"udta")
-        .map(|b| &moov_body[b.body_start..b.end]);
-    let new_udta = patch_udta_box(existing_udta_body, tags)?;
-
-    // Iterate to a fixed point so any stco -> co64 promotion that widens moov
-    // updates all chunk offsets consistently.
-    let mut delta: i64 = 0;
-    let mut patched_moov = Vec::new();
-    let mut converged = false;
-    for _ in 0..8 {
-        patched_moov = build_patched_moov(
-            moov_body,
-            &new_udta,
-            bytes.len() as u64,
-            moov_span.start as u64,
-            moov_span.end as u64,
-            delta,
-        )?;
-        let next_delta = (patched_moov.len() as i64) - (old_moov_len as i64);
-        if next_delta == delta {
-            converged = true;
-            break;
-        }
-        delta = next_delta;
-    }
-    if !converged {
-        return Err("MP4 chunk offset rebase did not converge".into());
-    }
+    let (patched_moov, delta) = patched_movie_header(
+        moov_body, tags, bytes.len() as u64, moov_span.start as u64, moov_span.end as u64,
+    )?;
 
     let final_len = (bytes.len() as i128 + i128::from(delta))
         .try_into()
@@ -1444,14 +1415,48 @@ pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
             out.extend_from_slice(&bytes[span.start..span.end]);
         }
     }
+    parse_boxes_strict(&out)?;
+    Ok(out)
+}
 
-    // Structurally verify the patched container before returning it.
-    let verified_top = parse_boxes_strict(&out)?;
+/// Patch just the movie header so file-backed callers can stream the media data.
+pub(crate) fn patched_movie_header(
+    moov_body: &[u8],
+    tags: &TrackTags,
+    input_len: u64,
+    start: u64,
+    end: u64,
+) -> R<(Vec<u8>, i64)> {
+    let old_moov_len = i64::try_from(end - start).map_err(|_| "MP4 movie header too large")?;
+    let existing_udta_body = parse_boxes_strict(moov_body)?
+        .into_iter()
+        .find(|b| b.fourcc == *b"udta")
+        .map(|b| &moov_body[b.body_start..b.end]);
+    let new_udta = patch_udta_box(existing_udta_body, tags)?;
+
+    // Iterate to a fixed point so any stco -> co64 promotion that widens moov
+    // updates all chunk offsets consistently.
+    let mut delta: i64 = 0;
+    let patched_moov = loop {
+        let header = build_patched_moov(moov_body, &new_udta, input_len, start, end, delta)?;
+        let next_delta = header.len() as i64 - old_moov_len;
+        if next_delta == delta {
+            break header;
+        }
+        // After the initial tag edit the only possible further growth is
+        // promotion of a finite number of offset tables to 64-bit offsets.
+        if delta != 0 && next_delta < delta {
+            return Err("MP4 chunk offset rebase did not converge".into());
+        }
+        delta = next_delta;
+    };
+
+    let verified_top = parse_boxes_strict(&patched_moov)?;
     let verified_moov = verified_top
         .iter()
         .find(|b| b.fourcc == *b"moov")
         .ok_or("Patched MP4 verification failed: missing moov box")?;
-    let out_traks = parse_boxes_strict(&out[verified_moov.body_start..verified_moov.end])?
+    let out_traks = parse_boxes_strict(&patched_moov[verified_moov.body_start..verified_moov.end])?
         .into_iter()
         .filter(|b| b.fourcc == *b"trak")
         .count();
@@ -1464,7 +1469,7 @@ pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
             "Patched MP4 verification failed: expected {in_traks} track(s), found {out_traks}"
         ));
     }
-    Ok(out)
+    Ok((patched_moov, delta))
 }
 
 /// Encode one PCM track into the bytes of one M4A file.
