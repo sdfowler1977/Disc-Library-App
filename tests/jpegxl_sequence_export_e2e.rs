@@ -213,6 +213,8 @@ fn command(data: &Path, args: &[&str]) -> Command {
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_BIT_DEPTH",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_QUALITY",
+        "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_WORKERS",
+        "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_YOLO",
     ] {
         command.env_remove(name);
     }
@@ -641,9 +643,13 @@ fn the_served_surface_publishes_and_runs_the_operation() {
         "frame_step",
         "bit_depth",
         "quality",
+        "workers",
+        "yolo",
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
     }
+    assert_eq!(properties["workers"]["type"], json!("integer"));
+    assert_eq!(properties["yolo"]["type"], json!("boolean"));
     assert_eq!(
         properties["bit_depth"]["type"],
         json!(["integer", "string"]),
@@ -790,6 +796,8 @@ fn the_operations_widget_carries_the_jpeg_xl_control_and_a_valid_digest() {
         "frame_step",
         "bit_depth",
         "quality",
+        "workers",
+        "yolo",
     ] {
         assert!(
             fields.contains(&field.to_owned()),
@@ -808,4 +816,715 @@ fn the_operations_widget_carries_the_jpeg_xl_control_and_a_valid_digest() {
         declared, computed,
         "operations.dzv3 content_digest must match sha256 of canonical sorted-key JSON"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Independent ISO/IEC 18181-1 codestream conformance verifier (does not use
+// `jpegxl::decode`).
+// ---------------------------------------------------------------------------
+
+struct IsoBitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+impl<'a> IsoBitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read(&mut self, n: u32) -> Result<u64, String> {
+        let mut v = 0u64;
+        for i in 0..n {
+            let at = self.bit_pos + i as usize;
+            let b = *self
+                .data
+                .get(at / 8)
+                .ok_or_else(|| format!("EOF reading bit {at}"))?;
+            v |= u64::from((b >> (at % 8)) & 1) << i;
+        }
+        self.bit_pos += n as usize;
+        Ok(v)
+    }
+
+    fn peek(&self, n: u32) -> u32 {
+        let mut v = 0u32;
+        for i in 0..n {
+            let at = self.bit_pos + i as usize;
+            let b = self.data.get(at / 8).copied().unwrap_or(0);
+            v |= u32::from((b >> (at % 8)) & 1) << i;
+        }
+        v
+    }
+
+    fn consume(&mut self, n: usize) -> Result<(), String> {
+        if self.bit_pos + n > self.data.len() * 8 {
+            return Err("EOF consuming bits".to_owned());
+        }
+        self.bit_pos += n;
+        Ok(())
+    }
+
+    fn zero_pad_to_byte(&mut self) -> Result<(), String> {
+        let rem = self.bit_pos % 8;
+        if rem != 0 {
+            let pad = self.read((8 - rem) as u32)?;
+            if pad != 0 {
+                return Err(format!("non-zero ZeroPadToByte bits: {pad:#x}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn u32_dist(&mut self, dist: [(u32, u32); 4]) -> Result<u32, String> {
+        let sel = self.read(2)? as usize;
+        let (base, bits) = dist[sel];
+        let extra = if bits > 0 { self.read(bits)? as u32 } else { 0 };
+        Ok(base + extra)
+    }
+
+    fn u64_val(&mut self) -> Result<u64, String> {
+        match self.read(2)? {
+            0 => Ok(0),
+            1 => Ok(self.read(4)? + 1),
+            2 => Ok(self.read(8)? + 17),
+            _ => {
+                let mut v = self.read(12)?;
+                let mut shift = 12u32;
+                while self.read(1)? == 1 {
+                    if shift == 60 {
+                        v |= self.read(4)? << shift;
+                        break;
+                    }
+                    v |= self.read(8)? << shift;
+                    shift += 8;
+                }
+                Ok(v)
+            }
+        }
+    }
+
+    fn varlen_u16(&mut self) -> Result<usize, String> {
+        if self.read(1)? == 0 {
+            return Ok(0);
+        }
+        let nbits = self.read(4)? as u32;
+        if nbits == 0 {
+            Ok(1)
+        } else {
+            Ok((self.read(nbits)? as usize) + (1usize << nbits))
+        }
+    }
+}
+
+fn iso_reverse_bits(mut code: u32, len: u8) -> usize {
+    let mut rev = 0u32;
+    for _ in 0..len {
+        rev = (rev << 1) | (code & 1);
+        code >>= 1;
+    }
+    rev as usize
+}
+
+fn iso_build_huff(lengths: &[u8], max_bits: u8) -> Result<Vec<(u16, u8)>, String> {
+    let size = 1usize << max_bits;
+    let mut table = vec![(u16::MAX, 0u8); size];
+    let mut bl_count = [0u32; 16];
+    let mut used = 0usize;
+    let mut lone = 0u16;
+    for (sym, &len) in lengths.iter().enumerate() {
+        if len > max_bits {
+            return Err(format!("code length {len} > {max_bits}"));
+        }
+        if len > 0 {
+            bl_count[len as usize] += 1;
+            used += 1;
+            lone = sym as u16;
+        }
+    }
+    if used == 0 {
+        return Err("empty huffman code".to_owned());
+    }
+    if used == 1 {
+        table.fill((lone, 0));
+        return Ok(table);
+    }
+    let mut next_code = [0u32; 16];
+    let mut code = 0u32;
+    for b in 1..=max_bits as usize {
+        code = (code + bl_count[b - 1]) << 1;
+        next_code[b] = code;
+    }
+    for (sym, &len) in lengths.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let c = next_code[len as usize];
+        next_code[len as usize] += 1;
+        let rev = iso_reverse_bits(c, len);
+        let step = 1usize << len;
+        let mut idx = rev;
+        while idx < size {
+            table[idx] = (sym as u16, len);
+            idx += step;
+        }
+    }
+    if table.iter().any(|&(s, _)| s == u16::MAX) {
+        return Err("incomplete huffman code".to_owned());
+    }
+    Ok(table)
+}
+
+struct IsoEntropy {
+    split_exponent: u32,
+    msb: u32,
+    lsb: u32,
+    alphabet_size: usize,
+    table: Vec<(u16, u8)>,
+}
+
+impl IsoEntropy {
+    fn read_header(r: &mut IsoBitReader, num_contexts: usize) -> Result<Self, String> {
+        if r.read(1)? != 0 {
+            return Err("unexpected LZ77".to_owned());
+        }
+        if num_contexts > 1 {
+            if r.read(1)? != 1 {
+                return Err("expected simple context map".to_owned());
+            }
+            let bits = r.read(2)? as u32;
+            for _ in 0..num_contexts {
+                if bits > 0 {
+                    let _ = r.read(bits)?;
+                }
+            }
+        }
+        if r.read(1)? != 1 {
+            return Err("expected prefix code".to_owned());
+        }
+        let split_exponent = r.read(4)? as u32;
+        let mut msb = 0u32;
+        let mut lsb = 0u32;
+        if split_exponent != 15 {
+            let mb = (split_exponent + 1).next_power_of_two().trailing_zeros();
+            msb = r.read(mb)? as u32;
+            let lb = (split_exponent - msb + 1).next_power_of_two().trailing_zeros();
+            lsb = r.read(lb)? as u32;
+        }
+        let alphabet_size = r.varlen_u16()? + 1;
+        let table = if alphabet_size == 1 {
+            vec![(0u16, 0u8); 1 << 15]
+        } else {
+            let hskip = r.read(2)? as usize;
+            if hskip == 1 {
+                return Err("unexpected simple prefix code".to_owned());
+            }
+            const ORDER: [usize; 18] =
+                [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+            const HUFF: [(u8, u8); 16] = [
+                (2, 0), (2, 4), (2, 3), (3, 2), (2, 0), (2, 4), (2, 3), (4, 1),
+                (2, 0), (2, 4), (2, 3), (3, 2), (2, 0), (2, 4), (2, 3), (4, 5),
+            ];
+            let mut clcl = [0u8; 18];
+            let mut space = 32i32;
+            for &idx in ORDER.iter().skip(hskip) {
+                if space <= 0 {
+                    break;
+                }
+                let (bits, val) = HUFF[r.peek(4) as usize];
+                r.consume(bits as usize)?;
+                clcl[idx] = val;
+                if val != 0 {
+                    space -= 32 >> val;
+                }
+            }
+            if space != 0 {
+                return Err(format!("CLCL incomplete: space={space}"));
+            }
+            let cl_table = iso_build_huff(&clcl, 5)?;
+            let mut lengths = vec![0u8; alphabet_size];
+            let mut sym = 0usize;
+            let mut rem = 32768i32;
+            while sym < alphabet_size && rem > 0 {
+                let (val, bits) = cl_table[r.peek(5) as usize];
+                r.consume(bits as usize)?;
+                if val >= 16 {
+                    return Err(format!("unexpected repeat code {val}"));
+                }
+                lengths[sym] = val as u8;
+                sym += 1;
+                if val != 0 {
+                    rem -= 32768 >> val;
+                }
+            }
+            if rem != 0 {
+                return Err(format!("histogram incomplete: rem={rem}"));
+            }
+            iso_build_huff(&lengths, 15)?
+        };
+        Ok(Self {
+            split_exponent,
+            msb,
+            lsb,
+            alphabet_size,
+            table,
+        })
+    }
+
+    fn read_uint(&self, r: &mut IsoBitReader) -> Result<u32, String> {
+        let token = if self.alphabet_size == 1 {
+            0u32
+        } else {
+            let (sym, bits) = self.table[r.peek(15) as usize];
+            r.consume(bits as usize)?;
+            u32::from(sym)
+        };
+        let split_token = 1u32 << self.split_exponent;
+        if token < split_token {
+            return Ok(token);
+        }
+        let nbits = self.split_exponent - (self.msb + self.lsb)
+            + ((token - split_token) >> (self.msb + self.lsb));
+        let low = token & ((1u32 << self.lsb) - 1);
+        let hi = (1u32 << self.msb) | ((token >> self.lsb) & ((1u32 << self.msb) - 1));
+        let extra = r.read(nbits)? as u32;
+        Ok((((hi << nbits) | extra) << self.lsb) | low)
+    }
+}
+
+/// Independently parses and decodes a JPEG XL codestream according to ISO/IEC
+/// 18181-1 (without calling `jpegxl::decode`), returning `(width, height,
+/// bit_depth, planes)`.
+fn verify_iso_jxl_codestream(bytes: &[u8]) -> Result<(usize, usize, u32, Vec<Vec<u32>>), String> {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0x0A {
+        return Err("invalid signature".to_owned());
+    }
+    let mut r = IsoBitReader::new(bytes);
+    r.consume(16)?;
+    let small = r.read(1)? != 0;
+    let height = if small {
+        ((r.read(5)? as u32) + 1) * 8
+    } else {
+        r.u32_dist([(1, 9), (1, 13), (1, 18), (1, 30)])?
+    } as usize;
+    if r.read(3)? != 0 {
+        return Err("unexpected aspect ratio".to_owned());
+    }
+    let width = if small {
+        ((r.read(5)? as u32) + 1) * 8
+    } else {
+        r.u32_dist([(1, 9), (1, 13), (1, 18), (1, 30)])?
+    } as usize;
+
+    // ImageMetadata
+    if r.read(1)? != 0 || r.read(1)? != 0 || r.read(1)? != 0 {
+        return Err("unexpected ImageMetadata header flags".to_owned());
+    }
+    let bit_depth = r.u32_dist([(8, 0), (10, 0), (12, 0), (1, 6)])?;
+    let mod16 = r.read(1)? != 0;
+    if bit_depth > 12 && mod16 {
+        return Err("modular_16bit_sufficient must be false for >12-bit".to_owned());
+    }
+    let num_extra = r.u32_dist([(0, 0), (1, 0), (2, 4), (1, 12)])? as usize;
+    for _ in 0..num_extra {
+        let d_alpha = r.read(1)? != 0;
+        if d_alpha {
+            if bit_depth != 8 {
+                return Err(format!("d_alpha=true loses precision for {bit_depth}-bit alpha"));
+            }
+        } else {
+            let ec_type = r.u32_dist([(0, 0), (1, 0), (2, 4), (18, 6)])?;
+            if ec_type != 0 {
+                return Err(format!("expected alpha channel, got {ec_type}"));
+            }
+            if r.read(1)? != 0 {
+                return Err("unexpected float alpha".to_owned());
+            }
+            let ec_bits = r.u32_dist([(8, 0), (10, 0), (12, 0), (1, 6)])?;
+            if ec_bits != bit_depth {
+                return Err(format!("alpha bit_depth {ec_bits} != {bit_depth}"));
+            }
+            if r.u32_dist([(0, 0), (3, 0), (4, 0), (1, 3)])? != 0 {
+                return Err("unexpected alpha dim_shift".to_owned());
+            }
+            let name_len = r.u32_dist([(0, 0), (0, 4), (16, 5), (48, 10)])? as usize;
+            r.consume(name_len * 8)?;
+            let _alpha_associated = r.read(1)?;
+        }
+    }
+    if r.read(1)? != 0 || r.read(1)? != 1 || r.u64_val()? != 0 {
+        return Err("unexpected colour/extensions metadata".to_owned());
+    }
+    if r.read(1)? != 1 {
+        return Err("expected default CustomTransformData".to_owned());
+    }
+    r.zero_pad_to_byte()?;
+
+    // FrameHeader
+    if r.read(1)? != 0 || r.read(2)? != 0 || r.read(1)? != 1 || r.u64_val()? != 0 || r.read(1)? != 0
+    {
+        return Err("expected Modular RegularFrame header".to_owned());
+    }
+    if r.u32_dist([(1, 0), (2, 0), (4, 0), (8, 0)])? != 1 {
+        return Err("unexpected upsampling".to_owned());
+    }
+    for _ in 0..num_extra {
+        if r.u32_dist([(1, 0), (2, 0), (4, 0), (8, 0)])? != 1 {
+            return Err("unexpected ec_upsampling".to_owned());
+        }
+    }
+    let group_shift = r.read(2)? as u32;
+    if r.u32_dist([(1, 0), (2, 0), (3, 0), (4, 3)])? != 1 || r.read(1)? != 0 {
+        return Err("unexpected passes/crop".to_owned());
+    }
+    if r.u32_dist([(0, 0), (1, 0), (2, 0), (3, 2)])? != 0 {
+        return Err("expected kReplace blend".to_owned());
+    }
+    for _ in 0..num_extra {
+        if r.u32_dist([(0, 0), (1, 0), (2, 0), (3, 2)])? != 0 {
+            return Err("expected kReplace ec blend".to_owned());
+        }
+    }
+    if r.read(1)? != 1 {
+        return Err("expected is_last=true".to_owned());
+    }
+    let frame_name_len = r.u32_dist([(0, 0), (0, 4), (16, 5), (48, 10)])? as usize;
+    r.consume(frame_name_len * 8)?;
+    // LoopFilter must disable gab & epf for lossless output
+    if r.read(1)? != 0 || r.read(1)? != 0 || r.read(2)? != 0 || r.u64_val()? != 0 {
+        return Err("LoopFilter must disable Gaborish and EPF".to_owned());
+    }
+    if r.u64_val()? != 0 {
+        return Err("unexpected FrameHeader extensions".to_owned());
+    }
+
+    // TOC
+    let group_dim = 128usize << group_shift;
+    let xg = width.div_ceil(group_dim);
+    let yg = height.div_ceil(group_dim);
+    let num_groups = xg * yg;
+    let num_dc_groups =
+        width.div_ceil(8).div_ceil(group_dim) * height.div_ceil(8).div_ceil(group_dim);
+    let toc_entries = if num_groups == 1 {
+        1
+    } else {
+        1 + num_dc_groups + 1 + num_groups
+    };
+    if r.read(1)? != 0 {
+        return Err("unexpected permuted TOC".to_owned());
+    }
+    r.zero_pad_to_byte()?;
+    let mut sizes = Vec::with_capacity(toc_entries);
+    for _ in 0..toc_entries {
+        sizes.push(r.u32_dist([(0, 10), (1024, 14), (17408, 22), (4211712, 30)])? as usize);
+    }
+    r.zero_pad_to_byte()?;
+    let mut pos = r.bit_pos / 8;
+    let mut sections = Vec::with_capacity(toc_entries);
+    for sz in sizes {
+        let end = pos + sz;
+        if end > bytes.len() {
+            return Err("TOC section exceeds file length".to_owned());
+        }
+        sections.push(&bytes[pos..end]);
+        pos = end;
+    }
+    if pos != bytes.len() {
+        return Err("trailing bytes after TOC sections".to_owned());
+    }
+
+    let channels = 3 + num_extra;
+    let mut planes = vec![vec![0u32; width * height]; channels];
+    let mut s0 = IsoBitReader::new(sections[0]);
+    if s0.read(1)? != 1 {
+        return Err("Invalid dc_quant: DecodeDC all_default was false".to_owned());
+    }
+    if s0.read(1)? != 0 {
+        return Err("unexpected global tree".to_owned());
+    }
+    let decode_tile = |cur: &mut IsoBitReader,
+                       planes: &mut [Vec<u32>],
+                       x0: usize,
+                       y0: usize,
+                       tw: usize,
+                       th: usize|
+     -> Result<(), String> {
+        if cur.read(1)? != 0 || cur.read(1)? != 1 {
+            return Err("unexpected GroupHeader".to_owned());
+        }
+        if cur.u32_dist([(0, 0), (1, 0), (2, 4), (18, 8)])? != 0 {
+            return Err("unexpected transforms".to_owned());
+        }
+        let tree_stream = IsoEntropy::read_header(cur, 6)?;
+        let prop1 = tree_stream.read_uint(cur)?;
+        let pred = tree_stream.read_uint(cur)?;
+        let off = tree_stream.read_uint(cur)?;
+        let ml = tree_stream.read_uint(cur)?;
+        let mb = tree_stream.read_uint(cur)?;
+        if prop1 != 0 || pred != 5 || off != 0 || ml != 0 || mb != 0 {
+            return Err("unexpected MA tree".to_owned());
+        }
+        let sample_stream = IsoEntropy::read_header(cur, 1)?;
+        for plane in planes.iter_mut() {
+            for dy in 0..th {
+                for dx in 0..tw {
+                    let left = if dx > 0 {
+                        plane[(y0 + dy) * width + (x0 + dx - 1)] as i64
+                    } else if dy > 0 {
+                        plane[(y0 + dy - 1) * width + x0] as i64
+                    } else {
+                        0
+                    };
+                    let top = if dy > 0 {
+                        plane[(y0 + dy - 1) * width + (x0 + dx)] as i64
+                    } else {
+                        left
+                    };
+                    let topleft = if dx > 0 && dy > 0 {
+                        plane[(y0 + dy - 1) * width + (x0 + dx - 1)] as i64
+                    } else {
+                        left
+                    };
+                    let guess = (left + top - topleft).clamp(left.min(top), left.max(top));
+                    let tok = sample_stream.read_uint(cur)?;
+                    let diff = (((tok >> 1) as i32) ^ -((tok & 1) as i32)) as i64;
+                    let sample = guess + diff;
+                    if sample < 0 || sample >= (1i64 << bit_depth) {
+                        return Err(format!("sample {sample} out of range"));
+                    }
+                    plane[(y0 + dy) * width + (x0 + dx)] = sample as u32;
+                }
+            }
+        }
+        cur.zero_pad_to_byte()?;
+        Ok(())
+    };
+
+    if num_groups == 1 {
+        decode_tile(&mut s0, &mut planes, 0, 0, width, height)?;
+    } else {
+        if s0.read(1)? != 0
+            || s0.read(1)? != 1
+            || s0.u32_dist([(0, 0), (1, 0), (2, 4), (18, 8)])? != 0
+        {
+            return Err("unexpected global GroupHeader".to_owned());
+        }
+        s0.zero_pad_to_byte()?;
+        let base = 1 + num_dc_groups + 1;
+        for gy in 0..yg {
+            let y0 = gy * group_dim;
+            let th = group_dim.min(height - y0);
+            for gx in 0..xg {
+                let x0 = gx * group_dim;
+                let tw = group_dim.min(width - x0);
+                let mut gc = IsoBitReader::new(sections[base + gy * xg + gx]);
+                decode_tile(&mut gc, &mut planes, x0, y0, tw, th)?;
+            }
+        }
+    }
+    Ok((width, height, bit_depth, planes))
+}
+
+#[test]
+fn exported_codestreams_pass_independent_iso_18181_1_spec_verification() {
+    let scratch = Scratch::new("iso-spec");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    let pictures = fixture_pictures();
+    write_uncompressed_rgba(&source, &pictures);
+    let output = root.join("out");
+
+    let receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+        }),
+    );
+    assert_eq!(receipt["frame_count"], json!(FRAMES));
+
+    for (frame_idx, picture) in pictures.iter().enumerate() {
+        let path = output.join(format!("frame_{frame_idx:04}.jxl"));
+        let bytes = fs::read(&path).expect("read exported jxl");
+        let (w, h, bd, planes) = verify_iso_jxl_codestream(&bytes)
+            .unwrap_or_else(|e| panic!("frame {frame_idx} failed independent ISO 18181-1 check: {e}"));
+        assert_eq!((w, h, bd), (WIDTH as usize, HEIGHT as usize, 16));
+        assert_eq!(planes.len(), 4, "all 4 RGBA planes preserved");
+        let alpha = picture.alpha().expect("source alpha");
+        for (i, colour) in picture.pixels().iter().enumerate() {
+            assert_eq!(planes[0][i], u32::from(colour.r));
+            assert_eq!(planes[1][i], u32::from(colour.g));
+            assert_eq!(planes[2][i], u32::from(colour.b));
+            assert_eq!(planes[3][i], u32::from(alpha[i]));
+        }
+    }
+}
+
+#[test]
+fn the_cli_and_served_rpc_reject_path_traversal_without_writing_outside_output_dir() {
+    let scratch = Scratch::new("traversal");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+    let output = root.join("nested").join("out");
+
+    for bad_name in [
+        "../escaped_%04d",
+        "..\\escaped_%04d",
+        "sub/escaped_%04d",
+        "/abs_%04d",
+        "C:drive_%04d",
+        "..",
+    ] {
+        let refusal = cli_fails(
+            &data,
+            &[
+                "--jpeg-xl-sequence-export",
+                &json!({
+                    "source": source.to_string_lossy(),
+                    "output": output.to_string_lossy(),
+                    "name": bad_name,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            refusal.contains("jpeg_xl_sequence_export") || refusal.contains("name"),
+            "CLI refusal for {bad_name:?} must be scoped: {refusal}"
+        );
+        assert!(
+            !root.join("nested").join("escaped_0000.jxl").exists(),
+            "CLI must not write outside output for {bad_name:?}"
+        );
+        assert!(
+            !output.exists(),
+            "CLI must not create output dir on refused {bad_name:?}"
+        );
+    }
+
+    let server = Server::start(&data);
+    let bad_answer = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "name": "../escaped_%04d",
+        }),
+    );
+    let bad_text = answer_text(&bad_answer);
+    assert!(
+        bad_text.contains("jpeg_xl_sequence_export") || bad_text.contains("name"),
+        "RPC refusal must be scoped: {bad_text}"
+    );
+    assert!(
+        !root.join("nested").join("escaped_0000.jxl").exists(),
+        "RPC must not write outside output"
+    );
+    assert!(
+        !output.exists(),
+        "RPC must not create output dir on refused traversal"
+    );
+
+    // Server remains healthy for a subsequent valid export.
+    let ok_answer = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": output.to_string_lossy(),
+            "name": "clean_%04d",
+        }),
+    );
+    let ok_receipt: Value =
+        serde_json::from_str(&answer_text(&ok_answer)).expect("healthy follow-up JSON");
+    assert_eq!(ok_receipt["frame_count"], json!(FRAMES));
+    assert_eq!(files_in(&output).len(), FRAMES);
+}
+
+#[test]
+fn the_cli_and_served_rpc_schedule_parallel_workers_deterministically_and_honor_yolo() {
+    let scratch = Scratch::new("parallel-workers");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    let pictures: Vec<Picture> = (0..12).map(fixture_picture).collect();
+    write_uncompressed_rgba(&source, &pictures);
+
+    let out_single = root.join("single");
+    let out_default = root.join("default");
+    let out_yolo = root.join("yolo");
+
+    let receipt_single = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_single.to_string_lossy(),
+            "workers": 1,
+        }),
+    );
+    assert_eq!(receipt_single["workers"], json!(1));
+    assert_eq!(receipt_single["requested_workers"], json!(1));
+    assert_eq!(receipt_single["frame_count"], json!(12));
+
+    let receipt_default = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_default.to_string_lossy(),
+        }),
+    );
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if cores > 1 {
+        assert!(
+            receipt_default["workers"].as_u64().unwrap_or(0) >= 2,
+            "default export must schedule multiple CPU cores on multicore host: {receipt_default}"
+        );
+    }
+
+    // YOLO mode honors explicit worker count without host-core cap (bounded only by work items).
+    let yolo_requested = (cores + 4).min(12);
+    let receipt_yolo = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_yolo.to_string_lossy(),
+            "workers": yolo_requested,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(receipt_yolo["yolo"], json!(true));
+    assert_eq!(receipt_yolo["requested_workers"], json!(yolo_requested));
+    assert_eq!(receipt_yolo["workers"], json!(yolo_requested));
+
+    // Deterministic output order and byte-for-byte identical files across all worker counts.
+    assert_eq!(receipt_single["frames"], receipt_default["frames"]);
+    assert_eq!(receipt_single["frames"], receipt_yolo["frames"]);
+    for idx in 0..12 {
+        let name = format!("frame_{idx:04}.jxl");
+        let b1 = fs::read(out_single.join(&name)).expect("single frame");
+        let b2 = fs::read(out_default.join(&name)).expect("default frame");
+        let b3 = fs::read(out_yolo.join(&name)).expect("yolo frame");
+        assert_eq!(b1, b2, "parallel default must be byte-identical to single worker");
+        assert_eq!(b1, b3, "parallel YOLO must be byte-identical to single worker");
+    }
+
+    // Persisted settings `jpeg_xl_sequence_export.workers` flow into RPC runs.
+    let server = Server::start(&data);
+    let out_rpc = root.join("rpc");
+    let answer = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_rpc.to_string_lossy(),
+            "workers": 2,
+        }),
+    );
+    let receipt_rpc: Value =
+        serde_json::from_str(&answer_text(&answer)).expect("RPC parallel receipt JSON");
+    assert_eq!(receipt_rpc["requested_workers"], json!(2));
+    assert_eq!(receipt_rpc["frame_count"], json!(12));
+    assert_eq!(receipt_rpc["frames"], receipt_single["frames"]);
 }

@@ -3071,6 +3071,24 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "universal_auto_capture" => {
+            let action = match fields.get("action") {
+                None => "plan",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The universal auto capture action must be text")?,
+            };
+            // The allowlist is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed = crate::universal_auto_capture::allowed_fields(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown universal_auto_capture field {key:?}"));
+                }
+            }
+        }
         "speech_boost" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -7796,6 +7814,9 @@ fn operation_defaults_inner(
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
+    if name == "radiance_hdr_export" {
+        crate::radiance_hdr::validate_defaults(&values)?;
+    }
     if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
         | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
         | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
@@ -7870,6 +7891,11 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::radiance_hdr::validate_defaults(&map)?;
     }
     if let Some(field) = key.strip_prefix("spherical_video.") {
         crate::spherical_video::validate_default_field(field, value.to_json())?;
@@ -8302,6 +8328,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "universal_auto_capture"
             | "speech_boost"
             | "audio_ducking"
             | "web_page"
@@ -8718,6 +8745,8 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "dpx_sequence_export" => Some("dpx_sequence_export."),
+        "radiance_hdr_export" => Some("radiance_hdr_export."),
         "png_sequence" => Some("png_sequence."),
         "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
@@ -9598,6 +9627,8 @@ fn run_operation_inner(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "dpx_sequence_export" => crate::dpx_sequence::operation(&x),
+        "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
         "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
@@ -9629,6 +9660,7 @@ fn run_operation_inner(
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => capture_studio_widgets::operation(&x),
+        "universal_auto_capture" => crate::universal_auto_capture::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {

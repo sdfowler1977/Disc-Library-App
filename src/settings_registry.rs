@@ -2481,6 +2481,229 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             2,
         ),
+        // The universal auto capture: the shared automation both modes run.
+        // These keys are visible in both modes on purpose, because the
+        // automation they drive is the same automation in both modes.
+        descriptor(
+            "cap.universal_auto.auto_start",
+            "Start the capture on its own",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.auto_stop",
+            "Stop the capture when the playback ends",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.auto_crop",
+            "Crop the black bars automatically",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.auto_upscale",
+            "Upscale the picture automatically",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.black_luma",
+            "Luma level a black bar pixel sits under",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(25),
+            Rule::BoundedInt { min: 0, max: 255 },
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.min_area_fraction",
+            "Smallest picture the crop may keep",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(0.1),
+            Rule::Fraction,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.resource_profile",
+            "Resource profile the capture runs under",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("standard".to_owned()),
+            Rule::Choice(&["standard", "performance", "yolo"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.workers",
+            "Worker threads for capture preparation (0 = automatic topology default)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "cap.universal_auto.queue_depth",
+            "In-flight frame queue depth (0 = automatic profile default)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "cap.universal_auto.lookahead",
+            "Lookahead analysis frames (-1 = automatic profile default)",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(-1),
+            Rule::AnyInt,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "cap.universal_auto.content_start_streak",
+            "Consecutive content frames required before auto start",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(4),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.content_end_streak",
+            "Consecutive empty or silent frames required before auto stop",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(45),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.stop_after_seconds",
+            "Automatic recording duration limit in seconds (0 = disabled)",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.duration_seconds",
+            "Maximum capture duration in seconds (0 = unbounded)",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.motion_threshold",
+            "Mean frame change threshold for motion activity detection",
+            ValueType::Float,
+            Unit::Fraction,
+            SettingValue::Float(0.02),
+            Rule::Fraction,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.silence_threshold_db",
+            "Audio RMS floor below which sound counts as silence",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-50.0),
+            Rule::SilenceThresholdDb,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.codec",
+            "Video codec for universal auto capture output",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("h264".to_owned()),
+            Rule::Choice(&["h264", "hevc", "av1"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.container",
+            "Output container format for universal auto capture",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("mp4".to_owned()),
+            Rule::Choice(&["mp4", "mkv", "mov"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.rate_control",
+            "Video encoder rate control mode",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("cbr".to_owned()),
+            Rule::Choice(&["cbr", "vbr", "crf", "cqp", "lossless"]),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.keyframe_interval_seconds",
+            "Keyframe interval in seconds",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(2),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.audio_bitrate_kbps",
+            "Audio track encoding bitrate in kbps",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(192),
+            Rule::AudioBitrate,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "cap.universal_auto.accelerators",
+            "Hardware compute and media accelerator policy",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(&["auto", "cpu", "gpu", "npu", "media"]),
+            BOTH_MODES,
+            2,
+        ),
         // The encode: how the finished file is written.
         descriptor(
             "enc.target_height",
@@ -5818,6 +6041,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "dpx_sequence_export",
+        "DPX image-sequence export (source or timeline, output, first, last, count, bit_depth, endianness, descriptor, transfer, name_template, name_start, resource_mode, workers, read_cache_frames, probe_cache_frames, memory_budget_mb)",
+        "{}",
+    ),
+    (
+        "radiance_hdr_export",
+        "Radiance HDR image-sequence export (source, output_dir, compression, exposure, row_order, start_frame, end_frame, frame_rate, name_prefix, number_digits, number_start, background, overwrite)",
+        r#"{"compression":"rle","exposure":1.0,"row_order":"top_down","frame_rate":"source","name_prefix":"frame","number_digits":4,"number_start":0,"background":"black","overwrite":false}"#,
+    ),
+    (
         "tiff_sequence_export",
         "TIFF image-sequence export (source, output, start, end, count, step, start_time_ms, end_time_ms, bits_per_sample, sample_format, channel_bits, channel_sample_formats, compression, compression_level, predictor, planar, big_tiff, big_endian, rows_per_strip, pixel_format, resolution_x, resolution_y, resolution_unit, workers, overwrite)",
         "{}",
@@ -5854,7 +6087,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "jpeg_xl_sequence_export",
-        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality; quality 0 or absent is lossless)",
+        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality, workers, yolo; quality 0 or absent is lossless; workers 0 is automatic multicore)",
         "{}",
     ),
     (
@@ -5907,6 +6140,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "capture_studio_widgets",
         "Capture studio and macro pad widgets (state, commands)",
         r#"{"state":{"widget.disc-library.capture-studio":{"mode":"professional","source":"Screen","frame_rate":30,"bitrate_kbps":8000,"codec":"hevc","constant_frame_rate":false,"multi_track_audio":false,"transition":"fade"},"widget.disc-library.macro-pad":{"mode":"professional","rows":3,"columns":5,"keys":[],"playbooks":[],"selected_playbook":null,"clip_window_seconds":60}},"commands":[]}"#,
+    ),
+    (
+        "universal_auto_capture",
+        "Universal auto capture and shared automation (plan, capture; mode, source, monitor, window, region, fps, output, output_height, bitrate_kbps, codec, container, rate_control, keyframe_interval_seconds, audio_bitrate_kbps, resource_profile, accelerators, workers, queue_depth, lookahead, black_luma, min_area_fraction, motion_threshold, silence_threshold_db, content_start_streak, content_end_streak, stop_after_seconds, auto_start, auto_stop, auto_crop, auto_upscale, duration_seconds, max_frames, crop_top, crop_bottom, crop_left, crop_right)",
+        r#"{}"#,
     ),
     (
         "layout_scaling",
@@ -6840,6 +7078,90 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ));
     }
     entries.push(descriptor(
+        "dpx_sequence_export.bit_depth", "DPX sample bit depth", ValueType::Text, Unit::Choice,
+        SettingValue::Text("16".into()),
+        Rule::Choice(&["8", "10", "12", "16"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.endianness", "DPX raster endianness", ValueType::Text, Unit::Choice,
+        SettingValue::Text("big".into()),
+        Rule::Choice(&["big", "little"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.descriptor", "DPX image descriptor", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "luma", "rgb", "rgba", "abgr"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.transfer", "DPX transfer characteristic", ValueType::Text, Unit::Choice,
+        SettingValue::Text("bt709".into()),
+        Rule::Choice(&["linear", "bt709"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.first", "First DPX frame index", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.last", "Last DPX frame index, inclusive (-1 = the last frame)", ValueType::Int, Unit::None,
+        SettingValue::Int(-1), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.count", "Number of DPX frames to export (0 = through the last frame)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.name_template", "DPX file-name template carrying one %d placeholder", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.name_start", "First sequence number used in DPX file names", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::AnyInt, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.resource_mode", "DPX export resource mode (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "standard", "performance", "yolo"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.workers", "DPX export CPU worker budget (0 = automatic multicore)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.read_cache_frames", "DPX export reader frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.probe_cache_frames", "DPX export probe frame cache (0 = automatic for active resource mode)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "dpx_sequence_export.memory_budget_mb", "DPX export resident memory budget ceiling in MiB (0 = follow memory_budget)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.compression", "Radiance HDR pixel run-length encoding", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["rle", "none"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.exposure", "Radiance HDR exposure factor applied to the light values", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.row_order", "Radiance HDR row order written into the files", ValueType::Text, Unit::Choice,
+        SettingValue::Text("top_down".into()),
+        Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "cineon_sequence_export.bit_depth", "Cineon sequence export bit depth", ValueType::Text, Unit::Choice,
         SettingValue::Text("10".into()), Rule::Choice(&["8", "10", "12", "16"]), BOTH_MODES, 2,
     ));
@@ -7085,6 +7407,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "radiance_hdr_export.frame_rate", "Radiance HDR export frame rate; \"source\" keeps the source rate", ValueType::Text, Unit::None,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.name_prefix", "Radiance HDR file name prefix", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_digits", "Radiance HDR frame number zero-padding width", ValueType::Int, Unit::None,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 12 },
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_start", "Radiance HDR first frame number", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.background", "Radiance HDR background composited under translucent source pixels", ValueType::Text, Unit::Choice,
+        SettingValue::Text("black".into()),
+        Rule::Choice(&["black", "white"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.overwrite", "Whether existing Radiance HDR output files may be replaced", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "bmp_sequence.alpha", "Where the alpha plane of a written picture comes from", ValueType::Text, Unit::Choice,
         SettingValue::Text("source".into()),
         Rule::Choice(&["source", "opaque"]),
@@ -7125,6 +7477,26 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "bmp_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.workers",
+        "CPU worker count for JPEG XL sequence export (0 = automatic multicore)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.yolo",
+        "Lift worker and memory ceilings for JPEG XL sequence export",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -11672,6 +12044,10 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "dpx_sequence_export"
+        || key.starts_with("dpx_sequence_export.")
+        || key == "radiance_hdr_export"
+        || key.starts_with("radiance_hdr_export.")
         || key == "png_sequence"
         || key.starts_with("png_sequence.")
         || key == "tiff_sequence_export"

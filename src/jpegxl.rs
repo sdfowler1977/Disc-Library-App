@@ -13,8 +13,13 @@
 //! exactly; lossy coding first quantises the samples to a step derived from the
 //! requested quality.
 
+use disc_library::media_pipeline::compute::{parallel_map_scheduled, ComputeTopology};
+use disc_library::media_pipeline::types::MemoryPolicy;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Mutex;
 
 /// The name of the operation this module serves.
 pub const OPERATION_NAME: &str = "jpeg_xl_sequence_export";
@@ -24,6 +29,12 @@ pub const BIT_DEPTHS: [u32; 4] = [8, 10, 12, 16];
 
 /// The longest prefix code the format allows.
 const MAX_CODE_BITS: usize = 15;
+
+/// Modular group shift (`group_dim = 128 << GROUP_SIZE_SHIFT = 1024`).
+const GROUP_SIZE_SHIFT: u32 = 3;
+
+/// Modular group tile dimension in pixels (`128 << 3 = 1024`).
+const GROUP_DIM: usize = 128 << GROUP_SIZE_SHIFT;
 
 /// The codestream signature: the bytes `FF 0A`.
 const CODESTREAM_SIGNATURE: u32 = 0x0AFF;
@@ -267,9 +278,14 @@ fn unpack_signed(value: u32) -> i32 {
 // Prefix code
 // ---------------------------------------------------------------------------
 
-/// A complete canonical prefix code over a fixed alphabet. Each table slot
-/// carries the symbol together with the length of the code that owns it.
+/// A complete canonical prefix code over a fixed alphabet.
+///
+/// Precomputes canonical bit patterns for fast encoding and, in test builds,
+/// holds the decode table. A single-symbol alphabet (`lengths == [0]`) is
+/// represented as a zero-bit degenerate code for symbol zero.
 struct PrefixCode {
+    codes: Vec<u32>,
+    degenerate: bool,
     #[cfg(test)]
     table: Vec<(u32, u8)>,
     #[cfg(test)]
@@ -278,8 +294,19 @@ struct PrefixCode {
 
 impl PrefixCode {
     /// Builds the code from one code length per symbol. A zero length leaves a
-    /// symbol out of the code.
+    /// symbol out of the code, except when `lengths.len() == 1`, which
+    /// represents the JPEG XL single-symbol zero-bit code for symbol zero.
     fn new(lengths: &[u8]) -> Result<PrefixCode, String> {
+        if lengths.len() == 1 && lengths[0] == 0 {
+            return Ok(PrefixCode {
+                codes: vec![0],
+                degenerate: true,
+                #[cfg(test)]
+                table: vec![(0, 0)],
+                #[cfg(test)]
+                table_bits: 0,
+            });
+        }
         let symbols: Vec<usize> = (0..lengths.len()).filter(|&s| lengths[s] > 0).collect();
         if symbols.is_empty() {
             return Err("a prefix code needs at least one symbol".to_owned());
@@ -296,6 +323,7 @@ impl PrefixCode {
         }
         let size = 1usize << table_bits;
         let mut table = vec![(u32::MAX, 0u8); size];
+        let mut codes = vec![0u32; lengths.len()];
         let mut code = 0u32;
         let mut previous = 0u8;
         let mut ordered: Vec<(u8, usize)> = symbols.iter().map(|&s| (lengths[s], s)).collect();
@@ -305,6 +333,7 @@ impl PrefixCode {
                 code <<= length - previous;
                 previous = length;
             }
+            codes[symbol] = code;
             let start = (code << (table_bits - length as usize)) as usize;
             let span = 1usize << (table_bits - length as usize);
             if start + span > size {
@@ -320,6 +349,8 @@ impl PrefixCode {
             return Err("the prefix code is not complete".to_owned());
         }
         Ok(PrefixCode {
+            codes,
+            degenerate: false,
             #[cfg(test)]
             table,
             #[cfg(test)]
@@ -327,31 +358,18 @@ impl PrefixCode {
         })
     }
 
-    /// The code of `symbol` under this code, most significant bit first.
-    fn code_of(&self, lengths: &[u8], symbol: usize) -> u32 {
-        let mut code = 0u32;
-        let mut previous = 0u8;
-        let mut ordered: Vec<(u8, usize)> = (0..lengths.len())
-            .filter(|&s| lengths[s] > 0)
-            .map(|s| (lengths[s], s))
-            .collect();
-        ordered.sort_unstable();
-        for &(other_length, other) in &ordered {
-            if other_length > previous {
-                code <<= other_length - previous;
-                previous = other_length;
-            }
-            if other == symbol {
-                return code;
-            }
-            code += 1;
-        }
-        code
+    /// The canonical code of `symbol`, most significant bit first.
+    #[inline]
+    fn code_of(&self, symbol: usize) -> u32 {
+        self.codes[symbol]
     }
 
     /// Reads one symbol, one bit at a time.
     #[cfg(test)]
     fn read_symbol(&self, reader: &mut BitReader) -> Result<u32, String> {
+        if self.degenerate {
+            return Ok(0);
+        }
         let mut code = 0u32;
         let mut length = 0usize;
         loop {
@@ -369,7 +387,6 @@ impl PrefixCode {
             }
         }
     }
-
 }
 
 /// Counts symbol occurrences.
@@ -383,26 +400,48 @@ fn count_symbols(values: &[u32], alphabet: usize) -> Vec<u64> {
     counts
 }
 
-/// Builds the code lengths of one histogram.
+/// Builds the code lengths of one histogram without activating symbols above
+/// the largest symbol present.
 ///
-/// Ordinary symbol frequencies give a Huffman code, which is complete and, for
-/// the small alphabets this coder produces, fits the format limit. When only
-/// one symbol is present, or Huffman would need a code longer than the format
-/// allows, a flat code over a power of two alphabet is used instead: every
-/// symbol gets the same length, the code is complete by construction, and the
-/// length always fits. The returned vector is sized to the alphabet the
-/// histogram carries, which the flat path may pad up to a power of two.
+/// When only symbol zero is present, returns `[0]` so JPEG XL's zero-bit
+/// single-symbol alphabet is emitted. When one nonzero symbol is present, pairs
+/// it with symbol zero at length 1. When two or more symbols are present,
+/// constructs a Huffman code and falls back to a complete length-limited code
+/// strictly over the present symbols if Huffman exceeds `MAX_CODE_BITS`.
 fn code_lengths_from_counts(counts: &[u64]) -> Vec<u8> {
     let used: Vec<usize> = (0..counts.len()).filter(|&s| counts[s] > 0).collect();
-    if used.len() >= 2 {
-        let lengths = huffman_lengths(counts, &used);
-        if lengths.iter().copied().max().unwrap_or(0) as usize <= MAX_CODE_BITS {
-            return lengths;
+    match used.len() {
+        0 => vec![0],
+        1 => {
+            let sym = used[0];
+            if sym == 0 {
+                vec![0]
+            } else {
+                let mut lengths = vec![0u8; sym + 1];
+                lengths[0] = 1;
+                lengths[sym] = 1;
+                lengths
+            }
+        }
+        _ => {
+            let lengths = huffman_lengths(counts, &used);
+            if lengths.iter().copied().max().unwrap_or(0) as usize <= MAX_CODE_BITS {
+                return lengths;
+            }
+            // Complete length-limited code strictly over `used` symbols:
+            // let k = ceil(log2(m)); give the first (2^k - m) symbols length
+            // k - 1 and the remaining symbols length k. Kraft sum is exact 1.
+            let m = used.len();
+            let k = m.next_power_of_two().trailing_zeros() as u8;
+            let short_count = (1usize << k) - m;
+            let max_sym = *used.last().unwrap_or(&0);
+            let mut bounded = vec![0u8; max_sym + 1];
+            for (idx, &sym) in used.iter().enumerate() {
+                bounded[sym] = if idx < short_count { k - 1 } else { k };
+            }
+            bounded
         }
     }
-    let alphabet = counts.len().max(2).next_power_of_two();
-    let bits = alphabet.trailing_zeros() as u8;
-    vec![bits; alphabet]
 }
 
 /// An unconstrained Huffman code over the symbols with positive counts. Every
@@ -497,9 +536,13 @@ fn write_code_length_code(writer: &mut BitWriter, length: u8) -> Result<(), Stri
 }
 
 /// Writes one symbol of a prefix code.
+#[inline]
 fn write_prefix_symbol(writer: &mut BitWriter, code: &PrefixCode, lengths: &[u8], symbol: usize) {
+    if code.degenerate {
+        return;
+    }
     let length = lengths[symbol];
-    let value = code.code_of(lengths, symbol);
+    let value = code.code_of(symbol);
     for bit in (0..length).rev() {
         writer.write_bits(u64::from((value >> bit) & 1), 1);
     }
@@ -599,8 +642,8 @@ impl<'a> EntropyWriter<'a> {
             .iter()
             .copied()
             .max()
-            .map_or(2, |symbol| symbol as usize + 1)
-            .max(2);
+            .map_or(1, |symbol| symbol as usize + 1)
+            .max(1);
         let counts = count_symbols(&symbols, alphabet);
         let lengths = code_lengths_from_counts(&counts);
         let code = PrefixCode::new(&lengths)?;
@@ -620,9 +663,11 @@ impl<'a> EntropyWriter<'a> {
         writer.write_bits(u64::from(config.split_exponent), 4);
         writer.write_bits(0, add_log2_ceil(config.split_exponent));
         writer.write_bits(0, add_log2_ceil(config.split_exponent));
-        // The alphabet size, then the histogram.
+        // The alphabet size, then the histogram (omitted when size == 1).
         write_alphabet_size(writer, lengths.len())?;
-        write_histogram(writer, &lengths)?;
+        if lengths.len() > 1 {
+            write_histogram(writer, &lengths)?;
+        }
         Ok(EntropyWriter {
             writer,
             code,
@@ -698,7 +743,11 @@ impl<'a> EntropyReader<'a> {
             split: 1u32 << split_exponent,
         };
         let size = read_alphabet_size(&mut reader)?;
-        let lengths = read_histogram(&mut reader, size)?;
+        let lengths = if size == 1 {
+            vec![0]
+        } else {
+            read_histogram(&mut reader, size)?
+        };
         let code = PrefixCode::new(&lengths)?;
         Ok(EntropyReader {
             reader,
@@ -938,7 +987,7 @@ pub struct CodingOptions {
     pub quantisation_step: u32,
 }
 
-/// Writes a picture as a JPEG XL codestream.
+/// Writes a picture as a JPEG XL codestream (ISO/IEC 18181-1 Modular mode).
 pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, String> {
     let width = picture.width as u32;
     let height = picture.height as u32;
@@ -948,103 +997,219 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
     if picture.channels < 3 {
         return Err("a JPEG XL picture needs three colour channels".to_owned());
     }
+    if picture.planes.len() != picture.channels {
+        return Err(format!(
+            "the picture declares {} channels but carries {} planes",
+            picture.channels,
+            picture.planes.len()
+        ));
+    }
+    let expected_samples = picture
+        .width
+        .checked_mul(picture.height)
+        .ok_or_else(|| "the picture dimensions overflow".to_owned())?;
+    for (idx, plane) in picture.planes.iter().enumerate() {
+        if plane.len() != expected_samples {
+            return Err(format!(
+                "plane {idx} carries {} samples, expected {expected_samples}",
+                plane.len()
+            ));
+        }
+    }
     if picture.bit_depth != options.bit_depth {
         return Err(format!(
             "the picture carries {}-bit samples but {} bits were requested for coding",
             picture.bit_depth, options.bit_depth
         ));
     }
-
-    // The residual of every plane, packed into tokens. All planes travel
-    // through one entropy coder so the tree and the samples stay bit
-    // contiguous in the frame body.
-    let mut tokens: Vec<u32> =
-        Vec::with_capacity(picture.planes.iter().map(|plane| plane.len()).sum());
-    for plane in &picture.planes {
-        let mut state = PredictorState::new(picture.width);
-        for &sample in plane {
-            let residual = sample as i64 - state.predict();
-            tokens.push(pack_signed(residual));
-            state.record(sample);
-        }
+    if options.bit_depth == 0 || options.bit_depth > 24 {
+        return Err(format!(
+            "unsupported JPEG XL integer bit depth {}",
+            options.bit_depth
+        ));
     }
-    let config = IntegerConfig::standard();
 
     let extra_channels = picture.channels - 3;
     let mut writer = BitWriter::new();
     writer.write_bits(u64::from(CODESTREAM_SIGNATURE), 16);
 
-    // Image size.
+    // SizeHeader (ISO/IEC 18181-1): small=false, explicit height, ratio=0, explicit width.
     writer.write_bool(false);
     writer.write_u32(height, [(1, 9), (1, 13), (1, 18), (1, 30)])?;
     writer.write_bits(0, 3);
     writer.write_u32(width, [(1, 9), (1, 13), (1, 18), (1, 30)])?;
 
-    // Image metadata: integer samples at the requested depth, one default
-    // auxiliary channel per plane beyond the first three, and no colour
-    // management.
-    writer.write_bool(false);
-    writer.write_bool(false);
+    // ImageMetadata: integer samples at the requested bit depth, 32-bit
+    // modular buffers (`modular_16bit_sufficient = false`), full-precision
+    // straight alpha for any auxiliary channel, original RGB colour space.
+    writer.write_bool(false); // all_default = false
+    writer.write_bool(false); // extra_fields = false
     write_bit_depth(&mut writer, options.bit_depth)?;
-    writer.write_bool(true);
+    writer.write_bool(false); // modular_16bit_sufficient = false (safe for 8/10/12/16-bit)
     writer.write_u32(extra_channels as u32, [(0, 0), (1, 0), (2, 4), (1, 12)])?;
     for _ in 0..extra_channels {
-        // A default alpha channel at full resolution.
-        writer.write_bool(true);
+        write_extra_channel_alpha(&mut writer, options.bit_depth)?;
     }
-    writer.write_bool(false);
-    writer.write_bool(true);
-    writer.write_u64(0);
+    writer.write_bool(false); // xyb_encoded = false (original RGB)
+    writer.write_bool(true); // colour_encoding.all_default = true (sRGB, no ICC)
+    writer.write_u64(0); // ImageMetadata.extensions = 0
+
+    // CustomTransformData (OpsinInverseMatrix + upsampling weights): all_default = true.
     writer.write_bool(true);
 
-    // Frame header.
-    writer.write_bool(false);
-    writer.write_bits(0, 2);
-    writer.write_bits(1, 1);
-    writer.write_u64(0);
-    writer.write_bool(false);
-    writer.write_u32(1, [(1, 0), (2, 0), (4, 0), (8, 0)])?;
-    for _ in 0..extra_channels {
-        writer.write_u32(1, [(1, 0), (2, 0), (4, 0), (8, 0)])?;
-    }
-    writer.write_bits(3, 2);
-    writer.write_u32(1, [(1, 0), (2, 0), (3, 0), (4, 3)])?;
-    writer.write_bool(false);
-    writer.write_bits(0, 2);
-    for _ in 0..extra_channels {
-        writer.write_bits(0, 2);
-    }
-    writer.write_bool(true);
-    writer.write_name("")?;
-    writer.write_bool(true);
-    writer.write_u64(0);
-
-    // Table of contents: one entry that holds the whole frame body.
-    writer.write_bool(false);
+    // ISO/IEC 18181-1 Clause 11.1: ZeroPadToByte() before FrameHeader.
     writer.pad_to_byte();
 
-    // The frame body: the modular header, the meta adaptive tree and the
-    // entropy coded samples of every plane.
-    let mut body = BitWriter::new();
-    body.write_bool(false);
-    body.write_bool(true);
-    body.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 8)])?;
-    write_tree(&mut body)?;
-    {
-        let mut coder = EntropyWriter::new(&mut body, 1, &tokens, config)?;
-        for &token in &tokens {
-            coder.write_token(token);
+    // FrameHeader: RegularFrame, Modular encoding, flags=0, no YCbCr,
+    // upsampling=1, group_size_shift=3 (1024x1024), 1 pass, full frame,
+    // replace blending, is_last=true, empty name, restoration filter disabled
+    // (gab=false, epf_iters=0) for exact lossless sample reconstruction.
+    writer.write_bool(false); // all_default = false
+    writer.write_bits(0, 2); // frame_type = kRegularFrame (0)
+    writer.write_bits(1, 1); // encoding = kModular (1)
+    writer.write_u64(0); // flags = 0
+    writer.write_bool(false); // do_YCbCr = false
+    writer.write_u32(1, [(1, 0), (2, 0), (4, 0), (8, 0)])?; // upsampling = 1
+    for _ in 0..extra_channels {
+        writer.write_u32(1, [(1, 0), (2, 0), (4, 0), (8, 0)])?; // ec_upsampling = 1
+    }
+    writer.write_bits(u64::from(GROUP_SIZE_SHIFT), 2); // group_size_shift = 3 (1024)
+    writer.write_u32(1, [(1, 0), (2, 0), (3, 0), (4, 3)])?; // passes.num_passes = 1
+    writer.write_bool(false); // custom_size_or_origin = false
+    writer.write_bits(0, 2); // blending_info.mode = kReplace (0)
+    for _ in 0..extra_channels {
+        writer.write_bits(0, 2); // ec_blending_info[i].mode = kReplace (0)
+    }
+    writer.write_bool(true); // is_last = true
+    writer.write_name("")?; // name = ""
+    // LoopFilter (restoration_filter): disable Gaborish & EPF so pixels are
+    // never blurred on decode.
+    writer.write_bool(false); // loop_filter.all_default = false
+    writer.write_bool(false); // gab = false
+    writer.write_bits(0, 2); // epf_iters = 0
+    writer.write_u64(0); // loop_filter.extensions = 0
+    writer.write_u64(0); // frame_header.extensions = 0
+
+    // Frame sections: single section when the picture fits in one group
+    // (width <= 1024 && height <= 1024), or multi-section TOC (LfGlobal +
+    // empty DCGroups + empty HfGlobal + per-tile PassGroups) for larger frames.
+    let xsize_groups = picture.width.div_ceil(GROUP_DIM);
+    let ysize_groups = picture.height.div_ceil(GROUP_DIM);
+    let num_groups = xsize_groups * ysize_groups;
+
+    let mut sections: Vec<Vec<u8>> = Vec::new();
+    if num_groups == 1 {
+        let mut body = BitWriter::new();
+        // LfGlobal: DequantMatrices::DecodeDC (all_default = true) is always
+        // present even in Modular frames, followed by GlobalModular has_tree.
+        body.write_bool(true); // DequantMatrices::DecodeDC all_default = true
+        body.write_bool(false); // GlobalModular has_tree = false
+        encode_modular_tile(&mut body, picture, 0, 0, picture.width, picture.height)?;
+        sections.push(body.into_bytes());
+    } else {
+        let xsize_blocks = picture.width.div_ceil(8);
+        let ysize_blocks = picture.height.div_ceil(8);
+        let num_dc_groups = xsize_blocks.div_ceil(GROUP_DIM) * ysize_blocks.div_ceil(GROUP_DIM);
+
+        // Section 0 (LfGlobal): DecodeDC all_default=true, GlobalModular
+        // has_tree=false, empty GroupHeader (no channels fit <= group_dim).
+        let mut lf_global = BitWriter::new();
+        lf_global.write_bool(true); // DequantMatrices::DecodeDC all_default = true
+        lf_global.write_bool(false); // GlobalModular has_tree = false
+        lf_global.write_bool(false); // GroupHeader.use_global_tree = false
+        lf_global.write_bool(true); // GroupHeader.wp_header.all_default = true
+        lf_global.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 8)])?; // nb_transforms = 0
+        sections.push(lf_global.into_bytes());
+
+        // DC groups (empty: no channels have shift >= 3) + HfGlobal (empty in Modular).
+        for _ in 0..num_dc_groups {
+            sections.push(Vec::new());
+        }
+        sections.push(Vec::new());
+
+        // PassGroups: one per spatial tile (gx, gy).
+        for gy in 0..ysize_groups {
+            let y0 = gy * GROUP_DIM;
+            let th = GROUP_DIM.min(picture.height - y0);
+            for gx in 0..xsize_groups {
+                let x0 = gx * GROUP_DIM;
+                let tw = GROUP_DIM.min(picture.width - x0);
+                let mut group = BitWriter::new();
+                encode_modular_tile(&mut group, picture, x0, y0, tw, th)?;
+                sections.push(group.into_bytes());
+            }
         }
     }
-    let body_bytes = body.into_bytes();
 
-    writer.write_u32(
-        body_bytes.len() as u32,
-        [(0, 10), (1024, 14), (17408, 22), (4211712, 30)],
-    )?;
+    // Table of contents: non-permuted section byte lengths.
+    writer.write_bool(false); // permutated_toc = false
     writer.pad_to_byte();
-    writer.out_extend(&body_bytes);
+    for section in &sections {
+        writer.write_u32(
+            section.len() as u32,
+            [(0, 10), (1024, 14), (17408, 22), (4211712, 30)],
+        )?;
+    }
+    writer.pad_to_byte();
+    for section in &sections {
+        writer.out_extend(section);
+    }
     Ok(writer.into_bytes())
+}
+
+/// Encodes one modular group (GroupHeader + local single-leaf Gradient MA tree
+/// + entropy-coded channel planes for the rectangle `[x0..x0+tw, y0..y0+th)`).
+fn encode_modular_tile(
+    writer: &mut BitWriter,
+    picture: &Picture,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+) -> Result<(), String> {
+    let mut tokens: Vec<u32> = Vec::with_capacity(picture.channels * tw * th);
+    for plane in &picture.planes {
+        let mut state = PredictorState::new(tw);
+        for dy in 0..th {
+            let row = (y0 + dy) * picture.width + x0;
+            for dx in 0..tw {
+                let sample = plane[row + dx];
+                let residual = sample as i64 - state.predict();
+                tokens.push(pack_signed(residual));
+                state.record(sample);
+            }
+        }
+    }
+    // GroupHeader: local tree, default WP header, zero transforms.
+    writer.write_bool(false); // use_global_tree = false
+    writer.write_bool(true); // wp_header.all_default = true
+    writer.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 8)])?; // nb_transforms = 0
+    write_tree(writer)?;
+    let config = IntegerConfig::standard();
+    let mut coder = EntropyWriter::new(writer, 1, &tokens, config)?;
+    for &token in &tokens {
+        coder.write_token(token);
+    }
+    Ok(())
+}
+
+/// Writes an alpha `ExtraChannelInfo` matching `bit_depth`.
+///
+/// The compact `d_alpha = true` shorthand specifies 8-bit straight alpha.
+/// Higher bit depths (10, 12, 16) must write the explicit bundle so decoders
+/// preserve full alpha precision instead of scaling by 255.
+fn write_extra_channel_alpha(writer: &mut BitWriter, bit_depth: u32) -> Result<(), String> {
+    if bit_depth == 8 {
+        writer.write_bool(true); // d_alpha = true (8-bit straight alpha)
+        return Ok(());
+    }
+    writer.write_bool(false); // d_alpha = false
+    writer.write_u32(0, [(0, 0), (1, 0), (2, 4), (18, 6)])?; // type = ExtraChannel::kAlpha (0)
+    write_bit_depth(writer, bit_depth)?;
+    writer.write_u32(0, [(0, 0), (3, 0), (4, 0), (1, 3)])?; // dim_shift = 0
+    writer.write_name("")?; // name = ""
+    writer.write_bool(false); // alpha_associated = false (straight alpha)
+    Ok(())
 }
 
 /// Writes the bit depth bundle: integer samples at `bit_depth`.
@@ -1080,7 +1245,7 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
         // Try an ISO base media container.
         return decode_container(data);
     }
-    // Image size.
+    // SizeHeader.
     let div8 = reader.read_bool()?;
     let height = if div8 {
         (reader.read_bits(5)? + 1) * 8
@@ -1090,7 +1255,7 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
     let ratio = reader.read_bits(3)?;
     let width = if ratio == 0 {
         if div8 {
-            reader.read_bits(5)? + 1
+            (reader.read_bits(5)? + 1) * 8
         } else {
             reader.read_u32([(1, 9), (1, 13), (1, 18), (1, 30)])?
         }
@@ -1101,7 +1266,7 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
         return Err("the codestream carries no picture size".to_owned());
     }
 
-    // Image metadata.
+    // ImageMetadata.
     let all_default = reader.read_bool()?;
     let mut extra_fields = false;
     if !all_default {
@@ -1120,28 +1285,59 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
         for _ in 0..extra_channels {
             let default_alpha = reader.read_bool()?;
             if !default_alpha {
-                return Err("the codestream carries a non default auxiliary channel".to_owned());
+                let ec_type = reader.read_u32([(0, 0), (1, 0), (2, 4), (18, 6)])?;
+                if ec_type != 0 {
+                    return Err(format!("unsupported extra channel type {ec_type}"));
+                }
+                let ec_depth = read_bit_depth(&mut reader)?;
+                if ec_depth != depth {
+                    return Err(format!(
+                        "extra channel depth {ec_depth} disagrees with colour depth {depth}"
+                    ));
+                }
+                let dim_shift = reader.read_u32([(0, 0), (3, 0), (4, 0), (1, 3)])?;
+                if dim_shift != 0 {
+                    return Err(format!("unsupported extra channel dim_shift {dim_shift}"));
+                }
+                let _ec_name = reader.read_name()?;
+                let _alpha_associated = reader.read_bool()?;
             }
         }
         let _xyb_encoded = reader.read_bool()?;
         let _colour_encoding = reader.read_bool()?;
         let _extensions = reader.read_u64()?;
-        let _default_m = reader.read_bool()?;
         depth
     };
+    // CustomTransformData.
+    let default_transform = reader.read_bool()?;
+    if !default_transform {
+        return Err("the codestream carries custom transform data".to_owned());
+    }
+    // ZeroPadToByte() before FrameHeader: verify all skipped padding bits are 0.
+    let rem = reader.position() % 8;
+    if rem != 0 {
+        let pad = reader.read_bits((8 - rem) as u32)?;
+        if pad != 0 {
+            return Err("non-zero padding bits before FrameHeader".to_owned());
+        }
+    }
 
-    // Frame header.
+    // FrameHeader.
+    let mut group_size_shift = 1u32;
     let frame_all_default = reader.read_bool()?;
     if !frame_all_default {
         let _frame_type = reader.read_bits(2)?;
-        let _encoding = reader.read_bits(1)?;
+        let encoding = reader.read_bits(1)?;
+        if encoding != 1 {
+            return Err("the codestream is not Modular encoded".to_owned());
+        }
         let _flags = reader.read_u64()?;
         let _do_ycbcr = reader.read_bool()?;
         let _upsampling = reader.read_u32([(1, 0), (2, 0), (4, 0), (8, 0)])?;
         for _ in 0..extra_channels {
             let _ec_upsampling = reader.read_u32([(1, 0), (2, 0), (4, 0), (8, 0)])?;
         }
-        let _group_size_shift = reader.read_bits(2)?;
+        group_size_shift = reader.read_bits(2)?;
         let _passes = reader.read_u32([(1, 0), (2, 0), (3, 0), (4, 3)])?;
         let _have_crop = reader.read_bool()?;
         let _blending = reader.read_bits(2)?;
@@ -1150,23 +1346,135 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
         }
         let _is_last = reader.read_bool()?;
         let _name = reader.read_name()?;
-        let _restoration = reader.read_bool()?;
+        let rf_all_default = reader.read_bool()?;
+        if !rf_all_default {
+            let gab = reader.read_bool()?;
+            if gab {
+                return Err("unexpected Gaborish filter enabled in lossless frame".to_owned());
+            }
+            let epf_iters = reader.read_bits(2)?;
+            if epf_iters != 0 {
+                return Err("unexpected EPF enabled in lossless frame".to_owned());
+            }
+            let _rf_extensions = reader.read_u64()?;
+        }
         let _extensions = reader.read_u64()?;
     }
 
+    let group_dim = 128usize << group_size_shift;
+    let xsize_groups = (width as usize).div_ceil(group_dim);
+    let ysize_groups = (height as usize).div_ceil(group_dim);
+    let num_groups = xsize_groups * ysize_groups;
+    let xsize_blocks = (width as usize).div_ceil(8);
+    let ysize_blocks = (height as usize).div_ceil(8);
+    let num_dc_groups = xsize_blocks.div_ceil(group_dim) * ysize_blocks.div_ceil(group_dim);
+    let toc_entries = if num_groups == 1 {
+        1
+    } else {
+        1 + num_dc_groups + 1 + num_groups
+    };
+
     // Table of contents.
-    let _permutated = reader.read_bool()?;
+    let permutated = reader.read_bool()?;
+    if permutated {
+        return Err("permuted TOC is not supported by test decoder".to_owned());
+    }
     reader.skip_to_byte();
-    let size = reader.read_u32([(0, 10), (1024, 14), (17408, 22), (4211712, 30)])?;
+    let mut section_sizes = Vec::with_capacity(toc_entries);
+    for _ in 0..toc_entries {
+        section_sizes.push(reader.read_u32([(0, 10), (1024, 14), (17408, 22), (4211712, 30)])? as usize);
+    }
     reader.skip_to_byte();
-    let offset = reader.position() / 8;
-    let end = offset + size as usize;
-    if end > data.len() {
-        return Err("the codestream is shorter than its table of contents".to_owned());
+    let mut offset = reader.position() / 8;
+    let mut section_slices = Vec::with_capacity(toc_entries);
+    for &size in &section_sizes {
+        let end = offset + size;
+        if end > data.len() {
+            return Err("the codestream is shorter than its table of contents".to_owned());
+        }
+        section_slices.push(&data[offset..end]);
+        offset = end;
     }
 
-    let mut body = BitReader::new(&data[offset..end]);
-    // The modular header of the single group.
+    let channels = 3 + extra_channels;
+    let mut planes = vec![vec![0u32; width as usize * height as usize]; channels];
+
+    // Section 0 (LfGlobal).
+    let mut lf_global = BitReader::new(section_slices[0]);
+    let dc_quant_default = lf_global.read_bool()?;
+    if !dc_quant_default {
+        return Err("DequantMatrices::DecodeDC all_default must be true".to_owned());
+    }
+    let has_global_tree = lf_global.read_bool()?;
+    if has_global_tree {
+        return Err("global modular tree is not supported by test decoder".to_owned());
+    }
+
+    if num_groups == 1 {
+        decode_modular_tile(
+            lf_global,
+            &mut planes,
+            width as usize,
+            0,
+            0,
+            width as usize,
+            height as usize,
+            bit_depth,
+        )?;
+    } else {
+        let use_global_tree = lf_global.read_bool()?;
+        if use_global_tree {
+            return Err("the global modular header requested a global tree".to_owned());
+        }
+        let _default_wp = lf_global.read_bool()?;
+        let transforms = lf_global.read_u32([(0, 0), (1, 0), (2, 4), (18, 8)])?;
+        if transforms != 0 {
+            return Err("the modular header carries transforms".to_owned());
+        }
+        let pass_group_base = 1 + num_dc_groups + 1;
+        for gy in 0..ysize_groups {
+            let y0 = gy * group_dim;
+            let th = group_dim.min(height as usize - y0);
+            for gx in 0..xsize_groups {
+                let x0 = gx * group_dim;
+                let tw = group_dim.min(width as usize - x0);
+                let g = gy * xsize_groups + gx;
+                decode_modular_tile(
+                    BitReader::new(section_slices[pass_group_base + g]),
+                    &mut planes,
+                    width as usize,
+                    x0,
+                    y0,
+                    tw,
+                    th,
+                    bit_depth,
+                )?;
+            }
+        }
+    }
+
+    Ok(Picture {
+        width: width as usize,
+        height: height as usize,
+        channels,
+        bit_depth,
+        planes,
+    })
+}
+
+/// Decodes one modular tile into `planes`.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn decode_modular_tile(
+    mut body: BitReader,
+    planes: &mut [Vec<u32>],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    bit_depth: u32,
+) -> Result<(), String> {
     let use_global_tree = body.read_bool()?;
     if use_global_tree {
         return Err("the modular tree is not local".to_owned());
@@ -1178,27 +1486,20 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
     }
     let body = read_tree(body)?;
     let mut coder = EntropyReader::new(body, 1)?;
-
-    let channels = 3 + extra_channels;
-    let mut planes = vec![Vec::new(); channels];
-    for channel in 0..channels {
-        let mut state = PredictorState::new(width as usize);
-        let mut plane = Vec::with_capacity(width as usize * height as usize);
-        for _ in 0..(width as usize * height as usize) {
-            let residual = coder.read_value()?;
-            let sample = (state.predict() + residual).rem_euclid(1i64 << bit_depth) as u32;
-            plane.push(sample);
-            state.record(sample);
+    let modulus = 1i64 << bit_depth;
+    for plane in planes.iter_mut() {
+        let mut state = PredictorState::new(tw);
+        for dy in 0..th {
+            let row = (y0 + dy) * stride + x0;
+            for dx in 0..tw {
+                let residual = coder.read_value()?;
+                let sample = (state.predict() + residual).rem_euclid(modulus) as u32;
+                plane[row + dx] = sample;
+                state.record(sample);
+            }
         }
-        planes[channel] = plane;
     }
-    Ok(Picture {
-        width: width as usize,
-        height: height as usize,
-        channels,
-        bit_depth,
-        planes,
-    })
+    Ok(())
 }
 
 /// Reads the single leaf meta adaptive tree, giving the stream back positioned
@@ -1257,7 +1558,7 @@ fn decode_container(data: &[u8]) -> Result<Picture, String> {
 // ---------------------------------------------------------------------------
 
 /// One requested export.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct SequenceOptions {
     /// The picture source.
     pub source: PathBuf,
@@ -1275,6 +1576,10 @@ pub struct SequenceOptions {
     pub bit_depth: u32,
     /// When set, the samples are quantised before coding.
     pub quality: Option<u32>,
+    /// Requested CPU worker count (`0` = automatic multicore default; uncapped in YOLO mode).
+    pub workers: usize,
+    /// Lift software worker and memory caps for this export.
+    pub yolo: bool,
 }
 
 /// One written frame.
@@ -1285,12 +1590,22 @@ struct WrittenFrame {
     checksum: u64,
 }
 
+/// One planned frame job dispatched to the multicore scheduler.
+struct FrameJob {
+    index: u64,
+    name: String,
+    path: PathBuf,
+}
+
 /// The result of an export.
 pub struct SequenceReport {
     options: SequenceOptions,
     width: usize,
     height: usize,
     bit_depth: u32,
+    workers: usize,
+    yolo: bool,
+    scheduler_engine: String,
     frames: Vec<WrittenFrame>,
     bytes: usize,
 }
@@ -1310,6 +1625,10 @@ impl SequenceReport {
             "bit_depth": self.bit_depth,
             "lossless": self.options.quality.is_none(),
             "quality": self.options.quality,
+            "workers": self.workers,
+            "requested_workers": self.options.workers,
+            "yolo": self.yolo,
+            "scheduler_engine": self.scheduler_engine,
             "frame_count": self.frames.len(),
             "bytes_written": self.bytes,
             "frames": self.frames.iter().map(|frame| json!({
@@ -1320,6 +1639,91 @@ impl SequenceReport {
             })).collect::<Vec<_>>(),
         })
     }
+}
+
+/// Validates a user-supplied filename pattern so no frame can traverse or
+/// escape the chosen output directory on POSIX or Windows.
+pub fn validate_name_pattern(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{OPERATION_NAME}: name must not be empty"));
+    }
+    if trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(|ch| ch.is_control())
+    {
+        return Err(format!(
+            "{OPERATION_NAME}: invalid name {raw:?}: filename pattern must stay inside the output directory without path separators, drive prefixes, or control characters"
+        ));
+    }
+    if trimmed == "." || trimmed == ".." || trimmed.contains("..") {
+        return Err(format!(
+            "{OPERATION_NAME}: invalid name {raw:?}: path traversal is not allowed"
+        ));
+    }
+    let mut components = Path::new(trimmed).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(_)), None) => Ok(trimmed.to_owned()),
+        _ => Err(format!(
+            "{OPERATION_NAME}: invalid name {raw:?}: filename pattern must be a single file name inside the output directory"
+        )),
+    }
+}
+
+/// Validates and returns the expanded `.jxl` filename for one frame index.
+fn safe_frame_filename(pattern: &str, index: u64) -> Result<String, String> {
+    let base = expand_name(pattern, index);
+    if base.is_empty()
+        || base.contains('/')
+        || base.contains('\\')
+        || base.contains(':')
+        || base.contains('\0')
+        || base == "."
+        || base == ".."
+        || base.contains("..")
+    {
+        return Err(format!(
+            "{OPERATION_NAME}: expanded name {base:?} escapes the output directory"
+        ));
+    }
+    let file_name = format!("{base}.jxl");
+    let path = Path::new(&file_name);
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(part)), None) if part == OsStr::new(&file_name) => Ok(file_name),
+        _ => Err(format!(
+            "{OPERATION_NAME}: expanded name {file_name:?} is not a single file name inside the output directory"
+        )),
+    }
+}
+
+/// Resolves the compute topology and effective YOLO mode for this export.
+fn resolve_export_topology(
+    requested_workers: usize,
+    yolo: bool,
+    work_items: usize,
+) -> (ComputeTopology, bool, usize) {
+    let mut topology = disc_library::media_pipeline::active_topology(
+        disc_library::overrides::accelerators_enabled(),
+    );
+    let effective_mode = disc_library::memory_budget::effective_config().mode;
+    let effective_yolo = yolo
+        || effective_mode.is_yolo()
+        || topology.memory.policy == MemoryPolicy::Yolo;
+    if effective_yolo {
+        topology.memory.policy = MemoryPolicy::Yolo;
+        topology.memory.resident_ceiling_bytes = u64::MAX;
+    } else if matches!(
+        effective_mode,
+        disc_library::memory_budget::ResourceMode::Performance
+    ) {
+        topology.memory.policy = MemoryPolicy::Performance;
+    }
+    let resolved_workers = topology.resolve_workers(requested_workers, work_items);
+    topology.default_workers = resolved_workers;
+    (topology, effective_yolo, resolved_workers)
 }
 
 /// Expands a name pattern into a file name.
@@ -1384,13 +1788,68 @@ fn field_u64(value: &Value, key: &str) -> Option<u64> {
     }
 }
 
+/// Strictly parses an optional unsigned integer field, rejecting invalid types
+/// or negative values with a scoped error.
+fn parse_optional_usize(value: &Value, key: &str) -> Result<usize, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(0),
+        Some(Value::Number(number)) => {
+            let n = number
+                .as_u64()
+                .ok_or_else(|| format!("{OPERATION_NAME}: {key} must be a non-negative integer"))?;
+            usize::try_from(n)
+                .map_err(|_| format!("{OPERATION_NAME}: {key} {n} exceeds platform limits"))
+        }
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            let n = trimmed
+                .parse::<u64>()
+                .map_err(|_| format!("{OPERATION_NAME}: {key} must be a non-negative integer"))?;
+            usize::try_from(n)
+                .map_err(|_| format!("{OPERATION_NAME}: {key} {n} exceeds platform limits"))
+        }
+        Some(_) => Err(format!(
+            "{OPERATION_NAME}: {key} must be a non-negative integer"
+        )),
+    }
+}
+
+/// Strictly parses an optional boolean field.
+fn parse_optional_bool(value: &Value, key: &str) -> Result<bool, String> {
+    match value.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "" | "false" => Ok(false),
+            "true" => Ok(true),
+            _ => Err(format!("{OPERATION_NAME}: {key} must be a boolean")),
+        },
+        Some(_) => Err(format!("{OPERATION_NAME}: {key} must be a boolean")),
+    }
+}
+
 /// Builds the options of one export from a request.
 pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> {
     let source = field_str(request, "source")
         .ok_or_else(|| format!("{OPERATION_NAME}: needs a source"))?;
     let output = field_str(request, "output")
         .ok_or_else(|| format!("{OPERATION_NAME}: needs an output directory"))?;
-    let name = field_str(request, "name").unwrap_or("frame_%04d").to_owned();
+    let name = match request.get("name") {
+        None | Some(Value::Null) => "frame_%04d".to_owned(),
+        Some(Value::String(raw)) => {
+            if raw.is_empty() {
+                "frame_%04d".to_owned()
+            } else {
+                validate_name_pattern(raw)?
+            }
+        }
+        Some(_) => {
+            return Err(format!("{OPERATION_NAME}: name must be a string"));
+        }
+    };
     let first_frame = field_u64(request, "first_frame").unwrap_or(0);
     let last_frame = field_u64(request, "last_frame");
     let frame_step = field_u64(request, "frame_step").unwrap_or(1);
@@ -1426,6 +1885,8 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
             }
         }
     };
+    let workers = parse_optional_usize(request, "workers")?;
+    let yolo = parse_optional_bool(request, "yolo")?;
     Ok(SequenceOptions {
         source: PathBuf::from(source),
         output: PathBuf::from(output),
@@ -1435,6 +1896,8 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
         frame_step,
         bit_depth,
         quality,
+        workers,
+        yolo,
     })
 }
 
@@ -1454,19 +1917,28 @@ fn scale_sample(sample: u16, bit_depth: u32) -> u32 {
     }
 }
 
-/// Writes the frames of one source.
+/// Writes the frames of one source across the product's multicore scheduler
+/// with deterministic output order.
 pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
-    let mut reader = crate::footage::PrecisionVideoReader::open(&options.source, 4)
+    let validated_name = validate_name_pattern(&options.name)?;
+    if options.frame_step == 0 {
+        return Err(format!("{OPERATION_NAME}: the frame step must not be zero"));
+    }
+
+    let reader = crate::footage::PrecisionVideoReader::open(&options.source, 4)
         .map_err(|error| format!("{}: {error}", options.source.display()))?;
     let header = reader.header();
     let width = header.width;
     let height = header.height;
-    if width == 0 || height == 0 {
+    let frame_count = header.frame_count;
+    let header_bit_depth = header.bit_depth;
+    let source_alpha = header.has_alpha;
+    if width == 0 || height == 0 || frame_count == 0 {
         return Err(format!("{}: the source carries no picture", options.source.display()));
     }
     let bit_depth = if options.bit_depth == 0 {
-        match header.bit_depth {
-            8 | 10 | 12 | 16 => u32::from(header.bit_depth),
+        match header_bit_depth {
+            8 | 10 | 12 | 16 => u32::from(header_bit_depth),
             other => other.max(8) as u32,
         }
     } else {
@@ -1477,18 +1949,42 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         .copied()
         .find(|depth| *depth >= bit_depth)
         .unwrap_or(16);
-    let source_alpha = header.has_alpha;
     let channels = if source_alpha { 4 } else { 3 };
     let last_frame = if options.last_frame == u64::MAX {
-        header.frame_count.saturating_sub(1) as u64
+        frame_count.saturating_sub(1) as u64
     } else {
-        options.last_frame.min(header.frame_count.saturating_sub(1) as u64)
+        options.last_frame.min(frame_count.saturating_sub(1) as u64)
     };
     if options.first_frame > last_frame {
         return Err(format!(
             "{OPERATION_NAME}: the frame range {} to {} is empty",
             options.first_frame, last_frame
         ));
+    }
+
+    // Build and validate every output path before creating the directory or
+    // writing any file.
+    let mut jobs = Vec::new();
+    let mut seen_names = HashSet::new();
+    let mut index = options.first_frame;
+    while index <= last_frame {
+        let file_name = safe_frame_filename(&validated_name, index)?;
+        if !seen_names.insert(file_name.clone()) {
+            return Err(format!(
+                "{OPERATION_NAME}: name pattern {:?} collides on {file_name:?}; include a frame placeholder such as %04d",
+                options.name
+            ));
+        }
+        let path = options.output.join(&file_name);
+        jobs.push(FrameJob {
+            index,
+            name: file_name,
+            path,
+        });
+        match index.checked_add(options.frame_step) {
+            Some(next) => index = next,
+            None => break,
+        }
     }
 
     std::fs::create_dir_all(&options.output)
@@ -1502,41 +1998,73 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         quantisation_step: quantisation.unwrap_or(1),
     };
 
-    let mut frames = Vec::new();
+    let (topology, effective_yolo, _resolved_workers) =
+        resolve_export_topology(options.workers, options.yolo, jobs.len());
+    let reader_pool: Mutex<Vec<crate::footage::PrecisionVideoReader>> = Mutex::new(vec![reader]);
+    let source_path = &options.source;
+
+    let (outcomes, receipt) = parallel_map_scheduled(
+        &topology,
+        "jpeg-xl-sequence-export",
+        options.workers,
+        &jobs,
+        |job| -> Result<WrittenFrame, String> {
+            let mut local_reader = {
+                let mut guard = reader_pool.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pop()
+            };
+            if local_reader.is_none() {
+                local_reader = Some(
+                    crate::footage::PrecisionVideoReader::open(source_path, 4)
+                        .map_err(|error| format!("{}: {error}", source_path.display()))?,
+                );
+            }
+            let mut active_reader = local_reader.unwrap();
+            let frame_result = active_reader
+                .load_frame(job.index as usize)
+                .map_err(|error| format!("frame {}: {error}", job.index));
+            {
+                let mut guard = reader_pool.lock().unwrap_or_else(|e| e.into_inner());
+                guard.push(active_reader);
+            }
+            let frame = frame_result?;
+            let picture = match &frame {
+                crate::footage::PrecisionFrame::Rgb16(picture) => picture.clone(),
+                crate::footage::PrecisionFrame::Yuv(picture) => picture.to_picture16(),
+            };
+            let picture = build_picture(&picture, source_alpha, channels, bit_depth, quantisation);
+            let encoded = encode(&picture, &coding)?;
+            std::fs::write(&job.path, &encoded)
+                .map_err(|error| format!("{}: {error}", job.path.display()))?;
+            Ok(WrittenFrame {
+                index: job.index,
+                name: job.name.clone(),
+                bytes: encoded.len(),
+                checksum: checksum(&encoded),
+            })
+        },
+    );
+
+    let mut frames = Vec::with_capacity(outcomes.len());
     let mut bytes = 0usize;
-    let mut index = options.first_frame;
-    while index <= last_frame {
-        let frame = reader
-            .load_frame(index as usize)
-            .map_err(|error| format!("frame {index}: {error}"))?;
-        let picture = match &frame {
-            crate::footage::PrecisionFrame::Rgb16(picture) => picture.clone(),
-            crate::footage::PrecisionFrame::Yuv(picture) => picture.to_picture16(),
-        };
-        let picture = build_picture(&picture, source_alpha, channels, bit_depth, quantisation);
-        let encoded = encode(&picture, &coding)?;
-        let name = expand_name(&options.name, index) + ".jxl";
-        let path = options.output.join(&name);
-        std::fs::write(&path, &encoded)
-            .map_err(|error| format!("{}: {error}", path.display()))?;
-        bytes += encoded.len();
-        frames.push(WrittenFrame {
-            index,
-            name,
-            bytes: encoded.len(),
-            checksum: checksum(&encoded),
-        });
-        index += options.frame_step;
+    for outcome in outcomes {
+        let written = outcome?;
+        bytes += written.bytes;
+        frames.push(written);
     }
 
     Ok(SequenceReport {
         options: SequenceOptions {
+            name: validated_name,
             last_frame,
             ..Clone::clone(options)
         },
         width,
         height,
         bit_depth,
+        workers: receipt.threads.max(1),
+        yolo: effective_yolo,
+        scheduler_engine: receipt.engine,
         frames,
         bytes,
     })
@@ -1716,5 +2244,757 @@ mod tests {
         container.extend_from_slice(&codestream);
         let decoded = decode(&container).expect("the container decodes");
         assert_eq!(decoded.to_interleaved(), samples);
+    }
+
+    // -----------------------------------------------------------------------
+    // Independent ISO/IEC 18181-1 codestream verifier (does not call
+    // `jpegxl::decode`, `BitReader`, `PrefixCode`, `EntropyReader`, or
+    // `PredictorState`). Directly validates every normative bitstream rule
+    // checked by reference decoders (including byte alignment before
+    // FrameHeader, LoopFilter disabled for lossless, ExtraChannelInfo depth,
+    // DequantMatrices::DecodeDC all_default=1, GlobalModular has_tree, and
+    // RFC 7932 bit-reversed canonical Huffman table decoding).
+    // -----------------------------------------------------------------------
+
+    struct SpecBitCursor<'a> {
+        bytes: &'a [u8],
+        bit_pos: usize,
+    }
+
+    impl<'a> SpecBitCursor<'a> {
+        fn new(bytes: &'a [u8]) -> Self {
+            Self { bytes, bit_pos: 0 }
+        }
+
+        fn read(&mut self, n: u32) -> Result<u64, String> {
+            let mut out = 0u64;
+            for i in 0..n {
+                let idx = self.bit_pos + i as usize;
+                let b = *self
+                    .bytes
+                    .get(idx / 8)
+                    .ok_or_else(|| format!("unexpected EOF at bit {idx}"))?;
+                out |= u64::from((b >> (idx % 8)) & 1) << i;
+            }
+            self.bit_pos += n as usize;
+            Ok(out)
+        }
+
+        fn peek(&self, n: u32) -> u32 {
+            let mut out = 0u32;
+            for i in 0..n {
+                let idx = self.bit_pos + i as usize;
+                let b = self.bytes.get(idx / 8).copied().unwrap_or(0);
+                out |= u32::from((b >> (idx % 8)) & 1) << i;
+            }
+            out
+        }
+
+        fn consume(&mut self, n: usize) -> Result<(), String> {
+            let next = self.bit_pos + n;
+            if next > self.bytes.len() * 8 {
+                return Err(format!("consumed past EOF at bit {next}"));
+            }
+            self.bit_pos = next;
+            Ok(())
+        }
+
+        fn zero_pad_to_byte(&mut self) -> Result<(), String> {
+            let rem = self.bit_pos % 8;
+            if rem != 0 {
+                let pad = self.read((8 - rem) as u32)?;
+                if pad != 0 {
+                    return Err(format!("non-zero ZeroPadToByte bits: {pad:#x}"));
+                }
+            }
+            Ok(())
+        }
+
+        fn u32_dist(&mut self, dist: [(u32, u32); 4]) -> Result<u32, String> {
+            let sel = self.read(2)? as usize;
+            let (base, bits) = dist[sel];
+            let extra = if bits > 0 { self.read(bits)? as u32 } else { 0 };
+            Ok(base + extra)
+        }
+
+        fn u64_val(&mut self) -> Result<u64, String> {
+            match self.read(2)? {
+                0 => Ok(0),
+                1 => Ok(self.read(4)? + 1),
+                2 => Ok(self.read(8)? + 17),
+                _ => {
+                    let mut v = self.read(12)?;
+                    let mut shift = 12u32;
+                    while self.read(1)? == 1 {
+                        if shift == 60 {
+                            v |= self.read(4)? << shift;
+                            break;
+                        }
+                        v |= self.read(8)? << shift;
+                        shift += 8;
+                    }
+                    Ok(v)
+                }
+            }
+        }
+
+        fn varlen_u16(&mut self) -> Result<usize, String> {
+            if self.read(1)? == 0 {
+                return Ok(0);
+            }
+            let nbits = self.read(4)? as u32;
+            if nbits == 0 {
+                Ok(1)
+            } else {
+                Ok((self.read(nbits)? as usize) + (1usize << nbits))
+            }
+        }
+    }
+
+    /// Reverses the low `len` bits of `v`, matching Brotli/ISO 18181-1 Huffman lookup.
+    fn reverse_bits(mut v: u32, len: u8) -> usize {
+        let mut r = 0u32;
+        for _ in 0..len {
+            r = (r << 1) | (v & 1);
+            v >>= 1;
+        }
+        r as usize
+    }
+
+    fn build_brotli_huff_table(lengths: &[u8], max_bits: u8) -> Result<Vec<(u16, u8)>, String> {
+        let size = 1usize << max_bits;
+        let mut table = vec![(u16::MAX, 0u8); size];
+        let mut bl_count = [0u32; 16];
+        let mut used = 0usize;
+        let mut single_sym = 0u16;
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len > max_bits {
+                return Err(format!("huffman length {len} exceeds {max_bits}"));
+            }
+            if len > 0 {
+                bl_count[len as usize] += 1;
+                used += 1;
+                single_sym = sym as u16;
+            }
+        }
+        if used == 0 {
+            return Err("empty huffman code".to_owned());
+        }
+        if used == 1 {
+            table.fill((single_sym, 0));
+            return Ok(table);
+        }
+        let mut next_code = [0u32; 16];
+        let mut code = 0u32;
+        for bits in 1..=max_bits as usize {
+            code = (code + bl_count[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let c = next_code[len as usize];
+            next_code[len as usize] += 1;
+            let rev = reverse_bits(c, len);
+            let step = 1usize << len;
+            let mut slot = rev;
+            while slot < size {
+                table[slot] = (sym as u16, len);
+                slot += step;
+            }
+        }
+        if table.iter().any(|&(s, _)| s == u16::MAX) {
+            return Err("incomplete huffman table".to_owned());
+        }
+        Ok(table)
+    }
+
+    struct SpecEntropyStream {
+        split_exponent: u32,
+        msb: u32,
+        lsb: u32,
+        alphabet_size: usize,
+        table: Vec<(u16, u8)>,
+    }
+
+    impl SpecEntropyStream {
+        fn parse(cur: &mut SpecBitCursor, num_contexts: usize) -> Result<Self, String> {
+            let lz77_enabled = cur.read(1)? != 0;
+            if lz77_enabled {
+                return Err("unexpected LZ77 enabled".to_owned());
+            }
+            if num_contexts > 1 {
+                let is_simple = cur.read(1)? != 0;
+                if !is_simple {
+                    return Err("expected simple context map".to_owned());
+                }
+                let bits_per_entry = cur.read(2)? as u32;
+                for _ in 0..num_contexts {
+                    if bits_per_entry > 0 {
+                        let _ = cur.read(bits_per_entry)?;
+                    }
+                }
+            }
+            let use_prefix = cur.read(1)? != 0;
+            if !use_prefix {
+                return Err("expected prefix coding".to_owned());
+            }
+            // log_alpha_size == PREFIX_MAX_BITS == 15 -> CeilLog2Nonzero(16) == 4 bits.
+            let split_exponent = cur.read(4)? as u32;
+            let mut msb = 0u32;
+            let mut lsb = 0u32;
+            if split_exponent != 15 {
+                let msb_bits = (split_exponent + 1).next_power_of_two().trailing_zeros();
+                msb = cur.read(msb_bits)? as u32;
+                let lsb_bits = (split_exponent - msb + 1)
+                    .next_power_of_two()
+                    .trailing_zeros();
+                lsb = cur.read(lsb_bits)? as u32;
+            }
+            let alphabet_size = cur.varlen_u16()? + 1;
+            let table = if alphabet_size == 1 {
+                vec![(0u16, 0u8); 1 << 15]
+            } else {
+                let hskip = cur.read(2)? as usize;
+                if hskip == 1 {
+                    return Err("unexpected simple prefix code".to_owned());
+                }
+                // Static RFC 7932 code-length-code-length table (4-bit LSB peek).
+                const CL_ORDER: [usize; 18] =
+                    [1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                const STATIC_HUFF: [(u8, u8); 16] = [
+                    (2, 0), (2, 4), (2, 3), (3, 2), (2, 0), (2, 4), (2, 3), (4, 1),
+                    (2, 0), (2, 4), (2, 3), (3, 2), (2, 0), (2, 4), (2, 3), (4, 5),
+                ];
+                let mut clcl = [0u8; 18];
+                let mut space = 32i32;
+                for &idx in CL_ORDER.iter().skip(hskip) {
+                    if space <= 0 {
+                        break;
+                    }
+                    let (bits, val) = STATIC_HUFF[cur.peek(4) as usize];
+                    cur.consume(bits as usize)?;
+                    clcl[idx] = val;
+                    if val != 0 {
+                        space -= 32 >> val;
+                    }
+                }
+                if space != 0 {
+                    return Err(format!("CLCL Kraft sum incomplete: space={space}"));
+                }
+                let cl_table = build_brotli_huff_table(&clcl, 5)?;
+                let mut code_lengths = vec![0u8; alphabet_size];
+                let mut sym = 0usize;
+                let mut rem_space = 32768i32;
+                while sym < alphabet_size && rem_space > 0 {
+                    let (val, bits) = cl_table[cur.peek(5) as usize];
+                    cur.consume(bits as usize)?;
+                    if val >= 16 {
+                        return Err(format!("unexpected repeat code {val}"));
+                    }
+                    code_lengths[sym] = val as u8;
+                    sym += 1;
+                    if val != 0 {
+                        rem_space -= 32768 >> val;
+                    }
+                }
+                if rem_space != 0 {
+                    return Err(format!("histogram Kraft sum incomplete: rem={rem_space}"));
+                }
+                build_brotli_huff_table(&code_lengths, 15)?
+            };
+            Ok(Self {
+                split_exponent,
+                msb,
+                lsb,
+                alphabet_size,
+                table,
+            })
+        }
+
+        fn read_hybrid_uint(&self, cur: &mut SpecBitCursor) -> Result<u32, String> {
+            let token = if self.alphabet_size == 1 {
+                0u32
+            } else {
+                let (sym, bits) = self.table[cur.peek(15) as usize];
+                cur.consume(bits as usize)?;
+                u32::from(sym)
+            };
+            let split_token = 1u32 << self.split_exponent;
+            if token < split_token {
+                return Ok(token);
+            }
+            let nbits = self.split_exponent - (self.msb + self.lsb)
+                + ((token - split_token) >> (self.msb + self.lsb));
+            let low = token & ((1u32 << self.lsb) - 1);
+            let shifted = token >> self.lsb;
+            let extra = cur.read(nbits)? as u32;
+            let hi = (1u32 << self.msb) | (shifted & ((1u32 << self.msb) - 1));
+            Ok((((hi << nbits) | extra) << self.lsb) | low)
+        }
+    }
+
+    fn spec_verify_codestream(bytes: &[u8]) -> Result<(usize, usize, u32, usize, Vec<Vec<u32>>), String> {
+        if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0x0A {
+            return Err("missing JPEG XL codestream signature FF 0A".to_owned());
+        }
+        let mut cur = SpecBitCursor::new(bytes);
+        cur.consume(16)?;
+
+        // SizeHeader
+        let small = cur.read(1)? != 0;
+        let height = if small {
+            ((cur.read(5)? as u32) + 1) * 8
+        } else {
+            cur.u32_dist([(1, 9), (1, 13), (1, 18), (1, 30)])?
+        } as usize;
+        let ratio = cur.read(3)? as u32;
+        if ratio != 0 {
+            return Err(format!("unexpected aspect ratio selector {ratio}"));
+        }
+        let width = if small {
+            ((cur.read(5)? as u32) + 1) * 8
+        } else {
+            cur.u32_dist([(1, 9), (1, 13), (1, 18), (1, 30)])?
+        } as usize;
+
+        // ImageMetadata
+        let im_all_default = cur.read(1)? != 0;
+        if im_all_default {
+            return Err("unexpected all_default ImageMetadata".to_owned());
+        }
+        let extra_fields = cur.read(1)? != 0;
+        if extra_fields {
+            return Err("unexpected extra_fields".to_owned());
+        }
+        let fp = cur.read(1)? != 0;
+        if fp {
+            return Err("unexpected floating point samples".to_owned());
+        }
+        let bit_depth = cur.u32_dist([(8, 0), (10, 0), (12, 0), (1, 6)])?;
+        let mod16_ok = cur.read(1)? != 0;
+        if bit_depth > 12 && mod16_ok {
+            return Err("modular_16bit_sufficient must be false for >12-bit".to_owned());
+        }
+        let num_extra = cur.u32_dist([(0, 0), (1, 0), (2, 4), (1, 12)])? as usize;
+        for _ in 0..num_extra {
+            let d_alpha = cur.read(1)? != 0;
+            if d_alpha {
+                if bit_depth != 8 {
+                    return Err(format!(
+                        "d_alpha=true declares 8-bit alpha for {bit_depth}-bit image"
+                    ));
+                }
+            } else {
+                let ec_type = cur.u32_dist([(0, 0), (1, 0), (2, 4), (18, 6)])?;
+                if ec_type != 0 {
+                    return Err(format!("expected alpha extra channel (0), got {ec_type}"));
+                }
+                let ec_fp = cur.read(1)? != 0;
+                if ec_fp {
+                    return Err("unexpected float alpha".to_owned());
+                }
+                let ec_bits = cur.u32_dist([(8, 0), (10, 0), (12, 0), (1, 6)])?;
+                if ec_bits != bit_depth {
+                    return Err(format!(
+                        "alpha bit_depth {ec_bits} != colour bit_depth {bit_depth}"
+                    ));
+                }
+                let dim_shift = cur.u32_dist([(0, 0), (3, 0), (4, 0), (1, 3)])?;
+                if dim_shift != 0 {
+                    return Err(format!("unexpected dim_shift {dim_shift}"));
+                }
+                let name_len = cur.u32_dist([(0, 0), (0, 4), (16, 5), (48, 10)])?;
+                cur.consume(name_len as usize * 8)?;
+                let _alpha_associated = cur.read(1)?;
+            }
+        }
+        let xyb_encoded = cur.read(1)? != 0;
+        if xyb_encoded {
+            return Err("expected original RGB (xyb_encoded=false)".to_owned());
+        }
+        let ce_all_default = cur.read(1)? != 0;
+        if !ce_all_default {
+            return Err("expected default sRGB ColourEncoding".to_owned());
+        }
+        let im_ext = cur.u64_val()?;
+        if im_ext != 0 {
+            return Err("unexpected ImageMetadata extensions".to_owned());
+        }
+
+        // CustomTransformData
+        let default_transform = cur.read(1)? != 0;
+        if !default_transform {
+            return Err("expected default CustomTransformData".to_owned());
+        }
+
+        // Normative ZeroPadToByte before FrameHeader
+        cur.zero_pad_to_byte()?;
+
+        // FrameHeader
+        if cur.read(1)? != 0 {
+            return Err("expected explicit Modular FrameHeader".to_owned());
+        }
+        let frame_type = cur.read(2)?;
+        if frame_type != 0 {
+            return Err(format!("expected RegularFrame (0), got {frame_type}"));
+        }
+        let encoding = cur.read(1)?;
+        if encoding != 1 {
+            return Err("expected Modular encoding (1)".to_owned());
+        }
+        let flags = cur.u64_val()?;
+        if flags != 0 {
+            return Err(format!("unexpected frame flags {flags}"));
+        }
+        let do_ycbcr = cur.read(1)? != 0;
+        if do_ycbcr {
+            return Err("unexpected YCbCr in RGB Modular frame".to_owned());
+        }
+        let upsampling = cur.u32_dist([(1, 0), (2, 0), (4, 0), (8, 0)])?;
+        if upsampling != 1 {
+            return Err(format!("unexpected upsampling {upsampling}"));
+        }
+        for _ in 0..num_extra {
+            let ec_up = cur.u32_dist([(1, 0), (2, 0), (4, 0), (8, 0)])?;
+            if ec_up != 1 {
+                return Err(format!("unexpected ec_upsampling {ec_up}"));
+            }
+        }
+        let group_size_shift = cur.read(2)? as u32;
+        let num_passes = cur.u32_dist([(1, 0), (2, 0), (3, 0), (4, 3)])?;
+        if num_passes != 1 {
+            return Err(format!("expected 1 pass, got {num_passes}"));
+        }
+        if cur.read(1)? != 0 {
+            return Err("unexpected custom_size_or_origin".to_owned());
+        }
+        let blend_mode = cur.u32_dist([(0, 0), (1, 0), (2, 0), (3, 2)])?;
+        if blend_mode != 0 {
+            return Err(format!("expected kReplace blend mode, got {blend_mode}"));
+        }
+        for _ in 0..num_extra {
+            let ec_blend = cur.u32_dist([(0, 0), (1, 0), (2, 0), (3, 2)])?;
+            if ec_blend != 0 {
+                return Err(format!("expected kReplace ec blend mode, got {ec_blend}"));
+            }
+        }
+        let is_last = cur.read(1)? != 0;
+        if !is_last {
+            return Err("expected is_last=true".to_owned());
+        }
+        let frame_name_len = cur.u32_dist([(0, 0), (0, 4), (16, 5), (48, 10)])?;
+        cur.consume(frame_name_len as usize * 8)?;
+        let lf_all_default = cur.read(1)? != 0;
+        if lf_all_default {
+            return Err("LoopFilter all_default=true enables Gaborish and EPF".to_owned());
+        }
+        let gab = cur.read(1)? != 0;
+        let epf_iters = cur.read(2)?;
+        let lf_ext = cur.u64_val()?;
+        if gab || epf_iters != 0 || lf_ext != 0 {
+            return Err(format!(
+                "lossless frame must disable restoration filters (gab={gab}, epf={epf_iters})"
+            ));
+        }
+        let fh_ext = cur.u64_val()?;
+        if fh_ext != 0 {
+            return Err("unexpected FrameHeader extensions".to_owned());
+        }
+
+        // TOC
+        let group_dim = 128usize << group_size_shift;
+        let xg = width.div_ceil(group_dim);
+        let yg = height.div_ceil(group_dim);
+        let num_groups = xg * yg;
+        let num_dc_groups = width.div_ceil(8).div_ceil(group_dim)
+            * height.div_ceil(8).div_ceil(group_dim);
+        let toc_entries = if num_groups == 1 {
+            1
+        } else {
+            1 + num_dc_groups + 1 + num_groups
+        };
+        if cur.read(1)? != 0 {
+            return Err("unexpected permuted TOC".to_owned());
+        }
+        cur.zero_pad_to_byte()?;
+        let mut sizes = Vec::with_capacity(toc_entries);
+        for _ in 0..toc_entries {
+            sizes.push(cur.u32_dist([(0, 10), (1024, 14), (17408, 22), (4211712, 30)])? as usize);
+        }
+        cur.zero_pad_to_byte()?;
+        let mut pos = cur.bit_pos / 8;
+        let mut sections = Vec::with_capacity(toc_entries);
+        for sz in sizes {
+            let end = pos + sz;
+            if end > bytes.len() {
+                return Err("TOC section extends past EOF".to_owned());
+            }
+            sections.push(&bytes[pos..end]);
+            pos = end;
+        }
+        if pos != bytes.len() {
+            return Err(format!(
+                "trailing bytes after TOC sections: consumed {pos}, len {}",
+                bytes.len()
+            ));
+        }
+
+        // Decode LfGlobal (DequantMatrices::DecodeDC + GlobalModular)
+        let channels = 3 + num_extra;
+        let mut planes = vec![vec![0u32; width * height]; channels];
+        let mut s0 = SpecBitCursor::new(sections[0]);
+        let dc_quant_default = s0.read(1)? != 0;
+        if !dc_quant_default {
+            return Err("Invalid dc_quant: DecodeDC all_default was false".to_owned());
+        }
+        let has_global_tree = s0.read(1)? != 0;
+        if has_global_tree {
+            return Err("unexpected global tree".to_owned());
+        }
+
+        let decode_tile = |cur: &mut SpecBitCursor,
+                           planes: &mut [Vec<u32>],
+                           x0: usize,
+                           y0: usize,
+                           tw: usize,
+                           th: usize|
+         -> Result<(), String> {
+            if cur.read(1)? != 0 {
+                return Err("expected local tree".to_owned());
+            }
+            if cur.read(1)? != 1 {
+                return Err("expected default WP header".to_owned());
+            }
+            let nb_transforms = cur.u32_dist([(0, 0), (1, 0), (2, 4), (18, 8)])?;
+            if nb_transforms != 0 {
+                return Err(format!("unexpected transforms {nb_transforms}"));
+            }
+            // MA tree (single leaf, Gradient predictor = 5, offset = 0, mul = 1)
+            let tree_stream = SpecEntropyStream::parse(cur, 6)?;
+            let prop1 = tree_stream.read_hybrid_uint(cur)?;
+            if prop1 != 0 {
+                return Err(format!("expected single-leaf MA tree, got prop1={prop1}"));
+            }
+            let predictor = tree_stream.read_hybrid_uint(cur)?;
+            if predictor != 5 {
+                return Err(format!("expected Gradient predictor (5), got {predictor}"));
+            }
+            let offset_tok = tree_stream.read_hybrid_uint(cur)?;
+            let mul_log = tree_stream.read_hybrid_uint(cur)?;
+            let mul_bits = tree_stream.read_hybrid_uint(cur)?;
+            if offset_tok != 0 || mul_log != 0 || mul_bits != 0 {
+                return Err("expected zero offset and unit multiplier".to_owned());
+            }
+            // Channel samples
+            let sample_stream = SpecEntropyStream::parse(cur, 1)?;
+            for plane in planes.iter_mut() {
+                for dy in 0..th {
+                    for dx in 0..tw {
+                        let left = if dx > 0 {
+                            plane[(y0 + dy) * width + (x0 + dx - 1)] as i64
+                        } else if dy > 0 {
+                            plane[(y0 + dy - 1) * width + x0] as i64
+                        } else {
+                            0
+                        };
+                        let top = if dy > 0 {
+                            plane[(y0 + dy - 1) * width + (x0 + dx)] as i64
+                        } else {
+                            left
+                        };
+                        let topleft = if dx > 0 && dy > 0 {
+                            plane[(y0 + dy - 1) * width + (x0 + dx - 1)] as i64
+                        } else {
+                            left
+                        };
+                        let guess = (left + top - topleft).clamp(left.min(top), left.max(top));
+                        let tok = sample_stream.read_hybrid_uint(cur)?;
+                        let diff = (((tok >> 1) as i32) ^ -((tok & 1) as i32)) as i64;
+                        let val = guess + diff;
+                        if val < 0 || val >= (1i64 << bit_depth) {
+                            return Err(format!("sample {val} out of {bit_depth}-bit range"));
+                        }
+                        plane[(y0 + dy) * width + (x0 + dx)] = val as u32;
+                    }
+                }
+            }
+            cur.zero_pad_to_byte()?;
+            Ok(())
+        };
+
+        if num_groups == 1 {
+            decode_tile(&mut s0, &mut planes, 0, 0, width, height)?;
+        } else {
+            // Empty global GroupHeader
+            if s0.read(1)? != 0 || s0.read(1)? != 1 {
+                return Err("invalid global GroupHeader".to_owned());
+            }
+            if s0.u32_dist([(0, 0), (1, 0), (2, 4), (18, 8)])? != 0 {
+                return Err("unexpected global transforms".to_owned());
+            }
+            s0.zero_pad_to_byte()?;
+            let base = 1 + num_dc_groups + 1;
+            for gy in 0..yg {
+                let y0 = gy * group_dim;
+                let th = group_dim.min(height - y0);
+                for gx in 0..xg {
+                    let x0 = gx * group_dim;
+                    let tw = group_dim.min(width - x0);
+                    let mut gc = SpecBitCursor::new(sections[base + gy * xg + gx]);
+                    decode_tile(&mut gc, &mut planes, x0, y0, tw, th)?;
+                }
+            }
+        }
+        Ok((width, height, bit_depth, channels, planes))
+    }
+
+    /// Independent ISO/IEC 18181-1 verifier validates all bit depths (8, 10, 12,
+    /// 16), RGB and RGBA alpha precision, constant planes, 1x1, and multi-group
+    /// dimensions (> 1024px) without relying on `jpegxl::decode`.
+    #[test]
+    fn independent_spec_verifier_validates_all_depths_alpha_and_multigroup() {
+        for &bit_depth in &BIT_DEPTHS {
+            for channels in [3usize, 4usize] {
+                let width = 32usize;
+                let height = 24usize;
+                let span = 1u32 << bit_depth;
+                let samples: Vec<u32> = (0..width * height * channels)
+                    .map(|i| (i as u32 * 4093 + 17) % span)
+                    .collect();
+                let picture = Picture::from_interleaved(width, height, bit_depth, channels, &samples);
+                let encoded = encode(
+                    &picture,
+                    &CodingOptions {
+                        bit_depth,
+                        quantisation_step: 1,
+                    },
+                )
+                .expect("encode succeeds");
+                let (w, h, bd, ch, planes) = spec_verify_codestream(&encoded)
+                    .unwrap_or_else(|e| panic!("depth={bit_depth} ch={channels}: {e}"));
+                assert_eq!((w, h, bd, ch), (width, height, bit_depth, channels));
+                assert_eq!(planes, picture.planes);
+            }
+        }
+
+        // Solid constant zero plane (degenerate 1-symbol alphabet) and 1x1 frame.
+        for (w, h, fill) in [(16usize, 8usize, 0u32), (1, 1, 12345)] {
+            let picture = Picture::from_interleaved(w, h, 16, 4, &vec![fill; w * h * 4]);
+            let encoded = encode(
+                &picture,
+                &CodingOptions {
+                    bit_depth: 16,
+                    quantisation_step: 1,
+                },
+            )
+            .expect("encode edge frame");
+            let (_, _, _, _, planes) = spec_verify_codestream(&encoded).expect("spec verify edge");
+            assert_eq!(planes, picture.planes);
+        }
+
+        // Multi-group frame (> 1024px wide) exercising multi-section TOC.
+        let width = 1040usize;
+        let height = 12usize;
+        let samples: Vec<u32> = (0..width * height * 4)
+            .map(|i| (i as u32 * 257 + 3) % 65536)
+            .collect();
+        let picture = Picture::from_interleaved(width, height, 16, 4, &samples);
+        let encoded = encode(
+            &picture,
+            &CodingOptions {
+                bit_depth: 16,
+                quantisation_step: 1,
+            },
+        )
+        .expect("encode multi-group frame");
+        let (w, h, bd, ch, planes) =
+            spec_verify_codestream(&encoded).expect("spec verify multi-group frame");
+        assert_eq!((w, h, bd, ch), (width, height, 16, 4));
+        assert_eq!(planes, picture.planes);
+    }
+
+    /// Rejects path traversal and escaping filename patterns without creating files.
+    #[test]
+    fn name_pattern_rejects_path_traversal_and_escaping_filenames() {
+        for bad in [
+            "../escaped_%04d",
+            "..\\escaped_%04d",
+            "sub/frame_%04d",
+            "sub\\frame_%04d",
+            "/etc/frame_%04d",
+            "C:escaped_%04d",
+            "C:\\escaped_%04d",
+            "..",
+            ".",
+            "foo..bar_%04d",
+            "frame\0_%04d",
+            "   ",
+        ] {
+            let err = validate_name_pattern(bad)
+                .expect_err(&format!("expected traversal/escaping pattern {bad:?} to be rejected"));
+            assert!(
+                err.contains(OPERATION_NAME),
+                "error should be scoped to {OPERATION_NAME}: {err}"
+            );
+            let req = json!({
+                "source": "input.mov",
+                "output": "out",
+                "name": bad,
+            });
+            assert!(
+                options_from_request(&req).is_err(),
+                "options_from_request must reject {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_name_pattern("shot_%04d").unwrap(),
+            "shot_%04d"
+        );
+    }
+
+    /// Worker settings parse cleanly and YOLO lifts host-core caps.
+    #[test]
+    fn workers_and_yolo_settings_honor_requested_counts_in_yolo_mode() {
+        let req = json!({
+            "source": "input.mov",
+            "output": "out",
+            "workers": 6,
+            "yolo": true,
+        });
+        let opts = options_from_request(&req).expect("valid workers + yolo");
+        assert_eq!(opts.workers, 6);
+        assert!(opts.yolo);
+
+        let bad_workers = options_from_request(&json!({
+            "source": "input.mov",
+            "output": "out",
+            "workers": -2,
+        }))
+        .expect_err("negative workers rejected");
+        assert!(bad_workers.contains("workers"));
+
+        let bad_yolo = options_from_request(&json!({
+            "source": "input.mov",
+            "output": "out",
+            "yolo": "maybe",
+        }))
+        .expect_err("invalid yolo rejected");
+        assert!(bad_yolo.contains("yolo"));
+
+        let std_topo = ComputeTopology::discover(MemoryPolicy::Standard, true);
+        let over = std_topo.cpu_cores.saturating_add(6);
+        assert_eq!(
+            std_topo.resolve_workers(over, over * 2),
+            std_topo.cpu_cores,
+            "Standard mode bounds explicit workers to host CPU cores"
+        );
+        let yolo_topo = ComputeTopology::discover(MemoryPolicy::Yolo, true);
+        assert_eq!(
+            yolo_topo.resolve_workers(over, over * 2),
+            over,
+            "YOLO mode honors user-requested worker counts without artificial caps"
+        );
     }
 }

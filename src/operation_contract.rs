@@ -135,10 +135,14 @@ fn properties(name: &str, props: &mut Value) {
             // A panel choice control answers with text and the command line
             // and RPC answer with a number, so both spellings are accepted.
             // Zero follows the source depth.
+            props["name"]["description"] =
+                json!("Filename pattern inside the output directory without path separators or traversal");
             props["bit_depth"] = json!({
                 "type": ["integer", "string"],
                 "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
             });
+            props["workers"] = json!({"type":"integer","minimum":0});
+            props["yolo"] = json!({"type":"boolean"});
         }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
