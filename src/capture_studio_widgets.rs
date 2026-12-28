@@ -1357,7 +1357,7 @@ impl SourceKind {
             "browser" | "web" | "html" => Some(SourceKind::Browser),
             "sdi" => Some(SourceKind::Sdi),
             "color" => Some(SourceKind::Color),
-            "web_page" | "web-page" | "webpage" | "browser" => Some(SourceKind::WebPage),
+            "web_page" | "web-page" | "webpage" => Some(SourceKind::WebPage),
             _ => None,
         }
     }
@@ -1683,7 +1683,7 @@ impl CaptureStudioState {
     /// Set the web page document path, URL, or JSON description without
     /// changing the selected source.
     pub fn set_web_page_url(&mut self, url: impl Into<String>) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });
@@ -1706,7 +1706,7 @@ impl CaptureStudioState {
         url_or_spec: &str,
         name: Option<&str>,
     ) -> Result<String, BindingError> {
-        if self.mode == ProductMode::Basic {
+        if self.mode == ProductMode::Standard {
             return Err(BindingError::Engine {
                 message: ENGINE_HELD_MESSAGE.to_owned(),
             });

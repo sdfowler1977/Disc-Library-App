@@ -3818,9 +3818,10 @@ impl Studio {
             };
             crate::output_projector::notify_live_refresh();
             if let Some(published) = published_scenes {
-                let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
-                ctrl.scene = Some(scene_name.clone());
-                ctrl.publish_scenes(&published, None);
+                st.control
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .publish_scenes(&published, None);
             }
             let event = self.log(
                 &mut st,

@@ -133,12 +133,12 @@ impl SourceKind {
             "rist" => SourceKind::Rist,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
-            "web_page" | "web-page" | "webpage" | "browser" => SourceKind::WebPage,
+            "web_page" | "web-page" | "webpage" => SourceKind::WebPage,
             _ => return None,
         })
     }
 
-    pub const ALL: [SourceKind; 21] = [
+    pub const ALL: [SourceKind; 22] = [
         SourceKind::Screen,
         SourceKind::Window,
         SourceKind::GameCapture,

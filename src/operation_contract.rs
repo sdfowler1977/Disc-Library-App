@@ -41,6 +41,12 @@ fn properties(name: &str, props: &mut Value) {
         "audio_track_splitter" | "audiobook_hub" | "premiere_ingest" => {
             props["input"] = json!({"type":"string","minLength":1});
         }
+        "web_page" => {
+            props["schema"] = json!({"type":"string","minLength":1});
+            props["accepted_schemas"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["required_capabilities"] = json!({"type":"array","items":{"type":"string","minLength":1}});
+            props["source_descriptor"] = json!({"anyOf":[{"type":"string","minLength":1},{"type":"object","additionalProperties":true}]});
+        }
         "capture_studio_widgets" => capture::properties(props),
         "hotkey_macros" => shortcuts::properties(props),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {

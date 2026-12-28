@@ -39,27 +39,34 @@ pub struct SchedulerStats {
     pub peak_concurrency: usize,
 }
 
-/// Compute the effective worker concurrency ceiling for the active resource
-/// mode and runtime `web_page.max_workers` setting (`0` = automatic).
-/// Returns `None` in YOLO mode (uncapped).
-pub fn effective_worker_limit(configured_workers: u64, policy: &BudgetPolicy) -> Option<usize> {
+/// Compute the measured usable host CPU topology worker ceiling for the active
+/// resource mode (`Standard` = proportional 50% baseline with multicore floor
+/// up to host cores, `Performance` = full usable host cores, `YOLO` = uncapped).
+pub fn topology_worker_ceiling(policy: &BudgetPolicy) -> Option<usize> {
     let cores = crate::memory_budget::host_cpu_cores().max(1);
     match policy.mode {
         ResourceMode::Yolo => None,
-        ResourceMode::Standard => {
-            if configured_workers > 0 {
-                Some(usize::try_from(configured_workers).unwrap_or(usize::MAX).max(1))
-            } else {
-                Some((cores / 2).max(2).min(cores).max(1))
-            }
-        }
-        ResourceMode::Performance => {
-            if configured_workers > 0 {
-                Some(usize::try_from(configured_workers).unwrap_or(usize::MAX).max(1))
-            } else {
-                Some(cores)
-            }
-        }
+        ResourceMode::Standard => Some((cores / 2).max(2).min(cores).max(1)),
+        ResourceMode::Performance => Some(cores),
+    }
+}
+
+/// Compute the effective worker concurrency ceiling for the active resource
+/// mode and runtime `web_page.max_workers` setting (`0` = automatic).
+///
+/// Standard and Performance modes are always bounded against the measured
+/// usable host CPU topology so a large configured override cannot oversubscribe
+/// worker threads or queues. Only YOLO mode lifts all software thread caps
+/// (`None`).
+pub fn effective_worker_limit(configured_workers: u64, policy: &BudgetPolicy) -> Option<usize> {
+    let ceiling = topology_worker_ceiling(policy)?;
+    if configured_workers > 0 {
+        let requested = usize::try_from(configured_workers)
+            .unwrap_or(usize::MAX)
+            .max(1);
+        Some(requested.min(ceiling))
+    } else {
+        Some(ceiling)
     }
 }
 

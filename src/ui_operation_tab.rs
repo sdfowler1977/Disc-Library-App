@@ -10721,6 +10721,8 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("web_page", "negotiate") => "Negotiate",
+                ("web_page", "migrate") => "Migrate",
                 ("web_page", "inspect") => "Inspect",
                 ("web_page", "render") => "Render",
                 ("recording_recovery_prompt", "list") => "List",

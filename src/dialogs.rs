@@ -2796,7 +2796,7 @@ impl App {
             "cs_web_page_apply" => {
                 let url = self.cs_web_page_url_buf.trim().to_owned();
                 if self.capture_studio.mode()
-                    == crate::capture_studio_widgets::ProductMode::Basic
+                    == crate::capture_studio_widgets::ProductMode::Standard
                 {
                     self.capture_studio
                         .set_mode(crate::capture_studio_widgets::ProductMode::Professional);

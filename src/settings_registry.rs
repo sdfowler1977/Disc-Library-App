@@ -4425,7 +4425,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "web_page",
-        "A web page, local HTML document or image URL source drawn in this process with in-house JavaScript and live DOM execution (action, url, width, height, fps, css, refresh_ms, transparent, refreshes, max_http_bytes, fetch_timeout_ms, max_input_bytes, max_refreshes, max_workers, javascript, max_js_ops, js_timeout_ms, js_time_advance_ms, max_js_string_bytes, max_js_iterable_items, output)",
+        "A web page, local HTML document or image URL source drawn in this process with in-house JavaScript and live DOM execution, schema/capability negotiation, and persisted descriptor migration (action, schema, accepted_schemas, required_capabilities, source_descriptor, url, width, height, fps, css, refresh_ms, transparent, refreshes, max_http_bytes, fetch_timeout_ms, max_input_bytes, max_refreshes, max_workers, javascript, max_js_ops, js_timeout_ms, js_time_advance_ms, max_js_string_bytes, max_js_iterable_items, output)",
         r#"{}"#,
     ),
     (

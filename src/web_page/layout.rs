@@ -13,7 +13,7 @@ use super::{
     ComputedStyle, Element, Fragment, InlineBuilder, LayoutBox, LayoutChild, LengthSpec,
     LineFlow, Node, Picture, Rgba,
 };
-use crate::motion_graphics::{Font, Rect};
+use crate::motion_graphics::{Font, FontBook, Rect};
 
 /// Shared read-only context threaded through layout passes.
 pub struct LayoutContext<'a> {
@@ -21,11 +21,15 @@ pub struct LayoutContext<'a> {
     pub pictures: &'a BTreeMap<String, Rc<Picture>>,
     pub element_pictures: &'a BTreeMap<usize, Rc<Picture>>,
     pub font: &'a Font,
+    pub fonts: &'a FontBook,
     pub base: &'a str,
     pub viewport: Rect,
 }
 
 impl<'a> LayoutContext<'a> {
+    pub fn font_for(&self, style: &ComputedStyle) -> &'a Font {
+        super::fonts::resolve_font(self.fonts, &style.font_family, self.font)
+    }
     pub fn style_of(&self, element: &Element) -> ComputedStyle {
         self.styles
             .get(&(element as *const Element as usize))
@@ -226,7 +230,7 @@ fn estimate_intrinsic_width(element: &Element, ctx: &LayoutContext) -> f64 {
                 let txt = apply_text_transform(t, &style.text_transform);
                 let trimmed = txt.split_whitespace().collect::<Vec<_>>().join(" ");
                 if !trimmed.is_empty() {
-                    inline_w += measure_text(ctx.font, &trimmed, &style);
+                    inline_w += measure_text(ctx.font_for(&style), &trimmed, &style);
                 }
             }
             Node::Element(el) => {
@@ -350,7 +354,7 @@ fn layout_element_inner(
             let avail_w = (content_width - fl_left - fl_right).max(1.0);
             let lines = super::place_inline(
                 builder,
-                ctx.font,
+                ctx.font_for(&style),
                 content_x + fl_left,
                 content_y + *cursor,
                 avail_w,
@@ -378,11 +382,11 @@ fn layout_element_inner(
                                     x: builder.offset,
                                     style: style.clone(),
                                 });
-                                builder.offset += measure_text(ctx.font, line_part, &style);
+                                builder.offset += measure_text(ctx.font_for(&style), line_part, &style);
                             }
                         }
                     } else {
-                        super::append_inline_text(ctx.font, &mut builder, &transformed, &style);
+                        super::append_inline_text(ctx.font_for(&style), &mut builder, &transformed, &style);
                     }
                 }
                 Node::Element(child_el) => {
@@ -758,7 +762,7 @@ fn append_inline_element_ext(
     for child in &element.children {
         match child {
             Node::Text(text) => super::append_inline_text(
-                ctx.font,
+                ctx.font_for(&style),
                 builder,
                 &apply_text_transform(text, &style.text_transform),
                 &style,

@@ -2141,6 +2141,10 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "web_page" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
+                "schema",
+                "accepted_schemas",
+                "required_capabilities",
+                "source_descriptor",
                 "url",
                 "width",
                 "height",
@@ -2175,7 +2179,7 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     .filter(|s| !s.is_empty())
                     .ok_or("The web page action must be text")?,
             };
-            if !matches!(action, "status" | "inspect" | "render") {
+            if !matches!(action, "status" | "negotiate" | "migrate" | "inspect" | "render") {
                 return Err(format!("Unknown web_page action {action}"));
             }
         }

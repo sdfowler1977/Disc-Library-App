@@ -4384,3 +4384,507 @@ pub fn decode_svg_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
         .ok_or_else(|| "SVG document contains no <svg> root element".to_string())?;
     render_svg_element(svg, 300, 150, available)
 }
+
+// ===========================================================================
+// AVIF (ISO/IEC 23000-22 HEIF/ISOBMFF container + in-house SoftwareAv1Decoder)
+// ===========================================================================
+
+fn iter_isobmff_boxes(data: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= data.len() {
+        let size32 = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]])
+            as u64;
+        let fourcc = [data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]];
+        let (hdr, total) = if size32 == 1 {
+            if pos + 16 > data.len() {
+                break;
+            }
+            let size64 = u64::from_be_bytes([
+                data[pos + 8],
+                data[pos + 9],
+                data[pos + 10],
+                data[pos + 11],
+                data[pos + 12],
+                data[pos + 13],
+                data[pos + 14],
+                data[pos + 15],
+            ]);
+            (16usize, size64)
+        } else if size32 == 0 {
+            (8usize, (data.len() - pos) as u64)
+        } else {
+            (8usize, size32)
+        };
+        let Ok(total_usize) = usize::try_from(total) else {
+            break;
+        };
+        if total_usize < hdr || pos + total_usize > data.len() {
+            break;
+        }
+        out.push((fourcc, &data[pos + hdr..pos + total_usize]));
+        pos += total_usize;
+    }
+    out
+}
+
+fn read_be_uint(data: &[u8], pos: &mut usize, size: u8) -> Option<u64> {
+    let n = usize::from(size);
+    if n == 0 {
+        return Some(0);
+    }
+    if n > 8 || *pos + n > data.len() {
+        return None;
+    }
+    let mut v = 0u64;
+    for &b in &data[*pos..*pos + n] {
+        v = (v << 8) | u64::from(b);
+    }
+    *pos += n;
+    Some(v)
+}
+
+/// Detect whether raw bytes are an ISO/IEC 23000-22 AVIF image container.
+pub fn looks_like_avif(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let boxes = iter_isobmff_boxes(bytes);
+    let Some((fourcc, payload)) = boxes.first() else {
+        return false;
+    };
+    if fourcc != b"ftyp" || payload.len() < 8 {
+        return false;
+    }
+    let major = &payload[0..4];
+    if major == b"avif" || major == b"avis" {
+        return true;
+    }
+    let mut offset = 8usize;
+    while offset + 4 <= payload.len() {
+        let brand = &payload[offset..offset + 4];
+        if brand == b"avif" || brand == b"avis" {
+            return true;
+        }
+        offset += 4;
+    }
+    false
+}
+
+struct IlocItem {
+    construction_method: u8,
+    base_offset: u64,
+    extents: Vec<(u64, u64)>,
+}
+
+fn extract_iloc_bytes(
+    item: &IlocItem,
+    file: &[u8],
+    idat: Option<&[u8]>,
+    budget: usize,
+) -> R<Vec<u8>> {
+    let source = match item.construction_method {
+        0 => file,
+        1 => idat.ok_or("AVIF iloc references missing idat box")?,
+        other => return Err(format!("AVIF unsupported iloc construction method {other}")),
+    };
+    let mut out = Vec::new();
+    for &(ext_off, ext_len) in &item.extents {
+        let start = item
+            .base_offset
+            .checked_add(ext_off)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or("AVIF item extent offset overflow")?;
+        let len = if ext_len == 0 {
+            source.len().saturating_sub(start)
+        } else {
+            usize::try_from(ext_len).map_err(|_| "AVIF item extent length overflow")?
+        };
+        let end = start
+            .checked_add(len)
+            .ok_or("AVIF item extent end overflow")?;
+        if end > source.len() {
+            return Err("AVIF item extent extends beyond container bounds".into());
+        }
+        if out.len().saturating_add(len) > budget {
+            return Err("AVIF coded item exceeds available memory budget".into());
+        }
+        out.try_reserve(len)
+            .map_err(|e| format!("AVIF item buffer allocation failed: {e}"))?;
+        out.extend_from_slice(&source[start..end]);
+    }
+    if out.is_empty() {
+        return Err("AVIF item holds no coded bytes".into());
+    }
+    Ok(out)
+}
+
+fn decode_av1_item(
+    coded: &[u8],
+    av1c: Option<&[u8]>,
+) -> R<crate::media_pipeline::h264::DecodedYuvFrame> {
+    use crate::media_pipeline::av1::SoftwareAv1Decoder;
+    let mut decoder = match SoftwareAv1Decoder::from_sequence_obu(coded) {
+        Ok(dec) => dec,
+        Err(obu_err) => match av1c {
+            Some(cfg) => SoftwareAv1Decoder::from_av1c(cfg)
+                .map_err(|cfg_err| format!("AVIF AV1 decode init failed: {obu_err}; {cfg_err}"))?,
+            None => return Err(format!("AVIF AV1 sequence header decode failed: {obu_err}")),
+        },
+    };
+    let frames = decoder.decode_temporal_unit(coded)?;
+    frames
+        .into_iter()
+        .next()
+        .ok_or_else(|| "AVIF AV1 bitstream produced no displayed frame".to_string())
+}
+
+/// Decode an AVIF still picture using the product's in-house Rust AV1 decoder,
+/// bounded against the active R16 memory workspace.
+pub fn decode_avif_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
+    use crate::media_pipeline::h264::YuvChromaFormat;
+
+    if !looks_like_avif(bytes) {
+        return Err("not an AVIF picture".into());
+    }
+    let top_boxes = iter_isobmff_boxes(bytes);
+    let meta_full = top_boxes
+        .iter()
+        .find(|(cc, _)| cc == b"meta")
+        .map(|(_, p)| *p)
+        .ok_or("AVIF container is missing meta box")?;
+    if meta_full.len() < 4 {
+        return Err("AVIF meta box is truncated".into());
+    }
+    let meta_children = iter_isobmff_boxes(&meta_full[4..]);
+
+    let mut primary_id: Option<u32> = None;
+    let mut idat: Option<&[u8]> = None;
+    let mut iloc_items: BTreeMap<u32, IlocItem> = BTreeMap::new();
+    let mut auxl_refs: Vec<(u32, u32)> = Vec::new();
+    let mut props: Vec<([u8; 4], &[u8])> = Vec::new();
+    let mut item_props: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+
+    for (cc, payload) in meta_children {
+        match &cc {
+            b"pitm" => {
+                if payload.len() >= 6 {
+                    let version = payload[0];
+                    primary_id = if version == 0 {
+                        Some(u32::from(u16::from_be_bytes([payload[4], payload[5]])))
+                    } else if payload.len() >= 8 {
+                        Some(u32::from_be_bytes([
+                            payload[4], payload[5], payload[6], payload[7],
+                        ]))
+                    } else {
+                        None
+                    };
+                }
+            }
+            b"idat" => {
+                idat = Some(payload);
+            }
+            b"iloc" => {
+                if payload.len() < 8 {
+                    continue;
+                }
+                let version = payload[0];
+                let offset_size = payload[4] >> 4;
+                let length_size = payload[4] & 0x0f;
+                let base_offset_size = payload[5] >> 4;
+                let index_size = if version == 1 || version == 2 {
+                    payload[5] & 0x0f
+                } else {
+                    0
+                };
+                let mut pos = 6usize;
+                let item_count = if version < 2 {
+                    read_be_uint(payload, &mut pos, 2).unwrap_or(0)
+                } else {
+                    read_be_uint(payload, &mut pos, 4).unwrap_or(0)
+                };
+                for _ in 0..item_count {
+                    let Some(item_id) = read_be_uint(payload, &mut pos, if version < 2 { 2 } else { 4 }) else {
+                        break;
+                    };
+                    let construction_method = if version == 1 || version == 2 {
+                        let Some(cm) = read_be_uint(payload, &mut pos, 2) else {
+                            break;
+                        };
+                        (cm & 0x0f) as u8
+                    } else {
+                        0
+                    };
+                    let Some(_data_ref_idx) = read_be_uint(payload, &mut pos, 2) else {
+                        break;
+                    };
+                    let Some(base_offset) = read_be_uint(payload, &mut pos, base_offset_size) else {
+                        break;
+                    };
+                    let Some(extent_count) = read_be_uint(payload, &mut pos, 2) else {
+                        break;
+                    };
+                    let mut extents = Vec::new();
+                    for _ in 0..extent_count {
+                        if (version == 1 || version == 2) && index_size > 0 {
+                            if read_be_uint(payload, &mut pos, index_size).is_none() {
+                                break;
+                            }
+                        }
+                        let Some(ext_off) = read_be_uint(payload, &mut pos, offset_size) else {
+                            break;
+                        };
+                        let Some(ext_len) = read_be_uint(payload, &mut pos, length_size) else {
+                            break;
+                        };
+                        extents.push((ext_off, ext_len));
+                    }
+                    iloc_items.insert(
+                        item_id as u32,
+                        IlocItem {
+                            construction_method,
+                            base_offset,
+                            extents,
+                        },
+                    );
+                }
+            }
+            b"iref" => {
+                if payload.len() < 4 {
+                    continue;
+                }
+                let version = payload[0];
+                let id_size = if version == 0 { 2u8 } else { 4u8 };
+                for (ref_cc, ref_payload) in iter_isobmff_boxes(&payload[4..]) {
+                    if &ref_cc != b"auxl" {
+                        continue;
+                    }
+                    let mut pos = 0usize;
+                    let Some(from_id) = read_be_uint(ref_payload, &mut pos, id_size) else {
+                        continue;
+                    };
+                    let Some(ref_count) = read_be_uint(ref_payload, &mut pos, 2) else {
+                        continue;
+                    };
+                    for _ in 0..ref_count {
+                        let Some(to_id) = read_be_uint(ref_payload, &mut pos, id_size) else {
+                            break;
+                        };
+                        auxl_refs.push((from_id as u32, to_id as u32));
+                    }
+                }
+            }
+            b"iprp" => {
+                for (p_cc, p_payload) in iter_isobmff_boxes(payload) {
+                    if &p_cc == b"ipco" {
+                        props = iter_isobmff_boxes(p_payload);
+                    } else if &p_cc == b"ipma" && p_payload.len() >= 8 {
+                        let version = p_payload[0];
+                        let flags = u32::from_be_bytes([0, p_payload[1], p_payload[2], p_payload[3]]);
+                        let mut pos = 4usize;
+                        let Some(entry_count) = read_be_uint(p_payload, &mut pos, 4) else {
+                            continue;
+                        };
+                        for _ in 0..entry_count {
+                            let Some(item_id) =
+                                read_be_uint(p_payload, &mut pos, if version < 1 { 2 } else { 4 })
+                            else {
+                                break;
+                            };
+                            let Some(assoc_count) = read_be_uint(p_payload, &mut pos, 1) else {
+                                break;
+                            };
+                            let entry = item_props.entry(item_id as u32).or_default();
+                            for _ in 0..assoc_count {
+                                let idx = if (flags & 1) != 0 {
+                                    let Some(v) = read_be_uint(p_payload, &mut pos, 2) else {
+                                        break;
+                                    };
+                                    (v & 0x7fff) as usize
+                                } else {
+                                    let Some(v) = read_be_uint(p_payload, &mut pos, 1) else {
+                                        break;
+                                    };
+                                    (v & 0x7f) as usize
+                                };
+                                if idx > 0 {
+                                    entry.push(idx - 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let primary_item_id = primary_id
+        .or_else(|| iloc_items.keys().next().copied())
+        .ok_or("AVIF container holds no primary image item")?;
+    let primary_iloc = iloc_items
+        .get(&primary_item_id)
+        .ok_or("AVIF primary item has no iloc entry")?;
+    let primary_coded = extract_iloc_bytes(primary_iloc, bytes, idat, available)?;
+
+    let find_item_prop = |item_id: u32, cc: &[u8; 4]| -> Option<&[u8]> {
+        let indices = item_props.get(&item_id)?;
+        for &idx in indices {
+            if let Some((p_cc, p_data)) = props.get(idx) {
+                if p_cc == cc {
+                    return Some(*p_data);
+                }
+            }
+        }
+        None
+    };
+
+    let primary_av1c = find_item_prop(primary_item_id, b"av1C");
+    let frame = decode_av1_item(&primary_coded, primary_av1c)?;
+
+    // Check colr nclx property for matrix coefficients & full range flag.
+    let mut matrix_bt709 = true;
+    let mut full_range = false;
+    if let Some(colr) = find_item_prop(primary_item_id, b"colr") {
+        if colr.len() >= 11 && &colr[0..4] == b"nclx" {
+            let matrix_coeffs = u16::from_be_bytes([colr[8], colr[9]]);
+            if matrix_coeffs == 5 || matrix_coeffs == 6 {
+                matrix_bt709 = false;
+            }
+            full_range = (colr[10] & 0x80) != 0;
+        }
+    }
+
+    // Optional auxiliary alpha item.
+    let alpha_item_id = auxl_refs
+        .iter()
+        .find(|&&(from_id, to_id)| {
+            to_id == primary_item_id
+                && find_item_prop(from_id, b"auxC").is_some_and(|auxc| {
+                    String::from_utf8_lossy(auxc).contains("auxiliary:alpha")
+                })
+        })
+        .map(|&(from_id, _)| from_id);
+    let alpha_frame = if let Some(aid) = alpha_item_id {
+        if let Some(ailoc) = iloc_items.get(&aid) {
+            extract_iloc_bytes(ailoc, bytes, idat, available)
+                .ok()
+                .and_then(|coded| decode_av1_item(&coded, find_item_prop(aid, b"av1C")).ok())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let width = u32::try_from(frame.width).map_err(|_| "AVIF width overflow")?;
+    let height = u32::try_from(frame.height).map_err(|_| "AVIF height overflow")?;
+    let mut pixels = reserve_picture_pixels(width, height, available)?;
+
+    let w = frame.width;
+    let h = frame.height;
+    let max_val = ((1u32 << frame.bit_depth.clamp(8, 12)) - 1) as f64;
+    let (cw, ch) = match frame.chroma_format {
+        YuvChromaFormat::Monochrome400 => (0, 0),
+        YuvChromaFormat::Yuv420 => (w.div_ceil(2), h.div_ceil(2)),
+        YuvChromaFormat::Yuv422 => (w.div_ceil(2), h),
+        YuvChromaFormat::Yuv444 => (w, h),
+    };
+    let sample_luma = |idx: usize| -> f64 {
+        if frame.bit_depth > 8 && idx < frame.y16.len() {
+            f64::from(frame.y16[idx]) / max_val
+        } else if idx < frame.y.len() {
+            f64::from(frame.y[idx]) / 255.0
+        } else {
+            0.0
+        }
+    };
+    let sample_cb = |idx: usize| -> f64 {
+        if frame.bit_depth > 8 && idx < frame.u16_plane.len() {
+            f64::from(frame.u16_plane[idx]) / max_val
+        } else if idx < frame.u.len() {
+            f64::from(frame.u[idx]) / 255.0
+        } else {
+            0.5
+        }
+    };
+    let sample_cr = |idx: usize| -> f64 {
+        if frame.bit_depth > 8 && idx < frame.v16_plane.len() {
+            f64::from(frame.v16_plane[idx]) / max_val
+        } else if idx < frame.v.len() {
+            f64::from(frame.v[idx]) / 255.0
+        } else {
+            0.5
+        }
+    };
+
+    let (kr, kb) = if matrix_bt709 {
+        (0.2126, 0.0722)
+    } else {
+        (0.299, 0.114)
+    };
+    let kg = 1.0 - kr - kb;
+
+    for row in 0..h {
+        for col in 0..w {
+            let y_raw = sample_luma(row * w + col);
+            let y = if full_range {
+                y_raw
+            } else {
+                ((y_raw - 16.0 / 255.0) * (255.0 / 219.0)).clamp(0.0, 1.0)
+            };
+            let (cb, cr) = if cw == 0 || ch == 0 {
+                (0.0, 0.0)
+            } else {
+                let cx = match frame.chroma_format {
+                    YuvChromaFormat::Yuv420 | YuvChromaFormat::Yuv422 => (col / 2).min(cw - 1),
+                    _ => col.min(cw - 1),
+                };
+                let cy = match frame.chroma_format {
+                    YuvChromaFormat::Yuv420 => (row / 2).min(ch - 1),
+                    _ => row.min(ch - 1),
+                };
+                let cidx = cy * cw + cx;
+                let cb_raw = sample_cb(cidx);
+                let cr_raw = sample_cr(cidx);
+                if full_range {
+                    (cb_raw - 0.5, cr_raw - 0.5)
+                } else {
+                    (
+                        (cb_raw - 128.0 / 255.0) * (255.0 / 224.0),
+                        (cr_raw - 128.0 / 255.0) * (255.0 / 224.0),
+                    )
+                }
+            };
+            let r = y + (2.0 * (1.0 - kr)) * cr;
+            let b = y + (2.0 * (1.0 - kb)) * cb;
+            let g = (y - kr * r - kb * b) / kg;
+            let a = match &alpha_frame {
+                Some(af) if row < af.height && col < af.width => {
+                    let aidx = row * af.width + col;
+                    if af.bit_depth > 8 && aidx < af.y16.len() {
+                        let amax = ((1u32 << af.bit_depth.clamp(8, 12)) - 1) as f64;
+                        clamp_f64_u8(f64::from(af.y16[aidx]) * 255.0 / amax)
+                    } else if aidx < af.y.len() {
+                        af.y[aidx]
+                    } else {
+                        255
+                    }
+                }
+                _ => 255,
+            };
+            pixels[row * w + col] = Rgba::new(
+                clamp_f64_u8(r * 255.0),
+                clamp_f64_u8(g * 255.0),
+                clamp_f64_u8(b * 255.0),
+                a,
+            );
+        }
+    }
+
+    Ok(Picture {
+        width,
+        height,
+        pixels,
+    })
+}

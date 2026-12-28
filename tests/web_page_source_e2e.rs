@@ -1,4 +1,4 @@
-//! End-to-end tests for the OBS-style browser/web-page source.
+//! End-to-end tests for the web-page scene source.
 //!
 //! Everything here runs offline against local fixtures — an HTML document,
 //! a bitmap and a sound written into a scratch directory — and drives the
@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 fn scratch_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "dl-obs-browser-source-{tag}-{}-{}",
+        "dl-web-page-source-{tag}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)
     ));
@@ -672,7 +672,7 @@ fn the_widget_declaration_carries_the_web_page_control() {
         .iter()
         .map(|value| value.as_str().expect("an action name"))
         .collect();
-    assert_eq!(actions, ["status", "inspect", "render"]);
+    assert_eq!(actions, ["status", "negotiate", "migrate", "inspect", "render"]);
     let fields: Vec<&str> = control["fields"]
         .as_array()
         .expect("a field list")
@@ -680,6 +680,8 @@ fn the_widget_declaration_carries_the_web_page_control() {
         .map(|value| value.as_str().expect("a field name"))
         .collect();
     for required in [
+        "schema:text",
+        "source_descriptor:text",
         "url:text",
         "width:uint",
         "height:uint",
@@ -2777,4 +2779,559 @@ fn js_string_repeat_and_iterable_limits_are_configurable_uncapped_in_yolo_and_ne
     assert_eq!(after["structuredContent"]["script_errors"], json!([]));
 
     drop(server);
+}
+
+fn build_isobmff_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let size = (8 + payload.len()) as u32;
+    let mut out = Vec::with_capacity(size as usize);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn build_real_avif_file(width: usize, height: usize, y_val: u8, u_val: u8, v_val: u8) -> Vec<u8> {
+    use disc_library::media_pipeline::av1::RealAv1Encoder;
+    let mut enc = RealAv1Encoder::new(width, height, 30, 10, 0);
+    let y = vec![y_val; width * height];
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let u = vec![u_val; cw * ch];
+    let v = vec![v_val; cw * ch];
+    let frame_obu = enc
+        .encode_yuv420p(&y, &u, &v, true, true, 0xff)
+        .expect("encode AV1 keyframe for AVIF");
+    let mut av1_item = Vec::new();
+    av1_item.extend_from_slice(enc.sequence_header_obu());
+    av1_item.extend_from_slice(&frame_obu);
+
+    // ftyp box: major=avif, minor=0, compat=avif,mif1
+    let mut ftyp_body = Vec::new();
+    ftyp_body.extend_from_slice(b"avif");
+    ftyp_body.extend_from_slice(&0u32.to_be_bytes());
+    ftyp_body.extend_from_slice(b"avif");
+    ftyp_body.extend_from_slice(b"mif1");
+    let ftyp = build_isobmff_box(b"ftyp", &ftyp_body);
+
+    // pitm box (version 0): primary item_id = 1
+    let pitm = build_isobmff_box(b"pitm", &[0, 0, 0, 0, 0, 1]);
+
+    // iloc box (version 0, offset_size=4, length_size=4, base_offset_size=0, item_count=1)
+    let make_meta = |mdat_data_offset: u32| -> Vec<u8> {
+        let mut iloc_body = Vec::new();
+        iloc_body.extend_from_slice(&[0, 0, 0, 0]); // version 0 + flags
+        iloc_body.push(0x44); // offset_size=4, length_size=4
+        iloc_body.push(0x00); // base_offset_size=0, reserved=0
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_count=1
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_id=1
+        iloc_body.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index=0
+        iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent_count=1
+        iloc_body.extend_from_slice(&mdat_data_offset.to_be_bytes());
+        iloc_body.extend_from_slice(&(av1_item.len() as u32).to_be_bytes());
+        let iloc = build_isobmff_box(b"iloc", &iloc_body);
+
+        let mut meta_body = vec![0, 0, 0, 0]; // FullBox header
+        meta_body.extend_from_slice(&pitm);
+        meta_body.extend_from_slice(&iloc);
+        build_isobmff_box(b"meta", &meta_body)
+    };
+
+    let meta_size = make_meta(0).len();
+    let mdat_payload_offset = (ftyp.len() + meta_size + 8) as u32;
+    let meta = make_meta(mdat_payload_offset);
+    let mdat = build_isobmff_box(b"mdat", &av1_item);
+
+    let mut avif = Vec::with_capacity(ftyp.len() + meta.len() + mdat.len());
+    avif.extend_from_slice(&ftyp);
+    avif.extend_from_slice(&meta);
+    avif.extend_from_slice(&mdat);
+    avif
+}
+
+fn build_real_solid_square_ttf() -> Vec<u8> {
+    // Minimal valid TrueType (.ttf) sfnt font mapping 'A' (U+0041) to glyph 1,
+    // where glyph 1 is a solid filled square covering [0..900] x [0..900] in a 1000-upem grid.
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[36..38].copy_from_slice(&0i16.to_be_bytes());
+    head[38..40].copy_from_slice(&0i16.to_be_bytes());
+    head[40..42].copy_from_slice(&900i16.to_be_bytes());
+    head[42..44].copy_from_slice(&900i16.to_be_bytes());
+    head[50..52].copy_from_slice(&1i16.to_be_bytes()); // indexToLocFormat = long (u32)
+
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&900i16.to_be_bytes()); // ascender
+    hhea[6..8].copy_from_slice(&(-100i16).to_be_bytes()); // descender
+    hhea[34..36].copy_from_slice(&2u16.to_be_bytes()); // numberOfHMetrics = 2
+
+    let mut maxp = vec![0u8; 6];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&2u16.to_be_bytes()); // numGlyphs = 2 (.notdef + 'A')
+
+    let mut hmtx = Vec::new();
+    hmtx.extend_from_slice(&600u16.to_be_bytes()); // gid 0 advance
+    hmtx.extend_from_slice(&0i16.to_be_bytes());
+    hmtx.extend_from_slice(&1000u16.to_be_bytes()); // gid 1 ('A') advance
+    hmtx.extend_from_slice(&0i16.to_be_bytes());
+
+    // cmap format 4 mapping U+0041 ('A') -> gid 1
+    let mut cmap4 = Vec::new();
+    cmap4.extend_from_slice(&4u16.to_be_bytes()); // format
+    cmap4.extend_from_slice(&32u16.to_be_bytes()); // length
+    cmap4.extend_from_slice(&0u16.to_be_bytes()); // language
+    cmap4.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 = 2*2
+    cmap4.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+    cmap4.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+    cmap4.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    cmap4.extend_from_slice(&0x0041u16.to_be_bytes()); // endCode[0] = 'A'
+    cmap4.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+    cmap4.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    cmap4.extend_from_slice(&0x0041u16.to_be_bytes()); // startCode[0] = 'A'
+    cmap4.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+    cmap4.extend_from_slice(&(-0x0040i16).to_be_bytes()); // idDelta[0]: 0x41 - 0x40 = 1
+    cmap4.extend_from_slice(&1i16.to_be_bytes()); // idDelta[1]
+    cmap4.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+    cmap4.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // offset to subtable
+    cmap.extend_from_slice(&cmap4);
+
+    // glyf: gid 0 empty, gid 1 = solid square (0,0)->(900,0)->(900,900)->(0,900)
+    let mut glyph1 = Vec::new();
+    glyph1.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours = 1
+    glyph1.extend_from_slice(&0i16.to_be_bytes()); // xMin
+    glyph1.extend_from_slice(&0i16.to_be_bytes()); // yMin
+    glyph1.extend_from_slice(&900i16.to_be_bytes()); // xMax
+    glyph1.extend_from_slice(&900i16.to_be_bytes()); // yMax
+    glyph1.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0] = 3 (4 points)
+    glyph1.extend_from_slice(&0u16.to_be_bytes()); // instructionLength = 0
+    // Flags: all 4 points on-curve (0x01), signed 16-bit deltas (no short flags)
+    glyph1.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]);
+    // x deltas: 0, +900, 0, -900
+    for dx in [0i16, 900, 0, -900] {
+        glyph1.extend_from_slice(&dx.to_be_bytes());
+    }
+    // y deltas: 0, 0, +900, 0
+    for dy in [0i16, 0, 900, 0] {
+        glyph1.extend_from_slice(&dy.to_be_bytes());
+    }
+    while glyph1.len() % 4 != 0 {
+        glyph1.push(0);
+    }
+
+    let mut loca = Vec::new();
+    loca.extend_from_slice(&0u32.to_be_bytes()); // gid 0 start
+    loca.extend_from_slice(&0u32.to_be_bytes()); // gid 1 start (gid 0 empty)
+    loca.extend_from_slice(&(glyph1.len() as u32).to_be_bytes()); // end
+
+    let tables: [([u8; 4], Vec<u8>); 7] = [
+        (*b"cmap", cmap),
+        (*b"glyf", glyph1),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+    ];
+
+    let num_tables = tables.len() as u16;
+    let mut font = Vec::new();
+    font.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    font.extend_from_slice(&num_tables.to_be_bytes());
+    font.extend_from_slice(&64u16.to_be_bytes()); // searchRange
+    font.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+    font.extend_from_slice(&48u16.to_be_bytes()); // rangeShift
+
+    let mut offset = 12 + tables.len() * 16;
+    let mut padded_bodies = Vec::new();
+    for (tag, body) in &tables {
+        font.extend_from_slice(tag);
+        font.extend_from_slice(&0u32.to_be_bytes()); // checksum
+        font.extend_from_slice(&(offset as u32).to_be_bytes());
+        font.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        let mut padded = body.clone();
+        while padded.len() % 4 != 0 {
+            padded.push(0);
+        }
+        offset += padded.len();
+        padded_bodies.push(padded);
+    }
+    for body in padded_bodies {
+        font.extend_from_slice(&body);
+    }
+    font
+}
+
+fn pixel_rgba(page: &web_page::RenderedPage, x: u32, y: u32) -> [u8; 4] {
+    let p = page.pixel(x, y);
+    [p[2], p[1], p[0], p[3]]
+}
+
+#[test]
+fn real_avif_image_decodes_standalone_and_inside_html_document() {
+    let dir = scratch_dir("real-avif");
+    // Pure bright green in BT.709 limited-range YCbCr: Y≈173, Cb≈42, Cr≈26.
+    let avif_bytes = build_real_avif_file(32, 32, 173, 42, 26);
+    let avif_path = dir.join("banner.avif");
+    std::fs::write(&avif_path, &avif_bytes).unwrap();
+
+    let decoded = web_page::decode_picture(&avif_bytes).expect("decode real AVIF picture");
+    assert_eq!(decoded.width, 32);
+    assert_eq!(decoded.height, 32);
+    let center = decoded.pixels[16 * 32 + 16];
+    assert!(
+        center.g > 180 && center.g > center.r + 80 && center.g > center.b + 80 && center.a == 255,
+        "decoded AVIF pixel should be opaque bright green, got {center:?}"
+    );
+
+    let page_path = dir.join("avif.html");
+    std::fs::write(
+        &page_path,
+        r#"<!DOCTYPE html><html><body style="margin:0;background:#000000;"><img src="banner.avif" width="64" height="64"></body></html>"#,
+    )
+    .unwrap();
+    let rendered = web_page::render(&WebPageRequest {
+        url: page_path.to_str().unwrap().into(),
+        width: 64,
+        height: 64,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("render HTML referencing real AVIF image");
+    assert_eq!(rendered.document.pictures.len(), 1);
+    assert!(
+        rendered.document.pictures[0].decoded,
+        "AVIF img report must be decoded: {:?}",
+        rendered.document.pictures[0]
+    );
+    assert_eq!(rendered.document.pictures[0].width, 32);
+    assert_eq!(rendered.document.pictures[0].height, 32);
+    let px = pixel_rgba(&rendered, 32, 32);
+    assert!(
+        px[1] > 180 && px[1] > px[0] + 80 && px[1] > px[2] + 80 && px[3] == 255,
+        "rendered AVIF img pixel must be bright green, got {px:?}"
+    );
+
+    // Bare AVIF file path also renders directly.
+    let standalone = web_page::render(&WebPageRequest {
+        url: avif_path.to_str().unwrap().into(),
+        width: 32,
+        height: 32,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("render standalone AVIF file");
+    let spx = pixel_rgba(&standalone, 16, 16);
+    assert!(spx[1] > 180 && spx[1] > spx[0] + 80 && spx[1] > spx[2] + 80);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn font_face_truetype_binary_loads_and_renders_distinct_glyph_geometry() {
+    let dir = scratch_dir("font-face-ttf");
+    let ttf_bytes = build_real_solid_square_ttf();
+    std::fs::write(dir.join("solid.ttf"), &ttf_bytes).unwrap();
+
+    let web_font_page = dir.join("webfont.html");
+    std::fs::write(
+        &web_font_page,
+        r#"<!DOCTYPE html><html><head><style>
+@font-face { font-family: 'SolidBlock'; src: url('solid.ttf'); }
+body { margin: 0; background: #000000; }
+#glyph { font-family: 'SolidBlock'; font-size: 56px; color: #ffffff; line-height: 64px; }
+</style></head><body><div id="glyph">A</div></body></html>"#,
+    )
+    .unwrap();
+    let default_font_page = dir.join("defaultfont.html");
+    std::fs::write(
+        &default_font_page,
+        r#"<!DOCTYPE html><html><head><style>
+body { margin: 0; background: #000000; }
+#glyph { font-size: 56px; color: #ffffff; line-height: 64px; }
+</style></head><body><div id="glyph">A</div></body></html>"#,
+    )
+    .unwrap();
+
+    let with_ttf = web_page::render(&WebPageRequest {
+        url: web_font_page.to_str().unwrap().into(),
+        width: 80,
+        height: 80,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("render page with @font-face TrueType binary");
+    let with_default = web_page::render(&WebPageRequest {
+        url: default_font_page.to_str().unwrap().into(),
+        width: 80,
+        height: 80,
+        transparent: false,
+        ..Default::default()
+    })
+    .expect("render page with default built-in font");
+
+    assert!(
+        with_ttf.warnings.iter().all(|w| !w.contains("@font-face")),
+        "valid @font-face TrueType font must load cleanly without warnings: {:?}",
+        with_ttf.warnings
+    );
+    let lit_ttf = with_ttf
+        .bgra
+        .chunks_exact(4)
+        .filter(|px| px[0] > 180 && px[1] > 180 && px[2] > 180)
+        .count();
+    let lit_default = with_default
+        .bgra
+        .chunks_exact(4)
+        .filter(|px| px[0] > 180 && px[1] > 180 && px[2] > 180)
+        .count();
+    assert!(
+        lit_ttf > lit_default + 400,
+        "solid square TrueType glyph must fill significantly more white pixels than stroke 'A' (ttf={lit_ttf}, default={lit_default})"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn css_transition_interpolates_opacity_and_color_across_js_time_advance() {
+    let dir = scratch_dir("css-transition");
+    let page = dir.join("transition.html");
+    std::fs::write(
+        &page,
+        r#"<!DOCTYPE html><html><head><style>
+body { margin: 0; background: #000000; }
+#panel {
+  width: 64px;
+  height: 64px;
+  background-color: rgb(0, 0, 255);
+  transition: background-color 1000ms linear;
+}
+</style></head><body>
+<div id="panel"></div>
+<script>
+document.getElementById('panel').style.backgroundColor = 'rgb(255, 0, 0)';
+</script>
+</body></html>"#,
+    )
+    .unwrap();
+
+    let at_mid = web_page::render(&WebPageRequest {
+        url: page.to_str().unwrap().into(),
+        width: 64,
+        height: 64,
+        transparent: false,
+        js_time_advance_ms: 500,
+        ..Default::default()
+    })
+    .expect("render transition midpoint");
+    let at_end = web_page::render(&WebPageRequest {
+        url: page.to_str().unwrap().into(),
+        width: 64,
+        height: 64,
+        transparent: false,
+        js_time_advance_ms: 1000,
+        ..Default::default()
+    })
+    .expect("render transition end");
+
+    let mid_px = pixel_rgba(&at_mid, 32, 32);
+    let end_px = pixel_rgba(&at_end, 32, 32);
+    assert!(
+        (110..=145).contains(&mid_px[0]) && (110..=145).contains(&mid_px[2]),
+        "at 500ms of 1000ms linear blue->red transition, pixel must be midpoint purple, got {mid_px:?}"
+    );
+    assert!(
+        end_px[0] >= 250 && end_px[2] <= 5,
+        "at 1000ms of transition, pixel must reach final red, got {end_px:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn standard_and_performance_worker_overrides_bound_to_host_cpu_topology_while_yolo_is_uncapped() {
+    let dir = scratch_dir("worker-topology-bound");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+    let server = Server::start(&home, pick_port());
+
+    // Configure an oversized worker override (10000) in Standard mode.
+    let set_workers = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "web_page.max_workers", "value": "10000"}}),
+    );
+    assert_eq!(set_workers["result"]["isError"], false, "{set_workers}");
+
+    let std_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(std_status["isError"], false, "{std_status}");
+    let sc = &std_status["structuredContent"];
+    let cores = sc["host_cpu_cores"].as_u64().expect("host_cpu_cores");
+    let std_ceiling = sc["topology_worker_ceiling"]
+        .as_u64()
+        .expect("Standard topology_worker_ceiling");
+    let std_eff = sc["effective_limits"]["max_workers"]
+        .as_u64()
+        .expect("Standard effective max_workers");
+    assert!(cores >= 1);
+    assert!(
+        std_eff <= std_ceiling && std_eff <= cores,
+        "Standard max_workers override must be bounded by host topology: eff={std_eff}, ceiling={std_ceiling}, cores={cores}"
+    );
+
+    // Performance mode bounds override to host_cpu_cores.
+    let perf = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "performance"}}),
+    );
+    assert_eq!(perf["result"]["isError"], false, "{perf}");
+    let perf_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert_eq!(
+        perf_status["structuredContent"]["effective_limits"]["max_workers"].as_u64(),
+        Some(cores),
+        "Performance max_workers override must be bounded to host CPU cores: {perf_status}"
+    );
+
+    // YOLO mode lifts the worker cap completely (null).
+    let yolo = server.rpc(
+        "tools/call",
+        json!({"name": "settings_set", "arguments": {"key": "memory_budget.mode", "value": "yolo"}}),
+    );
+    assert_eq!(yolo["result"]["isError"], false, "{yolo}");
+    let yolo_status = server.tool_call("web_page", json!({"action": "status"}));
+    assert!(
+        yolo_status["structuredContent"]["effective_limits"]["max_workers"].is_null(),
+        "YOLO mode must lift max_workers cap: {yolo_status}"
+    );
+    assert!(yolo_status["structuredContent"]["topology_worker_ceiling"].is_null());
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn feature_contract_negotiation_and_persisted_source_migration_work_over_mcp_and_scene_loader() {
+    let dir = scratch_dir("contract-negotiation-migration");
+    let page = dir.join("migrated.html");
+    std::fs::write(
+        &page,
+        r#"<!DOCTYPE html><html><head><title>Migrated Overlay</title></head><body style="margin:0;background:#112233;"></body></html>"#,
+    )
+    .unwrap();
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("settings"), "\n\n\n\n\n\n\n\n\ntrue\n").unwrap();
+    let server = Server::start(&home, pick_port());
+
+    // 1. Negotiate current schema + capabilities over live MCP.
+    let neg = server.tool_call(
+        "web_page",
+        json!({
+            "action": "negotiate",
+            "accepted_schemas": ["web-page.document.current", "web-page.document"],
+            "required_capabilities": [
+                "javascript_dom",
+                "image_raster_png_bmp_jpeg_gif_webp_avif",
+                "web_font_face_truetype",
+                "css_transitions",
+                "contract_negotiation",
+                "source_descriptor_migration"
+            ]
+        }),
+    );
+    assert_eq!(neg["isError"], false, "{neg}");
+    assert_eq!(
+        neg["structuredContent"]["contract"]["schema"],
+        "web-page.document.current"
+    );
+
+    // 2. Unknown schema / unsupported capability returns a scoped error without harming subsequent calls.
+    let bad_schema = server.tool_call(
+        "web_page",
+        json!({
+            "action": "negotiate",
+            "accepted_schemas": ["unsupported.schema.token"]
+        }),
+    );
+    assert_eq!(bad_schema["isError"], true, "{bad_schema}");
+
+    let bad_cap = server.tool_call(
+        "web_page",
+        json!({
+            "action": "negotiate",
+            "required_capabilities": ["unsupported_capability_xyz"]
+        }),
+    );
+    assert_eq!(bad_cap["isError"], true, "{bad_cap}");
+
+    // 3. Migrate a legacy persisted source descriptor via action="migrate".
+    let legacy_descriptor = json!({
+        "format": "web-page.document",
+        "source": page.to_str().unwrap(),
+        "custom_css": "body { background: #22aa44 !important; }",
+        "refresh_interval_ms": 250,
+        "frame_rate": 24,
+        "transparent_background": false,
+        "javascript_enabled": true,
+        "workers": 2
+    });
+    let migrated = server.tool_call(
+        "web_page",
+        json!({
+            "action": "migrate",
+            "source_descriptor": legacy_descriptor
+        }),
+    );
+    assert_eq!(migrated["isError"], false, "{migrated}");
+    let msc = &migrated["structuredContent"];
+    assert_eq!(msc["migrated"], true, "{msc}");
+    assert_eq!(
+        msc["canonical_descriptor"]["schema"],
+        "web-page.document.current"
+    );
+    assert_eq!(
+        msc["canonical_descriptor"]["url"],
+        page.to_str().unwrap()
+    );
+    assert_eq!(msc["canonical_descriptor"]["fps"], 24);
+    assert_eq!(msc["canonical_descriptor"]["refresh_ms"], 250);
+    assert_eq!(msc["canonical_descriptor"]["transparent"], false);
+    assert_eq!(msc["canonical_descriptor"]["max_workers"], 2);
+
+    // 4. Persisted scene source loader automatically migrates legacy JSON and renders real pixels.
+    let req = web_page::scene_source_request(&legacy_descriptor.to_string(), 64, 64, None)
+        .expect("scene_source_request migrates legacy persisted JSON");
+    assert_eq!(req.fps, 24);
+    assert_eq!(req.refresh_ms, 250);
+    assert!(!req.transparent);
+    let rendered = web_page::render(&req).expect("render migrated scene source");
+    let px = pixel_rgba(&rendered, 32, 32);
+    assert_eq!(px, [0x22, 0xaa, 0x44, 0xff]);
+
+    // 5. Scoped-failure isolation: ordinary render over MCP still succeeds after negotiate failures.
+    let render_ok = server.tool_call(
+        "web_page",
+        json!({
+            "action": "render",
+            "schema": "web-page.document.current",
+            "url": page.to_str().unwrap(),
+            "width": 32,
+            "height": 32,
+            "transparent": false
+        }),
+    );
+    assert_eq!(render_ok["isError"], false, "{render_ok}");
+    assert_eq!(
+        render_ok["structuredContent"]["contract"]["schema"],
+        "web-page.document.current"
+    );
+
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
 }

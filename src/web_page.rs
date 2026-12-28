@@ -18,6 +18,7 @@
 //! element is decoded and carried with the picture so the studio mixer can
 //! route it.
 
+pub mod fonts;
 pub mod images;
 pub mod layout;
 pub mod media;
@@ -49,6 +50,35 @@ pub const SOURCE_KIND: &str = "web-page";
 
 /// The format marker a rendered page carries in its report.
 pub const DOCUMENT_FORMAT: &str = "web-page.document";
+
+/// The current feature-level contract schema identifier (versionless under R22).
+pub const CONTRACT_SCHEMA: &str = "web-page.document.current";
+
+/// The baseline schema identifier preserved for forward-compatible consumers.
+pub const LEGACY_DOCUMENT_SCHEMA: &str = "web-page.document";
+
+/// Ordered schemas supported during feature-level contract negotiation (highest first).
+pub const SUPPORTED_SCHEMAS: &[&str] = &[CONTRACT_SCHEMA, LEGACY_DOCUMENT_SCHEMA];
+
+/// Machine-readable capability identifiers negotiated by callers under R21.
+pub const CAPABILITIES: &[&str] = &[
+    "html_dom",
+    "css_cascade_layout",
+    "css_transitions",
+    "javascript_dom",
+    "canvas_2d",
+    "svg_raster",
+    "image_raster_png_bmp_jpeg_gif_webp_avif",
+    "web_font_face_truetype",
+    "media_audio_video_frames",
+    "custom_css",
+    "transparent_alpha",
+    "shared_multicore_scheduler",
+    "resource_modes_standard_performance_yolo",
+    "local_origin_isolation",
+    "contract_negotiation",
+    "source_descriptor_migration",
+];
 
 /// The width a page is drawn at when its source does not say.
 pub const DEFAULT_WIDTH: u32 = 1280;
@@ -104,24 +134,22 @@ pub const SUPPORTED: &[&str] = &[
     "documents read from a local path, a file:// URL or an http(s):// URL",
     "html, head, body, title, div, span, p, h1 to h6, ul, ol, li, dl, dt, dd, a, em, strong, b, i, u, small, code, blockquote, pre, section, article, header, footer, nav, aside, main, figure, figcaption, br, hr, style, link, img, svg, canvas, iframe, table, caption, colgroup, col, thead, tbody, tfoot, tr, th, td, audio, video, source, meta, script",
     "in-house rust javascript execution and live DOM/CSSOM updates (inline and external scripts, defer, DOMContentLoaded/load, Promises/microtasks, deterministic setTimeout/setInterval/requestAnimationFrame, querySelector/querySelectorAll, innerHTML/textContent/classList/style/dataset, Canvas 2D drawing, and isolated local/same-origin fetch)",
-    "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face declarations and custom properties (--var / var())",
+    "css selectors by type, id, class, attribute, descendant, child, first-child, last-child and nth-child, @media, @import, @supports, @keyframes, @font-face TrueType binary loading and custom properties (--var / var())",
     "the box model, table layout (colspan/rowspan), flexbox, css grid (fr/repeat/minmax), positioned layout (static/relative/absolute/fixed/sticky/z-index), floats and clear, inline-block and overflow clipping",
     "colour as a named colour, #rgb, #rrggbb, #rrggbbaa, rgb(), rgba(), hsl(), hsla() and transparent",
     "lengths in px, %, em, rem, pt, vw, vh, vmin, vmax, ch and calc()",
-    "color, background-color, background, background-image (url, linear-gradient, radial-gradient), background-size, box-shadow, outline, font, font-size, font-weight, font-family, line-height, letter-spacing, text-align, text-decoration, text-transform, white-space, object-fit, transform, opacity, visibility and animation keyframes",
-    "png, bmp, jpeg, gif, webp (VP8L/VP8/VP8X) and svg pictures (standalone and inline <svg>) reached by a local path, a file:// URL, a data: URL or an http(s):// URL",
+    "color, background-color, background, background-image (url, linear-gradient, radial-gradient), background-size, box-shadow, outline, font, font-size, font-weight, font-family, line-height, letter-spacing, text-align, text-decoration, text-transform, white-space, object-fit, transform, opacity, visibility, animation keyframes and css transition interpolation across virtual time advances",
+    "png, bmp, jpeg, gif, webp (VP8L/VP8/VP8X), avif (ISO/IEC 23000-22 AV1) and svg pictures (standalone and inline <svg>) reached by a local path, a file:// URL, a data: URL or an http(s):// URL",
     "video and audio picture frames (MP4 H.264/HEVC, MKV, MPEG-2 keyframes, video poster images and audio waveform frames) plus wav, flac and container sound carried to the studio mixer",
-    "custom css layered over the document, shared multicore scheduling respecting Standard/Performance/YOLO resource modes, a refresh interval and a transparent page background",
+    "custom css layered over the document, shared topology-bounded multicore scheduling respecting Standard/Performance/YOLO resource modes, feature-level schema/capability negotiation, persisted source descriptor migration, a refresh interval and a transparent page background",
 ];
 
 /// What this renderer does not carry, named so a document that relies on it is
 /// reported instead of drawn wrongly.
 pub const UNSUPPORTED: &[&str] = &[
-    "avif pictures",
     "external plugin elements: object and embed",
     "browser-only web apis: webgl, webgpu, webrtc, service workers and indexeddb",
-    "runtime web font binary loading from @font-face (declarations are parsed; built-in lettering is used)",
-    "multi-frame css transition interpolation beyond keyframe and static state",
+    "compressed web font wrappers (woff/woff2) beyond raw TrueType (.ttf) @font-face binaries",
 ];
 
 // ---------------------------------------------------------------------------
@@ -417,6 +445,285 @@ impl WebPageRequest {
 
 /// Build the request one Studio scene layer names. The layer's id is either a
 /// JSON object describing the source in full or a plain document URL; every
+/// Negotiated feature-level contract returned by every web-page operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NegotiatedContract {
+    pub schema: String,
+    pub required_capabilities: Vec<String>,
+    pub migrated: bool,
+    pub migrations_applied: Vec<String>,
+}
+
+impl NegotiatedContract {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "schema": self.schema,
+            "supported_schemas": SUPPORTED_SCHEMAS,
+            "capabilities": CAPABILITIES,
+            "required_capabilities": self.required_capabilities,
+            "migrated": self.migrated,
+            "migrations_applied": self.migrations_applied,
+        })
+    }
+}
+
+/// Negotiate a feature-level web-page schema and capability set from a caller's
+/// request object (`schema`, `accepted_schemas`, `required_capabilities`).
+pub fn negotiate_contract(object: &Map<String, Value>) -> R<NegotiatedContract> {
+    let mut requested_schemas: Vec<String> = Vec::new();
+    if let Some(val) = object.get("schema") {
+        match val {
+            Value::Null => {}
+            Value::String(s) if !s.trim().is_empty() => {
+                requested_schemas.push(s.trim().to_string());
+            }
+            _ => return Err("The web page schema must be a nonempty string".into()),
+        }
+    }
+    if let Some(val) = object.get("accepted_schemas") {
+        match val {
+            Value::Null => {}
+            Value::Array(items) => {
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Each entry in accepted_schemas must be a nonempty string")?;
+                    requested_schemas.push(s.to_string());
+                }
+            }
+            _ => return Err("accepted_schemas must be an array of schema names".into()),
+        }
+    }
+
+    let negotiated_schema = if requested_schemas.is_empty() {
+        CONTRACT_SCHEMA.to_string()
+    } else {
+        SUPPORTED_SCHEMAS
+            .iter()
+            .find(|supported| requested_schemas.iter().any(|req| req == **supported))
+            .map(|s| (*s).to_string())
+            .ok_or_else(|| {
+                format!(
+                    "No mutually supported web_page schema matched {:?}; supported schemas: {:?}",
+                    requested_schemas, SUPPORTED_SCHEMAS
+                )
+            })?
+    };
+
+    let mut required_capabilities = Vec::new();
+    if let Some(val) = object.get("required_capabilities") {
+        match val {
+            Value::Null => {}
+            Value::Array(items) => {
+                let mut missing = Vec::new();
+                for item in items {
+                    let cap = item
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or("Each entry in required_capabilities must be a nonempty string")?;
+                    if !CAPABILITIES.contains(&cap) {
+                        missing.push(cap.to_string());
+                    } else {
+                        required_capabilities.push(cap.to_string());
+                    }
+                }
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "Requested web_page capabilities are not supported: {:?}; supported capabilities: {:?}",
+                        missing, CAPABILITIES
+                    ));
+                }
+            }
+            _ => return Err("required_capabilities must be an array of capability names".into()),
+        }
+    }
+
+    Ok(NegotiatedContract {
+        schema: negotiated_schema,
+        required_capabilities,
+        migrated: false,
+        migrations_applied: Vec::new(),
+    })
+}
+
+/// Canonical migrated representation of a persisted web-page source descriptor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MigratedSource {
+    pub canonical_object: Map<String, Value>,
+    pub request: WebPageRequest,
+    pub migrations_applied: Vec<String>,
+}
+
+/// Migrate a persisted web-page scene source string (plain URL, prefixed
+/// `web-page:`/`web_page:` string, or legacy/current JSON descriptor) into a
+/// canonical JSON object map and list of applied migrations.
+pub fn migrate_scene_source_spec(spec: &str) -> R<(Map<String, Value>, Vec<String>)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("A web page source names no document".into());
+    }
+    if trimmed.starts_with('{') {
+        let parsed: Value = serde_json::from_str(trimmed).map_err(|error| {
+            format!("The web page source description is not valid JSON: {error}")
+        })?;
+        return migrate_persisted_object(&parsed);
+    }
+    let mut migrations = Vec::new();
+    let mut object = Map::new();
+    let url = if let Some(rest) = trimmed
+        .strip_prefix("web-page:")
+        .or_else(|| trimmed.strip_prefix("web_page:"))
+    {
+        let inner = rest.trim();
+        if inner.is_empty() {
+            return Err("A web page source names no document".into());
+        }
+        migrations.push("stripped_scheme_prefix:web_page".into());
+        inner.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    object.insert("schema".into(), json!(CONTRACT_SCHEMA));
+    object.insert("url".into(), json!(url));
+    Ok((object, migrations))
+}
+
+fn migrate_persisted_object(value: &Value) -> R<(Map<String, Value>, Vec<String>)> {
+    let src = value
+        .as_object()
+        .ok_or("A persisted web page source descriptor must be a JSON object")?;
+    let mut out = Map::new();
+    let mut migrations = Vec::new();
+
+    const ALIASES: &[(&str, &str)] = &[
+        ("source", "url"),
+        ("path", "url"),
+        ("href", "url"),
+        ("local_file", "url"),
+        ("custom_css", "css"),
+        ("stylesheet", "css"),
+        ("refresh_interval_ms", "refresh_ms"),
+        ("reload_ms", "refresh_ms"),
+        ("frame_rate", "fps"),
+        ("transparent_background", "transparent"),
+        ("alpha", "transparent"),
+        ("javascript_enabled", "javascript"),
+        ("enable_javascript", "javascript"),
+        ("js", "javascript"),
+        ("workers", "max_workers"),
+    ];
+
+    const CANONICAL_KEYS: &[&str] = &[
+        "schema",
+        "url",
+        "width",
+        "height",
+        "fps",
+        "css",
+        "refresh_ms",
+        "transparent",
+        "max_http_bytes",
+        "fetch_timeout_ms",
+        "max_input_bytes",
+        "max_refreshes",
+        "max_workers",
+        "javascript",
+        "max_js_ops",
+        "js_timeout_ms",
+        "js_time_advance_ms",
+        "max_js_string_bytes",
+        "max_js_iterable_items",
+    ];
+
+    // Copy canonical keys first so explicit canonical keys always win over legacy aliases.
+    for (key, val) in src {
+        if CANONICAL_KEYS.contains(&key.as_str()) {
+            out.insert(key.clone(), val.clone());
+        }
+    }
+
+    // Migrate legacy aliases and format field.
+    for (key, val) in src {
+        if key == "format" {
+            if let Some(fmt) = val.as_str() {
+                if !out.contains_key("schema") {
+                    out.insert("schema".into(), json!(CONTRACT_SCHEMA));
+                    migrations.push(format!("upgraded_format:{fmt}->{CONTRACT_SCHEMA}"));
+                }
+            }
+            continue;
+        }
+        if let Some(&(_, canonical)) = ALIASES.iter().find(|&&(alias, _)| alias == key.as_str()) {
+            if !out.contains_key(canonical) {
+                out.insert(canonical.into(), val.clone());
+                migrations.push(format!("renamed:{key}->{canonical}"));
+            } else {
+                migrations.push(format!("dropped_redundant_alias:{key}"));
+            }
+        }
+    }
+
+    // Upgrade legacy/missing schema marker to the current contract schema.
+    match out.get("schema").and_then(Value::as_str).map(str::to_string) {
+        None => {
+            out.insert("schema".into(), json!(CONTRACT_SCHEMA));
+            migrations.push(format!("upgraded_schema:none->{CONTRACT_SCHEMA}"));
+        }
+        Some(existing) if existing == LEGACY_DOCUMENT_SCHEMA => {
+            out.insert("schema".into(), json!(CONTRACT_SCHEMA));
+            migrations.push(format!("upgraded_schema:{existing}->{CONTRACT_SCHEMA}"));
+        }
+        Some(existing) if existing == CONTRACT_SCHEMA => {}
+        Some(other) => {
+            return Err(format!(
+                "Unsupported persisted web_page schema {other:?}; supported schemas: {:?}",
+                SUPPORTED_SCHEMAS
+            ));
+        }
+    }
+
+    Ok((out, migrations))
+}
+
+/// Migrate a persisted web-page source descriptor (JSON object or string) into
+/// a validated canonical `MigratedSource`.
+pub fn migrate_source_descriptor(value: &Value) -> R<MigratedSource> {
+    let (mut canonical_object, migrations_applied) = match value {
+        Value::String(spec) => migrate_scene_source_spec(spec)?,
+        Value::Object(_) => migrate_persisted_object(value)?,
+        _ => {
+            return Err(
+                "A persisted web page source descriptor must be a JSON object or string".into(),
+            )
+        }
+    };
+    let request = WebPageRequest::from_value(&Value::Object(canonical_object.clone()))?;
+    // Populate canonical defaults so the migrated JSON descriptor is self-contained.
+    canonical_object
+        .entry("width".to_string())
+        .or_insert_with(|| json!(request.width));
+    canonical_object
+        .entry("height".to_string())
+        .or_insert_with(|| json!(request.height));
+    canonical_object
+        .entry("fps".to_string())
+        .or_insert_with(|| json!(request.fps));
+    canonical_object
+        .entry("transparent".to_string())
+        .or_insert_with(|| json!(request.transparent));
+    canonical_object
+        .entry("javascript".to_string())
+        .or_insert_with(|| json!(request.javascript));
+    Ok(MigratedSource {
+        canonical_object,
+        request,
+        migrations_applied,
+    })
+}
+
 /// field the layer leaves out is taken from the saved `web_page.*` settings,
 /// and the size the scene was asked for stands in for a missing width or
 /// height.
@@ -426,19 +733,9 @@ pub fn scene_source_request(
     height: u32,
     settings: Option<&crate::settings_registry::SettingsRegistry>,
 ) -> R<WebPageRequest> {
-    let trimmed = id.trim();
-    let mut object: Map<String, Value> = if trimmed.starts_with('{') {
-        serde_json::from_str(trimmed).map_err(|error| {
-            format!("The web page source description is not valid JSON: {error}")
-        })?
-    } else {
-        Map::new()
-    };
+    let (mut object, _migrations) = migrate_scene_source_spec(id)?;
     if !object.contains_key("url") {
-        if trimmed.is_empty() || trimmed.starts_with('{') {
-            return Err("A web page source names no document".into());
-        }
-        object.insert("url".into(), json!(trimmed));
+        return Err("A web page source names no document".into());
     }
     if let Some(registry) = settings {
         for (key, field) in [
@@ -2310,6 +2607,8 @@ pub struct ComputedStyle {
     pub translate_y: f64,
     pub animation_name: String,
     pub animation_fill_mode: String,
+    pub transition: String,
+    pub font_family: String,
     pub font_size: f64,
     pub font_weight: u32,
     pub line_height: f64,
@@ -2394,6 +2693,8 @@ impl Default for ComputedStyle {
             translate_y: 0.0,
             animation_name: String::new(),
             animation_fill_mode: "none".into(),
+            transition: String::new(),
+            font_family: String::new(),
             font_size: 16.0,
             font_weight: 400,
             line_height: 0.0,
@@ -2721,6 +3022,7 @@ fn resolve_style(
     let mut style = ComputedStyle::default();
     // Start from the inherited sheet so an inherited property carries down.
     style.color = inherited.color;
+    style.font_family = inherited.font_family.clone();
     style.font_size = inherited.font_size;
     style.font_weight = inherited.font_weight;
     style.line_height = inherited.line_height;
@@ -3220,6 +3522,8 @@ fn apply_declaration(style: &mut ComputedStyle, declaration: &Declaration) {
         }
         "animation-name" => style.animation_name = value.to_string(),
         "animation-fill-mode" => style.animation_fill_mode = value.to_ascii_lowercase(),
+        "transition" => style.transition = value.to_string(),
+        "font-family" => style.font_family = value.to_string(),
         "animation" => {
             for tok in value.split_whitespace() {
                 let lower = tok.to_ascii_lowercase();
@@ -4062,10 +4366,13 @@ fn picture_with_budget(bytes: &[u8], available: usize) -> R<Picture> {
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return images::decode_webp_with_budget(bytes, available);
     }
+    if images::looks_like_avif(bytes) {
+        return images::decode_avif_with_budget(bytes, available);
+    }
     if images::looks_like_svg(bytes) {
         return images::decode_svg_with_budget(bytes, available);
     }
-    Err("the picture is not a supported PNG, BMP, JPEG, GIF, WebP or SVG format".to_string())
+    Err("the picture is not a supported PNG, BMP, JPEG, GIF, WebP, AVIF or SVG format".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -4570,11 +4877,15 @@ impl InlineBuilder {
 
 /// The width one run of text takes in the product lettering.
 fn measure_text(font: &Font, text: &str, style: &ComputedStyle) -> f64 {
-    let scale = text_scale(style);
+    let scale = text_scale_for(font, style);
     let mut width = 0.0;
     let mut letters = 0usize;
     for character in text.chars() {
-        if let Some(glyph) = font.glyphs.get(&character.to_ascii_uppercase()) {
+        if let Some(glyph) = font
+            .glyphs
+            .get(&character)
+            .or_else(|| font.glyphs.get(&character.to_ascii_uppercase()))
+        {
             width += glyph.advance * scale;
             letters += 1;
         }
@@ -4662,6 +4973,11 @@ fn place_inline(
 }
 
 /// The scale the product lettering is drawn at for one style.
+fn text_scale_for(font: &Font, style: &ComputedStyle) -> f64 {
+    (style.font_size / fonts::font_em_height(font)).max(0.05)
+}
+
+#[allow(dead_code)]
 fn text_scale(style: &ComputedStyle) -> f64 {
     (style.font_size / 7.0).max(0.05)
 }
@@ -4765,6 +5081,7 @@ fn fill_clipped(
 fn paint_box(
     painter: &mut Painter,
     font: &Font,
+    fonts: &FontBook,
     box_node: &LayoutBox,
     pictures: &BTreeMap<String, Rc<Picture>>,
     base: &str,
@@ -4932,7 +5249,7 @@ fn paint_box(
     for (_, idx) in order {
         match &box_node.children[idx] {
             LayoutChild::Block(child) => {
-                paint_box(painter, font, child, pictures, base, opacity, child_clip);
+                paint_box(painter, font, fonts, child, pictures, base, opacity, child_clip);
             }
             LayoutChild::Inline(flow) => {
                 for line in &flow.lines {
@@ -4947,7 +5264,9 @@ fn paint_box(
                                         continue;
                                     }
                                 }
-                                let scale = text_scale(style);
+                                let active_font =
+                                    fonts::resolve_font(fonts, &style.font_family, font);
+                                let scale = text_scale_for(active_font, style);
                                 let layout = TextLayout::new(
                                     TextAlignment::Left,
                                     TextBaseline::Top,
@@ -4955,13 +5274,13 @@ fn paint_box(
                                     style.letter_spacing,
                                     style.line_height,
                                 );
-                                let text_w = measure_text(font, text, style);
+                                let text_w = measure_text(active_font, text, style);
                                 let draw_w = match child_clip {
                                     Some(c) => (c.right() - *x).max(0.0).min(box_node.content.width),
                                     None => box_node.content.width,
                                 };
                                 painter.draw_text(
-                                    font,
+                                    active_font,
                                     text,
                                     Rect::new(*x, line.y, draw_w, line.height),
                                     &layout,
@@ -5420,6 +5739,271 @@ fn draw_page(
     draw_page_inner(request, bytes, limits, warnings, 0)
 }
 
+fn parse_css_time_ms(token: &str) -> Option<f64> {
+    let lower = token.trim().to_ascii_lowercase();
+    if let Some(ms) = lower.strip_suffix("ms") {
+        return ms.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+    }
+    if let Some(s) = lower.strip_suffix('s') {
+        return s
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v * 1000.0);
+    }
+    None
+}
+
+fn eval_cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+    let x = x.clamp(0.0, 1.0);
+    let sample_x = |t: f64| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * x1 + 3.0 * u * t * t * x2 + t * t * t
+    };
+    let sample_y = |t: f64| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * y1 + 3.0 * u * t * t * y2 + t * t * t
+    };
+    let mut lo = 0.0f64;
+    let mut hi = 1.0f64;
+    let mut t = x;
+    for _ in 0..16 {
+        let mid = 0.5 * (lo + hi);
+        if sample_x(mid) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+        t = mid;
+    }
+    sample_y(t).clamp(0.0, 1.0)
+}
+
+fn eval_transition_easing(timing: &str, t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    let lower = timing.trim().to_ascii_lowercase();
+    if lower == "linear" {
+        return t;
+    }
+    if lower == "ease-in" {
+        return eval_cubic_bezier(0.42, 0.0, 1.0, 1.0, t);
+    }
+    if lower == "ease-out" {
+        return eval_cubic_bezier(0.0, 0.0, 0.58, 1.0, t);
+    }
+    if lower == "ease-in-out" {
+        return eval_cubic_bezier(0.42, 0.0, 0.58, 1.0, t);
+    }
+    if let Some(rest) = lower.strip_prefix("cubic-bezier(").and_then(|s| s.strip_suffix(')')) {
+        let nums: Vec<f64> = rest
+            .split(',')
+            .filter_map(|p| p.trim().parse::<f64>().ok())
+            .collect();
+        if nums.len() == 4 {
+            return eval_cubic_bezier(nums[0], nums[1], nums[2], nums[3], t);
+        }
+    }
+    // CSS default "ease" = cubic-bezier(0.25, 0.1, 0.25, 1.0)
+    eval_cubic_bezier(0.25, 0.1, 0.25, 1.0, t)
+}
+
+fn lerp_f64(a: f64, b: f64, p: f64) -> f64 {
+    a + (b - a) * p
+}
+
+fn lerp_rgba(a: Rgba, b: Rgba, p: f64) -> Rgba {
+    Rgba::new(
+        lerp_f64(f64::from(a.r), f64::from(b.r), p).round().clamp(0.0, 255.0) as u8,
+        lerp_f64(f64::from(a.g), f64::from(b.g), p).round().clamp(0.0, 255.0) as u8,
+        lerp_f64(f64::from(a.b), f64::from(b.b), p).round().clamp(0.0, 255.0) as u8,
+        lerp_f64(f64::from(a.a), f64::from(b.a), p).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+fn lerp_length_spec(a: Option<LengthSpec>, b: Option<LengthSpec>, p: f64) -> Option<LengthSpec> {
+    match (a, b) {
+        (Some(LengthSpec::Px(x)), Some(LengthSpec::Px(y))) => Some(LengthSpec::Px(lerp_f64(x, y, p))),
+        (Some(LengthSpec::Percent(x)), Some(LengthSpec::Percent(y))) => {
+            Some(LengthSpec::Percent(lerp_f64(x, y, p)))
+        }
+        _ => b,
+    }
+}
+
+fn split_css_top_level_commas(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                out.push(input[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn collect_styles_by_key(
+    root: &Element,
+    styles: &BTreeMap<usize, ComputedStyle>,
+) -> (BTreeMap<String, ComputedStyle>, BTreeMap<Vec<usize>, ComputedStyle>) {
+    fn walk(
+        el: &Element,
+        path: &mut Vec<usize>,
+        styles: &BTreeMap<usize, ComputedStyle>,
+        by_id: &mut BTreeMap<String, ComputedStyle>,
+        by_path: &mut BTreeMap<Vec<usize>, ComputedStyle>,
+    ) {
+        let key = el as *const Element as usize;
+        if let Some(st) = styles.get(&key) {
+            if let Some(id) = el.attribute("id").filter(|s| !s.trim().is_empty()) {
+                by_id.insert(id.trim().to_string(), st.clone());
+            }
+            by_path.insert(path.clone(), st.clone());
+        }
+        let mut child_idx = 0usize;
+        for node in &el.children {
+            if let Node::Element(child) = node {
+                path.push(child_idx);
+                walk(child, path, styles, by_id, by_path);
+                path.pop();
+                child_idx += 1;
+            }
+        }
+    }
+    let mut by_id = BTreeMap::new();
+    let mut by_path = BTreeMap::new();
+    let mut path = Vec::new();
+    walk(root, &mut path, styles, &mut by_id, &mut by_path);
+    (by_id, by_path)
+}
+
+fn apply_css_transitions(
+    root: &Element,
+    pre_by_id: &BTreeMap<String, ComputedStyle>,
+    pre_by_path: &BTreeMap<Vec<usize>, ComputedStyle>,
+    styles: &mut BTreeMap<usize, ComputedStyle>,
+    elapsed_ms: f64,
+) {
+    fn walk(
+        el: &Element,
+        path: &mut Vec<usize>,
+        pre_by_id: &BTreeMap<String, ComputedStyle>,
+        pre_by_path: &BTreeMap<Vec<usize>, ComputedStyle>,
+        styles: &mut BTreeMap<usize, ComputedStyle>,
+        elapsed_ms: f64,
+    ) {
+        let key = el as *const Element as usize;
+        let prev = el
+            .attribute("id")
+            .and_then(|id| pre_by_id.get(id.trim()))
+            .or_else(|| pre_by_path.get(path));
+        if let (Some(before), Some(after)) = (prev, styles.get_mut(&key)) {
+            let spec_str = if !after.transition.trim().is_empty() {
+                after.transition.clone()
+            } else {
+                before.transition.clone()
+            };
+            if !spec_str.trim().is_empty() && !spec_str.trim().eq_ignore_ascii_case("none") {
+                for entry in split_css_top_level_commas(&spec_str) {
+                    let tokens: Vec<&str> = entry.split_whitespace().collect();
+                    if tokens.is_empty() {
+                        continue;
+                    }
+                    let mut prop = "all".to_string();
+                    let mut times = Vec::new();
+                    let mut timing = "ease".to_string();
+                    for tok in tokens {
+                        if let Some(ms) = parse_css_time_ms(tok) {
+                            times.push(ms);
+                        } else if matches!(
+                            tok.to_ascii_lowercase().as_str(),
+                            "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out"
+                        ) || tok.to_ascii_lowercase().starts_with("cubic-bezier(")
+                        {
+                            timing = tok.to_string();
+                        } else {
+                            prop = tok.to_ascii_lowercase();
+                        }
+                    }
+                    let duration_ms = times.first().copied().unwrap_or(0.0);
+                    let delay_ms = times.get(1).copied().unwrap_or(0.0);
+                    if duration_ms <= 0.0 {
+                        continue;
+                    }
+                    let raw_t = ((elapsed_ms - delay_ms) / duration_ms).clamp(0.0, 1.0);
+                    let p = eval_transition_easing(&timing, raw_t);
+                    let all = prop == "all";
+                    if all || prop == "opacity" {
+                        after.opacity = lerp_f64(before.opacity, after.opacity, p);
+                    }
+                    if all || prop == "background-color" || prop == "background" {
+                        after.background_color =
+                            lerp_rgba(before.background_color, after.background_color, p);
+                    }
+                    if all || prop == "color" {
+                        after.color = lerp_rgba(before.color, after.color, p);
+                    }
+                    if all || prop == "border-color" {
+                        after.border_color = lerp_rgba(before.border_color, after.border_color, p);
+                    }
+                    if all || prop == "border-radius" {
+                        after.border_radius =
+                            lerp_f64(before.border_radius, after.border_radius, p);
+                    }
+                    if all || prop == "font-size" {
+                        after.font_size = lerp_f64(before.font_size, after.font_size, p);
+                    }
+                    if all || prop == "width" {
+                        if let (Some(w0), Some(w1)) = (before.width, after.width) {
+                            after.width = Some(lerp_f64(w0, w1, p));
+                        }
+                        after.width_spec = lerp_length_spec(before.width_spec, after.width_spec, p);
+                    }
+                    if all || prop == "height" {
+                        if let (Some(h0), Some(h1)) = (before.height, after.height) {
+                            after.height = Some(lerp_f64(h0, h1, p));
+                        }
+                        after.height_spec =
+                            lerp_length_spec(before.height_spec, after.height_spec, p);
+                    }
+                    if all || prop == "left" {
+                        after.left_spec = lerp_length_spec(before.left_spec, after.left_spec, p);
+                    }
+                    if all || prop == "top" {
+                        after.top_spec = lerp_length_spec(before.top_spec, after.top_spec, p);
+                    }
+                    if all || prop == "transform" {
+                        after.translate_x = lerp_f64(before.translate_x, after.translate_x, p);
+                        after.translate_y = lerp_f64(before.translate_y, after.translate_y, p);
+                    }
+                }
+            }
+        }
+        let mut child_idx = 0usize;
+        for node in &el.children {
+            if let Node::Element(child) = node {
+                path.push(child_idx);
+                walk(child, path, pre_by_id, pre_by_path, styles, elapsed_ms);
+                path.pop();
+                child_idx += 1;
+            }
+        }
+    }
+    let mut path = Vec::new();
+    walk(root, &mut path, pre_by_id, pre_by_path, styles, elapsed_ms);
+}
+
 fn draw_page_inner(
     request: &WebPageRequest,
     bytes: &[u8],
@@ -5447,9 +6031,10 @@ fn draw_page_inner(
     let options = RenderOptions::new(TOLERANCE, TOLERANCE)
         .map_err(|error| format!("the page painter could not be opened: {error}"))?;
     let mut surface = surface;
-    let book = FontBook::new();
-    let font = book
+    let mut book = FontBook::new();
+    let default_font = book
         .font("default")
+        .cloned()
         .ok_or_else(|| "the product lettering holds no default font".to_string())?;
 
     let mut pictures: BTreeMap<String, Rc<Picture>> = BTreeMap::new();
@@ -5488,7 +6073,28 @@ fn draw_page_inner(
         parse_html(&String::from_utf8_lossy(bytes))
     };
 
+    let mut pre_script_snapshot: Option<(BTreeMap<String, ComputedStyle>, BTreeMap<Vec<usize>, ComputedStyle>)> = None;
     if !bare_picture {
+        if request.javascript && request.js_time_advance_ms > 0 {
+            let mut pre_rules = Vec::new();
+            let mut pre_kf = BTreeMap::new();
+            for sheet_body in &document.stylesheets {
+                let parsed = parse_stylesheet_full(sheet_body, width as f64);
+                pre_rules.extend(parsed.rules);
+                for (k, v) in parsed.keyframes {
+                    pre_kf.insert(k, v);
+                }
+            }
+            if !request.css.trim().is_empty() {
+                let parsed = parse_stylesheet_full(&request.css, width as f64);
+                pre_rules.extend(parsed.rules);
+                for (k, v) in parsed.keyframes {
+                    pre_kf.insert(k, v);
+                }
+            }
+            let pre_styles = compute_styles_with_keyframes(&document.root, &pre_rules, &pre_kf);
+            pre_script_snapshot = Some(collect_styles_by_key(&document.root, &pre_styles));
+        }
         if request.javascript {
             let script_cfg = script::ScriptConfig {
                 base_url: request.url.clone(),
@@ -5551,6 +6157,7 @@ fn draw_page_inner(
 
     let mut rules = Vec::new();
     let mut keyframes: BTreeMap<String, Vec<(f64, Vec<Declaration>)>> = BTreeMap::new();
+    let mut font_face_rules: Vec<(String, fonts::FontFaceRule)> = Vec::new();
     let mut declarations = 0usize;
     let mut total_stylesheets = stylesheet_entries.len();
     let mut seen_imports: Vec<String> = Vec::new();
@@ -5570,6 +6177,11 @@ fn draw_page_inner(
                         seen_imports.push(resolved.clone());
                         next_imports.push((resolved, sheet_base.clone(), import_depth + 1));
                     }
+                }
+            }
+            for ff_decls in parsed.font_faces {
+                if let Some(ff) = fonts::parse_font_face_rule(&ff_decls) {
+                    font_face_rules.push((sheet_base.clone(), ff));
                 }
             }
             declarations += parsed
@@ -5614,6 +6226,42 @@ fn draw_page_inner(
         pending_sheets = loaded_next;
     }
 
+    // Load TrueType binaries referenced by `@font-face` rules concurrently via
+    // the shared scheduler, honoring local/origin isolation and R16 budgets.
+    if !font_face_rules.is_empty() {
+        let doc_base = request.url.clone();
+        let font_limits = *limits;
+        let resolved_faces: Vec<(String, String)> = font_face_rules
+            .into_iter()
+            .map(|(sheet_base, ff)| {
+                let resolved = resolve_reference(&sheet_base, &ff.src_url);
+                (ff.family, resolved)
+            })
+            .collect();
+        let fetched_fonts =
+            scheduler::run_batch(limits.max_workers, resolved_faces, move |(family, url)| {
+                let outcome = child_resource_with_limits(&doc_base, &url, &font_limits);
+                (family, url, outcome)
+            });
+        for (family, url, outcome) in fetched_fonts {
+            match outcome {
+                Ok(font_bytes) => match fonts::decode_truetype_font(&font_bytes, &default_font) {
+                    Ok(decoded) => book.insert(&family, decoded),
+                    Err(error) => warnings.push(format!(
+                        "the @font-face font {url} for family '{family}' was not decoded: {error}"
+                    )),
+                },
+                Err(error) => warnings.push(format!(
+                    "the @font-face font {url} for family '{family}' was not read: {error}"
+                )),
+            }
+        }
+    }
+
+    let font = book
+        .font("default")
+        .ok_or_else(|| "the product lettering holds no default font".to_string())?;
+
     for element in &document.unknown_elements {
         warnings.push(format!(
             "the document holds a {element} element and this renderer does not carry it"
@@ -5621,6 +6269,15 @@ fn draw_page_inner(
     }
 
     let mut styles = compute_styles_with_keyframes(&document.root, &rules, &keyframes);
+    if let Some((ref pre_by_id, ref pre_by_path)) = pre_script_snapshot {
+        apply_css_transitions(
+            &document.root,
+            pre_by_id,
+            pre_by_path,
+            &mut styles,
+            request.js_time_advance_ms as f64,
+        );
+    }
     if request.javascript {
         for element in document.root.walk() {
             if element.name == "noscript" {
@@ -5970,6 +6627,7 @@ fn draw_page_inner(
             pictures: &pictures,
             element_pictures: &element_pictures,
             font,
+            fonts: &book,
             base: &request.url,
             viewport,
         };
@@ -5996,7 +6654,16 @@ fn draw_page_inner(
     }
     {
         let mut painter = Painter::new(&mut surface, &options);
-        paint_box(&mut painter, font, &page, &pictures, &request.url, 1.0, None);
+        paint_box(
+            &mut painter,
+            font,
+            &book,
+            &page,
+            &pictures,
+            &request.url,
+            1.0,
+            None,
+        );
     }
 
     let mut bgra = Vec::new();
@@ -6130,18 +6797,29 @@ fn looks_like_markup(bytes: &[u8]) -> bool {
 /// The report the operation returns before it draws anything: what the source
 /// is, what it carries and what it does not.
 pub fn status() -> Value {
-    status_for_request(&WebPageRequest::default())
+    status_for_request(&WebPageRequest::default(), &NegotiatedContract {
+        schema: CONTRACT_SCHEMA.to_string(),
+        required_capabilities: Vec::new(),
+        migrated: false,
+        migrations_applied: Vec::new(),
+    })
 }
 
-fn status_for_request(request: &WebPageRequest) -> Value {
+fn status_for_request(request: &WebPageRequest, contract: &NegotiatedContract) -> Value {
     let policy = crate::memory_budget::shared_system_policy();
     let limits = effective_resource_limits(request, &policy);
     let sched = scheduler::stats();
+    let host_cores = crate::memory_budget::host_cpu_cores().max(1);
+    let topology_ceiling = scheduler::topology_worker_ceiling(&policy);
     json!({
         "format": DOCUMENT_FORMAT,
+        "schema": contract.schema,
+        "contract": contract.to_json(),
         "operation": OPERATION,
         "source_kind": SOURCE_KIND,
         "resource_mode": limits.mode.key(),
+        "host_cpu_cores": host_cores,
+        "topology_worker_ceiling": topology_ceiling.map(|v| v as u64),
         "defaults": {
             "width": DEFAULT_WIDTH,
             "height": DEFAULT_HEIGHT,
@@ -6200,6 +6878,7 @@ pub fn operation(value: &Value) -> R<Value> {
             ))
         }
     };
+    let contract = negotiate_contract(object)?;
     match action {
         "status" => {
             let mut req = WebPageRequest::default();
@@ -6216,13 +6895,43 @@ pub fn operation(value: &Value) -> R<Value> {
             if let Some(Value::Bool(flag)) = object.get("javascript") {
                 req.javascript = *flag;
             }
-            Ok(status_for_request(&req))
+            Ok(status_for_request(&req, &contract))
+        }
+        "negotiate" => Ok(json!({
+            "format": DOCUMENT_FORMAT,
+            "action": "negotiate",
+            "operation": OPERATION,
+            "source_kind": SOURCE_KIND,
+            "schema": contract.schema,
+            "contract": contract.to_json(),
+            "supported": SUPPORTED,
+            "unsupported": UNSUPPORTED,
+        })),
+        "migrate" => {
+            let descriptor = object.get("source_descriptor").unwrap_or(value);
+            let migrated = migrate_source_descriptor(descriptor)?;
+            let mut migrated_contract = contract.clone();
+            migrated_contract.migrated = !migrated.migrations_applied.is_empty();
+            migrated_contract.migrations_applied = migrated.migrations_applied.clone();
+            Ok(json!({
+                "format": DOCUMENT_FORMAT,
+                "action": "migrate",
+                "operation": OPERATION,
+                "source_kind": SOURCE_KIND,
+                "schema": migrated_contract.schema,
+                "contract": migrated_contract.to_json(),
+                "migrated": migrated_contract.migrated,
+                "migrations_applied": migrated.migrations_applied,
+                "canonical_descriptor": Value::Object(migrated.canonical_object),
+            }))
         }
         "inspect" => {
             let request = WebPageRequest::from_value(value)?;
             let page = render(&request)?;
             let report = json!({
                 "format": DOCUMENT_FORMAT,
+                "schema": contract.schema,
+                "contract": contract.to_json(),
                 "action": "inspect",
                 "source": page.document.source,
                 "kind": page.document.kind,
@@ -6269,6 +6978,8 @@ pub fn operation(value: &Value) -> R<Value> {
             let page = render_with_refreshes(&request, refreshes)?;
             let mut output = json!({
                 "format": DOCUMENT_FORMAT,
+                "schema": contract.schema,
+                "contract": contract.to_json(),
                 "action": "render",
                 "source": page.document.source,
                 "kind": page.document.kind,
@@ -6641,21 +7352,50 @@ mod tests {
         assert_eq!(yolo_limits.max_js_string_bytes, None);
         assert_eq!(yolo_limits.max_js_iterable_items, None);
 
-        // Verify max_workers scales Standard <= Performance and respects explicit overrides.
+        // Verify max_workers scales Standard <= Performance, clamps huge overrides
+        // to the measured host CPU topology, and runs uncapped only in YOLO.
+        let host_cores = crate::memory_budget::host_cpu_cores().max(1);
+        let std_ceiling = (host_cores / 2).max(2).min(host_cores).max(1);
         assert!(std_limits.max_workers.unwrap() >= 1);
+        assert_eq!(std_limits.max_workers, Some(std_ceiling));
+        assert_eq!(perf_limits.max_workers, Some(host_cores));
         assert!(perf_limits.max_workers.unwrap() >= std_limits.max_workers.unwrap());
-        let custom_workers = WebPageRequest {
-            max_workers: 6,
+
+        let small_workers = WebPageRequest {
+            max_workers: 1,
             ..Default::default()
         };
         assert_eq!(
-            effective_resource_limits(&custom_workers, &BudgetPolicy::new(ResourceMode::Standard, cap))
+            effective_resource_limits(&small_workers, &BudgetPolicy::new(ResourceMode::Standard, cap))
                 .max_workers,
-            Some(6)
+            Some(1)
+        );
+        let oversized_workers = WebPageRequest {
+            max_workers: 100_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            effective_resource_limits(
+                &oversized_workers,
+                &BudgetPolicy::new(ResourceMode::Standard, cap)
+            )
+            .max_workers,
+            Some(std_ceiling)
         );
         assert_eq!(
-            effective_resource_limits(&custom_workers, &BudgetPolicy::new(ResourceMode::Yolo, cap))
-                .max_workers,
+            effective_resource_limits(
+                &oversized_workers,
+                &BudgetPolicy::new(ResourceMode::Performance, cap)
+            )
+            .max_workers,
+            Some(host_cores)
+        );
+        assert_eq!(
+            effective_resource_limits(
+                &oversized_workers,
+                &BudgetPolicy::new(ResourceMode::Yolo, cap)
+            )
+            .max_workers,
             None
         );
     }

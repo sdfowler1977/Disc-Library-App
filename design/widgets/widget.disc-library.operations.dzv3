@@ -4,16 +4,20 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d1ed23bb8e3b6802ce6db2c45cd570e3c450acd8ed7133c4f1052caedba69cee",
+  "content_digest": "sha256:5ad5521b63179caaf4fc8779116720255d159ab2e72c0b771d3b1521dad3cbc2",
   "controls": {
     "web_page": {
       "label": "Web page source",
       "actions": [
         "status",
+        "negotiate",
+        "migrate",
         "inspect",
         "render"
       ],
       "fields": [
+        "source_descriptor:text",
+        "schema:text",
         "url:text",
         "width:uint",
         "height:uint",
