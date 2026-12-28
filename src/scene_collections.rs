@@ -56,7 +56,7 @@ pub fn normalize_export_format(raw: &str) -> Option<&'static str> {
 }
 
 /// The source kinds this product's studio layers carry.
-pub const STUDIO_SOURCE_KINDS: [&str; 14] = [
+pub const STUDIO_SOURCE_KINDS: [&str; 15] = [
     "screen",
     "window",
     "game_capture",
@@ -66,6 +66,7 @@ pub const STUDIO_SOURCE_KINDS: [&str; 14] = [
     "image",
     "text",
     "browser",
+    "rist",
     "sdi",
     "color",
     "srt",
@@ -111,7 +112,7 @@ const COLLECTION_KEYS: [&str; 7] = [
 const SCENE_KEYS: [&str; 4] = ["name", "id", "settings", "items"];
 /// The source types a foreign scene collection names, mapped onto the source
 /// kinds this product's studio layers carry.
-const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
+const SOURCE_TYPE_KINDS: [(&str, &str); 47] = [
     ("monitor_capture", "screen"),
     ("display_capture", "screen"),
     ("screen_capture", "screen"),
@@ -149,6 +150,8 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
     ("text_ft2_source_v2", "text"),
     ("text", "text"),
     ("browser", "browser"),
+    ("rist_stream", "rist"),
+    ("srt_stream", "srt"),
     ("color_source", "color"),
     ("color_source_v3", "color"),
     ("network_stream", "network_stream"),
@@ -161,7 +164,7 @@ const SOURCE_TYPE_KINDS: [(&str, &str); 45] = [
 
 /// The source type written back for a source kind that has no recorded
 /// original. A kind with no entry here keeps its own name, which round-trips.
-const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 14] = [
+const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 15] = [
     ("screen", "monitor_capture"),
     ("window", "window_capture"),
     ("game_capture", "game_capture"),
@@ -171,6 +174,7 @@ const INTERCHANGE_IDS_FOR_KIND: [(&str, &str); 14] = [
     ("image", "image_source"),
     ("text", "text_gdiplus_v3"),
     ("browser", "browser_source"),
+    ("rist", "rist_stream"),
     ("color", "color_source"),
     ("sdi", "sdi_capture"),
     ("srt", "srt_stream"),
@@ -4130,9 +4134,10 @@ pub fn normalize_action(value: &str) -> R<&'static str> {
         "profiles_export" | "profile_export" | "export_profile" => "profiles_export",
         "profiles_import" | "profile_import" | "import_profile" => "profiles_import",
         "profiles_apply" | "profile_apply" | "apply_profile" => "profiles_apply",
+        "profiles_switch" | "profile_switch" | "switch_profile" => "profiles_switch",
         other => {
             return Err(format!(
-                "The action '{other}' is not one of list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import or profiles_apply"
+                "The action '{other}' is not one of list, create, show, export, import, duplicate, rename, delete, switch, detect_missing, relink, profiles_list, profiles_create, profiles_duplicate, profiles_rename, profiles_delete, profiles_export, profiles_import, profiles_apply or profiles_switch"
             ))
         }
     })
@@ -4222,6 +4227,7 @@ pub fn allowed_fields_for_action(action: &str) -> &'static [&'static str] {
             "overwrite",
         ],
         "profiles_import" => &["action", "directory", "path", "name", "profile", "overwrite"],
+        "profiles_switch" => &["action", "directory", "profile", "active_profile"],
         "profiles_apply" => &[
             "action",
             "directory",
@@ -4812,7 +4818,9 @@ pub fn operation(input: &Value) -> R<Value> {
                 "profile": profile_summary(&profile),
             }))
         }
-        "profiles_apply" => {
+        // A switch is independent of the layout. In particular it must not
+        // copy the profile into the previously active collection.
+        "profiles_apply" | "profiles_switch" => {
             let profile_name = profile_selector(map)?;
             let collection_name = text_field(map, "collection")?
                 .filter(|text| !text.trim().is_empty())
@@ -4846,7 +4854,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 let profile = find_profile(&directory, &profile_name)?;
                 let path = profile_path(&directory, &profile.name)?;
                 Ok(json!({
-                    "action": "profiles_apply",
+                    "action": action,
                     "collection": Value::Null,
                     "name": profile_name,
                     "profile": profile.name,

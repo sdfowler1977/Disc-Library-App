@@ -121,6 +121,7 @@ pub fn cli(a: &[String]) -> R<String> {
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
+    a = crate::engine_cli::configure_and_strip_streaming_limits_cli(&a)?;
     a = crate::engine_cli::configure_and_strip_hardware_decode_cli(&a)?;
     a = capture_cli_overrides(&a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
@@ -204,6 +205,8 @@ pub fn cli(a: &[String]) -> R<String> {
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
+            | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
+            | "scene_collections" | "settings_get" | "settings_set"
             | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
