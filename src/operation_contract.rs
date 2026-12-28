@@ -89,6 +89,17 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
         }
+        "nested_sequences" => {
+            let cut = json!({"type":"string","format":"multiline"});
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text.clone(),
+                "items":record(json!({"reel":text.clone(),"path":text.clone()}))});
+            props["sequences"] = json!({"type":"object","additionalProperties":cut.clone()});
+            props["changes"] = json!({"type":"object","additionalProperties":cut});
+            props["placements"]["items"] = record(json!({
+                "parent":text.clone(),"sequence":text.clone(),"track":uint,
+                "at":{"type":"number"},"source_in":{"type":"number"},"source_out":{"type":"number"},
+                "transition":{"type":"string","enum":["C","D"]}}));
+        }
         "qoi_sequence" => {
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:bf94b6c02cb009d4e055d4a668426db8db0caae5f48fb8e2caf705df59fdd186",
+  "content_digest": "sha256:bdb57dc8d09cf69451a7b6c34ff8883d1225d4faeba8dd55350d91178e8dc4b1",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -49,6 +49,26 @@
         "fps:uint",
         "denominator:uint",
         "sources:list:reel.text|path.path",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "nested_sequences": {
+      "label": "Nested sequences",
+      "fields": [
+        "source:path",
+        "output:path",
+        "preview:path",
+        "fps:uint",
+        "denominator:uint",
+        "root:text",
+        "sequences:list:name.text|text_file.path",
+        "changes:list:sequence.text|text_file.path",
+        "placements:list:parent.text|sequence.text|track.uint|at.float|source_in.float|source_out.float|transition.text",
+        "sources:list:reel.text|path.path",
+        "carry_markers:bool",
+        "carry_effects:bool",
+        "mix_audio:bool",
+        "follow_source_length:bool",
         "bitrate_kbps:uint"
       ]
     },
