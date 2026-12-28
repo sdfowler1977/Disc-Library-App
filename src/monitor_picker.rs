@@ -2882,6 +2882,8 @@ mod tests {
             ("control.disc-library.capture-monitor-picker.dpi-framing", "cap_dpi_framing"),
             ("control.disc-library.capture-monitor-picker.mode-manual", "cap_region_mode:manual"),
             ("control.disc-library.capture-monitor-picker.mode-ai", "cap_region_mode:ai"),
+            ("control.disc-library.capture-monitor-picker.window-method", "cap_window_method"),
+            ("control.disc-library.capture-monitor-picker.capture-cursor", "cap_capture_cursor"),
             ("overlays.disc-library.capture-monitor-picker.crop", "cap_overlay_preview"),
             ("action.disc-library.capture-monitor-picker.apply", "cap_crop_apply"),
             ("action.disc-library.capture-monitor-picker.reset", "cap_region_clear"),

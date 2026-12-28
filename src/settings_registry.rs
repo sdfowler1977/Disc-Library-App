@@ -3670,6 +3670,26 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             2,
         ),
         descriptor(
+            "capture.window_method",
+            "Window capture method",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(disc_os_ffi::capture_devices::WindowCaptureMethod::ALL_NAMES),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.capture_cursor",
+            "Capture mouse pointer",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
             "capture.audio_source",
             "Capture audio source",
             ValueType::Text,
@@ -11618,6 +11638,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("midi.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
+        || key.starts_with("capture.")
         || key.starts_with("recording.")
         || key.starts_with("web_page.")
         || key.starts_with("radio.")

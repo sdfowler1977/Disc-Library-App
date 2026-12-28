@@ -3191,6 +3191,27 @@ impl Studio {
             "scope_chroma": m.scope_chroma,
             "scope_audio": m.scope_audio,
         }));
+        let cap_source_is_window = st
+            .limits
+            .get_text(crate::capture_select::SOURCE_KEY)
+            .ok()
+            .and_then(|s| crate::capture_select::SourceSelection::parse(&s).ok())
+            .map(|sel| sel.is_window())
+            .unwrap_or_else(|| {
+                matches!(
+                    st.settings.basic.focus,
+                    crate::screen_capture::config::MonitorFocus::Window(_)
+                )
+            });
+        let cap_window_method_raw = st
+            .limits
+            .get_text("capture.window_method")
+            .unwrap_or_else(|_| st.settings.basic.window_method.clone());
+        let cap_window_method =
+            disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&cap_window_method_raw)
+                .unwrap_or_default();
+        let (effective_window_method, window_method_fallback_reason) =
+            cap_window_method.resolve_for_target(cap_source_is_window);
         Ok(json!({
             "capture": capture,
             "stream": st.stream.as_ref().map(|running| {
@@ -3229,6 +3250,10 @@ impl Studio {
                 "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
                 "multi_track_audio": st.settings.studio.audio_tracks.len() > 1 || st.application_inputs.iter().any(|s| s.isolated),
                 "transition": st.transition,
+                "window_method": cap_window_method.as_str(),
+                "effective_window_method": effective_window_method.as_str(),
+                "window_method_fallback_reason": window_method_fallback_reason,
+                "capture_cursor": st.limits.get_bool("capture.capture_cursor").unwrap_or(st.settings.basic.capture_cursor),
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
@@ -3515,6 +3540,8 @@ impl Studio {
             settings.basic.capture_region = None;
             settings.basic.region_mode = "manual".to_owned();
             settings.basic.dpi_framing = true;
+            settings.basic.window_method = "auto".to_owned();
+            settings.basic.capture_cursor = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -3867,6 +3894,8 @@ impl Studio {
             settings.basic.capture_region = None;
             settings.basic.region_mode = "manual".to_owned();
             settings.basic.dpi_framing = true;
+            settings.basic.window_method = "auto".to_owned();
+            settings.basic.capture_cursor = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -8067,11 +8096,11 @@ impl Desktop {
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("display_list","List every display the desktop reports: position in the virtual desktop, reported and physical size, scale, density and the primary flag. A layout path reads a described desktop instead of the live one.","layout?"),
  tool("window_list","List every window the desktop reports with bounds, title, owning display index and visibility.",""),
- tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitor:ID, monitors:N,M or window:ID. The optional region x,y,w,h frames the selection in physical pixels and persists with the choice.","source region? layout?"),
+ tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitor:ID, monitors:N,M or window:ID. Optional region x,y,w,h, window_method, and capture_cursor persist with the choice.","source region? window_method? capture_cursor?:b layout?"),
  tool("capture_region_detect","Measure the content region the selection carries. The measured crop removes black borders and stands on its own; with ai standing the adviser tightens it and the proposal stays advisory.","source? ai?:b layout?"),
  tool("capture_region_set","Set the manual capture region as x,y,w,h in physical pixels. An empty region clears it and the selection frames itself.","region layout?"),
- tool("capture_settings","Read the capture settings the product runs with - source, region, region mode, DPI-aware framing - and the command-line, environment, config or GUI layer each came from.",""),
- tool("capture_display","Capture the selected display, monitor set, or window to an output file using the saved or overridden source, region, region mode, and DPI-aware framing. Output format strictly matches the file extension.","out source? region? ai?:b dpi_framing?:b layout?"),
+ tool("capture_settings","Read the capture settings the product runs with - source, region, region mode, DPI-aware framing, window capture method, and cursor capture on/off - and the layer each came from.",""),
+ tool("capture_display","Capture the selected display, monitor set, or window to an output file using the saved or overridden source, region, region mode, DPI-aware framing, window_method, and capture_cursor. Output format strictly matches the file extension.","out source? region? ai?:b dpi_framing?:b window_method? capture_cursor?:b layout?"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n backend?:s accelerator?:s tile?:n halo?:n budget_ms?:f"),
@@ -8126,6 +8155,15 @@ impl Desktop {
             ) {
                 entry["inputSchema"]["properties"]["region"] =
                     json!({"type":"string","minLength":0});
+            }
+            if matches!(
+                entry["name"].as_str(),
+                Some("capture_select_source" | "capture_display")
+            ) {
+                entry["inputSchema"]["properties"]["window_method"] = json!({
+                    "type": "string",
+                    "enum": disc_os_ffi::capture_devices::WindowCaptureMethod::ALL_NAMES
+                });
             }
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
@@ -11840,6 +11878,17 @@ impl App for Desktop {
                 if let Some(region_raw) = region_opt {
                     updates.push((crate::capture_select::REGION_KEY, region_raw));
                 }
+                let method_opt = x.get("window_method").and_then(V::as_str).map(str::trim);
+                if let Some(method_raw) = method_opt.filter(|v| !v.is_empty()) {
+                    updates.push((crate::capture_select::WINDOW_METHOD_KEY, method_raw));
+                }
+                let cursor_str = x
+                    .get("capture_cursor")
+                    .and_then(V::as_bool)
+                    .map(|b| if b { "true" } else { "false" });
+                if let Some(cursor_raw) = cursor_str {
+                    updates.push((crate::capture_select::CAPTURE_CURSOR_KEY, cursor_raw));
+                }
                 let updated = if let Some(layout_path) = x["layout"]
                     .as_str()
                     .map(str::trim)
@@ -11952,18 +12001,34 @@ impl App for Desktop {
                     None => settings.region_mode == crate::capture_select::RegionMode::Ai,
                 };
                 let dpi_framing = x["dpi_framing"].as_bool().unwrap_or(settings.dpi_framing);
+                let window_method = match x["window_method"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(raw) => disc_os_ffi::capture_devices::WindowCaptureMethod::parse(raw)?,
+                    None => settings.window_method,
+                };
+                let capture_cursor = x["capture_cursor"]
+                    .as_bool()
+                    .unwrap_or(settings.capture_cursor);
+                let options = disc_os_ffi::capture_devices::WindowCaptureOptions {
+                    method: window_method,
+                    capture_cursor,
+                };
                 let layout = x["layout"]
                     .as_str()
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .map(std::path::Path::new);
-                let outcome = crate::capture_select::capture_one_shot_with_layout(
+                let outcome = crate::capture_select::capture_one_shot_with_options(
                     &selection,
                     region,
                     ai_region,
                     std::path::Path::new(out),
                     dpi_framing,
                     layout,
+                    options,
                 )?;
                 Ok(json!({
                     "out": outcome.out.display().to_string(),
@@ -11971,6 +12036,10 @@ impl App for Desktop {
                     "width": outcome.resolved.width,
                     "height": outcome.resolved.height,
                     "dpi_framing": dpi_framing,
+                    "method_requested": outcome.method_requested.as_str(),
+                    "method_used": outcome.method_used.as_str(),
+                    "capture_cursor": outcome.capture_cursor,
+                    "fallback_reason": outcome.fallback_reason,
                     "resolved": outcome.resolved.to_json(),
                     "detection": outcome.detection.as_ref().map(|d| d.to_json()),
                 }))

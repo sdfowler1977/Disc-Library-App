@@ -669,36 +669,105 @@ type Clock = Arc<AtomicU64>;
 /// region, so the compositor works on the pixels the user sees.
 pub struct DisplaySource {
     rect: CaptureRect,
-    #[cfg(windows)]
-    window: Option<isize>,
+    options: devices::WindowCaptureOptions,
+    window: Option<u64>,
     pts_ms: Clock,
+    #[cfg(windows)]
+    wgc: Option<disc_os_ffi::capture_win::WgcSession>,
+    #[cfg(windows)]
+    wgc_primed: bool,
+    #[cfg(windows)]
+    wgc_unavailable: bool,
     #[cfg(target_os = "linux")]
     session: Option<devices::LinuxDisplaySession>,
 }
 
 impl DisplaySource {
     pub fn new(rect: CaptureRect, pts_ms: Clock) -> Self {
+        Self::with_options(rect, pts_ms, devices::WindowCaptureOptions::default(), None)
+    }
+
+    pub fn with_options(
+        rect: CaptureRect,
+        pts_ms: Clock,
+        options: devices::WindowCaptureOptions,
+        window: Option<u64>,
+    ) -> Self {
         Self {
             rect,
+            options,
+            window,
             pts_ms,
             #[cfg(windows)]
-            window: None,
+            wgc: None,
+            #[cfg(windows)]
+            wgc_primed: false,
+            #[cfg(windows)]
+            wgc_unavailable: false,
             #[cfg(target_os = "linux")]
             session: None,
         }
     }
 
     fn for_session(rect: CaptureRect, clock: Clock, settings: &EngineSettings) -> Self {
-        let source = Self::new(rect, clock);
-        #[cfg(windows)]
-        if settings.automation.grab || matches!(settings.guided, Some(GuidedInput::Tape)) {
-            if let super::super::config::MonitorFocus::Window(id) = settings.basic.focus {
-                return Self { window: Some(id as isize), ..source };
+        let options = devices::WindowCaptureOptions {
+            method: devices::WindowCaptureMethod::parse(&settings.basic.window_method)
+                .unwrap_or_default(),
+            capture_cursor: settings.basic.capture_cursor,
+        };
+        let window = match settings.basic.focus {
+            super::super::config::MonitorFocus::Window(id)
+                if settings.basic.capture_region.is_none()
+                    || settings.automation.grab
+                    || matches!(settings.guided, Some(GuidedInput::Tape)) =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        Self::with_options(rect, clock, options, window)
+    }
+
+    fn for_scene_layer(
+        kind: SourceKind,
+        id: &str,
+        fallback_rect: CaptureRect,
+        clock: Clock,
+        settings: &EngineSettings,
+    ) -> Self {
+        let options = devices::WindowCaptureOptions {
+            method: devices::WindowCaptureMethod::parse(&settings.basic.window_method)
+                .unwrap_or_default(),
+            capture_cursor: settings.basic.capture_cursor,
+        };
+        if kind == SourceKind::Window {
+            let trimmed = id.trim();
+            let needle = trimmed.strip_prefix("window:").unwrap_or(trimmed).trim();
+            if !needle.is_empty() && !needle.eq_ignore_ascii_case("window") && id != DISPLAY_SOURCE_ID {
+                let parsed_id = needle
+                    .strip_prefix("0x")
+                    .or_else(|| needle.strip_prefix("0X"))
+                    .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                    .or_else(|| needle.parse::<u64>().ok());
+                let windows = devices::enumerate_windows();
+                let needle_lower = needle.to_ascii_lowercase();
+                if let Some(matched) = parsed_id
+                    .and_then(|wid| windows.iter().find(|w| w.id == wid))
+                    .or_else(|| windows.iter().find(|w| w.title.eq_ignore_ascii_case(needle)))
+                    .or_else(|| {
+                        windows
+                            .iter()
+                            .find(|w| w.title.to_ascii_lowercase().contains(&needle_lower))
+                    })
+                {
+                    let win_rect = matched.bounds.even();
+                    if win_rect.width >= 2 && win_rect.height >= 2 {
+                        return Self::with_options(win_rect, clock, options, Some(matched.id));
+                    }
+                }
             }
         }
-        #[cfg(not(windows))]
-        let _ = settings;
-        source
+        Self::for_session(fallback_rect, clock, settings)
     }
 
     /// The region the studio records: honors saved `capture.source`,
@@ -797,27 +866,93 @@ impl FrameSource for DisplaySource {
         #[cfg(target_os = "linux")]
         let (w, h, mut bgra) = {
             if self.session.is_none() {
-                self.session = devices::LinuxDisplaySession::open().ok();
+                self.session = devices::LinuxDisplaySession::open_with_options(self.options).ok();
             }
-            if let Some(ref mut sess) = self.session {
+            if let Some(win_id) = self.window {
+                let win_frame = if let Some(ref mut sess) = self.session {
+                    sess.capture_window_bgra(win_id, Some(self.rect))
+                } else {
+                    devices::capture_window_bgra_with_options(win_id, Some(self.rect), self.options)
+                };
+                match win_frame {
+                    Ok(frame) => (frame.width, frame.height, frame.bgra),
+                    Err(_) => {
+                        if let Some(ref mut sess) = self.session {
+                            sess.capture_region_bgra(self.rect)?
+                        } else {
+                            devices::capture_region_bgra(self.rect)?
+                        }
+                    }
+                }
+            } else if let Some(ref mut sess) = self.session {
                 sess.capture_region_bgra(self.rect)?
             } else {
                 devices::capture_region_bgra(self.rect)?
             }
         };
         #[cfg(windows)]
-        let (w, h, mut bgra) = if let Some(hwnd) = self.window {
-            // Bind the selected app instead of capturing whatever happens
-            // to cover its original desktop rectangle.
+        let (w, h, mut bgra) = if let Some(win_id) = self.window {
+            // Bind the selected app using the configured capture method & cursor setting.
+            let hwnd = win_id as isize;
             let (w, h) = (self.rect.width as i32, self.rect.height as i32);
             if hwnd <= 0 || w <= 0 || h <= 0 {
                 return Err("The selected window is unavailable.".into());
             }
             let mut pixels = vec![0; w as usize * h as usize * 4];
-            disc_os_ffi::capture_win::capture_window_bgra(hwnd, w, h, &mut pixels)?;
+            let allow_wgc = matches!(
+                self.options.method,
+                devices::WindowCaptureMethod::Auto | devices::WindowCaptureMethod::Wgc
+            );
+            let mut got_wgc = false;
+            if allow_wgc {
+                if self.wgc.is_none() && !self.wgc_unavailable {
+                    match disc_os_ffi::capture_win::WgcSession::open_with_cursor(
+                        hwnd,
+                        self.options.capture_cursor,
+                    ) {
+                        Ok(session) => self.wgc = Some(session),
+                        Err(_) => self.wgc_unavailable = true,
+                    }
+                }
+                if let Some(ref mut wgc) = self.wgc {
+                    let wait_ms = if self.wgc_primed { 16 } else { 400 };
+                    match wgc.next_bgra_wait(wait_ms, w as usize, h as usize, &mut pixels) {
+                        Ok(true) => {
+                            if self.options.capture_cursor && !wgc.cursor_control_supported() {
+                                let (ox, oy) = disc_os_ffi::capture_win::window_bounds(hwnd)
+                                    .map(|r| (r.x, r.y))
+                                    .unwrap_or((self.rect.x, self.rect.y));
+                                let _ = disc_os_ffi::capture_win::composite_cursor_on_bgra(
+                                    &mut pixels,
+                                    w as usize,
+                                    h as usize,
+                                    ox,
+                                    oy,
+                                );
+                            }
+                            self.wgc_primed = true;
+                            got_wgc = true;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            self.wgc = None;
+                        }
+                    }
+                }
+            }
+            if !got_wgc {
+                disc_os_ffi::capture_win::capture_window_bgra_with_options(
+                    hwnd,
+                    w,
+                    h,
+                    &mut pixels,
+                    self.options,
+                )?;
+            }
             (w as usize, h as usize, pixels)
         } else {
-            devices::capture_region_bgra(self.rect)?
+            let frame = devices::capture_region_bgra_with_options(self.rect, self.options)?;
+            (frame.width, frame.height, frame.bgra)
         };
         #[cfg(not(any(windows, target_os = "linux")))]
         let (w, h, mut bgra) = devices::capture_region_bgra(self.rect)?;
@@ -5565,9 +5700,16 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
             attach_display(&mut session, rect, clock.clone());
             for (kind, id) in &target_layers {
                 if matches!(*kind, SourceKind::Screen | SourceKind::Window) && id != DISPLAY_SOURCE_ID {
-                    session
-                        .registry_mut()
-                        .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
+                    session.registry_mut().register(
+                        id,
+                        Box::new(DisplaySource::for_scene_layer(
+                            *kind,
+                            id,
+                            rect,
+                            clock.clone(),
+                            settings,
+                        )),
+                    );
                 }
             }
         }
@@ -5723,9 +5865,16 @@ pub(crate) fn register_scene_sources(
                     if matches!(*kind, SourceKind::Screen | SourceKind::Window)
                         && id != DISPLAY_SOURCE_ID
                     {
-                        session
-                            .registry_mut()
-                            .register(id, Box::new(DisplaySource::for_session(rect, clock.clone(), settings)));
+                        session.registry_mut().register(
+                            id,
+                            Box::new(DisplaySource::for_scene_layer(
+                                *kind,
+                                id,
+                                rect,
+                                clock.clone(),
+                                settings,
+                            )),
+                        );
                     }
                 }
             }
