@@ -4983,6 +4983,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"fps":25,"denominator":1}"#,
     ),
     (
+        "nested_sequences",
+        "Nested sequences (sequences, root, placements, fps, denominator, reel sources)",
+        r#"{"fps":25,"denominator":1}"#,
+    ),
+    (
         "video_filters",
         "Picture sharpening (amount, radius, threshold)",
         r#"{"amount":1,"radius":1,"threshold":0}"#,
@@ -5200,6 +5205,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
+        "desktop_audio_loopback",
+        "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
+        r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
     ),
     (
         "scene_cut",
@@ -6099,6 +6109,21 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         entries.push(descriptor(
             key, label, ValueType::Int, Unit::Pixels,
             SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
+    for (key, label, value) in [
+        ("nested_sequences.carry_markers", "Carry the notes of a nested sequence", true),
+        ("nested_sequences.carry_effects", "Carry the curves of a nested sequence", true),
+        ("nested_sequences.mix_audio", "Carry the sound of a nested sequence", true),
+        (
+            "nested_sequences.follow_source_length",
+            "Follow the length of the source sequence",
+            true,
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(value), Rule::Boolean, BOTH_MODES, 2,
         ));
     }
     for (key, label, value, rule) in [
@@ -9415,6 +9440,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "photo_slideshow"
         || key == "interchange_atoms"
         || key == "timeline_edl"
+        || key == "nested_sequences"
+        || key.starts_with("nested_sequences.")
         || key == "proxy_smartrender"
         || key == "time_remap"
         || key.starts_with("time_remap.")
