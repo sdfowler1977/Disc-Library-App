@@ -8421,6 +8421,7 @@ fn operation_result_lines(
                 | "video_stabilizer"
                 | "library_export"
                 | "timecode_slate"
+                | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
                 | "transport_rist"
@@ -9789,6 +9790,7 @@ impl OperationPanel {
                 | "library_export"
                 | "captions"
                 | "timecode_slate"
+                | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
@@ -11475,6 +11477,8 @@ impl App {
                 "analyze"
             } else if value == "timecode_slate" {
                 "burn"
+            } else if value == "animated_gif" {
+                "export"
             } else if value == "captions" {
                 "report"
             } else if value == "render_delay" {
@@ -14090,6 +14094,8 @@ impl App {
                 ("timecode_slate", "burn") => "Burn in",
                 ("timecode_slate", "slate") => "Slate card",
                 ("timecode_slate", "guides") => "Safe areas",
+                ("animated_gif", "export") => "Export",
+                ("animated_gif", "probe") => "Probe",
                 ("render_delay", "set") => "Set delay",
                 ("render_delay", "clear") => "Clear delay",
                 ("render_delay", "list") => "List sources",
@@ -15479,6 +15485,7 @@ impl App {
                                     | "video_stabilizer"
                                     | "library_export"
                                     | "timecode_slate"
+                                    | "animated_gif"
                                     | "render_delay"
                                     | "streaming_outputs"
                                     | "transport_rist"

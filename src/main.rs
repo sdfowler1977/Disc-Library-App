@@ -2,6 +2,7 @@
 mod comparison;
 mod output_audit;
 mod accelerator;
+mod animated_gif;
 mod frame_bench;
 mod restore_presets;
 mod upscale_rust;

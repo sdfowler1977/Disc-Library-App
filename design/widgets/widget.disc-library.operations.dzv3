@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:929ac68f6d15ee226eacf8aa513aa8a8f2d3d4a3d0b451a64544eef2c72e6483",
+  "content_digest": "sha256:bc9fec1bb48faffea432acf168489b2e7871c41548b344e5772acbb11a927a45",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -2435,6 +2435,34 @@
     "video_stabilizer": {
       "label": "Video stabilisation",
       "fields": ["source:path", "output:path", "smoothing_window:uint", "strength:float", "max_shift:float", "border:choice:crop|zoom|mirror", "rolling_shutter:bool", "readout_ms:float", "estimator:choice:phase|block|both", "block_size:uint", "search_range:uint", "estimator_scale:uint", "workers:uint", "bitrate_kbps:uint", "audio_bitrate_kbps:uint"]
+    },
+    "animated_gif": {
+      "label": "Animated GIF",
+      "actions": [
+        "export",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "start_ms:uint",
+        "end_ms:uint",
+        "frame_rate:float",
+        "width:uint",
+        "height:uint",
+        "fit:choice:stretch|fit|fill",
+        "palette:choice:adaptive|web|grayscale|fixed",
+        "palette_colors:uint",
+        "palette_hex:text",
+        "palette_samples:uint",
+        "dither:choice:none|bayer|floyd_steinberg|atkinson",
+        "dither_matrix:uint",
+        "dither_amount:float",
+        "loop_count:uint",
+        "pixel_budget:uint",
+        "workers:uint",
+        "yolo:bool"
+      ]
     }
   }
 }
