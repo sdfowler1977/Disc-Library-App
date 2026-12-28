@@ -879,20 +879,13 @@ fn load_shipped_codec_widget(
     embedded_source: &'static str,
     validator: fn(&Value) -> Result<(), BindingError>,
 ) -> Result<Value, BindingError> {
-    match resolve_codec_document_path(document_path) {
-        Some(path) => {
-            let text = std::fs::read_to_string(&path).map_err(|error| {
-                BindingError::Parse(format!("{} could not be read: {error}", path.display()))
-            })?;
-            parse_and_validate_codec_widget(&path.display().to_string(), &text, validator)
-        }
-        None => parse_and_validate_codec_widget(document_path, embedded_source, validator),
-    }
+    resolve_codec_document_path(document_path)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| parse_and_validate_codec_widget(document_path, &text, validator).ok())
+        .map_or_else(|| parse_and_validate_codec_widget(document_path, embedded_source, validator), Ok)
 }
 
-/// Validate both shipped codec declarations (preferring on-disk files when a
-/// `design/` tree is shipped beside the binary, and falling back to embedded
-/// compile-time declarations for standalone relocated binaries).
+/// Validate the compiled codec declarations for this widget operation.
 pub fn validate_shipped_codec_declarations() -> Result<(), BindingError> {
     load_shipped_codec_widget(HDR_COLOR_DOCUMENT, HDR_COLOR_SOURCE, validate_hdr_color)?;
     load_shipped_codec_widget(
@@ -953,7 +946,7 @@ fn measure_encoder_rate(
     let width = MEASUREMENT_WIDTH as usize;
     let height = MEASUREMENT_HEIGHT as usize;
     let frame_rate = tuning.format.rate().max(1);
-    let topology = crate::media_pipeline::active_topology(false);
+    let topology = crate::media_pipeline::active_topology(crate::overrides::accelerators_enabled());
     let mut encoder = RealH264Encoder::new(width, height, frame_rate, target_bitrate_kbps);
     let mut bytes = 0u64;
     for frame in 0..MEASUREMENT_FRAMES {

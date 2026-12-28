@@ -1,22 +1,60 @@
 //! Thin safe wrappers for OS filesystem, network share, shell-open, and process-group calls.
 
 use std::path::Path;
+/// Stable Windows file identity from an open handle, independent of path reuse.
 #[cfg(windows)]
+pub fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    use crate::win_kernel::{ByHandleFileInformation, GetFileInformationByHandle};
+    use std::os::windows::io::AsRawHandle;
+
+    let mut info = ByHandleFileInformation::zeroed();
+    // SAFETY: the file remains open and `info` is a valid writable Win32 structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        info.volume_serial_number,
+        (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+    ))
+}
+#[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
 
 /// Atomically publish part to end without replacing an existing file.
 #[cfg(windows)]
 pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
+    atomic_move_no_replace(part, end).map_err(|e| e.to_string())
+}
+
+/// Set or clear the Windows hidden attribute (`FILE_ATTRIBUTE_HIDDEN`) on a file or directory.
+#[cfg(windows)]
+pub fn set_hidden_attribute(path: &Path, hidden: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     #[link(name = "kernel32")]
     extern "system" {
-        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
     }
-    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let a = w(part);
-    let b = w(end);
-    // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
-    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is a NUL-terminated UTF-16 buffer valid for the duration of both calls.
+    let current = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let updated = if hidden {
+        current | FILE_ATTRIBUTE_HIDDEN
+    } else {
+        let cleared = current & !FILE_ATTRIBUTE_HIDDEN;
+        if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        }
+    };
+    if unsafe { SetFileAttributesW(wide.as_ptr(), updated) } == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
@@ -40,6 +78,110 @@ pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     Err(err.to_string())
+}
+
+/// Atomically move `part` to `end` without replacing an existing file,
+/// preserving structured `std::io::Error` kinds (`AlreadyExists` when `end`
+/// exists, `Unsupported` when the target kernel or filesystem does not
+/// support atomic no-replace moves).
+#[cfg(windows)]
+pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
+    }
+    // MoveFileW does not automatically extend long paths like std::fs does.
+    // Resolve just the existing parent to a verbatim local or UNC path. The
+    // leaf may not exist yet, or may itself be a link that must not be followed.
+    let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+        let name = p.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let path = parent.canonicalize()?.join(name);
+        let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let a = wide(part)?;
+    let b = wide(end)?;
+    // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
+    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically move `part` to `end` without replacing an existing file (Linux).
+///
+/// Uses `renameat2(AT_FDCWD, part, AT_FDCWD, end, RENAME_NOREPLACE)`, which
+/// works atomically even on filesystems without hard-link support (such as
+/// FAT32/exFAT). Returns `ErrorKind::AlreadyExists` if `end` already exists
+/// and `ErrorKind::Unsupported` if the kernel or filesystem rejects
+/// `RENAME_NOREPLACE`.
+#[cfg(target_os = "linux")]
+pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    extern "C" {
+        fn renameat2(
+            d1: i32,
+            a: *const std::ffi::c_char,
+            d2: i32,
+            b: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    let a = CString::new(part.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let b = CString::new(end.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: a and b are valid NUL-terminated C strings; AT_FDCWD (-100) and RENAME_NOREPLACE (1) are valid constants.
+    if unsafe { renameat2(-100, a.as_ptr(), -100, b.as_ptr(), 1) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(22 | 38 | 95)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err));
+    }
+    Err(err)
+}
+
+/// Atomically move `part` to `end` without replacing an existing file (macOS).
+#[cfg(target_os = "macos")]
+pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    const RENAME_EXCL: u32 = 0x0000_0004;
+    extern "C" {
+        fn renamex_np(
+            from: *const std::ffi::c_char,
+            to: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    let a = CString::new(part.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let b = CString::new(end.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: a and b are valid NUL-terminated C strings; RENAME_EXCL (0x4) is a valid macOS renamex_np flag.
+    if unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(22 | 45 | 78)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err));
+    }
+    Err(err)
+}
+
+/// Fallback declaration for other targets without a platform atomic no-replace move.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn atomic_move_no_replace(_part: &Path, _end: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic no-replace move is unsupported on this platform",
+    ))
 }
 
 /// Query free bytes available to the caller on the volume containing path.
@@ -132,6 +274,433 @@ pub fn shell_open_folder(hwnd: isize, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Pure-Rust D-Bus session wire-protocol helpers for Linux desktop folder opening
+/// over kernel Unix domain sockets (`org.freedesktop.FileManager1.ShowFolders`),
+/// with zero `dlopen` external shared libraries and zero subprocesses (R1 compliant).
+#[cfg(any(target_os = "linux", test))]
+mod linux_dbus {
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(crate) enum DbusUnixTarget {
+        Path(String),
+        Abstract(String),
+    }
+
+    fn percent_decode(raw: &str) -> String {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = |b: u8| -> Option<u8> {
+                    match b {
+                        b'0'..=b'9' => Some(b - b'0'),
+                        b'a'..=b'f' => Some(b - b'a' + 10),
+                        b'A'..=b'F' => Some(b - b'A' + 10),
+                        _ => None,
+                    }
+                };
+                if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    pub(crate) fn parse_session_address(addr: &str) -> Option<DbusUnixTarget> {
+        for entry in addr.split(';') {
+            let Some(rest) = entry.trim().strip_prefix("unix:") else {
+                continue;
+            };
+            for kv in rest.split(',') {
+                if let Some(p) = kv.strip_prefix("path=") {
+                    let decoded = percent_decode(p);
+                    if !decoded.is_empty() {
+                        return Some(DbusUnixTarget::Path(decoded));
+                    }
+                } else if let Some(a) = kv.strip_prefix("abstract=") {
+                    let decoded = percent_decode(a);
+                    if !decoded.is_empty() {
+                        return Some(DbusUnixTarget::Abstract(decoded));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn encode_file_uri(bytes: &[u8]) -> String {
+        let mut uri = String::from("file://");
+        for &b in bytes {
+            let safe =
+                b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+            if safe {
+                uri.push(b as char);
+            } else {
+                uri.push_str(&format!("%{b:02X}"));
+            }
+        }
+        uri
+    }
+
+    pub(crate) fn encode_external_auth(uid: u32) -> Vec<u8> {
+        let uid_ascii = uid.to_string();
+        let mut hex = String::with_capacity(uid_ascii.len() * 2);
+        for b in uid_ascii.as_bytes() {
+            hex.push_str(&format!("{b:02x}"));
+        }
+        let mut out = Vec::with_capacity(1 + 14 + hex.len() + 2);
+        out.push(0u8); // mandatory Unix socket credentials byte
+        out.extend_from_slice(b"AUTH EXTERNAL ");
+        out.extend_from_slice(hex.as_bytes());
+        out.extend_from_slice(b"\r\n");
+        out
+    }
+
+    fn pad_to(buf: &mut Vec<u8>, align: usize) {
+        let rem = buf.len() % align;
+        if rem != 0 {
+            buf.resize(buf.len() + (align - rem), 0);
+        }
+    }
+
+    fn push_dbus_string(buf: &mut Vec<u8>, s: &str) {
+        pad_to(buf, 4);
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+        buf.push(0);
+    }
+
+    fn push_header_field_str(fields: &mut Vec<u8>, code: u8, sig_char: u8, value: &str) {
+        pad_to(fields, 8);
+        fields.push(code);
+        fields.push(1); // variant signature length
+        fields.push(sig_char);
+        fields.push(0); // NUL terminator for variant signature
+        push_dbus_string(fields, value);
+    }
+
+    fn push_header_field_sig(fields: &mut Vec<u8>, signature: &str) {
+        pad_to(fields, 8);
+        fields.push(8); // FIELD_SIGNATURE
+        fields.push(1);
+        fields.push(b'g');
+        fields.push(0);
+        fields.push(signature.len() as u8);
+        fields.extend_from_slice(signature.as_bytes());
+        fields.push(0);
+    }
+
+    pub(crate) fn build_method_call(
+        serial: u32,
+        path: &str,
+        interface: &str,
+        member: &str,
+        destination: &str,
+        signature: Option<&str>,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut fields = Vec::new();
+        push_header_field_str(&mut fields, 1, b'o', path);
+        push_header_field_str(&mut fields, 2, b's', interface);
+        push_header_field_str(&mut fields, 3, b's', member);
+        push_header_field_str(&mut fields, 6, b's', destination);
+        if let Some(sig) = signature {
+            push_header_field_sig(&mut fields, sig);
+        }
+
+        let mut msg = Vec::with_capacity(16 + fields.len() + 8 + body.len());
+        msg.push(b'l'); // little-endian
+        msg.push(1); // METHOD_CALL
+        msg.push(0); // flags
+        msg.push(1); // D-Bus protocol major version 1
+        msg.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&serial.to_le_bytes());
+        msg.extend_from_slice(&(fields.len() as u32).to_le_bytes());
+        msg.extend_from_slice(&fields);
+        pad_to(&mut msg, 8);
+        msg.extend_from_slice(body);
+        msg
+    }
+
+    pub(crate) fn build_hello_message(serial: u32) -> Vec<u8> {
+        build_method_call(
+            serial,
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "Hello",
+            "org.freedesktop.DBus",
+            None,
+            &[],
+        )
+    }
+
+    pub(crate) fn build_show_folders_message(serial: u32, uri: &str) -> Vec<u8> {
+        let mut elem_buf = Vec::new();
+        push_dbus_string(&mut elem_buf, uri);
+        let mut body = Vec::new();
+        body.extend_from_slice(&(elem_buf.len() as u32).to_le_bytes());
+        body.extend_from_slice(&elem_buf);
+        // Second argument: startup_id (`""`).
+        push_dbus_string(&mut body, "");
+        build_method_call(
+            serial,
+            "/org/freedesktop/FileManager1",
+            "org.freedesktop.FileManager1",
+            "ShowFolders",
+            "org.freedesktop.FileManager1",
+            Some("ass"),
+            &body,
+        )
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) struct ReplyHeader {
+        pub msg_type: u8,
+        pub body_len: usize,
+        pub fields_len: usize,
+        pub little_endian: bool,
+    }
+
+    pub(crate) fn parse_fixed_header(hdr: &[u8; 16]) -> Result<ReplyHeader, String> {
+        let little_endian = match hdr[0] {
+            b'l' => true,
+            b'B' => false,
+            other => return Err(format!("Invalid D-Bus endianness byte {other:#x}")),
+        };
+        let rd_u32 = |off: usize| -> u32 {
+            let b = [hdr[off], hdr[off + 1], hdr[off + 2], hdr[off + 3]];
+            if little_endian {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            }
+        };
+        Ok(ReplyHeader {
+            msg_type: hdr[1],
+            body_len: rd_u32(4) as usize,
+            fields_len: rd_u32(12) as usize,
+            little_endian,
+        })
+    }
+
+    pub(crate) fn extract_reply_serial(fields: &[u8], little_endian: bool) -> Option<u32> {
+        let mut pos = 0usize;
+        let rd_u32 = |s: &[u8], off: usize| -> Option<u32> {
+            let b: [u8; 4] = s.get(off..off + 4)?.try_into().ok()?;
+            Some(if little_endian {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            })
+        };
+        while pos < fields.len() {
+            let align = pos % 8;
+            if align != 0 {
+                pos += 8 - align;
+            }
+            if pos + 4 > fields.len() {
+                break;
+            }
+            let code = fields[pos];
+            let sig_len = fields[pos + 1] as usize;
+            let sig_start = pos + 2;
+            let sig_end = sig_start + sig_len;
+            if sig_end >= fields.len() {
+                break;
+            }
+            let sig = &fields[sig_start..sig_end];
+            pos = sig_end + 1; // skip NUL after signature
+            match sig {
+                b"u" => {
+                    let rem = pos % 4;
+                    if rem != 0 {
+                        pos += 4 - rem;
+                    }
+                    let val = rd_u32(fields, pos)?;
+                    if code == 5 {
+                        return Some(val);
+                    }
+                    pos += 4;
+                }
+                b"s" | b"o" => {
+                    let rem = pos % 4;
+                    if rem != 0 {
+                        pos += 4 - rem;
+                    }
+                    let slen = rd_u32(fields, pos)? as usize;
+                    pos = pos.checked_add(4)?.checked_add(slen)?.checked_add(1)?;
+                }
+                b"g" => {
+                    let glen = *fields.get(pos)? as usize;
+                    pos = pos.checked_add(1)?.checked_add(glen)?.checked_add(1)?;
+                }
+                b"y" => pos += 1,
+                _ => break,
+            }
+        }
+        None
+    }
+}
+
+/// Open a folder on Linux using pure-Rust D-Bus wire protocol directly over the
+/// session Unix domain socket (`org.freedesktop.FileManager1.ShowFolders`), with
+/// zero external libraries (`dlopen`) and zero external subprocesses (R1 compliant).
+#[cfg(target_os = "linux")]
+pub fn shell_open_folder(_hwnd: isize, path: &Path) -> Result<(), String> {
+    use linux_dbus::{
+        build_hello_message, build_show_folders_message, encode_external_auth, encode_file_uri,
+        extract_reply_serial, parse_fixed_header, parse_session_address, DbusUnixTarget,
+    };
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+    use std::time::Duration;
+
+    let canonical = path.canonicalize().map_err(|e| e.to_string())?;
+    let uri = encode_file_uri(canonical.as_os_str().as_bytes());
+
+    let target = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        .ok()
+        .and_then(|v| parse_session_address(&v))
+        .or_else(|| {
+            std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .map(|d| DbusUnixTarget::Path(format!("{}/bus", d.trim_end_matches('/'))))
+        })
+        .ok_or_else(|| {
+            "Cannot open folder: desktop session D-Bus address is unavailable".to_owned()
+        })?;
+
+    let mut stream = match target {
+        DbusUnixTarget::Path(p) => UnixStream::connect(&p),
+        DbusUnixTarget::Abstract(name) => {
+            let addr = SocketAddr::from_abstract_name(name.as_bytes())
+                .map_err(|e| format!("Cannot open folder: invalid abstract bus address: {e}"))?;
+            UnixStream::connect_addr(&addr)
+        }
+    }
+    .map_err(|e| format!("Cannot open folder: session D-Bus unavailable ({e})"))?;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|v| v.split_whitespace().next())
+                .and_then(|n| n.parse::<u32>().ok())
+        })
+        .unwrap_or_else(|| {
+            extern "C" {
+                fn getuid() -> u32;
+            }
+            // SAFETY: POSIX getuid(2) takes no arguments and always succeeds.
+            unsafe { getuid() }
+        });
+
+    let auth = encode_external_auth(uid);
+    stream
+        .write_all(&auth)
+        .map_err(|e| format!("Cannot open folder: D-Bus auth send failed ({e})"))?;
+    let mut reader = BufReader::new(
+        stream
+            .try_clone()
+            .map_err(|e| format!("Cannot open folder: socket clone failed ({e})"))?,
+    );
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .map_err(|e| format!("Cannot open folder: D-Bus auth reply failed ({e})"))?;
+    if !line.starts_with("OK ") {
+        return Err(format!(
+            "Cannot open folder: D-Bus authentication refused ({})",
+            line.trim()
+        ));
+    }
+    stream
+        .write_all(b"BEGIN\r\n")
+        .map_err(|e| format!("Cannot open folder: D-Bus BEGIN failed ({e})"))?;
+
+    let read_reply_for = |reader: &mut BufReader<UnixStream>, expected_serial: u32| -> Result<(), String> {
+        for _ in 0..16 {
+            let mut fixed = [0u8; 16];
+            reader
+                .read_exact(&mut fixed)
+                .map_err(|e| format!("Cannot open folder: D-Bus reply header failed ({e})"))?;
+            let hdr = parse_fixed_header(&fixed)?;
+            if hdr.fields_len > 1_048_576 || hdr.body_len > 1_048_576 {
+                return Err("Cannot open folder: oversized D-Bus reply".into());
+            }
+            let padded_fields = (hdr.fields_len + 7) & !7;
+            let mut fields = vec![0u8; padded_fields];
+            if padded_fields > 0 {
+                reader
+                    .read_exact(&mut fields)
+                    .map_err(|e| format!("Cannot open folder: D-Bus header fields failed ({e})"))?;
+            }
+            let mut body = vec![0u8; hdr.body_len];
+            if hdr.body_len > 0 {
+                reader
+                    .read_exact(&mut body)
+                    .map_err(|e| format!("Cannot open folder: D-Bus reply body failed ({e})"))?;
+            }
+            let reply_serial = extract_reply_serial(&fields[..hdr.fields_len], hdr.little_endian);
+            if reply_serial != Some(expected_serial) {
+                continue;
+            }
+            return match hdr.msg_type {
+                2 => Ok(()), // METHOD_RETURN
+                3 => Err("Cannot open folder: desktop FileManager1 service returned an error".into()),
+                other => Err(format!("Cannot open folder: unexpected D-Bus reply type {other}")),
+            };
+        }
+        Err("Cannot open folder: timed out waiting for desktop FileManager1 reply".into())
+    };
+
+    let hello = build_hello_message(1);
+    stream
+        .write_all(&hello)
+        .map_err(|e| format!("Cannot open folder: D-Bus Hello failed ({e})"))?;
+    read_reply_for(&mut reader, 1)?;
+
+    let show = build_show_folders_message(2, &uri);
+    stream
+        .write_all(&show)
+        .map_err(|e| format!("Cannot open folder: FileManager1 ShowFolders send failed ({e})"))?;
+    read_reply_for(&mut reader, 2)
+}
+
+/// Eject an optical drive's tray by ioctl (Linux). `CDROMEJECT` is
+/// `_IO(0x53, 9)` = `0x5309` on every Linux architecture this product targets.
+#[cfg(target_os = "linux")]
+pub fn eject_tray(dev: &Path) -> Result<(), String> {
+    use std::os::unix::{fs::OpenOptionsExt, io::AsRawFd};
+
+    extern "C" {
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+    }
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        // O_NONBLOCK (0o2000): an empty or unready drive must not block the open.
+        .custom_flags(0o2000)
+        .open(dev)
+        .map_err(|e| e.to_string())?;
+    // SAFETY: file owns a valid device descriptor; CDROMEJECT (0x5309) takes no argument.
+    if unsafe { ioctl(file.as_raw_fd(), 0x5309) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
 /// Send SIGKILL to a Unix process group (-pgid).
 #[cfg(unix)]
 pub fn kill_process_group(pgid: u32) {
@@ -141,6 +710,193 @@ pub fn kill_process_group(pgid: u32) {
     // SAFETY: POSIX kill(2) with a negative pid targets that process group; return value is intentionally ignored on teardown.
     unsafe {
         kill(-(pgid as i32), 9);
+    }
+}
+
+/// Win32 `PROCESSENTRY32W` (`<tlhelp32.h>`) used by `Process32FirstW` / `Process32NextW`.
+#[cfg(windows)]
+#[repr(C)]
+#[allow(non_snake_case)]
+pub struct PROCESSENTRY32W {
+    pub dwSize: u32,
+    pub cntUsage: u32,
+    pub th32ProcessID: u32,
+    pub th32DefaultHeapID: usize,
+    pub th32ModuleID: u32,
+    pub cntThreads: u32,
+    pub th32ParentProcessID: u32,
+    pub pcPriClassBase: i32,
+    pub dwFlags: u32,
+    pub szExeFile: [u16; 260],
+}
+
+#[cfg(all(windows, target_pointer_width = "64"))]
+const _: () = {
+    assert!(core::mem::size_of::<PROCESSENTRY32W>() == 568);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwSize) == 0);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, cntUsage) == 4);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID) == 8);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID) == 16);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID) == 24);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads) == 28);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID) == 32);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase) == 36);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags) == 40);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile) == 44);
+};
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+const _: () = {
+    assert!(core::mem::size_of::<PROCESSENTRY32W>() == 556);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwSize) == 0);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID) == 8);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID) == 12);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID) == 16);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads) == 20);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID) == 24);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase) == 28);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags) == 32);
+    assert!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile) == 36);
+};
+
+/// Snapshot all active Windows `(pid, parent_pid)` pairs via Toolhelp32.
+#[cfg(windows)]
+fn snapshot_process_parents() -> Result<Vec<(u32, u32)>, String> {
+    use core::ffi::c_void;
+    use crate::win_kernel::CloseHandle;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
+        fn Process32FirstW(snapshot: *mut c_void, entry: *mut PROCESSENTRY32W) -> i32;
+        fn Process32NextW(snapshot: *mut c_void, entry: *mut PROCESSENTRY32W) -> i32;
+    }
+
+    // SAFETY: TH32CS_SNAPPROCESS (2) snapshots every process; the snapshot handle is closed on every exit path.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(2, 0) };
+    if snapshot.is_null() || snapshot as isize == -1 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+
+    let mut entry = PROCESSENTRY32W {
+        dwSize: core::mem::size_of::<PROCESSENTRY32W>() as u32,
+        cntUsage: 0,
+        th32ProcessID: 0,
+        th32DefaultHeapID: 0,
+        th32ModuleID: 0,
+        cntThreads: 0,
+        th32ParentProcessID: 0,
+        pcPriClassBase: 0,
+        dwFlags: 0,
+        szExeFile: [0; 260],
+    };
+
+    let mut processes = Vec::new();
+    // SAFETY: entry is a writable PROCESSENTRY32W with dwSize set and snapshot is a valid Toolhelp32 handle.
+    let mut ok = unsafe { Process32FirstW(snapshot, &mut entry) };
+    if ok == 0 {
+        let err = std::io::Error::last_os_error().to_string();
+        unsafe {
+            CloseHandle(snapshot);
+        }
+        return Err(err);
+    }
+    while ok != 0 {
+        processes.push((entry.th32ProcessID, entry.th32ParentProcessID));
+        // SAFETY: the snapshot advances the same cursor; entry stays valid.
+        ok = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe {
+        CloseHandle(snapshot);
+    }
+    Ok(processes)
+}
+
+/// Terminate a spawned child and its whole process subtree (Windows).
+///
+/// Replaces the former `taskkill.exe /PID n /T /F` subprocess call with a
+/// native Toolhelp32 snapshot walk and `TerminateProcess` over every process
+/// in the tree rooted at `root_pid`.
+#[cfg(windows)]
+pub fn kill_process_group(root_pid: u32) {
+    use core::ffi::c_void;
+    use crate::win_kernel::CloseHandle;
+    use std::time::{Duration, Instant};
+
+    if root_pid == 0 {
+        return;
+    }
+    let self_pid = std::process::id();
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+        fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+    }
+
+    let terminate_wave = |mut queue: Vec<u32>,
+                          processes: &[(u32, u32)],
+                          seen: &mut std::collections::HashSet<u32>,
+                          sync_handles: &mut Vec<*mut c_void>| {
+        while let Some(pid) = queue.pop() {
+            if pid == 0 || pid == self_pid || !seen.insert(pid) {
+                continue;
+            }
+            // SAFETY: PROCESS_TERMINATE | SYNCHRONIZE (0x0010_0001) opens the process for
+            // termination and exit wait; fall back to PROCESS_TERMINATE (0x0001) if needed.
+            let handle = unsafe { OpenProcess(0x0010_0001, 0, pid) };
+            if !handle.is_null() {
+                unsafe {
+                    let _ = TerminateProcess(handle, 1);
+                }
+                sync_handles.push(handle);
+            } else {
+                let term_only = unsafe { OpenProcess(0x0001, 0, pid) };
+                if !term_only.is_null() {
+                    unsafe {
+                        let _ = TerminateProcess(term_only, 1);
+                        CloseHandle(term_only);
+                    }
+                }
+            }
+            for &(child, parent) in processes {
+                if parent == pid && child != 0 {
+                    queue.push(child);
+                }
+            }
+        }
+    };
+
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut sync_handles: Vec<*mut c_void> = Vec::new();
+    let processes = snapshot_process_parents().unwrap_or_default();
+    terminate_wave(vec![root_pid], &processes, &mut seen, &mut sync_handles);
+
+    // Follow-up sweep for any descendant spawned between the initial snapshot and TerminateProcess.
+    if let Ok(after) = snapshot_process_parents() {
+        let late_roots: Vec<u32> = after
+            .iter()
+            .filter_map(|&(child, parent)| {
+                (child != 0 && !seen.contains(&child) && seen.contains(&parent)).then_some(child)
+            })
+            .collect();
+        if !late_roots.is_empty() {
+            terminate_wave(late_roots, &after, &mut seen, &mut sync_handles);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    for handle in sync_handles {
+        let remaining_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        // SAFETY: each handle in sync_handles was opened with SYNCHRONIZE and is closed exactly once here.
+        unsafe {
+            let _ = WaitForSingleObject(handle, remaining_ms);
+            CloseHandle(handle);
+        }
     }
 }
 
@@ -179,8 +935,13 @@ pub fn install_shutdown_handler() {
 }
 
 #[cfg(windows)]
-unsafe extern "system" fn handle_win_ctrl_event(_ctrl_type: u32) -> i32 {
+pub(crate) fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn handle_win_ctrl_event(_ctrl_type: u32) -> i32 {
+    request_shutdown();
     1
 }
 
@@ -405,3 +1166,628 @@ pub fn terminate_stale_worker_pid(pid: u32) {
 
 #[cfg(not(windows))]
 pub fn terminate_stale_worker_pid(_pid: u32) {}
+
+#[cfg(test)]
+mod dbus_tests {
+    use super::linux_dbus::*;
+
+    #[test]
+    fn dbus_session_address_parser_handles_path_and_abstract() {
+        assert_eq!(
+            parse_session_address("unix:path=/run/user/1000/bus"),
+            Some(DbusUnixTarget::Path("/run/user/1000/bus".to_owned()))
+        );
+        assert_eq!(
+            parse_session_address("unix:path=/tmp/my%20bus/sock,guid=1234"),
+            Some(DbusUnixTarget::Path("/tmp/my bus/sock".to_owned()))
+        );
+        assert_eq!(
+            parse_session_address("unix:abstract=/tmp/dbus-abc,guid=deadbeef"),
+            Some(DbusUnixTarget::Abstract("/tmp/dbus-abc".to_owned()))
+        );
+        assert_eq!(parse_session_address("tcp:host=127.0.0.1,port=1234"), None);
+    }
+
+    #[test]
+    fn dbus_messages_follow_wire_alignment_and_external_auth() {
+        let auth = encode_external_auth(1000);
+        assert_eq!(auth, b"\0AUTH EXTERNAL 31303030\r\n");
+
+        let uri = encode_file_uri(b"/home/user/My Movies");
+        assert_eq!(uri, "file:///home/user/My%20Movies");
+
+        let hello = build_hello_message(1);
+        let hdr = parse_fixed_header(&hello[..16].try_into().unwrap()).unwrap();
+        assert!(hdr.little_endian);
+        assert_eq!(hdr.msg_type, 1);
+        assert_eq!(hdr.body_len, 0);
+        assert_eq!(hello.len(), 16 + ((hdr.fields_len + 7) & !7));
+
+        let show = build_show_folders_message(2, &uri);
+        let shdr = parse_fixed_header(&show[..16].try_into().unwrap()).unwrap();
+        assert_eq!(shdr.msg_type, 1);
+        assert!(shdr.body_len > uri.len());
+        let header_end = 16 + ((shdr.fields_len + 7) & !7);
+        assert_eq!(header_end % 8, 0);
+        assert_eq!(show.len(), header_end + shdr.body_len);
+
+        // Synthetic METHOD_RETURN header fields containing REPLY_SERIAL (code 5, 'u') = 2.
+        let mut fields = vec![5u8, 1, b'u', 0];
+        fields.extend_from_slice(&2u32.to_le_bytes());
+        assert_eq!(extract_reply_serial(&fields, true), Some(2));
+    }
+}
+
+/// Measure live OS process memory residency `(working_set_bytes, peak_working_set_bytes)`.
+/// Uses `K32GetProcessMemoryInfo` on Windows and `/proc/self/status` on Linux.
+#[cfg(windows)]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    use core::ffi::c_void;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(core::mem::size_of::<ProcessMemoryCounters>() == 72);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let mut pmc = ProcessMemoryCounters {
+        cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    // SAFETY: GetCurrentProcess returns the valid pseudo-handle for this
+    // process and `pmc` matches PROCESS_MEMORY_COUNTERS with exact `cb`.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) };
+    if ok != 0 {
+        Some((
+            pmc.working_set_size as u64,
+            pmc.peak_working_set_size as u64,
+        ))
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    let text = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut rss = None;
+    let mut hwm = None;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024));
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024));
+        }
+    }
+    rss.map(|cur| (cur, hwm.unwrap_or(cur).max(cur)))
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn process_memory_usage() -> Option<(u64, u64)> {
+    None
+}
+
+/// Measured CPU cache domain descriptor reported by the operating system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CpuCacheDomain {
+    pub level: u8,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub line_size_bytes: u32,
+    pub count: u32,
+}
+
+/// Measured host CPU, NUMA, cache-coherency, memory, and fabric topology.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostComputeTopology {
+    pub numa_node_count: u32,
+    pub logical_processors: u32,
+    pub fabric: String,
+    pub cache_domains: Vec<CpuCacheDomain>,
+    pub total_system_memory_bytes: Option<u64>,
+    pub available_system_memory_bytes: Option<u64>,
+}
+
+/// Query measured host NUMA node count, CPU cache hierarchy, and system memory
+/// backing directly through OS interfaces without external SDKs.
+pub fn host_compute_topology() -> HostComputeTopology {
+    let logical_processors = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1)
+        .max(1);
+    let numa_node_count = query_numa_node_count().max(1);
+    let fabric = if numa_node_count > 1 {
+        "multi-node-numa".to_owned()
+    } else {
+        "single-node-numa".to_owned()
+    };
+    let cache_domains = query_cpu_cache_domains();
+    let (total_system_memory_bytes, available_system_memory_bytes) =
+        query_host_memory_bytes().map_or((None, None), |(t, a)| (Some(t), Some(a)));
+    HostComputeTopology {
+        numa_node_count,
+        logical_processors,
+        fabric,
+        cache_domains,
+        total_system_memory_bytes,
+        available_system_memory_bytes,
+    }
+}
+
+fn query_host_memory_bytes() -> Option<(u64, u64)> {
+    #[cfg(windows)]
+    {
+        system_memory_bytes()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let mut total = None;
+        let mut avail = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("MemTotal:") {
+                total = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024));
+            } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                avail = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024));
+            }
+        }
+        let t = total?;
+        Some((t, avail.unwrap_or(0)))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn query_numa_node_count() -> u32 {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetNumaHighestNodeNumber(highest: *mut u32) -> i32;
+    }
+    let mut highest = 0u32;
+    // SAFETY: `highest` is a valid writable u32 out-parameter.
+    if unsafe { GetNumaHighestNodeNumber(&mut highest) } != 0 {
+        highest.saturating_add(1)
+    } else {
+        1
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_numa_node_count() -> u32 {
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/node") else {
+        return 1;
+    };
+    let count = entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let s = name.to_string_lossy();
+            s.strip_prefix("node")
+                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .count();
+    (count as u32).max(1)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn query_numa_node_count() -> u32 {
+    1
+}
+
+#[cfg(windows)]
+fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
+    use core::ffi::c_void;
+    use std::collections::BTreeMap;
+
+    const RELATION_CACHE: u32 = 2;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetLogicalProcessorInformationEx(
+            relationship: u32,
+            buffer: *mut c_void,
+            returned_length: *mut u32,
+        ) -> i32;
+    }
+
+    let mut needed = 0u32;
+    // SAFETY: passing null buffer with zero length queries the required byte length.
+    unsafe {
+        let _ = GetLogicalProcessorInformationEx(RELATION_CACHE, core::ptr::null_mut(), &mut needed);
+    }
+    if needed == 0 || needed > 4 * 1024 * 1024 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` has capacity `needed` bytes and `needed` is updated with bytes written.
+    let ok = unsafe {
+        GetLogicalProcessorInformationEx(RELATION_CACHE, buf.as_mut_ptr().cast(), &mut needed)
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let limit = (needed as usize).min(buf.len());
+    let mut grouped: BTreeMap<(u8, &'static str, u64, u32), u32> = BTreeMap::new();
+    let mut off = 0usize;
+    while off + 24 <= limit {
+        let rel = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]);
+        let size = u32::from_le_bytes([buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]]) as usize;
+        if size < 24 || off + size > limit {
+            break;
+        }
+        if rel == RELATION_CACHE {
+            let level = buf[off + 8];
+            let line_size = u16::from_le_bytes([buf[off + 10], buf[off + 11]]) as u32;
+            let cache_size = u32::from_le_bytes([
+                buf[off + 12],
+                buf[off + 13],
+                buf[off + 14],
+                buf[off + 15],
+            ]) as u64;
+            let kind_code = u32::from_le_bytes([
+                buf[off + 16],
+                buf[off + 17],
+                buf[off + 18],
+                buf[off + 19],
+            ]);
+            let kind = match kind_code {
+                0 => "unified",
+                1 => "instruction",
+                2 => "data",
+                3 => "trace",
+                _ => "other",
+            };
+            if level > 0 && cache_size > 0 {
+                *grouped.entry((level, kind, cache_size, line_size)).or_insert(0) += 1;
+            }
+        }
+        off += size;
+    }
+    grouped
+        .into_iter()
+        .map(|((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
+            level,
+            kind: kind.to_owned(),
+            size_bytes,
+            line_size_bytes,
+            count,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
+    use std::collections::BTreeMap;
+    let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpu0/cache") else {
+        return Vec::new();
+    };
+    let mut out: BTreeMap<(u8, String, u64, u32), u32> = BTreeMap::new();
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(level_s) = std::fs::read_to_string(p.join("level")) else {
+            continue;
+        };
+        let Ok(level) = level_s.trim().parse::<u8>() else {
+            continue;
+        };
+        let kind = std::fs::read_to_string(p.join("type"))
+            .unwrap_or_else(|_| "unified".into())
+            .trim()
+            .to_ascii_lowercase();
+        let size_s = std::fs::read_to_string(p.join("size")).unwrap_or_default();
+        let size_bytes = parse_sysfs_cache_size(size_s.trim()).unwrap_or(0);
+        let line_size_bytes = std::fs::read_to_string(p.join("coherency_line_size"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(64);
+        if level > 0 && size_bytes > 0 {
+            *out.entry((level, kind, size_bytes, line_size_bytes)).or_insert(0) += 1;
+        }
+    }
+    out.into_iter()
+        .map(|((level, kind, size_bytes, line_size_bytes), count)| CpuCacheDomain {
+            level,
+            kind,
+            size_bytes,
+            line_size_bytes,
+            count,
+        })
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn parse_sysfs_cache_size(raw: &str) -> Option<u64> {
+    if let Some(num) = raw.strip_suffix('K').or_else(|| raw.strip_suffix('k')) {
+        num.trim().parse::<u64>().ok().map(|v| v.saturating_mul(1024))
+    } else if let Some(num) = raw.strip_suffix('M').or_else(|| raw.strip_suffix('m')) {
+        num.trim()
+            .parse::<u64>()
+            .ok()
+            .map(|v| v.saturating_mul(1024 * 1024))
+    } else {
+        raw.trim().parse::<u64>().ok()
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn query_cpu_cache_domains() -> Vec<CpuCacheDomain> {
+    Vec::new()
+}
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use core::ffi::c_void;
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    const TREE_ROLE_ENV: &str = "DISC_OS_FFI_TREE_TEST_ROLE";
+
+    #[test]
+    fn process_entry_32w_matches_win32_layout_and_snapshots_current_process() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 568);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwSize), 0);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ProcessID), 8);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32DefaultHeapID), 16);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ModuleID), 24);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, cntThreads), 28);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, th32ParentProcessID), 32);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, pcPriClassBase), 36);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, dwFlags), 40);
+            assert_eq!(core::mem::offset_of!(PROCESSENTRY32W, szExeFile), 44);
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            assert_eq!(core::mem::size_of::<PROCESSENTRY32W>(), 556);
+        }
+
+        let processes =
+            snapshot_process_parents().expect("Process32FirstW must succeed with Win32 layout");
+        let self_pid = std::process::id();
+        assert!(
+            processes.iter().any(|&(pid, _)| pid == self_pid),
+            "current process {self_pid} missing from Toolhelp32 snapshot"
+        );
+    }
+
+    #[test]
+    fn process_tree_test_helper() {
+        let Ok(role) = std::env::var(TREE_ROLE_ENV) else {
+            return;
+        };
+        match role.as_str() {
+            "grandchild" => {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+            "parent" => {
+                let exe = std::env::current_exe().expect("current_exe");
+                let mut grandchild = Command::new(exe)
+                    .args(["--exact", "fs::tests::process_tree_test_helper"])
+                    .env(TREE_ROLE_ENV, "grandchild")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn grandchild helper");
+                println!("GRANDCHILD_PID={}", grandchild.id());
+                let _ = std::io::stdout().flush();
+                std::thread::sleep(Duration::from_secs(60));
+                let _ = grandchild.kill();
+                let _ = grandchild.wait();
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn kill_process_group_terminates_child_and_descendant_processes() {
+        use crate::win_kernel::CloseHandle;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+            fn TerminateProcess(process: *mut c_void, exit_code: u32) -> i32;
+            fn WaitForSingleObject(handle: *mut c_void, millis: u32) -> u32;
+        }
+
+        struct CleanupGuard {
+            parent: Option<Child>,
+            grandchild_handle: *mut c_void,
+        }
+
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                if !self.grandchild_handle.is_null() {
+                    unsafe {
+                        let _ = TerminateProcess(self.grandchild_handle, 1);
+                        let _ = WaitForSingleObject(self.grandchild_handle, 2_000);
+                        CloseHandle(self.grandchild_handle);
+                    }
+                    self.grandchild_handle = core::ptr::null_mut();
+                }
+                if let Some(mut parent) = self.parent.take() {
+                    let _ = parent.kill();
+                    let _ = parent.wait();
+                }
+            }
+        }
+
+        // Guard against PID 0 traversal regressions.
+        kill_process_group(0);
+
+        let exe = std::env::current_exe().expect("current_exe");
+        let parent = Command::new(exe)
+            .args([
+                "--exact",
+                "fs::tests::process_tree_test_helper",
+                "--nocapture",
+            ])
+            .env(TREE_ROLE_ENV, "parent")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn parent helper");
+
+        let mut guard = CleanupGuard {
+            parent: Some(parent),
+            grandchild_handle: core::ptr::null_mut(),
+        };
+        let parent_pid = guard.parent.as_ref().unwrap().id();
+        let stdout = guard.parent.as_mut().unwrap().stdout.take().expect("piped stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut grandchild_pid = None;
+        let mut line = String::new();
+        while reader.read_line(&mut line).expect("read helper stdout") > 0 {
+            if let Some(rest) = line.trim().strip_prefix("GRANDCHILD_PID=") {
+                grandchild_pid = Some(rest.parse::<u32>().expect("valid grandchild pid"));
+                break;
+            }
+            line.clear();
+        }
+        let grandchild_pid = grandchild_pid.expect("parent helper must report GRANDCHILD_PID");
+
+        // Open a kernel handle before termination so PID reuse cannot alias the grandchild.
+        // PROCESS_TERMINATE (0x0001) | SYNCHRONIZE (0x0010_0000) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000)
+        let grandchild_handle = unsafe { OpenProcess(0x0010_1001, 0, grandchild_pid) };
+        assert!(
+            !grandchild_handle.is_null(),
+            "grandchild process {grandchild_pid} must be alive before kill_process_group"
+        );
+        guard.grandchild_handle = grandchild_handle;
+
+        // Verify Toolhelp32 reports exact parent->child->grandchild links (confirming th32ParentProcessID offset).
+        let processes = snapshot_process_parents().expect("Toolhelp32 snapshot");
+        assert!(
+            processes.contains(&(parent_pid, std::process::id())),
+            "parent {parent_pid} missing expected parent {} in snapshot",
+            std::process::id()
+        );
+        assert!(
+            processes.contains(&(grandchild_pid, parent_pid)),
+            "grandchild {grandchild_pid} missing expected parent {parent_pid} in snapshot"
+        );
+
+        // Both processes are alive prior to teardown.
+        assert!(
+            guard
+                .parent
+                .as_mut()
+                .unwrap()
+                .try_wait()
+                .expect("try_wait parent")
+                .is_none(),
+            "parent process exited unexpectedly before kill_process_group"
+        );
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 258;
+        assert_eq!(
+            unsafe { WaitForSingleObject(guard.grandchild_handle, 0) },
+            WAIT_TIMEOUT,
+            "grandchild process exited unexpectedly before kill_process_group"
+        );
+
+        kill_process_group(parent_pid);
+
+        // Descendant must be terminated by kill_process_group, not left alive.
+        assert_eq!(
+            unsafe { WaitForSingleObject(guard.grandchild_handle, 5_000) },
+            WAIT_OBJECT_0,
+            "grandchild process {grandchild_pid} remained alive after kill_process_group({parent_pid})"
+        );
+        let parent_status = guard
+            .parent
+            .as_mut()
+            .unwrap()
+            .wait()
+            .expect("wait parent");
+        assert!(
+            !parent_status.success(),
+            "parent process should have been terminated, got {parent_status}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod atomic_move_tests {
+    use super::atomic_move_no_replace;
+
+    #[test]
+    fn atomic_move_no_replace_moves_atomically_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-os-ffi-atomic-move-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let staging_a = dir.join(".clip.staging-a.tmp");
+        let dest = dir.join("clip.dclip");
+        std::fs::write(&staging_a, b"DLC1-complete-payload").expect("write staging A");
+
+        atomic_move_no_replace(&staging_a, &dest).expect("atomic move into free destination");
+        assert!(!staging_a.exists(), "staging file must be moved away");
+        assert_eq!(
+            std::fs::read(&dest).expect("read destination"),
+            b"DLC1-complete-payload"
+        );
+
+        let staging_b = dir.join(".clip.staging-b.tmp");
+        std::fs::write(&staging_b, b"DLC1-replacement-attempt").expect("write staging B");
+        let err = atomic_move_no_replace(&staging_b, &dest)
+            .expect_err("atomic move must refuse overwriting existing destination");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&dest).expect("existing destination must remain intact"),
+            b"DLC1-complete-payload"
+        );
+        assert!(
+            staging_b.exists(),
+            "failed atomic move leaves staging file for caller cleanup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

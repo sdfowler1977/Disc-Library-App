@@ -617,7 +617,7 @@ const ACTION_NODE_TYPE: &str = "component.v3.control.button";
 
 /// The mode selector: identity, actions and data contract.
 const MODE_SELECTOR_ID: &str = "widget.disc-library.mode-selector";
-const MODE_SELECTOR_ACTIONS: [&str; 2] = ["capmode:basic", "capmode:professional"];
+const MODE_SELECTOR_ACTIONS: [&str; 2] = ["capmode:standard", "capmode:professional"];
 const MODE_SELECTOR_DATA_CONTRACT: &str = "product.mode";
 
 /// The mini control panel: identity, actions and data contract.
@@ -1430,7 +1430,7 @@ mod tests {
         let mut document = parse_declaration(MODE_SELECTOR_SOURCE);
         set_property(
             &mut document,
-            "widget.disc-library.mode-selector.actions.basic",
+            "widget.disc-library.mode-selector.actions.standard",
             "label",
             Value::Text("Advanced Mode".to_owned()),
         );
@@ -1493,7 +1493,7 @@ mod tests {
 
         // An undeclared command is refused.
         let mut document = parse_declaration(MODE_SELECTOR_SOURCE);
-        find_node_mut(&mut document, "widget.disc-library.mode-selector.actions.basic")
+        find_node_mut(&mut document, "widget.disc-library.mode-selector.actions.standard")
             .expect("the basic action node")
             .as_object_mut()
             .expect("the basic action node")
@@ -1548,7 +1548,7 @@ mod tests {
         let mut document = parse_declaration(MODE_SELECTOR_SOURCE);
         let node = find_node_mut(
             &mut document,
-            "widget.disc-library.mode-selector.actions.basic",
+            "widget.disc-library.mode-selector.actions.standard",
         )
         .expect("the basic action node");
         node.as_object_mut()
@@ -1622,8 +1622,12 @@ mod tests {
                 mode.label()
             );
         }
-        assert_eq!(CaptureMode::Basic.saved_value(), "basic");
+        assert_eq!(CaptureMode::Standard.saved_value(), "standard");
         assert_eq!(CaptureMode::Professional.saved_value(), "professional");
+        assert_eq!(
+            CaptureMode::from_saved_value("basic"),
+            Some(CaptureMode::Standard)
+        );
     }
 
     #[test]
@@ -1635,7 +1639,7 @@ mod tests {
 
     #[test]
     fn the_labels_carry_the_migrated_vocabulary() {
-        assert_eq!(CaptureMode::Basic.label(), "Basic Mode");
+        assert_eq!(CaptureMode::Standard.label(), "Standard Mode");
         assert_eq!(CaptureMode::Professional.label(), "Professional Mode");
         for mode in CaptureMode::all() {
             assert_ne!(mode.label(), "Advanced");
@@ -1656,9 +1660,8 @@ mod tests {
 
     #[test]
     fn the_mode_selector_carries_the_migrated_command_vocabulary() {
-        // The selector's commands are the migrated vocabulary: the basic
-        // command stays, the professional command replaces the retired one.
-        assert_eq!(MODE_SELECTOR_ACTIONS, ["capmode:basic", "capmode:professional"]);
+        // The selector's commands carry the Standard / Professional vocabulary.
+        assert_eq!(MODE_SELECTOR_ACTIONS, ["capmode:standard", "capmode:professional"]);
         assert!(!MODE_SELECTOR_SOURCE.contains("capmode:advanced"));
         // The retired token appears nowhere in either declaration.
         assert!(!MODE_SELECTOR_SOURCE.to_lowercase().contains("advanced"));

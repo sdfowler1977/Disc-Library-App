@@ -14,9 +14,26 @@
 
 use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{H264EncoderConfig, RateControlMode, RealH264Encoder};
+use disc_library::media_pipeline::profile::Colour;
+use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
 use disc_library::media_pipeline::mp4::Mp4Writer;
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
 use serde_json::{json, Value};
+
+fn host_cpu_cores() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+fn expected_standard_workers(cores: usize) -> usize {
+    if cores <= 1 {
+        1
+    } else {
+        (cores / 2).max(2).min(cores)
+    }
+}
 use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
@@ -342,11 +359,21 @@ fn the_plan_measures_bars_on_every_side_and_plans_the_obs_floor() {
     // The OBS minimum standard for 720p30: the ladder's 4500 kbps floor.
     assert_eq!(plan["bitrate_kbps"], json!(4500));
     assert_eq!(plan["keyframe_interval_seconds"], json!(2));
-    // Requirement 4: the Standard profile envelope, R16 workers.
+    // Requirement 4: the Standard profile envelope derives bounded multicore
+    // workers from host CPU topology (R4/R16), never hardcoded single-core on
+    // a multicore host.
+    let cores = host_cpu_cores();
+    let std_workers = expected_standard_workers(cores);
     assert_eq!(plan["resource_profile"], json!("standard"));
-    assert_eq!(plan["workers"], json!(1));
-    assert_eq!(plan["queue_depth"], json!(4));
+    assert_eq!(plan["cpu_cores"], json!(cores));
+    assert_eq!(plan["workers"], json!(std_workers));
+    assert_eq!(plan["queue_depth"], json!((std_workers * 2).max(4)));
+    assert_eq!(plan["queue_uncapped"], json!(false));
+    assert_eq!(plan["memory_uncapped"], json!(false));
     assert_eq!(plan["lookahead"], json!(0));
+    assert_eq!(plan["auto_upscale"], json!(true));
+    assert_eq!(plan["upscaled"], json!(true));
+    assert_eq!(plan["bitrate_overridden"], json!(false));
 
     // The automation block is shared and fully on in Standard Auto.
     let automation = &receipt["automation"];
@@ -421,19 +448,21 @@ fn the_capture_writes_a_cropped_upscaled_mp4_and_leaves_zero_residual_bars() {
     assert_eq!(recheck["bars"]["content"]["height"], json!(720));
 }
 
-/// Requirement 4: the resource profiles shape the plan envelope - the R16
-/// worker counts, the in-flight frame budget, and the encoder lookahead -
-/// while the picture and the bitrate floor stay put.
+/// Requirement 4: the resource profiles shape the plan envelope from host
+/// CPU topology - bounded multicore Standard, full-core Performance, and
+/// uncapped YOLO - while the picture and bitrate floor stay put.
 #[test]
 fn the_resource_profiles_shape_the_plan_envelope() {
     let scratch = Scratch::new("profiles");
     let source = letterboxed_source(&scratch.dir, "source.mp4");
     let source_text = source.to_string_lossy().to_string();
+    let cores = host_cpu_cores();
+    let std_workers = expected_standard_workers(cores);
 
-    for (profile, workers, queue_depth, lookahead) in [
-        ("standard", 1usize, 4usize, 0usize),
-        ("performance", 2, 8, 8),
-        ("yolo", 4, 16, 24),
+    for (profile, workers, queue_depth, queue_uncapped, memory_uncapped, lookahead) in [
+        ("standard", std_workers, (std_workers * 2).max(4), false, false, 0usize),
+        ("performance", cores, (cores * 4).max(8), false, false, 8),
+        ("yolo", cores, 0, true, true, 24),
     ] {
         let request = json!({
             "action": "plan",
@@ -443,8 +472,11 @@ fn the_resource_profiles_shape_the_plan_envelope() {
         let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
         let plan = &receipt["output"];
         assert_eq!(plan["resource_profile"], json!(profile));
+        assert_eq!(plan["cpu_cores"], json!(cores));
         assert_eq!(plan["workers"], json!(workers));
         assert_eq!(plan["queue_depth"], json!(queue_depth));
+        assert_eq!(plan["queue_uncapped"], json!(queue_uncapped));
+        assert_eq!(plan["memory_uncapped"], json!(memory_uncapped));
         assert_eq!(plan["lookahead"], json!(lookahead));
         // The picture and the floor do not move with the profile.
         assert_eq!(plan["height"], json!(720));
@@ -541,6 +573,9 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
         ("cap.universal_auto.black_luma", json!(25)),
         ("cap.universal_auto.min_area_fraction", json!(0.1)),
         ("cap.universal_auto.resource_profile", json!("standard")),
+        ("cap.universal_auto.workers", json!(0)),
+        ("cap.universal_auto.queue_depth", json!(0)),
+        ("cap.universal_auto.lookahead", json!(-1)),
     ] {
         let row = rows
             .iter()
@@ -576,12 +611,15 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
     let source = letterboxed_source(&scratch.dir, "source.mp4");
     let request = json!({"action": "plan", "source": source.to_string_lossy()});
     let receipt = cli(&scratch.dir, &["--universal-auto-capture", &request.to_string()]);
+    let cores = host_cpu_cores();
+    let std_workers = expected_standard_workers(cores);
     assert_eq!(
         receipt["output"]["resource_profile"],
         json!("yolo"),
         "the silent plan runs under the saved profile"
     );
-    assert_eq!(receipt["output"]["workers"], json!(4));
+    assert_eq!(receipt["output"]["workers"], json!(cores));
+    assert_eq!(receipt["output"]["queue_uncapped"], json!(true));
 
     let request = json!({
         "action": "plan",
@@ -594,7 +632,7 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
         json!("standard"),
         "the request field wins over the saved setting"
     );
-    assert_eq!(receipt["output"]["workers"], json!(1));
+    assert_eq!(receipt["output"]["workers"], json!(std_workers));
 }
 
 /// Requirement 6: the CLI publishes the operation flag, and the operation's
@@ -722,7 +760,11 @@ fn the_widget_declaration_carries_the_typed_control() {
         "region",
         "fps",
         "output_height",
+        "bitrate_kbps",
         "resource_profile",
+        "workers",
+        "queue_depth",
+        "lookahead",
         "black_luma",
         "min_area_fraction",
         "motion_threshold",
@@ -737,7 +779,6 @@ fn the_widget_declaration_carries_the_typed_control() {
         "crop_bottom",
         "crop_left",
         "crop_right",
-        "bitrate_kbps",
     ] {
         assert!(
             field_names.contains(&field),
@@ -816,4 +857,681 @@ fn the_live_desktop_locks_a_target_and_measures_it() {
     assert_eq!(plan["container"], json!("mp4"));
     assert!(plan["height"].as_u64().unwrap() >= 720);
     assert_eq!(receipt["automation"]["shared"], json!(true));
+}
+
+/// Regression 1: `auto_upscale` and `bitrate_kbps` are live wired controls
+/// across both `plan` and `capture`. Turning `auto_upscale` off keeps the
+/// native cropped dimensions (no upscaling to 720p), and `bitrate_kbps`
+/// drives real CBR encoder output size and bitrate.
+#[test]
+fn auto_upscale_false_and_bitrate_kbps_override_control_real_encode() {
+    let scratch = Scratch::new("upscale-bitrate");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+
+    // Plan honors auto_upscale=false and explicit bitrate_kbps.
+    let plan_req = json!({
+        "action": "plan",
+        "source": source.to_string_lossy(),
+        "auto_upscale": false,
+        "bitrate_kbps": 750,
+    });
+    let plan_receipt = cli(&scratch.dir, &["--universal-auto-capture", &plan_req.to_string()]);
+    let out_plan = &plan_receipt["output"];
+    assert_eq!(out_plan["width"], json!(272));
+    assert_eq!(out_plan["height"], json!(192));
+    assert_eq!(out_plan["auto_upscale"], json!(false));
+    assert_eq!(out_plan["upscaled"], json!(false));
+    assert_eq!(out_plan["scale"], json!(1.0));
+    assert_eq!(out_plan["bitrate_kbps"], json!(750));
+    assert_eq!(out_plan["bitrate_overridden"], json!(true));
+
+    // Capture with auto_upscale=false and two distinct bitrate_kbps overrides.
+    let low_out = scratch.dir.join("low.mp4");
+    let low_req = json!({
+        "action": "capture",
+        "source": source.to_string_lossy(),
+        "output": low_out.to_string_lossy(),
+        "auto_upscale": false,
+        "auto_start": false,
+        "bitrate_kbps": 300,
+        "max_frames": 12,
+    });
+    let low_receipt = cli(&scratch.dir, &["--universal-auto-capture", &low_req.to_string()]);
+    assert_eq!(low_receipt["output_plan"]["width"], json!(272));
+    assert_eq!(low_receipt["output_plan"]["height"], json!(192));
+    assert_eq!(low_receipt["output_plan"]["bitrate_kbps"], json!(300));
+    assert_eq!(low_receipt["output_plan"]["bitrate_overridden"], json!(true));
+
+    let high_out = scratch.dir.join("high.mp4");
+    let high_req = json!({
+        "action": "capture",
+        "source": source.to_string_lossy(),
+        "output": high_out.to_string_lossy(),
+        "auto_upscale": false,
+        "auto_start": false,
+        "bitrate_kbps": 6000,
+        "max_frames": 12,
+    });
+    let high_receipt = cli(&scratch.dir, &["--universal-auto-capture", &high_req.to_string()]);
+    assert_eq!(high_receipt["output_plan"]["width"], json!(272));
+    assert_eq!(high_receipt["output_plan"]["height"], json!(192));
+    assert_eq!(high_receipt["output_plan"]["bitrate_kbps"], json!(6000));
+    assert_eq!(high_receipt["output_plan"]["bitrate_overridden"], json!(true));
+
+    let low_bytes = low_receipt["bytes"].as_u64().unwrap();
+    let high_bytes = high_receipt["bytes"].as_u64().unwrap();
+    assert!(
+        high_bytes > low_bytes,
+        "6000 kbps CBR output ({high_bytes} bytes) must exceed 300 kbps CBR output ({low_bytes} bytes)"
+    );
+
+    // Reopen both outputs to prove the real encoded rasters stayed at 272x192
+    // (never upscaled to 1020x720) with zero residual bars.
+    for path in [&low_out, &high_out] {
+        let recheck = run_plan(&scratch.dir, path);
+        assert_eq!(recheck["bars"]["content"]["width"], json!(272));
+        assert_eq!(recheck["bars"]["content"]["height"], json!(192));
+        assert_eq!(recheck["bars"]["median"]["top"], json!(0));
+        assert_eq!(recheck["bars"]["median"]["bottom"], json!(0));
+        assert_eq!(recheck["bars"]["median"]["left"], json!(0));
+        assert_eq!(recheck["bars"]["median"]["right"], json!(0));
+    }
+}
+
+/// Author a 24-frame letterboxed MP4 with a clean mid-clip scene cut and
+/// spatial complexity jump so lookahead analysis can measure real scene cuts
+/// and complexity variation across the buffer.
+fn scene_cut_source(dir: &Path, name: &str) -> PathBuf {
+    const W: usize = 256;
+    const H: usize = 192;
+    const BARS: usize = 16;
+    const FRAMES: usize = 24;
+    const FPS: u32 = 30;
+
+    let cw = W - 2 * BARS;
+    let ch = H - 2 * BARS;
+    let mut planes = Vec::new();
+    for frame in 0..FRAMES {
+        let mut y = vec![0u8; W * H];
+        let mut u = vec![128u8; W * H / 4];
+        let mut v = vec![128u8; W * H / 4];
+        for row in BARS..BARS + ch {
+            for col in BARS..BARS + cw {
+                if frame < 12 {
+                    // Calm dark-mid gradient scene.
+                    y[row * W + col] = (55 + ((col - BARS) * 40 / cw)) as u8;
+                } else {
+                    // Sharp scene cut to high-contrast bright checkerboard.
+                    let checker = (((row / 4) + (col / 4) + frame) % 2) == 0;
+                    y[row * W + col] = if checker { 235 } else { 150 };
+                }
+            }
+        }
+        for cy in BARS / 2..BARS / 2 + ch / 2 {
+            for cx in BARS / 2..BARS / 2 + cw / 2 {
+                u[cy * (W / 2) + cx] = if frame < 12 { 110 } else { 160 };
+                v[cy * (W / 2) + cx] = if frame < 12 { 145 } else { 95 };
+            }
+        }
+        planes.push((y, u, v));
+    }
+
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let frame_us = 1_000_000 / u64::from(FPS);
+    let cfg = H264EncoderConfig {
+        rate_control: RateControlMode::Cqp { qp: 18 },
+        keyframe_interval: 12,
+        use_cabac: false,
+        ..H264EncoderConfig::new(W, H, FPS, 4_000)
+    };
+    let mut encoder = RealH264Encoder::with_config(cfg);
+    let mut coded = Vec::new();
+    for (index, (y, u, v)) in planes.iter().enumerate() {
+        coded.extend(encoder.encode_picture(&topo, y, u, v, index as u64 * frame_us, index == 0));
+    }
+    coded.extend(encoder.flush_pictures(&topo));
+
+    let path = dir.join(name);
+    let mut writer = Mp4Writer::create(&path, W as u32, H as u32, FPS, &MediaTags::default(), &[])
+        .expect("create Mp4Writer");
+    writer.set_video_config(encoder.avcc_record());
+    for (decode_index, (coded_frame, _)) in coded.iter().enumerate() {
+        let display = ((coded_frame.pts_us + frame_us / 2) / frame_us) as i32;
+        writer
+            .write_video_sample_at(
+                &coded_frame.avcc_sample,
+                coded_frame.keyframe,
+                display - decode_index as i32,
+            )
+            .expect("write video sample");
+    }
+    writer.finish().expect("finish scene cut MP4");
+    path
+}
+
+/// Regression 2: resource profiles (Standard / Performance / YOLO) and
+/// runtime `workers` / `queue_depth` / `lookahead` overrides genuinely control
+/// parallel scheduling, in-flight batching, memory policy, and lookahead
+/// analysis, verified via real execution receipts on real encoded media.
+#[test]
+fn resource_profiles_and_runtime_overrides_drive_real_execution() {
+    let scratch = Scratch::new("profile-exec");
+    let source = scene_cut_source(&scratch.dir, "scene-cut.mp4");
+    let cores = host_cpu_cores();
+    let std_workers = expected_standard_workers(cores);
+
+    // 1. Standard with explicit queue_depth=4: bounded batches, multicore prep, 0 lookahead.
+    let std_out = scratch.dir.join("standard.mp4");
+    let std_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": std_out.to_string_lossy(),
+                "resource_profile": "standard",
+                "auto_upscale": false,
+                "auto_start": false,
+                "queue_depth": 4,
+                "max_frames": 24,
+            })
+            .to_string(),
+        ],
+    );
+    let std_exec = &std_receipt["execution"];
+    assert_eq!(std_exec["resource_profile"], json!("standard"));
+    assert_eq!(std_exec["planned_workers"], json!(std_workers));
+    assert_eq!(std_exec["queue_depth_configured"], json!(4));
+    assert_eq!(std_exec["queue_uncapped"], json!(false));
+    assert_eq!(std_exec["memory_uncapped"], json!(false));
+    assert_eq!(std_exec["batches_executed"], json!(6));
+    assert_eq!(std_exec["max_in_flight_frames"], json!(4));
+    assert_eq!(std_exec["lookahead_configured"], json!(0));
+    assert_eq!(std_exec["lookahead_max_buffered"], json!(0));
+    assert_eq!(std_exec["lookahead_frames_analyzed"], json!(0));
+    if cores > 1 {
+        assert!(
+            std_exec["prepare_threads_peak"].as_u64().unwrap() >= 2,
+            "Standard must run multicore on multicore host: {std_exec}"
+        );
+        assert_eq!(std_exec["prepare_engine"], json!("cpu-multicore"));
+    }
+
+    // 2. Performance: all cores, real 8-frame lookahead analyzing scene cut.
+    let perf_out = scratch.dir.join("performance.mp4");
+    let perf_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": perf_out.to_string_lossy(),
+                "resource_profile": "performance",
+                "auto_upscale": false,
+                "auto_start": false,
+                "max_frames": 24,
+            })
+            .to_string(),
+        ],
+    );
+    let perf_exec = &perf_receipt["execution"];
+    assert_eq!(perf_exec["resource_profile"], json!("performance"));
+    assert_eq!(perf_exec["planned_workers"], json!(cores));
+    assert_eq!(perf_exec["lookahead_configured"], json!(8));
+    assert_eq!(perf_exec["lookahead_max_buffered"], json!(8));
+    assert_eq!(perf_exec["lookahead_frames_analyzed"], json!(24));
+    assert!(
+        perf_exec["lookahead_scene_cuts"].as_u64().unwrap() >= 1,
+        "Performance lookahead must detect the real mid-clip scene cut: {perf_exec}"
+    );
+
+    // 3. YOLO: lifts software queue & memory caps (single uncapped batch) and
+    // runs deep 24-frame lookahead (23 frames ahead of frame 0 on 24-frame clip).
+    let yolo_out = scratch.dir.join("yolo.mp4");
+    let yolo_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": yolo_out.to_string_lossy(),
+                "resource_profile": "yolo",
+                "auto_upscale": false,
+                "auto_start": false,
+                "max_frames": 24,
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_exec = &yolo_receipt["execution"];
+    assert_eq!(yolo_exec["resource_profile"], json!("yolo"));
+    assert_eq!(yolo_exec["planned_workers"], json!(cores));
+    assert_eq!(yolo_exec["queue_uncapped"], json!(true));
+    assert_eq!(yolo_exec["memory_uncapped"], json!(true));
+    assert_eq!(yolo_exec["batches_executed"], json!(1));
+    assert_eq!(yolo_exec["max_in_flight_frames"], json!(24));
+    assert_eq!(yolo_exec["lookahead_configured"], json!(24));
+    assert_eq!(yolo_exec["lookahead_max_buffered"], json!(23));
+    assert_eq!(yolo_exec["lookahead_frames_analyzed"], json!(24));
+    assert!(yolo_exec["lookahead_scene_cuts"].as_u64().unwrap() >= 1);
+
+    // 4. Runtime overrides on Standard (explicit workers=2, lookahead=6).
+    let ovr_out = scratch.dir.join("override.mp4");
+    let ovr_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": ovr_out.to_string_lossy(),
+                "resource_profile": "standard",
+                "auto_upscale": false,
+                "auto_start": false,
+                "workers": 2,
+                "queue_depth": 6,
+                "lookahead": 6,
+                "max_frames": 24,
+            })
+            .to_string(),
+        ],
+    );
+    let ovr_exec = &ovr_receipt["execution"];
+    assert_eq!(ovr_exec["requested_workers"], json!(2));
+    assert_eq!(ovr_exec["planned_workers"], json!(2.min(cores)));
+    assert_eq!(ovr_exec["batches_executed"], json!(4));
+    assert_eq!(ovr_exec["lookahead_configured"], json!(6));
+    assert_eq!(ovr_exec["lookahead_max_buffered"], json!(6));
+}
+
+/// Regression 3: stepped black borders that require more than four crop passes
+/// converge cleanly to verified zero residual on a real encoded MP4 (no 4-pass
+/// false success).
+#[test]
+fn multi_pass_stepped_bars_converge_past_four_passes_on_real_mp4() {
+    let scratch = Scratch::new("multipass-crop");
+    const SIZE: usize = 384;
+    const FRAMES: usize = 6;
+    const FPS: u32 = 30;
+
+    let mut y = vec![0u8; SIZE * SIZE];
+    let mut u = vec![128u8; SIZE * SIZE / 4];
+    let mut v = vec![128u8; SIZE * SIZE / 4];
+    // Bright inner picture at [60..SIZE) x [60..SIZE)
+    for row in 60..SIZE {
+        for col in 60..SIZE {
+            y[row * SIZE + col] = 190;
+        }
+    }
+    for cy in 30..SIZE / 2 {
+        for cx in 30..SIZE / 2 {
+            u[cy * (SIZE / 2) + cx] = 104;
+            v[cy * (SIZE / 2) + cx] = 152;
+        }
+    }
+    // 6 alternating horizontal/vertical stepped blockers (10px steps -> >4 passes).
+    // Each blocker is 10px along the blocked axis (>2% of 384) and 2px wide on
+    // the cutting axis (<2% of 384) so it survives H.264 lossless coding cleanly.
+    for step in 0..6usize {
+        let start = step * 10;
+        for row in start..start + 10 {
+            y[row * SIZE + start] = 240;
+            y[row * SIZE + start + 1] = 240;
+        }
+        let block_row = start + 10;
+        if block_row < 60 {
+            for col in start..start + 10 {
+                y[block_row * SIZE + col] = 240;
+                y[(block_row + 1) * SIZE + col] = 240;
+            }
+        }
+    }
+
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let frame_us = 1_000_000 / u64::from(FPS);
+    let mut cfg = H264EncoderConfig::new(SIZE, SIZE, FPS, 10_000);
+    cfg.rate_control = RateControlMode::Lossless;
+    cfg.keyframe_interval = 6;
+    let mut encoder = RealH264Encoder::with_config(cfg);
+
+    let source = scratch.dir.join("stepped.mp4");
+    let mut writer = Mp4Writer::create(&source, SIZE as u32, SIZE as u32, FPS, &MediaTags::default(), &[])
+        .expect("create stepped Mp4Writer");
+    writer.set_video_config(encoder.avcc_record());
+    for i in 0..FRAMES {
+        let (coded, _) = encoder.encode_yuv420p(&topo, &y, &u, &v, i as u64 * frame_us, i == 0);
+        writer
+            .write_video_sample(&coded.avcc_sample, coded.keyframe)
+            .expect("write stepped sample");
+    }
+    writer.finish().expect("finish stepped MP4");
+
+    let output = scratch.dir.join("stepped-cropped.mp4");
+    let receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "auto_start": false,
+                "auto_upscale": false,
+                "max_frames": 6,
+            })
+            .to_string(),
+        ],
+    );
+    let first_crop = &receipt["bars"]["first_crop"];
+    let passes = first_crop["passes"].as_u64().unwrap();
+    assert!(
+        passes > 4,
+        "stepped MP4 must require more than 4 crop passes, got {passes}: {first_crop}"
+    );
+    assert_eq!(first_crop["insets"]["top"], json!(60));
+    assert_eq!(first_crop["insets"]["left"], json!(60));
+    assert_eq!(receipt["output_plan"]["width"], json!(324));
+    assert_eq!(receipt["output_plan"]["height"], json!(324));
+
+    // Reopen written output and verify zero residual bars on all four sides.
+    let recheck = run_plan(&scratch.dir, &output);
+    assert_eq!(recheck["bars"]["median"]["top"], json!(0));
+    assert_eq!(recheck["bars"]["median"]["bottom"], json!(0));
+    assert_eq!(recheck["bars"]["median"]["left"], json!(0));
+    assert_eq!(recheck["bars"]["median"]["right"], json!(0));
+    assert_eq!(recheck["bars"]["content"]["width"], json!(324));
+    assert_eq!(recheck["bars"]["content"]["height"], json!(324));
+}
+
+/// Author a real letterboxed Matroska (.mkv) source with H.264 video using
+/// Disc Library's own H.264 encoder and MkvWriter.
+fn letterboxed_mkv(dir: &Path, name: &str) -> PathBuf {
+    const W: usize = 320;
+    const H: usize = 240;
+    const BARS: usize = 24;
+    const FRAMES: usize = 8;
+    const FPS: u32 = 25;
+
+    let cw = W - 2 * BARS;
+    let ch = H - 2 * BARS;
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(W, H, FPS, 4_000);
+    cfg.rate_control = RateControlMode::Cqp { qp: 18 };
+    cfg.use_cabac = false;
+    cfg.keyframe_interval = 4;
+    let mut enc = RealH264Encoder::with_config(cfg);
+
+    let mut samples = Vec::new();
+    for frame in 0..FRAMES {
+        let mut y = vec![0u8; W * H];
+        let mut u = vec![128u8; W * H / 4];
+        let mut v = vec![128u8; W * H / 4];
+        for row in BARS..BARS + ch {
+            for col in BARS..BARS + cw {
+                y[row * W + col] = (110 + ((col - BARS + frame * 7) * 120 / cw) % 120) as u8;
+            }
+        }
+        for cy in BARS / 2..BARS / 2 + ch / 2 {
+            for cx in BARS / 2..BARS / 2 + cw / 2 {
+                u[cy * (W / 2) + cx] = 104;
+                v[cy * (W / 2) + cx] = 156;
+            }
+        }
+        let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, frame as u64 * 40_000, frame == 0);
+        samples.push((coded.avcc_sample, coded.keyframe));
+    }
+
+    let path = dir.join(name);
+    let tracks = [MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_MPEG4/ISO/AVC".into(),
+        codec_private: enc.avcc_record(),
+        language: *b"und",
+        name: String::new(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: W as u32,
+            height: H as u32,
+            default_duration_ns: 40_000_000,
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    }];
+    let mut writer = MkvWriter::create(&path, "", &tracks).expect("create MkvWriter");
+    for (i, (sample, keyframe)) in samples.iter().enumerate() {
+        writer
+            .write_block(1, i as u64 * 40, *keyframe, sample)
+            .expect("write MKV block");
+    }
+    writer.finish(Some(FRAMES as u64 * 40)).expect("finish MKV");
+    path
+}
+
+/// Author a real letterboxed RIFF AVI (.avi) source with uncompressed I420
+/// video frames.
+fn letterboxed_avi(dir: &Path, name: &str) -> PathBuf {
+    const W: usize = 320;
+    const H: usize = 240;
+    const BARS: usize = 24;
+    const FRAMES: usize = 8;
+    const FPS: u32 = 25;
+
+    let cw = W - 2 * BARS;
+    let ch = H - 2 * BARS;
+    let ylen = W * H;
+    let clen = (W / 2) * (H / 2);
+
+    let mut movi_body = Vec::new();
+    movi_body.extend_from_slice(b"movi");
+    for i in 0..FRAMES {
+        let mut frame = vec![0u8; ylen + 2 * clen];
+        for row in BARS..BARS + ch {
+            for col in BARS..BARS + cw {
+                frame[row * W + col] = (120 + ((col - BARS + i * 9) * 100 / cw) % 100) as u8;
+            }
+        }
+        for c in &mut frame[ylen..ylen + clen] {
+            *c = 128;
+        }
+        for c in &mut frame[ylen + clen..] {
+            *c = 128;
+        }
+        movi_body.extend_from_slice(b"00dc");
+        movi_body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        movi_body.extend_from_slice(&frame);
+        if frame.len() % 2 == 1 {
+            movi_body.push(0);
+        }
+    }
+
+    let mut avih = vec![0u8; 56];
+    avih[0..4].copy_from_slice(&(1_000_000u32 / FPS).to_le_bytes());
+    avih[16..20].copy_from_slice(&(FRAMES as u32).to_le_bytes());
+    avih[24..28].copy_from_slice(&1u32.to_le_bytes());
+    avih[32..36].copy_from_slice(&(W as u32).to_le_bytes());
+    avih[36..40].copy_from_slice(&(H as u32).to_le_bytes());
+
+    let mut v_strh = vec![0u8; 56];
+    v_strh[0..4].copy_from_slice(b"vids");
+    v_strh[4..8].copy_from_slice(b"I420");
+    v_strh[20..24].copy_from_slice(&1u32.to_le_bytes());
+    v_strh[24..28].copy_from_slice(&FPS.to_le_bytes());
+    v_strh[32..36].copy_from_slice(&(FRAMES as u32).to_le_bytes());
+
+    let mut v_strf = vec![0u8; 40];
+    v_strf[0..4].copy_from_slice(&40u32.to_le_bytes());
+    v_strf[4..8].copy_from_slice(&(W as u32).to_le_bytes());
+    v_strf[8..12].copy_from_slice(&(H as u32).to_le_bytes());
+    v_strf[12..14].copy_from_slice(&1u16.to_le_bytes());
+    v_strf[14..16].copy_from_slice(&12u16.to_le_bytes());
+    v_strf[16..20].copy_from_slice(b"I420");
+
+    let mut v_strl = Vec::new();
+    v_strl.extend_from_slice(b"strl");
+    v_strl.extend_from_slice(b"strh");
+    v_strl.extend_from_slice(&(v_strh.len() as u32).to_le_bytes());
+    v_strl.extend_from_slice(&v_strh);
+    v_strl.extend_from_slice(b"strf");
+    v_strl.extend_from_slice(&(v_strf.len() as u32).to_le_bytes());
+    v_strl.extend_from_slice(&v_strf);
+
+    let mut hdrl = Vec::new();
+    hdrl.extend_from_slice(b"hdrl");
+    hdrl.extend_from_slice(b"avih");
+    hdrl.extend_from_slice(&(avih.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&avih);
+    hdrl.extend_from_slice(b"LIST");
+    hdrl.extend_from_slice(&(v_strl.len() as u32).to_le_bytes());
+    hdrl.extend_from_slice(&v_strl);
+
+    let mut riff = Vec::new();
+    riff.extend_from_slice(b"AVI ");
+    riff.extend_from_slice(b"LIST");
+    riff.extend_from_slice(&(hdrl.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&hdrl);
+    riff.extend_from_slice(b"LIST");
+    riff.extend_from_slice(&(movi_body.len() as u32).to_le_bytes());
+    riff.extend_from_slice(&movi_body);
+
+    let mut file = Vec::new();
+    file.extend_from_slice(b"RIFF");
+    file.extend_from_slice(&(riff.len() as u32).to_le_bytes());
+    file.extend_from_slice(&riff);
+
+    let path = dir.join(name);
+    fs::write(&path, &file).expect("write AVI");
+    path
+}
+
+/// Author a real letterboxed raw H.264 Annex-B elementary stream (.h264).
+fn letterboxed_h264_annexb(dir: &Path, name: &str) -> PathBuf {
+    const W: usize = 320;
+    const H: usize = 240;
+    const BARS: usize = 24;
+    const FRAMES: usize = 8;
+    const FPS: u32 = 30;
+
+    let cw = W - 2 * BARS;
+    let ch = H - 2 * BARS;
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut cfg = H264EncoderConfig::new(W, H, FPS, 4_000);
+    cfg.rate_control = RateControlMode::Cqp { qp: 18 };
+    cfg.use_cabac = false;
+    cfg.keyframe_interval = 4;
+    let mut enc = RealH264Encoder::with_config(cfg);
+
+    let mut stream = Vec::new();
+    // Extract SPS and PPS from avcC record into Annex-B start-code format.
+    let avcc = enc.avcc_record();
+    let num_sps = usize::from(avcc[5] & 0x1F);
+    let mut pos = 6usize;
+    for _ in 0..num_sps {
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        stream.extend_from_slice(&avcc[pos..pos + len]);
+        pos += len;
+    }
+    let num_pps = usize::from(avcc[pos]);
+    pos += 1;
+    for _ in 0..num_pps {
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        stream.extend_from_slice(&avcc[pos..pos + len]);
+        pos += len;
+    }
+
+    for frame in 0..FRAMES {
+        let mut y = vec![0u8; W * H];
+        let u = vec![128u8; W * H / 4];
+        let v = vec![128u8; W * H / 4];
+        for row in BARS..BARS + ch {
+            for col in BARS..BARS + cw {
+                y[row * W + col] = (130 + ((col - BARS + frame * 5) * 90 / cw) % 90) as u8;
+            }
+        }
+        let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, frame as u64 * 33_333, frame == 0);
+        // Convert 4-byte AVCC length-prefixed NALs to Annex-B start codes.
+        let mut p = 0usize;
+        while p + 4 <= coded.avcc_sample.len() {
+            let nlen = u32::from_be_bytes([
+                coded.avcc_sample[p],
+                coded.avcc_sample[p + 1],
+                coded.avcc_sample[p + 2],
+                coded.avcc_sample[p + 3],
+            ]) as usize;
+            p += 4;
+            if p + nlen > coded.avcc_sample.len() {
+                break;
+            }
+            stream.extend_from_slice(&[0, 0, 0, 1]);
+            stream.extend_from_slice(&coded.avcc_sample[p..p + nlen]);
+            p += nlen;
+        }
+    }
+
+    let path = dir.join(name);
+    fs::write(&path, &stream).expect("write raw H.264 Annex-B");
+    path
+}
+
+/// Regression 4: file capture supports broadened native formats beyond H.264
+/// MP4/MPEG-2 — verified end to end on real letterboxed Matroska (.mkv),
+/// RIFF AVI (.avi), and raw H.264 Annex-B (.h264) files.
+#[test]
+fn broadened_source_formats_decode_matroska_avi_and_raw_h264_sources() {
+    let scratch = Scratch::new("broad-formats");
+    let mkv = letterboxed_mkv(&scratch.dir, "source.mkv");
+    let avi = letterboxed_avi(&scratch.dir, "source.avi");
+    let h264 = letterboxed_h264_annexb(&scratch.dir, "source.h264");
+
+    for (label, source, expected_format) in [
+        ("mkv", mkv, "matroska"),
+        ("avi", avi, "avi"),
+        ("h264", h264, "h264_annexb"),
+    ] {
+        let plan = run_plan(&scratch.dir, &source);
+        assert_eq!(
+            plan["source_format"],
+            json!(expected_format),
+            "{label} format label"
+        );
+        assert_eq!(plan["bars"]["median"]["top"], json!(24), "{label} top bar");
+        assert_eq!(plan["bars"]["median"]["bottom"], json!(24), "{label} bottom bar");
+        assert_eq!(plan["bars"]["median"]["left"], json!(24), "{label} left bar");
+        assert_eq!(plan["bars"]["median"]["right"], json!(24), "{label} right bar");
+
+        let output = scratch.dir.join(format!("{label}-captured.mp4"));
+        let capture = cli(
+            &scratch.dir,
+            &[
+                "--universal-auto-capture",
+                &json!({
+                    "action": "capture",
+                    "source": source.to_string_lossy(),
+                    "output": output.to_string_lossy(),
+                    "auto_start": false,
+                    "auto_upscale": false,
+                    "max_frames": 8,
+                })
+                .to_string(),
+            ],
+        );
+        assert_eq!(capture["source_format"], json!(expected_format));
+        assert_eq!(capture["frames"], json!(8), "{label} captured frames");
+        assert!(output.is_file(), "{label} output exists");
+
+        // Reopen written MP4 and verify zero residual bars at native 272x192.
+        let recheck = run_plan(&scratch.dir, &output);
+        assert_eq!(recheck["bars"]["content"]["width"], json!(272), "{label} width");
+        assert_eq!(recheck["bars"]["content"]["height"], json!(192), "{label} height");
+        assert_eq!(recheck["bars"]["median"]["top"], json!(0), "{label} residual top");
+        assert_eq!(recheck["bars"]["median"]["bottom"], json!(0), "{label} residual bottom");
+        assert_eq!(recheck["bars"]["median"]["left"], json!(0), "{label} residual left");
+        assert_eq!(recheck["bars"]["median"]["right"], json!(0), "{label} residual right");
+    }
 }

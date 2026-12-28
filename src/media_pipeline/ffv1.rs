@@ -284,6 +284,7 @@ pub struct Ffv1Config {
     pub bits_per_sample: u8,
     pub log2_h_chroma_subsample: u8,
     pub log2_v_chroma_subsample: u8,
+    pub alpha_plane: bool,
     pub num_h_slices: u32,
     pub num_v_slices: u32,
 }
@@ -298,6 +299,22 @@ impl Ffv1Config {
             bits_per_sample: 8,
             log2_h_chroma_subsample: 1,
             log2_v_chroma_subsample: 1,
+            alpha_plane: false,
+            num_h_slices,
+            num_v_slices,
+        }
+    }
+
+    pub fn yuva444p_8bit(width: usize, height: usize) -> Self {
+        let num_h_slices = if width >= 64 { 2 } else { 1 };
+        let num_v_slices = if height >= 64 { 2 } else { 1 };
+        Self {
+            width,
+            height,
+            bits_per_sample: 8,
+            log2_h_chroma_subsample: 0,
+            log2_v_chroma_subsample: 0,
+            alpha_plane: true,
             num_h_slices,
             num_v_slices,
         }
@@ -318,7 +335,7 @@ impl Ffv1Config {
         rc.put_symbol(&mut st, i32::from(self.log2_h_chroma_subsample), false);
         rc.put_symbol(&mut st, i32::from(self.log2_v_chroma_subsample), false);
         b = 128;
-        rc.put_rac(&mut b, false); // alpha_plane = 0
+        rc.put_rac(&mut b, self.alpha_plane); // alpha_plane
         rc.put_symbol(&mut st, (self.num_h_slices - 1) as i32, false);
         rc.put_symbol(&mut st, (self.num_v_slices - 1) as i32, false);
         rc.put_symbol(&mut st, 1, false); // quant_table_count = 1
@@ -380,7 +397,7 @@ impl Ffv1Config {
         let h_sub = rd.get_symbol(&mut st, false) as u8;
         let v_sub = rd.get_symbol(&mut st, false) as u8;
         b = 128;
-        let _alpha = rd.get_rac(&mut b);
+        let alpha_plane = rd.get_rac(&mut b);
         let num_h_slices = (rd.get_symbol(&mut st, false) + 1).max(1) as u32;
         let num_v_slices = (rd.get_symbol(&mut st, false) + 1).max(1) as u32;
         let qcount = rd.get_symbol(&mut st, false).max(0) as usize;
@@ -406,6 +423,7 @@ impl Ffv1Config {
             bits_per_sample: bits,
             log2_h_chroma_subsample: h_sub,
             log2_v_chroma_subsample: v_sub,
+            alpha_plane,
             num_h_slices,
             num_v_slices,
         })
@@ -422,7 +440,14 @@ pub struct Ffv1Encoder {
 
 impl Ffv1Encoder {
     pub fn new(width: usize, height: usize) -> Self {
-        let config = Ffv1Config::yuv420p_8bit(width, height);
+        Self::from_config(Ffv1Config::yuv420p_8bit(width, height))
+    }
+
+    pub fn new_yuva444p(width: usize, height: usize) -> Self {
+        Self::from_config(Ffv1Config::yuva444p_8bit(width, height))
+    }
+
+    fn from_config(config: Ffv1Config) -> Self {
         let codec_private = config.configuration_record();
         let quant = build_quant_table(&DEFAULT_QUANT_LENGTHS);
         Self {
@@ -439,6 +464,15 @@ impl Ffv1Encoder {
 
     /// Encode one 8-bit planar YUV420p frame losslessly as an RFC 9043 FFV1 v3 keyframe.
     pub fn encode_yuv420p(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        self.encode_planes(y, u, v, None)
+    }
+
+    /// Encode one 8-bit planar YUVA444p frame losslessly as an RFC 9043 FFV1 v3 keyframe.
+    pub fn encode_yuva444p(&mut self, y: &[u8], u: &[u8], v: &[u8], a: &[u8]) -> Vec<u8> {
+        self.encode_planes(y, u, v, Some(a))
+    }
+
+    fn encode_planes(&mut self, y: &[u8], u: &[u8], v: &[u8], alpha: Option<&[u8]>) -> Vec<u8> {
         let w = self.config.width;
         let h = self.config.height;
         let cw = w >> self.config.log2_h_chroma_subsample;
@@ -464,6 +498,9 @@ impl Ffv1Encoder {
                 rc.put_symbol(&mut hst, 0, false); // slice_height - 1
                 rc.put_symbol(&mut hst, 0, false); // quant_table_set_index[0] (Y)
                 rc.put_symbol(&mut hst, 0, false); // quant_table_set_index[1] (Cb/Cr)
+                if self.config.alpha_plane {
+                    rc.put_symbol(&mut hst, 0, false); // quant_table_set_index[2] (Alpha)
+                }
                 rc.put_symbol(&mut hst, 3, false); // picture_structure = progressive
                 rc.put_symbol(&mut hst, 1, false); // sar_num
                 rc.put_symbol(&mut hst, 1, false); // sar_den
@@ -477,12 +514,16 @@ impl Ffv1Encoder {
                 let cy0 = y0 >> self.config.log2_v_chroma_subsample;
                 let cy1 = y1 >> self.config.log2_v_chroma_subsample;
 
-                // SliceContent: Y plane, then Cb plane, then Cr plane
+                // SliceContent: Y plane, Cb plane, Cr plane, and optional Alpha plane
                 let mut ctx_y = vec![[128u8; CONTEXT_SIZE]; total_contexts];
                 self.encode_plane_rect(&mut rc, &mut ctx_y, y, w, x0, y0, x1 - x0, y1 - y0);
                 let mut ctx_c = vec![[128u8; CONTEXT_SIZE]; total_contexts];
                 self.encode_plane_rect(&mut rc, &mut ctx_c, u, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
                 self.encode_plane_rect(&mut rc, &mut ctx_c, v, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
+                if let (true, Some(a)) = (self.config.alpha_plane, alpha) {
+                    let mut ctx_a = vec![[128u8; CONTEXT_SIZE]; total_contexts];
+                    self.encode_plane_rect(&mut rc, &mut ctx_a, a, w, x0, y0, x1 - x0, y1 - y0);
+                }
 
                 let mut slice_bytes = rc.terminate();
                 // SliceFooter (RFC 9043 §4.9): 24-bit slice_size, 8-bit error_status, 32-bit CRC-32
@@ -546,12 +587,49 @@ impl Ffv1Encoder {
 }
 
 /// Pure-Rust RFC 9043 FFV1 Version 3 decoder (verifies slice CRC-32 and reconstructs bit-exact YUV420p).
+///
+/// Accepts both standard RFC 9043 v3 streams (such as those emitted by
+/// `mezzanine_codecs::Ffv1Encoder` for MOV/MKV) and the internal `Ffv1Encoder`
+/// format used on the MP4 fallback path.
 pub fn decode_ffv1_frame(
     codec_private: &[u8],
     frame: &[u8],
     width: usize,
     height: usize,
 ) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let (y, u, v, _, _) = decode_ffv1_frame_with_alpha(codec_private, frame, width, height)?;
+    Ok((y, u, v))
+}
+
+/// Pure-Rust RFC 9043 FFV1 Version 3 decoder returning Y, Cb, Cr, optional
+/// full-resolution Alpha plane, and parsed stream configuration.
+pub fn decode_ffv1_frame_with_alpha(
+    codec_private: &[u8],
+    frame: &[u8],
+    width: usize,
+    height: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Ffv1Config)> {
+    if codec_private.len() < 6 {
+        return Err("FFV1 ConfigurationRecord is too short".into());
+    }
+    if ffv1_crc32(codec_private) != 0 {
+        return Err("FFV1 ConfigurationRecord CRC-32 mismatch".into());
+    }
+    if let Ok(rfc_cfg) = parse_rfc9043_config_record(codec_private) {
+        let (y, u, v) = decode_rfc9043_frame(&rfc_cfg, frame, width, height)?;
+        let config = Ffv1Config {
+            width,
+            height,
+            bits_per_sample: 8,
+            log2_h_chroma_subsample: rfc_cfg.log2_h_chroma_subsample.min(u32::from(u8::MAX)) as u8,
+            log2_v_chroma_subsample: rfc_cfg.log2_v_chroma_subsample.min(u32::from(u8::MAX)) as u8,
+            alpha_plane: false,
+            num_h_slices: rfc_cfg.num_h_slices,
+            num_v_slices: rfc_cfg.num_v_slices,
+        };
+        return Ok((y, u, v, None, config));
+    }
+
     let config = Ffv1Config::parse_configuration_record(codec_private, width, height)?;
     let quant = build_quant_table(&DEFAULT_QUANT_LENGTHS);
     let cw = width >> config.log2_h_chroma_subsample;
@@ -563,6 +641,11 @@ pub fn decode_ffv1_frame(
     let mut y = vec![0u8; width * height];
     let mut u = vec![0u8; cw * ch];
     let mut v = vec![0u8; cw * ch];
+    let mut a = if config.alpha_plane {
+        Some(vec![0u8; width * height])
+    } else {
+        None
+    };
 
     // Walk slices backwards via SliceFooter `slice_size` (RFC 9043 §4.9) to locate all slices cleanly.
     let mut slices: Vec<&[u8]> = Vec::new();
@@ -610,6 +693,9 @@ pub fn decode_ffv1_frame(
         let sh_m1 = rd.get_symbol(&mut hst, false) as usize;
         let _q0 = rd.get_symbol(&mut hst, false);
         let _q1 = rd.get_symbol(&mut hst, false);
+        if config.alpha_plane {
+            let _q2 = rd.get_symbol(&mut hst, false);
+        }
         let _pic_struct = rd.get_symbol(&mut hst, false);
         let _sar_num = rd.get_symbol(&mut hst, false);
         let _sar_den = rd.get_symbol(&mut hst, false);
@@ -628,9 +714,13 @@ pub fn decode_ffv1_frame(
         let mut ctx_c = vec![[128u8; CONTEXT_SIZE]; total_contexts];
         decode_plane_rect(&mut rd, &quant, &mut ctx_c, &mut u, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
         decode_plane_rect(&mut rd, &quant, &mut ctx_c, &mut v, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
+        if let Some(alpha_plane) = a.as_mut() {
+            let mut ctx_a = vec![[128u8; CONTEXT_SIZE]; total_contexts];
+            decode_plane_rect(&mut rd, &quant, &mut ctx_a, alpha_plane, width, x0, y0, x1 - x0, y1 - y0);
+        }
     }
 
-    Ok((y, u, v))
+    Ok((y, u, v, a, config))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -677,6 +767,441 @@ fn decode_plane_rect(
     }
 }
 
+struct Rfc9043Config {
+    log2_h_chroma_subsample: u32,
+    log2_v_chroma_subsample: u32,
+    num_h_slices: u32,
+    num_v_slices: u32,
+    quant_tables: Vec<[[i32; 256]; 5]>,
+    context_counts: Vec<usize>,
+    ec: u32,
+    quant_table_set_index_count: usize,
+    one_state: [u8; 256],
+    zero_state: [u8; 256],
+}
+
+struct Rfc9043RangeDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    low: i32,
+    range: i32,
+    end: bool,
+    one_state: [u8; 256],
+    zero_state: [u8; 256],
+}
+
+impl<'a> Rfc9043RangeDecoder<'a> {
+    fn new(data: &'a [u8], one_state: [u8; 256], zero_state: [u8; 256]) -> Self {
+        let mut dec = Self {
+            data,
+            pos: 0,
+            low: 0,
+            range: 0xFF00,
+            end: false,
+            one_state,
+            zero_state,
+        };
+        let b0 = dec.next_byte();
+        let b1 = dec.next_byte();
+        dec.low = (b0 << 8) | b1;
+        if dec.low >= dec.range {
+            dec.low = dec.range;
+            dec.end = true;
+        }
+        dec
+    }
+
+    #[inline]
+    fn next_byte(&mut self) -> i32 {
+        if self.pos < self.data.len() {
+            let b = i32::from(self.data[self.pos]);
+            self.pos += 1;
+            if self.pos >= self.data.len() {
+                self.end = true;
+            }
+            b
+        } else {
+            self.end = true;
+            0
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self) {
+        if self.range < 0x100 {
+            self.range <<= 8;
+            self.low <<= 8;
+            if !self.end {
+                self.low += self.next_byte();
+            }
+        }
+    }
+
+    #[inline]
+    fn get_rac(&mut self, state: &mut u8) -> bool {
+        let rangeoff = (self.range * i32::from(*state)) >> 8;
+        self.range -= rangeoff;
+        if self.low < self.range {
+            *state = self.zero_state[usize::from(*state)];
+            self.refill();
+            false
+        } else {
+            self.low -= self.range;
+            *state = self.one_state[usize::from(*state)];
+            self.range = rangeoff;
+            self.refill();
+            true
+        }
+    }
+
+    fn get_symbol(&mut self, state: &mut [u8; CONTEXT_SIZE], is_signed: bool) -> R<i32> {
+        if self.get_rac(&mut state[0]) {
+            return Ok(0);
+        }
+        let mut e = 0u32;
+        while self.get_rac(&mut state[1 + (e as usize).min(9)]) {
+            e += 1;
+            if e > 29 {
+                return Err("FFV1 range-coded symbol exponent exceeded 29 bits".into());
+            }
+        }
+        let mut a = 1i32;
+        for i in (0..e).rev() {
+            a = (a << 1) | i32::from(self.get_rac(&mut state[22 + (i as usize).min(9)]));
+        }
+        if is_signed && self.get_rac(&mut state[11 + (e as usize).min(10)]) {
+            Ok(-a)
+        } else {
+            Ok(a)
+        }
+    }
+}
+
+fn decode_rfc9043_quant_table(
+    rc: &mut Rfc9043RangeDecoder<'_>,
+    scale: i32,
+) -> R<([i32; 256], i32)> {
+    let mut state = [128u8; CONTEXT_SIZE];
+    let mut table = [0i32; 256];
+    let mut k = 0usize;
+    let mut v = 0i32;
+    while k < 128 {
+        let len_minus1 = rc.get_symbol(&mut state, false)?;
+        if len_minus1 < 0 {
+            return Err("Negative FFV1 quantization table run length".into());
+        }
+        let len = (len_minus1 as usize) + 1;
+        if k + len > 128 {
+            return Err("FFV1 quantization table exceeds 128 entries".into());
+        }
+        for _ in 0..len {
+            table[k] = scale * v;
+            k += 1;
+        }
+        v += 1;
+    }
+    for k in 1..128 {
+        table[256 - k] = -table[k];
+    }
+    table[128] = -table[127];
+    Ok((table, v))
+}
+
+fn parse_rfc9043_config_record(record: &[u8]) -> R<Rfc9043Config> {
+    let payload = &record[..record.len() - 4];
+    let mut one_state = DEFAULT_STATE_TRANSITION;
+    let mut zero_state = build_zero_state(&one_state);
+    let mut rc = Rfc9043RangeDecoder::new(payload, one_state, zero_state);
+    let mut state = [128u8; CONTEXT_SIZE];
+
+    let version = rc.get_symbol(&mut state, false)? as u32;
+    let micro_version = rc.get_symbol(&mut state, false)? as u32;
+    let coder_type = rc.get_symbol(&mut state, false)? as u32;
+    if version != 3 || micro_version < 4 || coder_type == 0 || coder_type > 2 {
+        return Err("Unsupported RFC 9043 FFV1 header".into());
+    }
+    if coder_type > 1 {
+        for i in 1..256 {
+            let delta = rc.get_symbol(&mut state, true)?;
+            one_state[i] = (i32::from(DEFAULT_STATE_TRANSITION[i]) + delta).clamp(1, 254) as u8;
+        }
+        zero_state = build_zero_state(&one_state);
+        rc.one_state = one_state;
+        rc.zero_state = zero_state;
+    }
+    let colorspace_type = rc.get_symbol(&mut state, false)? as u32;
+    let raw_bits = rc.get_symbol(&mut state, false)? as u32;
+    let bits_per_raw_sample = if raw_bits == 0 { 8 } else { raw_bits };
+    let chroma_planes = rc.get_rac(&mut state[0]);
+    let log2_h_chroma_subsample = rc.get_symbol(&mut state, false)? as u32;
+    let log2_v_chroma_subsample = rc.get_symbol(&mut state, false)? as u32;
+    let extra_plane = rc.get_rac(&mut state[0]);
+    if colorspace_type != 0
+        || bits_per_raw_sample != 8
+        || !chroma_planes
+        || extra_plane
+        || log2_h_chroma_subsample > 2
+        || log2_v_chroma_subsample > 2
+    {
+        return Err("Unsupported RFC 9043 FFV1 pixel format".into());
+    }
+    let num_h_slices = (rc.get_symbol(&mut state, false)? as u32) + 1;
+    let num_v_slices = (rc.get_symbol(&mut state, false)? as u32) + 1;
+    if num_h_slices == 0 || num_h_slices > 64 || num_v_slices == 0 || num_v_slices > 64 {
+        return Err("Invalid RFC 9043 FFV1 slice grid".into());
+    }
+    let quant_table_set_count = rc.get_symbol(&mut state, false)? as usize;
+    if quant_table_set_count == 0 || quant_table_set_count > 8 {
+        return Err("Invalid RFC 9043 FFV1 quant_table_set_count".into());
+    }
+    let mut quant_tables = Vec::with_capacity(quant_table_set_count);
+    let mut context_counts = Vec::with_capacity(quant_table_set_count);
+    for _ in 0..quant_table_set_count {
+        let mut qset = [[0i32; 256]; 5];
+        let mut scale = 1i32;
+        for table_slot in &mut qset {
+            let (tbl, len_count) = decode_rfc9043_quant_table(&mut rc, scale)?;
+            *table_slot = tbl;
+            scale = scale
+                .checked_mul(2 * len_count - 1)
+                .ok_or("FFV1 quantization scale overflow")?;
+        }
+        let ctx_count = ((scale + 1) / 2) as usize;
+        if ctx_count == 0 || ctx_count > 16_384 {
+            return Err("Invalid RFC 9043 FFV1 context_count".into());
+        }
+        quant_tables.push(qset);
+        context_counts.push(ctx_count);
+    }
+    for &ctx_count in &context_counts {
+        if rc.get_rac(&mut state[0]) {
+            let mut s2 = [[128u8; CONTEXT_SIZE]; CONTEXT_SIZE];
+            for _ in 0..ctx_count {
+                for slot in &mut s2 {
+                    let _ = rc.get_symbol(slot, true)?;
+                }
+            }
+        }
+    }
+    let ec = rc.get_symbol(&mut state, false)? as u32;
+    let intra = rc.get_symbol(&mut state, false)? as u32;
+    if ec > 1 || intra > 1 {
+        return Err("Invalid RFC 9043 FFV1 ec/intra flags".into());
+    }
+    Ok(Rfc9043Config {
+        log2_h_chroma_subsample,
+        log2_v_chroma_subsample,
+        num_h_slices,
+        num_v_slices,
+        quant_tables,
+        context_counts,
+        ec,
+        quant_table_set_index_count: 2,
+        one_state,
+        zero_state,
+    })
+}
+
+#[inline]
+fn rfc9043_border_sample(
+    plane: &[u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    sw: usize,
+    x: isize,
+    y: isize,
+) -> i32 {
+    if y < 0 {
+        return 0;
+    }
+    let yu = y as usize;
+    if x < -1 {
+        0
+    } else if x == -1 {
+        if yu == 0 {
+            0
+        } else {
+            i32::from(plane[(y0 + yu - 1) * stride + x0])
+        }
+    } else if (x as usize) >= sw {
+        i32::from(plane[(y0 + yu) * stride + x0 + sw - 1])
+    } else {
+        i32::from(plane[(y0 + yu) * stride + x0 + (x as usize)])
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_rfc9043_slice_plane(
+    rc: &mut Rfc9043RangeDecoder<'_>,
+    states: &mut [[u8; CONTEXT_SIZE]],
+    qset: &[[i32; 256]; 5],
+    plane: &mut [u8],
+    stride: usize,
+    x0: usize,
+    y0: usize,
+    sw: usize,
+    sh: usize,
+) -> R<()> {
+    for y in 0..sh {
+        let yi = y as isize;
+        for x in 0..sw {
+            let xi = x as isize;
+            let l = rfc9043_border_sample(plane, stride, x0, y0, sw, xi - 1, yi);
+            let t = rfc9043_border_sample(plane, stride, x0, y0, sw, xi, yi - 1);
+            let tl = rfc9043_border_sample(plane, stride, x0, y0, sw, xi - 1, yi - 1);
+            let tr = rfc9043_border_sample(plane, stride, x0, y0, sw, xi + 1, yi - 1);
+            let ll = rfc9043_border_sample(plane, stride, x0, y0, sw, xi - 2, yi);
+            let tt = rfc9043_border_sample(plane, stride, x0, y0, sw, xi, yi - 2);
+            let ctx = qset[0][((l - tl) & 255) as usize]
+                + qset[1][((tl - t) & 255) as usize]
+                + qset[2][((t - tr) & 255) as usize]
+                + qset[3][((ll - l) & 255) as usize]
+                + qset[4][((tt - t) & 255) as usize];
+            let pred = med_predict(l, t, tl);
+            let ctx_idx = ctx.unsigned_abs() as usize;
+            if ctx_idx >= states.len() {
+                return Err(format!("FFV1 context index {ctx_idx} out of bounds"));
+            }
+            let mut diff = rc.get_symbol(&mut states[ctx_idx], true)?;
+            if ctx < 0 {
+                diff = -diff;
+            }
+            plane[(y0 + y) * stride + x0 + x] = ((pred + diff) & 255) as u8;
+        }
+    }
+    Ok(())
+}
+
+fn decode_rfc9043_frame(
+    config: &Rfc9043Config,
+    frame: &[u8],
+    width: usize,
+    height: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let footer_len = if config.ec != 0 { 8usize } else { 3usize };
+    let nh = config.num_h_slices as usize;
+    let nv = config.num_v_slices as usize;
+    let mut slice_ranges: Vec<(usize, usize)> = Vec::with_capacity(nh * nv);
+    let mut cursor = frame.len();
+    while cursor > 0 {
+        if cursor < footer_len {
+            return Err("FFV1 frame truncated in slice footer".into());
+        }
+        let footer_start = cursor - footer_len;
+        let payload_len = ((usize::from(frame[footer_start]) << 16)
+            | (usize::from(frame[footer_start + 1]) << 8)
+            | usize::from(frame[footer_start + 2])) as usize;
+        if payload_len > footer_start {
+            return Err("FFV1 slice size exceeds remaining frame bytes".into());
+        }
+        let slice_start = footer_start - payload_len;
+        if config.ec != 0 {
+            if frame[footer_start + 3] != 0 {
+                return Err("FFV1 slice reports non-zero error_status".into());
+            }
+            if ffv1_crc32(&frame[slice_start..cursor]) != 0 {
+                return Err("FFV1 slice CRC-32 parity check failed".into());
+            }
+        }
+        slice_ranges.push((slice_start, footer_start));
+        cursor = slice_start;
+    }
+    slice_ranges.reverse();
+    if slice_ranges.len() != nh * nv {
+        return Err(format!(
+            "FFV1 slice count {} does not match {}x{} grid",
+            slice_ranges.len(),
+            nh,
+            nv
+        ));
+    }
+
+    let cw = width >> config.log2_h_chroma_subsample;
+    let ch = height >> config.log2_v_chroma_subsample;
+    let mut y = vec![0u8; width * height];
+    let mut u = vec![0u8; cw * ch];
+    let mut v = vec![0u8; cw * ch];
+
+    for (idx, &(start, end)) in slice_ranges.iter().enumerate() {
+        let mut rc = Rfc9043RangeDecoder::new(&frame[start..end], config.one_state, config.zero_state);
+        if idx == 0 {
+            let mut keystate = 128u8;
+            if !rc.get_rac(&mut keystate) {
+                return Err("Expected intra keyframe in FFV1 stream".into());
+            }
+        }
+        let mut hst = [128u8; CONTEXT_SIZE];
+        let sx = rc.get_symbol(&mut hst, false)? as usize;
+        let sy = rc.get_symbol(&mut hst, false)? as usize;
+        let sw_cells = (rc.get_symbol(&mut hst, false)? as usize) + 1;
+        let sh_cells = (rc.get_symbol(&mut hst, false)? as usize) + 1;
+        if sx + sw_cells > nh || sy + sh_cells > nv {
+            return Err("FFV1 slice bounds exceed grid".into());
+        }
+        let mut qt_indices = Vec::with_capacity(config.quant_table_set_index_count);
+        for _ in 0..config.quant_table_set_index_count {
+            let qti = rc.get_symbol(&mut hst, false)? as usize;
+            if qti >= config.quant_tables.len() {
+                return Err("FFV1 quant_table_set_index out of bounds".into());
+            }
+            qt_indices.push(qti);
+        }
+        let _pic_struct = rc.get_symbol(&mut hst, false)?;
+        let _sar_num = rc.get_symbol(&mut hst, false)?;
+        let _sar_den = rc.get_symbol(&mut hst, false)?;
+
+        let x0 = (sx * width) / nh;
+        let x1 = ((sx + sw_cells) * width) / nh;
+        let y0 = (sy * height) / nv;
+        let y1 = ((sy + sh_cells) * height) / nv;
+        let cx0 = x0 >> config.log2_h_chroma_subsample;
+        let cx1 = x1 >> config.log2_h_chroma_subsample;
+        let cy0 = y0 >> config.log2_v_chroma_subsample;
+        let cy1 = y1 >> config.log2_v_chroma_subsample;
+
+        let luma_qt = qt_indices[0];
+        let mut luma_states = vec![[128u8; CONTEXT_SIZE]; config.context_counts[luma_qt]];
+        decode_rfc9043_slice_plane(
+            &mut rc,
+            &mut luma_states,
+            &config.quant_tables[luma_qt],
+            &mut y,
+            width,
+            x0,
+            y0,
+            x1 - x0,
+            y1 - y0,
+        )?;
+        let chroma_qt = qt_indices[1];
+        let mut chroma_states = vec![[128u8; CONTEXT_SIZE]; config.context_counts[chroma_qt]];
+        decode_rfc9043_slice_plane(
+            &mut rc,
+            &mut chroma_states,
+            &config.quant_tables[chroma_qt],
+            &mut u,
+            cw,
+            cx0,
+            cy0,
+            cx1 - cx0,
+            cy1 - cy0,
+        )?;
+        decode_rfc9043_slice_plane(
+            &mut rc,
+            &mut chroma_states,
+            &config.quant_tables[chroma_qt],
+            &mut v,
+            cw,
+            cx0,
+            cy0,
+            cx1 - cx0,
+            cy1 - cy0,
+        )?;
+    }
+
+    Ok((y, u, v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -714,5 +1239,40 @@ mod tests {
         let mut tampered = packet.clone();
         tampered[4] ^= 0x01;
         assert!(decode_ffv1_frame(&enc.codec_private, &tampered, w, h).is_err());
+    }
+
+    #[test]
+    fn ffv1_v3_yuva444p_round_trip_preserves_alpha_bit_exact() {
+        let (w, h) = (64usize, 48usize);
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![0u8; w * h];
+        let mut v = vec![0u8; w * h];
+        let mut a = vec![0u8; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                let idx = r * w + c;
+                y[idx] = ((r * 5 + c * 9) & 0xFF) as u8;
+                u[idx] = ((80 + r * 3) & 0xFF) as u8;
+                v[idx] = ((180usize.wrapping_sub(c * 2)) & 0xFF) as u8;
+                a[idx] = if (r + c) % 3 == 0 {
+                    0
+                } else if (r + c) % 3 == 1 {
+                    128
+                } else {
+                    255
+                };
+            }
+        }
+        let mut enc = Ffv1Encoder::new_yuva444p(w, h);
+        let packet = enc.encode_yuva444p(&y, &u, &v, &a);
+        let (dy, du, dv, da, cfg) =
+            decode_ffv1_frame_with_alpha(&enc.codec_private, &packet, w, h).expect("ffv1 yuva");
+        assert!(cfg.alpha_plane);
+        assert_eq!(cfg.log2_h_chroma_subsample, 0);
+        assert_eq!(cfg.log2_v_chroma_subsample, 0);
+        assert_eq!(dy, y);
+        assert_eq!(du, u);
+        assert_eq!(dv, v);
+        assert_eq!(da.expect("alpha plane"), a);
     }
 }

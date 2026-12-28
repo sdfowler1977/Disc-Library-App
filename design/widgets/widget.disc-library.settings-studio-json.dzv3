@@ -123,7 +123,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:f7182436b66ad40ad62baa4e053323764b2bc64272406f3c3425405fab4f9070",
+  "content_digest": "sha256:8dae4e8f9443adf9aa35598058ea232effa3cbae4c2d690fce4195af395a3867",
   "data_contracts": [
     "product.mode",
     "settings.studio_json",
@@ -244,7 +244,7 @@
             "children": [
               {
                 "children": [],
-                "id": "widget.disc-library.settings-studio-json.content.modes.basic",
+                "id": "widget.disc-library.settings-studio-json.content.modes.standard",
                 "layout": {
                   "container_queries": "required",
                   "minimum_height_dip": 28,
@@ -256,20 +256,20 @@
                   "translation_expansion_percent": 100
                 },
                 "properties": {
-                  "command": "capmode:basic",
-                  "label": "Basic Mode",
-                  "mode": "basic",
-                  "off_state": "Basic Mode off",
-                  "on_state": "Basic Mode on",
+                  "command": "capmode:standard",
+                  "label": "Standard Mode",
+                  "mode": "standard",
+                  "off_state": "Standard Mode off",
+                  "on_state": "Standard Mode on",
                   "summary": "Hands-free disc intake and standard MP4 capture.",
-                  "title": "Basic Mode"
+                  "title": "Standard Mode"
                 },
                 "semantics": {
                   "chart_or_scene_alternative": "not_applicable",
                   "description": "Hands-free disc intake and standard MP4 capture.",
                   "focusable": true,
                   "keyboard_operation": "complete",
-                  "name": "Basic Mode",
+                  "name": "Standard Mode",
                   "non_drag_alternative": "required",
                   "protected": false,
                   "role": "button",
@@ -336,7 +336,7 @@
               "enabled": true,
               "label": "Operating mode",
               "modes": [
-                "basic",
+                "standard",
                 "professional"
               ],
               "title": "Operating mode",
@@ -344,7 +344,7 @@
             },
             "semantics": {
               "chart_or_scene_alternative": "not_applicable",
-              "description": "Exclusive segmented switch between Basic Mode and Professional Mode.",
+              "description": "Exclusive segmented switch between Standard Mode and Professional Mode.",
               "focusable": false,
               "keyboard_operation": "not_applicable",
               "name": "Operating mode",
@@ -942,7 +942,7 @@
     "runtime_authority": false
   },
   "state_matrix": [
-    "basic",
+    "standard",
     "professional",
     "saved",
     "pending",

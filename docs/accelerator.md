@@ -30,6 +30,36 @@ Disc Library runs **one causal 0-lookahead pure-Rust VSR runtime** shared identi
 - **Non-Blocking UI Device Queries (`src/accelerator.rs`)**:
   - Desktop GUI `WM_PAINT` and Settings clicks strictly use non-blocking `accelerator::cached_devices()` (never blocking on `Local\DiscLibraryHexagonHtpMutex` while a render holds the NPU).
 
+## Memory and device selection
+
+Standard limits host memory and each device-local heap to half of measured
+capacity. A smaller configured host limit still applies. Performance mode
+reserves 2 GiB per pool by default, retaining at least the Standard allowance.
+A saved uncapped setting removes the user limit within the selected mode. YOLO
+lifts software ceilings. All modes honor allocation failures and current
+physical availability. A shared device spends the same host allowance as
+resident modules, concurrent jobs and staging buffers.
+
+An explicit device selection applies to every tile. Automatic selection can
+retry a compatible device after fresh admission. The execution record identifies
+the selected device and any fallback. Settings reads the latest published
+inventory while a worker refreshes it. A missing or expired pressure sample
+means unknown headroom. A process budget and physical free memory are distinct
+measurements.
+
+## Kernel dispatch receipts
+
+`--accel-kernels` and the served `accel_kernels` operation return
+`receipt.total_dispatches` and up to 128 row-major tile records per request.
+Repeat the dispatch with `receipt_offset` set to the previous `next_offset`
+to inspect another page. Each request executes the full operation. A null
+`next_offset` marks the last page.
+
+For cancellable work, include a numeric `job_id` in the dispatch. Send
+`{"action":"cancel","job_id":37}` to the same server from another connection
+for a job numbered 37. Cancellation is cooperative. The job releases its
+reservations and identifier when execution unwinds.
+
 ## Command Line & Diagnostics
 
 ```text

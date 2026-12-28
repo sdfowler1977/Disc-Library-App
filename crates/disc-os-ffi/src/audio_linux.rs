@@ -1,21 +1,24 @@
 //! Native Linux live desktop loopback and microphone audio capture.
 //!
-//! Uses runtime `dlopen` (zero link-time dependencies and zero external
-//! processes) across a two-tier Linux audio stack:
+//! 100% self-contained pure-Rust OS protocol & kernel-interface implementation
+//! (zero external binaries, zero `dlopen`, zero runtime shared libraries, R1 compliant):
 //!
-//! 1. **PipeWire / PulseAudio (`libpulse-simple.so.0`)** — captures live
-//!    48 kHz stereo PCM16 desktop loopback via `@DEFAULT_MONITOR@` and live
-//!    microphone audio via `@DEFAULT_SOURCE@` (or default capture source),
-//!    working transparently on modern PipeWire (`pipewire-pulse`) and
-//!    PulseAudio desktops.
-//! 2. **ALSA (`libasound.so.2`) fallback** — captures directly from native
-//!    ALSA PCM capture devices (`default`, `pipewire`, `pulse`, `hw:Loopback,1,0`,
-//!    `hw:0,0`) using non-blocking `snd_pcm_wait` + `snd_pcm_readi` with
-//!    automatic XRUN recovery (`snd_pcm_recover`) and mono-to-stereo promotion.
+//! 1. **PipeWire / PulseAudio Native Unix Socket Protocol** — speaks the standard
+//!    PulseAudio Native Protocol (`pstream` + `tagstruct`) directly over
+//!    `$PULSE_SERVER` / `$XDG_RUNTIME_DIR/pulse/native` / `/run/user/<uid>/pulse/native`,
+//!    working transparently with both modern PipeWire (`pipewire-pulse`) and
+//!    PulseAudio daemons to capture 48 kHz stereo S16LE desktop loopback
+//!    (`@DEFAULT_MONITOR@`), microphone (`@DEFAULT_SOURCE@`), and strict
+//!    per-application streams.
+//! 2. **Direct Linux Kernel ALSA PCM Interface (`/dev/snd/pcmC*D*c`)** — opens
+//!    ALSA kernel PCM capture device nodes directly and configures 48 kHz S16LE
+//!    interleaved capture via standard Linux `<sound/asound.h>` `ioctl` calls
+//!    (`SNDRV_PCM_IOCTL_HW_PARAMS`, `SW_PARAMS`, `PREPARE`, `READI_FRAMES`) with
+//!    `poll`-driven bounded waits and automatic XRUN recovery.
 //!
-//! Captured samples flow through a bounded lock-free-style ring buffer
-//! (`AudioRingBuffer`, capped at ~240 ms) so live studio/basic capture loops
-//! pull audio with zero blocking and bounded latency.
+//! Captured samples flow through a bounded ring buffer (`AudioRingBuffer`,
+//! capped at ~250 ms) so live studio/basic capture loops pull audio with zero
+//! blocking and bounded latency.
 
 use std::collections::VecDeque;
 
@@ -25,12 +28,12 @@ pub const MAX_RING_SAMPLES: usize = 48_000 / 4 * 2;
 /// Which Linux OS audio backend is actively delivering samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinuxAudioBackend {
-    /// PipeWire daemon detected (`pipewire-0` socket / `libpipewire-0.3.so.0`)
-    /// accessed through its `pipewire-pulse` client library.
+    /// PipeWire daemon detected (`pipewire-0` runtime socket) accessed over its
+    /// native `pipewire-pulse` Unix domain socket protocol.
     PipeWirePulse,
-    /// PulseAudio server via `libpulse-simple.so.0`.
+    /// PulseAudio server accessed over its native Unix domain socket protocol.
     PulseAudio,
-    /// Native ALSA PCM via `libasound.so.2`.
+    /// Direct Linux kernel ALSA PCM capture device (`/dev/snd/pcmC*D*c`).
     Alsa,
 }
 
@@ -53,33 +56,55 @@ pub struct LinuxAudioProbe {
     pub alsa_cards: Vec<String>,
 }
 
-/// Bounded PCM16 interleaved-stereo ring buffer shared between the Linux
+/// Active Linux audio application candidate discovered for per-application capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinuxAudioAppInfo {
+    pub pid: u32,
+    pub name: String,
+    pub stream_device: String,
+}
+
+/// Bounded PCM16 interleaved ring buffer shared between the Linux
 /// audio capture worker thread and the real-time video/studio loop.
 #[derive(Debug)]
 pub struct AudioRingBuffer {
     samples: VecDeque<i16>,
     capacity: usize,
+    channels: usize,
     dropped_samples: u64,
 }
 
 impl AudioRingBuffer {
     pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(4) & !1;
+        Self::new_channels(capacity, 2)
+    }
+
+    pub fn new_channels(capacity: usize, channels: usize) -> Self {
+        let channels = channels.clamp(1, 8);
+        let cap = (capacity.max(channels * 2) / channels) * channels;
         Self {
             samples: VecDeque::with_capacity(cap),
             capacity: cap,
+            channels,
             dropped_samples: 0,
         }
     }
 
+    pub fn channels(&self) -> usize { self.channels }
+
     /// Append stereo-interleaved i16 samples, evicting the oldest stereo pairs
     /// if the ring exceeds its latency cap so live capture never builds lag.
     pub fn push_stereo(&mut self, incoming: &[i16]) {
-        let even_len = incoming.len() & !1;
-        if even_len == 0 {
+        self.push_interleaved(incoming);
+    }
+
+    pub fn push_interleaved(&mut self, incoming: &[i16]) {
+        let ch = self.channels;
+        let aligned_len = incoming.len() / ch * ch;
+        if aligned_len == 0 {
             return;
         }
-        let slice = &incoming[..even_len];
+        let slice = &incoming[..aligned_len];
         if slice.len() >= self.capacity {
             let skip = slice.len() - self.capacity;
             self.dropped_samples = self
@@ -91,7 +116,7 @@ impl AudioRingBuffer {
         }
         let overflow = (self.samples.len() + slice.len()).saturating_sub(self.capacity);
         if overflow > 0 {
-            let drop_count = (overflow + 1) & !1;
+            let drop_count = overflow.div_ceil(ch) * ch;
             let actual = drop_count.min(self.samples.len());
             self.samples.drain(..actual);
             self.dropped_samples = self.dropped_samples.saturating_add(actual as u64);
@@ -104,22 +129,22 @@ impl AudioRingBuffer {
         if incoming.is_empty() {
             return;
         }
-        let mut stereo = Vec::with_capacity(incoming.len() * 2);
+        if self.channels == 1 { self.push_interleaved(incoming); return; }
+        let mut stereo = Vec::with_capacity(incoming.len() * self.channels);
         for &s in incoming {
-            stereo.push(s);
-            stereo.push(s);
+            for _ in 0..self.channels { stereo.push(s); }
         }
-        self.push_stereo(&stereo);
+        self.push_interleaved(&stereo);
     }
 
     /// Drain all currently buffered stereo 48 kHz samples as little-endian PCM16 bytes.
     pub fn drain_le_bytes(&mut self) -> Vec<u8> {
-        let even_len = self.samples.len() & !1;
-        if even_len == 0 {
+        let aligned_len = self.samples.len() / self.channels * self.channels;
+        if aligned_len == 0 {
             return Vec::new();
         }
-        let mut out = Vec::with_capacity(even_len * 2);
-        for _ in 0..even_len {
+        let mut out = Vec::with_capacity(aligned_len * 2);
+        for _ in 0..aligned_len {
             if let Some(s) = self.samples.pop_front() {
                 out.extend_from_slice(&s.to_le_bytes());
             }
@@ -150,6 +175,39 @@ pub fn decode_s16le_bytes(bytes: &[u8], into: &mut Vec<i16>) {
     }
 }
 
+/// Build candidate PipeWire/PulseAudio per-application monitor device names for
+/// a specific process ID and/or application name.
+///
+/// Strictly excludes desktop-wide monitors (`@DEFAULT_MONITOR@`, `@DEFAULT_SOURCE@`,
+/// `default`) so a per-application track can never silently publish the desktop mix
+/// under an application's label.
+pub fn application_capture_device_candidates(pid: u32, app_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if pid > 0 {
+        out.push(format!("app.{pid}.monitor"));
+        out.push(format!("application.process.id={pid}"));
+        out.push(format!("pipewire.node.target.pid={pid}"));
+    }
+    let trimmed = app_name.trim();
+    if !trimmed.is_empty() {
+        let slug: String = trimmed
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if !slug.is_empty() {
+            out.push(format!("app.{slug}.monitor"));
+        }
+        out.push(format!("application.name={trimmed}"));
+    }
+    out
+}
+
 /// Parse `/proc/asound/cards` text into human-readable card labels.
 pub fn parse_proc_asound_cards(text: &str) -> Vec<String> {
     let mut cards = Vec::new();
@@ -173,46 +231,454 @@ pub fn parse_proc_asound_cards(text: &str) -> Vec<String> {
     cards
 }
 
+/// Parse `/proc/asound/cards` into `(card_index, short_id, description)` entries
+/// so ALSA device specs like `hw:Loopback,1,0` or `plughw:0,0` resolve directly
+/// to `/dev/snd/pcmC<card>D<dev>c` kernel device nodes without `libasound`.
+pub fn parse_proc_asound_card_entries(text: &str) -> Vec<(u32, String, String)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some((idx_part, rest)) = trimmed.split_once('[') else {
+            continue;
+        };
+        let Ok(card_idx) = idx_part.trim().parse::<u32>() else {
+            continue;
+        };
+        let Some((short_id, desc)) = rest.split_once("]:") else {
+            continue;
+        };
+        out.push((
+            card_idx,
+            short_id.trim().to_owned(),
+            desc.trim().to_owned(),
+        ));
+    }
+    out
+}
+
+/// Resolve an ALSA capture device specification (`hw:Loopback,1,0`, `plughw:0,0`,
+/// `/dev/snd/pcmC0D0c`, `default`, etc.) against parsed `/proc/asound/cards`
+/// entries into concrete `/dev/snd/pcmC<card>D<dev>c` candidate paths.
+pub fn resolve_alsa_capture_dev_nodes(
+    spec: &str,
+    cards: &[(u32, String, String)],
+) -> Vec<String> {
+    let trimmed = spec.trim();
+    if trimmed.starts_with("/dev/snd/pcmC") && trimmed.ends_with('c') {
+        return vec![trimmed.to_owned()];
+    }
+    let body = trimmed
+        .strip_prefix("plughw:")
+        .or_else(|| trimmed.strip_prefix("hw:"))
+        .or_else(|| trimmed.strip_prefix("dsnoop:"));
+    if let Some(params) = body {
+        let parts: Vec<&str> = params.split(',').collect();
+        if let Some(&card_tok) = parts.first() {
+            let dev_idx = parts
+                .get(1)
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            if let Ok(card_idx) = card_tok.trim().parse::<u32>() {
+                return vec![format!("/dev/snd/pcmC{card_idx}D{dev_idx}c")];
+            }
+            for (idx, short_id, desc) in cards {
+                if short_id.eq_ignore_ascii_case(card_tok.trim())
+                    || desc
+                        .to_ascii_lowercase()
+                        .contains(&card_tok.trim().to_ascii_lowercase())
+                {
+                    return vec![format!("/dev/snd/pcmC{idx}D{dev_idx}c")];
+                }
+            }
+        }
+        return Vec::new();
+    }
+    if matches!(trimmed, "default" | "pipewire" | "pulse" | "") {
+        let mut nodes = Vec::new();
+        for (idx, _, _) in cards {
+            nodes.push(format!("/dev/snd/pcmC{idx}D0c"));
+        }
+        if nodes.is_empty() {
+            nodes.push("/dev/snd/pcmC0D0c".to_owned());
+        }
+        return nodes;
+    }
+    Vec::new()
+}
+
+// ===========================================================================
+// Pure-Rust PulseAudio / PipeWire-Pulse Native Protocol Codec (Wire Framing)
+// ===========================================================================
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) mod pa_proto {
+    /// PulseAudio `pstream` packet descriptor size (20 bytes, big-endian).
+    pub const PSTREAM_HEADER_LEN: usize = 20;
+    /// Control channel sentinel (`PA_INVALID_INDEX` = `0xFFFF_FFFF`).
+    pub const CHANNEL_CONTROL: u32 = u32::MAX;
+    /// PulseAudio protocol commands.
+    pub const PA_COMMAND_ERROR: u32 = 0;
+    pub const PA_COMMAND_REPLY: u32 = 2;
+    pub const PA_COMMAND_CREATE_RECORD_STREAM: u32 = 6;
+    pub const PA_COMMAND_DELETE_RECORD_STREAM: u32 = 7;
+    pub const PA_COMMAND_AUTH: u32 = 8;
+    pub const PA_COMMAND_SET_CLIENT_NAME: u32 = 9;
+    /// Negotiated protocol version (30 = standard desktop PulseAudio / PipeWire-Pulse,
+    /// SHM bits cleared so recorded PCM arrives inline over the Unix socket).
+    pub const PA_PROTOCOL_VERSION: u32 = 30;
+    /// `PA_SAMPLE_S16LE` sample format identifier.
+    pub const PA_SAMPLE_S16LE: u8 = 3;
+    /// `PA_VOLUME_NORM` (0 dB = 65536).
+    pub const PA_VOLUME_NORM: u32 = 0x0001_0000;
+
+    // Tagstruct type markers.
+    const TAG_STRING: u8 = b't';
+    const TAG_STRING_NULL: u8 = b'N';
+    const TAG_U32: u8 = b'L';
+    const TAG_U8: u8 = b'B';
+    const TAG_BOOLEAN_TRUE: u8 = b'1';
+    const TAG_BOOLEAN_FALSE: u8 = b'0';
+    const TAG_ARBITRARY: u8 = b'x';
+    const TAG_SAMPLE_SPEC: u8 = b'a';
+    const TAG_CHANNEL_MAP: u8 = b'm';
+    const TAG_PROPLIST: u8 = b'P';
+    const TAG_CVOLUME: u8 = b'v';
+
+    #[derive(Clone, Debug, Default)]
+    pub struct TagWriter {
+        buf: Vec<u8>,
+    }
+
+    impl TagWriter {
+        pub fn new() -> Self {
+            Self {
+                buf: Vec::with_capacity(256),
+            }
+        }
+
+        pub fn put_u32(&mut self, v: u32) {
+            self.buf.push(TAG_U32);
+            self.buf.extend_from_slice(&v.to_be_bytes());
+        }
+
+        pub fn put_u8(&mut self, v: u8) {
+            self.buf.push(TAG_U8);
+            self.buf.push(v);
+        }
+
+        pub fn put_bool(&mut self, v: bool) {
+            self.buf
+                .push(if v { TAG_BOOLEAN_TRUE } else { TAG_BOOLEAN_FALSE });
+        }
+
+        pub fn put_string(&mut self, s: Option<&str>) {
+            match s {
+                Some(text) => {
+                    self.buf.push(TAG_STRING);
+                    for b in text.bytes() {
+                        if b != 0 {
+                            self.buf.push(b);
+                        }
+                    }
+                    self.buf.push(0);
+                }
+                None => self.buf.push(TAG_STRING_NULL),
+            }
+        }
+
+        pub fn put_arbitrary(&mut self, data: &[u8]) {
+            self.buf.push(TAG_ARBITRARY);
+            self.buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            self.buf.extend_from_slice(data);
+        }
+
+        pub fn put_sample_spec(&mut self, format: u8, channels: u8, rate: u32) {
+            self.buf.push(TAG_SAMPLE_SPEC);
+            self.buf.push(format);
+            self.buf.push(channels);
+            self.buf.extend_from_slice(&rate.to_be_bytes());
+        }
+
+        pub fn put_channel_map(&mut self, positions: &[u8]) {
+            self.buf.push(TAG_CHANNEL_MAP);
+            self.buf.push(positions.len() as u8);
+            self.buf.extend_from_slice(positions);
+        }
+
+        pub fn put_cvolume(&mut self, vols: &[u32]) {
+            self.buf.push(TAG_CVOLUME);
+            self.buf.push(vols.len() as u8);
+            for &v in vols {
+                self.buf.extend_from_slice(&v.to_be_bytes());
+            }
+        }
+
+        pub fn put_proplist(&mut self, pairs: &[(&str, &str)]) {
+            self.buf.push(TAG_PROPLIST);
+            for &(k, v) in pairs {
+                self.put_string(Some(k));
+                let mut val = v.as_bytes().to_vec();
+                val.push(0);
+                self.put_u32(val.len() as u32);
+                self.put_arbitrary(&val);
+            }
+            self.buf.push(TAG_STRING_NULL);
+        }
+
+        pub fn into_bytes(self) -> Vec<u8> {
+            self.buf
+        }
+    }
+
+    pub struct TagReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> TagReader<'a> {
+        pub fn new(data: &'a [u8]) -> Self {
+            Self { data, pos: 0 }
+        }
+
+        pub fn read_u32(&mut self) -> Option<u32> {
+            if self.pos + 5 > self.data.len() || self.data[self.pos] != TAG_U32 {
+                return None;
+            }
+            let v = u32::from_be_bytes([
+                self.data[self.pos + 1],
+                self.data[self.pos + 2],
+                self.data[self.pos + 3],
+                self.data[self.pos + 4],
+            ]);
+            self.pos += 5;
+            Some(v)
+        }
+    }
+
+    /// Encode one 20-byte `pstream` header + payload.
+    pub fn encode_pstream_packet(channel: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(PSTREAM_HEADER_LEN + payload.len());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&channel.to_be_bytes());
+        out.extend_from_slice(&0i64.to_be_bytes()); // offset
+        out.extend_from_slice(&0u32.to_be_bytes()); // flags
+        out.extend_from_slice(payload);
+        out
+    }
+
+    /// Decode a 20-byte `pstream` header returning `(payload_len, channel, flags)`.
+    pub fn decode_pstream_header(hdr: &[u8; PSTREAM_HEADER_LEN]) -> (usize, u32, u32) {
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+        let chan = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let flags = u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+        (len, chan, flags)
+    }
+
+    /// Build a `PA_COMMAND_AUTH` tagstruct (protocol v30, inline socket PCM).
+    pub fn build_auth_packet(tag: u32, cookie: &[u8; 256]) -> Vec<u8> {
+        let mut w = TagWriter::new();
+        w.put_u32(PA_COMMAND_AUTH);
+        w.put_u32(tag);
+        w.put_u32(PA_PROTOCOL_VERSION);
+        w.put_arbitrary(cookie);
+        encode_pstream_packet(CHANNEL_CONTROL, &w.into_bytes())
+    }
+
+    /// Build a `PA_COMMAND_SET_CLIENT_NAME` tagstruct.
+    pub fn build_set_client_name_packet(tag: u32, app_name: &str) -> Vec<u8> {
+        let mut w = TagWriter::new();
+        w.put_u32(PA_COMMAND_SET_CLIENT_NAME);
+        w.put_u32(tag);
+        w.put_proplist(&[("application.name", app_name)]);
+        encode_pstream_packet(CHANNEL_CONTROL, &w.into_bytes())
+    }
+
+    /// Build a `PA_COMMAND_CREATE_RECORD_STREAM` tagstruct for 48 kHz stereo S16LE capture.
+    pub fn build_create_record_stream_packet(
+        tag: u32,
+        source_name: Option<&str>,
+        stream_label: &str,
+        fragsize: u32,
+    ) -> Vec<u8> {
+        build_create_record_stream_packet_channels(tag, source_name, stream_label, fragsize, 2)
+    }
+
+    pub fn build_create_record_stream_packet_channels(
+        tag: u32,
+        source_name: Option<&str>,
+        stream_label: &str,
+        fragsize: u32,
+        channels: u8,
+    ) -> Vec<u8> {
+        let mut w = TagWriter::new();
+        w.put_u32(PA_COMMAND_CREATE_RECORD_STREAM);
+        w.put_u32(tag);
+        w.put_sample_spec(PA_SAMPLE_S16LE, channels, 48_000);
+        let positions: &[u8] = match channels {
+            1 => &[0], // mono
+            2 => &[1, 2], // front left, front right
+            3 => &[1, 2, 3],
+            4 => &[1, 2, 4, 5],
+            5 => &[1, 2, 3, 4, 5],
+            6 => &[1, 2, 3, 4, 5, 7],
+            7 => &[1, 2, 3, 4, 5, 7, 8],
+            _ => &[1, 2, 3, 4, 5, 7, 8, 9],
+        };
+        w.put_channel_map(positions);
+        w.put_u32(u32::MAX); // source_index = PA_INVALID_INDEX
+        w.put_string(source_name);
+        w.put_u32(u32::MAX); // maxlength
+        w.put_bool(false); // corked = false
+        w.put_u32(fragsize); // fragsize (~20 ms)
+        // Flags: no_remap, no_remix, fix_format, fix_rate, fix_channels, no_move, variable_rate
+        for _ in 0..7 {
+            w.put_bool(false);
+        }
+        w.put_bool(false); // peak_detect
+        w.put_bool(true); // adjust_latency
+        w.put_proplist(&[("media.name", stream_label)]);
+        w.put_u32(u32::MAX); // direct_on_input = PA_INVALID_INDEX
+        w.put_bool(false); // early_requests
+        w.put_bool(false); // no_inhibit_auto_suspend
+        w.put_bool(false); // fail_on_suspend
+        w.put_u8(0); // n_formats = 0 (protocol >= 21)
+        w.put_cvolume(&vec![PA_VOLUME_NORM; channels as usize]); // volume (protocol >= 22)
+        w.put_bool(false); // muted
+        w.put_bool(false); // volume_set
+        w.put_bool(false); // muted_set
+        w.put_bool(false); // relative_volume
+        w.put_bool(false); // passthrough
+        encode_pstream_packet(CHANNEL_CONTROL, &w.into_bytes())
+    }
+
+    /// Build a `PA_COMMAND_DELETE_RECORD_STREAM` tagstruct.
+    pub fn build_delete_record_stream_packet(tag: u32, channel: u32) -> Vec<u8> {
+        let mut w = TagWriter::new();
+        w.put_u32(PA_COMMAND_DELETE_RECORD_STREAM);
+        w.put_u32(tag);
+        w.put_u32(channel);
+        encode_pstream_packet(CHANNEL_CONTROL, &w.into_bytes())
+    }
+
+    /// Parse a PulseAudio control reply header `(cmd, tag, first_u32)`.
+    pub fn parse_reply_first_u32(payload: &[u8]) -> Option<(u32, u32, Option<u32>)> {
+        let mut r = TagReader::new(payload);
+        let cmd = r.read_u32()?;
+        let tag = r.read_u32()?;
+        let first = r.read_u32();
+        Some((cmd, tag, first))
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
-    use std::ffi::{c_char, c_void, CString};
-    use std::ptr::{null, null_mut};
+    use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::net::UnixStream;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
+    use std::time::Duration;
 
-    type P = *mut c_void;
-
-    #[link(name = "dl")]
-    extern "C" {
-        fn dlopen(name: *const c_char, flags: i32) -> P;
-        fn dlsym(lib: P, symbol: *const u8) -> P;
-    }
-
-    fn dl_open(name: &str) -> Option<P> {
-        let c = CString::new(name).ok()?;
-        // SAFETY: `c` is NUL-terminated; RTLD_LAZY (1) resolves symbols on call.
-        let h = unsafe { dlopen(c.as_ptr(), 1) };
-        (!h.is_null()).then_some(h)
-    }
-
-    fn dl_sym(handle: P, name: &str) -> Option<P> {
-        let c = CString::new(name).ok()?;
-        // SAFETY: `handle` came from `dlopen` and `c` is NUL-terminated.
-        let s = unsafe { dlsym(handle, c.as_ptr().cast()) };
-        (!s.is_null()).then_some(s)
-    }
-
-    /// Detect whether PipeWire's runtime socket or client library is present.
-    pub fn pipewire_daemon_active() -> bool {
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR") {
-            let sock = std::path::Path::new(&runtime_dir).join("pipewire-0");
-            if sock.exists() {
-                return true;
+    fn current_uid() -> Option<u32> {
+        let status = std::fs::read_to_string("/proc/self/status").ok()?;
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                return rest.split_whitespace().next()?.parse::<u32>().ok();
             }
         }
-        dl_open("libpipewire-0.3.so.0").is_some()
+        None
+    }
+
+    fn runtime_dirs() -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
+            if !xdg.is_empty() {
+                dirs.push(PathBuf::from(xdg));
+            }
+        }
+        if let Some(uid) = current_uid() {
+            let fallback = PathBuf::from(format!("/run/user/{uid}"));
+            if !dirs.iter().any(|d| d == &fallback) {
+                dirs.push(fallback);
+            }
+        }
+        dirs
+    }
+
+    /// Detect whether PipeWire's native runtime socket is active on the host.
+    pub fn pipewire_daemon_active() -> bool {
+        runtime_dirs()
+            .into_iter()
+            .any(|dir| dir.join("pipewire-0").exists())
+    }
+
+    /// Locate the active PulseAudio / `pipewire-pulse` native Unix domain socket.
+    fn pulse_native_socket_path() -> Option<PathBuf> {
+        if let Ok(server) = std::env::var("PULSE_SERVER") {
+            let trimmed = server.trim();
+            let raw = trimmed.strip_prefix("unix:").unwrap_or(trimmed);
+            if raw.starts_with('/') && Path::new(raw).exists() {
+                return Some(PathBuf::from(raw));
+            }
+        }
+        for dir in runtime_dirs() {
+            let sock = dir.join("pulse").join("native");
+            if sock.exists() {
+                return Some(sock);
+            }
+        }
+        let sys_sock = PathBuf::from("/var/run/pulse/native");
+        if sys_sock.exists() {
+            return Some(sys_sock);
+        }
+        None
+    }
+
+    fn load_pulse_cookie() -> [u8; 256] {
+        let mut candidates = Vec::new();
+        if let Ok(p) = std::env::var("PULSE_COOKIE") {
+            if !p.is_empty() {
+                candidates.push(PathBuf::from(p));
+            }
+        }
+        if let Ok(cfg) = std::env::var("XDG_CONFIG_HOME") {
+            if !cfg.is_empty() {
+                candidates.push(PathBuf::from(cfg).join("pulse").join("cookie"));
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.is_empty() {
+                let h = PathBuf::from(home);
+                candidates.push(h.join(".config").join("pulse").join("cookie"));
+                candidates.push(h.join(".pulse-cookie"));
+            }
+        }
+        for path in candidates {
+            if let Ok(bytes) = std::fs::read(&path) {
+                if bytes.len() == 256 {
+                    let mut cookie = [0u8; 256];
+                    cookie.copy_from_slice(&bytes);
+                    return cookie;
+                }
+            }
+        }
+        [0u8; 256]
+    }
+
+    fn has_alsa_capture_nodes() -> bool {
+        let Ok(entries) = std::fs::read_dir("/dev/snd") else {
+            return false;
+        };
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("pcmC") && n.ends_with('c'))
+        })
     }
 
     pub fn probe_linux_audio_stack() -> LinuxAudioProbe {
@@ -221,242 +687,433 @@ mod linux_impl {
             .unwrap_or_default();
         LinuxAudioProbe {
             pipewire_runtime: pipewire_daemon_active(),
-            pulse_simple_available: dl_open("libpulse-simple.so.0").is_some(),
-            alsa_available: dl_open("libasound.so.2").is_some(),
+            pulse_simple_available: pulse_native_socket_path().is_some(),
+            alsa_available: has_alsa_capture_nodes(),
             alsa_cards,
         }
     }
 
-    // ---- PulseAudio / PipeWire-Pulse (`libpulse-simple.so.0`) ----
+    // ---- Pure-Rust PulseAudio / PipeWire-Pulse Unix Socket Client ----
 
-    const PA_STREAM_RECORD: i32 = 2;
-    const PA_SAMPLE_S16LE: i32 = 3;
+    fn read_pstream_frame(stream: &mut UnixStream) -> std::io::Result<(u32, Vec<u8>)> {
+        let mut hdr = [0u8; pa_proto::PSTREAM_HEADER_LEN];
+        stream.read_exact(&mut hdr)?;
+        let (len, chan, _flags) = pa_proto::decode_pstream_header(&hdr);
+        if len > 4 * 1024 * 1024 {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "PulseAudio pstream frame exceeds 4 MiB safety limit",
+            ));
+        }
+        let mut payload = vec![0u8; len];
+        if len > 0 {
+            stream.read_exact(&mut payload)?;
+        }
+        Ok((chan, payload))
+    }
 
-    #[repr(C)]
-    struct PaSampleSpec {
-        format: i32,
-        rate: u32,
+    fn pulse_wait_reply(stream: &mut UnixStream, expected_tag: u32) -> Option<Option<u32>> {
+        for _ in 0..32 {
+            let (chan, payload) = read_pstream_frame(stream).ok()?;
+            if chan != pa_proto::CHANNEL_CONTROL {
+                continue;
+            }
+            let (cmd, tag, first) = pa_proto::parse_reply_first_u32(&payload)?;
+            if tag != expected_tag {
+                continue;
+            }
+            if cmd == pa_proto::PA_COMMAND_REPLY {
+                return Some(first);
+            }
+            if cmd == pa_proto::PA_COMMAND_ERROR {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn connect_pulse_record_stream(
+        stream_label: &str,
+        device: Option<&str>,
         channels: u8,
+    ) -> Option<(UnixStream, u32)> {
+        let sock_path = pulse_native_socket_path()?;
+        let mut stream = UnixStream::connect(&sock_path).ok()?;
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+
+        let cookie = load_pulse_cookie();
+        let auth_pkt = pa_proto::build_auth_packet(1, &cookie);
+        stream.write_all(&auth_pkt).ok()?;
+        pulse_wait_reply(&mut stream, 1)?;
+
+        let name_pkt = pa_proto::build_set_client_name_packet(2, "Disc Library");
+        stream.write_all(&name_pkt).ok()?;
+        pulse_wait_reply(&mut stream, 2)?;
+
+        // A 20 ms fragment contains 960 frames at 48 kHz.
+        let rec_pkt = pa_proto::build_create_record_stream_packet_channels(
+            3, device, stream_label, 960 * u32::from(channels) * 2, channels,
+        );
+        stream.write_all(&rec_pkt).ok()?;
+        let stream_channel = pulse_wait_reply(&mut stream, 3)??;
+
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
+        Some((stream, stream_channel))
+    }
+
+    // ---- Direct Linux Kernel ALSA PCM Interface (`/dev/snd/pcmC*D*c`) ----
+
+    const SNDRV_PCM_ACCESS_RW_INTERLEAVED: usize = 3;
+    const SNDRV_PCM_FORMAT_S16_LE: usize = 2;
+
+    const SNDRV_PCM_HW_PARAM_ACCESS: usize = 0;
+    const SNDRV_PCM_HW_PARAM_FORMAT: usize = 1;
+    const SNDRV_PCM_HW_PARAM_SUBFORMAT: usize = 2;
+    // Interval indices relative to SNDRV_PCM_HW_PARAM_FIRST_INTERVAL (8):
+    // 0=SAMPLE_BITS, 1=FRAME_BITS, 2=CHANNELS, 3=RATE, 4=PERIOD_TIME,
+    // 5=PERIOD_SIZE, 6=PERIOD_BYTES, 7=PERIODS, 8=BUFFER_TIME, 9=BUFFER_SIZE.
+    const SNDRV_PCM_HW_PARAM_CHANNELS: usize = 2;
+    const SNDRV_PCM_HW_PARAM_RATE: usize = 3;
+    const SNDRV_PCM_HW_PARAM_PERIOD_SIZE: usize = 5;
+    const SNDRV_PCM_HW_PARAM_BUFFER_SIZE: usize = 9;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SndMask {
+        bits: [u32; 8],
     }
 
     #[repr(C)]
-    struct PaBufferAttr {
-        maxlength: u32,
-        tlength: u32,
-        prebuf: u32,
-        minreq: u32,
-        fragsize: u32,
+    #[derive(Clone, Copy)]
+    struct SndInterval {
+        min: u32,
+        max: u32,
+        flags: u32,
     }
 
-    type PaSimpleNew = unsafe extern "C" fn(
-        server: *const c_char,
-        name: *const c_char,
-        dir: i32,
-        dev: *const c_char,
-        stream_name: *const c_char,
-        ss: *const PaSampleSpec,
-        map: *const c_void,
-        attr: *const PaBufferAttr,
-        error: *mut i32,
-    ) -> P;
-    type PaSimpleRead = unsafe extern "C" fn(
-        s: P,
-        data: *mut c_void,
-        bytes: usize,
-        error: *mut i32,
-    ) -> i32;
-    type PaSimpleFree = unsafe extern "C" fn(s: P);
-
-    struct PulseApi {
-        new: PaSimpleNew,
-        read: PaSimpleRead,
-        free: PaSimpleFree,
+    #[repr(C)]
+    struct SndPcmHwParams {
+        flags: u32,
+        masks: [SndMask; 3],
+        mres: [SndMask; 5],
+        intervals: [SndInterval; 12],
+        ires: [SndInterval; 9],
+        rmask: u32,
+        cmask: u32,
+        info: u32,
+        msbits: u32,
+        rate_num: u32,
+        rate_den: u32,
+        fifo_size: usize,
+        reserved: [u8; 64],
     }
 
-    fn load_pulse_simple() -> Option<PulseApi> {
-        let lib = dl_open("libpulse-simple.so.0")?;
-        let new = dl_sym(lib, "pa_simple_new")?;
-        let read = dl_sym(lib, "pa_simple_read")?;
-        let free = dl_sym(lib, "pa_simple_free")?;
-        // SAFETY: symbols were loaded from `libpulse-simple.so.0` with exact C ABI signatures.
-        Some(unsafe {
-            PulseApi {
-                new: std::mem::transmute::<P, PaSimpleNew>(new),
-                read: std::mem::transmute::<P, PaSimpleRead>(read),
-                free: std::mem::transmute::<P, PaSimpleFree>(free),
-            }
-        })
+    #[repr(C)]
+    struct SndPcmSwParams {
+        tstamp_mode: i32,
+        period_step: u32,
+        sleep_min: u32,
+        avail_min: usize,
+        xfer_align: usize,
+        start_threshold: usize,
+        stop_threshold: usize,
+        silence_threshold: usize,
+        silence_size: usize,
+        boundary: usize,
+        proto: u32,
+        tstamp_type: u32,
+        reserved: [u8; 56],
     }
 
-    // ---- ALSA (`libasound.so.2`) ----
-
-    const SND_PCM_STREAM_CAPTURE: i32 = 1;
-    const SND_PCM_NONBLOCK: i32 = 0x0001;
-    const SND_PCM_FORMAT_S16_LE: i32 = 2;
-    const SND_PCM_ACCESS_RW_INTERLEAVED: i32 = 3;
-
-    type SndPcmOpen = unsafe extern "C" fn(
-        pcmp: *mut P,
-        name: *const c_char,
-        stream: i32,
-        mode: i32,
-    ) -> i32;
-    type SndPcmSetParams = unsafe extern "C" fn(
-        pcm: P,
-        format: i32,
-        access: i32,
-        channels: u32,
-        rate: u32,
-        soft_resample: i32,
-        latency: u32,
-    ) -> i32;
-    type SndPcmReadi = unsafe extern "C" fn(pcm: P, buffer: *mut c_void, size: usize) -> isize;
-    type SndPcmRecover = unsafe extern "C" fn(pcm: P, err: i32, silent: i32) -> i32;
-    type SndPcmWait = unsafe extern "C" fn(pcm: P, timeout_ms: i32) -> i32;
-    type SndPcmClose = unsafe extern "C" fn(pcm: P) -> i32;
-
-    struct AlsaApi {
-        open: SndPcmOpen,
-        set_params: SndPcmSetParams,
-        readi: SndPcmReadi,
-        recover: SndPcmRecover,
-        wait: SndPcmWait,
-        close: SndPcmClose,
+    #[repr(C)]
+    struct SndXferi {
+        result: isize,
+        buf: *mut c_void,
+        frames: usize,
     }
 
-    fn load_alsa() -> Option<AlsaApi> {
-        let lib = dl_open("libasound.so.2")?;
-        let open = dl_sym(lib, "snd_pcm_open")?;
-        let set_params = dl_sym(lib, "snd_pcm_set_params")?;
-        let readi = dl_sym(lib, "snd_pcm_readi")?;
-        let recover = dl_sym(lib, "snd_pcm_recover")?;
-        let wait = dl_sym(lib, "snd_pcm_wait")?;
-        let close = dl_sym(lib, "snd_pcm_close")?;
-        // SAFETY: symbols were loaded from `libasound.so.2` with exact ALSA C ABI signatures.
-        Some(unsafe {
-            AlsaApi {
-                open: std::mem::transmute::<P, SndPcmOpen>(open),
-                set_params: std::mem::transmute::<P, SndPcmSetParams>(set_params),
-                readi: std::mem::transmute::<P, SndPcmReadi>(readi),
-                recover: std::mem::transmute::<P, SndPcmRecover>(recover),
-                wait: std::mem::transmute::<P, SndPcmWait>(wait),
-                close: std::mem::transmute::<P, SndPcmClose>(close),
-            }
-        })
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
     }
 
-    struct SendPtr(P);
-    // SAFETY: exclusive ownership of an opened `pa_simple*` or `snd_pcm_t*` handle
-    // transferred once from the opening thread to its dedicated capture worker thread.
-    unsafe impl Send for SendPtr {}
+    const POLLIN: i16 = 0x0001;
+    const EPIPE: i32 = 32;
+    const EAGAIN: i32 = 11;
+    const EINTR: i32 = 4;
 
-    /// Live non-blocking 48 kHz stereo PCM16 Linux audio capture handle
-    /// (PipeWire/PulseAudio with automatic ALSA fallback).
+    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> usize {
+        (dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)
+    }
+
+    const SNDRV_PCM_IOCTL_HW_PARAMS: usize =
+        ioc(3, b'A', 0x11, std::mem::size_of::<SndPcmHwParams>());
+    const SNDRV_PCM_IOCTL_SW_PARAMS: usize =
+        ioc(3, b'A', 0x13, std::mem::size_of::<SndPcmSwParams>());
+    const SNDRV_PCM_IOCTL_PREPARE: usize = ioc(0, b'A', 0x40, 0);
+    const SNDRV_PCM_IOCTL_DROP: usize = ioc(0, b'A', 0x43, 0);
+    const SNDRV_PCM_IOCTL_READI_FRAMES: usize =
+        ioc(2, b'A', 0x51, std::mem::size_of::<SndXferi>());
+
+    extern "C" {
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    }
+
+    fn init_alsa_hw_params(channels: u32) -> SndPcmHwParams {
+        let mut p = SndPcmHwParams {
+            flags: 0,
+            masks: [SndMask { bits: [0xFFFF_FFFF; 8] }; 3],
+            mres: [SndMask { bits: [0; 8] }; 5],
+            intervals: [SndInterval {
+                min: 0,
+                max: u32::MAX,
+                flags: 0,
+            }; 12],
+            ires: [SndInterval {
+                min: 0,
+                max: 0,
+                flags: 0,
+            }; 9],
+            rmask: 0xFFFF_FFFF,
+            cmask: 0,
+            info: 0,
+            msbits: 0,
+            rate_num: 0,
+            rate_den: 0,
+            fifo_size: 0,
+            reserved: [0; 64],
+        };
+        // Constrain access = RW_INTERLEAVED, format = S16_LE, subformat = STD (0).
+        p.masks[SNDRV_PCM_HW_PARAM_ACCESS].bits = [0; 8];
+        p.masks[SNDRV_PCM_HW_PARAM_ACCESS].bits[0] = 1u32 << SNDRV_PCM_ACCESS_RW_INTERLEAVED;
+        p.masks[SNDRV_PCM_HW_PARAM_FORMAT].bits = [0; 8];
+        p.masks[SNDRV_PCM_HW_PARAM_FORMAT].bits[0] = 1u32 << SNDRV_PCM_FORMAT_S16_LE;
+        p.masks[SNDRV_PCM_HW_PARAM_SUBFORMAT].bits = [0; 8];
+        p.masks[SNDRV_PCM_HW_PARAM_SUBFORMAT].bits[0] = 1u32;
+
+        // Constrain channels, 48 kHz rate, 20 ms period (960 frames), 80 ms buffer (3840 frames).
+        p.intervals[SNDRV_PCM_HW_PARAM_CHANNELS] = SndInterval {
+            min: channels,
+            max: channels,
+            flags: 0x04, // INTEGER
+        };
+        p.intervals[SNDRV_PCM_HW_PARAM_RATE] = SndInterval {
+            min: 48_000,
+            max: 48_000,
+            flags: 0x04,
+        };
+        p.intervals[SNDRV_PCM_HW_PARAM_PERIOD_SIZE] = SndInterval {
+            min: 480,
+            max: 1920,
+            flags: 0x04,
+        };
+        p.intervals[SNDRV_PCM_HW_PARAM_BUFFER_SIZE] = SndInterval {
+            min: 1920,
+            max: 9600,
+            flags: 0x04,
+        };
+        p
+    }
+
+    fn open_alsa_kernel_device(node_path: &str, channels: u32) -> Option<File> {
+        let file = OpenOptions::new().read(true).write(true).open(node_path).ok()?;
+        let fd = file.as_raw_fd();
+        let mut hw = init_alsa_hw_params(channels);
+        // SAFETY: `fd` is a valid kernel `/dev/snd/pcmC*D*c` descriptor and `hw`
+        // matches Linux `<sound/asound.h>` `struct snd_pcm_hw_params`.
+        let rc = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS, &mut hw) };
+        if rc < 0 {
+            return None;
+        }
+        let mut sw = SndPcmSwParams {
+            tstamp_mode: 0,
+            period_step: 1,
+            sleep_min: 0,
+            avail_min: 480,
+            xfer_align: 1,
+            start_threshold: 1,
+            stop_threshold: usize::MAX / 2,
+            silence_threshold: 0,
+            silence_size: 0,
+            boundary: 0,
+            proto: 0,
+            tstamp_type: 0,
+            reserved: [0; 56],
+        };
+        // SAFETY: `sw` matches Linux `<sound/asound.h>` `struct snd_pcm_sw_params`.
+        let _ = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_SW_PARAMS, &mut sw) };
+        // SAFETY: prepare the configured kernel PCM capture stream.
+        if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0 {
+            return None;
+        }
+        Some(file)
+    }
+
+    /// Live non-blocking 48 kHz PCM16 Linux audio capture handle
+    /// (pure-Rust PipeWire/PulseAudio native socket protocol with direct kernel ALSA fallback).
     pub struct LinuxAudioCapture {
         ring: Arc<Mutex<AudioRingBuffer>>,
         stop: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
         backend: LinuxAudioBackend,
         device_label: String,
+        channels: u16,
+    }
+
+    fn channel_attempt_order(requested: u8) -> Vec<u8> {
+        let mut out = vec![requested.clamp(1, 8)];
+        for ch in [6, 2, 1] {
+            if ch <= requested && !out.contains(&ch) {
+                out.push(ch);
+            }
+        }
+        if !out.contains(&2) { out.push(2); }
+        if !out.contains(&1) { out.push(1); }
+        out
     }
 
     impl LinuxAudioCapture {
         /// Open system desktop loopback capture (Track 1) on Linux.
         ///
-        /// Tries PipeWire/PulseAudio `@DEFAULT_MONITOR@` first, then ALSA
-        /// loopback (`hw:Loopback,1,0`, `dsnoop:Loopback`).
+        /// Tries PipeWire/PulseAudio `@DEFAULT_MONITOR@` over the native Unix
+        /// socket first, then direct kernel ALSA loopback (`/dev/snd/pcmC*D*c`).
         pub fn open_loopback() -> Option<Self> {
-            if let Some(cap) = Self::open_pulse(
-                "Desktop Loopback",
-                &[Some("@DEFAULT_MONITOR@")],
-            ) {
+            Self::open_loopback_channels(2)
+        }
+
+        pub fn open_loopback_channels(requested_channels: u8) -> Option<Self> {
+            let order = channel_attempt_order(requested_channels);
+            if let Some(cap) =
+                Self::open_pulse("Desktop Loopback", &[Some("@DEFAULT_MONITOR@")], &order)
+            {
                 return Some(cap);
             }
-            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"])
+            Self::open_alsa(&["hw:Loopback,1,0", "plughw:Loopback,1,0"], &order)
         }
 
         /// Open live microphone capture (Track 2) on Linux.
         ///
         /// Tries PipeWire/PulseAudio `@DEFAULT_SOURCE@` / default source first,
-        /// then native ALSA (`default`, `pipewire`, `pulse`, `hw:0,0`).
+        /// then direct kernel ALSA capture nodes.
         pub fn open_microphone() -> Option<Self> {
-            if let Some(cap) = Self::open_pulse(
-                "Microphone",
-                &[Some("@DEFAULT_SOURCE@"), None],
-            ) {
-                return Some(cap);
-            }
-            Self::open_alsa(&["default", "pipewire", "pulse", "plughw:0,0"])
+            Self::open_microphone_channels(2)
         }
 
-        fn open_pulse(stream_label: &str, devices: &[Option<&str>]) -> Option<Self> {
-            let api = load_pulse_simple()?;
-            let app_name = CString::new("Disc Library").ok()?;
-            let stream_name = CString::new(stream_label).ok()?;
-            let ss = PaSampleSpec {
-                format: PA_SAMPLE_S16LE,
-                rate: 48_000,
-                channels: 2,
-            };
-            // 20 ms chunk size (960 stereo frames * 4 bytes/frame = 3840 bytes).
-            let attr = PaBufferAttr {
-                maxlength: u32::MAX,
-                tlength: u32::MAX,
-                prebuf: u32::MAX,
-                minreq: u32::MAX,
-                fragsize: 960 * 4,
-            };
-            for &dev_opt in devices {
-                let dev_c = dev_opt.and_then(|d| CString::new(d).ok());
-                let dev_ptr = dev_c.as_ref().map_or(null(), |c| c.as_ptr());
-                let mut err = 0i32;
-                // SAFETY: all pointers are live NUL-terminated C strings or valid repr(C) structs.
-                let handle = unsafe {
-                    (api.new)(
-                        null(),
-                        app_name.as_ptr(),
-                        PA_STREAM_RECORD,
-                        dev_ptr,
-                        stream_name.as_ptr(),
-                        &ss,
-                        null(),
-                        &attr,
-                        &mut err,
-                    )
-                };
-                if handle.is_null() {
-                    continue;
+        pub fn open_microphone_channels(requested_channels: u8) -> Option<Self> {
+            let order = channel_attempt_order(requested_channels);
+            if let Some(cap) = Self::open_pulse("Microphone", &[Some("@DEFAULT_SOURCE@"), None], &order) {
+                return Some(cap);
+            }
+            Self::open_alsa(&["default", "hw:0,0"], &order)
+        }
+
+        /// Open a specific named PulseAudio/PipeWire capture device or ALSA node.
+        pub fn open_device(label: &str, device: &str) -> Option<Self> {
+            if let Some(cap) = Self::open_pulse(label, &[Some(device)], &[2, 1]) {
+                return Some(cap);
+            }
+            Self::open_alsa(&[device], &[2, 1])
+        }
+
+        /// Open per-application audio capture on Linux using ONLY per-application
+        /// PipeWire/PulseAudio isolation targets.
+        ///
+        /// Never falls back to `@DEFAULT_MONITOR@` or desktop mix: if per-process
+        /// isolation is unavailable on the host, returns an explicit scoped error
+        /// naming the target application so only that track reports unavailability.
+        pub fn open_for_application(pid: u32, app_name: &str) -> Result<Self, String> {
+            let label = if app_name.trim().is_empty() {
+                if pid > 0 {
+                    format!("App PID {pid}")
+                } else {
+                    "App Audio".to_owned()
                 }
+            } else if pid > 0 {
+                format!("App {} ({pid})", app_name.trim())
+            } else {
+                format!("App {}", app_name.trim())
+            };
+            let owned_candidates = application_capture_device_candidates(pid, app_name);
+            if owned_candidates.is_empty() {
+                return Err(
+                    "Per-application audio capture requires a target process ID or application name"
+                        .to_owned(),
+                );
+            }
+            let candidates: Vec<Option<&str>> = owned_candidates
+                .iter()
+                .map(|s| Some(s.as_str()))
+                .collect();
+            Self::open_pulse(&label, &candidates, &[2, 1]).ok_or_else(|| {
+                format!(
+                    "Per-application audio isolation unavailable for {label}: refusing to substitute desktop monitor mix"
+                )
+            })
+        }
+
+        /// A named microphone is an explicit choice. Never substitute the
+        /// default device if the requested source is absent or invalid.
+        pub fn open_named_microphone(name: &str) -> Option<Self> {
+            Self::open_named_microphone_channels(name, 2)
+        }
+
+        /// Open a named microphone / capture source requesting `1..=8` channels
+        /// without falling back to the default source.
+        pub fn open_named_microphone_channels(name: &str, requested_channels: u8) -> Option<Self> {
+            let name = name.trim();
+            if name.is_empty() || name.contains('\0') {
+                return None;
+            }
+            let order = channel_attempt_order(requested_channels);
+            Self::open_pulse("Microphone", &[Some(name)], &order)
+        }
+
+        fn open_pulse(stream_label: &str, devices: &[Option<&str>], channel_order: &[u8]) -> Option<Self> {
+            for &dev_opt in devices {
+                for &ch in channel_order {
+                let Some((mut stream, channel)) =
+                    connect_pulse_record_stream(stream_label, dev_opt, ch)
+                else {
+                    continue;
+                };
                 let backend = if pipewire_daemon_active() {
                     LinuxAudioBackend::PipeWirePulse
                 } else {
                     LinuxAudioBackend::PulseAudio
                 };
-                let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
+                let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(12_000 * usize::from(ch), usize::from(ch))));
                 let stop = Arc::new(AtomicBool::new(false));
                 let ring_c = ring.clone();
                 let stop_c = stop.clone();
-                let owned = SendPtr(handle);
                 let worker = thread::spawn(move || {
-                    let h = owned;
-                    let mut raw = vec![0u8; 960 * 4];
-                    let mut pcm = Vec::with_capacity(960 * 2);
+                    let mut pcm = Vec::with_capacity(960 * usize::from(ch));
                     while !stop_c.load(Ordering::Relaxed) {
-                        let mut read_err = 0i32;
-                        // SAFETY: `h.0` is a live `pa_simple*` owned exclusively by this thread.
-                        let rc = unsafe {
-                            (api.read)(h.0, raw.as_mut_ptr().cast(), raw.len(), &mut read_err)
-                        };
-                        if rc < 0 {
-                            break;
-                        }
-                        decode_s16le_bytes(&raw, &mut pcm);
-                        if let Ok(mut guard) = ring_c.lock() {
-                            guard.push_stereo(&pcm);
+                        match read_pstream_frame(&mut stream) {
+                            Ok((pkt_chan, payload)) => {
+                                if pkt_chan == channel && !payload.is_empty() {
+                                    decode_s16le_bytes(&payload, &mut pcm);
+                                    if let Ok(mut guard) = ring_c.lock() {
+                                        guard.push_interleaved(&pcm);
+                                    }
+                                }
+                            }
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(_) => break,
                         }
                     }
-                    // SAFETY: `h.0` is freed once on worker exit after the read loop ends.
-                    unsafe { (api.free)(h.0) };
+                    let del = pa_proto::build_delete_record_stream_packet(4, channel);
+                    let _ = stream.write_all(&del);
                 });
                 return Some(Self {
                     ring,
@@ -464,107 +1121,93 @@ mod linux_impl {
                     worker: Some(worker),
                     backend,
                     device_label: dev_opt.unwrap_or("default").to_owned(),
+                    channels: u16::from(ch),
                 });
+                }
             }
             None
         }
 
-        fn open_alsa(devices: &[&str]) -> Option<Self> {
-            let api = load_alsa()?;
-            for &dev in devices {
-                let Ok(dev_c) = CString::new(dev) else {
-                    continue;
-                };
-                for channels in [2u32, 1u32] {
-                    let mut handle: P = null_mut();
-                    // SAFETY: `handle` is a valid out pointer and `dev_c` is NUL-terminated.
-                    let rc = unsafe {
-                        (api.open)(
-                            &mut handle,
-                            dev_c.as_ptr(),
-                            SND_PCM_STREAM_CAPTURE,
-                            SND_PCM_NONBLOCK,
-                        )
-                    };
-                    if rc < 0 || handle.is_null() {
+        fn open_alsa(devices: &[&str], channel_order: &[u8]) -> Option<Self> {
+            let cards = std::fs::read_to_string("/proc/asound/cards")
+                .map(|t| parse_proc_asound_card_entries(&t))
+                .unwrap_or_default();
+            for &spec in devices {
+                let nodes = resolve_alsa_capture_dev_nodes(spec, &cards);
+                for node in nodes {
+                    if !Path::new(&node).exists() {
                         continue;
                     }
-                    // SAFETY: `handle` is an open ALSA PCM stream; soft_resample=1, latency=20ms.
-                    let prc = unsafe {
-                        (api.set_params)(
-                            handle,
-                            SND_PCM_FORMAT_S16_LE,
-                            SND_PCM_ACCESS_RW_INTERLEAVED,
-                            channels,
-                            48_000,
-                            1,
-                            20_000,
-                        )
-                    };
-                    if prc < 0 {
-                        // SAFETY: close failed handle before trying next channel count/device.
-                        unsafe { (api.close)(handle) };
-                        continue;
-                    }
-                    let ring = Arc::new(Mutex::new(AudioRingBuffer::new(MAX_RING_SAMPLES)));
-                    let stop = Arc::new(AtomicBool::new(false));
-                    let ring_c = ring.clone();
-                    let stop_c = stop.clone();
-                    let owned = SendPtr(handle);
-                    let worker = thread::spawn(move || {
-                        let h = owned;
-                        let frames_per_read = 960usize;
-                        let mut buf = vec![0i16; frames_per_read * channels as usize];
-                        while !stop_c.load(Ordering::Relaxed) {
-                            // SAFETY: `h.0` is a live `snd_pcm_t*` owned exclusively by this thread.
-                            let ready = unsafe { (api.wait)(h.0, 25) };
-                            if ready == 0 {
-                                continue;
-                            }
-                            if ready < 0 {
-                                // SAFETY: attempt XRUN/suspend recovery before continuing.
-                                let rec = unsafe { (api.recover)(h.0, ready, 1) };
-                                if rec < 0 {
-                                    break;
-                                }
-                                continue;
-                            }
-                            // SAFETY: `buf` holds `frames_per_read` frames of `channels` S16_LE samples.
-                            let got = unsafe {
-                                (api.readi)(h.0, buf.as_mut_ptr().cast(), frames_per_read)
-                            };
-                            if got > 0 {
-                                let sample_count = (got as usize) * channels as usize;
-                                if let Ok(mut guard) = ring_c.lock() {
-                                    if channels == 2 {
-                                        guard.push_stereo(&buf[..sample_count]);
-                                    } else {
-                                        guard.push_mono(&buf[..sample_count]);
-                                    }
-                                }
-                            } else if got < 0 {
-                                let err = got as i32;
-                                // -EAGAIN (-11): wait for next poll cycle.
-                                if err == -11 {
+                    for &ch in channel_order {
+                        let channels = u32::from(ch);
+                        let Some(file) = open_alsa_kernel_device(&node, channels) else {
+                            continue;
+                        };
+                        let ring = Arc::new(Mutex::new(AudioRingBuffer::new_channels(12_000 * usize::from(ch), usize::from(ch))));
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let ring_c = ring.clone();
+                        let stop_c = stop.clone();
+                        let worker = thread::spawn(move || {
+                            let fd = file.as_raw_fd();
+                            let frames_per_read = 960usize;
+                            let mut buf = vec![0i16; frames_per_read * channels as usize];
+                            while !stop_c.load(Ordering::Relaxed) {
+                                let mut pfd = PollFd {
+                                    fd,
+                                    events: POLLIN,
+                                    revents: 0,
+                                };
+                                // SAFETY: valid single-element PollFd array; bounded 25 ms wait.
+                                let ready = unsafe { poll(&mut pfd, 1, 25) };
+                                if ready <= 0 {
                                     continue;
                                 }
-                                // SAFETY: recover from ALSA buffer overrun/suspend.
-                                let rec = unsafe { (api.recover)(h.0, err, 1) };
-                                if rec < 0 {
+                                let mut xfer = SndXferi {
+                                    result: 0,
+                                    buf: buf.as_mut_ptr().cast(),
+                                    frames: frames_per_read,
+                                };
+                                // SAFETY: `buf` holds `frames_per_read * channels` S16_LE samples.
+                                let rc = unsafe {
+                                    ioctl(fd, SNDRV_PCM_IOCTL_READI_FRAMES, &mut xfer)
+                                };
+                                if rc == 0 && xfer.result > 0 {
+                                    let sample_count =
+                                        (xfer.result as usize) * (channels as usize);
+                                    if let Ok(mut guard) = ring_c.lock() {
+                                        guard.push_interleaved(&buf[..sample_count]);
+                                    }
+                                } else if rc < 0 {
+                                    let err = std::io::Error::last_os_error()
+                                        .raw_os_error()
+                                        .unwrap_or(0);
+                                    if err == EAGAIN || err == EINTR {
+                                        continue;
+                                    }
+                                    if err == EPIPE {
+                                        // Recover from ALSA overrun via SNDRV_PCM_IOCTL_PREPARE.
+                                        // SAFETY: `fd` is an open ALSA capture stream.
+                                        if unsafe { ioctl(fd, SNDRV_PCM_IOCTL_PREPARE) } < 0 {
+                                            break;
+                                        }
+                                        continue;
+                                    }
                                     break;
                                 }
                             }
-                        }
-                        // SAFETY: `h.0` is closed once on worker exit.
-                        unsafe { (api.close)(h.0) };
-                    });
-                    return Some(Self {
-                        ring,
-                        stop,
-                        worker: Some(worker),
-                        backend: LinuxAudioBackend::Alsa,
-                        device_label: dev.to_owned(),
-                    });
+                            // SAFETY: stop stream cleanly before dropping the kernel fd.
+                            let _ = unsafe { ioctl(fd, SNDRV_PCM_IOCTL_DROP) };
+                            drop(file);
+                        });
+                        return Some(Self {
+                            ring,
+                            stop,
+                            worker: Some(worker),
+                            backend: LinuxAudioBackend::Alsa,
+                            device_label: node,
+                            channels: u16::from(ch),
+                        });
+                    }
                 }
             }
             None
@@ -580,32 +1223,103 @@ mod linux_impl {
             &self.device_label
         }
 
+        pub fn channels(&self) -> u16 {
+            self.channels
+        }
+
+        pub fn read_multichannel_48k_pcm(&self) -> (u16, Vec<u8>) {
+            let bytes = self.ring.lock().map(|mut guard| guard.drain_le_bytes()).unwrap_or_default();
+            (self.channels, bytes)
+        }
+
         /// Drain all captured 48 kHz stereo PCM16 bytes since the last call
         /// without blocking the video capture thread.
         pub fn read_stereo_48k_pcm(&self) -> Vec<u8> {
-            self.ring
+            let bytes = self.ring
                 .lock()
                 .map(|mut guard| guard.drain_le_bytes())
-                .unwrap_or_default()
+                .unwrap_or_default();
+            let ch = usize::from(self.channels.max(1));
+            if ch == 2 || bytes.is_empty() { return bytes; }
+            let mut decoded = Vec::new();
+            decode_s16le_bytes(&bytes, &mut decoded);
+            let mut out = Vec::with_capacity((decoded.len() / ch) * 4);
+            for frame in decoded.chunks_exact(ch) {
+                out.extend_from_slice(&frame[0].to_le_bytes());
+                out.extend_from_slice(&frame[1.min(ch - 1)].to_le_bytes());
+            }
+            out
         }
     }
 
     impl Drop for LinuxAudioCapture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
-            // Join boundedly on ALSA (wakes <= 25ms) or let Pulse worker exit cleanly
-            // right after its current 20ms read finishes without ever deadlocking shutdown.
-            if self.backend == LinuxAudioBackend::Alsa {
-                if let Some(worker) = self.worker.take() {
-                    let _ = worker.join();
-                }
+            // Both socket reads and ALSA poll use <= 25 ms bounded timeouts,
+            // so worker shutdown always completes cleanly without deadlock.
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
             }
         }
+    }
+
+    /// Enumerate running Linux desktop processes holding audio sockets or
+    /// PulseAudio/PipeWire connections directly from `/proc` (zero subprocesses).
+    pub fn enumerate_audio_applications() -> Vec<LinuxAudioAppInfo> {
+        let mut apps = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return apps;
+        };
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(pid) = fname.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid <= 2 {
+                continue;
+            }
+            let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) else {
+                continue;
+            };
+            let name = comm.trim().to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let has_audio_fd = std::fs::read_dir(entry.path().join("fd"))
+                .ok()
+                .map(|fds| {
+                    fds.flatten().any(|fd| {
+                        std::fs::read_link(fd.path())
+                            .ok()
+                            .and_then(|t| {
+                                t.to_str().map(|s| {
+                                    s.contains("pipewire")
+                                        || s.contains("pulse")
+                                        || s.contains("/dev/snd/")
+                                })
+                            })
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if has_audio_fd {
+                apps.push(LinuxAudioAppInfo {
+                    pid,
+                    name,
+                    stream_device: format!("app.{pid}.monitor"),
+                });
+            }
+        }
+        apps.sort_by_key(|a| a.pid);
+        apps
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{pipewire_daemon_active, probe_linux_audio_stack, LinuxAudioCapture};
+pub use linux_impl::{
+    enumerate_audio_applications, pipewire_daemon_active, probe_linux_audio_stack,
+    LinuxAudioCapture,
+};
 
 #[cfg(test)]
 mod tests {
@@ -636,6 +1350,7 @@ mod tests {
         assert_eq!(ring.len(), 6);
         assert_eq!(ring.dropped_samples(), 2);
         let bytes = ring.drain_le_bytes();
+        assert_eq!(bytes.len(), 12);
         let mut decoded = Vec::new();
         decode_s16le_bytes(&bytes, &mut decoded);
         assert_eq!(decoded, vec![200, 200, 300, 300, 400, 400]);
@@ -660,5 +1375,77 @@ mod tests {
                 "Loopback - Loopback",
             ]
         );
+        let entries = parse_proc_asound_card_entries(sample);
+        assert_eq!(
+            resolve_alsa_capture_dev_nodes("hw:Loopback,1,0", &entries),
+            vec!["/dev/snd/pcmC2D1c"]
+        );
+        assert_eq!(
+            resolve_alsa_capture_dev_nodes("plughw:0,0", &entries),
+            vec!["/dev/snd/pcmC0D0c"]
+        );
+        assert_eq!(
+            resolve_alsa_capture_dev_nodes("default", &entries),
+            vec![
+                "/dev/snd/pcmC0D0c",
+                "/dev/snd/pcmC1D0c",
+                "/dev/snd/pcmC2D0c",
+            ]
+        );
+    }
+
+    #[test]
+    fn application_capture_candidates_never_fall_back_to_desktop_monitor() {
+        let with_pid = application_capture_device_candidates(4242, "Music Player");
+        assert!(!with_pid.is_empty());
+        assert!(with_pid.iter().any(|c| c == "app.4242.monitor"));
+        assert!(with_pid.iter().any(|c| c == "application.process.id=4242"));
+        assert!(with_pid.iter().any(|c| c == "application.name=Music Player"));
+        for candidate in &with_pid {
+            assert!(
+                !candidate.contains("@DEFAULT_MONITOR@")
+                    && !candidate.contains("@DEFAULT_SOURCE@")
+                    && candidate != "default",
+                "per-application capture must never substitute desktop mix: {candidate}"
+            );
+        }
+        assert!(application_capture_device_candidates(0, "   ").is_empty());
+    }
+
+    #[test]
+    fn pulse_native_protocol_wire_framing_and_replies_round_trip() {
+        let cookie = [0xA5u8; 256];
+        let auth = pa_proto::build_auth_packet(1, &cookie);
+        let hdr: [u8; pa_proto::PSTREAM_HEADER_LEN] =
+            auth[..pa_proto::PSTREAM_HEADER_LEN].try_into().unwrap();
+        let (len, chan, flags) = pa_proto::decode_pstream_header(&hdr);
+        assert_eq!(chan, pa_proto::CHANNEL_CONTROL);
+        assert_eq!(flags, 0);
+        assert_eq!(len + pa_proto::PSTREAM_HEADER_LEN, auth.len());
+        let (cmd, tag, ver) =
+            pa_proto::parse_reply_first_u32(&auth[pa_proto::PSTREAM_HEADER_LEN..]).unwrap();
+        assert_eq!(cmd, pa_proto::PA_COMMAND_AUTH);
+        assert_eq!(tag, 1);
+        assert_eq!(ver, Some(pa_proto::PA_PROTOCOL_VERSION));
+
+        let rec = pa_proto::build_create_record_stream_packet(
+            3,
+            Some("@DEFAULT_MONITOR@"),
+            "Desktop Loopback",
+            3840,
+        );
+        let rec_hdr: [u8; pa_proto::PSTREAM_HEADER_LEN] =
+            rec[..pa_proto::PSTREAM_HEADER_LEN].try_into().unwrap();
+        let (rlen, rchan, _) = pa_proto::decode_pstream_header(&rec_hdr);
+        assert_eq!(rchan, pa_proto::CHANNEL_CONTROL);
+        assert_eq!(rlen + pa_proto::PSTREAM_HEADER_LEN, rec.len());
+
+        // Simulated server reply returning stream channel 7 for tag 3.
+        let mut reply = pa_proto::TagWriter::new();
+        reply.put_u32(pa_proto::PA_COMMAND_REPLY);
+        reply.put_u32(3);
+        reply.put_u32(7);
+        let parsed = pa_proto::parse_reply_first_u32(&reply.into_bytes()).unwrap();
+        assert_eq!(parsed, (pa_proto::PA_COMMAND_REPLY, 3, Some(7)));
     }
 }
