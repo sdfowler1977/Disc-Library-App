@@ -4978,7 +4978,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "animated_gif",
-        "Animated GIF export (action export or probe, source, output, start_ms, end_ms, frame_rate, width, height, fit, palette, palette_colors, palette_hex, dither, dither_matrix, dither_amount, loop_count, workers, yolo)",
+        "Animated GIF export (action export or probe, source, output, start_ms, end_ms, frame_rate, width, height, fit, palette, palette_colors, palette_hex, palette_samples, dither, dither_matrix, dither_amount, loop_count, pixel_budget, workers, yolo)",
         "{}",
     ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
@@ -7964,19 +7964,19 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         (
             "animated_gif.width",
-            "Width of the animated GIF in pixels (zero keeps the source width)",
+            "Width of the animated GIF in pixels (zero keeps the source width; up to 65535)",
             ValueType::Int,
             Unit::Pixels,
             SettingValue::Int(0),
-            Rule::NonNegativeU32,
+            Rule::BoundedInt { min: 0, max: 65535 },
         ),
         (
             "animated_gif.height",
-            "Height of the animated GIF in pixels (zero keeps the source height)",
+            "Height of the animated GIF in pixels (zero keeps the source height; up to 65535)",
             ValueType::Int,
             Unit::Pixels,
             SettingValue::Int(0),
-            Rule::NonNegativeU32,
+            Rule::BoundedInt { min: 0, max: 65535 },
         ),
         (
             "animated_gif.fit",
@@ -8011,6 +8011,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Rule::Text,
         ),
         (
+            "animated_gif.palette_samples",
+            "Pixel sample budget for adaptive palette construction (zero derives from the active memory budget; YOLO lifts software caps)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
             "animated_gif.dither",
             "How the colours are dithered onto the palette",
             ValueType::Text,
@@ -8043,6 +8051,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             Rule::BoundedInt { min: 0, max: 65535 },
         ),
         (
+            "animated_gif.pixel_budget",
+            "Maximum output pixels per frame (zero derives from the active memory budget; YOLO lifts software caps)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::NonNegative,
+        ),
+        (
             "animated_gif.workers",
             "Threads the encode runs on (zero for the automatic multicore default)",
             ValueType::Int,
@@ -8052,7 +8068,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         (
             "animated_gif.yolo",
-            "Skip the memory budget for this export",
+            "Lift software memory and worker budget caps for this export",
             ValueType::Bool,
             Unit::None,
             SettingValue::Bool(false),

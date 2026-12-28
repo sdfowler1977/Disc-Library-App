@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:a5c9a351be7764a807e894f2cfbbf3ec5e7eec75f5ecf8ca091d31adf2d7eca0",
+  "content_digest": "sha256:27eea02c7de572f26b366aacdff547249a59ce60f071c400003cc66aa576888b",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1288,10 +1288,12 @@
         "palette:choice:adaptive|web|grayscale|fixed",
         "palette_colors:uint",
         "palette_hex:text",
+        "palette_samples:uint",
         "dither:choice:none|bayer|floyd_steinberg|atkinson",
         "dither_matrix:uint",
         "dither_amount:float",
         "loop_count:uint",
+        "pixel_budget:uint",
         "workers:uint",
         "yolo:bool"
       ]

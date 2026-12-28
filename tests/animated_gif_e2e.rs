@@ -1254,10 +1254,12 @@ fn the_settings_registry_carries_the_knobs() {
         "animated_gif.palette",
         "animated_gif.palette_colors",
         "animated_gif.palette_hex",
+        "animated_gif.palette_samples",
         "animated_gif.dither",
         "animated_gif.dither_matrix",
         "animated_gif.dither_amount",
         "animated_gif.loop_count",
+        "animated_gif.pixel_budget",
         "animated_gif.workers",
         "animated_gif.yolo",
     ] {
@@ -1438,10 +1440,12 @@ fn the_operations_widget_declares_the_operation() {
         "palette:choice:adaptive|web|grayscale|fixed",
         "palette_colors:uint",
         "palette_hex:text",
+        "palette_samples:uint",
         "dither:choice:none|bayer|floyd_steinberg|atkinson",
         "dither_matrix:uint",
         "dither_amount:float",
         "loop_count:uint",
+        "pixel_budget:uint",
         "workers:uint",
         "yolo:bool",
     ] {
@@ -1466,4 +1470,522 @@ fn the_operations_widget_declares_the_operation() {
         digest, recomputed,
         "the widget digest must still verify"
     );
+}
+
+#[test]
+fn dimensions_above_gif_16bit_limit_are_refused_on_real_video() {
+    let dir = scratch("animated-gif-dim-limit");
+    let video = write_video(dir.path(), "reel");
+
+    // Explicit width > 65535 must be refused on both export and probe with no file written.
+    let too_wide = dir.join("too-wide.gif");
+    let refusal = refused(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": video.to_string_lossy(),
+            "output": too_wide.to_string_lossy(),
+            "width": 65536,
+            "height": 1,
+        }),
+    );
+    assert!(
+        refusal.contains("65535"),
+        "width 65536 must be refused naming the 65535 GIF89a limit: {refusal}"
+    );
+    assert!(!too_wide.exists(), "a refused oversized export must not create a file");
+
+    let probe_refusal = refused(
+        dir.path(),
+        json!({
+            "action": "probe",
+            "source": video.to_string_lossy(),
+            "output": too_wide.to_string_lossy(),
+            "width": 65536,
+            "height": 1,
+        }),
+    );
+    assert!(
+        probe_refusal.contains("65535"),
+        "probe must also refuse width 65536: {probe_refusal}"
+    );
+
+    // Explicit height > 65535 must be refused.
+    let too_tall = dir.join("too-tall.gif");
+    let height_refusal = refused(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": video.to_string_lossy(),
+            "output": too_tall.to_string_lossy(),
+            "width": 1,
+            "height": 65536,
+        }),
+    );
+    assert!(
+        height_refusal.contains("65535"),
+        "height 65536 must be refused naming the 65535 GIF89a limit: {height_refusal}"
+    );
+    assert!(!too_tall.exists());
+
+    // Auto-resolved aspect-ratio dimension exceeding 65535 must also be refused.
+    let portrait = dir.join("portrait.ppm");
+    let mut ppm = b"P6\n10 20\n255\n".to_vec();
+    for _ in 0..200 {
+        ppm.extend_from_slice(&[180, 90, 45]);
+    }
+    fs::write(&portrait, ppm).unwrap();
+    let auto_tall = dir.join("auto-tall.gif");
+    let auto_refusal = refused(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": portrait.to_string_lossy(),
+            "output": auto_tall.to_string_lossy(),
+            "width": 65535,
+            "height": 0,
+        }),
+    );
+    assert!(
+        auto_refusal.contains("65535"),
+        "auto-resolved height 131070 must be refused: {auto_refusal}"
+    );
+    assert!(!auto_tall.exists());
+
+    // Exact GIF89a boundary 65535x1 succeeds and round-trips faithfully without truncation.
+    let max_wide = dir.join("max-wide.gif");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": portrait.to_string_lossy(),
+            "output": max_wide.to_string_lossy(),
+            "width": 65535,
+            "height": 1,
+            "palette": "grayscale",
+            "palette_colors": 4,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(receipt["width"], 65535);
+    assert_eq!(receipt["height"], 1);
+    let gif = read_gif(&fs::read(&max_wide).unwrap());
+    assert_eq!((gif.width, gif.height), (65535, 1));
+    assert_eq!(gif.frames.len(), 1);
+    assert_eq!((gif.frames[0].width, gif.frames[0].height), (65535, 1));
+}
+
+#[test]
+fn high_frame_rates_play_back_faithfully_without_64x_truncation() {
+    let dir = scratch("animated-gif-timing");
+    let video = write_video(dir.path(), "reel");
+
+    // 10,000 fps and 100.1 fps exceed GIF89a's 1-centisecond (100 fps) format limit and must be refused.
+    for rate in [10_000.0, 100.1] {
+        let bad_out = dir.join(format!("bad-{rate}.gif"));
+        let err = refused(
+            dir.path(),
+            json!({
+                "action": "export",
+                "source": video.to_string_lossy(),
+                "output": bad_out.to_string_lossy(),
+                "frame_rate": rate,
+                "width": 32,
+                "height": 18,
+            }),
+        );
+        assert!(
+            err.contains("100"),
+            "rate {rate} fps must be refused naming the 100 fps GIF89a limit: {err}"
+        );
+        assert!(!bad_out.exists());
+
+        let probe_err = refused(
+            dir.path(),
+            json!({
+                "action": "probe",
+                "source": video.to_string_lossy(),
+                "output": bad_out.to_string_lossy(),
+                "frame_rate": rate,
+            }),
+        );
+        assert!(probe_err.contains("100"), "probe must also refuse {rate} fps: {probe_err}");
+    }
+
+    // 60 fps on the real H.264 MP4 uses telescoping cumulative centisecond delays (1 & 2 cs)
+    // so playback rate is faithful (~60 fps) instead of collapsing to 50 fps (constant 2 cs).
+    let sixty = dir.join("sixty.gif");
+    let receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": video.to_string_lossy(),
+            "output": sixty.to_string_lossy(),
+            "frame_rate": 60,
+            "width": 32,
+            "height": 18,
+            "palette": "web",
+            "dither": "none",
+        }),
+    );
+    let gif = read_gif(&fs::read(&sixty).unwrap());
+    let expected_frames = receipt["frames"].as_u64().unwrap() as usize;
+    assert_eq!(gif.frames.len(), expected_frames);
+    let sum_cs: u64 = gif.frames.iter().map(|f| u64::from(f.delay_cs)).sum();
+    assert_eq!(
+        sum_cs,
+        receipt["total_delay_centiseconds"].as_u64().unwrap(),
+        "encoded centisecond delays must match total_delay_centiseconds"
+    );
+    assert_eq!(
+        sum_cs * 10,
+        receipt["duration_ms"].as_u64().unwrap(),
+        "duration_ms must equal the actual encoded GIF playback duration"
+    );
+    let actual_fps = (gif.frames.len() as f64) * 100.0 / (sum_cs as f64);
+    assert!(
+        (actual_fps - 60.0).abs() < 0.25,
+        "60 fps GIF must play back at ~60 fps, got {actual_fps:.3} fps"
+    );
+    assert!(
+        gif.frames.iter().any(|f| f.delay_cs == 1) && gif.frames.iter().any(|f| f.delay_cs == 2),
+        "60 fps timing must alternate 1 cs and 2 cs delays"
+    );
+
+    // Build a real 1 fps, 4-frame H.264 MP4 (timestamps 0, 1000, 2000, 3000 ms).
+    // Exporting at 100 fps requires 301 frames, strictly exceeding 4 * 64 = 256.
+    let slides: Vec<Value> = (0..SLIDES.len())
+        .map(|index| {
+            Value::String(
+                write_slide(dir.path(), &format!("slow1fps-slide{index}.ppm"), SLIDES[index])
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        })
+        .collect();
+    let one_fps_video = dir.join("one-fps.mp4");
+    let made = cli(
+        dir.path(),
+        &[
+            "--photo-slideshow",
+            &json!({
+                "images": slides,
+                "output": one_fps_video.to_string_lossy(),
+                "width": WIDTH,
+                "height": HEIGHT,
+                "fps": 1,
+                "denominator": 1,
+                "duration_ms": 1000,
+                "transition": "cut",
+                "transition_ms": 0,
+                "motion": "still",
+                "codec": "h264",
+                "container": "mp4",
+                "fade_in_ms": 0,
+                "fade_out_ms": 0
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(made["frames"].as_u64(), Some(4));
+
+    let hundred = dir.join("hundred.gif");
+    let probe_100 = operation(
+        dir.path(),
+        json!({
+            "action": "probe",
+            "source": one_fps_video.to_string_lossy(),
+            "output": hundred.to_string_lossy(),
+            "frame_rate": 100,
+            "width": 16,
+            "height": 9,
+        }),
+    );
+    assert_eq!(
+        probe_100["frames"].as_u64(),
+        Some(301),
+        "100 fps over 3000 ms must plan 301 frames without 64x truncation (4*64=256): {probe_100}"
+    );
+    let export_100 = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": one_fps_video.to_string_lossy(),
+            "output": hundred.to_string_lossy(),
+            "frame_rate": 100,
+            "width": 16,
+            "height": 9,
+            "palette": "web",
+            "dither": "none",
+        }),
+    );
+    assert_eq!(export_100["frames"].as_u64(), Some(301));
+    assert_eq!(export_100["duration_ms"].as_u64(), Some(3010));
+    let gif_100 = read_gif(&fs::read(&hundred).unwrap());
+    assert_eq!(gif_100.frames.len(), 301);
+    assert!(gif_100.frames.iter().all(|f| f.delay_cs == 1));
+    assert_eq!(
+        nearest_slide(mean_colour(gif_100.frames.last().unwrap())),
+        3,
+        "the 301st frame must reach the final slide instead of truncating at frame 256"
+    );
+}
+
+#[test]
+fn per_operation_yolo_and_memory_budget_policy_are_enforced_end_to_end() {
+    let dir = scratch("animated-gif-yolo-budget");
+    let video = write_video(dir.path(), "reel");
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    // Run 80 frames in Standard mode (yolo: false) vs per-operation YOLO (yolo: true)
+    // on the same Standard-mode process.
+    let std_out = dir.join("std.gif");
+    let std_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": video.to_string_lossy(),
+            "output": std_out.to_string_lossy(),
+            "frame_rate": 25,
+            "width": 64,
+            "height": 36,
+            "palette": "web",
+            "dither": "none",
+            "yolo": false,
+        }),
+    );
+    assert_eq!(std_receipt["yolo"], false);
+    assert_eq!(std_receipt["frames"], 80);
+
+    let yolo_out = dir.join("yolo.gif");
+    let yolo_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": video.to_string_lossy(),
+            "output": yolo_out.to_string_lossy(),
+            "frame_rate": 25,
+            "width": 64,
+            "height": 36,
+            "palette": "web",
+            "dither": "none",
+            "yolo": true,
+        }),
+    );
+    assert_eq!(yolo_receipt["yolo"], true);
+    assert_eq!(yolo_receipt["frames"], 80);
+    if host_cores >= 4 {
+        let std_workers = std_receipt["workers"].as_u64().unwrap() as usize;
+        let yolo_workers = yolo_receipt["workers"].as_u64().unwrap() as usize;
+        assert!(
+            yolo_workers > std_workers,
+            "per-operation yolo:true must lift Standard half-core worker cap: yolo={yolo_workers} std={std_workers} cores={host_cores}"
+        );
+        assert_eq!(
+            yolo_workers,
+            host_cores.min(80),
+            "per-operation yolo:true must schedule across all available cores"
+        );
+    }
+    assert_eq!(
+        fs::read(&std_out).unwrap(),
+        fs::read(&yolo_out).unwrap(),
+        "Standard and YOLO exports must produce deterministic identical GIF bytes"
+    );
+
+    // Configure a tight Standard-mode memory ceiling (64 KiB) that cannot hold
+    // the video working set, then verify Standard refuses truthfully while
+    // per-operation yolo:true lifts the software budget ceiling and succeeds.
+    cli(
+        dir.path(),
+        &["--settings-set", "memory_budget.ceiling_bytes=65536"],
+    );
+    let tight_std = dir.join("tight-std.gif");
+    let budget_refusal = refused(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": video.to_string_lossy(),
+            "output": tight_std.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 80,
+            "height": 45,
+            "palette": "web",
+            "dither": "none",
+            "yolo": false,
+        }),
+    );
+    assert!(
+        budget_refusal.contains("memory budget") || budget_refusal.contains("pixel budget"),
+        "Standard mode must refuse when the active memory budget is exceeded: {budget_refusal}"
+    );
+    assert!(!tight_std.exists(), "refused budget export must leave no output file");
+
+    let tight_yolo = dir.join("tight-yolo.gif");
+    let tight_yolo_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": video.to_string_lossy(),
+            "output": tight_yolo.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 80,
+            "height": 45,
+            "palette": "web",
+            "dither": "none",
+            "yolo": true,
+        }),
+    );
+    assert_eq!(tight_yolo_receipt["yolo"], true);
+    let gif = read_gif(&fs::read(&tight_yolo).unwrap());
+    assert_eq!((gif.width, gif.height), (80, 45));
+    assert!(gif.frames.len() >= 2);
+}
+
+#[test]
+fn runtime_configurable_pixel_budget_and_palette_samples_with_yolo_lift() {
+    let dir = scratch("animated-gif-ceilings");
+    let folder = write_sequence(dir.path(), "slides");
+
+    // Explicit pixel_budget below 64*36=2304 refuses in Standard mode.
+    let capped = dir.join("capped.gif");
+    let err = refused(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": folder.to_string_lossy(),
+            "output": capped.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 64,
+            "height": 36,
+            "pixel_budget": 1000,
+            "dither": "none",
+        }),
+    );
+    assert!(
+        err.contains("pixel budget"),
+        "explicit pixel_budget must be enforced in Standard mode: {err}"
+    );
+    assert!(!capped.exists());
+
+    // Raising pixel_budget allows the same export.
+    let raised = dir.join("raised.gif");
+    let raised_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": folder.to_string_lossy(),
+            "output": raised.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 64,
+            "height": 36,
+            "pixel_budget": 4096,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(raised_receipt["pixel_budget"], 4096);
+    assert_eq!(read_gif(&fs::read(&raised).unwrap()).frames.len(), 4);
+
+    // YOLO lifts the software pixel_budget cap even when pixel_budget is 1000.
+    let lifted = dir.join("lifted.gif");
+    let lifted_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": folder.to_string_lossy(),
+            "output": lifted.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 64,
+            "height": 36,
+            "pixel_budget": 1000,
+            "yolo": true,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(lifted_receipt["yolo"], true);
+    assert!(lifted_receipt["pixel_budget"].is_null());
+    assert_eq!(read_gif(&fs::read(&lifted).unwrap()).frames.len(), 4);
+
+    // palette_samples is runtime-configurable both below and above the old 65,536 limit.
+    let small_samples = dir.join("samples-512.gif");
+    let small_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": folder.to_string_lossy(),
+            "output": small_samples.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 32,
+            "height": 18,
+            "palette": "adaptive",
+            "palette_samples": 512,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(small_receipt["palette_samples"], 512);
+
+    let large_samples = dir.join("samples-100000.gif");
+    let large_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": folder.to_string_lossy(),
+            "output": large_samples.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 32,
+            "height": 18,
+            "palette": "adaptive",
+            "palette_samples": 100_000,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(
+        large_receipt["palette_samples"], 100_000,
+        "palette_samples must exceed the old hardcoded 65,536 cap when configured"
+    );
+
+    // Auto palette_samples with YOLO samples all unique source pixels (4 * 320 * 180 = 230,400).
+    let yolo_samples = dir.join("samples-yolo.gif");
+    let yolo_samples_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": folder.to_string_lossy(),
+            "output": yolo_samples.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 32,
+            "height": 18,
+            "palette": "adaptive",
+            "palette_samples": 0,
+            "yolo": true,
+            "dither": "none",
+        }),
+    );
+    assert_eq!(
+        yolo_samples_receipt["palette_samples"],
+        (WIDTH * HEIGHT * SLIDES.len()) as u64,
+        "YOLO must lift the automatic adaptive palette sample cap"
+    );
+
+    // Settings registry propagates pixel_budget and palette_samples into subsequent CLI runs.
+    cli(dir.path(), &["--settings-set", "animated_gif.palette_samples=2048"]);
+    cli(dir.path(), &["--settings-set", "animated_gif.pixel_budget=8192"]);
+    let from_settings = dir.join("from-settings.gif");
+    let from_settings_receipt = operation(
+        dir.path(),
+        json!({
+            "action": "export",
+            "source": folder.to_string_lossy(),
+            "output": from_settings.to_string_lossy(),
+            "frame_rate": 5,
+            "width": 32,
+            "height": 18,
+            "palette": "adaptive",
+            "dither": "none",
+        }),
+    );
+    assert_eq!(from_settings_receipt["palette_samples"], 2048);
+    assert_eq!(from_settings_receipt["pixel_budget"], 8192);
 }
