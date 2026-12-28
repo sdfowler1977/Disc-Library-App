@@ -7875,6 +7875,102 @@ fn drive(x: &V) -> R<disc::Drive> {
 fn record(j: &Job) -> V {
     json!({"job_id":j.id,"name":j.title(),"phase":j.phase,"paused":j.paused.load(Ordering::Relaxed),"progress":j.pct,"message":j.note,"feature_count":j.options.len(),"feature":j.pick+1,"exchange_job":j.remote_id,"output_available":j.phase=="Saved","recovery_preview":j.recovery_preview().is_some()})
 }
+
+/// The fields the music video rip tool accepts on the wire.
+///
+/// The list is written one field at a time, so the tool may grow a field
+/// without the shape of the schema changing around it.
+fn music_video_rip_properties() -> V {
+    let mut properties = serde_json::Map::new();
+    for (name, schema) in [
+        (
+            "action",
+            json!({
+                "type": "string",
+                "enum": ["status", "detect", "rip", "identify", "lyrics"]
+            }),
+        ),
+        ("input", json!({"type": ["string", "object"], "minLength": 1})),
+        ("output_dir", json!({"type": "string", "minLength": 1})),
+        ("output", json!({"type": "string", "minLength": 1})),
+        ("catalog_dir", json!({"type": "string", "minLength": 1})),
+        ("cover_path", json!({"type": "string", "minLength": 1})),
+        (
+            "container",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::CONTAINERS
+            }),
+        ),
+        (
+            "cut_mode",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::CUT_MODES
+            }),
+        ),
+        (
+            "lyrics_source",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::LYRICS_SOURCES
+            }),
+        ),
+        ("name_template", json!({"type": "string", "minLength": 1})),
+        ("write_tags", json!({"type": "boolean"})),
+        ("write_cover", json!({"type": "boolean"})),
+        ("write_lyrics_sidecar", json!({"type": "boolean"})),
+        ("overwrite", json!({"type": "boolean"})),
+        ("video_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+        ("audio_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+        ("workers", json!({"type": "integer", "minimum": 0})),
+        ("sensitivity", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("min_clip_ms", json!({"type": "integer", "minimum": 0})),
+        ("max_clip_ms", json!({"type": "integer", "minimum": 0})),
+        (
+            "silence_db",
+            json!({"type": "number", "minimum": -120.0, "maximum": 0.0}),
+        ),
+        ("min_silence_ms", json!({"type": "integer", "minimum": 0})),
+        ("boundary_window_ms", json!({"type": "integer", "minimum": 0})),
+        (
+            "confidence_floor",
+            json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+        ),
+        (
+            "confidence_span",
+            json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+        ),
+        ("level_window_ms", json!({"type": "integer", "minimum": 1})),
+        ("level_hop_ms", json!({"type": "integer", "minimum": 1})),
+        ("fft_size", json!({"type": "integer", "minimum": 16})),
+        ("frame_hop_ms", json!({"type": "integer", "minimum": 1})),
+        ("peak_floor_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("peaks_per_frame", json!({"type": "integer", "minimum": 1})),
+        ("peak_tolerance", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("spectral_change_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("onset_match_ms", json!({"type": "integer", "minimum": 0})),
+        ("tempo_min_bpm", json!({"type": "number", "exclusiveMinimum": 0.0})),
+        ("tempo_max_bpm", json!({"type": "number", "exclusiveMinimum": 0.0})),
+        ("grid_size", json!({"type": "integer", "minimum": 2})),
+        ("black_luma", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("shot_change_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("still_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("title_card_frames", json!({"type": "integer", "minimum": 1})),
+        ("title_card_extreme_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("overlay_change_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("silence_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("spectral_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("onset_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("shot_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("title_card_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("letterbox_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("overlay_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+    ] {
+        properties.insert(name.to_owned(), schema);
+    }
+    V::Object(properties)
+}
 impl Desktop {
     fn start(&self, mut job: Job, c: Config, approved: bool) -> R<V> {
         c.validate()?;
@@ -9523,6 +9619,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "music_video_rip" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = music_video_rip_properties();
             } else if name == "spectral_audio_editor" {
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -10073,6 +10172,46 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "downmix": {"type": "boolean"},
                     "stems_dir": {"type": "string", "minLength": 1},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+            } else if name == "speech_boost" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304},
+                    "enabled": {"type": "boolean"},
+                    "name": {"type": "string"},
+                    "language": {"type": "string"},
+                    "boost_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "band_center_hz": {"type": "number", "exclusiveMinimum": 0.0},
+                    "band_width_hz": {"type": "number", "exclusiveMinimum": 0.0},
+                    "reduction_db": {"type": "number", "minimum": 0.0},
+                    "band_low_hz": {"type": "number", "minimum": 0.0},
+                    "band_high_hz": {"type": "number", "minimum": 0.0},
+                    "gate_floor_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "gate_ceiling_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "analysis_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "modulation_window_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "modulation_floor": {"type": "number", "minimum": 0.0},
+                    "modulation_ceiling": {"type": "number", "exclusiveMinimum": 0.0},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "rumble_cutoff_hz": {"type": "number", "minimum": 0.0},
+                    "hum_frequency_hz": {"type": "number", "minimum": 0.0},
+                    "hum_harmonics": {"type": "integer", "minimum": 1},
+                    "hum_resonance": {"type": "number", "exclusiveMinimum": 0.0},
+                    "presence_frequency_hz": {"type": "number", "minimum": 0.0},
+                    "presence_gain_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "trim_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "limit": {"type": "boolean"},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "limiter_attack_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
                 });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

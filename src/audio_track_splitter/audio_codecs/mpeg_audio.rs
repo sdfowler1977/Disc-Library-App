@@ -2057,7 +2057,8 @@ pub struct MpegAudioStreamDecoder {
     pending: Vec<u8>,
     pending_lease: crate::memory_budget::BudgetLease,
     scratch: Vec<f32>,
-    skipped_id3: bool,
+    id3_skip_remaining: Option<usize>,
+    done: bool,
 }
 
 impl Default for MpegAudioStreamDecoder {
@@ -2078,7 +2079,8 @@ impl MpegAudioStreamDecoder {
             pending: Vec::new(),
             pending_lease: crate::memory_budget::BudgetLease::empty(),
             scratch: Vec::new(),
-            skipped_id3: false,
+            id3_skip_remaining: None,
+            done: false,
         }
     }
 
@@ -2094,36 +2096,62 @@ impl MpegAudioStreamDecoder {
     /// available into a temporary frame buffer, and return the decoded PCM
     /// sample-frame count.
     pub fn push_packet_frame_count(&mut self, pkt: &[u8]) -> Result<u64, String> {
-        if !pkt.is_empty() {
-            let next_len = self
-                .pending
-                .len()
-                .checked_add(pkt.len())
-                .ok_or("MPEG audio streaming buffer overflow")?;
-            self.pending_lease
-                .resize("mkv-audio-mpeg-pending", next_len as u64, false)?;
-            self.pending
-                .try_reserve(pkt.len())
-                .map_err(|_| "Unable to allocate MPEG audio streaming buffer")?;
-            self.pending.extend_from_slice(pkt);
-        }
+        self.decode_chunk(pkt, None)
+    }
 
-        let mut pos = if !self.skipped_id3 && self.pending.len() >= 10 {
-            let start = skip_id3v2(&self.pending);
-            if start <= self.pending.len() {
-                self.skipped_id3 = true;
-                start
-            } else {
-                // Waiting for the remainder of the ID3v2 header.
+    pub fn push_bytes(&mut self, chunk: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        self.decode_chunk(chunk, Some(out)).map(|_| ())
+    }
+
+    fn decode_chunk(&mut self, chunk: &[u8], mut out: Option<&mut Vec<f32>>) -> Result<u64, String> {
+        if self.done || chunk.is_empty() {
+            return Ok(0);
+        }
+        let mut slice = chunk;
+        if let Some(rem) = self.id3_skip_remaining {
+            if rem > 0 {
+                if slice.len() <= rem {
+                    self.id3_skip_remaining = Some(rem - slice.len());
+                    return Ok(0);
+                }
+                slice = &slice[rem..];
+                self.id3_skip_remaining = Some(0);
+            }
+        }
+        let required = self.pending.len().checked_add(slice.len())
+            .ok_or("MPEG audio streaming buffer overflow")?;
+        if required > self.pending.capacity() {
+            self.pending_lease.resize("mkv-audio-mpeg-pending", required as u64, false)?;
+            self.pending.try_reserve_exact(slice.len())
+                .map_err(|_| "Unable to allocate MPEG audio streaming buffer")?;
+            self.pending_lease.resize("mkv-audio-mpeg-pending", self.pending.capacity() as u64, false)?;
+        }
+        self.pending.extend_from_slice(slice);
+        if self.id3_skip_remaining.is_none() {
+            if self.pending.len() < 10 {
                 return Ok(0);
             }
-        } else {
-            0
-        };
+            if &self.pending[..3] == b"ID3" {
+                let tag_len = skip_id3v2(&self.pending);
+                if tag_len <= self.pending.len() {
+                    self.pending.drain(..tag_len);
+                    self.id3_skip_remaining = Some(0);
+                } else {
+                    let rem = tag_len - self.pending.len();
+                    self.pending.clear();
+                    self.id3_skip_remaining = Some(rem);
+                    return Ok(0);
+                }
+            } else {
+                self.id3_skip_remaining = Some(0);
+            }
+        }
 
+        let mut pos = 0usize;
         let mut decoded_pcm_frames = 0u64;
         while pos + 4 <= self.pending.len() {
             if self.pending.len() - pos >= 128 && &self.pending[pos..pos + 3] == b"TAG" {
+                self.done = true;
                 pos = self.pending.len();
                 break;
             }
@@ -2155,6 +2183,9 @@ impl MpegAudioStreamDecoder {
                 self.scratch.clear();
                 decode_mp2_frame(frame, &h, &mut self.pqmf, &mut self.scratch)?;
                 let frames = (self.scratch.len() / self.channels.max(1)) as u64;
+                if let Some(out) = &mut out {
+                    out.extend_from_slice(&self.scratch);
+                }
                 self.scratch.clear();
                 decoded_pcm_frames = decoded_pcm_frames
                     .checked_add(frames)
@@ -2246,13 +2277,21 @@ impl MpegAudioStreamDecoder {
                         xr_ch[1][i] = (m - s) * inv_sqrt2;
                     }
                 }
+                let mut pcm = [[0.0f64; 576]; 2];
                 for ch in 0..self.channels {
-                    let _ = imdct_and_synth(
+                    pcm[ch] = imdct_and_synth(
                         &mut xr_ch[ch],
                         &gr_chs[ch],
                         &mut self.overlap[ch],
                         &mut self.pqmf[ch],
                     );
+                }
+                if let Some(out) = &mut out {
+                    for i in 0..576 {
+                        for channel in &pcm[..self.channels] {
+                            out.push(channel[i] as f32);
+                        }
+                    }
                 }
                 decoded_pcm_frames = decoded_pcm_frames
                     .checked_add(576)
@@ -2267,11 +2306,6 @@ impl MpegAudioStreamDecoder {
 
         if pos > 0 {
             self.pending.drain(..pos);
-            let _ = self.pending_lease.resize(
-                "mkv-audio-mpeg-pending",
-                self.pending.len() as u64,
-                false,
-            );
         }
         Ok(decoded_pcm_frames)
     }
