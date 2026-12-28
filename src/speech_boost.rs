@@ -1413,6 +1413,13 @@ mod tests {
             start.elapsed() < std::time::Duration::from_secs(5),
             "hum harmonic construction must break at Nyquist instead of looping 50M times"
         );
+        // Ultra-tiny hum frequency where nyquist / hum_frequency > 2^53 must
+        // also return in O(1) time without spinning in floating-point precision.
+        assert_eq!(hum_harmonics_below_nyquist(1e-13, 10, 48_000), 10);
+        assert_eq!(
+            hum_harmonics_below_nyquist(60.0, 50_000_000, 48_000),
+            399
+        );
     }
 
     #[test]
