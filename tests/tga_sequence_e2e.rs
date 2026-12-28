@@ -948,6 +948,122 @@ fn a_cancelled_rpc_export_leaves_nothing_behind_and_a_later_export_succeeds() {
     assert_eq!(frame.height, 48);
 }
 
+/// Overlapping per-export YOLO RPC calls on a real movie run concurrently
+/// without lifting the process-wide Standard memory ceiling for concurrent or
+/// subsequent Standard requests on the same server process.
+#[test]
+fn concurrent_per_export_yolo_and_standard_rpc_requests_stay_isolated() {
+    let dir = scratch("rpc-concurrent-yolo");
+    let source = still(&dir);
+    let reel = movie_at_rate(&dir, "reel.mp4", &[(&source, 1000)], 30, 1);
+
+    // Configure a tight Standard memory ceiling before starting the server.
+    cli(&dir, &["--settings-set", "memory_budget.ceiling_bytes=16384"]);
+    let (_server, rpc) = Rpc::start(&dir);
+
+    let yolo_a_dir = pictures(&dir, "yolo-a");
+    let yolo_b_dir = pictures(&dir, "yolo-b");
+    let std_dir = pictures(&dir, "standard-concurrent");
+
+    let (res_a, res_b, res_std) = thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            rpc.rpc_with_id(
+                json!(7001),
+                "tools/call",
+                json!({
+                    "name": "tga_sequence_export",
+                    "arguments": {
+                        "source": path_text(&reel),
+                        "output": path_text(&yolo_a_dir.join("a_%04d.tga")),
+                        "bit_depth": "24",
+                        "workers": 2,
+                        "yolo": true
+                    }
+                }),
+            )
+        });
+        let b = scope.spawn(|| {
+            rpc.rpc_with_id(
+                json!(7002),
+                "tools/call",
+                json!({
+                    "name": "tga_sequence_export",
+                    "arguments": {
+                        "source": path_text(&reel),
+                        "output": path_text(&yolo_b_dir.join("b_%04d.tga")),
+                        "bit_depth": "24",
+                        "workers": 2,
+                        "yolo": true
+                    }
+                }),
+            )
+        });
+        let s = scope.spawn(|| {
+            rpc.rpc_with_id(
+                json!(7003),
+                "tools/call",
+                json!({
+                    "name": "tga_sequence_export",
+                    "arguments": {
+                        "source": path_text(&source),
+                        "output": path_text(&std_dir.join("s_%04d.tga")),
+                        "bit_depth": "24",
+                        "workers": 1,
+                        "yolo": false
+                    }
+                }),
+            )
+        });
+        (a.join().unwrap(), b.join().unwrap(), s.join().unwrap())
+    });
+
+    assert_eq!(res_a["isError"], false, "overlapping YOLO A succeeds: {res_a}");
+    assert_eq!(res_b["isError"], false, "overlapping YOLO B succeeds: {res_b}");
+    assert!(yolo_a_dir.join("a_0000.tga").is_file());
+    assert!(yolo_a_dir.join("a_0029.tga").is_file());
+    assert!(yolo_b_dir.join("b_0000.tga").is_file());
+    assert!(yolo_b_dir.join("b_0029.tga").is_file());
+    let frame_a = read_back(&yolo_a_dir.join("a_0029.tga"));
+    let frame_b = read_back(&yolo_b_dir.join("b_0000.tga"));
+    assert_eq!((frame_a.width, frame_a.height), (64, 48));
+    assert_eq!((frame_b.width, frame_b.height), (64, 48));
+
+    // The concurrent Standard request must stay capped in Standard mode.
+    assert_eq!(
+        res_std["isError"],
+        json!(true),
+        "concurrent Standard RPC request must be refused under tight ceiling: {res_std}"
+    );
+    let err_text = res_std["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        err_text.contains("exceeding the available memory budget") && err_text.contains("Standard"),
+        "concurrent Standard refusal names the Standard budget: {err_text}"
+    );
+    assert_eq!(
+        fs::read_dir(&std_dir).unwrap().count(),
+        0,
+        "the refused concurrent Standard export writes nothing"
+    );
+
+    // A subsequent Standard call after both YOLO exports complete must also
+    // remain capped in Standard mode.
+    let after_dir = pictures(&dir, "standard-after");
+    let res_after = rpc.call(
+        "tga_sequence_export",
+        json!({
+            "source": path_text(&source),
+            "output": path_text(&after_dir.join("after_%04d.tga")),
+            "bit_depth": "24",
+            "workers": 1
+        }),
+    );
+    assert_eq!(
+        res_after["isError"],
+        json!(true),
+        "subsequent Standard RPC request remains capped: {res_after}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The native widget declaration
 // ---------------------------------------------------------------------------

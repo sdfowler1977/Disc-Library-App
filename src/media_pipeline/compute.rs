@@ -670,7 +670,15 @@ fn yolo_pool() -> &'static ThreadPool {
 }
 
 fn active_pool() -> &'static ThreadPool {
-    if disc_os_ffi::compute::is_yolo_compute_mode() {
+    if disc_library::memory_budget::local_config().is_some() {
+        if disc_library::memory_budget::shared_mode().is_yolo() {
+            yolo_pool()
+        } else {
+            standard_pool()
+        }
+    } else if disc_os_ffi::compute::is_yolo_compute_mode()
+        || disc_library::memory_budget::shared_mode().is_yolo()
+    {
         yolo_pool()
     } else {
         standard_pool()

@@ -284,18 +284,15 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Resolves the effective worker count: the multicore host CPU baseline by
-    /// default, bounded against oversubscription outside YOLO mode, and
-    /// uncapped when YOLO mode is active.
+    /// Resolves the effective worker count: an explicit positive worker count
+    /// is honored directly per R16 without artificial clamping, while `0`
+    /// selects the host's measured CPU core count so automatic and YOLO runs
+    /// use all available CPU cores.
     pub fn effective_workers(&self) -> usize {
-        let host = disc_library::memory_budget::host_cpu_cores().max(1);
-        let uncapped = self.yolo || disc_library::memory_budget::shared_config().mode.is_yolo();
         if self.workers == 0 {
-            host
-        } else if uncapped {
-            self.workers
+            disc_library::memory_budget::host_cpu_cores().max(1)
         } else {
-            self.workers.min(host)
+            self.workers
         }
     }
 }
@@ -778,6 +775,8 @@ struct TimelineSpan {
 /// reports the reel's true source rate.
 fn timeline_spans(
     settings: &Settings,
+    local_budget: Option<disc_library::memory_budget::BudgetConfig>,
+    effective_mode: disc_library::memory_budget::ResourceMode,
 ) -> Result<
     (
         Vec<TimelineSpan>,
@@ -829,10 +828,11 @@ fn timeline_spans(
         (PathBuf, disc_library::timeline_edl::Rational, u64, u32, u32),
     > = BTreeMap::new();
     for (name, reel_path) in &reels {
-        let frame = disc_library::preview_media_io::read_source_frame(
+        let frame = read_export_frame(
             reel_path,
             &disc_library::preview_media_io::FrameSelector::default(),
-            0,
+            local_budget,
+            effective_mode,
         )
         .map_err(|error| format!("{OPERATION_NAME}: reel {name}: {error}"))?;
         reel_info.insert(
@@ -975,19 +975,22 @@ fn source_frame_for_span(
 /// The pictures a request asks for, in the order they are written.
 fn plan_frames(
     settings: &Settings,
+    local_budget: Option<disc_library::memory_budget::BudgetConfig>,
+    effective_mode: disc_library::memory_budget::ResourceMode,
 ) -> Result<(Vec<PlannedFrame>, (i64, i64), (i64, i64), u32, u32), String> {
     let (spans, timeline_rate, reported_source_rate, width, height) =
         match settings.timeline.as_deref() {
-            Some(_) => timeline_spans(settings)?,
+            Some(_) => timeline_spans(settings, local_budget, effective_mode)?,
             None => {
                 let source = settings
                     .source
                     .as_deref()
                     .ok_or_else(|| format!("{OPERATION_NAME}: needs a source picture"))?;
-                let frame = disc_library::preview_media_io::read_source_frame(
+                let frame = read_export_frame(
                     source,
                     &disc_library::preview_media_io::FrameSelector::default(),
-                    0,
+                    local_budget,
+                    effective_mode,
                 )
                 .map_err(|error| format!("{OPERATION_NAME}: {}: {error}", source.display()))?;
                 let rate = source_frame_rate(&frame);
@@ -1348,6 +1351,8 @@ fn stage_frame(
     width: usize,
     height: usize,
     settings: &Settings,
+    local_budget: Option<disc_library::memory_budget::BudgetConfig>,
+    effective_mode: disc_library::memory_budget::ResourceMode,
     cancel: Option<&AtomicBool>,
 ) -> Result<StagedFrame, String> {
     check_cancelled(cancel)?;
@@ -1357,13 +1362,14 @@ fn stage_frame(
                 .map_err(|error| format!("{}: {error}", parent.display()))?;
         }
     }
-    let decoded = disc_library::preview_media_io::read_source_frame(
+    let decoded = read_export_frame(
         &frame.source,
         &disc_library::preview_media_io::FrameSelector {
             frame: Some(frame.source_frame),
             ..Default::default()
         },
-        0,
+        local_budget,
+        effective_mode,
     )
     .map_err(|error| format!("{OPERATION_NAME}: {}: {error}", frame.source.display()))?;
     check_cancelled(cancel)?;
@@ -1459,36 +1465,52 @@ fn commit_staged(staged: Vec<StagedFrame>) -> Result<Vec<WrittenFile>, String> {
     Ok(files)
 }
 
-/// Lifts the shared R16 budget policy to YOLO for the lifetime of a
-/// per-operation YOLO export, so the source probe and every worker run
-/// uncapped, and restores the previous configuration on drop. A global YOLO
-/// mode is already lifted and needs no change.
-struct YoloLift(Option<disc_library::memory_budget::BudgetConfig>);
-
-impl YoloLift {
-    fn new(yolo: bool) -> Self {
-        if !yolo {
-            return Self(None);
-        }
-        let previous = disc_library::memory_budget::shared_config();
-        if previous.mode.is_yolo() {
-            return Self(None);
-        }
-        let lifted = disc_library::memory_budget::BudgetConfig {
-            mode: disc_library::memory_budget::ResourceMode::Yolo,
-            ..previous
-        };
-        let _ = disc_library::memory_budget::apply_shared_config(lifted);
-        Self(Some(previous))
+/// Resolves the effective R16 resource mode for an export without modifying
+/// process-wide shared budget configuration.
+fn effective_budget_mode(settings: &Settings) -> disc_library::memory_budget::ResourceMode {
+    if settings.yolo {
+        disc_library::memory_budget::ResourceMode::Yolo
+    } else {
+        disc_library::memory_budget::effective_config().mode
     }
 }
 
-impl Drop for YoloLift {
-    fn drop(&mut self) {
-        if let Some(previous) = self.0.take() {
-            let _ = disc_library::memory_budget::apply_shared_config(previous);
-        }
+/// Builds the thread-local budget configuration override for this export.
+/// Per-export YOLO binds a thread-local `ResourceMode::Yolo` override without
+/// mutating process-wide shared configuration, so concurrent operations keep
+/// their own budgets and concurrent global budget changes are never clobbered.
+fn export_local_budget(
+    settings: &Settings,
+) -> Option<disc_library::memory_budget::BudgetConfig> {
+    if settings.yolo {
+        let base = disc_library::memory_budget::effective_config();
+        Some(disc_library::memory_budget::BudgetConfig {
+            mode: disc_library::memory_budget::ResourceMode::Yolo,
+            ..base
+        })
+    } else {
+        disc_library::memory_budget::local_config()
     }
+}
+
+/// Decodes one source picture under `effective_mode` and any per-export
+/// thread-local budget override without modifying process-wide shared budget
+/// configuration.
+fn read_export_frame(
+    path: &Path,
+    selector: &disc_library::preview_media_io::FrameSelector,
+    local_budget: Option<disc_library::memory_budget::BudgetConfig>,
+    effective_mode: disc_library::memory_budget::ResourceMode,
+) -> Result<disc_library::preview_media_io::FrameData, String> {
+    let override_config = local_budget.or_else(|| {
+        let current = disc_library::memory_budget::effective_config();
+        (current.mode != effective_mode).then_some(disc_library::memory_budget::BudgetConfig {
+            mode: effective_mode,
+            ..current
+        })
+    });
+    let _guard = override_config.map(disc_library::memory_budget::enter_local_config);
+    disc_library::preview_media_io::read_source_frame(path, selector, 0)
 }
 
 /// Reserves the export's R16 memory working set and fits the worker count to
@@ -1508,6 +1530,7 @@ fn reserve_export_memory(
     width: usize,
     height: usize,
     workers: usize,
+    effective_mode: disc_library::memory_budget::ResourceMode,
 ) -> Result<(usize, disc_library::memory_budget::HostMemoryLease), String> {
     let pixels = (width as u64).saturating_mul(height as u64);
     let bytes_per_pixel = settings.bit_depth.bytes_per_pixel() as u64;
@@ -1523,7 +1546,7 @@ fn reserve_export_memory(
     // plus numbers for the full lifetime of the export.
     let retained = (planned.len() as u64).saturating_mul(512);
 
-    if settings.yolo || disc_library::memory_budget::shared_config().mode.is_yolo() {
+    if settings.yolo || effective_mode.is_yolo() {
         return Ok((workers.max(1), disc_library::memory_budget::HostMemoryLease::empty()));
     }
 
@@ -1559,14 +1582,22 @@ pub fn export_with_cancel(
     cancel: Option<&AtomicBool>,
 ) -> Result<Report, String> {
     check_cancelled(cancel)?;
-    let _yolo_lift = YoloLift::new(settings.yolo);
-    let (planned, frame_rate, source_frame_rate, width, height) = plan_frames(settings)?;
+    let effective_mode = effective_budget_mode(settings);
+    let local_budget = export_local_budget(settings);
+    let (planned, frame_rate, source_frame_rate, width, height) =
+        plan_frames(settings, local_budget, effective_mode)?;
     check_cancelled(cancel)?;
     let width = width as usize;
     let height = height as usize;
     let requested_workers = settings.effective_workers();
-    let (workers, memory) =
-        reserve_export_memory(settings, &planned, width, height, requested_workers)?;
+    let (workers, memory) = reserve_export_memory(
+        settings,
+        &planned,
+        width,
+        height,
+        requested_workers,
+        effective_mode,
+    )?;
 
     let next = AtomicUsize::new(0);
     let staged: Mutex<Vec<StagedFrame>> = Mutex::new(Vec::new());
@@ -1574,37 +1605,49 @@ pub fn export_with_cancel(
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let abort = AtomicBool::new(false);
 
-    let drain = || loop {
-        if abort.load(Ordering::Acquire) || is_cancelled(cancel) {
-            abort.store(true, Ordering::Release);
-            break;
-        }
-        let index = next.fetch_add(1, Ordering::Relaxed);
-        let Some(frame) = planned.get(index) else { break };
-        let staging = staging_path_for(&frame.path, index as u64);
-        staged_paths
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(staging.clone());
-        let active_cancel = if cancel.is_some() { cancel } else { Some(&abort) };
-        match stage_frame(frame, &staging, width, height, settings, active_cancel) {
-            Ok(staged_frame) => {
-                if abort.load(Ordering::Acquire) || is_cancelled(cancel) {
+    let drain = || {
+        let _worker_budget = local_budget.map(disc_library::memory_budget::enter_local_config);
+        loop {
+            if abort.load(Ordering::Acquire) || is_cancelled(cancel) {
+                abort.store(true, Ordering::Release);
+                break;
+            }
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            let Some(frame) = planned.get(index) else { break };
+            let staging = staging_path_for(&frame.path, index as u64);
+            staged_paths
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(staging.clone());
+            let active_cancel = if cancel.is_some() { cancel } else { Some(&abort) };
+            match stage_frame(
+                frame,
+                &staging,
+                width,
+                height,
+                settings,
+                local_budget,
+                effective_mode,
+                active_cancel,
+            ) {
+                Ok(staged_frame) => {
+                    if abort.load(Ordering::Acquire) || is_cancelled(cancel) {
+                        abort.store(true, Ordering::Release);
+                        break;
+                    }
+                    staged
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(staged_frame);
+                }
+                Err(error) => {
                     abort.store(true, Ordering::Release);
+                    let mut guard = failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(error);
+                    }
                     break;
                 }
-                staged
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .push(staged_frame);
-            }
-            Err(error) => {
-                abort.store(true, Ordering::Release);
-                let mut guard = failure.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                if guard.is_none() {
-                    *guard = Some(error);
-                }
-                break;
             }
         }
     };
@@ -2211,7 +2254,8 @@ mod tests {
             source_frame: 0,
         }];
         let pre = shared_dispatch_host_bytes();
-        let (workers, lease) = reserve_export_memory(&settings, &planned, 64, 48, 4).unwrap();
+        let (workers, lease) =
+            reserve_export_memory(&settings, &planned, 64, 48, 4, ResourceMode::Standard).unwrap();
         assert!((1..=4).contains(&workers), "the worker count fits the budget");
         assert!(lease.bytes() > 0, "the reservation is live");
         assert_eq!(
@@ -2242,7 +2286,9 @@ mod tests {
         assert_eq!(status.mode, ResourceMode::Standard);
         let refused_folder = directory.join("refused");
         settings.output = refused_folder.join("shot_%04d.tga");
-        let err = reserve_export_memory(&settings, &planned, 64, 48, 4).unwrap_err();
+        let err =
+            reserve_export_memory(&settings, &planned, 64, 48, 4, ResourceMode::Standard)
+                .unwrap_err();
         assert!(
             err.contains("exceeding the available memory budget"),
             "the refusal names the budget: {err}"
@@ -2299,7 +2345,8 @@ mod tests {
             ceiling: Ceiling::Bytes(16 << 10),
             reserve: Some(0),
         });
-        let (workers, lease) = reserve_export_memory(&settings, &planned, 64, 48, 4).unwrap();
+        let (workers, lease) =
+            reserve_export_memory(&settings, &planned, 64, 48, 4, ResourceMode::Yolo).unwrap();
         assert_eq!(workers, 4, "YOLO runs at the requested worker count");
         assert_eq!(lease.bytes(), 0, "YOLO imposes no ceiling reservation");
         let before = shared_dispatch_host_bytes();
@@ -2319,14 +2366,16 @@ mod tests {
             ceiling: Ceiling::Bytes(16 << 10),
             reserve: Some(0),
         });
-        let standard_refused = reserve_export_memory(&settings, &planned, 64, 48, 4).is_err();
+        let standard_refused =
+            reserve_export_memory(&settings, &planned, 64, 48, 4, ResourceMode::Standard).is_err();
         assert!(
             standard_refused,
             "Standard mode refuses the tight ceiling that YOLO lifts"
         );
         let mut yolo = settings.clone();
         yolo.yolo = true;
-        let (workers, lease) = reserve_export_memory(&yolo, &planned, 64, 48, 4).unwrap();
+        let (workers, lease) =
+            reserve_export_memory(&yolo, &planned, 64, 48, 4, ResourceMode::Yolo).unwrap();
         assert_eq!(workers, 4, "the per-operation switch runs at the requested count");
         assert_eq!(lease.bytes(), 0, "the per-operation switch imposes no ceiling");
         let receipt = operation_with_cancel(
@@ -2341,6 +2390,249 @@ mod tests {
         .unwrap_or_else(|error| panic!("the per-operation YOLO export runs: {error}"));
         assert_eq!(receipt["yolo"], true, "the receipt discloses the lifted budget");
         assert_eq!(receipt["frames"], 1);
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    /// A real multi-frame H.264 movie written by the product's own slideshow
+    /// encoder, used to exercise overlapping multi-worker exports on real media.
+    fn real_movie(directory: &Path, still: &Path, name: &str, duration_ms: u64) -> PathBuf {
+        let output = directory.join(name);
+        crate::engine_cli::operation(
+            "photo_slideshow",
+            &json!({
+                "images": [{"path": still.to_string_lossy(), "duration_ms": duration_ms}],
+                "width": 64,
+                "height": 48,
+                "fps": 30,
+                "denominator": 1,
+                "transition": "cut",
+                "transition_ms": 0,
+                "motion": "still",
+                "output": output.to_string_lossy(),
+            })
+            .to_string(),
+        )
+        .unwrap_or_else(|error| panic!("the real H.264 fixture is written: {error}"));
+        assert!(output.is_file(), "the real H.264 fixture is written");
+        output
+    }
+
+    #[test]
+    fn explicit_workers_are_honored_without_clamping_and_yolo_auto_uses_all_cores() {
+        let host = disc_library::memory_budget::host_cpu_cores().max(1);
+        let mut settings = base_settings(PathBuf::from("out_%04d.tga"));
+        settings.yolo = false;
+        settings.workers = host + 3;
+        assert_eq!(
+            settings.effective_workers(),
+            host + 3,
+            "explicit user-requested worker counts are honored per R16 without clamping"
+        );
+
+        settings.yolo = true;
+        settings.workers = 0;
+        assert_eq!(
+            settings.effective_workers(),
+            host,
+            "YOLO without an explicit worker count uses all measured host CPU cores"
+        );
+    }
+
+    #[test]
+    fn per_export_yolo_keeps_shared_budget_isolated_across_concurrent_operations() {
+        use disc_library::memory_budget::{
+            apply_shared_config, budget_config_epoch, local_config, shared_config,
+            shared_dispatch_host_bytes, shared_mode, shared_status, BudgetConfig, Ceiling,
+            ResourceMode,
+        };
+        use std::sync::Barrier;
+
+        struct BudgetRestore(BudgetConfig);
+        impl Drop for BudgetRestore {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-concurrent-yolo");
+        let _restore = BudgetRestore(shared_config());
+
+        let directory = std::env::temp_dir().join("tga-sequence-concurrent-yolo");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let still = slate_still(&directory, "slate.png");
+        let movie = real_movie(&directory, &still, "reel.mp4", 1000);
+
+        let tight_standard = BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 << 10),
+            reserve: Some(0),
+        };
+        let _ = apply_shared_config(tight_standard);
+        let epoch_before = budget_config_epoch();
+        let reserved_before = shared_dispatch_host_bytes();
+
+        let mut yolo_a = base_settings(directory.join("yolo_a").join("a_%04d.tga"));
+        yolo_a.source = Some(movie.clone());
+        yolo_a.workers = 3;
+        yolo_a.yolo = true;
+
+        let mut yolo_b = base_settings(directory.join("yolo_b").join("b_%04d.tga"));
+        yolo_b.source = Some(movie.clone());
+        yolo_b.workers = 3;
+        yolo_b.yolo = true;
+
+        let mut standard = base_settings(directory.join("standard").join("s_%04d.tga"));
+        standard.source = Some(still.clone());
+        standard.workers = 1;
+        standard.yolo = false;
+
+        let start = Barrier::new(3);
+        let finished = AtomicUsize::new(0);
+        let observed_standard_refusals = AtomicUsize::new(0);
+
+        let (res_a, res_b) = std::thread::scope(|scope| {
+            let handle_a = scope.spawn(|| {
+                start.wait();
+                let res = export(&yolo_a);
+                finished.fetch_add(1, Ordering::Release);
+                res
+            });
+            let handle_b = scope.spawn(|| {
+                start.wait();
+                let res = export(&yolo_b);
+                finished.fetch_add(1, Ordering::Release);
+                res
+            });
+            let observer = scope.spawn(|| {
+                start.wait();
+                loop {
+                    assert_eq!(
+                        shared_config(),
+                        tight_standard,
+                        "per-export YOLO must never mutate process-wide shared_config"
+                    );
+                    assert_eq!(
+                        shared_mode(),
+                        ResourceMode::Standard,
+                        "concurrent threads must continue observing Standard mode"
+                    );
+                    assert_eq!(
+                        shared_status().mode,
+                        ResourceMode::Standard,
+                        "shared_status on concurrent threads must stay in Standard mode"
+                    );
+                    assert_eq!(
+                        budget_config_epoch(),
+                        epoch_before,
+                        "per-export YOLO must not bump process-wide budget_config_epoch"
+                    );
+                    let err = export(&standard).expect_err(
+                        "concurrent Standard export must still be refused under the tight ceiling",
+                    );
+                    assert!(
+                        err.contains("exceeding the available memory budget")
+                            && err.contains("Standard"),
+                        "unexpected concurrent Standard refusal: {err}"
+                    );
+                    observed_standard_refusals.fetch_add(1, Ordering::Relaxed);
+                    if finished.load(Ordering::Acquire) >= 2 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            });
+            observer.join().unwrap();
+            (handle_a.join().unwrap(), handle_b.join().unwrap())
+        });
+
+        let report_a = res_a.unwrap_or_else(|e| panic!("overlapping YOLO export A failed: {e}"));
+        let report_b = res_b.unwrap_or_else(|e| panic!("overlapping YOLO export B failed: {e}"));
+        assert_eq!(report_a.frames, 30);
+        assert_eq!(report_b.frames, 30);
+        assert!(report_a.yolo && report_b.yolo);
+        assert!(
+            observed_standard_refusals.load(Ordering::Relaxed) >= 1,
+            "concurrent Standard refusal was verified during overlapping YOLO exports"
+        );
+        assert_eq!(shared_config(), tight_standard);
+        assert_eq!(budget_config_epoch(), epoch_before);
+        assert_eq!(local_config(), None);
+        assert_eq!(shared_dispatch_host_bytes(), reserved_before);
+
+        // Restore the shared budget before reading back the written Targa
+        // frames under the default Standard reader.
+        drop(_restore);
+        assert_eq!(read_back(&report_a.files[0].path).width, 64);
+        assert_eq!(read_back(&report_b.files[29].path).height, 48);
+
+        std::fs::remove_dir_all(&directory).ok();
+    }
+
+    #[test]
+    fn per_export_yolo_does_not_overwrite_concurrent_shared_budget_change() {
+        use disc_library::memory_budget::{
+            apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,
+        };
+        use std::sync::Barrier;
+
+        struct BudgetRestore(BudgetConfig);
+        impl Drop for BudgetRestore {
+            fn drop(&mut self) {
+                let _ = apply_shared_config(self.0);
+            }
+        }
+
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("tga-sequence-concurrent-budget-update");
+        let _restore = BudgetRestore(shared_config());
+
+        let directory = std::env::temp_dir().join("tga-sequence-concurrent-budget-update");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).unwrap();
+        let still = slate_still(&directory, "slate.png");
+        let movie = real_movie(&directory, &still, "reel.mp4", 2000);
+
+        let initial = BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 << 10),
+            reserve: Some(0),
+        };
+        let updated = BudgetConfig {
+            mode: ResourceMode::Performance,
+            ceiling: Ceiling::Bytes(64 << 20),
+            reserve: Some(0),
+        };
+        let _ = apply_shared_config(initial);
+
+        let mut yolo = base_settings(directory.join("yolo").join("y_%04d.tga"));
+        yolo.source = Some(movie);
+        yolo.workers = 2;
+        yolo.yolo = true;
+
+        let start = Barrier::new(2);
+        let report = std::thread::scope(|scope| {
+            let export_handle = scope.spawn(|| {
+                start.wait();
+                export(&yolo)
+            });
+            start.wait();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let _ = apply_shared_config(updated);
+            export_handle.join().unwrap()
+        })
+        .unwrap_or_else(|e| panic!("per-export YOLO export failed during concurrent config update: {e}"));
+
+        assert_eq!(report.frames, 60);
+        assert!(report.yolo);
+        assert_eq!(read_back(&report.files[59].path).width, 64);
+        assert_eq!(
+            shared_config(),
+            updated,
+            "finishing a per-export YOLO run must never restore a stale shared budget config"
+        );
 
         std::fs::remove_dir_all(&directory).ok();
     }
