@@ -76,6 +76,32 @@ fn send(socket: &mut TcpStream, opcode: u8, payload: &[u8]) -> R<()> {
     socket.write_all(payload).s()
 }
 
+fn close(socket: &mut TcpStream, payload: &[u8]) -> R<()> {
+    // Reject oversized commands as soon as their length is known. Closing
+    // with unread data can reset TCP on Windows between the header and the
+    // status code. Send the entire control frame, half-close, then discard
+    // in-flight bytes without allocating for the peer's declared length.
+    debug_assert!(payload.len() <= 125);
+    let mut frame = [0u8; 127];
+    frame[0] = 0x88;
+    frame[1] = payload.len() as u8;
+    frame[2..2 + payload.len()].copy_from_slice(payload);
+    socket.write_all(&frame[..2 + payload.len()]).s()?;
+    socket.shutdown(std::net::Shutdown::Write).s()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut discard = [0u8; 8192];
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        if remaining.is_zero() || socket.set_read_timeout(Some(remaining)).is_err() {
+            break;
+        }
+        match socket.read(&mut discard) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    Ok(())
+}
+
 struct Input<'a> {
     socket: TcpStream,
     pending: &'a [u8],
@@ -192,7 +218,7 @@ pub fn serve(
             let len = chunk.len().min(size_usize - offset);
             input.read_exact(&mut chunk[..len]).s()?;
             if body.try_reserve(len).is_err() {
-                return send(&mut input.socket, 8, &1009u16.to_be_bytes());
+                return close(&mut input.socket, &1009u16.to_be_bytes());
             }
             body.extend(chunk[..len].iter().enumerate().map(|(i, b)| b ^ mask[(i + offset) % 4]));
             offset += len;
@@ -214,7 +240,7 @@ pub fn serve(
                         break 1007;
                     }
                 }
-                return send(&mut input.socket, 8, body);
+                return close(&mut input.socket, body);
             }
             9 => send(&mut input.socket, 10, body)?,
             10 => {}
@@ -235,7 +261,7 @@ pub fn serve(
             input.deadline = None;
         }
     };
-    send(&mut input.socket, 8, &code.to_be_bytes())
+    close(&mut input.socket, &code.to_be_bytes())
 }
 
 #[cfg(test)]

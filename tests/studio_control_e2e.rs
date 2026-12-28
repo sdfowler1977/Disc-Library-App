@@ -872,6 +872,18 @@ fn fragmented_commands_share_one_budget_and_control_frames_stay_independent() {
     client.send(1, &[b' '; 40]);
     client.send(128, &[b' '; 25]);
     assert_eq!(client.read(136), 1009u16.to_be_bytes());
+    // The close code and orderly EOF must arrive even if the client sent
+    // just a length, or already has several TCP packets in flight.
+    for len in [0, 65, 8192, 131072] {
+        let mut peer = server.client();
+        if len == 0 {
+            peer.0.get_mut().write_all(&[129, 255, 0, 0, 0, 1, 0, 0, 0, 0]).unwrap();
+        } else {
+            peer.send(129, &vec![b' '; len]);
+        }
+        assert_eq!(peer.read(136), 1009u16.to_be_bytes());
+        assert_eq!(peer.0.read(&mut [0]).unwrap(), 0);
+    }
     let mut next = server.client();
     next.send(129, br#"{"jsonrpc":"2.0","id":8,"method":"studio_status"}"#);
     let reply: Value = serde_json::from_slice(&next.read(129)).unwrap();
