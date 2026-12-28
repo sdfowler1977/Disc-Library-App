@@ -8339,6 +8339,26 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     } else {
         None
     };
+    // A Targa sequence reads one picture source or one timeline edit, so a
+    // saved path of the kind the request does not name is dropped rather than
+    // carried into a request that would refuse both at once.
+    let tga_sequence_excluded = if name == "tga_sequence_export" {
+        let named = |key: &str| {
+            explicit
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if named("timeline") {
+            Some(vec!["source".to_owned()])
+        } else if named("source") {
+            Some(vec!["timeline".to_owned()])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let delivery_action = if name == "network_delivery" {
         explicit
             .get("action")
@@ -8650,6 +8670,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "captions" => Some("captions."),
         "caption_burn_in" => Some("caption_burn_in."),
         "timecode_slate" => Some("timecode_slate."),
+        "tga_sequence_export" => Some("tga_sequence_export."),
         "animated_gif" => Some("animated_gif."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
@@ -8791,6 +8812,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             // carried into a request the action would refuse.
             if let Some(allowed) = &timecode_slate_allowed {
                 if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(excluded) = &tga_sequence_excluded {
+                if excluded.iter().any(|key| key == field) {
                     continue;
                 }
             }
@@ -9725,6 +9751,7 @@ fn run_operation_inner(
         "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
+        "tga_sequence_export" => crate::tga_sequence::operation(&x),
         "animated_gif" => {
             sync_memory_budget_settings()?;
             crate::animated_gif::operation(&x)
