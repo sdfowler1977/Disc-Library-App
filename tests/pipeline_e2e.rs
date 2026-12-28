@@ -3802,9 +3802,14 @@ mod caption_burn_in;
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
 mod stream;
-#[cfg(windows)]
+// The recording sink derives an extra speech-boost track from the primary
+// audio, so the derivation ships with the container on every platform.
+#[allow(dead_code)]
 #[path = "../src/audio_mastering.rs"]
 mod audio_mastering;
+#[allow(dead_code)]
+#[path = "../src/speech_boost.rs"]
+mod speech_boost;
 
 #[path = "../src/output_audit.rs"]
 mod output_audit;

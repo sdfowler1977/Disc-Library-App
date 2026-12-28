@@ -317,6 +317,8 @@ struct AudioState {
     /// silence so the two stay together.
     /// Offset in milliseconds to hold this audio track back via ISO BMFF `edts`/`elst`.
     lead_ms: u64,
+    /// Optional explicit default/enabled override (`tkhd` bit 0).
+    default_override: Option<bool>,
 }
 
 /// Preserve the rational picture rate while making an edit-list start
@@ -392,6 +394,7 @@ pub struct Mp4Writer {
     audio: Vec<AudioState>,
     subtitles: Vec<SubtitleState>,
     tags: MediaTags,
+    custom_ilst_body: Option<Vec<u8>>,
     chapters: Vec<MarkerSpan>,
     quicktime_brand: bool,
     exclusive: bool,
@@ -532,6 +535,7 @@ impl Mp4Writer {
             audio: Vec::new(),
             subtitles: Vec::new(),
             tags: tags.clone(),
+            custom_ilst_body: None,
             chapters: chapters.to_vec(),
             quicktime_brand,
             exclusive,
@@ -577,6 +581,17 @@ impl Mp4Writer {
         self.video_fourcc = *b"avc1";
         self.video_config_fourcc = *b"avcC";
         self.avcc_record = avcc_record;
+    }
+
+    /// Supply pre-encoded `ilst` item bytes (such as artist, album, lyrics,
+    /// and cover art) to be written directly inside `moov/udta/meta/ilst`
+    /// during [`Self::finish`] without a second full-file pass.
+    pub fn set_custom_ilst_body(&mut self, ilst_body: Vec<u8>) {
+        if ilst_body.is_empty() {
+            self.custom_ilst_body = None;
+        } else {
+            self.custom_ilst_body = Some(ilst_body);
+        }
     }
 
     /// Supply a custom visual sample entry fourcc (`avc1` / `hvc1`), its
@@ -654,8 +669,17 @@ impl Mp4Writer {
             header: Vec::new(),
             len_rel: 0,
             lead_ms: 0,
+            default_override: None,
         });
         index
+    }
+
+    /// Explicitly set whether an audio track is marked enabled/default in its
+    /// `tkhd` flags (`0x03` vs `0x02`).
+    pub fn set_audio_default(&mut self, track: usize, is_default: bool) {
+        if let Some(state) = self.audio.get_mut(track) {
+            state.default_override = Some(is_default);
+        }
     }
 
     /// Hold the track back by the given number of milliseconds.
@@ -1311,7 +1335,7 @@ impl Mp4Writer {
         }
         for (idx, &track) in order.iter().enumerate() {
             let track_id = first_audio_id + idx as u32;
-            let is_default = idx == 0;
+            let is_default = self.audio[track].default_override.unwrap_or(idx == 0);
             self.write_audio_trak_into(
                 &mut out,
                 track,
@@ -1359,7 +1383,7 @@ impl Mp4Writer {
             return Ok(());
         }
         let earliest = offsets.iter().copied().min().unwrap_or(0);
-        let shift = if earliest < 0 { -earliest } else { 0 };
+        let origin = earliest.min(0);
         let delta = self.picture_rate.map_or(VIDEO_SAMPLE_DELTA, |(_, d)| d);
         let ctts_pos = begin_full_box_into(out, b"ctts", 0, 0)?;
         let count_pos = out.len();
@@ -1368,7 +1392,10 @@ impl Mp4Writer {
         let mut cur_ticks: Option<u32> = None;
         let mut cur_len = 0u32;
         for &offset in offsets {
-            let ticks = (offset + shift) as u32 * delta + delay;
+            let ticks = offset.abs_diff(origin)
+                .checked_mul(delta)
+                .and_then(|ticks| ticks.checked_add(delay))
+                .ok_or("The picture composition offset exceeds the MP4 time field")?;
             match cur_ticks {
                 Some(prev) if prev == ticks => cur_len += 1,
                 Some(prev) => {
@@ -1866,25 +1893,42 @@ impl Mp4Writer {
     /// The item list, holding only the tags a player shows, plus the XMP
     /// metadata item when one was supplied.
     fn build_item_list(&self, xmp_offset: u64) -> Option<Vec<u8>> {
-        let mut items: Vec<Vec<u8>> = Vec::new();
-        let title = super::metadata::sanitize_text(&self.tags.title);
-        if !title.is_empty() {
-            items.push(ilst_text(b"\xa9nam", &title));
-        }
-        if let Some(show) = self.tags.show.as_deref() {
-            let show = super::metadata::sanitize_text(show);
-            if !show.is_empty() {
-                items.push(ilst_text(b"\xa9alb", &show));
+        let ilst_body = if let Some(custom) = self.custom_ilst_body.as_ref() {
+            if custom.is_empty() {
+                None
+            } else {
+                Some(custom.clone())
             }
-        }
-        if let Some(genre) = self.tags.genre.as_deref() {
-            let genre = super::metadata::sanitize_text(genre);
-            if !genre.is_empty() {
-                items.push(ilst_text(b"\xa9gen", &genre));
+        } else {
+            let mut items: Vec<Vec<u8>> = Vec::new();
+            let title = super::metadata::sanitize_text(&self.tags.title);
+            if !title.is_empty() {
+                items.push(ilst_text(b"\xa9nam", &title));
             }
-        }
+            if let Some(show) = self.tags.show.as_deref() {
+                let show = super::metadata::sanitize_text(show);
+                if !show.is_empty() {
+                    items.push(ilst_text(b"\xa9alb", &show));
+                }
+            }
+            if let Some(genre) = self.tags.genre.as_deref() {
+                let genre = super::metadata::sanitize_text(genre);
+                if !genre.is_empty() {
+                    items.push(ilst_text(b"\xa9gen", &genre));
+                }
+            }
+            if items.is_empty() {
+                None
+            } else {
+                let mut body = Vec::new();
+                for item in items {
+                    body.extend_from_slice(&item);
+                }
+                Some(body)
+            }
+        };
         let has_xmp = !self.xmp.is_empty();
-        if items.is_empty() && !has_xmp {
+        if ilst_body.is_none() && !has_xmp {
             return None;
         }
 
@@ -1897,12 +1941,8 @@ impl Mp4Writer {
 
         let mut meta_body = Vec::new();
         meta_body.extend_from_slice(&hdlr);
-        if !items.is_empty() {
-            let mut ilst_body = Vec::new();
-            for item in items {
-                ilst_body.extend_from_slice(&item);
-            }
-            let ilst = box_wrap(b"ilst", &ilst_body);
+        if let Some(body) = ilst_body {
+            let ilst = box_wrap(b"ilst", &body);
             meta_body.extend_from_slice(&ilst);
         }
         if has_xmp {
@@ -2535,7 +2575,8 @@ fn boxes(data: &[u8]) -> Vec<([u8; 4], (usize, usize))> {
     out
 }
 
-fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
+/// Find one box among the children of another box.
+pub fn find_box<'a>(data: &'a [u8], fourcc: &[u8; 4]) -> Option<&'a [u8]> {
     boxes(data)
         .into_iter()
         .find(|(code, _)| code == fourcc)
@@ -2560,7 +2601,7 @@ fn find_child_box<'a>(body: &'a [u8], offset: usize, fourcc: &[u8; 4]) -> Option
 ///
 /// The movie header carries the track tables, so a feature-length payload
 /// never has to be read into memory just to inspect what the file holds.
-fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
+pub fn top_level_box(path: &Path, wanted: &[u8; 4]) -> R<Vec<u8>> {
     let (data, _lease) = top_level_box_budgeted(path, wanted, true)?.into_parts();
     Ok(data)
 }
@@ -2623,7 +2664,8 @@ pub fn top_level_box_budgeted(path: &Path, wanted: &[u8; 4], yolo: bool) -> R<Ac
 
 /// Read the Nero chapter markers (`moov/udta/chpl`) of an existing MP4 file.
 pub fn read_chapters(path: &Path) -> R<Vec<MarkerSpan>> {
-    let moov_data = top_level_box(path, b"moov")?;
+    let yolo = disc_library::memory_budget::shared_config().mode.is_yolo();
+    let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
     let Some(udta) = find_box(&moov_data, b"udta") else {
         return Ok(Vec::new());
     };
@@ -2709,14 +2751,14 @@ pub fn read_mp4_title(path: &Path) -> R<Option<String>> {
 }
 
 #[derive(Clone, Copy)]
-struct TopLevelAtom {
-    tag: [u8; 4],
-    pos: u64,
-    header_len: u64,
-    size: u64,
+pub(crate) struct TopLevelAtom {
+    pub(crate) tag: [u8; 4],
+    pub(crate) pos: u64,
+    pub(crate) header_len: u64,
+    pub(crate) size: u64,
 }
 
-fn scan_top_level_atoms(file: &mut File, file_len: u64) -> R<Vec<TopLevelAtom>> {
+pub(crate) fn scan_top_level_atoms(file: &mut File, file_len: u64) -> R<Vec<TopLevelAtom>> {
     let mut atoms = Vec::new();
     let mut pos = 0u64;
     while pos + 8 <= file_len {

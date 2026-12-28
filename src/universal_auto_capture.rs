@@ -9,7 +9,7 @@
 //! The pipeline is one engine shared by both operating modes:
 //!
 //! - Standard Auto runs every automation feature: auto target lock-on, auto
-//!   black-bar crop on all four sides, auto upscaling to the OBS minimum
+//!   black-bar crop on all four sides, auto upscaling to the broadcast minimum
 //!   standard or better, and auto start/stop when playback begins or ends.
 //! - Professional keeps the same automation available and adds full manual
 //!   configuration on top: a pinned monitor, window or region, manual crop
@@ -93,6 +93,7 @@ pub const LOOKAHEAD_KEY: &str = "cap.universal_auto.lookahead";
 pub const CONTENT_START_STREAK_KEY: &str = "cap.universal_auto.content_start_streak";
 pub const CONTENT_END_STREAK_KEY: &str = "cap.universal_auto.content_end_streak";
 pub const STOP_AFTER_SECONDS_KEY: &str = "cap.universal_auto.stop_after_seconds";
+pub const DURATION_SECONDS_KEY: &str = "cap.universal_auto.duration_seconds";
 pub const MOTION_THRESHOLD_KEY: &str = "cap.universal_auto.motion_threshold";
 pub const SILENCE_THRESHOLD_DB_KEY: &str = "cap.universal_auto.silence_threshold_db";
 pub const CODEC_KEY: &str = "cap.universal_auto.codec";
@@ -103,7 +104,7 @@ pub const AUDIO_BITRATE_KBPS_KEY: &str = "cap.universal_auto.audio_bitrate_kbps"
 pub const ACCELERATORS_KEY: &str = "cap.universal_auto.accelerators";
 
 /// Every field the plan action accepts.
-pub const PLAN_FIELDS: [&str; 30] = [
+pub const PLAN_FIELDS: [&str; 31] = [
     "action",
     "mode",
     "source",
@@ -130,6 +131,7 @@ pub const PLAN_FIELDS: [&str; 30] = [
     "content_start_streak",
     "content_end_streak",
     "stop_after_seconds",
+    "duration_seconds",
     "auto_start",
     "auto_stop",
     "auto_crop",
@@ -609,11 +611,7 @@ impl AcceleratorInventory {
                     disc_os_ffi::media_linux::PixelFormat::Nv12 => "nv12",
                     disc_os_ffi::media_linux::PixelFormat::P010 => "p010",
                 };
-                let interface = match fam.interface {
-                    disc_os_ffi::media_linux::EncoderInterface::Nvenc => "nvenc",
-                    disc_os_ffi::media_linux::EncoderInterface::DriverLibrary => "vaapi",
-                    disc_os_ffi::media_linux::EncoderInterface::GraphicsInterface => "vulkan-video",
-                };
+                let interface = fam.interface.neutral_label();
                 media_encoders.push(json!({
                     "codec": codec,
                     "pixel_format": pixel_format,
@@ -1360,6 +1358,13 @@ impl SharedAutomation {
             0
         };
 
+        let limit = self.policy.stop_after_seconds;
+        if limit > 0 && pts_ms.saturating_sub(self.started_at_ms) >= u64::from(limit) * 1000 {
+            self.running = false;
+            events.push(AutomationEvent::Stopped(StopCause::DurationLimit));
+            return events;
+        }
+
         if !self.policy.auto_stop {
             return events;
         }
@@ -1373,11 +1378,6 @@ impl SharedAutomation {
             self.running = false;
             events.push(AutomationEvent::Stopped(StopCause::AudioSilence));
             return events;
-        }
-        let limit = self.policy.stop_after_seconds;
-        if limit > 0 && pts_ms.saturating_sub(self.started_at_ms) >= u64::from(limit) * 1000 {
-            self.running = false;
-            events.push(AutomationEvent::Stopped(StopCause::DurationLimit));
         }
         events
     }
@@ -1786,8 +1786,8 @@ fn rect_json(rect: Rect) -> Value {
 /// (R2).
 const STANDARD_RASTERS: [u32; 5] = [720, 1080, 1440, 2160, 4320];
 
-/// The OBS minimum-standard bitrate ladder in kbps at 30 fps, scaled by the
-/// raster's pixel count and the frame rate.
+/// The broadcast minimum-standard bitrate ladder in kbps at 30 fps, scaled by
+/// the raster's pixel count and the frame rate.
 fn ladder_kbps(height: u32, fps: u32) -> u64 {
     let base: u64 = match height {
         h if h <= 480 => 1_500,
@@ -2547,9 +2547,133 @@ impl LiveGrabber {
 /// The frame budget the plan action spends measuring the source.
 const MEASURE_FRAMES: usize = 8;
 
-/// The live capture safety cap: thirty minutes when the request carries no
-/// limit of its own, so a desktop with no playback cannot run forever.
-const LIVE_CAP_SECONDS: u32 = 30 * 60;
+/// Resolved capture duration / frame limit policy.
+///
+/// There is no hardcoded live capture ceiling (R16): duration is runtime-
+/// configurable through CLI, RPC, settings (`cap.universal_auto.duration_seconds`
+/// and `cap.universal_auto.stop_after_seconds`), and UI, and remains unbounded
+/// when unconfigured, under YOLO, or when governed by explicit `stop_after_seconds`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedCaptureLimit {
+    /// Hard frame limit for the capture loop, or `None` when unbounded.
+    pub frame_limit: Option<u64>,
+    /// Effective fixed duration limit in seconds (`0` when unbounded).
+    pub duration_seconds: u32,
+    /// Origin of the active limit (`"max_frames"`, `"duration_seconds"`,
+    /// `"settings_duration_seconds"`, `"stop_after_seconds"`,
+    /// `"yolo_unbounded"`, or `"unbounded"`).
+    pub source: &'static str,
+    /// True when no fixed frame/duration cap truncates the capture loop.
+    pub unbounded: bool,
+}
+
+impl ResolvedCaptureLimit {
+    pub fn to_json(self) -> Value {
+        json!({
+            "frame_limit": self.frame_limit,
+            "duration_seconds": self.duration_seconds,
+            "source": self.source,
+            "unbounded": self.unbounded,
+        })
+    }
+}
+
+/// Resolve the active capture duration / frame limit without any artificial
+/// live capture ceiling (R16).
+pub fn resolve_capture_limit(
+    profile: ResourceProfile,
+    fps: u32,
+    max_frames: Option<u32>,
+    request_duration_seconds: Option<u32>,
+    saved_duration_seconds: u32,
+    stop_after_seconds: u32,
+) -> R<ResolvedCaptureLimit> {
+    if let Some(mf) = max_frames {
+        return Ok(ResolvedCaptureLimit {
+            frame_limit: Some(u64::from(mf)),
+            duration_seconds: 0,
+            source: "max_frames",
+            unbounded: false,
+        });
+    }
+    if let Some(seconds) = request_duration_seconds {
+        if seconds == 0 {
+            let source = if stop_after_seconds > 0 {
+                "stop_after_seconds"
+            } else if profile == ResourceProfile::Yolo {
+                "yolo_unbounded"
+            } else {
+                "unbounded"
+            };
+            return Ok(ResolvedCaptureLimit {
+                frame_limit: None,
+                duration_seconds: 0,
+                source,
+                unbounded: true,
+            });
+        }
+        validate_duration_seconds("duration_seconds", seconds, fps)?;
+        let frames_limit = seconds.checked_mul(fps).ok_or_else(|| {
+            format!("The duration_seconds value {seconds} multiplied by fps {fps} overflows")
+        })?;
+        return Ok(ResolvedCaptureLimit {
+            frame_limit: Some(u64::from(frames_limit)),
+            duration_seconds: seconds,
+            source: "duration_seconds",
+            unbounded: false,
+        });
+    }
+    if profile == ResourceProfile::Yolo {
+        return Ok(ResolvedCaptureLimit {
+            frame_limit: None,
+            duration_seconds: 0,
+            source: if stop_after_seconds > 0 {
+                "stop_after_seconds"
+            } else {
+                "yolo_unbounded"
+            },
+            unbounded: true,
+        });
+    }
+    if stop_after_seconds > 0 {
+        return Ok(ResolvedCaptureLimit {
+            frame_limit: None,
+            duration_seconds: 0,
+            source: "stop_after_seconds",
+            unbounded: true,
+        });
+    }
+    if saved_duration_seconds > 0 {
+        validate_duration_seconds("duration_seconds", saved_duration_seconds, fps)?;
+        let frames_limit = saved_duration_seconds.checked_mul(fps).ok_or_else(|| {
+            format!(
+                "The duration_seconds setting value {saved_duration_seconds} multiplied by fps {fps} overflows"
+            )
+        })?;
+        return Ok(ResolvedCaptureLimit {
+            frame_limit: Some(u64::from(frames_limit)),
+            duration_seconds: saved_duration_seconds,
+            source: "settings_duration_seconds",
+            unbounded: false,
+        });
+    }
+    Ok(ResolvedCaptureLimit {
+        frame_limit: None,
+        duration_seconds: 0,
+        source: "unbounded",
+        unbounded: true,
+    })
+}
+
+/// Read the saved default `cap.universal_auto.duration_seconds` from the
+/// settings registry (`0` = unbounded).
+fn saved_duration_seconds() -> u32 {
+    crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|registry| registry.get_int(DURATION_SECONDS_KEY).ok())
+        .and_then(|value| u32::try_from(value).ok())
+        .unwrap_or(0)
+}
 
 /// Read one field of a request as text.
 fn field_text(fields: &Map<String, Value>, key: &str) -> R<Option<String>> {
@@ -3466,20 +3590,8 @@ enum ActiveVideoEncoder {
         encoder: RealAv1Encoder,
     },
     #[cfg(target_os = "linux")]
-    HwNvenc {
-        encoder: disc_os_ffi::media_linux::NvencLiveVideoEncoder,
-        config_record: Vec<u8>,
-        codec: OutputCodec,
-    },
-    #[cfg(target_os = "linux")]
-    HwVulkan {
-        encoder: disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder,
-        config_record: Vec<u8>,
-        codec: OutputCodec,
-    },
-    #[cfg(target_os = "linux")]
-    HwVaapi {
-        encoder: disc_os_ffi::media_linux::VaapiLiveVideoEncoder,
+    HwMedia {
+        encoder: disc_os_ffi::media_linux::PlatformLiveVideoEncoder,
         config_record: Vec<u8>,
         codec: OutputCodec,
     },
@@ -3509,9 +3621,7 @@ impl ActiveVideoEncoder {
         // measurement proves they produce a valid bitstream & config record.
         #[cfg(target_os = "linux")]
         if accel_policy.allows_media() && format.rate_control != OutputRateControl::Lossless {
-            use disc_os_ffi::media_linux::{
-                NvencLiveVideoEncoder, PixelFormat, VaapiLiveVideoEncoder, VideoCodec,
-            };
+            use disc_os_ffi::media_linux::{PlatformLiveVideoEncoder, PixelFormat, VideoCodec};
             let hw_codec = match format.codec {
                 OutputCodec::H264 => VideoCodec::H264,
                 OutputCodec::Hevc => VideoCodec::Hevc,
@@ -3521,50 +3631,7 @@ impl ActiveVideoEncoder {
                 OutputCodec::Av1 => 4usize,
                 OutputCodec::H264 | OutputCodec::Hevc => 11usize,
             };
-            fn probe_hw<E>(
-                enc: &mut E,
-                width: u32,
-                height: u32,
-                fps: u32,
-                min_cfg_len: usize,
-                initial: Option<Vec<u8>>,
-                encode_fn: impl Fn(
-                    &mut E,
-                    &[u8],
-                    u64,
-                    u64,
-                    bool,
-                ) -> R<Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>>,
-                flush_fn: impl Fn(&mut E) -> R<Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>>,
-            ) -> Option<Vec<u8>> {
-                if let Some(cfg) = initial.filter(|c| c.len() >= min_cfg_len) {
-                    return Some(cfg);
-                }
-                let y_len = (width as usize) * (height as usize);
-                let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
-                probe_nv12[y_len..].fill(128);
-                let dur_us = (1_000_000u64 / u64::from(fps.max(1))).max(1);
-                for i in 0..4u64 {
-                    if let Ok(frames) = encode_fn(enc, &probe_nv12, i * dur_us, dur_us, i == 0) {
-                        if let Some(cfg) = frames
-                            .into_iter()
-                            .find_map(|fr| fr.config_record)
-                            .filter(|c| c.len() >= min_cfg_len)
-                        {
-                            return Some(cfg);
-                        }
-                    }
-                }
-                flush_fn(enc).ok().and_then(|frames| {
-                    frames
-                        .into_iter()
-                        .find_map(|fr| fr.config_record)
-                        .filter(|c| c.len() >= min_cfg_len)
-                })
-            }
-
-            // 1. NVIDIA NVENC
-            if let Ok(mut enc) = NvencLiveVideoEncoder::open_codec(
+            if let Some((encoder, config_record)) = PlatformLiveVideoEncoder::open_probed_codec(
                 hw_codec,
                 PixelFormat::Nv12,
                 plan.width,
@@ -3572,115 +3639,13 @@ impl ActiveVideoEncoder {
                 plan.fps,
                 br_kbps,
                 gop,
+                min_cfg_len,
             ) {
-                let initial = enc.config_record();
-                if let Some(cfg) = probe_hw(
-                    &mut enc,
-                    plan.width,
-                    plan.height,
-                    plan.fps,
-                    min_cfg_len,
-                    initial,
-                    |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
-                    |e| e.flush_frames(),
-                ) {
-                    drop(enc);
-                    if let Ok(fresh) = NvencLiveVideoEncoder::open_codec(
-                        hw_codec,
-                        PixelFormat::Nv12,
-                        plan.width,
-                        plan.height,
-                        plan.fps,
-                        br_kbps,
-                        gop,
-                    ) {
-                        return Ok(ActiveVideoEncoder::HwNvenc {
-                            encoder: fresh,
-                            config_record: cfg,
-                            codec: format.codec,
-                        });
-                    }
-                }
-            }
-
-            // 2. Vulkan Video
-            if let Ok(mut enc) = disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
-                hw_codec,
-                PixelFormat::Nv12,
-                plan.width,
-                plan.height,
-                plan.fps,
-                br_kbps,
-                gop,
-            ) {
-                if let Some(cfg) = probe_hw(
-                    &mut enc,
-                    plan.width,
-                    plan.height,
-                    plan.fps,
-                    min_cfg_len,
-                    None,
-                    |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
-                    |e| e.flush_frames(),
-                ) {
-                    drop(enc);
-                    if let Ok(fresh) =
-                        disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
-                            hw_codec,
-                            PixelFormat::Nv12,
-                            plan.width,
-                            plan.height,
-                            plan.fps,
-                            br_kbps,
-                            gop,
-                        )
-                    {
-                        return Ok(ActiveVideoEncoder::HwVulkan {
-                            encoder: fresh,
-                            config_record: cfg,
-                            codec: format.codec,
-                        });
-                    }
-                }
-            }
-
-            // 3. VA-API
-            if let Ok(mut enc) = VaapiLiveVideoEncoder::open_codec(
-                hw_codec,
-                PixelFormat::Nv12,
-                plan.width,
-                plan.height,
-                plan.fps,
-                br_kbps,
-                gop,
-            ) {
-                if let Some(cfg) = probe_hw(
-                    &mut enc,
-                    plan.width,
-                    plan.height,
-                    plan.fps,
-                    min_cfg_len,
-                    None,
-                    |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
-                    |e| e.flush_frames(),
-                ) {
-                    drop(enc);
-                    if let Ok(fresh) = VaapiLiveVideoEncoder::open_codec(
-                        hw_codec,
-                        PixelFormat::Nv12,
-                        plan.width,
-                        plan.height,
-                        plan.fps,
-                        br_kbps,
-                        gop,
-                    ) {
-                        return Ok(ActiveVideoEncoder::HwVaapi {
-                            encoder: fresh,
-                            config_record: cfg,
-                            codec: format.codec,
-                        });
-                    }
-                }
+                return Ok(ActiveVideoEncoder::HwMedia {
+                    encoder,
+                    config_record,
+                    codec: format.codec,
+                });
             }
             fallbacks.push(format!(
                 "No compatible hardware {} encoder verified on host; falling back to owned CPU encoder",
@@ -3777,11 +3742,7 @@ impl ActiveVideoEncoder {
                 }
             }
             #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwNvenc { .. } => "nvenc",
-            #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwVulkan { .. } => "vulkan-video",
-            #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwVaapi { .. } => "vaapi",
+            ActiveVideoEncoder::HwMedia { encoder, .. } => encoder.backend_label(),
         }
     }
 
@@ -3791,9 +3752,7 @@ impl ActiveVideoEncoder {
             ActiveVideoEncoder::CpuHevc { .. } => OutputCodec::Hevc,
             ActiveVideoEncoder::CpuAv1 { .. } => OutputCodec::Av1,
             #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwNvenc { codec, .. }
-            | ActiveVideoEncoder::HwVulkan { codec, .. }
-            | ActiveVideoEncoder::HwVaapi { codec, .. } => *codec,
+            ActiveVideoEncoder::HwMedia { codec, .. } => *codec,
         };
         match codec {
             OutputCodec::H264 => (*b"avc1", *b"avcC", "V_MPEG4/ISO/AVC"),
@@ -3808,9 +3767,7 @@ impl ActiveVideoEncoder {
             ActiveVideoEncoder::CpuHevc { encoder, .. } => encoder.hvcc(),
             ActiveVideoEncoder::CpuAv1 { encoder } => encoder.av1c_record(),
             #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwNvenc { config_record, .. }
-            | ActiveVideoEncoder::HwVulkan { config_record, .. }
-            | ActiveVideoEncoder::HwVaapi { config_record, .. } => config_record.clone(),
+            ActiveVideoEncoder::HwMedia { config_record, .. } => config_record.clone(),
         }
     }
 
@@ -3896,39 +3853,7 @@ impl ActiveVideoEncoder {
                 }])
             }
             #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwNvenc { encoder, .. } => {
-                let t0 = std::time::Instant::now();
-                let nv12 = yuv420p_to_nv12(y, u, v, width, height);
-                let frames = encoder.encode_frame(&nv12, pts_us, dur_us, force_keyframe)?;
-                let elapsed = t0.elapsed().as_micros() as u64;
-                Ok(frames
-                    .into_iter()
-                    .map(|f| EncodedVideoPacket {
-                        sample: f.sample,
-                        keyframe: f.keyframe,
-                        threads: 1,
-                        elapsed_us: elapsed,
-                    })
-                    .collect())
-            }
-            #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwVulkan { encoder, .. } => {
-                let t0 = std::time::Instant::now();
-                let nv12 = yuv420p_to_nv12(y, u, v, width, height);
-                let frames = encoder.encode_frame(&nv12, pts_us, dur_us, force_keyframe)?;
-                let elapsed = t0.elapsed().as_micros() as u64;
-                Ok(frames
-                    .into_iter()
-                    .map(|f| EncodedVideoPacket {
-                        sample: f.sample,
-                        keyframe: f.keyframe,
-                        threads: 1,
-                        elapsed_us: elapsed,
-                    })
-                    .collect())
-            }
-            #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwVaapi { encoder, .. } => {
+            ActiveVideoEncoder::HwMedia { encoder, .. } => {
                 let t0 = std::time::Instant::now();
                 let nv12 = yuv420p_to_nv12(y, u, v, width, height);
                 let frames = encoder.encode_frame(&nv12, pts_us, dur_us, force_keyframe)?;
@@ -3952,29 +3877,7 @@ impl ActiveVideoEncoder {
             | ActiveVideoEncoder::CpuHevc { .. }
             | ActiveVideoEncoder::CpuAv1 { .. } => Ok(Vec::new()),
             #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwNvenc { encoder, .. } => Ok(encoder
-                .flush_frames()?
-                .into_iter()
-                .map(|f| EncodedVideoPacket {
-                    sample: f.sample,
-                    keyframe: f.keyframe,
-                    threads: 1,
-                    elapsed_us: 0,
-                })
-                .collect()),
-            #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwVulkan { encoder, .. } => Ok(encoder
-                .flush_frames()?
-                .into_iter()
-                .map(|f| EncodedVideoPacket {
-                    sample: f.sample,
-                    keyframe: f.keyframe,
-                    threads: 1,
-                    elapsed_us: 0,
-                })
-                .collect()),
-            #[cfg(target_os = "linux")]
-            ActiveVideoEncoder::HwVaapi { encoder, .. } => Ok(encoder
+            ActiveVideoEncoder::HwMedia { encoder, .. } => Ok(encoder
                 .flush_frames()?
                 .into_iter()
                 .map(|f| EncodedVideoPacket {
@@ -4254,12 +4157,17 @@ fn plan_action(fields: &Map<String, Value>) -> R<Value> {
         Some(f) => Some(validate_fps(f)?),
         None => None,
     };
+    let request_duration_seconds = field_non_negative(fields, "duration_seconds")?;
+    let default_duration_seconds = saved_duration_seconds();
     let source = field_text(fields, "source")?.map(PathBuf::from);
     let spec = target_spec(fields)?;
     let policy = policy_for(mode, fields)?;
+    let early_fps = fps_override.unwrap_or(30);
+    if let Some(seconds) = request_duration_seconds.filter(|&s| s > 0) {
+        validate_duration_seconds("duration_seconds", seconds, early_fps)?;
+    }
     if policy.stop_after_seconds > 0 {
-        let check_fps = fps_override.unwrap_or(30);
-        validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, check_fps)?;
+        validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, early_fps)?;
     }
 
     let (frames, target, _decoder, source_format, source_fps) =
@@ -4268,6 +4176,14 @@ fn plan_action(fields: &Map<String, Value>) -> R<Value> {
     if policy.stop_after_seconds > 0 {
         validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, fps)?;
     }
+    let duration_limit = resolve_capture_limit(
+        profile,
+        fps,
+        None,
+        request_duration_seconds,
+        default_duration_seconds,
+        policy.stop_after_seconds,
+    )?;
     let (bars, bars_min, bars_max) = measure_bars(&frames, &policy.bar_scan());
     let (width, height) = (frames[0].width, frames[0].height);
     let content = if policy.auto_crop {
@@ -4324,6 +4240,7 @@ fn plan_action(fields: &Map<String, Value>) -> R<Value> {
             "measured_frames": frames.len(),
         },
         "output": plan.to_json(),
+        "duration_limit": duration_limit.to_json(),
         "audio": audio_json,
         "accelerators": inventory.to_json(),
         "automation": automation_json(&policy, mode, false),
@@ -4552,7 +4469,8 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
         None => None,
     };
     let max_frames = field_positive(fields, "max_frames")?;
-    let duration_seconds = field_positive(fields, "duration_seconds")?;
+    let request_duration_seconds = field_non_negative(fields, "duration_seconds")?;
+    let default_duration_seconds = saved_duration_seconds();
     let source = field_text(fields, "source")?.map(PathBuf::from);
     let spec = target_spec(fields)?;
     let mut policy = policy_for(mode, fields)?;
@@ -4566,7 +4484,7 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
     // Validate duration limits early before opening media so overflowing inputs
     // fail immediately with a scoped error and never panic on multiplication.
     let early_fps = fps_override.unwrap_or(30);
-    if let Some(seconds) = duration_seconds {
+    if let Some(seconds) = request_duration_seconds.filter(|&s| s > 0) {
         validate_duration_seconds("duration_seconds", seconds, early_fps)?;
     }
     if policy.stop_after_seconds > 0 {
@@ -4589,9 +4507,14 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
                 Some((&profile_budget, is_yolo)),
             )?;
         let fps = validate_fps(fps_override.unwrap_or(source_fps))?;
-        if let Some(seconds) = duration_seconds {
-            validate_duration_seconds("duration_seconds", seconds, fps)?;
-        }
+        let duration_limit = resolve_capture_limit(
+            profile,
+            fps,
+            max_frames,
+            request_duration_seconds,
+            default_duration_seconds,
+            policy.stop_after_seconds,
+        )?;
         if policy.stop_after_seconds > 0 {
             validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, fps)?;
         }
@@ -4736,24 +4659,8 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
         };
         let grabber = target.as_ref().map(|t| LiveGrabber::new(t.rect));
 
-        // Checked frame limit calculation (overflow already prevented above).
-        let limit: Option<u64> = if let Some(mf) = max_frames {
-            Some(u64::from(mf))
-        } else if let Some(seconds) = duration_seconds {
-            let frames_limit = seconds.checked_mul(fps).ok_or_else(|| {
-                format!(
-                    "The duration_seconds value {seconds} multiplied by fps {fps} overflows"
-                )
-            })?;
-            Some(u64::from(frames_limit))
-        } else if grabber.is_some() {
-            let live_limit = LIVE_CAP_SECONDS
-                .checked_mul(fps)
-                .ok_or("Live capture safety limit overflows")?;
-            Some(u64::from(live_limit))
-        } else {
-            None
-        };
+        // Resolved frame/duration limit without any hardcoded live capture cap (R16).
+        let limit: Option<u64> = duration_limit.frame_limit;
         let mut ended_by_limit = false;
         let frame_step_ms = (1000 / u64::from(fps.max(1))).max(1);
 
@@ -5243,6 +5150,8 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
             "lookahead_frames_analyzed": lookahead_frames_analyzed,
             "lookahead_scene_cuts": lookahead_scene_cuts,
             "lookahead_qp_adjustments": lookahead_qp_adjustments,
+            "duration_unbounded": duration_limit.unbounded,
+            "duration_limit_source": duration_limit.source,
         });
 
         Ok(json!({
@@ -5257,6 +5166,7 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
             "bytes": bytes,
             "frames": written,
             "duration_ms": duration_ms,
+            "duration_limit": duration_limit.to_json(),
             "fps": plan.fps,
             "timing": plan.timing,
             "container": plan.container,
@@ -5386,7 +5296,7 @@ mod tests {
     }
 
     #[test]
-    fn the_output_plan_never_downsizes_and_hits_the_obs_floor() {
+    fn the_output_plan_never_downsizes_and_hits_the_broadcast_floor() {
         // A 640x360 picture targets the 720p floor, never the native height.
         let plan =
             auto_output_plan((640, 360), 30, ResourceProfile::Standard, None).expect("plan");
@@ -5604,7 +5514,7 @@ mod tests {
         assert_eq!(ResourceProfile::Yolo.workers(), cores);
         assert_eq!(ResourceProfile::Yolo.queue_depth(), 0);
         assert!(ResourceProfile::Standard.queue_depth() >= 4);
-        assert!(ResourceProfile::parse("turbo").is_err());
+        assert!(ResourceProfile::parse("unknown").is_err());
     }
 
     #[test]
@@ -5756,5 +5666,92 @@ mod tests {
             OutputRateControl::Crf
         );
         assert!(OutputRateControl::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn capture_duration_limit_has_no_artificial_live_cap_and_is_configurable() {
+        // Default (Standard/Performance, no configured limits) is unbounded:
+        // no 30-minute or other artificial ceiling applies.
+        let std_default =
+            resolve_capture_limit(ResourceProfile::Standard, 30, None, None, 0, 0).unwrap();
+        assert!(std_default.unbounded);
+        assert_eq!(std_default.frame_limit, None);
+        assert_eq!(std_default.duration_seconds, 0);
+        assert_eq!(std_default.source, "unbounded");
+
+        let perf_default =
+            resolve_capture_limit(ResourceProfile::Performance, 60, None, None, 0, 0).unwrap();
+        assert!(perf_default.unbounded);
+        assert_eq!(perf_default.frame_limit, None);
+
+        // YOLO lifts saved default duration limits so capture runs unbounded.
+        let yolo_lifted =
+            resolve_capture_limit(ResourceProfile::Yolo, 30, None, None, 1800, 0).unwrap();
+        assert!(yolo_lifted.unbounded);
+        assert_eq!(yolo_lifted.frame_limit, None);
+        assert_eq!(yolo_lifted.source, "yolo_unbounded");
+
+        // Explicit stop_after_seconds > 30 minutes (e.g. 2 hours) is never
+        // truncated by a competing live cap.
+        let long_stop =
+            resolve_capture_limit(ResourceProfile::Standard, 30, None, None, 600, 7200).unwrap();
+        assert!(long_stop.unbounded);
+        assert_eq!(long_stop.frame_limit, None);
+        assert_eq!(long_stop.source, "stop_after_seconds");
+
+        // Verify SharedAutomation honors stop_after_seconds past 30 minutes,
+        // both with auto_stop enabled and disabled.
+        for auto_stop in [true, false] {
+            let mut policy = AutomationPolicy::standard_auto();
+            policy.auto_start = false;
+            policy.auto_stop = auto_stop;
+            policy.stop_after_seconds = 7200;
+            let mut auto = SharedAutomation::new(policy);
+            assert!(auto.begin(0).is_some());
+            let active = FrameSignal {
+                content: true,
+                motion: 0.2,
+                audio_rms: -12.0,
+            };
+            // At 30 minutes (1,800,000 ms) and 1 hour (3,600,000 ms), recording stays active.
+            assert!(auto.observe(1_800_000, &active).is_empty());
+            assert!(auto.running());
+            assert!(auto.observe(3_600_000, &active).is_empty());
+            assert!(auto.running());
+            assert!(auto.observe(7_199_999, &active).is_empty());
+            assert!(auto.running());
+            // At exactly 2 hours (7,200,000 ms), stop_after_seconds stops cleanly.
+            assert_eq!(
+                auto.observe(7_200_000, &active),
+                vec![AutomationEvent::Stopped(StopCause::DurationLimit)]
+            );
+            assert!(!auto.running());
+        }
+
+        // Runtime-configured duration_seconds via settings works in Standard mode,
+        // and explicit request duration_seconds=0 overrides it back to unbounded.
+        let from_settings =
+            resolve_capture_limit(ResourceProfile::Standard, 30, None, None, 90, 0).unwrap();
+        assert!(!from_settings.unbounded);
+        assert_eq!(from_settings.duration_seconds, 90);
+        assert_eq!(from_settings.frame_limit, Some(2700));
+        assert_eq!(from_settings.source, "settings_duration_seconds");
+
+        let explicit_unbounded =
+            resolve_capture_limit(ResourceProfile::Standard, 30, None, Some(0), 90, 0).unwrap();
+        assert!(explicit_unbounded.unbounded);
+        assert_eq!(explicit_unbounded.frame_limit, None);
+        assert_eq!(explicit_unbounded.source, "unbounded");
+
+        // Explicit duration_seconds past 30 minutes (e.g. 5400s = 90 min) is accepted.
+        let explicit_long =
+            resolve_capture_limit(ResourceProfile::Standard, 30, None, Some(5400), 0, 0).unwrap();
+        assert!(!explicit_long.unbounded);
+        assert_eq!(explicit_long.duration_seconds, 5400);
+        assert_eq!(explicit_long.frame_limit, Some(5400 * 30));
+        assert_eq!(explicit_long.source, "duration_seconds");
+
+        // Overflowing duration_seconds still returns a clean error without panicking.
+        assert!(resolve_capture_limit(ResourceProfile::Standard, 30, None, Some(u32::MAX), 0, 0).is_err());
     }
 }

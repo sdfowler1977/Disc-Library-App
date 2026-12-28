@@ -1755,6 +1755,31 @@ pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, S
     read_matroska_audio_tracks(path, &mut ParseBudget::system())
 }
 
+/// Read every Matroska audio track in exact physical container order alongside
+/// its real `FlagDefault` (`0x88`) value, without English-first re-sorting.
+pub(crate) fn read_matroska_audio_tracks_in_order(
+    path: &Path,
+) -> Result<Vec<(Soundtrack, bool)>, String> {
+    let mut budget = ParseBudget::system();
+    let mut file = File::open(path).map_err(|e| e.to_string())?;
+    let header = scan_matroska_header_and_clusters(&mut file, &mut budget.clone())?;
+    let count = header.tracks.iter().filter(|t| t.kind == 2).count();
+    drop(header);
+    let mut out = Vec::new();
+    budget.reserve(&mut out, count)?;
+    for idx in 0..count {
+        let (track, is_default, _, _) = read_matroska_audio_track_inner(
+            path,
+            idx,
+            Some(budget.remaining() as u64),
+            false,
+        )?;
+        budget.claim_items::<f32>(track.samples.capacity())?;
+        out.push((track, is_default));
+    }
+    Ok(out)
+}
+
 pub(crate) fn read_matroska_rgba(
     path: &Path,
     decode_sound: bool,
@@ -2150,21 +2175,34 @@ pub(crate) fn read_matroska_audio_track(
     track_index: usize,
     budget_bytes: Option<u64>,
 ) -> Result<(Soundtrack, u64, u64), String> {
+    let (sound, _, bytes_read, decode_peak_bytes) =
+        read_matroska_audio_track_inner(path, track_index, budget_bytes, true)?;
+    Ok((sound, bytes_read, decode_peak_bytes))
+}
+
+fn read_matroska_audio_track_inner(
+    path: &Path,
+    track_index: usize,
+    budget_bytes: Option<u64>,
+    sort_english_first: bool,
+) -> Result<(Soundtrack, bool, u64, u64), String> {
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let mut budget = ParseBudget::system().limited_to(budget_bytes);
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
     let mut audio_tracks: Vec<_> = header.tracks.iter().filter(|t| t.kind == 2).collect();
     let limit = budget.remaining();
     let budget_bytes = Some(limit as u64);
-    audio_tracks.sort_by_key(|track| {
-        let english = track.language.eq_ignore_ascii_case(b"eng");
-        match (english, track.default_track) {
-            (true, true) => 0,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => 3,
-        }
-    });
+    if sort_english_first {
+        audio_tracks.sort_by_key(|track| {
+            let english = track.language.eq_ignore_ascii_case(b"eng");
+            match (english, track.default_track) {
+                (true, true) => 0,
+                (true, false) => 1,
+                (false, true) => 2,
+                (false, false) => 3,
+            }
+        });
+    }
     let track = audio_tracks
         .get(track_index)
         .ok_or_else(|| format!("Matroska audio track {track_index} does not exist"))?;
@@ -2355,7 +2393,7 @@ pub(crate) fn read_matroska_audio_track(
             ));
         }
     }
-    Ok((sound, bytes_read, decode_peak_bytes))
+    Ok((sound, track.default_track, bytes_read, decode_peak_bytes))
 }
 
 fn read_matroska_inner(

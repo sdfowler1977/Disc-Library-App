@@ -7,7 +7,7 @@
 //! interface: no mocks, no program outside the package. The legs prove each
 //! requirement: service-agnostic capture, automatic screen/window/region
 //! grabbing with multi-monitor support, black-bar detection and cropping with
-//! zero residual on all four sides, upscaling at the OBS minimum standard
+//! zero residual on all four sides, upscaling at the broadcast minimum standard
 //! under every resource profile, the shared automation in both modes, and the
 //! complete wiring into CLI, bridge/RPC/MCP, the settings registry, and the
 //! native UI widget declaration.
@@ -316,10 +316,10 @@ impl Drop for Serve {
 }
 
 /// Requirement 3 and 4: the plan measures the bars on every side of the real
-/// letterboxed source and plans the OBS-floor upscaling, never the native
+/// letterboxed source and plans the broadcast-floor upscaling, never the native
 /// 192-pixel height.
 #[test]
-fn the_plan_measures_bars_on_every_side_and_plans_the_obs_floor() {
+fn the_plan_measures_bars_on_every_side_and_plans_the_broadcast_floor() {
     let scratch = Scratch::new("plan");
     let source = letterboxed_source(&scratch.dir, "source.mp4");
     let receipt = run_plan(&scratch.dir, &source);
@@ -356,7 +356,7 @@ fn the_plan_measures_bars_on_every_side_and_plans_the_obs_floor() {
     assert_eq!(plan["height"], json!(720));
     assert_eq!(plan["width"], json!(1020));
     assert!(plan["scale"].as_f64().unwrap() > 1.0);
-    // The OBS minimum standard for 720p30: the ladder's 4500 kbps floor.
+    // The broadcast minimum standard for 720p30: the ladder's 4500 kbps floor.
     assert_eq!(plan["bitrate_kbps"], json!(4500));
     assert_eq!(plan["keyframe_interval_seconds"], json!(2));
     // Requirement 4: the Standard profile envelope derives bounded multicore
@@ -386,7 +386,7 @@ fn the_plan_measures_bars_on_every_side_and_plans_the_obs_floor() {
     assert_eq!(automation["manual_crop"], json!(false));
 }
 
-/// Requirement 3 and 4, end to end: the capture writes one Premiere-ready
+/// Requirement 3 and 4, end to end: the capture writes one edit-ready
 /// MP4 with the bars cropped to zero residual and the picture upscaled, and a
 /// second pass over the written file finds no bar left at all.
 #[test]
@@ -576,6 +576,8 @@ fn the_settings_registry_carries_the_defaults_and_accepts_an_operator_change() {
         ("cap.universal_auto.workers", json!(0)),
         ("cap.universal_auto.queue_depth", json!(0)),
         ("cap.universal_auto.lookahead", json!(-1)),
+        ("cap.universal_auto.stop_after_seconds", json!(0)),
+        ("cap.universal_auto.duration_seconds", json!(0)),
     ] {
         let row = rows
             .iter()
@@ -860,7 +862,7 @@ fn the_live_desktop_locks_a_target_and_measures_it() {
     let rect = &target["rect"];
     assert!(rect["width"].as_u64().unwrap() > 0);
     assert!(rect["height"].as_u64().unwrap() > 0);
-    // The live picture is planned like any other: the OBS floor and the
+    // The live picture is planned like any other: the broadcast floor and the
     // shared automation.
     let plan = &receipt["output"];
     assert_eq!(plan["timing"], json!("cfr"));
@@ -2133,4 +2135,217 @@ fn accelerators_enabled_by_default_with_yolo_compute_and_truthful_cpu_fallback()
             .starts_with("cpu-"),
         "explicit cpu policy must use CPU encoder: {cpu_exec}"
     );
+}
+
+/// Regression 10 (R16): Capture duration has no artificial 30-minute ceiling,
+/// is runtime-configurable through settings, CLI, and RPC/MCP, and stays
+/// unbounded under YOLO and explicit `stop_after_seconds` on real media.
+#[test]
+fn duration_is_runtime_configurable_and_unbounded_under_yolo_and_stop_after() {
+    let scratch = Scratch::new("duration-r16");
+
+    // Author a real 4-second (60 frames @ 15 fps) letterboxed H.264 MP4 fixture.
+    let source = scratch.dir.join("four-seconds.mp4");
+    {
+        let (w, h, bars, fps, total_frames) = (320usize, 240usize, 24usize, 15u32, 60usize);
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(w, h, fps, 1_500);
+        cfg.rate_control = RateControlMode::Cqp { qp: 22 };
+        cfg.use_cabac = false;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let mut writer =
+            Mp4Writer::create(&source, w as u32, h as u32, fps, &MediaTags::default(), &[])
+                .expect("create 4-second source MP4");
+        writer.set_video_config(enc.avcc_record());
+        let mut rgb = vec![0u8; w * h * 3];
+        for frame_idx in 0..total_frames {
+            rgb.fill(0);
+            for row in bars..h - bars {
+                for col in bars..w - bars {
+                    let off = (row * w + col) * 3;
+                    rgb[off] = (120 + ((col + frame_idx * 5) % 100)) as u8;
+                    rgb[off + 1] = (100 + ((row + frame_idx * 3) % 100)) as u8;
+                    rgb[off + 2] = 170;
+                }
+            }
+            let (y, u, v) = disc_library::media_pipeline::color::rgb24_to_yuv420p(&rgb, w, h)
+                .expect("rgb to yuv");
+            let pts_us = frame_idx as u64 * (1_000_000 / u64::from(fps));
+            let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, pts_us, frame_idx % 15 == 0);
+            writer
+                .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                .expect("write sample");
+        }
+        writer.finish().expect("finish 4-second source MP4");
+    }
+
+    // 1. Default plan has no artificial cap (unbounded = true).
+    let default_plan = run_plan(&scratch.dir, &source);
+    assert_eq!(default_plan["duration_limit"]["unbounded"], json!(true));
+    assert_eq!(default_plan["duration_limit"]["source"], json!("unbounded"));
+    assert_eq!(default_plan["duration_limit"]["frame_limit"], Value::Null);
+
+    // 2. Settings runtime configuration: set cap.universal_auto.duration_seconds=1.
+    let set = cli(
+        &scratch.dir,
+        &["--settings-set", "cap.universal_auto.duration_seconds=1"],
+    );
+    assert_eq!(set["value"], json!(1));
+
+    let settings_plan = run_plan(&scratch.dir, &source);
+    assert_eq!(settings_plan["duration_limit"]["unbounded"], json!(false));
+    assert_eq!(settings_plan["duration_limit"]["duration_seconds"], json!(1));
+    assert_eq!(
+        settings_plan["duration_limit"]["source"],
+        json!("settings_duration_seconds")
+    );
+    assert_eq!(settings_plan["duration_limit"]["frame_limit"], json!(15));
+
+    // Real capture under Standard honors saved duration_seconds=1 (15 frames).
+    let settings_out = scratch.dir.join("settings-1s.mp4");
+    let settings_cap = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": settings_out.to_string_lossy(),
+                "auto_start": false,
+                "auto_stop": false,
+                "auto_upscale": false,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(settings_cap["frames"], json!(15));
+    assert_eq!(settings_cap["duration_limit"]["unbounded"], json!(false));
+    assert_eq!(
+        settings_cap["execution"]["duration_limit_source"],
+        json!("settings_duration_seconds")
+    );
+    assert!(settings_out.is_file());
+
+    // 3. YOLO lifts the saved default duration cap and captures the full 60 frames.
+    let yolo_out = scratch.dir.join("yolo-unbounded.mp4");
+    let yolo_cap = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": yolo_out.to_string_lossy(),
+                "resource_profile": "yolo",
+                "auto_start": false,
+                "auto_stop": false,
+                "auto_upscale": false,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(yolo_cap["frames"], json!(60));
+    assert_eq!(yolo_cap["duration_limit"]["unbounded"], json!(true));
+    assert_eq!(
+        yolo_cap["duration_limit"]["source"],
+        json!("yolo_unbounded")
+    );
+    assert_eq!(yolo_cap["execution"]["duration_unbounded"], json!(true));
+    assert!(yolo_out.is_file());
+
+    // 4. RPC/MCP: explicit duration_seconds=0 overrides saved setting to unbounded;
+    //    explicit duration_seconds=2 captures 30 frames; explicit stop_after_seconds
+    //    above 30 minutes (7200s) is accepted without a 30-minute ceiling.
+    let server = Serve::start(scratch.dir.clone());
+    let rpc_unbounded_out = scratch.dir.join("rpc-unbounded.mp4");
+    let rpc_unbounded = server.ok(
+        "universal_auto_capture",
+        json!({
+            "input": {
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": rpc_unbounded_out.to_string_lossy(),
+                "duration_seconds": 0,
+                "auto_start": false,
+                "auto_stop": false,
+                "auto_upscale": false,
+            }
+        }),
+    );
+    assert_eq!(rpc_unbounded["frames"], json!(60));
+    assert_eq!(rpc_unbounded["duration_limit"]["unbounded"], json!(true));
+
+    let rpc_2s_out = scratch.dir.join("rpc-2s.mp4");
+    let rpc_2s = server.ok(
+        "universal_auto_capture",
+        json!({
+            "input": {
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": rpc_2s_out.to_string_lossy(),
+                "duration_seconds": 2,
+                "auto_start": false,
+                "auto_stop": false,
+                "auto_upscale": false,
+            }
+        }),
+    );
+    assert_eq!(rpc_2s["frames"], json!(30));
+    assert_eq!(rpc_2s["duration_limit"]["duration_seconds"], json!(2));
+    assert_eq!(rpc_2s["duration_limit"]["source"], json!("duration_seconds"));
+
+    let rpc_long_plan = server.ok(
+        "universal_auto_capture",
+        json!({
+            "input": {
+                "action": "plan",
+                "source": source.to_string_lossy(),
+                "stop_after_seconds": 7200,
+            }
+        }),
+    );
+    assert_eq!(rpc_long_plan["duration_limit"]["unbounded"], json!(true));
+    assert_eq!(
+        rpc_long_plan["duration_limit"]["source"],
+        json!("stop_after_seconds")
+    );
+    assert_eq!(
+        rpc_long_plan["automation"]["stop_after_seconds"],
+        json!(7200)
+    );
+
+    // 5. Explicit stop_after_seconds=2 with auto_stop=false stops cleanly at ~2s
+    //    via DurationLimit without being overridden by saved duration_seconds=1.
+    let stop_after_out = scratch.dir.join("stop-after-2s.mp4");
+    let stop_after_cap = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": stop_after_out.to_string_lossy(),
+                "stop_after_seconds": 2,
+                "auto_start": false,
+                "auto_stop": false,
+                "auto_upscale": false,
+            })
+            .to_string(),
+        ],
+    );
+    let stop_frames = stop_after_cap["frames"].as_u64().unwrap();
+    assert!(
+        (29..=32).contains(&stop_frames),
+        "stop_after_seconds=2 at 15fps must record ~30 frames (not 15 or 60), got {stop_frames}"
+    );
+    assert_eq!(
+        stop_after_cap["duration_limit"]["source"],
+        json!("stop_after_seconds")
+    );
+    let events = stop_after_cap["automation"]["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| e["cause"] == json!("duration_limit")),
+        "stop_after_seconds must record a duration_limit stop event: {events:?}"
+    );
+    assert!(stop_after_out.is_file());
 }
