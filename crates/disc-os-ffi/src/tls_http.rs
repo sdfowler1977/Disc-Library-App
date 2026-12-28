@@ -87,9 +87,9 @@ pub fn send_cancellable(request: &Request<'_>, cancel: &AtomicBool) -> Result<Re
     }
 }
 
-/// A TLS 1.2/1.3 client stream over TCP with SNI and Root CA verification
-/// (Schannel on Windows, self-contained pure-Rust TLS on Linux). Used for
-/// encrypted HTTPS radio/podcast capture and `rtmps://` streaming.
+/// A verified TLS 1.2/1.3 client stream over TCP with SNI and Root CA
+/// verification (Schannel on Windows, self-contained pure-Rust TLS on Linux).
+/// Used for encrypted HTTPS web-page/radio/podcast capture and `rtmps://` streaming.
 pub struct TlsStream {
     #[cfg(windows)]
     inner: win_schannel::SchannelStream,
@@ -123,6 +123,23 @@ impl TlsStream {
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (host, port, timeout, low_latency);
+            Err("Native TLS stream is not available in this build".into())
+        }
+    }
+
+    /// Verify the named peer on a caller-connected socket. The caller may
+    /// pin a vetted address without losing SNI or resolving the name again.
+    pub fn from_tcp(host: &str, socket: std::net::TcpStream) -> Result<Self, String> {
+        let name = host.trim_start_matches('[').trim_end_matches(']');
+        #[cfg(windows)]
+        let inner = win_schannel::SchannelStream::from_tcp(name, socket)?;
+        #[cfg(target_os = "linux")]
+        let inner = system_tls::LinuxTlsStream::from_tcp(name, socket)?;
+        #[cfg(any(windows, target_os = "linux"))]
+        { Ok(Self { inner }) }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = (name, socket);
             Err("Native TLS stream is not available in this build".into())
         }
     }
@@ -778,6 +795,10 @@ mod win_schannel {
                 .set_write_timeout(Some(timeout))
                 .map_err(|e| format!("Could not set TLS write timeout: {e}"))?;
 
+            Self::from_tcp(clean_host, socket)
+        }
+
+        pub(super) fn from_tcp(clean_host: &str, socket: TcpStream) -> Result<Self, String> {
             let custom_ca = load_custom_ca_from_env()?;
             let validation_flag = if custom_ca.is_some() {
                 SCH_CRED_MANUAL_CRED_VALIDATION
@@ -1684,6 +1705,7 @@ mod system_tls {
     use super::{Reply, Request};
     use crate::pure_tls::{self, PureTlsStream};
     use std::io::{Read, Write};
+    use std::net::TcpStream;
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
@@ -1700,6 +1722,12 @@ mod system_tls {
         ) -> Result<Self, String> {
             Ok(Self {
                 inner: PureTlsStream::connect(host, port, timeout, low_latency)?,
+            })
+        }
+
+        pub(super) fn from_tcp(clean_host: &str, socket: TcpStream) -> Result<Self, String> {
+            Ok(Self {
+                inner: PureTlsStream::from_tcp(clean_host, socket)?,
             })
         }
 
@@ -1736,10 +1764,247 @@ mod system_tls {
 
     #[cfg(test)]
     mod tests {
-        use super::super::send;
-        use crate::pure_tls::{chunked_complete, dechunk, framing, head, status_code, Framing};
+        use super::super::{send, TlsStream};
         use super::*;
-        use std::net::TcpListener;
+        use crate::pure_tls::{chunked_complete, dechunk, framing, head, status_code, Framing};
+        use crate::tls_rust::client::TestTlsServer;
+        use std::{
+            fs,
+            net::{TcpListener, TcpStream},
+            path::PathBuf,
+            sync::atomic::Ordering,
+            thread,
+            time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+        };
+
+        static SSL_CERT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+        /// A certificate for the test peer, trusted through SSL_CERT_FILE.
+        const CERTIFICATE: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDNzCCAh+gAwIBAgIUO4u4PNAVwpLIDrRBU/Mb4Hnv+4AwDQYJKoZIhvcNAQEL
+BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MCAXDTI2MTIxOTE2MTk1NloYDzIxMjYx
+MTI1MTYxOTU2WjAUMRIwEAYDVQQDDAlsb2NhbGhvc3QwggEiMA0GCSqGSIb3DQEB
+AQUAA4IBDwAwggEKAoIBAQDBABleFU8IKzqWp0Plalo6eYVpy/yuk6Kps77+xRRV
+6xEICX2yyKXNxxAY1g0Hfba9Kvx+hJJ4VpVRrKu4P/yYH5acDjZsQYIVFHotrdmu
+0hh7fOpmUJeNqvsiuWEz6/KS3n4v6i3fhnE0pmUz48SekoR9KxuAzBlo+5C8VeZ2
+PlBSbSpHEVeTJSAWkJIMDicSbYsTRQydt5kImUsv7OiukwvlD+z79QAbDwBfnQgX
+a5FaLSlxRtmjlLKGDHAao0jWuQc57wiYmE74ovqlLcDvlofwHQfLZjqkXhMFOU5l
+f1zynqudFkgKcXIjjdrSDFFvp08zVfFyqh/FiCPavr5JAgMBAAGjfzB9MB0GA1Ud
+DgQWBBQ7dNNjT9ZFfhDxWdF7zvgDogHYejAfBgNVHSMEGDAWgBQ7dNNjT9ZFfhDx
+WdF7zvgDogHYejAaBgNVHREEEzARgglsb2NhbGhvc3SHBH8AAAEwDwYDVR0TAQH/
+BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAYYwDQYJKoZIhvcNAQELBQADggEBAJCCLuzq
+Ny7ENFKrVvLddBQ0OtFmhr44/ZBn6QbFA0MWf4wKa+8ulGSTlMc0HzrmQJaZJbnb
+h7fGLR+cQdZhJcHtlYbuR0chObG11S8c/pqCYXULy5/sQ6XE2uvjCq/uY0wwwmKh
+zmsCUmqcR5Y8FtSHRmLc8zNmRZ7mSp6oeUojrMLbUZiwsayaGaWMJ36nSEz3nRsl
+df3QI8NVY0UQm8yF86+8ta/UyI3FA03vDKOFsPQ6H+DoDpSdeetVj4B/V5kLVg8e
+Y6xZiK9Z76jA2scuvK5rUVP67rQSOB/wWsq84Yvt0ip9+SMg6qNxbZw3lyh5APhL
+8XsxdEEwFBMK384=
+-----END CERTIFICATE-----
+"#;
+
+        /// The key the test peer answers with.
+        const KEY: &str = r#"-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQDBABleFU8IKzqW
+p0Plalo6eYVpy/yuk6Kps77+xRRV6xEICX2yyKXNxxAY1g0Hfba9Kvx+hJJ4VpVR
+rKu4P/yYH5acDjZsQYIVFHotrdmu0hh7fOpmUJeNqvsiuWEz6/KS3n4v6i3fhnE0
+pmUz48SekoR9KxuAzBlo+5C8VeZ2PlBSbSpHEVeTJSAWkJIMDicSbYsTRQydt5kI
+mUsv7OiukwvlD+z79QAbDwBfnQgXa5FaLSlxRtmjlLKGDHAao0jWuQc57wiYmE74
+ovqlLcDvlofwHQfLZjqkXhMFOU5lf1zynqudFkgKcXIjjdrSDFFvp08zVfFyqh/F
+iCPavr5JAgMBAAECggEAF8YEGe18hnhSt3eDmskSs7S/3RQaPEPly8sfGgFbO6kg
+uDF5GRJzsAkW/8QwJy3SWnNm1kvMwgOCUaT4IxJIslFjyzXJ+ORJ2oBi+2j4kTsC
+doWg1vkS7gmzdSfKJCvqfbJn702EmI3WOILNoQprsA/Cv6tVcDRT5fVk8voO0R4t
+kT+4ehfMuSMvS+VBfOC/LImYd2ltU80pD4MWLpt8sKbM2LzyPGUUOwFOMVPUT0EW
+T0VItdlONsr35fOF4GRM4v79UZ9fgsBeMYDeYoKFxXdDbr9RBDHCGtf/mXLrCFC+
+yV8PPBDJwUkEMsPaugJ+y6BsC4aBvuzXg/pUzR11XQKBgQDpjkCoVZ/O2u6tfccG
+sa5e7wqxqHaRjsb8cApVcdlFx0tvvBnhc38Byw0z2fW+CXf8d2KxP8BvVysGMV/b
+5D+i4rIUFqkrQTFsNAnSMc/WOAZm1BhG/tfOfD+tQlCiE+gHMXTB96EGaLyVmO6y
+QjldQA0SSTMMRx9cwySJTBaSJQKBgQDTjCNiImXAR8QlK5xFk0XxbwB6ziueOivQ
+Ue6Wjcxe8u8eaAa33/mZwJcPKvMZeDp0fTMiYrGEavYN8RIHp0TjF34ap6OZlejL
+UkCLHgahL6NRbgBF/tWW+NtyuaP+iBg5QAHVcSozXfY8SzJhQjHjhop60T206kLJ
+QyIaOt3YVQKBgQDQj0onyAZj9tcqL+Y5kRNQDRA0o2X2B1Sj+f0QXhESoaw4g/Vs
+gPGKjWMlyV4LrHLsDUQhWfeitWljJ1Ydi05USzGQhMfeK2JR6IpYnEinV/JHguCH
+DW1zIzrNoilVAoexXLWRvGqbyY2V3TJSFpcZMWg6ywj9zskv0cbfoAWLzQKBgD1j
+a1ks9i4IJWlL8HtYM3HObms0rP+rjc9UF1JlL6tWAAHo2ho9yqbNdoiWRBleBEiN
+lGskDLOKfoCpNjw2VA06YgPGJfmJwRZPdh9oxS+9LT2SGE43ly/KY5Q1Ptu8Dpt+
+cYnI3yAs4im5AJOsq+GEx2bAlZGMcXkKHDlUX9BJAoGBAJ8ZkcdRZo98XDiy2VVe
+aII/u66M6SxU3k+xVv/yKPitCGs7ZlGdgpDGsmbr71KrG6M+mutbPUD+civm/khG
+XZkzbXpj7317iLEBvylwSC0Pxu4EjkAvjR9gvO+8thUooymDjlFAkyt+uqgfcRun
+uOQh/4bg+gOCjA4E1MLI9yFJ
+-----END PRIVATE KEY-----
+"#;
+
+        /// A certificate and key a test peer presents, removed with the guard.
+        struct Fixture {
+            directory: PathBuf,
+        }
+
+        impl Fixture {
+            fn new() -> Fixture {
+                let directory = std::env::temp_dir()
+                    .join(format!(
+                        "tls-http-{}-{}",
+                        std::process::id(),
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .subsec_nanos()
+                    ));
+                fs::create_dir_all(&directory).expect("create the peer fixture folder");
+                fs::write(directory.join("certificate.pem"), CERTIFICATE)
+                    .expect("write the peer certificate");
+                fs::write(directory.join("key.pem"), KEY).expect("write the peer key");
+                Fixture { directory }
+            }
+
+            fn certificate(&self) -> PathBuf {
+                self.directory.join("certificate.pem")
+            }
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.directory);
+            }
+        }
+
+        /// Answer one encrypted request using the pure-Rust TLS 1.3 test server.
+        fn serve(peer: TcpStream, answer: &[u8]) {
+            let mut srv = TestTlsServer::accept(peer, CERTIFICATE, KEY)
+                .expect("the encrypted handshake did not complete");
+            let mut request = Vec::new();
+            let mut block = [0u8; 1024];
+            loop {
+                let count = srv.read(&mut block).expect("the peer sent no request");
+                assert!(count > 0, "the peer sent no request");
+                request.extend_from_slice(&block[..count]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n")
+                    || request.len() > 64 * 1024
+                {
+                    break;
+                }
+            }
+            let request = String::from_utf8_lossy(&request).into_owned();
+            assert!(request.starts_with("POST /v1/answer HTTP/1.1\r\n"));
+            assert!(request.contains("Host: localhost:"));
+            assert!(request.contains("Authorization: Bearer test\r\n"));
+            assert!(request.contains("Content-Length: 2\r\n"));
+            srv.write_all(answer).expect("write encrypted answer");
+            srv.shutdown();
+        }
+
+        #[test]
+        fn an_encrypted_peer_is_reached_and_answered() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec();
+            let served = answer.clone();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                serve(stream, &served);
+            });
+            std::env::set_var("SSL_CERT_FILE", fixture.certificate());
+            let reply = send(&Request {
+                verb: "POST",
+                host: "localhost",
+                port,
+                path: "/v1/answer",
+                headers: &[("Authorization", "Bearer test")],
+                body: b"{}",
+                connect_timeout: Duration::from_secs(10),
+                timeout: Duration::from_secs(10),
+                max_reply: 4096,
+            });
+            std::env::remove_var("SSL_CERT_FILE");
+            peer.join().unwrap();
+            let reply = reply.expect("the encrypted peer answered");
+            assert_eq!(reply.code, 200);
+            assert_eq!(reply.body, b"hello");
+        }
+
+
+        #[test]
+        fn an_untrusted_certificate_is_rejected() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            std::env::remove_var("SSL_CERT_FILE");
+            std::env::remove_var("SSL_CERT_DIR");
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = TestTlsServer::accept(stream, CERTIFICATE, KEY);
+            });
+            let err = send(&Request {
+                verb: "GET",
+                host: "localhost",
+                port,
+                path: "/",
+                headers: &[],
+                body: b"",
+                connect_timeout: Duration::from_secs(5),
+                timeout: Duration::from_secs(5),
+                max_reply: 4096,
+            })
+            .expect_err("self-signed certificate not in system trust store must be rejected");
+            peer.join().unwrap();
+            assert!(
+                err.contains("SAN") || err.contains("hostname") || err.contains("not trusted"),
+                "expected hostname/trust rejection error, got: {err}"
+            );
+        }
+
+        #[test]
+        fn a_mismatched_hostname_certificate_is_rejected() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = TestTlsServer::accept(stream, CERTIFICATE, KEY);
+            });
+            std::env::set_var("SSL_CERT_FILE", fixture.certificate());
+            let socket = TcpStream::connect(addr).unwrap();
+            let err = match TlsStream::from_tcp("wrong.example", socket) {
+                Ok(_) => panic!("certificate for localhost must be rejected for wrong.example"),
+                Err(e) => e,
+            };
+            std::env::remove_var("SSL_CERT_FILE");
+            peer.join().unwrap();
+            assert!(
+                err.contains("SAN") || err.contains("hostname") || err.contains("not trusted"),
+                "expected hostname/trust rejection error, got: {err}"
+            );
+        }
+
+        #[test]
+        fn a_verified_tls_stream_round_trips_application_data() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut srv = TestTlsServer::accept(stream, CERTIFICATE, KEY).unwrap();
+                let mut buf = [0u8; 16];
+                let n = srv.read(&mut buf).unwrap();
+                assert_eq!(&buf[..n], b"ping-tls");
+                srv.write_all(b"pong-tls").unwrap();
+                srv.shutdown();
+            });
+            std::env::set_var("SSL_CERT_FILE", fixture.certificate());
+            let socket = TcpStream::connect(addr).unwrap();
+            let mut client = TlsStream::from_tcp("localhost", socket).unwrap();
+            client.write_all(b"ping-tls").unwrap();
+            client.flush().unwrap();
+            let mut reply = Vec::new();
+            client.read_to_end(&mut reply).unwrap();
+            client.shutdown();
+            std::env::remove_var("SSL_CERT_FILE");
+            peer.join().unwrap();
+            assert_eq!(reply, b"pong-tls");
+        }
 
         #[test]
         fn a_request_head_names_the_peer_and_its_body() {
@@ -1821,6 +2086,80 @@ mod system_tls {
         #[test]
         fn this_build_can_open_an_encrypted_connection() {
             assert!(super::super::available());
+        }
+
+        #[test]
+        fn an_encrypted_call_aborts_promptly_when_cancelled() {
+            let _env_guard = SSL_CERT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let fixture = Fixture::new();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let peer = thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let mut srv = TestTlsServer::accept(stream, CERTIFICATE, KEY).unwrap();
+                let mut req = Vec::new();
+                let mut block = [0u8; 1024];
+                while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = srv.read(&mut block).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&block[..n]);
+                }
+                let head_end = req
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| p + 4)
+                    .unwrap_or(req.len());
+                while req.len() < head_end + 2 {
+                    let n = srv.read(&mut block).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&block[..n]);
+                }
+                assert_eq!(&req[head_end..head_end + 2], b"{}", "HTTPS POST body must be sent");
+                let _ = ready_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                srv.shutdown();
+            });
+
+            std::env::set_var("SSL_CERT_FILE", fixture.certificate());
+            let cancel = std::sync::Arc::new(AtomicBool::new(false));
+            let cancel_trigger = cancel.clone();
+            let trigger = thread::spawn(move || {
+                let _ = ready_rx.recv_timeout(Duration::from_secs(5));
+                thread::sleep(Duration::from_millis(50));
+                cancel_trigger.store(true, Ordering::Relaxed);
+            });
+            let t0 = Instant::now();
+            let err = super::super::send_cancellable(
+                &Request {
+                    verb: "POST",
+                    host: "localhost",
+                    port,
+                    path: "/v1/answer",
+                    headers: &[("Authorization", "Bearer test")],
+                    body: b"{}",
+                    connect_timeout: Duration::from_secs(5),
+                    timeout: Duration::from_secs(10),
+                    max_reply: 4096,
+                },
+                &cancel,
+            )
+            .expect_err("cancelled HTTPS call must abort");
+            let elapsed = t0.elapsed();
+            std::env::remove_var("SSL_CERT_FILE");
+            let _ = release_tx.send(());
+            trigger.join().unwrap();
+            peer.join().unwrap();
+            assert_eq!(err, "Cancelled");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "HTTPS cancellation must abort promptly, took {elapsed:?}"
+            );
         }
     }
 }

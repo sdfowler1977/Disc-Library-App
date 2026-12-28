@@ -343,6 +343,98 @@ impl C {
         }
         id.0
     }
+    /// Read a 64-bit unsigned attribute (`IMFAttributes::GetUINT64`, slot 8).
+    pub fn u64_attr(&self, k: G) -> Option<u64> {
+        let mut val = 0u64;
+        if invoke!(self, Attributes, 8, *const G => &k, *mut u64 => &mut val) < 0 {
+            None
+        } else {
+            Some(val)
+        }
+    }
+    /// Read a binary blob attribute (`IMFAttributes::GetBlobSize` slot 14 +
+    /// `GetBlob` slot 15) from an `IMFAttributes`, `IMFMediaType`, or `IMFSample`.
+    pub fn blob(&self, k: G) -> Option<Vec<u8>> {
+        let mut size = 0u32;
+        if invoke!(self, Attributes, 14, *const G => &k, *mut u32 => &mut size) < 0 || size == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; size as usize];
+        let mut written = 0u32;
+        if invoke!(
+            self,
+            Attributes,
+            15,
+            *const G => &k,
+            *mut u8 => buf.as_mut_ptr(),
+            u32 => size,
+            *mut u32 => &mut written
+        ) < 0
+        {
+            return None;
+        }
+        buf.truncate(written as usize);
+        Some(buf)
+    }
+    /// Enumerate a native media type on an `IMFSourceReader` (`GetNativeMediaType`, slot 5).
+    /// Returns `Ok(None)` when `MF_E_NO_MORE_TYPES` (`0xC00D36B9`) is reached.
+    pub fn native_media_type(&self, stream: u32, index: u32) -> R<Option<Self>> {
+        const MF_E_NO_MORE_TYPES: i32 = 0xC00D_36B9u32 as i32;
+        let mut ptr = nil();
+        let hr = invoke!(self, Reader, 5, u32 => stream, u32 => index, *mut P => &mut ptr);
+        if hr == MF_E_NO_MORE_TYPES {
+            return Ok(None);
+        }
+        ck(hr, "Native media type")?;
+        if ptr.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(Self(
+            ptr,
+            Interface::MediaType,
+            Some(self.session()?.clone()),
+            Cell::default(),
+        )))
+    }
+    /// Number of media buffers attached to an `IMFSample` (`GetBufferCount`, slot 39).
+    pub fn buffer_count(&self) -> u32 {
+        let mut count = 0u32;
+        if invoke!(self, Sample, 39, *mut u32 => &mut count) < 0 {
+            0
+        } else {
+            count
+        }
+    }
+    /// Read raw bytes from one indexed buffer on an `IMFSample` (`GetBufferByIndex`, slot 40).
+    /// Used to inspect secondary VANC/ancillary/timecode buffers without disturbing buffer 0.
+    pub fn buffer_bytes(&self, index: u32) -> R<Vec<u8>> {
+        self.available_sample()?;
+        let b = Self::output(
+            self.session()?,
+            Interface::Buffer,
+            "Read sample buffer",
+            |out| invoke!(self, Sample, 40, u32 => index, *mut P => out),
+        )?;
+        let (mut len, mut capacity) = (0u32, 0u32);
+        let mut raw: *mut u8 = nil();
+        ck(
+            invoke!(b, Buffer, 3, *mut *mut u8 => &mut raw, *mut u32 => &mut capacity, *mut u32 => &mut len),
+            "Lock sample buffer",
+        )?;
+        self.3.set(SampleState::Locked);
+        let mut lock = BufferLock {
+            buffer: Some(&b),
+            state: &self.3,
+        };
+        let result = if raw.is_null() || len > capacity || len as usize > isize::MAX as usize {
+            Err("Invalid sample buffer".into())
+        } else {
+            // SAFETY: Lock returned a non-null mapping with `len` initialized bytes.
+            Ok(unsafe { std::slice::from_raw_parts(raw, len as usize) }.to_vec())
+        };
+        lock.unlock()?;
+        result
+    }
     /// # Safety
     /// The caller must hold a live IMFMediaSource on the current apartment
     /// for this call. A successful reader retains and shuts down the source.
@@ -376,6 +468,15 @@ impl C {
             Interface::MediaType,
             "Stream unavailable",
             |out| invoke!(self, Reader, 6, u32 => s, *mut P => out),
+        )
+    }
+    /// The nth picture format the device offers natively on one stream.
+    pub fn native_media_type(&self, s: u32, index: u32) -> R<Self> {
+        Self::output(
+            self.session()?,
+            Interface::MediaType,
+            "Native format unavailable",
+            |out| invoke!(self, Reader, 5, u32 => s, u32 => index, *mut P => out),
         )
     }
     pub fn set(&self, s: u32, t: &C) -> R<()> {

@@ -806,7 +806,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
 // TIFF Decoder (8/16-bit, LE/BE, Uncompressed / PackBits / Deflate / LZW)
 // ===========================================================================
 
-fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut bit_pos = 0usize;
     let read_code = |bit_pos: &mut usize, width: usize| -> Option<u16> {
@@ -880,7 +880,7 @@ fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn packbits_decode(data: &[u8], expected: usize) -> Vec<u8> {
+pub(crate) fn packbits_decode(data: &[u8], expected: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(expected);
     let mut i = 0usize;
     while i < data.len() && out.len() < expected {
@@ -930,7 +930,11 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             u32::from_be_bytes([b[0], b[1], b[2], b[3]])
         })
     };
-    if r16(2)? != 42 {
+    let magic = r16(2)?;
+    if magic == 43 {
+        return decode_extended_tiff_bytes(data, resident);
+    }
+    if magic != 42 {
         return Err("Unsupported TIFF magic version".into());
     }
     let ifd_off = r32(4)? as usize;
@@ -947,6 +951,9 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let mut strip_counts: Vec<usize> = Vec::new();
     let mut planar_config = 1u16;
     let mut predictor = 1u16;
+    let mut fill_order = 1u16;
+    let mut has_tiles = false;
+    let mut sample_formats: Vec<u16> = Vec::new();
     let mut color_map: Vec<u16> = Vec::new();
 
     let read_nums = |ty: u16, cnt: usize, val_off: usize| -> Result<Vec<u32>, String> {
@@ -988,6 +995,7 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             258 => bits_per_sample = vals.iter().map(|&v| v as u16).collect(),
             259 => compression = first as u16,
             262 => photometric = first as u16,
+            266 => fill_order = first as u16,
             273 => strip_offsets = vals.iter().map(|&v| v as usize).collect(),
             277 => samples_per_pixel = (first as usize).max(1),
             278 => rows_per_strip = (first as usize).max(1),
@@ -995,18 +1003,30 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             284 => planar_config = first as u16,
             317 => predictor = first as u16,
             320 => color_map = vals.iter().map(|&v| v as u16).collect(),
+            324 => has_tiles = !vals.is_empty(),
+            339 => sample_formats = vals.iter().map(|&v| v as u16).collect(),
             _ => {}
         }
+    }
+    if has_tiles {
+        return decode_extended_tiff_bytes(data, resident);
     }
     if width == 0 || height == 0 || strip_offsets.is_empty() {
         return Err("Invalid TIFF image geometry or strip table".into());
     }
-    if planar_config != 1 {
-        return Err("Planar TIFF (PlanarConfiguration=2) is unsupported".into());
-    }
     let bps = bits_per_sample.first().copied().unwrap_or(8);
-    if !matches!(bps, 8 | 16) {
-        return Err(format!("Unsupported TIFF bit depth {bps}"));
+    let mixed_bps = bits_per_sample.iter().any(|&b| b != bps);
+    let non_unsigned_sf = sample_formats.iter().any(|&sf| sf != 1);
+    if planar_config != 1
+        || non_unsigned_sf
+        || mixed_bps
+        || !matches!(bps, 8 | 16)
+        || photometric == 5
+        || predictor == 3
+        || fill_order != 1
+        || compression == 32_946
+    {
+        return decode_extended_tiff_bytes(data, resident);
     }
     let bytes_per_sample = usize::from(bps / 8);
     let row_bytes = width * samples_per_pixel * bytes_per_sample;
@@ -1188,6 +1208,58 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
+        rgba16,
+        bit_depth,
+        has_alpha,
+        ColorMetadata::default(),
+        media,
+        resident,
+    )
+}
+
+/// Decode extended TIFF features (BigTIFF, signed/floating-point SampleFormat
+/// tag 339, 1/32/64-bit depths, planar layout, Predictor = 3, CMYK) into
+/// budgeted 16-bit RGBA [`FrameData`].
+fn decode_extended_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    let picture = crate::tiff::decode(data)?;
+    let pixels = (picture.width as usize)
+        .checked_mul(picture.height as usize)
+        .ok_or("TIFF dimensions overflow")?;
+    let samples_len = pixels
+        .checked_mul(4)
+        .ok_or("TIFF RGBA16 buffer size overflow")?;
+    let mut rgba16 = reserve_u16_buffer(samples_len, resident)?;
+    let converted = picture.to_rgba16()?;
+    if converted.len() != samples_len {
+        return Err("TIFF decoded RGBA16 size mismatch".into());
+    }
+    rgba16.copy_from_slice(&converted);
+    let has_alpha = picture.extra_samples_alpha
+        || (picture.photometric != 5 && matches!(picture.samples_per_pixel, 2 | 4));
+    let bit_depth = picture.bits_per_sample.min(16).max(8) as u8;
+    let codec = match (picture.sample_format, picture.bits_per_sample, has_alpha) {
+        (crate::tiff::SampleFormat::Float, _, true) => "tiff_float_rgba",
+        (crate::tiff::SampleFormat::Float, _, false) => "tiff_float_rgb",
+        (crate::tiff::SampleFormat::Signed, _, true) => "tiff_signed_rgba",
+        (crate::tiff::SampleFormat::Signed, _, false) => "tiff_signed_rgb",
+        (_, 1, _) => "tiff_1bit",
+        (_, 16 | 32 | 64, true) => "tiff_rgba16",
+        (_, 16 | 32 | 64, false) => "tiff_rgb16",
+        (_, _, true) => "tiff_rgba8",
+        (_, _, false) => "tiff_rgb8",
+    };
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "tiff".to_owned(),
+        codec: codec.to_owned(),
+        bit_depth,
+        channels: if has_alpha { 4 } else { 3 },
+        has_alpha,
+        ..Default::default()
+    };
+    FrameData::from_leased_rgba16(
+        picture.width,
+        picture.height,
         rgba16,
         bit_depth,
         has_alpha,

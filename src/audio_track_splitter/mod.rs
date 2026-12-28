@@ -1780,6 +1780,7 @@ mod tests {
             year: Some(2026),
             genre: Some("Jazz".to_owned()),
             comment: Some(long_comment.clone()),
+            ..TrackTags::default()
         };
 
         let vorbis_bytes = audio_codecs::ogg::encode_ogg_vorbis_with_comments(
@@ -1822,6 +1823,7 @@ mod tests {
             year: Some(2025),
             genre: Some("Acoustic".to_owned()),
             comment: Some("Live room take".to_owned()),
+            ..TrackTags::default()
         };
 
         for codec in [mp4_audio::M4aCodec::Aac, mp4_audio::M4aCodec::Alac] {
