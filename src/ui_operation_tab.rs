@@ -3882,6 +3882,44 @@ fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
     }
     lines
 }
+/// The lines the room acoustics panel shows after a run.
+fn format_audio_reverb_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let engine = response["engine"].as_str().unwrap_or("algorithmic");
+    let room = response["room"].as_str().unwrap_or("hall");
+    let processed = response["processed"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!("Room acoustics: {engine} engine  ·  {room} room  ·  {processed} file(s)"),
+    );
+    for file in response["files"].as_array().into_iter().flatten() {
+        let report = &file["report"];
+        let name = file["output"].as_str().unwrap_or("");
+        let decay = report["decay_s"].as_f64().unwrap_or(0.0);
+        let measured = report["measured_rt60_s"].as_f64();
+        let mix = report["mix"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{name}  ·  {decay:.2} s decay  ·  mix {mix:.2}  ·  {}",
+                match measured {
+                    Some(value) => format!("measured {value:.2} s"),
+                    None => "decay not measured".to_owned(),
+                }
+            ),
+        );
+        let output_peak = report["output_peak_dbfs"].as_f64().unwrap_or(0.0);
+        let trim = report["ceiling_trim_db"].as_f64().unwrap_or(0.0);
+        let tail = report["tail_seconds"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Output {output_peak:.1} dBFS  ·  tail {tail:.2} s  ·  trim {trim:.2} dB"
+            ),
+        );
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -8113,6 +8151,12 @@ fn operation_result_lines(
                 return Some((lines, "Delivery"));
             }
         }
+        if kind == "audio_reverb" {
+            let lines = format_audio_reverb_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "desktop_audio_loopback" {
             let lines = format_desktop_audio_loopback_lines(resp);
             if !lines.is_empty() {
@@ -8432,6 +8476,7 @@ fn operation_result_lines(
                 | "audio_mastering"
                 | "audio_route"
                 | "loudness_normalizer"
+                | "audio_reverb"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -10349,6 +10394,12 @@ impl OperationPanel {
                         .filter_map(|row| row["source"].as_str().map(OperationValue::from))
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(paths));
+                } else if self.kind == "audio_reverb" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -11714,6 +11765,28 @@ impl App {
                     ("yolo", false),
                     ("limit", true),
                     ("shape_range", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
+                }
+            }
+            if value == "audio_reverb" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", true),
+                    ("early_reflections", true),
                 ] {
                     if origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some()

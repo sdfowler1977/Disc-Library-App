@@ -444,6 +444,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_mastering"
                 | "audio_route"
                 | "loudness_normalizer"
+                | "audio_reverb"
                 | "library_export"
                 | "live_voice_chain"
                 | "iso_archive"

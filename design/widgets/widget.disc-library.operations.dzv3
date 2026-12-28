@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:929ac68f6d15ee226eacf8aa513aa8a8f2d3d4a3d0b451a64544eef2c72e6483",
+  "content_digest": "sha256:12ef25183949883c095b0d18f6598adbd71f133d76678c69e308ffe4b1a814b0",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -934,6 +934,37 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_reverb": {
+      "label": "Room acoustics and reverb",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "engine:choice:algorithmic|convolution",
+        "room:choice:studio|room|chamber|hall|cathedral|plate|spring",
+        "room_size:float",
+        "decay_s:float",
+        "damping:float",
+        "predelay_ms:float",
+        "mix:float",
+        "reverb_gain_db:float",
+        "low_cut_hz:float",
+        "stereo_width:float",
+        "early_reflections:bool",
+        "impulse_response:path",
+        "peak_ceiling_db:float",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "workers:uint"
       ]
     },
     "live_voice_chain": {
