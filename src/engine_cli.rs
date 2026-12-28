@@ -3083,6 +3083,24 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "universal_auto_capture" => {
+            let action = match fields.get("action") {
+                None => "plan",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The universal auto capture action must be text")?,
+            };
+            // The allowlist is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed = crate::universal_auto_capture::allowed_fields(action)?;
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown universal_auto_capture field {key:?}"));
+                }
+            }
+        }
         "speech_boost" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -8316,6 +8334,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "universal_auto_capture"
             | "speech_boost"
             | "audio_ducking"
             | "web_page"
@@ -9642,6 +9661,7 @@ fn run_operation_inner(
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.
         "capture_studio_widgets" => capture_studio_widgets::operation(&x),
+        "universal_auto_capture" => crate::universal_auto_capture::operation(&x),
         "layout_scaling" => {
             let (resolved, monitors) = live_layout_context(&x, input)?;
             if monitors.is_empty() {

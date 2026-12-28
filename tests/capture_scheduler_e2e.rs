@@ -1070,6 +1070,9 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
 
     // Configure fast episode splitting with non-zero pre/post-roll so a live
     // recording splits into real MP4 parts with verified roll overlap.
+    // Use Performance mode (4 s desktop audio queue budget) so unoptimized
+    // debug builds do not overflow the 1 s Standard queue during encoder startup.
+    set_setting(&data, "memory_budget.mode", "performance");
     set_setting(&data, "capture_scheduler.auto_split", "true");
     set_setting(&data, "capture_scheduler.split_unit", "episode");
     set_setting(&data, "capture_scheduler.min_segment_ms", "800");
