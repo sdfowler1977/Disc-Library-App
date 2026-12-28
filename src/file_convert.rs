@@ -173,6 +173,11 @@ pub struct ConvertRequest {
     pub upscale_mode: Option<String>,
     /// Output AAC-LC audio bitrate in kbps for `.m4a` output (default 256).
     pub audio_bitrate_kbps: u32,
+    /// Requested AAC output layout (1, 2, or 6 channels); None preserves a
+    /// supported source layout, with stereo fallback for other layouts.
+    pub audio_channels: Option<u16>,
+    /// Requested AAC sample rate; None preserves a supported source rate.
+    pub audio_sample_rate_hz: Option<u32>,
     /// PCM bit depth for `.wav` and `.flac` output (`16` or `24`, default `16`).
     pub bit_depth: u16,
     /// Optional 0-based audio track index for multi-track sources (`None` = first track).
@@ -204,6 +209,8 @@ impl ConvertRequest {
             lossless: false,
             upscale_mode: None,
             audio_bitrate_kbps: 256,
+            audio_channels: None,
+            audio_sample_rate_hz: None,
             bit_depth: 16,
             audio_track: None,
             loudness_lufs: None,
@@ -361,40 +368,170 @@ pub fn convert_batch(
         ));
     }
     let total = files.len();
-    let mut report = BatchConvertReport::default();
-    for (idx, src) in files.iter().enumerate() {
-        let stem = src
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("converted");
-        let mut out = dst_dir.join(format!("{stem}.{}", format.extension()));
-        if out == *src {
-            out = dst_dir.join(format!("{stem}-converted.{}", format.extension()));
-        }
-        let mut req = template.clone();
-        req.source = src.clone();
-        req.output = out.clone();
-        let file_label = src
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .to_owned();
-        let base = idx as f32 / total as f32;
-        let span = 1.0 / total as f32;
-        progress(base, format!("({}/{total}) {file_label}", idx + 1))?;
-        match convert_file(&req, |f| {
-            progress(
-                (base + f * span).clamp(0.0, 1.0),
-                format!("({}/{total}) {file_label} · {:.0}%", idx + 1, f * 100.0),
-            )
-        }) {
-            Ok(_) => {
-                report.converted += 1;
-                report.outputs.push(out);
+    let mut planned_outputs =
+        crate::conversion_profiles::batch_output_paths(&files, dst_dir, format.extension());
+    // Avoid overwriting the source file when converting in-place (comparing
+    // case-insensitively so Windows/macOS and mixed-case names never collide),
+    // and ensure fallback `-converted` names stay unique case-insensitively.
+    let same_dir = fs::canonicalize(src_dir).ok() == fs::canonicalize(dst_dir).ok();
+    let mut used_lower: std::collections::HashSet<String> = planned_outputs
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .collect();
+    for (src, out) in files.iter().zip(planned_outputs.iter_mut()) {
+        let same_name = same_dir
+            && src
+                .file_name()
+                .zip(out.file_name())
+                .is_some_and(|(a, b)| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
+        if *out == *src || same_name {
+            let base_stem = out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("converted")
+                .to_owned();
+            let ext = format.extension();
+            let mut candidate = format!("{base_stem}-converted.{ext}");
+            let mut n = 2usize;
+            while used_lower.contains(&candidate.to_lowercase()) {
+                candidate = format!("{base_stem}-converted-{n}.{ext}");
+                n += 1;
             }
-            Err(err) => {
-                report.failed += 1;
-                report.errors.push(format!("{file_label}: {err}"));
+            used_lower.insert(candidate.to_lowercase());
+            *out = dst_dir.join(candidate);
+        }
+    }
+
+    let worker_count = crate::conversion_profiles::resolve_batch_workers(None, total);
+    let mut report = BatchConvertReport::default();
+    if worker_count <= 1 {
+        for (idx, (src, out)) in files.iter().zip(planned_outputs.into_iter()).enumerate() {
+            let mut req = template.clone();
+            req.source = src.clone();
+            req.output = out.clone();
+            let file_label = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            let base = idx as f32 / total as f32;
+            let span = 1.0 / total as f32;
+            progress(base, format!("({}/{total}) {file_label}", idx + 1))?;
+            match convert_file(&req, |f| {
+                progress(
+                    (base + f * span).clamp(0.0, 1.0),
+                    format!("({}/{total}) {file_label} · {:.0}%", idx + 1, f * 100.0),
+                )
+            }) {
+                Ok(_) => {
+                    report.converted += 1;
+                    report.outputs.push(out);
+                }
+                Err(err) => {
+                    report.failed += 1;
+                    report.errors.push(format!("{file_label}: {err}"));
+                }
+            }
+        }
+    } else {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        };
+        enum Msg {
+            Progress(usize, f32, String),
+            Done(usize, Result<PathBuf, String>),
+        }
+        let next_idx = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let mut slots: Vec<Option<Result<PathBuf, String>>> = vec![None; total];
+        let mut item_progress = vec![0.0f32; total];
+        let mut cancel_err: Option<String> = None;
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<Msg>();
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let files_ref = &files;
+                let outputs_ref = &planned_outputs;
+                let tmpl = template;
+                let next_ref = &next_idx;
+                let cancelled_ref = &cancelled;
+                scope.spawn(move || loop {
+                    if cancelled_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                    if idx >= files_ref.len() {
+                        break;
+                    }
+                    let src = &files_ref[idx];
+                    let out = &outputs_ref[idx];
+                    let file_label = src
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_owned();
+                    let mut req = tmpl.clone();
+                    req.source = src.clone();
+                    req.output = out.clone();
+                    let _ = tx.send(Msg::Progress(
+                        idx,
+                        0.0,
+                        format!("({}/{total}) {file_label}", idx + 1),
+                    ));
+                    let res = convert_file(&req, |f| {
+                        if cancelled_ref.load(Ordering::Acquire) {
+                            return Err("cancelled".into());
+                        }
+                        let _ = tx.send(Msg::Progress(
+                            idx,
+                            f.clamp(0.0, 1.0),
+                            format!("({}/{total}) {file_label} · {:.0}%", idx + 1, f * 100.0),
+                        ));
+                        Ok(())
+                    })
+                    .map(|_| out.clone())
+                    .map_err(|err| format!("{file_label}: {err}"));
+                    let _ = tx.send(Msg::Done(idx, res));
+                });
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    Msg::Progress(idx, frac, note) => {
+                        item_progress[idx] = frac;
+                        if cancel_err.is_none() {
+                            let overall =
+                                (item_progress.iter().sum::<f32>() / total as f32).clamp(0.0, 1.0);
+                            if let Err(e) = progress(overall, note) {
+                                cancelled.store(true, Ordering::Release);
+                                cancel_err = Some(e);
+                            }
+                        }
+                    }
+                    Msg::Done(idx, res) => {
+                        item_progress[idx] = 1.0;
+                        slots[idx] = Some(res);
+                    }
+                }
+            }
+        });
+
+        if let Some(e) = cancel_err {
+            return Err(e);
+        }
+        for slot in slots {
+            match slot.unwrap_or_else(|| Err("Batch worker exited unexpectedly".into())) {
+                Ok(out) => {
+                    report.converted += 1;
+                    report.outputs.push(out);
+                }
+                Err(err) => {
+                    report.failed += 1;
+                    report.errors.push(err);
+                }
             }
         }
     }
@@ -1292,6 +1429,16 @@ enum ExtractedAudio {
         bit_depth: u16,
         samples: Vec<i32>,
     },
+}
+
+/// Inspect the selected source soundtrack using the same extraction path as
+/// conversion, so delivery selection reflects the track actually encoded.
+pub fn source_audio_channels(path: &Path, track_index: Option<usize>) -> R<u16> {
+    let extracted = extract_audio_track(path, track_index)?;
+    Ok(match &extracted {
+        ExtractedAudio::Aac { channels, .. } | ExtractedAudio::Pcm { channels, .. } => *channels,
+        other => decode_audio(other)?.channels,
+    })
 }
 
 fn is_wav_header(head: &[u8]) -> bool {
@@ -3186,7 +3333,7 @@ fn extract_subtitles_srt(
     Ok(format!("SRT Subtitles · {} cue(s) extracted", cues.len()))
 }
 
-fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
+pub(crate) fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
     match source::detect(path) {
         Ok(source::SourceKind::Mp4) => mp4::read_chapters(path).unwrap_or_default(),
         Ok(source::SourceKind::Matroska) => mkv::read_mkv_media(path)
@@ -3213,33 +3360,180 @@ fn sanitize_filename_component(name: &str) -> String {
     }
 }
 
+/// Fold one interleaved multichannel PCM frame into normalized stereo `(L, R)`
+/// in `f64` using standard WAVEFORMATEXTENSIBLE / FLAC / BS.1770 channel order:
+/// - 3ch: FL, FR, C
+/// - 4ch: FL, FR, SL, SR
+/// - 5ch: FL, FR, C, SL, SR
+/// - 6ch: FL, FR, C, LFE, SL, SR
+/// - 7ch: FL, FR, C, LFE, BC, SL, SR
+/// - 8ch+: FL, FR, C, LFE, SL, SR, SBL, SBR [, extra...]
+fn fold_frame_to_stereo_f64(fr: &[i16]) -> (f64, f64) {
+    const HALF_POWER: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    const LFE_WEIGHT: f64 = 0.5;
+    const BACK_CENTER_WEIGHT: f64 = 0.5;
+
+    let s = |i: usize| f64::from(fr[i]);
+    match fr.len() {
+        0 => (0.0, 0.0),
+        1 => (s(0), s(0)),
+        2 => (s(0), s(1)),
+        3 => {
+            let norm = 1.0 + HALF_POWER;
+            (
+                (s(0) + HALF_POWER * s(2)) / norm,
+                (s(1) + HALF_POWER * s(2)) / norm,
+            )
+        }
+        4 => {
+            let norm = 1.0 + HALF_POWER;
+            (
+                (s(0) + HALF_POWER * s(2)) / norm,
+                (s(1) + HALF_POWER * s(3)) / norm,
+            )
+        }
+        5 => {
+            let norm = 1.0 + 2.0 * HALF_POWER;
+            (
+                (s(0) + HALF_POWER * s(2) + HALF_POWER * s(3)) / norm,
+                (s(1) + HALF_POWER * s(2) + HALF_POWER * s(4)) / norm,
+            )
+        }
+        6 => {
+            let norm = 1.0 + 2.0 * HALF_POWER + LFE_WEIGHT;
+            (
+                (s(0) + HALF_POWER * s(2) + LFE_WEIGHT * s(3) + HALF_POWER * s(4)) / norm,
+                (s(1) + HALF_POWER * s(2) + LFE_WEIGHT * s(3) + HALF_POWER * s(5)) / norm,
+            )
+        }
+        7 => {
+            let norm = 1.0 + 2.0 * HALF_POWER + LFE_WEIGHT + BACK_CENTER_WEIGHT;
+            (
+                (s(0)
+                    + HALF_POWER * s(2)
+                    + LFE_WEIGHT * s(3)
+                    + BACK_CENTER_WEIGHT * s(4)
+                    + HALF_POWER * s(5))
+                    / norm,
+                (s(1)
+                    + HALF_POWER * s(2)
+                    + LFE_WEIGHT * s(3)
+                    + BACK_CENTER_WEIGHT * s(4)
+                    + HALF_POWER * s(6))
+                    / norm,
+            )
+        }
+        n => {
+            let mut l = s(0)
+                + HALF_POWER * s(2)
+                + LFE_WEIGHT * s(3)
+                + HALF_POWER * s(4)
+                + HALF_POWER * s(6);
+            let mut r = s(1)
+                + HALF_POWER * s(2)
+                + LFE_WEIGHT * s(3)
+                + HALF_POWER * s(5)
+                + HALF_POWER * s(7);
+            let mut norm_l = 1.0 + 3.0 * HALF_POWER + LFE_WEIGHT;
+            let mut norm_r = 1.0 + 3.0 * HALF_POWER + LFE_WEIGHT;
+            for idx in 8..n {
+                if idx % 2 == 0 {
+                    l += HALF_POWER * s(idx);
+                    norm_l += HALF_POWER;
+                } else {
+                    r += HALF_POWER * s(idx);
+                    norm_r += HALF_POWER;
+                }
+            }
+            (l / norm_l, r / norm_r)
+        }
+    }
+}
+
+/// Fold a 6+ channel PCM frame into 5.1 (FL, FR, C, LFE, SL, SR) without
+/// dropping back-center or back-surround channels.
+fn fold_frame_to_surround5_i16(fr: &[i16]) -> [i16; 6] {
+    const HALF_POWER: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    let clamp_i16 = |v: f64| v.round().clamp(-32_768.0, 32_767.0) as i16;
+    let s = |i: usize| f64::from(fr[i]);
+    match fr.len() {
+        6 => [fr[0], fr[1], fr[2], fr[3], fr[4], fr[5]],
+        7 => {
+            let norm = 1.0 + HALF_POWER;
+            [
+                fr[0],
+                fr[1],
+                fr[2],
+                fr[3],
+                clamp_i16((s(5) + HALF_POWER * s(4)) / norm),
+                clamp_i16((s(6) + HALF_POWER * s(4)) / norm),
+            ]
+        }
+        n => {
+            let mut sl = s(4) + HALF_POWER * s(6);
+            let mut sr = s(5) + HALF_POWER * s(7);
+            let mut norm_sl = 1.0 + HALF_POWER;
+            let mut norm_sr = 1.0 + HALF_POWER;
+            for idx in 8..n {
+                if idx % 2 == 0 {
+                    sl += HALF_POWER * s(idx);
+                    norm_sl += HALF_POWER;
+                } else {
+                    sr += HALF_POWER * s(idx);
+                    norm_sr += HALF_POWER;
+                }
+            }
+            [
+                fr[0],
+                fr[1],
+                fr[2],
+                fr[3],
+                clamp_i16(sl / norm_sl),
+                clamp_i16(sr / norm_sr),
+            ]
+        }
+    }
+}
+
 fn write_m4a_from_pcm(
     path: &Path,
     src_sr: u32,
     src_ch: u16,
     pcm32: &[i32],
     bitrate_kbps: u32,
+    target_channels: Option<u16>,
+    target_sample_rate: Option<u32>,
     tags: &AudioTags,
-) -> R<usize> {
-    let mut pcm: Vec<i16> = pcm32
-        .iter()
-        .map(|&s| s.clamp(-32_768, 32_767) as i16)
-        .collect();
-    let out_ch = if src_ch == 1 { 1u16 } else { 2u16 };
-    let out_sr = if matches!(src_sr, 32_000 | 44_100 | 48_000) {
+) -> R<(usize, u32, u16)> {
+    let out_ch = target_channels.unwrap_or_else(|| if matches!(src_ch, 1 | 2 | 6) { src_ch } else { 2 });
+    if !matches!(out_ch, 1 | 2 | 6) || (out_ch == 6 && src_ch < 6) {
+        return Err(format!("Unsupported AAC output layout: {src_ch} source channels to {out_ch} channels"));
+    }
+    let mut pcm: Vec<i16> = pcm32.iter().map(|&s| s.clamp(-32_768, 32_767) as i16).collect();
+    let out_sr = if let Some(rate) = target_sample_rate {
+        if !matches!(rate, 32_000 | 44_100 | 48_000) {
+            return Err(format!("Unsupported AAC sample rate: {rate}"));
+        }
+        rate
+    } else if matches!(src_sr, 32_000 | 44_100 | 48_000) {
         src_sr
     } else {
         48_000
     };
     if src_ch != out_ch {
         let sc = usize::from(src_ch).max(1);
+        let clamp_i16 = |v: f64| v.round().clamp(-32_768.0, 32_767.0) as i16;
         let mut down = Vec::with_capacity((pcm.len() / sc) * usize::from(out_ch));
         for fr in pcm.chunks_exact(sc) {
-            if out_ch == 2 {
-                down.push(fr[0]);
-                down.push(*fr.get(1).unwrap_or(&fr[0]));
+            if out_ch == 6 {
+                down.extend_from_slice(&fold_frame_to_surround5_i16(fr));
             } else {
-                down.push(fr[0]);
+                let (left, right) = fold_frame_to_stereo_f64(fr);
+                if out_ch == 2 {
+                    down.extend_from_slice(&[clamp_i16(left), clamp_i16(right)]);
+                } else {
+                    down.push(clamp_i16((left + right) * 0.5));
+                }
             }
         }
         pcm = down;
@@ -3251,7 +3545,7 @@ fn write_m4a_from_pcm(
     if pcm.len() % frame_len != 0 {
         pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
     }
-    let enc = aac::AacEncoder::new(out_sr, out_ch, bitrate_kbps.max(128));
+    let enc = aac::AacEncoder::new(out_sr, out_ch, bitrate_kbps);
     let asc = enc.audio_specific_config();
     let encoded: Vec<Vec<u8>> = enc
         .encode_pcm(&pcm, 0)
@@ -3265,19 +3559,20 @@ fn write_m4a_from_pcm(
     };
     let mut writer = mp4::Mp4Writer::create(
         path,
-        16,
-        16,
+        0,
+        0,
         1,
         &media_pipeline::metadata::playback_tags(&mtags),
         &[],
     )?;
+    writer.set_brand(mp4::Mp4Brand::M4a);
     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac("Audio", *b"eng", out_sr, out_ch, asc));
     for s in &encoded {
         writer.set_audio_frame_samples(aidx, 1024);
         writer.write_audio_sample(aidx, s)?;
     }
     writer.finish()?;
-    Ok(encoded.len())
+    Ok((encoded.len(), out_sr, out_ch))
 }
 
 fn effective_tags(req: &ConvertRequest) -> AudioTags {
@@ -3367,7 +3662,7 @@ fn convert_audio_only(
                         write_wav_with_tags(&track_path, sr, ch, bits, slice, Some(&ctags))?;
                     }
                     TargetFormat::M4a => {
-                        write_m4a_from_pcm(&track_path, sr, ch, slice, req.audio_bitrate_kbps, &ctags)?;
+                        write_m4a_from_pcm(&track_path, sr, ch, slice, req.audio_bitrate_kbps, req.audio_channels, req.audio_sample_rate_hz, &ctags)?;
                     }
                     _ => unreachable!(),
                 }
@@ -3449,35 +3744,28 @@ fn convert_audio_only(
         }
         TargetFormat::M4a => {
             let (frames_count, sr, ch, master_note) = match extracted {
-                ExtractedAudio::Aac {
-                    samples,
-                    sample_rate,
-                    channels,
-                    asc,
-                } if req.loudness_lufs.is_none()
-                    && req.audio_restore == AudioRestorePreset::Off =>
-                {
+                ExtractedAudio::Aac { samples, sample_rate, channels, asc }
+                    if req.audio_channels.is_none()
+                        && req.audio_sample_rate_hz.is_none()
+                        && req.loudness_lufs.is_none()
+                        && req.audio_restore == AudioRestorePreset::Off => {
                     progress(0.8)?;
                     let mtags = media_pipeline::MediaTags {
                         title: base_tags.title.clone(),
-                        show: (!base_tags.album.trim().is_empty())
-                            .then(|| base_tags.album.clone()),
+                        show: (!base_tags.album.trim().is_empty()).then(|| base_tags.album.clone()),
                         ..Default::default()
                     };
                     let mut writer = mp4::Mp4Writer::create(
                         &req.output,
-                        16,
-                        16,
+                        0,
+                        0,
                         1,
                         &media_pipeline::metadata::playback_tags(&mtags),
                         &[],
                     )?;
+                    writer.set_brand(mp4::Mp4Brand::M4a);
                     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
-                        "Audio",
-                        *b"eng",
-                        sample_rate,
-                        channels,
-                        asc,
+                        "Audio", *b"eng", sample_rate, channels, asc,
                     ));
                     for s in &samples {
                         writer.set_audio_frame_samples(aidx, 1024);
@@ -3491,15 +3779,17 @@ fn convert_audio_only(
                     let (src_sr, src_ch, _bits, pcm32, mnote) =
                         finalize_pcm(decoded, 16, req.loudness_lufs, req.audio_restore)?;
                     progress(0.8)?;
-                    let n = write_m4a_from_pcm(
+                    let (n, out_sr, out_ch) = write_m4a_from_pcm(
                         &req.output,
                         src_sr,
                         src_ch,
                         &pcm32,
                         req.audio_bitrate_kbps,
+                        req.audio_channels,
+                        req.audio_sample_rate_hz,
                         &base_tags,
                     )?;
-                    (n, src_sr, if src_ch == 1 { 1 } else { 2 }, mnote)
+                    (n, out_sr, out_ch, mnote)
                 }
             };
             progress(1.0)?;
@@ -3516,6 +3806,154 @@ fn convert_audio_only(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aac_delivery_applies_layout_and_bitrate_to_pcm_and_aac_sources() {
+        use super::*;
+        let dir = media_pipeline::scratch_dir("file-convert", "aac-delivery-layout");
+        fs::create_dir_all(&dir).unwrap();
+        let input = dir.join("surround.wav");
+        let mut pcm = Vec::new();
+        for frame in 0..4096 {
+            for channel in 0..6 {
+                let phase = (frame * (channel + 1) * 37 % 1024) as i32;
+                pcm.push((phase - 512) * 32);
+            }
+        }
+        write_wav(&input, 48_000, 6, 16, &pcm).unwrap();
+        assert_eq!(source_audio_channels(&input, None).unwrap(), 6);
+        let surround = dir.join("surround.m4a");
+        let mut req = ConvertRequest::new(input.clone(), surround.clone());
+        req.audio_channels = Some(6);
+        req.audio_bitrate_kbps = 512;
+        convert_file(&req, |_| Ok(())).unwrap();
+        let tracks = mp4::read_tracks(&surround).unwrap();
+        assert_eq!(tracks.iter().find(|t| t.is_audio()).unwrap().channels, 6);
+        assert_eq!(source_audio_channels(&surround, None).unwrap(), 6);
+
+        let low_rate = dir.join("surround-low-rate.m4a");
+        req.output = low_rate.clone();
+        req.audio_bitrate_kbps = 128;
+        convert_file(&req, |_| Ok(())).unwrap();
+        let high_bytes: usize = mp4::read_tracks(&surround).unwrap().iter()
+            .find(|t| t.is_audio()).unwrap().sizes.iter().map(|&n| n as usize).sum();
+        let low_bytes: usize = mp4::read_tracks(&low_rate).unwrap().iter()
+            .find(|t| t.is_audio()).unwrap().sizes.iter().map(|&n| n as usize).sum();
+        assert!(high_bytes > low_bytes, "AAC bitrate request had no output effect: {high_bytes} vs {low_bytes}");
+
+        let stereo = dir.join("stereo.m4a");
+        let mut portable = ConvertRequest::new(surround.clone(), stereo.clone());
+        portable.audio_channels = Some(2);
+        portable.audio_bitrate_kbps = 128;
+        convert_file(&portable, |_| Ok(())).unwrap();
+        let tracks = mp4::read_tracks(&stereo).unwrap();
+        assert_eq!(tracks.iter().find(|t| t.is_audio()).unwrap().channels, 2);
+        assert_ne!(fs::read(&surround).unwrap(), fs::read(&stereo).unwrap());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multichannel_downmix_preserves_every_channel_for_3_4_5_7_8_channel_sources() {
+        use super::*;
+
+        // 1. Exact frame-folding math: no channel is dropped and full-scale never clips.
+        // 3ch: FL, FR, C -> C folds equally into L and R.
+        let (l3, r3) = fold_frame_to_stereo_f64(&[0, 0, 20_000]);
+        assert!(l3 > 8_000.0 && (l3 - r3).abs() < 1e-6, "3ch center: ({l3}, {r3})");
+
+        // 4ch: FL, FR, SL, SR -> SL -> L, SR -> R.
+        let (l4_sl, r4_sl) = fold_frame_to_stereo_f64(&[0, 0, 20_000, 0]);
+        assert!(l4_sl > 8_000.0 && r4_sl.abs() < 1e-6, "4ch SL: ({l4_sl}, {r4_sl})");
+        let (l4_sr, r4_sr) = fold_frame_to_stereo_f64(&[0, 0, 0, 20_000]);
+        assert!(l4_sr.abs() < 1e-6 && r4_sr > 8_000.0, "4ch SR: ({l4_sr}, {r4_sr})");
+
+        // 5ch: FL, FR, C, SL, SR -> C -> L&R, SL -> L, SR -> R.
+        let (l5_c, r5_c) = fold_frame_to_stereo_f64(&[0, 0, 20_000, 0, 0]);
+        assert!(l5_c > 5_000.0 && (l5_c - r5_c).abs() < 1e-6, "5ch C: ({l5_c}, {r5_c})");
+        let (l5_sl, r5_sl) = fold_frame_to_stereo_f64(&[0, 0, 0, 20_000, 0]);
+        assert!(l5_sl > 5_000.0 && r5_sl.abs() < 1e-6, "5ch SL: ({l5_sl}, {r5_sl})");
+        let (l5_sr, r5_sr) = fold_frame_to_stereo_f64(&[0, 0, 0, 0, 20_000]);
+        assert!(l5_sr.abs() < 1e-6 && r5_sr > 5_000.0, "5ch SR: ({l5_sr}, {r5_sr})");
+
+        // 7ch (6.1) & 8ch (7.1): back channels fold into stereo and into 5.1 surrounds.
+        let (l7_bc, r7_bc) = fold_frame_to_stereo_f64(&[0, 0, 0, 0, 20_000, 0, 0]);
+        assert!(l7_bc > 2_500.0 && (l7_bc - r7_bc).abs() < 1e-6, "7ch BC: ({l7_bc}, {r7_bc})");
+        let s5_from_7 = fold_frame_to_surround5_i16(&[0, 0, 0, 0, 20_000, 0, 0]);
+        assert!(s5_from_7[4] > 8_000 && s5_from_7[4] == s5_from_7[5], "7ch->5.1 BC: {s5_from_7:?}");
+
+        let (l8_sbl, r8_sbl) = fold_frame_to_stereo_f64(&[0, 0, 0, 0, 0, 0, 20_000, 0]);
+        assert!(l8_sbl > 3_500.0 && r8_sbl.abs() < 1e-6, "8ch SBL: ({l8_sbl}, {r8_sbl})");
+        let (l8_sbr, r8_sbr) = fold_frame_to_stereo_f64(&[0, 0, 0, 0, 0, 0, 0, 20_000]);
+        assert!(l8_sbr.abs() < 1e-6 && r8_sbr > 3_500.0, "8ch SBR: ({l8_sbr}, {r8_sbr})");
+        let s5_from_8 = fold_frame_to_surround5_i16(&[0, 0, 0, 0, 0, 0, 20_000, -20_000]);
+        assert!(s5_from_8[4] > 8_000 && s5_from_8[5] < -8_000, "8ch->5.1 SBL/SBR: {s5_from_8:?}");
+
+        // Full-scale coherent inputs never exceed i16 range for any channel count 1..=10.
+        for ch in 1..=10usize {
+            let max_fr = vec![i16::MAX; ch];
+            let min_fr = vec![i16::MIN; ch];
+            let (lmax, rmax) = fold_frame_to_stereo_f64(&max_fr);
+            let (lmin, rmin) = fold_frame_to_stereo_f64(&min_fr);
+            assert!(lmax <= 32_767.5 && rmax <= 32_767.5, "{ch}ch max: ({lmax}, {rmax})");
+            assert!(lmin >= -32_768.5 && rmin >= -32_768.5, "{ch}ch min: ({lmin}, {rmin})");
+        }
+
+        // 2. Real WAV -> M4A -> decoded AAC-LC PCM for 3, 4, and 5 channels with silent FL/FR.
+        let dir = media_pipeline::scratch_dir("file-convert", "multichannel-downmix-345");
+        fs::create_dir_all(&dir).unwrap();
+        let sr = 48_000u32;
+        let frames = 16_384usize;
+
+        for (label, tones) in [
+            ("ch3", vec![None, None, Some(440.0f32)]),
+            ("ch4", vec![None, None, Some(440.0), Some(660.0)]),
+            ("ch5", vec![None, None, Some(523.25), Some(440.0), Some(660.0)]),
+        ] {
+            let ch = tones.len() as u16;
+            let mut pcm = Vec::with_capacity(frames * tones.len());
+            for frame in 0..frames {
+                let t = frame as f32 / sr as f32;
+                for tone in &tones {
+                    let s = match tone {
+                        Some(hz) => ((2.0 * std::f32::consts::PI * hz * t).sin() * 24_000.0).round() as i32,
+                        None => 0,
+                    };
+                    pcm.push(s);
+                }
+            }
+            let wav = dir.join(format!("{label}.wav"));
+            write_wav(&wav, sr, ch, 16, &pcm).unwrap();
+
+            let m4a = dir.join(format!("{label}.m4a"));
+            let mut req = ConvertRequest::new(wav, m4a.clone());
+            req.audio_channels = Some(2);
+            req.audio_sample_rate_hz = Some(48_000);
+            req.audio_bitrate_kbps = 192;
+            let receipt = convert_file(&req, |_| Ok(())).unwrap();
+            assert!(receipt.contains("2 ch"), "{label}: {receipt}");
+
+            let extracted = extract_audio_track(&m4a, None).unwrap();
+            let decoded = decode_audio(&extracted).unwrap();
+            assert_eq!(decoded.channels, 2, "{label}");
+            let total = decoded.float_samples.len() / 2;
+            let (mut l_sq, mut r_sq) = (0.0f64, 0.0f64);
+            let start = total / 4;
+            let end = (total * 3) / 4;
+            for f in start..end {
+                let l = f64::from(decoded.float_samples[f * 2]);
+                let r = f64::from(decoded.float_samples[f * 2 + 1]);
+                l_sq += l * l;
+                r_sq += r * r;
+            }
+            let n = (end - start) as f64;
+            let rms_l = (l_sq / n).sqrt();
+            let rms_r = (r_sq / n).sqrt();
+            assert!(
+                rms_l > 0.08 && rms_r > 0.08,
+                "{label}: stereo downmix lost non-front channels (rms_l={rms_l:.5}, rms_r={rms_r:.5})"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
     use super::*;
     use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
 

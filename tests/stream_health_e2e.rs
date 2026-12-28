@@ -1433,7 +1433,8 @@ fn live_stream_fanout_collects_real_transport_telemetry_and_adapts_live_bitrate(
             &json!({
                 "action": "fanout",
                 "targets": ["srt-live", "whip-live"],
-                "frames": 3
+                "frames": 3,
+                "test_pattern": true
             })
             .to_string(),
         ])
@@ -1886,7 +1887,8 @@ fn live_rtmp_fanout_reports_truthful_telemetry_without_local_proxies() {
             &json!({
                 "action": "fanout",
                 "targets": ["rtmp-live"],
-                "frames": 3
+                "frames": 3,
+                "test_pattern": true
             })
             .to_string(),
         ])
@@ -2002,7 +2004,8 @@ fn live_whip_rtcp_receiver_report_drives_truthful_telemetry_and_abr() {
             &json!({
                 "action": "fanout",
                 "targets": ["whip-rr"],
-                "frames": 8
+                "frames": 8,
+                "test_pattern": true
             })
             .to_string(),
         ])

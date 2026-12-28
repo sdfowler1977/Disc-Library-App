@@ -15,6 +15,7 @@ pub mod settings_registry;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod simulcast_failover;
 pub mod stream_health;
 pub mod jpeg;
 pub mod jpeg2000;
@@ -44,10 +45,14 @@ pub mod live_chapter_markers;
 pub mod midi_control;
 pub mod midi_file;
 pub mod media_organizer;
+pub mod library_export;
 pub mod media_hub;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod live_voice_chain;
+pub mod audio_waveform_editor;
+pub mod spectral_editor_defaults;
 pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod radio_recorder;
@@ -57,6 +62,7 @@ pub mod chroma_key;
 pub mod cd_rip;
 pub mod disc_mastering;
 pub mod disc_filesystem;
+pub mod iso_archive;
 pub mod hevc_av1;
 pub mod hdr_color;
 pub mod color_scopes;
@@ -86,6 +92,8 @@ pub mod media_pipeline {
     pub mod av1_cdf;
     #[path = "av1_dsp.rs"]
     pub mod av1_dsp;
+    #[path = "av1_comparison_codec.rs"]
+    pub mod av1_comparison_codec;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -153,6 +161,8 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    #[path = "vc3.rs"]
+    pub mod vc3;
     #[path = "vp9.rs"]
     pub mod vp9;
 
@@ -179,6 +189,7 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+pub mod watch_folder_convert;
 #[cfg(windows)]
 #[path = "win_platform.rs"]
 pub mod native;

@@ -499,7 +499,7 @@ pub enum RateControlMode {
     Vbr2Pass,
     /// Constant bitrate with tight 1-second VBV window and filler stuffing.
     Cbr,
-    /// Constant quantizer (fixed QP 0..=51; no motion/complexity adaptation).
+    /// Constant quantizer (fixed QP 0..=51 for every picture and macroblock; no motion/complexity adaptation).
     Cqp { qp: u8 },
     /// True psychovisual Constant Rate Factor (complexity- and motion-adaptive QP around `crf`,
     /// distinct from fixed-QP CQP, with optional max-bitrate VBV clamping).
@@ -706,6 +706,9 @@ pub struct H264EncoderConfig {
     pub enhancement_mode: EnhancementMode,
     pub encoder_preference: EncoderPreference,
     pub use_cabac: bool,
+    /// Optional explicit ITU-T H.264 `profile_idc` (`66` Baseline, `77` Main,
+    /// `100` High, `244` High 4:4:4 Predictive lossless).
+    pub profile_idc: Option<u8>,
     /// Maximum active L0 reference frames (1 = default single-ref for best speed/RD; 2 = 2-ref DPB).
     pub max_ref_frames: u8,
     /// Optional explicit VUI colour primaries (ISO/IEC 23091-2: 1=BT.709, 6=BT.601, 9=BT.2020).
@@ -804,6 +807,7 @@ impl H264EncoderConfig {
             enhancement_mode: EnhancementMode::Standard,
             encoder_preference: EncoderPreference::PreferHardware,
             use_cabac: true,
+            profile_idc: None,
             max_ref_frames: 1,
             color_primaries: None,
             transfer_characteristics: None,
@@ -811,6 +815,22 @@ impl H264EncoderConfig {
             full_range: false,
             b_frames: 0,
             multipass: MultipassMode::Single,
+        }
+    }
+
+    /// Resolved ITU-T H.264 `profile_idc` written into SPS and `avcC`.
+    pub const fn resolved_profile_idc(&self) -> u8 {
+        match self.profile_idc {
+            Some(idc) => idc,
+            None => {
+                if matches!(self.rate_control, RateControlMode::Lossless) {
+                    244
+                } else if self.use_cabac {
+                    100
+                } else {
+                    66
+                }
+            }
         }
     }
 
@@ -4167,6 +4187,7 @@ impl RealH264Encoder {
         // sequence declares has to hold both of them.
         let sps_refs = if config.b_frames > 0 { 2 } else { max_refs };
         let hrd_params = sps_hrd_params(&config);
+        let profile_idc = config.resolved_profile_idc();
         let sps_nal = build_sps_nal(
             w,
             h,
@@ -4174,6 +4195,7 @@ impl RealH264Encoder {
             mb_h,
             fps_num,
             fps_den,
+            profile_idc,
             config.use_cabac,
             sps_refs,
             config.color_primaries,
@@ -4182,7 +4204,7 @@ impl RealH264Encoder {
             config.full_range,
             hrd_params,
         );
-        let pps_nal = build_pps_nal(config.use_cabac);
+        let pps_nal = build_pps_nal(profile_idc, config.use_cabac);
         let mut rate_ctrl = RateController::with_mode_vbv_and_rate(
             config.bitrate_kbps,
             config.max_bitrate_kbps,
@@ -4305,6 +4327,7 @@ impl RealH264Encoder {
                 self.mb_h,
                 fps_num,
                 fps_den,
+                self.config.resolved_profile_idc(),
                 self.config.use_cabac,
                 sps_refs,
                 self.config.color_primaries,
@@ -6205,8 +6228,10 @@ impl RealH264Encoder {
         kind: PictureKind,
         is_idr: bool,
     ) -> Result<(CompressedFrame, ExecReceipt), String> {
-        if self.config.rate_control == RateControlMode::Lossless {
-            return Ok(self.encode_lossless_ipcm_idr(y, u, v, pts_us));
+        if self.config.resolved_profile_idc() == 244
+            || self.config.rate_control == RateControlMode::Lossless
+        {
+            return Ok(self.encode_ipcm_lossless_idr(topo, y, u, v, pts_us));
         }
         if matches!(
             self.rate_ctrl.mode,
@@ -6347,6 +6372,114 @@ impl RealH264Encoder {
                 }
             }
         }
+    }
+
+    /// Encode a bit-exact ITU-T H.264 High 4:4:4 Predictive (`profile_idc = 244`)
+    /// lossless IDR access unit using CAVLC `I_PCM` macroblocks with deblocking disabled.
+    fn encode_ipcm_lossless_idr(
+        &mut self,
+        topo: &ComputeTopology,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+    ) -> (CompressedFrame, ExecReceipt) {
+        let start = Instant::now();
+        let w = self.width;
+        let h = self.height;
+        let mb_w = self.mb_w;
+        let mb_h = self.mb_h;
+        let cw = w / 2;
+        let ch = h / 2;
+        let idr_pic_id = self.idr_pic_id % 65535;
+        let poc_lsb = (self.poc_lsb() & 0xFF) as u32;
+
+        let mut bw = BitWriter::new();
+        bw.write_ue(0); // first_mb_in_slice
+        bw.write_ue(7); // slice_type = I (all I)
+        bw.write_ue(0); // pic_parameter_set_id
+        bw.write_bits(0, 4); // frame_num
+        bw.write_ue(idr_pic_id); // idr_pic_id
+        bw.write_bits(poc_lsb, 8); // pic_order_cnt_lsb
+        bw.write_bit(false); // no_output_of_prior_pics_flag
+        bw.write_bit(false); // long_term_reference_flag
+        bw.write_se(-26); // slice_qp_delta -> QP = 0
+        bw.write_ue(1); // disable_deblocking_filter_idc = 1 (lossless)
+
+        for mby in 0..mb_h {
+            for mbx in 0..mb_w {
+                bw.write_ue(25); // mb_type = I_PCM
+                while bw.bits != 0 {
+                    bw.write_bit(false);
+                }
+                for dy in 0..16 {
+                    let sy = (mby * 16 + dy).min(h - 1);
+                    for dx in 0..16 {
+                        let sx = (mbx * 16 + dx).min(w - 1);
+                        bw.write_bits(u32::from(y[sy * w + sx]), 8);
+                    }
+                }
+                for dy in 0..8 {
+                    let sy = (mby * 8 + dy).min(ch - 1);
+                    for dx in 0..8 {
+                        let sx = (mbx * 8 + dx).min(cw - 1);
+                        bw.write_bits(u32::from(u[sy * cw + sx]), 8);
+                    }
+                }
+                for dy in 0..8 {
+                    let sy = (mby * 8 + dy).min(ch - 1);
+                    for dx in 0..8 {
+                        let sx = (mbx * 8 + dx).min(cw - 1);
+                        bw.write_bits(u32::from(v[sy * cw + sx]), 8);
+                    }
+                }
+            }
+        }
+        bw.write_rbsp_trailing_bits();
+        let slice_nal = rbsp_to_ebsp(0x65, &bw.into_bytes());
+        let mut avcc_sample = Vec::with_capacity(4 + slice_nal.len());
+        avcc_sample.extend_from_slice(&(slice_nal.len() as u32).to_be_bytes());
+        avcc_sample.extend_from_slice(&slice_nal);
+
+        self.recon_y.copy_from_slice(&y[..w * h]);
+        self.recon_u.copy_from_slice(&u[..cw * ch]);
+        self.recon_v.copy_from_slice(&v[..cw * ch]);
+        self.has_ref = true;
+        self.has_prev_ref = false;
+        self.frame_num = 1;
+        self.poc_base = self.display_index;
+        self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
+        self.frame_count = self.frame_count.wrapping_add(1);
+        self.frames_since_idr = 1;
+        let bits = (avcc_sample.len() as u64) * 8;
+        self.rate_ctrl.update_after_frame_with_qp(bits, 0);
+        let raw_yuv_bytes = w * h + 2 * cw * ch;
+        let _ = topo;
+        let receipt = ExecReceipt {
+            operation: "h264_real_compress_frame".to_string(),
+            device_id: "cpu:0".to_string(),
+            engine: "owned-h264-ipcm-lossless".to_string(),
+            threads: 1,
+            bytes_processed: raw_yuv_bytes as u64,
+            host_device_transfers: 0,
+            fallback_used: false,
+            fallback_reason: None,
+            elapsed_us: start.elapsed().as_micros() as u64,
+        };
+        let composition_offset_frames = self.composition_offset();
+        self.pictures_coded = self.pictures_coded.wrapping_add(1);
+        let frame = CompressedFrame {
+            avcc_sample,
+            keyframe: true,
+            qp_used: 0,
+            pts_us,
+            skipped_macroblocks: 0,
+            intra_macroblocks: mb_w * mb_h,
+            inter_macroblocks: 0,
+            raw_yuv_bytes,
+            composition_offset_frames,
+        };
+        (frame, receipt)
     }
 
     /// Code one picture with one independent CABAC slice per worker band.
@@ -6578,7 +6711,7 @@ impl RealH264Encoder {
         {
             vec![qp; mb_w * mb_h]
         } else {
-            compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, self.rate_ctrl.qp_min)
+            compute_frame_vaq_qps(y, w, h, mb_w, mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
         };
         // Keep at least 8 macroblock rows (128 px) per slice so vertical intra
         // prediction, motion-vector prediction, and CABAC probability adaptation
@@ -6609,11 +6742,13 @@ impl RealH264Encoder {
                 .map(|_| SliceScratch::new(w, h, mb_w, mb_h))
                 .collect();
         }
+        let pps_transform_8x8 = self.config.resolved_profile_idc() == 100;
         for (slot, &(row_lo, row_hi)) in self.slice_scratch[..num_slices]
             .iter_mut()
             .zip(ranges.iter())
         {
             slot.prepare(row_lo, row_hi, mb_w, qp, is_idr);
+            slot.st.pps_transform_8x8 = pps_transform_8x8;
         }
         let poc_lsb = (self.poc_lsb() & 0xFF) as u32;
         let frame_num = if is_idr { 0 } else { self.frame_num & 0x0F };
@@ -7271,7 +7406,7 @@ impl RealH264Encoder {
         {
             vec![qp; self.mb_w * self.mb_h]
         } else {
-            compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min)
+            compute_frame_vaq_qps(y, self.width, self.height, self.mb_w, self.mb_h, qp, self.rate_ctrl.qp_min, &self.rate_ctrl)
         };
         let mut frame_mvs = vec![(0i32, 0i32); self.mb_w * self.mb_h];
 
@@ -7444,6 +7579,7 @@ impl RealH264Encoder {
                 let mut cabac = CabacEncoder::new();
                 let mut ctx = init_cabac_contexts(CabacSliceType::P, qp);
                 let mut st = CabacSliceState::new(self.mb_w, self.mb_h);
+                st.pps_transform_8x8 = self.config.resolved_profile_idc() == 100;
                 let mut cur_qp = qp;
                 let total_mbs = self.mb_w * self.mb_h;
                 for (idx, &(mvx, mvy, sad)) in mvs.iter().enumerate() {
@@ -8043,6 +8179,7 @@ impl RealH264Encoder {
             self.mb_h,
             qp,
             self.rate_ctrl.qp_min,
+            &self.rate_ctrl,
         );
 
         // The picture before it is the first reference list and the picture
@@ -8084,6 +8221,7 @@ impl RealH264Encoder {
         let mut cabac = CabacEncoder::new();
         let mut ctx = init_cabac_contexts(CabacSliceType::B, qp);
         let mut st = CabacSliceState::new(self.mb_w, self.mb_h);
+        st.pps_transform_8x8 = self.config.resolved_profile_idc() == 100;
         let mut cur_qp = qp;
         let total_mbs = self.mb_w * self.mb_h;
         let mut mb_mvs = vec![(0i32, 0i32); total_mbs];
@@ -10111,6 +10249,7 @@ struct CabacSliceState {
     cbf_chroma_ac_u: Vec<u8>,
     cbf_chroma_ac_v: Vec<u8>,
     prev_qp_delta_nz: bool,
+    pps_transform_8x8: bool,
 }
 
 impl CabacSliceState {
@@ -10135,6 +10274,7 @@ impl CabacSliceState {
             cbf_chroma_ac_u: vec![0; total * 4],
             cbf_chroma_ac_v: vec![0; total * 4],
             prev_qp_delta_nz: false,
+            pps_transform_8x8: true,
         }
     }
 
@@ -10274,8 +10414,11 @@ impl CabacSliceState {
 /// Compute zero-mean per-frame Variance-based Adaptive Quantization (VAQ) QP map.
 /// Lowers QP on smooth/flat macroblocks and raises QP slightly on high-variance textures
 /// while keeping frame-average QP equal to slice_qp (no rate-control bias).
-fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize, slice_qp: u8, qp_min: u8) -> Vec<u8> {
+fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize, slice_qp: u8, vaq_floor: u8, control: &RateController) -> Vec<u8> {
     let total = mb_w * mb_h;
+    if matches!(control.mode, RateControlMode::Cqp { .. }) {
+        return vec![slice_qp; total];
+    }
     let mut log_vars = vec![0.0_f64; total];
     let mut row_sums = vec![0.0_f64; mb_h];
     let lv_ptr = SyncPtr(log_vars.as_mut_ptr());
@@ -10309,7 +10452,7 @@ fn compute_frame_vaq_qps(y: &[u8], w: usize, h: usize, mb_w: usize, mb_h: usize,
     });
     let sum_lv: f64 = row_sums.iter().sum();
     let mean_lv = sum_lv / (total.max(1) as f64);
-    let qlo = i32::from(qp_min.min(51));
+    let qlo = i32::from(vaq_floor.min(51));
     log_vars
         .into_iter()
         .map(|lv| {
@@ -10886,7 +11029,7 @@ fn encode_inter_16x16_mb_cabac(
     cabac.encode_cbp(ctx, cbp_luma, cbp_chroma, luma_cond, cc_a, cc_b);
 
     let idx = st.mb_idx(mbx, mby);
-    if cbp_luma != 0 {
+    if cbp_luma != 0 && st.pps_transform_8x8 {
         let left_8x8 = mbx > 0 && !st.mb_skipped[st.mb_idx(mbx - 1, mby)] && st.mb_transform_8x8[st.mb_idx(mbx - 1, mby)];
         let top_8x8 = mby > st.slice_top && !st.mb_skipped[st.mb_idx(mbx, mby - 1)] && st.mb_transform_8x8[st.mb_idx(mbx, mby - 1)];
         cabac.encode_transform_size_8x8_flag(ctx, left_8x8, top_8x8, use_8x8);
@@ -11868,6 +12011,7 @@ fn build_sps_nal(
     mb_h: usize,
     fps_num: u32,
     fps_den: u32,
+    profile_idc: u8,
     use_cabac: bool,
     max_ref_frames: u8,
     color_primaries: Option<u8>,
@@ -11877,16 +12021,18 @@ fn build_sps_nal(
     hrd_params: Option<(u64, u64, bool)>,
 ) -> Vec<u8> {
     let level_idc: u32 = if mb_w * mb_h > 8704 { 51 } else { 42 };
+    let has_high_ext = matches!(profile_idc, 100 | 110 | 122 | 244);
+    let constraint_flags: u32 = if profile_idc == 66 { 0xC0 } else { 0x00 };
     let mut bw = BitWriter::new();
-    bw.write_bits(if use_cabac { 100 } else { 66 }, 8); // profile_idc = High (100) for CABAC+8x8, Baseline (66) for CAVLC
-    bw.write_bits(if use_cabac { 0x00 } else { 0xC0 }, 8); // constraint flags
+    bw.write_bits(u32::from(profile_idc), 8); // exact profile_idc (66/77/100/244)
+    bw.write_bits(constraint_flags, 8); // constraint flags
     bw.write_bits(level_idc, 8); // level_idc
     bw.write_ue(0); // seq_parameter_set_id
-    if use_cabac {
+    if has_high_ext {
         bw.write_ue(1); // chroma_format_idc = 1 (4:2:0)
         bw.write_ue(0); // bit_depth_luma_minus8 = 0
         bw.write_ue(0); // bit_depth_chroma_minus8 = 0
-        bw.write_bit(false); // qpprime_y_zero_transform_bypass_flag
+        bw.write_bit(profile_idc == 244); // qpprime_y_zero_transform_bypass_flag
         bw.write_bit(false); // seq_scaling_matrix_present_flag
     }
     bw.write_ue(0); // log2_max_frame_num_minus4 = 0 (4 bits)
@@ -11946,7 +12092,8 @@ fn build_sps_nal(
     rbsp_to_ebsp(0x67, &bw.into_bytes())
 }
 
-fn build_pps_nal(use_cabac: bool) -> Vec<u8> {
+fn build_pps_nal(profile_idc: u8, use_cabac: bool) -> Vec<u8> {
+    let has_high_ext = matches!(profile_idc, 100 | 110 | 122 | 244);
     let mut bw = BitWriter::new();
     bw.write_ue(0); // pic_parameter_set_id
     bw.write_ue(0); // seq_parameter_set_id
@@ -11963,8 +12110,8 @@ fn build_pps_nal(use_cabac: bool) -> Vec<u8> {
     bw.write_bit(true); // deblocking_filter_control_present_flag = true
     bw.write_bit(false); // constrained_intra_pred_flag
     bw.write_bit(false); // redundant_pic_cnt_present_flag
-    if use_cabac {
-        bw.write_bit(true); // transform_8x8_mode_flag = true (High profile 8x8 DCT)
+    if has_high_ext {
+        bw.write_bit(profile_idc == 100); // transform_8x8_mode_flag (High profile only)
         bw.write_bit(false); // pic_scaling_matrix_present_flag = false
         bw.write_se(0); // second_chroma_qp_index_offset = 0
     }
@@ -17454,6 +17601,110 @@ pub struct BaselineH264Decoder {
 }
 
 impl BaselineH264Decoder {
+    /// Parameter arrays and the maximum permitted picture-order cycle entries.
+    pub fn parameter_bytes() -> u64 {
+        (32 * (std::mem::size_of::<Option<SpsData>>() + 256 * std::mem::size_of::<i32>())
+            + 256 * std::mem::size_of::<Option<PpsData>>()) as u64
+    }
+
+    pub fn resident_bytes(&self) -> u64 {
+        let mut bytes = Self::parameter_bytes()
+            + (self.dpb.capacity() * std::mem::size_of::<RefPic>()) as u64;
+        for pic in &self.dpb {
+            bytes += (pic.y.capacity()
+                + pic.u.capacity()
+                + pic.v.capacity()
+                + pic.col_grid.capacity() * std::mem::size_of::<ColSubBlock>())
+                as u64;
+        }
+        if let Some((_, _, y, u, v, _)) = &self.pending_field_frame {
+            bytes += (y.capacity() + u.capacity() + v.capacity()) as u64;
+        }
+        bytes
+    }
+
+    /// Return the VUI colour metadata signalled by the active SPS:
+    /// `(colour_primaries, transfer_characteristics, matrix_coefficients, full_range)`.
+    pub fn active_color(&self) -> (Option<u8>, Option<u8>, Option<u8>, bool) {
+        if let Some(Some(sps)) = self.sps_list.get(self.active_sps_id) {
+            return (
+                sps.vui_primaries,
+                sps.vui_transfer,
+                sps.vui_matrix_coefficients,
+                sps.vui_full_range.unwrap_or(false),
+            );
+        }
+        if let Some(sps) = self.sps_list.iter().flatten().next() {
+            return (
+                sps.vui_primaries,
+                sps.vui_transfer,
+                sps.vui_matrix_coefficients,
+                sps.vui_full_range.unwrap_or(false),
+            );
+        }
+        (None, None, None, false)
+    }
+
+    /// Called before constructing the first picture workspace, including
+    /// replacement parameter sets carried in-band by avc3 and Annex B.
+    pub fn decode_admitted(
+        &mut self,
+        sample: &[u8],
+        annex_b: bool,
+        mut admit: impl FnMut(u64) -> Result<(), String>,
+    ) -> Result<(DecodedYuvFrame, i32, bool, bool), String> {
+        let ls = self.nal_length_size;
+        let mut at = 0usize;
+        let mut count = 0usize;
+        if !annex_b {
+            while let Some(size) = sample.get(at..at + ls) {
+                let len = size.iter().fold(0usize, |n, b| (n << 8) | usize::from(*b));
+                if len == 0 || len > sample.len() - at - ls {
+                    break;
+                }
+                count += 1;
+                at += ls + len;
+            }
+        }
+        if at != sample.len() {
+            count += sample.windows(3).filter(|b| *b == [0, 0, 1]).count();
+        }
+        let scratch = (count.max(4) as u64)
+            .saturating_mul(6 * std::mem::size_of::<&[u8]>() as u64)
+            .saturating_add((sample.len() as u64).saturating_mul(2))
+            .saturating_add(16 * 1024);
+        let base = self.resident_bytes().saturating_add(scratch);
+        admit(base)?;
+        let nals = if annex_b {
+            split_annexb_nals(sample)
+        } else {
+            self.sample_nals(sample)?
+        };
+        for &nal in &nals {
+            if nal.first().is_some_and(|v| matches!(v & 31, 7 | 8)) {
+                self.ingest_param_nal(nal)?;
+            }
+        }
+        let blocks = self
+            .sps_list
+            .iter()
+            .flatten()
+            .map(|s| s.mb_w * s.frame_mb_h)
+            .max()
+            .ok_or("No AVC sequence parameters")?;
+        let block_bytes = 2
+            * (std::mem::size_of::<MbSlot>()
+                + std::mem::size_of::<DecodedMbDeblock>()
+                + 16 * std::mem::size_of::<ColSubBlock>())
+            + 12 * 256;
+        admit(base.saturating_add((blocks as u64).saturating_mul(block_bytes as u64)))?;
+        self.dpb
+            .try_reserve_exact(2)
+            .map_err(|_| "Cannot allocate AVC reference index")?;
+        let (frame, poc, idr) = self.decode_nal_list(&nals)?;
+        Ok((frame, poc, idr, self.pending_field_frame.is_some()))
+    }
+
     pub fn width(&self) -> usize {
         self.width
     }
@@ -18357,10 +18608,27 @@ impl BaselineH264Decoder {
         DecodedYuvFrame::from_8bit_420(w, h, out_y, out_u, out_v, H264FieldOrder::Unknown)
     }
 
+    fn crop_luma(&self, sps: &SpsData, y: &[u8]) -> (Vec<u8>, usize, usize) {
+        let coded_w = sps.mb_w * 16;
+        let coded_h = sps.frame_mb_h * 16;
+        if sps.crop_x == 0 && sps.crop_y == 0 && sps.width == coded_w && sps.height == coded_h {
+            return (y.to_vec(), sps.width, sps.height);
+        }
+        let w = sps.width;
+        let h = sps.height;
+        let mut out_y = Vec::with_capacity(w * h);
+        for r in 0..h {
+            let src = (sps.crop_y + r) * coded_w + sps.crop_x;
+            out_y.extend_from_slice(&y[src..src + w]);
+        }
+        (out_y, w, h)
+    }
+
     fn decode_nal_list_impl(
         &mut self,
         nals: &[&[u8]],
         materialize: bool,
+        luma_only: bool,
     ) -> Result<(Option<DecodedYuvFrame>, i32, bool), String> {
         let mut slice_nals = Vec::new();
         let mut sei_nals = Vec::new();
@@ -18601,7 +18869,17 @@ impl BaselineH264Decoder {
         } else {
             H264FieldOrder::Progressive
         };
-        let cropped = if materialize {
+        let cropped = if materialize && luma_only {
+            let (y, width, height) = self.crop_luma(&sps, &buf.y);
+            Some(DecodedYuvFrame::from_8bit_420(
+                width,
+                height,
+                y,
+                Vec::new(),
+                Vec::new(),
+                frame_field_order,
+            ))
+        } else if materialize {
             let mut cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
             cropped.field_order = frame_field_order;
             Some(cropped)
@@ -18624,7 +18902,7 @@ impl BaselineH264Decoder {
     }
 
     fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
-        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true)?;
+        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true, false)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame, poc, idr))
     }
@@ -18662,6 +18940,15 @@ impl BaselineH264Decoder {
     pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
         let nals = self.sample_nals(sample)?;
         self.decode_nal_list(&nals).map(|(f, _, _)| f)
+    }
+
+    /// Decode an AVCC sample and materialize only its cropped 8-bit luma plane,
+    /// avoiding chroma plane allocation and copy work for luma-only analysis.
+    pub fn decode_avcc_sample_luma(&mut self, sample: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+        let nals = self.sample_nals(sample)?;
+        let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true)?;
+        let frame = frame.ok_or("H.264 decode produced no picture")?;
+        Ok((frame.y, frame.width, frame.height))
     }
 
     /// Decode one AVCC sample and return `(frame, poc, is_idr)` so container
@@ -18747,7 +19034,7 @@ impl BaselineH264Decoder {
     /// moving megabytes per frame without changing decode work or errors.
     pub fn decode_avcc_sample_checked(&mut self, sample: &[u8]) -> Result<(), String> {
         let nals = self.sample_nals(sample)?;
-        self.decode_nal_list_impl(&nals, false).map(|_| ())
+        self.decode_nal_list_impl(&nals, false, false).map(|_| ())
     }
 
     /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.
@@ -19382,6 +19669,23 @@ mod tests {
         let clean_filler = rbsp_to_ebsp(0x0C, &[0xFF, 0xFF, 0x80]);
         let clean_sample = build_avcc_sample(&[clean_filler]);
         verify_avcc_sample_clean(&clean_sample).expect("strict 0xFF CBR filler is playback-safe");
+    }
+
+    #[test]
+    fn conversion_profiles_cqp_is_fixed_on_idr_motion_and_detail() {
+        let mut luma = vec![0; 32 * 16];
+        for row in luma.chunks_exact_mut(32) {
+            row[16..].fill(235);
+            row[17..].iter_mut().step_by(2).for_each(|v| *v = 16);
+        }
+        for qp in [0, 22, 51] {
+            let mut rc = RateController::with_mode(1500, None, 30, RateControlMode::Cqp { qp }, 0, 51);
+            for key in [true, false] {
+                assert_eq!(rc.select_qp(key), qp);
+                assert_eq!(rc.select_qp_for_picture(key, 200., 36.), qp);
+                assert_eq!(compute_frame_vaq_qps(&luma, 32, 16, 2, 1, qp, rc.qp_min, &rc), vec![qp; 2]);
+            }
+        }
     }
 
     /// Build one source picture of a pattern that moves across the frame.

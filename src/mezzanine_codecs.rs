@@ -2726,6 +2726,59 @@ impl ProRes422Encoder {
         self.last_frame.as_deref()
     }
 
+    /// Encode one 16-bit RGBA frame directly into a SMPTE RDD 36 10-bit 4:2:2
+    /// ProRes `icpf` frame without truncating through 8-bit RGB.
+    pub fn encode_rgba16(&mut self, rgba16: &[[u16; 4]]) -> R<Vec<u8>> {
+        let pixels = self
+            .width
+            .checked_mul(self.height)
+            .ok_or("ProRes 422 dimensions overflow")?;
+        if rgba16.len() != pixels {
+            return Err("ProRes 422 input RGBA16 frame length mismatch".into());
+        }
+        let mut flat = Vec::with_capacity(pixels * 4);
+        for &[r, g, b, a] in rgba16 {
+            flat.extend_from_slice(&[r, g, b, a]);
+        }
+        let encoded = super::encode_prores_rgba16(
+            &flat,
+            self.width,
+            self.height,
+            false,
+            self.profile,
+            self.color_primaries,
+            self.transfer_characteristics,
+            self.matrix_coefficients,
+        )?;
+        self.last_frame = Some(encoded.clone());
+        Ok(encoded)
+    }
+
+    /// Encode one 10-bit 4:2:2 frame and retain it for duplicate-frame holds.
+    pub fn encode_and_retain_422(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) -> R<Vec<u8>> {
+        let w = self.width;
+        let h = self.height;
+        let cw = w / 2;
+        if y.len() < w * h || cb.len() < cw * h || cr.len() < cw * h {
+            return Err("ProRes 422 input YUV422p10 planes are truncated".into());
+        }
+        let y10: Vec<i32> = y[..w * h]
+            .iter()
+            .map(|&v| i32::from(v.min(1023)) - 512)
+            .collect();
+        let cb10: Vec<i32> = cb[..cw * h]
+            .iter()
+            .map(|&v| i32::from(v.min(1023)) - 512)
+            .collect();
+        let cr10: Vec<i32> = cr[..cw * h]
+            .iter()
+            .map(|&v| i32::from(v.min(1023)) - 512)
+            .collect();
+        let encoded = self.encode_yuv422_10bit(&y10, &cb10, &cr10)?;
+        self.last_frame = Some(encoded.clone());
+        Ok(encoded)
+    }
+
     /// Encode one planar YUV 4:2:0 8-bit frame into a complete SMPTE RDD 36
     /// 10-bit 4:2:2 ProRes `icpf` frame.
     pub fn encode_yuv420p(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> R<Vec<u8>> {
@@ -4574,6 +4627,36 @@ mod tests {
             bad_cfg[0] ^= 0x01;
             assert!(validate_ffv1_config_record(&bad_cfg).is_err());
         }
+    }
+
+    #[test]
+    fn prores_422_encode_rgba16_preserves_sub_8bit_10bit_precision() {
+        let w = 32usize;
+        let h = 16usize;
+        // Both values round to the same 8-bit code (128), but differ at 10-bit precision.
+        let lo = vec![[32_770u16, 32_770, 32_770, 65_535]; w * h];
+        let hi = vec![[33_020u16, 33_020, 33_020, 65_535]; w * h];
+        let mut enc = ProRes422Encoder::new(w, h, (25, 1), ProResProfile::Hq, 1, 1, 1);
+        let frame_lo = enc.encode_rgba16(&lo).expect("encode low 16-bit frame");
+        let frame_hi = enc.encode_rgba16(&hi).expect("encode high 16-bit frame");
+        assert_eq!(&frame_lo[4..8], b"icpf");
+        assert_eq!(&frame_hi[4..8], b"icpf");
+        let dec_lo = super::super::decode_prores_frame_within_budget(&frame_lo, frame_lo.len())
+            .expect("decode low 10-bit frame");
+        let dec_hi = super::super::decode_prores_frame_within_budget(&frame_hi, frame_hi.len())
+            .expect("decode high 10-bit frame");
+        assert_eq!((dec_lo.width as usize, dec_lo.height as usize), (w, h));
+        assert_eq!((dec_hi.width as usize, dec_hi.height as usize), (w, h));
+        let mean_r = |rgba16: &[u16]| -> f64 {
+            rgba16.chunks_exact(4).map(|px| f64::from(px[0])).sum::<f64>()
+                / (w * h) as f64
+        };
+        let lo_r = mean_r(&dec_lo.rgba16);
+        let hi_r = mean_r(&dec_hi.rgba16);
+        assert!(
+            hi_r > lo_r + 100.0,
+            "ProRes 422 HQ encode_rgba16 must preserve sub-8-bit 10-bit precision (lo={lo_r:.1}, hi={hi_r:.1})"
+        );
     }
 }
 }

@@ -3698,6 +3698,25 @@ pub(crate) fn decode_still_picture(
     ))
 }
 
+/// Decodes still-picture bytes (PNG, JPEG, BMP, or P6 PPM) directly to an
+/// 8-bit BT.601 studio-range luma plane `(luma, width, height)`.
+pub(crate) fn decode_still_luma8(path: &Path, bytes: &[u8]) -> R<(Vec<u8>, usize, usize)> {
+    let (frame, _) = decode_still_picture(path, bytes, false)?;
+    let (red, green, blue) = frame.to_eight_bit();
+    let count = frame
+        .width
+        .checked_mul(frame.height)
+        .ok_or("Picture dimensions overflow the luma plane")?;
+    let mut luma = Vec::with_capacity(count);
+    for idx in 0..count {
+        let r = i32::from(red[idx]);
+        let g = i32::from(green[idx]);
+        let b = i32::from(blue[idx]);
+        luma.push((16 + ((r * 66 + g * 129 + b * 25 + 128) >> 8)).clamp(16, 235) as u8);
+    }
+    Ok((luma, frame.width, frame.height))
+}
+
 /// Share the same content probe between destination validation and decoding.
 fn still_source(path: &Path) -> R<bool> {
     use std::io::Read;

@@ -208,6 +208,21 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
         |t| t.name.as_str(),
     );
 
+    let mut audio = decode_movie_audio(&mut file, sound_tracks)?;
+    validate_soundtracks(&mut audio)?;
+    Ok(MediaProgram {
+        video_compressed,
+        video_decoded: None,
+        audio,
+    })
+}
+
+/// Decode in the supplied order. Channel routing uses physical track order,
+/// while the mastering workflow orders tracks by language before decoding.
+pub(crate) fn decode_movie_audio(
+    mut file: &mut fs::File,
+    sound_tracks: Vec<&mp4::Mp4Track>,
+) -> Result<Vec<Soundtrack>, String> {
     let mut audio = Vec::with_capacity(sound_tracks.len());
     for track in sound_tracks {
         let mut sound = if track.is_ac3 {
@@ -257,10 +272,11 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
                 "in24" => raw
                     .chunks_exact(3)
                     .map(|c| {
-                        let v = ((i32::from(c[0]) << 24)
-                            | (i32::from(c[1]) << 16)
-                            | (i32::from(c[2]) << 8))
-                            >> 8;
+                        let v = if track.pcm_little_endian {
+                            i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8
+                        } else {
+                            i32::from_be_bytes([c[0], c[1], c[2], 0]) >> 8
+                        };
                         (f64::from(v) / 8_388_608.0) as f32
                     })
                     .collect(),
@@ -284,12 +300,7 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
         audio.push(sound);
     }
 
-    validate_soundtracks(&mut audio)?;
-    Ok(MediaProgram {
-        video_compressed,
-        video_decoded: None,
-        audio,
-    })
+    Ok(audio)
 }
 
 /// Read a Matroska source, extracting compressed video (if present) without
@@ -381,8 +392,11 @@ pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
         return Err(format!("{}: file is empty or truncated", path.display()));
     }
 
-    // 1. WAV (RIFF....WAVE)
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
+    if bytes.len() >= 12
+        && (&bytes[..4] == b"RIFF" || &bytes[..4] == b"RF64")
+        && &bytes[8..12] == b"WAVE"
+    {
         let mut audio = vec![read_wave(path)?];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
@@ -1126,6 +1140,7 @@ mod tests {
 
     #[test]
     fn write_media_rejects_multitrack_on_single_stream_formats_and_verifies_written_stream_count() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-multitrack-and-bitrate");
         let three_tracks = MediaProgram::audio_only(vec![
             make_track(440.0, *b"eng", "English"),
@@ -1187,6 +1202,7 @@ mod tests {
 
     #[test]
     fn read_and_write_media_reject_parent_dir_traversal() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-parent-dir-guard");
         let sub = dir.path.join("sub");
         fs::create_dir_all(&sub).unwrap();
