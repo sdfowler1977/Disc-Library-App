@@ -6387,6 +6387,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "desktop_audio_loopback"
             | "cd_rip"
             | "radio_recorder"
             | "radio_hub"
@@ -7674,6 +7675,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "preview_viewport"
                 | "photo_slideshow"
                 | "recording_recovery_prompt"
+                | "desktop_audio_loopback"
                 | "video_stabilizer"
                 | "time_remap"
                 | "interchange_atoms"
@@ -8158,6 +8160,22 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             fields.insert(field.into(), value);
         }
     }
+    if name == "desktop_audio_loopback" {
+        // Device-only selection must not reset the Studio clock or layout. Native
+        // capture must not pass built-in stereo defaults as process format hints.
+        let native = explicit.get("native_format").or_else(|| fields.get("native_format"))
+            .and_then(Value::as_bool).unwrap_or(false);
+        if native || request["action"] == "select" {
+            for key in ["sample_rate", "channels"] {
+                if !explicit.contains_key(key) && (native || origin == Origin::BuiltInDefault) {
+                    fields.remove(key);
+                }
+            }
+        }
+        if explicit.contains_key("device_name") && !explicit.contains_key("device") {
+            fields.remove("device");
+        }
+    }
     if name == "autopilot" && !explicit.contains_key("peer_access") {
         if let Some((variable, raw)) = overrides::studio_environment("autopilot.peer_access")? {
             let enabled = match raw.trim() {
@@ -8629,6 +8647,64 @@ pub(crate) fn run_operation(
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)
+        }
+        "desktop_audio_loopback" => {
+            use crate::desktop_audio_loopback as desktop;
+            use crate::settings_registry::SettingValue;
+
+            let dir = crate::queue::home();
+            desktop::hydrate_studio_source_from_dir(&dir);
+            if x["action"] == "start" {
+                sync_memory_budget_settings()?;
+            }
+            if x["action"] != "select" {
+                return desktop::operation(&x);
+            }
+
+            // Serialize read/modify/write with settings edits and other selectors.
+            let selection = desktop::studio_selection(&x)?;
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let writer = File::options().create(true).read(true).write(true)
+                .open(dir.join("studio.lock")).map_err(|e| e.to_string())?;
+            writer.lock().map_err(|e| e.to_string())?;
+            let mut reg = runtime_settings()?;
+            let raw = selection.device.as_deref().or(selection.device_name.as_deref())
+                .unwrap_or("Default");
+            let device = if !selection.enabled {
+                "Disabled".to_owned()
+            } else if selection.kind.as_deref() == Some("application")
+                && !raw.starts_with("app_audio:") && !raw.starts_with("application_audio:")
+            {
+                format!("app_audio:{raw}")
+            } else {
+                raw.to_owned()
+            };
+            reg.set_user("audio.desktop_device_1", SettingValue::Text(device))
+                .map_err(|e| e.to_string())?;
+            if selection.sample_rate > 0 {
+                reg.set_user("audio.sample_rate_hz", SettingValue::Int(selection.sample_rate.into()))
+                    .map_err(|e| e.to_string())?;
+            }
+            let layout = match selection.channels {
+                1 => Some("mono"),
+                2 => Some("stereo"),
+                3 => Some("surround_2_1"),
+                4 => Some("surround_4_0"),
+                6 => Some("surround_5_1"),
+                8 => Some("surround_7_1"),
+                _ => None,
+            };
+            if let Some(layout) = layout {
+                reg.set_user("audio.channels", SettingValue::Text(layout.to_owned()))
+                    .map_err(|e| e.to_string())?;
+            }
+            // The source delay is fractional and independent of the whole-program
+            // timeline. Storing it in audio.sync_offset_ms would apply it twice.
+            selection.save_to_dir(&dir)?;
+            save_studio_settings_unlocked(&reg, &dir)?;
+            let response = serde_json::json!({"selected":true,"studio_selection":selection.to_json()});
+            desktop::select_studio_source(selection);
+            Ok(response)
         }
         "spectral_audio_editor" => {
             sync_memory_budget_settings()?;
