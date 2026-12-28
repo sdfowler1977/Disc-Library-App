@@ -24,6 +24,15 @@ fn properties(name: &str, props: &mut Value) {
                 props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
             }
         }
+        "jpeg_sequence" => {
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["quality"] = json!({"type":"integer","minimum":1,"maximum":100});
+            props["restart_interval"] = json!({"type":"integer","minimum":0,"maximum":u16::MAX});
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+        }
         "vhs_restore" => {
             props["field_order"]["enum"] = json!([
                 "auto",
