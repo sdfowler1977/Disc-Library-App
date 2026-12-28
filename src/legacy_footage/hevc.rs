@@ -4109,6 +4109,41 @@ fn decode_annexb_stream(data: &[u8]) -> R<(usize, usize, Option<(u32, u32)>, Vec
     Ok((width, height, frame_rate, rgb_frames))
 }
 
+/// Inspect an elementary stream before admitting a whole-clip decode. Count
+/// first slices only, so additional slices do not inflate the picture count.
+pub fn probe_annexb_timed(data: &[u8]) -> R<(usize, usize, (u32, u32), usize)> {
+    let mut sequence = None;
+    let mut pictures = 0;
+    let mut starts = data.windows(3).enumerate()
+        .filter_map(|(i, bytes)| (bytes == [0, 0, 1]).then_some(i + 3)).peekable();
+    while let Some(start) = starts.next() {
+        let end = starts.peek().map_or(data.len(), |next| next - 3);
+        let nal = &data[start..end];
+        let header = parse_nal_header(nal)?;
+        if header.layer_id != 0 {
+            continue;
+        }
+        if header.unit_type == SEQUENCE_PARAMETER_SET && sequence.is_none() {
+            let info = match parse_sequence(nal) {
+                Ok(seq) if legacy_pcm_sequence(&seq) => (seq.width, seq.height, seq.frame_rate),
+                _ => {
+                    let sps = syntax::parse_sps(&remove_emulation_prevention(&nal[2..]))?;
+                    let width = sps.width.checked_sub(sps.crop_left)
+                        .and_then(|n| n.checked_sub(sps.crop_right)).ok_or("HEVC crop exceeds width")?;
+                    let height = sps.height.checked_sub(sps.crop_top)
+                        .and_then(|n| n.checked_sub(sps.crop_bottom)).ok_or("HEVC crop exceeds height")?;
+                    (width, height, sps.frame_rate)
+                }
+            };
+            sequence = Some(info);
+        } else if header.unit_type <= 31 && nal.get(2).is_some_and(|b| b & 0x80 != 0) {
+            pictures += 1;
+        }
+    }
+    let (width, height, rate) = sequence.ok_or("HEVC sequence parameter set missing")?;
+    Ok((width, height, rate.ok_or("HEVC sequence parameter set has no VUI timing")?, pictures))
+}
+
 /// Decode Annex B HEVC PCM pictures and return the frame rate signalled by VUI.
 ///
 /// The decoder rejects streams without explicit VUI timing instead of choosing
@@ -4513,6 +4548,7 @@ mod tests {
             elementary.extend_from_slice(&[0, 0, 0, 1]);
             elementary.extend_from_slice(&nal);
         }
+        assert_eq!(probe_annexb_timed(&elementary).unwrap(), (16, 16, (30000, 1001), 1));
         let (width, height, fps_num, fps_den, pictures) =
             decode_annexb_timed(&elementary).expect("VUI-timed picture");
         assert_eq!((width, height, fps_num, fps_den), (16, 16, 30000, 1001));

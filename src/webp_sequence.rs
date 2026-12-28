@@ -505,7 +505,8 @@ fn reader_peak(header: &PrecisionHeader, source_len: u64) -> Result<u64, String>
         bytes(decoder + count * 160 + 2 * frame)
     } else {
         let audio = u128::from(header.estimated_audio_bytes);
-        bytes(decoder + u128::from(source_len) + 2 * audio + count * (frame + pixels * 3 + 24))
+        // The demuxed input and the elementary decoder's copy can coexist.
+        bytes(decoder + 2 * u128::from(source_len) + 2 * audio + count * (frame + pixels * 3 + 24))
     }
 }
 

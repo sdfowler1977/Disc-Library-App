@@ -1625,6 +1625,26 @@ pub fn probe_precision_header(path: &Path) -> Result<PrecisionHeader, String> {
             _ => {}
         }
     }
+    // read() also accepts raw timed HEVC outside the container detector.
+    // Admit the elementary stream and parameter-set scratch before reading it.
+    if source::detect(path).is_err() && looks_like_hevc_annexb(path)? {
+        let len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+        let _lease = crate::memory_budget::reserve_host_memory(
+            len.checked_mul(2).ok_or("HEVC stream size overflow")?, 0,
+        )?;
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        let (width, height, fps, frame_count) =
+            crate::legacy_footage::hevc::probe_annexb_timed(&data)?;
+        return Ok(PrecisionHeader {
+            width, height, fps, frame_count, bit_depth: 8,
+            chroma: disc_library::time_remap::ChromaSubsampling::Yuv420,
+            has_alpha: false, color: disc_library::time_remap::ColorMetadata::bt709(),
+            is_native_yuv: false, audio_tracks: 0,
+            audio_track_estimated_bytes: Vec::new(), audio_track_compressed_bytes: Vec::new(),
+            audio_track_decode_peak_bytes: Vec::new(), estimated_audio_bytes: 0,
+            supports_streaming: false, presentation_ns: None,
+        });
+    }
     let info = source::probe(path)?;
     if info.size.0 == 0 || info.size.1 == 0 {
         return Err("Time remap requires video".into());

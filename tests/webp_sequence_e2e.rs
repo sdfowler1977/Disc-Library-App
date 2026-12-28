@@ -477,6 +477,40 @@ fn replacing_an_existing_file_does_not_follow_a_link() {
 }
 
 #[test]
+fn raw_timed_hevc_uses_its_signalled_geometry_and_rate() {
+    use disc_library::media_pipeline::hevc::HevcPrecisionIntraEncoder;
+    use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
+    let scratch = Scratch::new("elementary");
+    let source = scratch.path().join("source.hevc");
+    let output = scratch.path().join("out");
+    let color = ColorMetadata::bt709();
+    let encoder =
+        HevcPrecisionIntraEncoder::new(32, 16, (30000, 1001), 8, ChromaSubsampling::Yuv420, color)
+            .unwrap();
+    let picture =
+        YuvPicture::from_yuv420p8(32, 16, color, &[96; 512], &[128; 128], &[128; 128]).unwrap();
+    let slice = encoder.encode_idr_nal(&picture).unwrap();
+    let mut stream = Vec::new();
+    for nal in [
+        encoder.vps_nal(),
+        encoder.sps_nal(),
+        encoder.pps_nal(),
+        &slice,
+    ] {
+        stream.extend_from_slice(&[0, 0, 0, 1]);
+        stream.extend_from_slice(nal);
+    }
+    fs::write(&source, stream).unwrap();
+    let answer = export(&scratch.data(), json!({"source":source,"output":output}));
+    assert_eq!(answer["frames"], 1);
+    assert_eq!(answer["fps"], 30000);
+    assert_eq!(answer["fps_denominator"], 1001);
+    let frame = read_webp(&output.join("frame0001.webp"));
+    assert_eq!((frame.width, frame.height), (32, 16));
+    assert!(!frame.has_alpha);
+}
+
+#[test]
 fn memory_admission_precedes_output_and_yolo_lifts_the_ceiling() {
     let scratch = Scratch::new("budget");
     let data = scratch.data();
