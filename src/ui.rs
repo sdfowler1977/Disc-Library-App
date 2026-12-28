@@ -1370,13 +1370,14 @@ impl App {
         }
         // Reconcile a capture worker that exited mid-flight so the GUI never
         // stays stuck showing a recording in progress after a worker stops.
-        if self.mcp.studio_capture_finished() {
+        if let Some(finished_id) = self.mcp.studio_finished_capture_id() {
             #[cfg(test)]
             if let Some(hook) = self.test_before_poll_reconcile_stop.take() {
                 hook();
             }
-            self.stop_real_capture();
-            change = true;
+            if self.reconcile_finished_capture(finished_id, false) {
+                change = true;
+            }
         }
         // Keep Capture Studio and Macro Pad recording tallies synchronized with
         // the shared Studio capture state (including RPC-started or RPC-stopped captures).

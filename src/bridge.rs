@@ -198,6 +198,7 @@ struct EncodeProfile {
 
 /// A capture the studio is running.
 struct RunningCapture {
+    id: u64,
     handle: crate::capture::ActiveCapture,
     name: String,
     mode: String,
@@ -209,11 +210,25 @@ struct RunningCapture {
 /// Snapshot of the active capture stored in the shared studio state.
 #[derive(Clone, Debug)]
 pub(crate) struct CaptureSnapshot {
+    pub id: u64,
     pub frames: u64,
     pub elapsed: Duration,
     pub finished: bool,
     pub is_engine: bool,
     pub pause: Option<crate::recording_pause::PauseStatus>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureStopFilter {
+    /// Explicit user or RPC stop: stop whichever capture is currently stored.
+    Any,
+    /// Completion reconciliation: atomically take the capture under the
+    /// studio state lock only when it has finished, matches `expected_id`
+    /// when supplied, and is an engine capture when `engine_only` is true.
+    Finished {
+        expected_id: Option<u64>,
+        engine_only: bool,
+    },
 }
 
 enum CaptureStopOutcome {
@@ -254,6 +269,7 @@ struct StudioState {
     hotkey_profile_path: Option<PathBuf>,
     events: std::collections::VecDeque<StudioEvent>,
     next_seq: u64,
+    next_capture_id: u64,
 }
 
 fn now_ms() -> u64 {
@@ -651,12 +667,18 @@ impl StudioState {
             hotkey_profile_path,
             events: std::collections::VecDeque::new(),
             next_seq: 1,
+            next_capture_id: 0,
         };
         state.sync_application_inputs(&state.limits.clone())?;
         if !state.application_inputs.is_empty() {
             state.track_count = state.track_count.max(1 + state.mixer_sources().len() as u64);
         }
         Ok(state)
+    }
+
+    fn alloc_capture_id(&mut self) -> u64 {
+        self.next_capture_id = self.next_capture_id.saturating_add(1);
+        self.next_capture_id
     }
 }
 
@@ -3111,7 +3133,9 @@ impl Studio {
             }
             let handle = plan.start()?;
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.capture = Some(RunningCapture {
+                id,
                 handle: crate::capture::ActiveCapture::Engine(handle),
                 name: "Recording".into(),
                 mode: "Studio".into(),
@@ -3198,7 +3222,9 @@ impl Studio {
             };
             st.tray_drainer = Some(drainer);
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.capture = Some(RunningCapture {
+                id,
                 handle: crate::capture::ActiveCapture::Engine(handle),
                 name: base_name.to_owned(),
                 mode: mode_label.to_owned(),
@@ -3237,7 +3263,9 @@ impl Studio {
             }
             let handle = start()?;
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.capture = Some(RunningCapture {
+                id,
                 handle: crate::capture::ActiveCapture::Window(handle),
                 name: base_name.to_owned(),
                 mode: "Window".into(),
@@ -3364,7 +3392,9 @@ impl Studio {
             };
             st.tray_drainer = Some(drainer);
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.capture = Some(RunningCapture {
+                id,
                 handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
                 mode: "Studio".into(),
@@ -3477,10 +3507,35 @@ impl Studio {
     }
 
     fn stop_active_capture(&self) -> R<CaptureStopOutcome> {
+        self.stop_active_capture_if(CaptureStopFilter::Any)
+    }
+
+    fn stop_finished_capture(
+        &self,
+        expected_id: Option<u64>,
+        engine_only: bool,
+    ) -> R<CaptureStopOutcome> {
+        self.stop_active_capture_if(CaptureStopFilter::Finished {
+            expected_id,
+            engine_only,
+        })
+    }
+
+    fn stop_active_capture_if(&self, filter: CaptureStopFilter) -> R<CaptureStopOutcome> {
         self.sync_capture_switches();
         let outcome = {
             let mut st = self.lock();
-            let Some(running) = st.capture.take() else {
+            let Some(running) = st.capture.take_if(|running| match filter {
+                CaptureStopFilter::Any => true,
+                CaptureStopFilter::Finished {
+                    expected_id,
+                    engine_only,
+                } => {
+                    running.handle.finished()
+                        && (!engine_only || running.handle.is_engine())
+                        && expected_id.is_none_or(|id| running.id == id)
+                }
+            }) else {
                 return Ok(CaptureStopOutcome::NoCapture);
             };
             let stopped_res = running.handle.stop();
@@ -3650,7 +3705,9 @@ impl Studio {
                 Some(st.control.clone()),
             )?;
             let audio_source_count = st.source_count();
+            let id = st.alloc_capture_id();
             st.stream = Some(RunningCapture {
+                id,
                 handle: crate::capture::ActiveCapture::Engine(handle),
                 name: name.clone(),
                 mode: "Studio".into(),
@@ -6365,6 +6422,7 @@ impl State {
             .unwrap_or_else(|p| p.into_inner());
         let running = guard.as_ref()?.capture.as_ref()?;
         Some(CaptureSnapshot {
+            id: running.id,
             frames: running.handle.frames(),
             elapsed: running.handle.elapsed(),
             finished: running.handle.finished(),
@@ -6372,7 +6430,7 @@ impl State {
             pause: running.handle.pause_status().ok(),
         })
     }
-    pub(crate) fn studio_capture_finished(&self) -> bool {
+    pub(crate) fn studio_finished_capture_id(&self) -> Option<u64> {
         self.shared
             .studio
             .state
@@ -6380,7 +6438,11 @@ impl State {
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
             .and_then(|st| st.capture.as_ref())
-            .is_some_and(|c| c.handle.finished())
+            .filter(|c| c.handle.finished())
+            .map(|c| c.id)
+    }
+    pub(crate) fn studio_capture_finished(&self) -> bool {
+        self.studio_finished_capture_id().is_some()
     }
     pub(crate) fn studio_start_engine_capture(
         &self,
@@ -6416,6 +6478,40 @@ impl State {
     pub(crate) fn studio_capture_stop(&self) -> R<Option<capture_engine::CaptureSummary>> {
         let _ = self.shared.studio.refresh_settings();
         match self.shared.studio.stop_active_capture()? {
+            CaptureStopOutcome::NoCapture => Ok(None),
+            CaptureStopOutcome::Stopped { summary, .. } => Ok(Some(summary)),
+        }
+    }
+    pub(crate) fn studio_capture_stop_finished(
+        &self,
+        expected_id: Option<u64>,
+        engine_only: bool,
+    ) -> R<Option<capture_engine::CaptureSummary>> {
+        let matches = {
+            let guard = self
+                .shared
+                .studio
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .and_then(|st| st.capture.as_ref())
+                .is_some_and(|c| {
+                    c.handle.finished()
+                        && (!engine_only || c.handle.is_engine())
+                        && expected_id.is_none_or(|id| c.id == id)
+                })
+        };
+        if !matches {
+            return Ok(None);
+        }
+        let _ = self.shared.studio.refresh_settings();
+        match self
+            .shared
+            .studio
+            .stop_finished_capture(expected_id, engine_only)?
+        {
             CaptureStopOutcome::NoCapture => Ok(None),
             CaptureStopOutcome::Stopped { summary, .. } => Ok(Some(summary)),
         }
@@ -13538,5 +13634,64 @@ audio_mute track=1 mute=false
         let rec_stop = studio.capture_stop().unwrap();
         assert_eq!(rec_stop["stopped"], json!(true), "{rec_stop}");
         assert_eq!(studio.status(0).unwrap()["capture"]["running"], json!(false));
+    }
+
+    #[test]
+    fn stop_finished_capture_respects_capture_generation_and_engine_filter() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stop-finished-capture-generation");
+        let studio = Studio::default();
+        studio.refresh_settings().unwrap();
+        let corrupt = data.path.join("corrupt.mp4");
+        fs::write(&corrupt, b"invalid mp4").unwrap();
+        let reg = crate::engine_cli::runtime_settings().unwrap();
+        let guided_plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg)
+        .unwrap();
+
+        // Start a first guided capture and wait for its worker to finish.
+        studio.start_guided_plan(&guided_plan).unwrap();
+        let first_id = studio.lock().capture.as_ref().unwrap().id;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.finished())
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Reap the first capture and start a second guided capture that also finishes.
+        studio.start_guided_plan(&guided_plan).unwrap();
+        let second_id = studio.lock().capture.as_ref().unwrap().id;
+        assert!(second_id > first_id, "capture ids must increase monotonically");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !studio
+            .lock()
+            .capture
+            .as_ref()
+            .is_some_and(|c| c.handle.finished())
+        {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        // Even when the newer capture is also finished, a stop targeting the stale
+        // first_id must leave the second capture untouched.
+        assert!(matches!(
+            studio.stop_finished_capture(Some(first_id), true).unwrap(),
+            CaptureStopOutcome::NoCapture
+        ));
+        assert_eq!(studio.lock().capture.as_ref().map(|c| c.id), Some(second_id));
+
+        // Targeting the matching second_id reaps it cleanly (returning the worker's error).
+        assert!(studio.stop_finished_capture(Some(second_id), true).is_err());
+        assert!(studio.lock().capture.is_none());
     }
 }

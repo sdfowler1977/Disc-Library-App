@@ -263,16 +263,17 @@ impl App {
     }
 
     fn poll_guided(&mut self) -> bool {
-        if self
+        if let Some(cap) = self
             .capture_snapshot()
-            .is_some_and(|cap| cap.is_engine && cap.finished)
+            .filter(|cap| cap.is_engine && cap.finished)
         {
             #[cfg(test)]
             if let Some(hook) = self.test_before_guided_reconcile_stop.take() {
                 hook();
             }
-            self.stop_real_capture();
-            return true;
+            if self.reconcile_finished_capture(cap.id, true) {
+                return true;
+            }
         }
         let Some(rx) = &self.guided_job else {
             return false;

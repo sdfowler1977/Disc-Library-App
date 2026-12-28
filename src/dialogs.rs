@@ -3802,6 +3802,24 @@ impl App {
 
     fn stop_real_capture(&mut self) {
         let stopped = self.mcp.studio_capture_stop();
+        let _ = self.apply_stopped_capture_outcome(stopped, true);
+    }
+
+    fn reconcile_finished_capture(&mut self, expected_id: u64, engine_only: bool) -> bool {
+        let stopped = self
+            .mcp
+            .studio_capture_stop_finished(Some(expected_id), engine_only);
+        self.apply_stopped_capture_outcome(stopped, false)
+    }
+
+    fn apply_stopped_capture_outcome(
+        &mut self,
+        stopped: R<Option<crate::screen_capture::engine::CaptureSummary>>,
+        report_missing: bool,
+    ) -> bool {
+        if matches!(stopped, Ok(None)) && !report_missing {
+            return false;
+        }
         self.tray_last_feed = self
             .tray_replay
             .lock()
@@ -3854,6 +3872,7 @@ impl App {
                     summary.duration_ms as f64 / 1000.0,
                     warning_note
                 );
+                true
             }
             Err(e) => {
                 if self.capture_studio.recording() {
@@ -3864,6 +3883,7 @@ impl App {
                     &mut self.stream_deck,
                 );
                 self.status = self.recording_error(&e);
+                true
             }
             Ok(None) => {
                 if self.capture_studio.recording() {
@@ -3874,6 +3894,7 @@ impl App {
                     );
                     self.status = "No live capture was running.".into();
                 }
+                false
             }
         }
     }
