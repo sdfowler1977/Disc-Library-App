@@ -39,6 +39,9 @@ impl App {
         if self.hk_open {
             return (!self.hk_editing.is_empty()).then(|| format!("hk:{}", self.hk_editing));
         }
+        if self.midi_open {
+            return (!self.midi_editing.is_empty()).then(|| format!("midi:{}", self.midi_editing));
+        }
         match self.page {
             Page::Operations => {
                 if !self.operation.dynamic_editing.is_empty() {
@@ -88,7 +91,7 @@ impl App {
             Page::Capture => {
                 if !self.cap_editing.is_empty() {
                     Some(format!("capture:{}", self.cap_editing))
-                } else if !self.is_professional() && self.capture.is_none() {
+                } else if !self.is_professional() && !self.has_active_capture() {
                     Some("capture:title".into())
                 } else {
                     None
@@ -265,6 +268,16 @@ impl App {
                 _ => "",
             };
         }
+        if self.midi_open {
+            return match self.midi_editing.as_str() {
+                "trigger" => &self.midi_trigger_buf,
+                "target" => &self.midi_target_buf,
+                "profile" => &self.midi_profile_buf,
+                "learn_timeout" => &self.midi_learn_timeout_buf,
+                "note_hold" => &self.midi_note_hold_buf,
+                _ => "",
+            };
+        }
         match self.page {
             Page::Settings => self
                 .settings_editing
@@ -359,7 +372,7 @@ impl App {
     /// or `stream_key`) whose contents must not be published to external IMEs.
     #[allow(dead_code)]
     fn is_sensitive_text_field(&self) -> bool {
-        if self.pb_open || self.hk_open {
+        if self.pb_open || self.hk_open || self.midi_open {
             return false;
         }
         if self.page == Page::Operations {
@@ -548,6 +561,21 @@ impl App {
             }
             return false;
         }
+        if self.midi_open {
+            let target = match self.midi_editing.as_str() {
+                "trigger" => Some(&mut self.midi_trigger_buf),
+                "target" => Some(&mut self.midi_target_buf),
+                "profile" => Some(&mut self.midi_profile_buf),
+                "learn_timeout" => Some(&mut self.midi_learn_timeout_buf),
+                "note_hold" => Some(&mut self.midi_note_hold_buf),
+                _ => None,
+            };
+            if let Some(field) = target {
+                *field = value;
+                return true;
+            }
+            return false;
+        }
         match self.page {
             Page::Settings => {
                 if let Some((active_key, draft)) = self.settings_editing.as_mut() {
@@ -637,7 +665,7 @@ impl App {
                     self.am_target_buf = value;
                     true
                 }
-                "cs_frame_rate" if self.capture.is_none() => {
+                "cs_frame_rate" if !self.has_active_capture() => {
                     self.cs_frame_rate_buf = value;
                     if let Some(rate) = self
                         .cs_frame_rate_buf
@@ -658,7 +686,7 @@ impl App {
                     }
                     true
                 }
-                "cs_bitrate" if self.capture.is_none() => {
+                "cs_bitrate" if !self.has_active_capture() => {
                     self.cs_bitrate_buf = value;
                     if let Some(kbps) = self
                         .cs_bitrate_buf
@@ -679,39 +707,39 @@ impl App {
                     }
                     true
                 }
-                "region" if self.capture.is_none() => {
+                "region" if !self.has_active_capture() => {
                     self.cap_region_text = value;
                     true
                 }
-                "scene" if self.capture.is_none() => {
+                "scene" if !self.has_active_capture() => {
                     self.edit.extra.capture_scene = value;
                     true
                 }
-                "layers" if self.capture.is_none() => {
+                "layers" if !self.has_active_capture() => {
                     self.edit.extra.capture_layers = value;
                     true
                 }
-                "stream" if self.capture.is_none() => {
+                "stream" if !self.has_active_capture() => {
                     self.edit.extra.capture_stream = value;
                     true
                 }
-                "card" if self.capture.is_none() => {
+                "card" if !self.has_active_capture() => {
                     self.edit.extra.capture_card = value;
                     true
                 }
-                "bitrate" if self.capture.is_none() => {
+                "bitrate" if !self.has_active_capture() => {
                     self.edit.extra.capture_video_bitrate_kbps = value;
                     true
                 }
-                "fps" if self.capture.is_none() => {
+                "fps" if !self.has_active_capture() => {
                     self.edit.extra.capture_fps = value;
                     true
                 }
-                "audio_tracks" if self.capture.is_none() => {
+                "audio_tracks" if !self.has_active_capture() => {
                     self.edit.extra.capture_audio_tracks = value;
                     true
                 }
-                "" if !self.is_professional() && self.capture.is_none() => {
+                "" if !self.is_professional() && !self.has_active_capture() => {
                     self.cap_title = value;
                     true
                 }
@@ -803,7 +831,7 @@ impl App {
     }
 
     fn focused_field_filter_and_limit(&self) -> (bool, Option<usize>) {
-        if self.pb_open || self.hk_open {
+        if self.pb_open || self.hk_open || self.midi_open {
             return (false, None);
         }
         let digits_only = self.page == Page::Capture

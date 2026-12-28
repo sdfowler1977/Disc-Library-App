@@ -27,11 +27,11 @@ pub enum EncodeRateControl {
     /// Two-pass variable bitrate: Pass 1 analyzes complexity and Pass 2 allocates
     /// bits globally against target and maximum bitrate.
     VariableBitrate2Pass,
-    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
-    ConstantRateFactor,
     /// The encoder is given a quantizer target and spends what the picture
     /// needs.
     ConstantQuantizer,
+    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
+    ConstantRateFactor,
     /// The encoder spends what the picture needs with no rate held.
     Lossless,
 }
@@ -43,8 +43,8 @@ impl EncodeRateControl {
             Self::ConstantBitrate => "cbr",
             Self::VariableBitrate => "vbr",
             Self::VariableBitrate2Pass => "vbr_2pass",
-            Self::ConstantRateFactor => "crf",
             Self::ConstantQuantizer => "cqp",
+            Self::ConstantRateFactor => "crf",
             Self::Lossless => "lossless",
         }
     }
@@ -55,8 +55,8 @@ impl EncodeRateControl {
             Self::ConstantBitrate => "CBR",
             Self::VariableBitrate => "VBR 1-Pass",
             Self::VariableBitrate2Pass => "VBR 2-Pass",
-            Self::ConstantRateFactor => "CRF",
             Self::ConstantQuantizer => "CQP",
+            Self::ConstantRateFactor => "CRF",
             Self::Lossless => "Lossless",
         }
     }
@@ -65,13 +65,12 @@ impl EncodeRateControl {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
-            "vbr" | "vbr_1pass" | "vbr1pass" | "vbr-1pass" | "1pass" | "variable"
+            "vbr" | "vbr_1pass" | "vbr-1pass" | "vbr1pass" | "1pass" | "abr" | "variable"
             | "variablebitrate" => Some(Self::VariableBitrate),
-            "vbr_2pass" | "vbr2pass" | "vbr-2pass" | "2pass" | "two_pass" | "twopass" => {
-                Some(Self::VariableBitrate2Pass)
-            }
-            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
+            "vbr_2pass" | "vbr-2pass" | "vbr2" | "vbr2pass" | "2pass" | "two_pass" | "twopass"
+            | "variablebitratetwopass" => Some(Self::VariableBitrate2Pass),
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
+            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
             "lossless" => Some(Self::Lossless),
             _ => None,
         }
@@ -82,8 +81,8 @@ impl EncodeRateControl {
         Self::ConstantBitrate,
         Self::VariableBitrate,
         Self::VariableBitrate2Pass,
-        Self::ConstantRateFactor,
         Self::ConstantQuantizer,
+        Self::ConstantRateFactor,
         Self::Lossless,
     ];
 }
@@ -109,6 +108,10 @@ pub enum EncodeVideoCodec {
     ProRes422,
     /// SMPTE RDD 36 422 HQ (10-bit 4:2:2 intraframe mezzanine, `apch`).
     ProRes422Hq,
+    /// SMPTE RDD 36 4444 (10-bit 4:4:4 intraframe mezzanine, `ap4h`).
+    ProRes4444,
+    /// SMPTE RDD 36 4444 XQ (10-bit 4:4:4 intraframe mezzanine, `ap4x`).
+    ProRes4444Xq,
 }
 
 impl EncodeVideoCodec {
@@ -123,6 +126,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => u32::from_le_bytes(*b"apcs"),
             Self::ProRes422 => u32::from_le_bytes(*b"apcn"),
             Self::ProRes422Hq => u32::from_le_bytes(*b"apch"),
+            Self::ProRes4444 => u32::from_le_bytes(*b"ap4h"),
+            Self::ProRes4444Xq => u32::from_le_bytes(*b"ap4x"),
         }
     }
 
@@ -138,6 +143,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => "SMPTE RDD 36 422 LT",
             Self::ProRes422 => "SMPTE RDD 36 422",
             Self::ProRes422Hq => "SMPTE RDD 36 422 HQ",
+            Self::ProRes4444 => "SMPTE RDD 36 4444",
+            Self::ProRes4444Xq => "SMPTE RDD 36 4444 XQ",
         }
     }
 
@@ -153,6 +160,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => "prores_lt",
             Self::ProRes422 => "prores_422",
             Self::ProRes422Hq => "prores_422_hq",
+            Self::ProRes4444 => "prores_4444",
+            Self::ProRes4444Xq => "prores_4444_xq",
         }
     }
 
@@ -172,17 +181,23 @@ impl EncodeVideoCodec {
             "prores_422_hq" | "prores-422-hq" | "prores_hq" | "prores-hq" | "apch" => {
                 Some(Self::ProRes422Hq)
             }
+            "prores_4444" | "prores-4444" | "prores4444" | "ap4h" => Some(Self::ProRes4444),
+            "prores_4444_xq" | "prores-4444-xq" | "prores4444xq" | "ap4x" => {
+                Some(Self::ProRes4444Xq)
+            }
             _ => None,
         }
     }
 
     /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 11] = [
         Self::Hevc,
         Self::Av1,
         Self::Vp9,
         Self::H264,
         Self::H264Intra,
+        Self::ProRes4444Xq,
+        Self::ProRes4444,
         Self::ProRes422Hq,
         Self::ProRes422,
         Self::ProResLt,

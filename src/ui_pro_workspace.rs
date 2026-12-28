@@ -66,7 +66,7 @@ impl App {
         let full_w = w - left * 2;
         let layout = self.pro_layout_name();
         let studio_mode = self.pro_studio_mode_enabled();
-        let recording = self.capture.is_some() || self.capture_studio.recording();
+        let recording = self.has_active_capture();
         let streaming = self.mcp.studio_streaming() || self.capture_studio.streaming();
         let vcam = self
             .studio_settings
@@ -188,7 +188,9 @@ impl App {
         self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
         let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
             self.mcp.studio_live_telemetry();
-        if self.pro_preview_scene >= scenes.len() {
+        if let Some(index) = self.mcp.preview_index().filter(|&i| i < scenes.len()) {
+            self.pro_preview_scene = index;
+        } else if self.pro_preview_scene >= scenes.len() {
             self.pro_preview_scene = active_scene_idx.min(scenes.len().saturating_sub(1));
         }
         let program_scene = scenes
@@ -304,7 +306,7 @@ impl App {
         c.txt(iix, f_y, half, "Stream output", 11, true, SOFT);
         c.txt(iix + half + 6, f_y, half, "Capture card / SDI", 11, true, SOFT);
         let stream_val = self.edit.extra.capture_stream.clone();
-        self.cap_field(c, iix, f_y + 14, half, 24, "capedit:stream", &stream_val, "rtmps:// or srt://");
+        self.cap_field(c, iix, f_y + 14, half, 24, "capedit:stream", &stream_val, "rtmps://, srt://, or rist://");
         let card_val = self.edit.extra.capture_card.clone();
         self.cap_field(c, iix + half + 6, f_y + 14, half, 24, "capedit:card", &card_val, "Any input device");
 
@@ -784,9 +786,9 @@ impl App {
         let fy = y + h - footer_h;
         c.fill_rect(x + 1, fy, w - 2, 1, LINE);
         if is_program {
-            let elapsed = if let Some(ref cap) = self.capture {
-                let s = cap.elapsed().as_secs();
-                format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames())
+            let elapsed = if let Some(cap) = self.active_capture() {
+                let s = cap.elapsed.as_secs();
+                format!("{:02}:{:02}:{:02}:00  ·  {} f", s / 3600, (s % 3600) / 60, s % 60, cap.frames)
             } else {
                 format!("TC {tc_start}  ·  {canvas_w}×{canvas_h}")
             };
@@ -908,8 +910,40 @@ impl App {
         let layers_txt = self.edit.extra.capture_layers.clone();
         self.cap_field(c, ix, body + 4, iw, 24, "capedit:layers", &layers_txt, "Screen;Audio;Camera");
 
+        // Web page source URL input + apply button (`capedit:cs_web_page_url`, `cs_web_page_apply`)
+        let web_y = body + 32;
+        let web_set_w = 40;
+        let web_url_w = (iw - web_set_w - 4).max(76);
+        let web_buf = self.cs_web_page_url_buf.clone();
+        self.cap_field(
+            c,
+            ix,
+            web_y,
+            web_url_w,
+            24,
+            "capedit:cs_web_page_url",
+            &web_buf,
+            "Web page URL / path",
+        );
+        self.btn(
+            c,
+            ix + web_url_w + 4,
+            web_y,
+            web_set_w,
+            24,
+            "cs_web_page_apply",
+            "Set",
+            if self.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                2
+            } else {
+                0
+            },
+        );
+
         // Live capture source picker (`cap_src:0..3`, pagination, refresh)
-        let src_y = body + 34;
+        let src_y = body + 60;
         let src_pages = self.cap_sources.len().div_ceil(4).max(1);
         self.cap_src_page = self.cap_src_page.min(src_pages - 1);
         let page_start = self.cap_src_page * 4;
@@ -933,10 +967,14 @@ impl App {
         }
 
         // Scene layer visibility list
-        let lay_y = src_y + 60;
-        let max_layers = ((y + h - 34 - lay_y) / 28).max(1) as usize;
+        let fy = y + h - 30;
+        let lay_y = src_y + 58;
+        let max_layers = ((fy - 2 - lay_y) / 28).max(0) as usize;
         for (slot, (name, kind, visible)) in layers.iter().take(max_layers).enumerate() {
             let ry = lay_y + slot as i32 * 28;
+            if ry + 24 > fy - 2 {
+                break;
+            }
             let eye = if *visible { "ON" } else { "OFF" };
             let txt: String = format!("{name} ({kind})").chars().take(24).collect();
             c.txt(ix + 2, ry + 5, iw - 54, &txt, 11, false, if *visible { WHITE } else { MUTED });
@@ -944,7 +982,6 @@ impl App {
         }
 
         // Footer controls: Rescan, Refresh, Pagination
-        let fy = y + h - 30;
         self.btn(c, ix, fy, 74, 24, "capture_refresh", "Refresh", 0);
         self.btn(c, ix + 80, fy, 68, 24, "cs_rescan", "Rescan", 0);
         self.btn(c, ix + iw - 56, fy, 26, 24, if self.cap_src_page > 0 { "cap_src_prev" } else { "" }, "<", 0);
@@ -1102,10 +1139,10 @@ impl App {
         replay_armed: bool,
         container: &str,
     ) {
-        let pause = self
-            .capture
+        let active_capture = self.active_capture();
+        let pause = active_capture
             .as_ref()
-            .and_then(|cap| cap.pause_status().ok())
+            .and_then(|cap| cap.pause.clone())
             .or_else(|| {
                 crate::recording_pause::active_controller()
                     .ok()
@@ -1168,13 +1205,15 @@ impl App {
             ("pro:container:ts", "MPEG-TS", container == "ts"),
         ];
 
-        let vcam_os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
+        let camera = self.mcp.camera_status();
         let vcam_label = if !vcam {
             "Virtual Camera"
-        } else if vcam_os_dev.is_some() {
-            "VCam: V4L2 Live"
+        } else if camera.active {
+            "Camera live"
+        } else if camera.detail.contains("unavailable") {
+            "Cam unavailable"
         } else {
-            "VCam: Internal"
+            "Camera armed"
         };
         let markers = self.mcp.studio_chapter_marker_count();
         let marker_label = if !recording {
@@ -1185,7 +1224,7 @@ impl App {
             format!("Add Chapter Marker · {markers}")
         };
         let stream_label = if streaming { "Stop Streaming" } else { "Start Streaming" };
-        let rec_label = if self.capture.as_ref().is_some_and(|h| h.frames() == 0) {
+        let rec_label = if active_capture.as_ref().is_some_and(|h| h.frames == 0) {
             "Cancel wait"
         } else if recording { "Stop Recording" } else { "Start Recording" };
         let pause_label = if paused { "Resume" } else { "Pause" };
@@ -1194,7 +1233,10 @@ impl App {
         if avail >= 188 {
             // Spacious / medium dock: 2 stacked segmented rows + 4×2 button grid
             // (with Record + Pause/Resume sharing Row 0 right slot).
-            let spacious = avail >= 214;
+            // Reserve the final row for direct camera routing wherever a
+            // full-height row fits. Short docks retain the Settings controls.
+            let camera_row = avail >= 212;
+            let spacious = avail >= 240;
             let tr_h = if spacious { 26 } else { 24 };
             let label_y = if spacious { body + 3 } else { body + 2 };
             let tr_y = if spacious { body + 18 } else { body + 16 };
@@ -1224,6 +1266,16 @@ impl App {
 
             self.btn(c, ix, ty + step * 3, bw, bh, "pro:chapter_marker", &marker_label, if recording { 2 } else { 0 });
             self.btn(c, ix + bw + 8, ty + step * 3, bw, bh, "pro:split_recording", "Split Recording", if recording { 2 } else { 0 });
+            if camera_row {
+                let source = self.studio_settings.get_text("output.virtual_camera_source").unwrap_or_default();
+                let row = ty + step * 4;
+                c.text(ix, row, 65, 24, "Camera", 11, true, SOFT, 0);
+                self.seg_row(c, ix + 66, row, iw - 66, 24, &[
+                    ("pro:camera:program", "Program", source == "program"),
+                    ("pro:camera:preview", "Preview", source == "preview"),
+                    ("pro:camera:scene", "Pin preview", source == "scene"),
+                ]);
+            }
         } else if avail >= 147 {
             // Compact dock (176 <= h < 217): 2 stacked segmented rows + 3×3 button grid.
             c.txt(ix, body + 2, iw - 110, "Scene transition", 11, true, SOFT);
@@ -1516,6 +1568,23 @@ impl App {
     }
 
     fn handle_pro_studio_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(source) = key.strip_prefix("pro:camera:") {
+            return Some((|| {
+                let mut request = serde_json::json!({"source":source});
+                if source == "scene" {
+                    let (scenes, _, _) = self.mcp.studio_scenes_snapshot()?;
+                    let index = self.mcp.preview_index().ok_or("Cue a scene in Preview")?;
+                    let scene = scenes.get(index).ok_or("Preview scene is unavailable")?;
+                    request["scene"] = serde_json::json!(scene.0);
+                }
+                let camera = self.mcp.studio_camera(request)?;
+                self.reload_studio_settings_from_disk()?;
+                self.status = format!("Camera · {source} · {} · {}",
+                    camera["resolved_scene"].as_str().unwrap_or_default(),
+                    camera["status"].as_str().unwrap_or_default());
+                Ok(())
+            })());
+        }
         if key == "pro:chapter_marker" {
             return Some(self.mcp.studio_add_chapter_marker(None).map(|value| {
                 let marker = value.get("marker").unwrap_or(&value);
@@ -1569,6 +1638,9 @@ impl App {
         if let Some(idx_str) = key.strip_prefix("pro:scene:") {
             if let Ok(idx) = idx_str.parse::<usize>() {
                 if self.pro_studio_mode_enabled() {
+                    if let Err(error) = self.mcp.set_preview_scene(Some(&idx.to_string())) {
+                        return Some(Err(error));
+                    }
                     self.pro_preview_scene = idx;
                     self.status = format!("Cued scene #{} in Preview. Click Transition to push to Program.", idx + 1);
                     return Some(Ok(()));
@@ -1649,9 +1721,11 @@ impl App {
                 };
                 let name = format!("Scene_{}", scenes.len() + 1);
                 self.pro_scene_frame_cache.clear();
-                Some(self.mcp.studio_scene_new(&name, None, None).map(|_| {
+                Some(self.mcp.studio_scene_new(&name, None, None).and_then(|_| {
+                    self.mcp.set_preview_scene(Some(&name))?;
                     self.pro_preview_scene = scenes.len();
                     self.status = format!("Created studio scene '{name}'.");
+                    Ok(())
                 }))
             }
             "pro:collection_next" => {
@@ -1697,6 +1771,9 @@ impl App {
                             Err(error) => return Some(Err(error)),
                         };
                         self.pro_preview_scene = active_scene.min(scenes.len().saturating_sub(1));
+                        if let Err(error) = self.mcp.set_preview_scene(Some(&self.pro_preview_scene.to_string())) {
+                            return Some(Err(error));
+                        }
                         self.pro_scene_page = 0;
                         self.pro_scene_frame_cache.clear();
                         self.status = format!("Switched scene collection to '{next}'.");
@@ -1739,7 +1816,6 @@ impl App {
                     .studio_settings
                     .get_bool("output.virtual_camera_enabled")
                     .unwrap_or(false);
-                let os_dev = crate::screen_capture::studio::recorder::detect_linux_v4l2_loopback();
                 let res = self.apply_studio_json_setting(
                     "output.virtual_camera_enabled",
                     if next { "true" } else { "false" },
@@ -1747,10 +1823,8 @@ impl App {
                 if res.is_ok() {
                     self.status = if !next {
                         "Virtual camera disabled.".into()
-                    } else if let Some(dev) = os_dev {
-                        format!("Virtual camera enabled on OS loopback {}.", dev.display())
                     } else {
-                        "Virtual camera internal frame ring armed (no OS v4l2loopback kernel device detected).".into()
+                        self.mcp.camera_status().detail
                     };
                 }
                 Some(res)

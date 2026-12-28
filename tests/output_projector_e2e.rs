@@ -1103,6 +1103,7 @@ fn serve_states_the_projector_bounds_in_its_schema() {
 
 #[test]
 fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
+
     let data = scratch_dir("safe-write");
     let targets = run_cli(&data, "--output-projector", json!({"action": "targets"}));
     open_windowed(&data, &targets, 64, 64);
@@ -1123,6 +1124,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
     assert_eq!(receipt["format"], json!("bmp"));
     let written = fs::read(&bmp_path).expect("the BMP writes");
     assert!(!written.is_empty(), "the BMP is empty");
+    assert_eq!(Bmp::parse(&written).pixel(32, 32), [255, 255, 255]);
 
     // A second write to the same path is refused, and the file is the one
     // the first write left there.
@@ -1195,6 +1197,7 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
                     &data, "--output-projector", link_request(output, true),
                 );
                 assert!(refusal.contains("symbolic link"), "{refusal}");
+                assert!(fs::symlink_metadata(output).unwrap().file_type().is_symlink());
             }
             assert!(!data.join("nowhere.bmp").exists());
         }
@@ -1202,7 +1205,52 @@ fn render_frame_refuses_to_clobber_and_leaves_no_temporary_file() {
         // privileges can still verify that replacing a hard link atomically
         // leaves the other name's bytes intact.
         #[cfg(windows)]
-        Err(error) if error.raw_os_error() == Some(1314) => {
+        Err(err)
+            if err.raw_os_error() == Some(1314)
+                || err.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
+            // Without SeCreateSymbolicLinkPrivilege on Windows, exercise real
+            // NTFS junction reparse points (both live and dangling), which require
+            // no elevation and are rejected by the same link guard.
+            let target_dir = data.join("junction-target");
+            fs::create_dir_all(&target_dir).expect("target dir creates");
+            let live_sentinel = target_dir.join("keep.txt");
+            fs::write(&live_sentinel, b"the bytes that must survive").expect("sentinel writes");
+            create_windows_junction(&link_path, &target_dir);
+            let refusal = run_cli_failure(
+                &data,
+                "--output-projector",
+                link_request(&link_path, true),
+            );
+            assert!(
+                refusal.contains("link"),
+                "the refusal does not name the link: {refusal}"
+            );
+            assert_eq!(
+                fs::read(&live_sentinel).expect("sentinel reads"),
+                b"the bytes that must survive",
+                "the refused write reached through the junction"
+            );
+
+            // Dangling junction (target removed after creation).
+            let dangling = data.join("dangling.bmp");
+            let doomed_dir = data.join("doomed-target");
+            fs::create_dir_all(&doomed_dir).expect("doomed dir creates");
+            create_windows_junction(&dangling, &doomed_dir);
+            fs::remove_dir(&doomed_dir).expect("doomed dir removes");
+            let refusal = run_cli_failure(
+                &data,
+                "--output-projector",
+                link_request(&dangling, true),
+            );
+            assert!(
+                refusal.contains("link"),
+                "the refusal does not name the dangling link: {refusal}"
+            );
+            let _ = fs::remove_dir(&link_path);
+            let _ = fs::remove_dir(&dangling);
+
+            // Also verify that replacing a hard link atomically leaves the other name's bytes intact.
             fs::hard_link(&link_target, &link_path).expect("the hard link creates");
             let refusal = run_cli_failure(
                 &data, "--output-projector", link_request(&link_path, false),
@@ -1323,6 +1371,18 @@ fn render_frame_refuses_live_and_dangling_output_links() {
 // The projector owns a window on the display server
 // ---------------------------------------------------------------------------
 
+#[cfg(windows)]
+fn create_windows_junction(link: &std::path::Path, target_dir: &std::path::Path) {
+    let status = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target_dir)
+        .status()
+        .expect("mklink /J launches");
+    assert!(status.success(), "mklink /J failed with {status}");
+}
+
+
 #[cfg(target_os = "linux")]
 #[test]
 fn the_server_owns_a_native_projector_window() {
@@ -1403,6 +1463,8 @@ fn the_server_owns_a_native_projector_window() {
         }),
     );
     assert_eq!(drawn["format"], json!("bmp"));
+    let bmp = Bmp::parse(&fs::read(data.join("frame.bmp")).unwrap());
+    assert_eq!(bmp.pixel(160, 120), [255, 255, 255]);
     #[cfg(target_os = "linux")]
     {
         let region = read_x11_window_rgb(&display, window, 128, 88, 64, 64);
@@ -1437,6 +1499,7 @@ fn the_server_draws_into_a_windows_projector_window() {
         .as_u64()
         .expect("the native window has an identifier");
     assert!(window > 0 && opened["window"]["native"] == true);
+    assert_eq!(opened["window"]["shown"], true, "{opened}");
 
     let source = write_ppm(&data, "white.ppm", 64, 64, [255, 255, 255]);
     let drawn = tool_call(
@@ -1456,6 +1519,19 @@ fn the_server_draws_into_a_windows_projector_window() {
         pixel.iter().all(|channel| *channel > 230),
         "window pixel: {pixel:?}"
     );
+    // Check the surrounding image as well as the center pixel.
+    let mut bgra = vec![0; 320 * 240 * 4];
+    disc_os_ffi::capture_win::capture_window_bgra(window as isize, 320, 240, &mut bgra)
+        .expect("read the projector client area");
+    let sum: u64 = bgra
+        .chunks_exact(320 * 4)
+        .skip(88)
+        .take(64)
+        .flat_map(|row| row.chunks_exact(4).skip(128).take(64))
+        .map(|pixel| u64::from(pixel[0]) + u64::from(pixel[1]) + u64::from(pixel[2]))
+        .sum();
+    let mean = sum as f64 / (64.0 * 64.0 * 3.0 * 255.0);
+    assert!(mean > 0.9, "the projector window does not show the frame: mean {mean}");
 }
 
 #[cfg(windows)]

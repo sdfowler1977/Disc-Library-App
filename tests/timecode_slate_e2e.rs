@@ -644,7 +644,7 @@ fn the_operation_is_served_over_rpc() {
     let props = &tool["inputSchema"]["properties"];
     assert_eq!(
         props["codec"]["enum"],
-        json!(["auto", "h264", "prores", "png"]),
+        json!(["auto", "h264", "prores", "prores_4444", "prores_4444_xq", "png"]),
         "strict RPC schema must advertise codec choices: {props}"
     );
     assert_eq!(
@@ -737,7 +737,7 @@ fn the_operations_widget_declares_the_operation() {
         "report:path",
         "burn_in:bool",
         "output_depth:choice:source|8|10|12|16",
-        "codec:choice:auto|h264|prores|png",
+        "codec:choice:auto|h264|prores|prores_4444|prores_4444_xq|png",
         "bitrate_kbps:uint",
         "rate_control:choice:auto|crf|cqp|vbr|cbr",
         "quality:uint",
@@ -1770,6 +1770,7 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
     let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
     let mut cfg = H264EncoderConfig::new(w as usize, h as usize, 25, 800);
     cfg.rate_control = RateControlMode::Crf { crf: 18 };
+    cfg.full_range = false;
     let mut enc = RealH264Encoder::with_config(cfg);
     let mut writer = Mp4Writer::create(&src_mp4, w, h, 25, &MediaTags::default(), &[]).unwrap();
     writer.set_picture_rate(25, 1).unwrap();
@@ -1785,36 +1786,45 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
     }
     writer.finish().unwrap();
 
-    // 1. Default scheduling enables accelerators per policy (R20), attempts a
-    //    compatible in-house hardware encoder when eligible, and ALWAYS reports
-    //    the actual execution device from the encoder receipt (never reporting
+    // 1. Default scheduling enables accelerators per policy (R20), delegates
+    //    dimension capability checks directly to hardware adapters without a
+    //    blanket 128x128 precheck, and ALWAYS reports the actual execution
+    //    device from the encoder receipt (never reporting
     //    accelerators_enabled=true when encoding ran on CPU).
-    //    Also test a >= 128x128 limited-range source that is eligible for HW probing.
-    let src_hw_eligible = dir.join("hw_eligible_160x128.mp4");
-    {
-        let mut cfg = H264EncoderConfig::new(160, 128, 25, 1200);
+    let make_limited_h264_mp4 = |path: &Path, width: u32, height: u32, bitrate_kbps: u32| {
+        let mut cfg = H264EncoderConfig::new(width as usize, height as usize, 25, bitrate_kbps);
         cfg.rate_control = RateControlMode::Crf { crf: 18 };
         cfg.full_range = false;
-        let mut enc2 = RealH264Encoder::with_config(cfg);
-        let mut writer2 =
-            Mp4Writer::create(&src_hw_eligible, 160, 128, 25, &MediaTags::default(), &[]).unwrap();
-        writer2.set_picture_rate(25, 1).unwrap();
-        writer2.set_video_config(enc2.avcc_record());
-        let y2 = vec![80u8; 160 * 128];
-        let u2 = vec![128u8; 160 * 128 / 4];
-        let v2 = vec![128u8; 160 * 128 / 4];
+        let mut enc_local = RealH264Encoder::with_config(cfg);
+        let mut writer_local =
+            Mp4Writer::create(path, width, height, 25, &MediaTags::default(), &[]).unwrap();
+        writer_local.set_picture_rate(25, 1).unwrap();
+        writer_local.set_video_config(enc_local.avcc_record());
+        let y_l = vec![80u8; (width * height) as usize];
+        let u_l = vec![128u8; ((width * height) / 4) as usize];
+        let v_l = vec![128u8; ((width * height) / 4) as usize];
         for i in 0..3u64 {
-            let (sample, _) = enc2.encode_yuv420p(&topology, &y2, &u2, &v2, i * 40_000, i == 0);
-            writer2
+            let (sample, _) =
+                enc_local.encode_yuv420p(&topology, &y_l, &u_l, &v_l, i * 40_000, i == 0);
+            writer_local
                 .write_video_sample(&sample.avcc_sample, sample.keyframe)
                 .unwrap();
         }
-        writer2.finish().unwrap();
-    }
+        writer_local.finish().unwrap();
+    };
 
-    for (label, source_path) in [
-        ("small_64x64", &src_mp4),
-        ("hw_eligible_160x128", &src_hw_eligible),
+    let src_sub128_min = dir.join("hw_probe_16x16.mp4");
+    make_limited_h264_mp4(&src_sub128_min, 16, 16, 64);
+    let src_sub128_rect = dir.join("hw_probe_96x64.mp4");
+    make_limited_h264_mp4(&src_sub128_rect, 96, 64, 600);
+    let src_hw_eligible = dir.join("hw_eligible_160x128.mp4");
+    make_limited_h264_mp4(&src_hw_eligible, 160, 128, 1200);
+
+    for (label, source_path, expected_w, expected_h) in [
+        ("sub128_16x16", &src_sub128_min, 16u32, 16u32),
+        ("small_64x64", &src_mp4, 64u32, 64u32),
+        ("sub128_96x64", &src_sub128_rect, 96u32, 64u32),
+        ("hw_eligible_160x128", &src_hw_eligible, 160u32, 128u32),
     ] {
         let out_default = dir.join(format!("accel_default_{label}.mp4"));
         let default_receipt = operation(
@@ -1827,6 +1837,17 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
                 "safe_areas": false,
             }),
         );
+        assert_eq!(default_receipt["width"], expected_w);
+        assert_eq!(default_receipt["height"], expected_h);
+        assert_eq!(default_receipt["frames"], 3);
+        assert!(out_default.is_file());
+        let out_tracks = disc_library::media_pipeline::mp4::read_tracks(&out_default).unwrap();
+        let out_video = out_tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(out_video.codec, "avc1");
+        assert_eq!(out_video.width, expected_w);
+        assert_eq!(out_video.height, expected_h);
+        assert_eq!(out_video.sizes.len(), 3);
+        assert!(out_video.sizes.iter().all(|&sz| sz > 0));
         assert_eq!(
             default_receipt["accelerators_policy_enabled"], true,
             "{label}: default scheduling policy must permit accelerators per R20"
@@ -1850,6 +1871,7 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
                 "{label}: hardware receipt must name GPU device, got {dev}"
             );
             assert_eq!(default_receipt["fallback_used"], false);
+            assert!(default_receipt["fallback_reason"].is_null());
         } else {
             assert_eq!(
                 dev, "cpu:0",
@@ -1857,11 +1879,16 @@ fn video_burn_honors_user_configured_accelerator_scheduling_and_yolo_memory_mode
             );
             assert_eq!(eng, "owned-h264-dct-cavlc");
             assert_eq!(default_receipt["fallback_used"], true);
+            let reason = default_receipt["fallback_reason"]
+                .as_str()
+                .expect("CPU fallback must carry a truthful fallback_reason");
             assert!(
-                default_receipt["fallback_reason"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty()),
-                "{label}: CPU fallback must carry a truthful fallback_reason: {default_receipt}"
+                !reason.is_empty(),
+                "{label}: CPU fallback must carry a non-empty fallback_reason: {default_receipt}"
+            );
+            assert!(
+                !reason.contains("requires dimensions >= 128x128"),
+                "{label}: must not bypass hardware capability checks with a blanket 128x128 precheck: {reason}"
             );
         }
     }

@@ -9,6 +9,7 @@
 //! - DPX (SMPTE 268M 8/10/12/16-bit film/mezzanine stills, big & little endian)
 //! - PNM/PFM (`P1`/`P2`/`P3`/`P4`/`P5` 8/16-bit and `PF`/`Pf` 32-bit float HDR)
 //! - WebP (`RIFF`/`WEBP` with lossless `VP8L` and lossy `VP8` keyframe decode)
+//! - PCX (8-bit paletted, 24-bit RGB and 32-bit RGBA, run-length encoded or plain)
 //!
 //! 100% pure Rust, zero `unsafe`, zero external crates or binaries (R1).
 
@@ -23,50 +24,15 @@ use std::f64::consts::PI;
 // JPEG / Motion-JPEG Decoder (ISO/IEC 10918-1 Baseline, Extended & Progressive)
 // ===========================================================================
 
-const JPEG_ZIGZAG: [usize; 64] = [
-     0,  1,  8, 16,  9,  2,  3, 10,
-    17, 24, 32, 25, 18, 11,  4,  5,
-    12, 19, 26, 33, 40, 48, 41, 34,
-    27, 20, 13,  6,  7, 14, 21, 28,
-    35, 42, 49, 56, 57, 50, 43, 36,
-    29, 22, 15, 23, 30, 37, 44, 51,
-    58, 59, 52, 45, 38, 31, 39, 46,
-    53, 60, 61, 54, 47, 55, 62, 63,
-];
-
-// Standard ITU-T T.81 Annex K default Huffman tables (required for MJPEG frames that omit DHT).
-const STD_DC_LUMA_BITS: [u8; 16] = [0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0];
-const STD_DC_LUMA_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-const STD_DC_CHROMA_BITS: [u8; 16] = [0, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0];
-const STD_DC_CHROMA_VALS: [u8; 12] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
-const STD_AC_LUMA_BITS: [u8; 16] = [0, 2, 1, 3, 3, 2, 4, 3, 5, 5, 4, 4, 0, 0, 1, 0x7d];
-const STD_AC_LUMA_VALS: [u8; 162] = [
-    0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05, 0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07,
-    0x22, 0x71, 0x14, 0x32, 0x81, 0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0,
-    0x24, 0x33, 0x62, 0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28,
-    0x29, 0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49,
-    0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
-    0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89,
-    0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
-    0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5,
-    0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2,
-    0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
-    0xf9, 0xfa,
-];
-const STD_AC_CHROMA_BITS: [u8; 16] = [0, 2, 1, 2, 4, 4, 3, 4, 7, 5, 4, 4, 0, 1, 2, 0x77];
-const STD_AC_CHROMA_VALS: [u8; 162] = [
-    0x00, 0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61, 0x71,
-    0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23, 0x33, 0x52, 0xf0,
-    0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1, 0x17, 0x18, 0x19, 0x1a, 0x26,
-    0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
-    0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68,
-    0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87,
-    0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5,
-    0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3,
-    0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda,
-    0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8,
-    0xf9, 0xfa,
-];
+// The tables of the format itself live with the codec, so that the reader
+// and the writer of a JPEG share one copy of them.
+use crate::jpeg::tables::{
+    AC_CHROMA_BITS as STD_AC_CHROMA_BITS, AC_CHROMA_VALUES as STD_AC_CHROMA_VALS,
+    AC_LUMA_BITS as STD_AC_LUMA_BITS, AC_LUMA_VALUES as STD_AC_LUMA_VALS,
+    DC_CHROMA_BITS as STD_DC_CHROMA_BITS, DC_CHROMA_VALUES as STD_DC_CHROMA_VALS,
+    DC_LUMA_BITS as STD_DC_LUMA_BITS, DC_LUMA_VALUES as STD_DC_LUMA_VALS,
+    ZIGZAG as JPEG_ZIGZAG,
+};
 
 #[derive(Clone)]
 struct JpegHuff {
@@ -190,22 +156,55 @@ impl<'a> JpegBitReader<'a> {
         }
     }
 
-    fn reset_restart(&mut self) {
+    /// Consume the restart marker that opens the next interval.
+    ///
+    /// The encoder pads the coded data to a byte boundary and writes the
+    /// marker there, so the reader throws away the rest of its byte and steps
+    /// over the marker itself. A marker the reader already stepped over while
+    /// it filled its byte only needs its name cleared.
+    fn reset_restart(&mut self) -> Result<(), String> {
         self.buf = 0;
         self.bits = 0;
-        if let Some(m) = self.marker {
-            if (0xD0..=0xD7).contains(&m) {
-                self.marker = None;
+        if let Some(marker) = self.marker.take() {
+            if !(0xD0..=0xD7).contains(&marker) {
+                return Err("JPEG restart marker expected".into());
             }
+            return Ok(());
         }
+        // The marker still stands in the stream. The coded data may hold a
+        // 0xFF byte that the encoder stuffed with a zero, so step over those
+        // pairs as well.
+        loop {
+            while self.pos < self.data.len() && self.data[self.pos] != 0xFF {
+                self.pos += 1;
+            }
+            if self.pos >= self.data.len() {
+                return Err("JPEG restart marker is missing".into());
+            }
+            let mut probe = self.pos + 1;
+            while probe < self.data.len() && self.data[probe] == 0xFF {
+                probe += 1;
+            }
+            if probe < self.data.len() && self.data[probe] == 0x00 {
+                self.pos = probe + 1;
+                continue;
+            }
+            self.pos = probe;
+            break;
+        }
+        if self.pos >= self.data.len() {
+            return Err("JPEG restart marker is missing".into());
+        }
+        let marker = self.data[self.pos];
+        self.pos += 1;
+        if !(0xD0..=0xD7).contains(&marker) {
+            return Err("JPEG restart marker expected".into());
+        }
+        Ok(())
     }
 
     fn finish_position(&self) -> usize {
-        if self.marker.is_some() {
-            self.pos.saturating_sub(2)
-        } else {
-            self.pos
-        }
+        self.pos
     }
 }
 
@@ -491,7 +490,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                         for mx in 0..mcu_w {
                             if restart_interval > 0 && mcu_done > 0 && mcu_done % restart_interval == 0
                             {
-                                br.reset_restart();
+                                br.reset_restart()?;
                                 for c in &mut comps {
                                     c.dc_pred = 0;
                                 }
@@ -547,7 +546,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                         for mx in 0..mcu_w {
                             if restart_interval > 0 && mcu_done > 0 && mcu_done % restart_interval == 0
                             {
-                                br.reset_restart();
+                                br.reset_restart()?;
                                 for c in &mut comps {
                                     c.dc_pred = 0;
                                 }
@@ -591,7 +590,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                         for bx in 0..comp_w {
                             if restart_interval > 0 && mcu_done > 0 && mcu_done % restart_interval == 0
                             {
-                                br.reset_restart();
+                                br.reset_restart()?;
                                 eob_run = 0;
                             }
                             let bi = by * bw + bx;
@@ -808,7 +807,7 @@ pub fn decode_jpeg_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
 // TIFF Decoder (8/16-bit, LE/BE, Uncompressed / PackBits / Deflate / LZW)
 // ===========================================================================
 
-fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let mut bit_pos = 0usize;
     let read_code = |bit_pos: &mut usize, width: usize| -> Option<u16> {
@@ -882,7 +881,7 @@ fn tiff_lzw_decode(data: &[u8], max_out: usize) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn packbits_decode(data: &[u8], expected: usize) -> Vec<u8> {
+pub(crate) fn packbits_decode(data: &[u8], expected: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(expected);
     let mut i = 0usize;
     while i < data.len() && out.len() < expected {
@@ -932,7 +931,11 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             u32::from_be_bytes([b[0], b[1], b[2], b[3]])
         })
     };
-    if r16(2)? != 42 {
+    let magic = r16(2)?;
+    if magic == 43 {
+        return decode_extended_tiff_bytes(data, resident);
+    }
+    if magic != 42 {
         return Err("Unsupported TIFF magic version".into());
     }
     let ifd_off = r32(4)? as usize;
@@ -949,6 +952,9 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let mut strip_counts: Vec<usize> = Vec::new();
     let mut planar_config = 1u16;
     let mut predictor = 1u16;
+    let mut fill_order = 1u16;
+    let mut has_tiles = false;
+    let mut sample_formats: Vec<u16> = Vec::new();
     let mut color_map: Vec<u16> = Vec::new();
 
     let read_nums = |ty: u16, cnt: usize, val_off: usize| -> Result<Vec<u32>, String> {
@@ -990,6 +996,7 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             258 => bits_per_sample = vals.iter().map(|&v| v as u16).collect(),
             259 => compression = first as u16,
             262 => photometric = first as u16,
+            266 => fill_order = first as u16,
             273 => strip_offsets = vals.iter().map(|&v| v as usize).collect(),
             277 => samples_per_pixel = (first as usize).max(1),
             278 => rows_per_strip = (first as usize).max(1),
@@ -997,18 +1004,30 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             284 => planar_config = first as u16,
             317 => predictor = first as u16,
             320 => color_map = vals.iter().map(|&v| v as u16).collect(),
+            324 => has_tiles = !vals.is_empty(),
+            339 => sample_formats = vals.iter().map(|&v| v as u16).collect(),
             _ => {}
         }
+    }
+    if has_tiles {
+        return decode_extended_tiff_bytes(data, resident);
     }
     if width == 0 || height == 0 || strip_offsets.is_empty() {
         return Err("Invalid TIFF image geometry or strip table".into());
     }
-    if planar_config != 1 {
-        return Err("Planar TIFF (PlanarConfiguration=2) is unsupported".into());
-    }
     let bps = bits_per_sample.first().copied().unwrap_or(8);
-    if !matches!(bps, 8 | 16) {
-        return Err(format!("Unsupported TIFF bit depth {bps}"));
+    let mixed_bps = bits_per_sample.iter().any(|&b| b != bps);
+    let non_unsigned_sf = sample_formats.iter().any(|&sf| sf != 1);
+    if planar_config != 1
+        || non_unsigned_sf
+        || mixed_bps
+        || !matches!(bps, 8 | 16)
+        || photometric == 5
+        || predictor == 3
+        || fill_order != 1
+        || compression == 32_946
+    {
+        return decode_extended_tiff_bytes(data, resident);
     }
     let bytes_per_sample = usize::from(bps / 8);
     let row_bytes = width * samples_per_pixel * bytes_per_sample;
@@ -1199,6 +1218,58 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     )
 }
 
+/// Decode extended TIFF features (BigTIFF, signed/floating-point SampleFormat
+/// tag 339, 1/32/64-bit depths, planar layout, Predictor = 3, CMYK) into
+/// budgeted 16-bit RGBA [`FrameData`].
+fn decode_extended_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    let picture = crate::tiff::decode(data)?;
+    let pixels = (picture.width as usize)
+        .checked_mul(picture.height as usize)
+        .ok_or("TIFF dimensions overflow")?;
+    let samples_len = pixels
+        .checked_mul(4)
+        .ok_or("TIFF RGBA16 buffer size overflow")?;
+    let mut rgba16 = reserve_u16_buffer(samples_len, resident)?;
+    let converted = picture.to_rgba16()?;
+    if converted.len() != samples_len {
+        return Err("TIFF decoded RGBA16 size mismatch".into());
+    }
+    rgba16.copy_from_slice(&converted);
+    let has_alpha = picture.extra_samples_alpha
+        || (picture.photometric != 5 && matches!(picture.samples_per_pixel, 2 | 4));
+    let bit_depth = picture.bits_per_sample.min(16).max(8) as u8;
+    let codec = match (picture.sample_format, picture.bits_per_sample, has_alpha) {
+        (crate::tiff::SampleFormat::Float, _, true) => "tiff_float_rgba",
+        (crate::tiff::SampleFormat::Float, _, false) => "tiff_float_rgb",
+        (crate::tiff::SampleFormat::Signed, _, true) => "tiff_signed_rgba",
+        (crate::tiff::SampleFormat::Signed, _, false) => "tiff_signed_rgb",
+        (_, 1, _) => "tiff_1bit",
+        (_, 16 | 32 | 64, true) => "tiff_rgba16",
+        (_, 16 | 32 | 64, false) => "tiff_rgb16",
+        (_, _, true) => "tiff_rgba8",
+        (_, _, false) => "tiff_rgb8",
+    };
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "tiff".to_owned(),
+        codec: codec.to_owned(),
+        bit_depth,
+        channels: if has_alpha { 4 } else { 3 },
+        has_alpha,
+        ..Default::default()
+    };
+    FrameData::from_leased_rgba16(
+        picture.width,
+        picture.height,
+        rgba16,
+        bit_depth,
+        has_alpha,
+        ColorMetadata::default(),
+        media,
+        resident,
+    )
+}
+
 // ===========================================================================
 // QOI Decoder (Quite OK Image format, lossless RGB/RGBA)
 // ===========================================================================
@@ -1309,6 +1380,57 @@ pub fn decode_qoi_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
 }
 
 // ===========================================================================
+// PCX Decoder (1/2/4/8-bit paletted, 24-bit RGB, 32-bit RGBA; RLE or plain)
+// ===========================================================================
+
+pub fn decode_pcx_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    let info = crate::pcx::probe_header(data)?;
+    let pixels = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .ok_or("PCX dimensions overflow")?;
+    let samples = pixels.checked_mul(4).ok_or("PCX dimensions overflow")?;
+    let mut rgba16 = reserve_u16_buffer(samples, resident)?;
+    let decoded = crate::pcx::decode_with_resident(data, resident)?;
+    let image = decoded.image;
+    for pixel in 0..pixels {
+        let colour = image.colour(pixel);
+        let alpha = image.alpha.as_ref().map_or(255, |plane| plane[pixel]);
+        let at = pixel * 4;
+        rgba16[at] = u16::from(colour[0]) * 257;
+        rgba16[at + 1] = u16::from(colour[1]) * 257;
+        rgba16[at + 2] = u16::from(colour[2]) * 257;
+        rgba16[at + 3] = u16::from(alpha) * 257;
+    }
+    let has_alpha = image.alpha.is_some();
+    let channels = if has_alpha { 4 } else { 3 };
+    let color = ColorMetadata::default();
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "pcx".to_owned(),
+        codec: match (decoded.format, has_alpha) {
+            (crate::pcx::PixelFormat::Palette8, _) => "pcx_pal8".to_owned(),
+            (crate::pcx::PixelFormat::Rgb24, _) => "pcx_rgb8".to_owned(),
+            (crate::pcx::PixelFormat::Rgba32, true) => "pcx_rgb8a".to_owned(),
+            (crate::pcx::PixelFormat::Rgba32, false) => "pcx_rgb8".to_owned(),
+        },
+        bit_depth: 8,
+        channels,
+        has_alpha,
+        ..Default::default()
+    };
+    FrameData::from_leased_rgba16(
+        image.width,
+        image.height,
+        rgba16,
+        8,
+        has_alpha,
+        color,
+        media,
+        resident,
+    )
+}
+
+// ===========================================================================
 // TGA Decoder (Truevision Targa, Uncompressed & RLE, 8/15/16/24/32-bit)
 // ===========================================================================
 
@@ -1334,6 +1456,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         return Err(format!("Unsupported TGA bit depth {depth}"));
     }
     let top_origin = (desc & 0x20) != 0;
+    let right_to_left = (desc & 0x10) != 0;
     let cmap_bytes = if cmap_type != 0 {
         cmap_len * cmap_depth.div_ceil(8)
     } else {
@@ -1438,7 +1561,10 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     for y in 0..height {
         let src_y = if top_origin { y } else { (height - 1) - y };
         for x in 0..width {
-            let s = (src_y * width + x) * bpp;
+            // A right-to-left picture stores each row from its far edge, so the
+            // stored column counts back from the last one.
+            let src_x = if right_to_left { (width - 1) - x } else { x };
+            let s = (src_y * width + src_x) * bpp;
             let px = decode_px(&raw[s..s + bpp]);
             let d = (y * width + x) * 4;
             rgba16[d] = u16::from(px[0]) * 257;
@@ -2581,6 +2707,17 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         return Err(format!("Unsupported VP8L version {version}"));
     }
 
+    let pixels = decode_vp8l_pixels(br, orig_w, orig_h, resident)?;
+    vp8l_frame(pixels, orig_w, orig_h, has_alpha, resident)
+}
+
+// Compressed ALPH uses the same image stream, with dimensions supplied by VP8.
+fn decode_vp8l_pixels(
+    mut br: Vp8lBits<'_>,
+    orig_w: usize,
+    orig_h: usize,
+    resident: usize,
+) -> Result<LeasedU32, String> {
     let mut cur_w = orig_w;
     let mut transforms = Vec::new();
     while br.read_bits(1)? == 1 {
@@ -2720,6 +2857,16 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         }
     }
 
+    Ok(pixels)
+}
+
+fn vp8l_frame(
+    pixels: LeasedU32,
+    orig_w: usize,
+    orig_h: usize,
+    has_alpha: bool,
+    resident: usize,
+) -> Result<FrameData, String> {
     let mut rgba16 = reserve_u16_buffer(orig_w * orig_h * 4, resident)?;
     for (i, &argb) in pixels.iter().take(orig_w * orig_h).enumerate() {
         let a = ((argb >> 24) & 0xFF) as u16;
@@ -2753,11 +2900,51 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
     )
 }
 
+fn apply_webp_alpha(
+    chunk: &[u8],
+    rgba: &mut [u16],
+    width: usize,
+    height: usize,
+    resident: usize,
+) -> Result<(), String> {
+    let (&flags, payload) = chunk.split_first().ok_or("Empty WebP alpha chunk")?;
+    if flags & 0xc0 != 0 || (flags >> 4) & 3 > 1 {
+        return Err("Invalid WebP alpha flags".into());
+    }
+    let pixels = match flags & 3 {
+        0 if payload.len() == width * height => None,
+        0 => return Err("WebP alpha plane size mismatch".into()),
+        1 => Some(decode_vp8l_pixels(Vp8lBits::new(payload), width, height, resident)?),
+        _ => return Err("Unknown WebP alpha compression".into()),
+    };
+    let filter = (flags >> 2) & 3;
+    for i in 0..width * height {
+        let residual = match &pixels {
+            Some(argb) => (argb[i] >> 8) as u8,
+            None => payload[i],
+        };
+        let alpha = |j: usize| (rgba[j * 4 + 3] >> 8) as u8;
+        let prediction = match filter {
+            _ if i == 0 => 0,
+            0 => 0,
+            _ if i < width => alpha(i - 1),
+            _ if i % width == 0 => alpha(i - width),
+            1 => alpha(i - 1),
+            2 => alpha(i - width),
+            _ => (i16::from(alpha(i - 1)) + i16::from(alpha(i - width))
+                - i16::from(alpha(i - width - 1))).clamp(0, 255) as u8,
+        };
+        rgba[i * 4 + 3] = u16::from(residual.wrapping_add(prediction)) * 257;
+    }
+    Ok(())
+}
+
 /// Decode a RIFF WebP still (`VP8L` lossless or `VP8 ` lossy keyframe).
 pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return Err("Invalid WebP RIFF header".into());
     }
+    let mut alpha = None;
     let mut pos = 12usize;
     while pos + 8 <= data.len() {
         let fourcc = &data[pos..pos + 4];
@@ -2768,6 +2955,9 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         }
         let payload = &data[pos..pos + clen];
         pos += clen + (clen & 1);
+        if fourcc == b"ALPH" && alpha.replace(payload).is_some() {
+            return Err("Duplicate WebP alpha chunk".into());
+        }
         if fourcc == b"VP8L" {
             return decode_vp8l_chunk(payload, resident);
         }
@@ -2781,16 +2971,20 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 range: "limited".to_owned(),
                 ..Default::default()
             };
-            let rgba16 = crate::preview_media_io::yuv420p_to_rgba16_leased(
+            let mut rgba16 = crate::preview_media_io::yuv420p_to_rgba16_leased(
                 &y, &u, &v, w, h, &color, resident,
             )?;
+            drop((y, u, v));
+            if let Some(chunk) = alpha {
+                apply_webp_alpha(chunk, &mut rgba16, w, h, resident)?;
+            }
             let media = MediaMetadata {
                 kind: "image".to_owned(),
                 container: "webp".to_owned(),
                 codec: "vp8".to_owned(),
                 bit_depth: 8,
-                channels: 3,
-                has_alpha: false,
+                channels: if alpha.is_some() { 4 } else { 3 },
+                has_alpha: alpha.is_some(),
                 ..Default::default()
             };
             return FrameData::from_leased_rgba16(
@@ -2798,7 +2992,7 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 h as u32,
                 rgba16,
                 8,
-                false,
+                alpha.is_some(),
                 color,
                 media,
                 resident,

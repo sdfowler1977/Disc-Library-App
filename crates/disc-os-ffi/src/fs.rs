@@ -1,22 +1,160 @@
 //! Thin safe wrappers for OS filesystem, network share, shell-open, and process-group calls.
 
 use std::path::Path;
+/// Stable Windows file identity from an open handle, independent of path reuse.
+#[cfg(windows)]
+pub fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    use crate::win_kernel::{ByHandleFileInformation, GetFileInformationByHandle};
+    use std::os::windows::io::AsRawHandle;
+
+    let mut info = ByHandleFileInformation::zeroed();
+    // SAFETY: the file remains open and `info` is a valid writable Win32 structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        info.volume_serial_number,
+        (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+    ))
+}
 #[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
+
+/// Create a new output without following links in any component. The caller
+/// chooses the output directory, but may not traverse out of it with "..".
+pub fn create_exclusive_output(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::path::Component;
+    if path.file_name().is_none() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput, "invalid output path or parent traversal",
+        ));
+    }
+    create_output_at(path)
+}
+
+#[cfg(target_os = "linux")]
+fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::ffi::{c_char, c_int, CString};
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::{ffi::OsStrExt, io::{AsRawFd, FromRawFd}};
+    use std::path::Component;
+
+    extern "C" {
+        fn openat(dir: c_int, name: *const c_char, flags: c_int, ...) -> c_int;
+    }
+    const AT_FDCWD: c_int = -100;
+    const O_PATH: c_int = 0o10000000;
+    const O_CLOEXEC: c_int = 0o2000000;
+    const NEW_FILE: c_int = 0o1 | 0o100 | 0o200; // O_WRONLY | O_CREAT | O_EXCL
+    #[cfg(target_arch = "aarch64")]
+    const O_NOFOLLOW: c_int = 0o100000;
+    #[cfg(not(target_arch = "aarch64"))]
+    const O_NOFOLLOW: c_int = 0o400000;
+    // Hold each parent descriptor until its child is open. A rename during
+    // the walk cannot redirect a subsequent lookup through a replacement.
+    let mut parent: Option<File> = None;
+    let mut parts = path.components().peekable();
+    while let Some(part) = parts.next() {
+        if part == Component::CurDir {
+            continue;
+        }
+        let dir = parent.as_ref().map_or(AT_FDCWD, AsRawFd::as_raw_fd);
+        let name = CString::new(part.as_os_str().as_bytes())?;
+        let leaf = parts.peek().is_none();
+        let flags = O_CLOEXEC | O_NOFOLLOW | if leaf { NEW_FILE } else { O_PATH };
+        // SAFETY: dir is a live descriptor or AT_FDCWD, name is terminated
+        // and the creation mode is passed with the required promoted type.
+        let fd = unsafe { openat(dir, name.as_ptr(), flags, 0o600u32) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: a successful openat transfers a fresh descriptor to us.
+        let file = unsafe { File::from_raw_fd(fd) };
+        if leaf {
+            return Ok(file);
+        }
+        if !file.metadata()?.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "linked or invalid output directory"));
+        }
+        parent = Some(file);
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidInput, "missing output filename"))
+}
+
+#[cfg(windows)]
+fn create_output_at(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::fs::OpenOptions;
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::{Component, Prefix};
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid or linked output path");
+    for part in path.components() {
+        match part {
+            Component::Prefix(p) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)) => return Err(invalid()),
+            Component::Normal(name) if name.to_string_lossy().contains(':') => return Err(invalid()),
+            _ => {}
+        }
+    }
+    let path = std::path::absolute(path)?;
+    // Open the reparse points themselves, holding all directories without
+    // FILE_SHARE_DELETE until the exclusive leaf creation finishes.
+    let mut held = Vec::new();
+    for dir in path.ancestors().skip(1).collect::<Vec<_>>().into_iter().rev() {
+        if !dir.has_root() {
+            continue;
+        }
+        let entry = OpenOptions::new().access_mode(0x80).share_mode(3)
+            .custom_flags(0x02000000 | 0x00200000).open(dir)?;
+        let meta = entry.metadata()?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return Err(invalid());
+        }
+        held.push(entry);
+    }
+    OpenOptions::new().write(true).create_new(true).open(path)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn create_output_at(_path: &Path) -> std::io::Result<std::fs::File> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "exclusive output unavailable"))
+}
 
 /// Atomically publish part to end without replacing an existing file.
 #[cfg(windows)]
 pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
+    atomic_move_no_replace(part, end).map_err(|e| e.to_string())
+}
+
+/// Set or clear the Windows hidden attribute (`FILE_ATTRIBUTE_HIDDEN`) on a file or directory.
+#[cfg(windows)]
+pub fn set_hidden_attribute(path: &Path, hidden: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     #[link(name = "kernel32")]
     extern "system" {
-        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
     }
-    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let a = w(part);
-    let b = w(end);
-    // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
-    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is a NUL-terminated UTF-16 buffer valid for the duration of both calls.
+    let current = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let updated = if hidden {
+        current | FILE_ATTRIBUTE_HIDDEN
+    } else {
+        let cleared = current & !FILE_ATTRIBUTE_HIDDEN;
+        if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        }
+    };
+    if unsafe { SetFileAttributesW(wide.as_ptr(), updated) } == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
@@ -40,6 +178,128 @@ pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {
         return Ok(false);
     }
     Err(err.to_string())
+}
+
+/// True when two existing paths refer to the exact same underlying file
+/// (including hard links and equivalent volume/inode identities).
+#[cfg(windows)]
+pub fn same_file_identity(left: &Path, right: &Path) -> bool {
+    crate::optical_burn::same_file_identity(left, right)
+}
+
+/// True when two existing paths refer to the exact same underlying file
+/// (same device and inode).
+#[cfg(unix)]
+pub fn same_file_identity(left: &Path, right: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(left), std::fs::metadata(right)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+/// Atomically move `part` to `end` without replacing an existing file,
+/// preserving structured `std::io::Error` kinds (`AlreadyExists` when `end`
+/// exists, `Unsupported` when the target kernel or filesystem does not
+/// support atomic no-replace moves).
+#[cfg(windows)]
+pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
+    }
+    // MoveFileW does not automatically extend long paths like std::fs does.
+    // Resolve just the existing parent to a verbatim local or UNC path. The
+    // leaf may not exist yet, or may itself be a link that must not be followed.
+    let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+        let name = p.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let path = parent.canonicalize()?.join(name);
+        let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let a = wide(part)?;
+    let b = wide(end)?;
+    // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
+    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Atomically move `part` to `end` without replacing an existing file (Linux).
+///
+/// Uses `renameat2(AT_FDCWD, part, AT_FDCWD, end, RENAME_NOREPLACE)`, which
+/// works atomically even on filesystems without hard-link support (such as
+/// FAT32/exFAT). Returns `ErrorKind::AlreadyExists` if `end` already exists
+/// and `ErrorKind::Unsupported` if the kernel or filesystem rejects
+/// `RENAME_NOREPLACE`.
+#[cfg(target_os = "linux")]
+pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    extern "C" {
+        fn renameat2(
+            d1: i32,
+            a: *const std::ffi::c_char,
+            d2: i32,
+            b: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    let a = CString::new(part.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let b = CString::new(end.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: a and b are valid NUL-terminated C strings; AT_FDCWD (-100) and RENAME_NOREPLACE (1) are valid constants.
+    if unsafe { renameat2(-100, a.as_ptr(), -100, b.as_ptr(), 1) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(22 | 38 | 95)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err));
+    }
+    Err(err)
+}
+
+/// Atomically move `part` to `end` without replacing an existing file (macOS).
+#[cfg(target_os = "macos")]
+pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    const RENAME_EXCL: u32 = 0x0000_0004;
+    extern "C" {
+        fn renamex_np(
+            from: *const std::ffi::c_char,
+            to: *const std::ffi::c_char,
+            flags: u32,
+        ) -> i32;
+    }
+    let a = CString::new(part.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let b = CString::new(end.as_os_str().as_bytes())
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    // SAFETY: a and b are valid NUL-terminated C strings; RENAME_EXCL (0x4) is a valid macOS renamex_np flag.
+    if unsafe { renamex_np(a.as_ptr(), b.as_ptr(), RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if matches!(err.raw_os_error(), Some(22 | 45 | 78)) {
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err));
+    }
+    Err(err)
+}
+
+/// Fallback declaration for other targets without a platform atomic no-replace move.
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+pub fn atomic_move_no_replace(_part: &Path, _end: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "atomic no-replace move is unsupported on this platform",
+    ))
 }
 
 /// Query free bytes available to the caller on the volume containing path.
@@ -1603,5 +1863,49 @@ mod tests {
             !parent_status.success(),
             "parent process should have been terminated, got {parent_status}"
         );
+    }
+}
+
+#[cfg(test)]
+mod atomic_move_tests {
+    use super::atomic_move_no_replace;
+
+    #[test]
+    fn atomic_move_no_replace_moves_atomically_and_refuses_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-os-ffi-atomic-move-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp test dir");
+        let staging_a = dir.join(".clip.staging-a.tmp");
+        let dest = dir.join("clip.dclip");
+        std::fs::write(&staging_a, b"DLC1-complete-payload").expect("write staging A");
+
+        atomic_move_no_replace(&staging_a, &dest).expect("atomic move into free destination");
+        assert!(!staging_a.exists(), "staging file must be moved away");
+        assert_eq!(
+            std::fs::read(&dest).expect("read destination"),
+            b"DLC1-complete-payload"
+        );
+
+        let staging_b = dir.join(".clip.staging-b.tmp");
+        std::fs::write(&staging_b, b"DLC1-replacement-attempt").expect("write staging B");
+        let err = atomic_move_no_replace(&staging_b, &dest)
+            .expect_err("atomic move must refuse overwriting existing destination");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(&dest).expect("existing destination must remain intact"),
+            b"DLC1-complete-payload"
+        );
+        assert!(
+            staging_b.exists(),
+            "failed atomic move leaves staging file for caller cleanup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

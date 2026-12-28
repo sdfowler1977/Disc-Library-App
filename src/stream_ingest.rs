@@ -250,6 +250,7 @@ pub enum StreamProtocol {
     Rtsp,
     MpegTsHttp,
     MpegTsUdp,
+    Rist,
     IcecastRadio,
     PodcastFeed,
 }
@@ -261,6 +262,9 @@ impl StreamProtocol {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("rtsp://") || lower.starts_with("rtsps://") {
             return Ok(Self::Rtsp);
+        }
+        if lower.starts_with("rist://") {
+            return Ok(Self::Rist);
         }
         if lower.starts_with("udp://") || lower.starts_with("rtp://") {
             return Ok(Self::MpegTsUdp);
@@ -306,6 +310,7 @@ impl StreamProtocol {
             Self::Rtsp => "RTSP/RTP (RFC 2326)",
             Self::MpegTsHttp => "MPEG-TS over HTTP(S)",
             Self::MpegTsUdp => "MPEG-TS over UDP",
+            Self::Rist => "RIST (VSF TR-06-1/TR-06-2)",
             Self::IcecastRadio => "Icecast/SHOUTcast Live Radio (ICY)",
             Self::PodcastFeed => "Podcast RSS/Atom Feed",
         }
@@ -700,9 +705,16 @@ impl ParsedUrl {
             "udp" | "rtp" => 1234,
             _ => return Err(format!("Unsupported URL scheme: {scheme}")),
         };
-        let (authority, path) = match rest.find('/') {
-            Some(i) => (&rest[..i], rest[i..].to_owned()),
-            None => (rest, "/".to_owned()),
+        let without_frag = rest.split('#').next().unwrap_or(rest);
+        let (authority, path) = match without_frag.find(['/', '?']) {
+            Some(i) if without_frag.as_bytes()[i] == b'/' => {
+                (&without_frag[..i], without_frag[i..].to_owned())
+            }
+            Some(i) => (
+                &without_frag[..i],
+                format!("/{}", &without_frag[i..]),
+            ),
+            None => (without_frag, "/".to_owned()),
         };
         if authority.is_empty() {
             return Err(format!("URL missing host: {url}"));
@@ -721,6 +733,9 @@ impl ParsedUrl {
         } else {
             (authority.to_owned(), default_port)
         };
+        if host.is_empty() || host == "[]" {
+            return Err(format!("URL missing host: {url}"));
+        }
         Ok(Self {
             scheme,
             host,
@@ -741,10 +756,43 @@ impl ParsedUrl {
     }
 }
 
+fn normalize_url_path(path: &str) -> String {
+    let (path_only, query) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let trailing_slash = path_only.ends_with('/') && path_only.len() > 1;
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in path_only.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            other => segments.push(other),
+        }
+    }
+    let mut normalized = if segments.is_empty() {
+        "/".to_owned()
+    } else {
+        let mut s = format!("/{}", segments.join("/"));
+        if trailing_slash {
+            s.push('/');
+        }
+        s
+    };
+    if let Some(q) = query {
+        normalized.push('?');
+        normalized.push_str(q);
+    }
+    normalized
+}
+
 /// Resolve a relative playlist/manifest segment URI against `base_url`.
 pub fn resolve_url(base_url: &str, relative: &str) -> R<String> {
     let rel = relative.trim();
-    if rel.starts_with("http://") || rel.starts_with("https://") || rel.starts_with("rtsp://") {
+    let lower = rel.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("rtsp://") {
         return Ok(rel.to_owned());
     }
     let base = ParsedUrl::parse(base_url)?;
@@ -752,14 +800,21 @@ pub fn resolve_url(base_url: &str, relative: &str) -> R<String> {
         return Ok(format!("{}:{rel}", base.scheme));
     }
     if rel.starts_with('/') {
-        return Ok(format!("{}{rel}", base.origin()));
+        return Ok(format!("{}{}", base.origin(), normalize_url_path(rel)));
     }
     let path_no_q = base.path.split('?').next().unwrap_or("/");
+    if rel.starts_with('?') {
+        return Ok(format!("{}{path_no_q}{rel}", base.origin()));
+    }
+    if rel.starts_with('#') {
+        return Ok(format!("{}{}{rel}", base.origin(), base.path));
+    }
     let dir = match path_no_q.rfind('/') {
         Some(idx) => &path_no_q[..=idx],
         None => "/",
     };
-    Ok(format!("{}{dir}{rel}", base.origin()))
+    let joined = format!("{dir}{rel}");
+    Ok(format!("{}{}", base.origin(), normalize_url_path(&joined)))
 }
 
 fn fetch_http_plain(
@@ -774,11 +829,15 @@ fn fetch_http_plain(
         .map_err(|e| format!("Resolve {}:{}: {e}", parsed.host, parsed.port))?
         .next()
         .ok_or_else(|| format!("Host {} resolved to no addresses", parsed.host))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+    let stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("Connect {}:{}: {e}", parsed.host, parsed.port))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    http_exchange(stream, parsed, headers, max_bytes, false)
+}
+
+pub(crate) fn http_exchange(mut stream: impl Read + Write, parsed: &ParsedUrl, headers: &[(String,String)], max_bytes: usize, strict: bool) -> R<(u16, Vec<(String,String)>, Vec<u8>)> {
     let mut req = format!(
         "GET {} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\n",
         parsed.path, parsed.host, parsed.port
@@ -802,7 +861,7 @@ fn fetch_http_plain(
                 }
                 raw.extend_from_slice(&buf[..n]);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+            Err(e) if !strict && (e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut) => {
                 break;
             }
             Err(e) => return Err(format!("HTTP read failed: {e}")),
@@ -836,14 +895,17 @@ fn fetch_http_plain(
     }
     let body_raw = &raw[sep + 4..];
     let body = if chunked {
-        decode_http_chunked(body_raw)?
+        decode_http_chunked(body_raw, strict)?
     } else {
         body_raw.to_vec()
     };
+    if strict && (body.len() > max_bytes || resp_headers.iter().any(|(k,v)| k.eq_ignore_ascii_case("content-length") && v.parse::<usize>().ok() != Some(body.len()))) {
+        return Err("Incomplete or oversized HTTP response".into());
+    }
     Ok((code, resp_headers, body))
 }
 
-fn decode_http_chunked(raw: &[u8]) -> R<Vec<u8>> {
+fn decode_http_chunked(raw: &[u8], strict: bool) -> R<Vec<u8>> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < raw.len() {
@@ -860,16 +922,19 @@ fn decode_http_chunked(raw: &[u8]) -> R<Vec<u8>> {
             .map_err(|_| format!("Invalid HTTP chunk size: {size_line:?}"))?;
         i += rel_end + 2;
         if size == 0 {
-            break;
+            return Ok(out);
         }
         let end = i.saturating_add(size).min(raw.len());
+        if strict && (end - i != size || raw.get(end..end + 2) != Some(b"\r\n")) {
+            return Err("Truncated HTTP chunk".into());
+        }
         out.extend_from_slice(&raw[i..end]);
         i = end;
         if raw.get(i..i + 2) == Some(b"\r\n") {
             i += 2;
         }
     }
-    Ok(out)
+    if strict { Err("Missing final HTTP chunk".into()) } else { Ok(out) }
 }
 
 /// Fetch `url` over HTTP or OS-native verified HTTPS (following up to 5 redirects).
@@ -1781,6 +1846,176 @@ fn ingest_mpegts_udp(
     })
 }
 
+fn ingest_rist(
+    url: &str,
+    config: &StreamIngestConfig,
+    stop: &AtomicBool,
+) -> R<StreamIngestSummary> {
+    let parsed = crate::transport_rist::RistUrl::parse(url)?;
+    let mut rist_cfg = crate::transport_rist::RistConfig::default();
+    parsed.apply_to(&mut rist_cfg);
+    rist_cfg.timeout_ms = config.timeout.as_millis().max(1_000) as u64;
+    rist_cfg.validate()?;
+
+    let role = parsed
+        .role
+        .unwrap_or(crate::transport_rist::RistRole::Listener);
+    let addr = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Resolve RIST ingest address {}:{}: {e}", parsed.host, parsed.port))?
+        .next()
+        .ok_or("RIST ingest URL resolved to no addresses")?;
+    let (bind, peer) = match role {
+        crate::transport_rist::RistRole::Listener => (addr, None),
+        crate::transport_rist::RistRole::Caller => {
+            let b = if addr.is_ipv4() {
+                "0.0.0.0:0".parse().expect("v4 bind")
+            } else {
+                "[::]:0".parse().expect("v6 bind")
+            };
+            (b, Some(addr))
+        }
+        crate::transport_rist::RistRole::Rendezvous => (addr, Some(addr)),
+    };
+    validate_safe_directory_root(&config.library_root, "library_root")?;
+    let path = plan_organized_output(&config.library_root, &config.title, 0, "ts");
+    validate_safe_new_output_path(&path, "RIST stream capture")?;
+
+    let mut receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, rist_cfg.clone())?;
+
+    let mut file: Option<File> = None;
+    let mut bytes_written = 0u64;
+    let mut packets = 0usize;
+    let deadline = Instant::now() + config.timeout;
+    let mut idle_since: Option<Instant> = None;
+    let mut stopped = false;
+
+    let write_payload = |payload: &[u8],
+                         file: &mut Option<File>,
+                         bytes_written: &mut u64,
+                         packets: &mut usize|
+     -> R<bool> {
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        if config.max_bytes.is_some_and(|m| *bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| *packets >= m)
+        {
+            return Ok(true);
+        }
+        check_mpegts_scrambling(payload)?;
+        let out = match file.as_mut() {
+            Some(f) => f,
+            None => {
+                let f = open_exclusive_new_file(&path, "RIST stream capture")?;
+                file.insert(f)
+            }
+        };
+        if let Err(e) = out.write_all(payload) {
+            if *bytes_written == 0 {
+                file.take();
+                let _ = fs::remove_file(&path);
+            }
+            return Err(format!("Write RIST TS: {e}"));
+        }
+        *bytes_written += payload.len() as u64;
+        *packets += 1;
+        Ok(config.max_bytes.is_some_and(|m| *bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| *packets >= m))
+    };
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            stopped = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if config.max_bytes.is_some_and(|m| bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| packets >= m)
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(25));
+        let rtp_packets = receiver.receive_rtp(wait)?;
+        if rtp_packets.is_empty() {
+            if receiver.peer_sent_bye() || receiver.peer_disconnected() {
+                break;
+            }
+            if bytes_written > 0 {
+                let started_idle = idle_since.get_or_insert_with(Instant::now);
+                let settle = Duration::from_millis((u64::from(rist_cfg.buffer_ms) * 2).max(250));
+                if started_idle.elapsed() >= settle {
+                    break;
+                }
+            }
+            continue;
+        }
+        idle_since = None;
+        let mut limit_reached = false;
+        for pkt in rtp_packets {
+            if write_payload(&pkt.payload, &mut file, &mut bytes_written, &mut packets)? {
+                limit_reached = true;
+                break;
+            }
+        }
+        if limit_reached {
+            break;
+        }
+    }
+
+    for tail in receiver.flush_rtp() {
+        if write_payload(&tail.payload, &mut file, &mut bytes_written, &mut packets)? {
+            break;
+        }
+    }
+
+    if bytes_written == 0 || packets == 0 {
+        if file.take().is_some() {
+            let _ = fs::remove_file(&path);
+        }
+        let stats = receiver.stats();
+        let reason = if stats.auth_failures > 0 {
+            format!(
+                "RIST ingest ended without receiving media ({} authentication/decryption failure(s))",
+                stats.auth_failures
+            )
+        } else if receiver.peer_sent_bye() {
+            "RIST ingest ended without receiving media (peer sent RTCP BYE)".to_string()
+        } else if receiver.peer_disconnected() {
+            "RIST ingest ended without receiving media (peer disconnected)".to_string()
+        } else if stopped {
+            "RIST ingest stopped before receiving media".to_string()
+        } else if config.max_bytes == Some(0) || config.max_segments == Some(0) {
+            "RIST ingest ended without receiving media (capture limit is zero)".to_string()
+        } else {
+            "RIST ingest timed out without receiving media".to_string()
+        };
+        return Err(reason);
+    }
+
+    if let Some(mut out) = file {
+        out.flush().map_err(|e| format!("Flush RIST TS: {e}"))?;
+    }
+
+    let variant = format!(
+        "RIST {} ({})",
+        rist_cfg.profile.id(),
+        rist_cfg.encryption.id()
+    );
+    Ok(StreamIngestSummary {
+        protocol: StreamProtocol::Rist,
+        selected_variant: Some(variant),
+        output_files: vec![path],
+        segments_captured: packets,
+        bytes_written,
+        aes128_decrypted_segments: 0,
+        episodes_split: 1,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Pure-Rust RTSP (RFC 2326) + Interleaved RTP (RFC 6184 H.264 / RFC 2250 TS)
 // ---------------------------------------------------------------------------
@@ -2117,6 +2352,7 @@ pub fn capture_stream(
         StreamProtocol::Rtsp => ingest_rtsp(url, config, stop),
         StreamProtocol::MpegTsHttp => ingest_mpegts_http(url, config, stop),
         StreamProtocol::MpegTsUdp => ingest_mpegts_udp(url, config, stop),
+        StreamProtocol::Rist => ingest_rist(url, config, stop),
         StreamProtocol::IcecastRadio => {
             let radio = capture_radio_stream(
                 url,
@@ -9452,5 +9688,43 @@ http://127.0.0.1:18080/jazz.mp3\n";
         drop(srv);
         let _ = fs::remove_dir_all(&out_off);
         let _ = fs::remove_dir_all(&out_on);
+    }
+
+    #[test]
+    fn parsed_url_splits_query_and_fragment_without_slash() {
+        let q = ParsedUrl::parse("https://host?x=1").unwrap();
+        assert_eq!(q.scheme, "https");
+        assert_eq!(q.host, "host");
+        assert_eq!(q.port, 443);
+        assert_eq!(q.path, "/?x=1");
+
+        let q_slash = ParsedUrl::parse("https://host?x=1&cb=a/b#frag").unwrap();
+        assert_eq!(q_slash.host, "host");
+        assert_eq!(q_slash.port, 443);
+        assert_eq!(q_slash.path, "/?x=1&cb=a/b");
+
+        let v6 = ParsedUrl::parse("http://[::1]:8080?mode=live#top").unwrap();
+        assert_eq!(v6.host, "[::1]");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.path, "/?mode=live");
+
+        let frag_only = ParsedUrl::parse("http://example.invalid#top").unwrap();
+        assert_eq!(frag_only.host, "example.invalid");
+        assert_eq!(frag_only.path, "/");
+
+        assert!(ParsedUrl::parse("https://?x=1").is_err());
+
+        assert_eq!(
+            resolve_url("https://host?x=1", "styles/app.css").unwrap(),
+            "https://host/styles/app.css"
+        );
+        assert_eq!(
+            resolve_url("https://host/styles/app.css", "../assets/logo.png").unwrap(),
+            "https://host/assets/logo.png"
+        );
+        assert_eq!(
+            resolve_url("https://host/overlay?a=1", "?b=2").unwrap(),
+            "https://host/overlay?b=2"
+        );
     }
 }

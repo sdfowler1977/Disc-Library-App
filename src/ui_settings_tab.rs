@@ -198,7 +198,12 @@ impl App {
                 if v.key.starts_with("output.") { 0 }
                 else if v.key.starts_with("stream.") { 1 }
                 else if v.key.starts_with("studio.") || v.key.starts_with("pro.") { 2 }
-                else if v.key.starts_with("hotkeys.") || v.key.starts_with("automation.") { 3 }
+                else if v.key.starts_with("hotkeys.")
+                    || v.key.starts_with("automation.")
+                    || v.key.starts_with("midi.")
+                {
+                    3
+                }
                 else if v.key == crate::settings_registry::MODE_KEY { 4 }
                 else { 5 }
             }
@@ -249,11 +254,15 @@ impl App {
             return self.save_scene_options(updated);
         }
         let changing_encode_device = key == "enc.device";
+        let changing_camera = key.starts_with("output.virtual_camera_");
+        let changing_remote = key.starts_with("studio.remote_");
+        let previous_settings = (changing_camera || changing_remote).then(|| self.studio_settings.clone());
+        let previous_status = (changing_camera || changing_remote).then(|| self.status.clone());
         if key == crate::settings_registry::MODE_KEY {
             let mode = parsed
                 .as_text()
                 .and_then(crate::settings_registry::Mode::parse)
-                .ok_or_else(|| "Mode must be basic or professional".to_owned())?;
+                .ok_or_else(|| "Mode must be standard or professional".to_owned())?;
             self.studio_settings.set_mode(mode);
             self.edit.extra.capture_mode = mode.key().to_owned();
         } else if crate::capture_select::is_capture_setting_key(key) {
@@ -306,22 +315,36 @@ impl App {
                     self.encoder_selection = None;
                 }
             }
-            let set_res = self
-                .studio_settings
-                .set_user(key, parsed)
-                .map_err(|e| e.to_string());
-            if changing_encode_device {
-                self.studio_settings.clear_compute_devices();
+            if changing_camera {
+                let mut candidate = self.studio_settings.clone();
+                candidate
+                    .set_user(key, parsed)
+                    .map_err(|e| e.to_string())?;
+                self.mcp.validate_camera_settings(&candidate)?;
+                self.studio_settings = candidate;
+            } else {
+                let set_res = self
+                    .studio_settings
+                    .set_user(key, parsed)
+                    .map_err(|e| e.to_string());
+                if changing_encode_device {
+                    self.studio_settings.clear_compute_devices();
+                }
+                set_res?;
             }
-            set_res?;
         }
         let encode_device = changing_encode_device
             .then(|| self.studio_settings.get_text("enc.device").ok())
             .flatten();
-        crate::engine_cli::save_runtime_settings_and_encode_device(
+        if let Err(err) = crate::engine_cli::save_runtime_settings_and_encode_device(
             &self.studio_settings,
             encode_device.as_deref(),
-        )?;
+        ) {
+            if let Some(prev) = previous_settings {
+                self.studio_settings = prev;
+            }
+            return Err(err);
+        }
         if key == "video.transition_kind" { self.sync_transition_selection(); }
         if key == "streaming_outputs" {
             if let Ok(raw) = self.studio_settings.get_text("streaming_outputs") {
@@ -360,10 +383,31 @@ impl App {
         if key == "memory_budget.mode" {
             crate::overrides::remove_cli_override("memory_budget_mode");
         }
-        if key == "ui.window_backend" {
-            // The backend is resolved once at startup; drop any CLI force so
-            // the persisted choice wins on the next launch.
-            crate::overrides::remove_cli_override("window_backend");
+        if key == "stream.max_fanout_frames" {
+            crate::overrides::remove_cli_override("stream_max_fanout_frames");
+        }
+        if key == "stream.max_buffer_frames" {
+            crate::overrides::remove_cli_override("stream_max_buffer_frames");
+        }
+        match key {
+            "hardware_decode.enabled" => {
+                crate::overrides::remove_cli_override("hardware_decode_enabled");
+            }
+            "hardware_decode.av1_enabled" => {
+                crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+            }
+            "hardware_decode.av1_verify_window_frames" => {
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+            }
+            "hardware_decode.av1_verify_max_plane_mae" => {
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
+            }
+            "ui.window_backend" => {
+                // The backend is resolved once at startup; drop any CLI force so
+                // the persisted choice wins on the next launch.
+                crate::overrides::remove_cli_override("window_backend");
+            }
+            _ => {}
         }
         if key.starts_with("memory_budget.") {
             crate::engine_cli::sync_memory_budget_settings()?;
@@ -377,11 +421,65 @@ impl App {
                 self.preview_decode_chunk_bytes(),
             );
         }
+        if key.starts_with("hardware_decode.") {
+            crate::engine_cli::sync_hardware_decode_settings()?;
+        }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
         }
+        if key == "ab_compare" || key.starts_with("ab_compare.") {
+            self.sync_ab_compare_bool_defaults();
+        }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
+        if changing_remote {
+            if let Err(error) = self.mcp.sync_remote(&self.studio_settings) {
+                if let Some(previous) = previous_settings.as_ref() {
+                    self.studio_settings = previous.clone();
+                    self.refresh_settings_validation();
+                    self.status = previous_status.clone().unwrap_or_default();
+                    crate::engine_cli::save_runtime_settings(previous)
+                        .map_err(|rollback| format!("{error}. Could not restore settings: {rollback}"))?;
+                }
+                return Err(error);
+            }
+            if self.studio_settings.get_bool("studio.remote_enabled").unwrap_or(false) {
+                let port = self.studio_settings.get_int("studio.remote_port").unwrap_or_default();
+                let max_cmd = self
+                    .studio_settings
+                    .get_int("studio.remote_max_command_bytes")
+                    .unwrap_or(crate::studio_remote::DEFAULT_MAX_COMMAND_BYTES as i64)
+                    .max(0) as u64;
+                let limit_label = match crate::studio_remote::effective_max_command_bytes(
+                    max_cmd,
+                    crate::memory_budget::shared_config().mode.is_yolo(),
+                ) {
+                    Some(bytes) => format!("{bytes} B max"),
+                    None => "uncapped".to_owned(),
+                };
+                self.status = format!(
+                    "Studio control at ws://127.0.0.1:{port}/studio · {limit_label} · Bearer key in server.key"
+                );
+            }
+        }
+        if changing_camera {
+            if let Err(err) = self.mcp.sync_camera() {
+                if let Some(prev) = previous_settings {
+                    self.studio_settings = prev;
+                    let _ = crate::engine_cli::save_runtime_settings_and_encode_device(
+                        &self.studio_settings,
+                        None,
+                    );
+                    let _ = self.mcp.sync_camera();
+                    self.refresh_settings_validation();
+                }
+                if let Some(prev_status) = previous_status {
+                    self.status = prev_status;
+                }
+                return Err(err);
+            }
+        }
+        if key.starts_with("hotkeys.") { self.refresh_hotkeys_state(); }
         Ok(())
     }
 
@@ -1178,7 +1276,9 @@ impl App {
                 _ => MUTED,
             };
             let label_w = (iw - 340).max(150);
-            c.txt(ix + 8, ry + 3, label_w, view.label, 12, true, if view.visible { WHITE } else { MUTED });
+            let peer_setting = view.key == "autopilot" && !is_json_tab;
+            let label = if peer_setting { "Autopilot peer access" } else { view.label };
+            c.txt(ix + 8, ry + 3, label_w, label, 12, true, if view.visible { WHITE } else { MUTED });
             c.txt(
                 ix + 8,
                 ry + 17,
@@ -1217,6 +1317,15 @@ impl App {
                     .map(|d| d.rule)
                     .unwrap_or(crate::settings_registry::Rule::Text);
                 match rule {
+                    crate::settings_registry::Rule::Text if peer_setting => {
+                        let saved = view.value.as_text()
+                            .and_then(|raw| crate::engine_cli::operation_defaults("autopilot", raw).ok())
+                            .map(|fields| fields.get("peer_access").and_then(serde_json::Value::as_bool).unwrap_or(true));
+                        self.seg_row(c, ctrl_x, ry + 3, 250, 26, &[
+                            (r#"cfg:set:autopilot:{"peer_access":false}"#, "Off", saved == Some(false)),
+                            (r#"cfg:set:autopilot:{"peer_access":true}"#, "On", saved == Some(true)),
+                        ]);
+                    }
                     crate::settings_registry::Rule::Boolean => {
                         let on = view.value.as_bool().unwrap_or(false);
                         self.btn(
@@ -1280,7 +1389,8 @@ impl App {
                             ],
                         );
                     }
-                    crate::settings_registry::Rule::Choice(_) => {
+                    crate::settings_registry::Rule::Choice(_)
+                    | crate::settings_registry::Rule::IntChoice(_) => {
                         self.btn(
                             c,
                             ctrl_x,
@@ -1293,12 +1403,14 @@ impl App {
                         );
                     }
                     crate::settings_registry::Rule::Positive
+                    | crate::settings_registry::Rule::AtLeastOne
                     | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegativeU32
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::ZeroOrAtLeast(_)
                     | crate::settings_registry::Rule::AnyInt
+                    | crate::settings_registry::Rule::AnyFloat
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
@@ -1315,7 +1427,8 @@ impl App {
                     | crate::settings_registry::Rule::LimiterReleaseMs
                     | crate::settings_registry::Rule::LimiterLookaheadMs
                     | crate::settings_registry::Rule::HoldTimeMs
-                    | crate::settings_registry::Rule::GainDb => {
+                    | crate::settings_registry::Rule::GainDb
+                    | crate::settings_registry::Rule::TiffResolution => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1369,7 +1482,12 @@ impl App {
                     | crate::settings_registry::Rule::WhipAudioTracks
                     | crate::settings_registry::Rule::EqBandsJson
                     | crate::settings_registry::Rule::SourceFiltersJson
-                    | crate::settings_registry::Rule::AudioTrackLanguages => {
+                    | crate::settings_registry::Rule::RenderDelaySourcesJson
+                    | crate::settings_registry::Rule::CineonSourcesJson
+                    | crate::settings_registry::Rule::AudioTrackLanguages
+                    | crate::settings_registry::Rule::RationalFrameRate
+                    | crate::settings_registry::Rule::TiffChannelBits
+                    | crate::settings_registry::Rule::TiffChannelSampleFormats => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
                         let shown = self
                             .settings_editing
@@ -1377,32 +1495,46 @@ impl App {
                             .filter(|(k, _)| k == view.key)
                             .map(|(_, d)| d.clone())
                             .unwrap_or(val_text);
-                        let ehot = self.hit(c, ctrl_x, ry + 3, 250, 26, &format!("cfg:edit:{}", view.key));
+                        let has_presets = view.key == "premiere_ingest.frame_rate";
+                        let box_w = if has_presets { 192 } else { 250 };
+                        let ehot = self.hit(c, ctrl_x, ry + 3, box_w, 26, &format!("cfg:edit:{}", view.key));
                         c.panel(
                             ctrl_x,
                             ry + 3,
-                            250,
+                            box_w,
                             26,
                             4,
                             if editing && self.all { CYAN_DIM } else { PANEL },
                             if editing || ehot { CYAN } else { LINE_HI },
                         );
-                        c.txt(ctrl_x + 8, ry + 9, 234, &shown, 12, false, WHITE);
+                        c.txt(ctrl_x + 8, ry + 9, box_w - 16, &shown, 12, false, WHITE);
                         if editing {
                             self.record_text_caret(
                                 c,
                                 ctrl_x,
                                 ry + 3,
-                                250,
+                                box_w,
                                 26,
                                 ctrl_x + 8,
                                 ry + 9,
-                                234,
+                                box_w - 16,
                                 20,
                                 &shown,
                                 12,
                                 false,
                                 false,
+                            );
+                        }
+                        if has_presets {
+                            self.btn(
+                                c,
+                                ctrl_x + box_w + 6,
+                                ry + 3,
+                                52,
+                                26,
+                                &format!("cfg:cycle:{}", view.key),
+                                "Preset",
+                                0,
                             );
                         }
                     }
@@ -1647,6 +1779,7 @@ impl App {
                 return Some(self.reload_studio_settings_from_disk().map(|()| {
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.enforce_preview_cache_budget();
                     self.sync_window_scale();
                     self.refresh_settings_validation();
@@ -1659,6 +1792,8 @@ impl App {
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.sync_ab_compare_bool_defaults();
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
                         "Saved settings configuration ({}).",
@@ -1673,24 +1808,37 @@ impl App {
                 self.settings_editing = None;
                 self.studio_settings.reset_user_overrides();
                 crate::overrides::remove_cli_override("memory_budget_mode");
+                crate::overrides::remove_cli_override("stream_max_buffer_frames");
+                crate::overrides::remove_cli_override("stream_max_fanout_frames");
+                crate::overrides::remove_cli_override("hardware_decode_enabled");
+                crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+                crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
                 for cap_key in [
                     crate::capture_select::SOURCE_KEY,
                     crate::capture_select::REGION_KEY,
                     crate::capture_select::REGION_MODE_KEY,
                     crate::capture_select::DPI_FRAMING_KEY,
+                    crate::capture_select::WINDOW_METHOD_KEY,
+                    crate::capture_select::CAPTURE_CURSOR_KEY,
                 ] {
                     self.studio_settings
                         .clear_layer(crate::settings_registry::Origin::Profile, cap_key);
                     self.studio_settings
                         .clear_layer(crate::settings_registry::Origin::CliOrServeSession, cap_key);
                 }
-                return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).and_then(|()| {
+                    self.mcp.sync_remote(&self.studio_settings)?;
+                    self.mcp.sync_camera()?;
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.enforce_preview_cache_budget();
                     self.sync_window_scale();
+                    self.sync_ab_compare_bool_defaults();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
+                    Ok(())
                 }));
             }
             _ => {}
@@ -1706,13 +1854,40 @@ impl App {
             return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
-            let choices = match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
-                Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
-                _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+            if let Some(crate::settings_registry::Rule::IntChoice(list)) = self
+                .studio_settings
+                .descriptor(setting_key)
+                .map(|d| d.rule)
+                .filter(|r| matches!(r, crate::settings_registry::Rule::IntChoice(l) if !l.is_empty()))
+            {
+                let cur = self
+                    .editor_value(setting_key)
+                    .ok()
+                    .and_then(|v| v.as_int())
+                    .unwrap_or(list[0]);
+                let next = match list.iter().position(|c| *c == cur) {
+                    Some(pos) => list[(pos + 1) % list.len()],
+                    None => list[0],
+                };
+                return Some(self.apply_studio_json_setting(setting_key, &next.to_string()));
+            }
+            let choices = if setting_key == "premiere_ingest.frame_rate" {
+                crate::premiere_ingest::FRAME_RATE_CHOICES
+            } else {
+                match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
+                    Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
+                    _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+                }
             };
-            let cur = self.editor_value(setting_key).ok().and_then(|v| v.as_text().map(str::to_owned)).unwrap_or_default();
-            let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
-            let next = choices[(pos + 1) % choices.len()];
+            let cur = self
+                .editor_value(setting_key)
+                .ok()
+                .and_then(|v| v.as_text().map(str::to_owned))
+                .unwrap_or_default();
+            let next = match choices.iter().position(|c| *c == cur) {
+                Some(pos) => choices[(pos + 1) % choices.len()],
+                None => choices[0],
+            };
             return Some(self.apply_studio_json_setting(setting_key, next));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:inc:").or_else(|| key.strip_prefix("cfg:dec:")) {
@@ -1778,6 +1953,7 @@ impl App {
                     let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
                     let floor = match rule {
                         crate::settings_registry::Rule::Positive
+                        | crate::settings_registry::Rule::AtLeastOne
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
@@ -1824,6 +2000,8 @@ impl App {
                     };
                     if setting_key == "audio_track_splitter.padding_ms" {
                         next = next.clamp(0, 10_000);
+                    } else if setting_key == "audials_autotag.padding_ms" {
+                        next = next.clamp(0, 20_000);
                     }
                     next.to_string()
                 }
@@ -1832,8 +2010,14 @@ impl App {
                     rule,
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
-                    let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
+                    let step = if matches!(
+                        setting_key,
+                        "audio_track_splitter.min_silence_seconds"
+                            | "audials_autotag.min_silence_seconds"
+                    ) {
                         if f < 2.0 { 0.1 } else { 0.5 }
+                    } else if setting_key == "watch_folder_auto_convert.backoff_growth" {
+                        0.25
                     } else {
                         match rule {
                             crate::settings_registry::Rule::Fraction => 0.05,
@@ -1858,13 +2042,25 @@ impl App {
                         next = next.clamp(0.5, 5000.0);
                     } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
                         next = next.clamp(0.0, 250.0);
+                    } else if rule == crate::settings_registry::Rule::AtLeastOne && next < 1.0 {
+                        next = 1.0;
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }
-                    if setting_key == "audio_track_splitter.silence_threshold_db" {
+                    if matches!(
+                        setting_key,
+                        "audio_track_splitter.silence_threshold_db"
+                            | "audials_autotag.silence_threshold_db"
+                    ) {
                         next = next.clamp(-120.0, 0.0);
-                    } else if setting_key == "audio_track_splitter.min_silence_seconds" {
+                    } else if matches!(
+                        setting_key,
+                        "audio_track_splitter.min_silence_seconds"
+                            | "audials_autotag.min_silence_seconds"
+                    ) {
                         next = next.clamp(0.1, 30.0);
+                    } else if setting_key == "audials_autotag.min_track_seconds" {
+                        next = next.clamp(0.0, 600.0);
                     }
                     format!("{next:.2}")
                 }
@@ -1900,6 +2096,26 @@ impl App {
                 if let Some(obj) = updated.as_object_mut() { obj.remove(field); }
                 return Some(self.save_scene_options(updated));
             }
+            if setting_key.starts_with("output.virtual_camera_") || setting_key.starts_with("studio.remote_") {
+                let mut candidate = self.studio_settings.clone();
+                candidate.clear_user_override(setting_key);
+                return Some((|| {
+                    let camera = setting_key.starts_with("output.virtual_camera_");
+                    if camera {
+                        self.mcp.validate_camera_settings(&candidate)?;
+                    }
+                    crate::engine_cli::save_runtime_settings(&candidate)?;
+                    self.studio_settings = candidate;
+                    self.refresh_settings_validation();
+                    if camera {
+                        self.mcp.sync_camera()?;
+                    } else {
+                        self.mcp.sync_remote(&self.studio_settings)?;
+                    }
+                    self.status = format!("Restored {setting_key} to its default.");
+                    Ok(())
+                })());
+            }
             self.studio_settings.clear_user_override(setting_key);
             if setting_key == "video.transition_kind" { self.sync_transition_selection(); }
             if crate::capture_select::is_capture_setting_key(setting_key) {
@@ -1910,6 +2126,27 @@ impl App {
             }
             if setting_key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
+            }
+            match setting_key {
+                "stream.max_buffer_frames" => {
+                    crate::overrides::remove_cli_override("stream_max_buffer_frames");
+                }
+                "stream.max_fanout_frames" => {
+                    crate::overrides::remove_cli_override("stream_max_fanout_frames");
+                }
+                "hardware_decode.enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_enabled");
+                }
+                "hardware_decode.av1_enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+                }
+                "hardware_decode.av1_verify_window_frames" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+                }
+                "hardware_decode.av1_verify_max_plane_mae" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
+                }
+                _ => {}
             }
             return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                 if crate::capture_select::is_capture_setting_key(setting_key) {
@@ -1922,8 +2159,14 @@ impl App {
                 if setting_key.starts_with("preview_viewport.cache_") {
                     self.enforce_preview_cache_budget();
                 }
+                if setting_key.starts_with("hardware_decode.") {
+                    let _ = crate::engine_cli::sync_hardware_decode_settings();
+                }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();
+                }
+                if setting_key == "ab_compare" || setting_key.starts_with("ab_compare.") {
+                    self.sync_ab_compare_bool_defaults();
                 }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");

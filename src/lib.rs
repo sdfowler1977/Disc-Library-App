@@ -1,18 +1,26 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
 extern crate self as disc_library;
 pub mod capture_playbooks;
+pub mod replay_buffer;
+pub mod capture_tray_replay;
 pub mod recording_pause;
 pub mod transport_srt;
+pub mod transport_rist;
 pub mod stream;
 pub mod hotkey_macros;
 pub mod layout_scaling;
 pub mod memory_budget;
 pub mod parse_budget;
 pub mod settings_registry;
+pub mod sdi_config;
+pub mod sdi_widgets;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
+pub mod simulcast_failover;
 pub mod stream_health;
+pub mod jpeg;
+pub mod jpeg2000;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
 pub mod monitor_picker;
@@ -21,32 +29,59 @@ pub mod studio_mixer_widgets;
 pub mod studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
+pub mod nested_sequences;
 pub mod multicam_sync;
 pub mod quality_guard;
 pub mod video_filters;
+pub mod video_stabilizer;
 pub mod studio_audio_mixer;
 pub mod proxy_smartrender;
 pub mod time_remap;
 pub mod keyframe_motion;
 pub mod interchange_atoms;
+pub mod legacy_intake;
+pub mod radio_podcast;
+pub mod tape_media;
+pub mod vhs_restore;
+pub mod vhs_tbc;
 pub mod live_chapter_markers;
+pub mod midi_control;
+pub mod midi_file;
 pub mod media_organizer;
+pub mod library_export;
 pub mod media_hub;
+pub mod cover_art;
+pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod live_voice_chain;
+pub mod audio_waveform_editor;
+pub mod spectral_editor_defaults;
 pub mod tape_audio;
 pub mod audio_track_splitter;
+pub mod audio_ducking;
 pub mod radio_recorder;
 pub mod broadcast_capture;
+pub mod desktop_audio_loopback;
 pub mod captions_engine;
+pub mod chroma_key;
+pub mod cd_rip;
 pub mod disc_mastering;
 pub mod disc_filesystem;
+#[path = "content_match.rs"]
+pub mod content_match;
+pub mod content_fingerprint;
+pub mod iso_archive;
 pub mod hevc_av1;
+pub mod music_video_rip;
 pub mod hdr_color;
 pub mod color_scopes;
 pub mod overrides;
+pub mod render_delay_filter;
 pub mod pgs_subtitles;
+pub mod ui_font;
+pub mod premiere_ingest;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;
@@ -66,6 +101,12 @@ pub mod media_pipeline {
     pub mod av1;
     #[path = "av1_keyframe.rs"]
     pub mod av1_keyframe;
+    #[path = "av1_cdf.rs"]
+    pub mod av1_cdf;
+    #[path = "av1_dsp.rs"]
+    pub mod av1_dsp;
+    #[path = "av1_comparison_codec.rs"]
+    pub mod av1_comparison_codec;
     #[path = "cleanup.rs"]
     pub mod cleanup;
     #[path = "color.rs"]
@@ -76,20 +117,28 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dv.rs"]
+    pub mod dv;
     #[path = "ffv1.rs"]
     pub mod ffv1;
+    #[path = "flv1.rs"]
+    pub mod flv1;
     #[path = "h264.rs"]
     pub mod h264;
     #[path = "h264_cabac.rs"]
     pub mod h264_cabac;
     #[path = "h264_deblock.rs"]
     pub mod h264_deblock;
+    #[path = "hardware_decode.rs"]
+    pub mod hardware_decode;
     #[path = "hevc.rs"]
     pub mod hevc;
     #[path = "legacy.rs"]
     pub mod legacy;
     #[path = "metadata.rs"]
     pub mod metadata;
+    #[path = "mezzanine.rs"]
+    pub mod mezzanine;
     #[path = "mkv.rs"]
     pub mod mkv;
     #[path = "mp2.rs"]
@@ -112,10 +161,14 @@ pub mod media_pipeline {
     pub mod ps;
     #[path = "quality.rs"]
     pub mod quality;
+    #[path = "reframe.rs"]
+    pub mod reframe;
     #[path = "scale.rs"]
     pub mod scale;
     #[path = "source.rs"]
     pub mod source;
+    #[path = "topology.rs"]
+    pub mod topology;
     #[path = "transport.rs"]
     pub mod transport;
     #[path = "types.rs"]
@@ -124,6 +177,8 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    #[path = "vc3.rs"]
+    pub mod vc3;
     #[path = "vp9.rs"]
     pub mod vp9;
     #[path = "vp9_keyframe.rs"]
@@ -131,6 +186,7 @@ pub mod media_pipeline {
 
     #[allow(unused_imports)]
     pub use source::{probe, SourceKind};
+    pub use topology::{active_memory_policy, active_topology};
     pub use types::{MarkerSpan, MediaTags};
 
     /// A scratch directory for a test, emptied before the test uses it.
@@ -151,6 +207,7 @@ pub mod media_pipeline {
     }
 }
 pub mod render_queue;
+pub mod watch_folder_convert;
 #[cfg(windows)]
 #[path = "win_platform.rs"]
 pub mod native;
@@ -161,10 +218,13 @@ pub mod snapshot_png;
 pub mod paint;
 pub mod design_widgets;
 pub mod mezzanine_codecs;
+pub mod png_encoder;
 pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
 pub mod preview_viewport;
+pub mod tiff;
+pub mod pcx;
 pub mod bdmv_reader;
 pub mod disc_optical;
 pub mod dvd_remote;
@@ -172,6 +232,7 @@ pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 pub mod scene_collections;
+pub mod web_page;
 pub mod text_input;
 
 /// Resolve shortcut profiles identically for live controls and media edits.
