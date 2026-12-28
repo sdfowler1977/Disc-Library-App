@@ -6186,7 +6186,8 @@ impl ContainerMediaSink {
                     if options.container == RecordingContainer::Flv {
                         desired_channels.clamp(1, 2)
                     } else {
-                        desired_channels.clamp(1, usize::from(u16::MAX))
+                        u16::try_from(desired_channels.max(1))
+                            .map_err(|_| "PCM channel count exceeds the container field")? as usize
                     }
                 }
             }
@@ -6199,6 +6200,8 @@ impl ContainerMediaSink {
                 } else {
                     48_000
                 }
+            } else if effective_audio_codec == RecordingAudioCodec::Pcm && requested_rate > 0 {
+                requested_rate
             } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
                 ac3::resolve_sample_rate(requested_rate)
             } else if effective_audio_codec == RecordingAudioCodec::Pcm {
@@ -6299,7 +6302,8 @@ impl ContainerMediaSink {
                             }
                         }
                         RecordingAudioCodec::Flac => extra.channels.clamp(1, 8),
-                        RecordingAudioCodec::Pcm => extra.channels.clamp(1, usize::from(u16::MAX)),
+                        RecordingAudioCodec::Pcm => u16::try_from(extra.channels)
+                            .map_err(|_| "PCM track channel count exceeds the container field")? as usize,
                     }
                 };
                 let ex_rate = if options.container == RecordingContainer::WebM {
@@ -6308,6 +6312,8 @@ impl ContainerMediaSink {
                     } else {
                         48_000
                     }
+                } else if effective_audio_codec == RecordingAudioCodec::Pcm {
+                    extra.sample_rate
                 } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
                     ac3::resolve_sample_rate(extra.sample_rate)
                 } else if effective_audio_codec == RecordingAudioCodec::Pcm {
