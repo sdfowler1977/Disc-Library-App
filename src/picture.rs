@@ -464,15 +464,16 @@ fn refuse_key_destination(path: &Path) -> R<()> {
         )),
     }
 }
-/// Reserve host memory for chroma keying under `policy` before allocating.
-fn reserve_key_memory(
+/// Reserve host memory for a picture operation under `policy` before allocating.
+fn reserve_picture_memory(
+    operation: &str,
     policy: &crate::memory_budget::BudgetPolicy,
     bytes: u64,
     what: &str,
 ) -> R<crate::memory_budget::DispatchLease> {
     crate::memory_budget::reserve_dispatch(policy, bytes, None).map_err(|err| {
         format!(
-            "Chroma key {what} requires {bytes} bytes under the {} memory policy: {err}",
+            "{operation} {what} requires {bytes} bytes under the {} memory policy: {err}",
             policy.mode.label()
         )
     })
@@ -641,7 +642,7 @@ fn stream_ppm_to_ppm_key(
         let bytes = per_row_bytes
             .checked_mul(strip_rows as u64)
             .ok_or("Streaming strip size overflows")?;
-        match reserve_key_memory(policy, bytes, "streaming PPM strip buffers") {
+        match reserve_picture_memory("Chroma key", policy, bytes, "streaming PPM strip buffers") {
             Ok(lease) => break (strip_rows, lease),
             Err(err) => {
                 if strip_rows > 1 {
@@ -760,6 +761,7 @@ fn write_rgba_as_ppm_streaming(
 /// Stream a 16-bit RGBA sample buffer to a newly created P6 PPM file using one
 /// reserved row buffer.
 fn write_samples_as_ppm_streaming(
+    operation: &str,
     output: &Path,
     w: u32,
     h: u32,
@@ -769,11 +771,11 @@ fn write_samples_as_ppm_streaming(
     let width = w as usize;
     let height = h as usize;
     let row_bytes = width.checked_mul(3).ok_or("PPM row width overflows")?;
-    let _row_lease = reserve_key_memory(policy, row_bytes as u64, "PPM output row buffer")?;
+    let _row_lease = reserve_picture_memory(operation, policy, row_bytes as u64, "PPM output row buffer")?;
     let mut row_rgb = Vec::new();
     row_rgb
         .try_reserve_exact(row_bytes)
-        .map_err(|e| format!("Chroma key could not allocate PPM row buffer: {e}"))?;
+        .map_err(|e| format!("{operation} could not allocate PPM row buffer: {e}"))?;
     row_rgb.resize(row_bytes, 0);
 
     let file = fs::OpenOptions::new()
@@ -817,7 +819,7 @@ fn write_samples16_as_ppm_streaming(
     let width = w as usize;
     let height = h as usize;
     let row_bytes = width.checked_mul(6).ok_or("16-bit PPM row width overflows")?;
-    let _row_lease = reserve_key_memory(policy, row_bytes as u64, "16-bit PPM output row buffer")?;
+    let _row_lease = reserve_picture_memory("Halftone", policy, row_bytes as u64, "16-bit PPM output row buffer")?;
     let mut row_rgb = Vec::new();
     row_rgb
         .try_reserve_exact(row_bytes)
@@ -906,7 +908,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             )
             .map_err(|_| "Picture buffer byte count overflows")?;
             let _frame_lease =
-                reserve_key_memory(&policy, total_bytes, "decoded RGBA picture buffer")?;
+                reserve_picture_memory("Chroma key", &policy, total_bytes, "decoded RGBA picture buffer")?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_bytes)
                 .map_err(|e| format!("Chroma key could not allocate RGBA picture: {e}"))?;
@@ -954,7 +956,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
         // and decoded planes immediately, and key in place.
         let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
         let (w, h, mut samples, samples_lease) = {
-            let _file_lease = reserve_key_memory(&policy, file_len, "source picture file")?;
+            let _file_lease = reserve_picture_memory("Chroma key", &policy, file_len, "source picture file")?;
             let bytes = fs::read(source).map_err(|e| e.to_string())?;
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
@@ -974,7 +976,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             )
             .map_err(|_| "16-bit picture byte count overflows")?;
             let samples_lease =
-                reserve_key_memory(&policy, samples_bytes, "16-bit still picture buffer")?;
+                reserve_picture_memory("Chroma key", &policy, samples_bytes, "16-bit still picture buffer")?;
             let mut samples = Vec::new();
             samples
                 .try_reserve_exact(count)
@@ -1002,7 +1004,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 .checked_mul(4)
                 .ok_or("RGBA8 output byte count overflows")?;
             let _rgba_lease =
-                reserve_key_memory(&policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
+                reserve_picture_memory("Chroma key", &policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_bytes)
                 .map_err(|e| format!("Chroma key could not allocate RGBA8 buffer: {e}"))?;
@@ -1023,7 +1025,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
                 "key": report.to_json(),
             }));
         }
-        write_samples_as_ppm_streaming(output, w, h, &samples, &policy)?;
+        write_samples_as_ppm_streaming("Chroma key", output, w, h, &samples, &policy)?;
         drop(samples);
         drop(samples_lease);
         let mut result = ppm_result(output, w, h);
@@ -1062,7 +1064,7 @@ fn chroma_key_operation(source: &Path, output: &Path, x: &Value) -> R<Value> {
             .ok_or("Video RGBA clip size overflows")?,
     )
     .map_err(|_| "Video RGBA clip size overflows")?;
-    let _clip_lease = reserve_key_memory(&policy, clip_bytes, "decoded RGBA video clip")?;
+    let _clip_lease = reserve_picture_memory("Chroma key", &policy, clip_bytes, "decoded RGBA video clip")?;
 
     let mut key_report: Option<crate::chroma_key::KeyReport> = None;
     for rgba_frame in &mut rgba_clip.frames {
@@ -1231,7 +1233,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
             )
             .map_err(|_| "Picture buffer byte count overflows")?;
             let _frame_lease =
-                reserve_key_memory(&policy, total_bytes, "decoded RGBA picture buffer")?;
+                reserve_picture_memory("Halftone", &policy, total_bytes, "decoded RGBA picture buffer")?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_bytes)
                 .map_err(|e| format!("Halftone could not allocate RGBA picture: {e}"))?;
@@ -1284,7 +1286,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
         // the source bytes and the decoded planes as soon as they are read.
         let file_len = fs::metadata(source).map_err(|e| e.to_string())?.len();
         let (w, h, source_depth, has_alpha, primaries, transfer, mut samples, samples_lease) = {
-            let _file_lease = reserve_key_memory(&policy, file_len, "source picture file")?;
+            let _file_lease = reserve_picture_memory("Halftone", &policy, file_len, "source picture file")?;
             let bytes = fs::read(source).map_err(|e| e.to_string())?;
             let (frame, _) = crate::color_scopes::decode_still_picture(source, &bytes, true)?;
             drop(bytes);
@@ -1308,7 +1310,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
             )
             .map_err(|_| "16-bit picture byte count overflows")?;
             let samples_lease =
-                reserve_key_memory(&policy, samples_bytes, "16-bit still picture buffer")?;
+                reserve_picture_memory("Halftone", &policy, samples_bytes, "16-bit still picture buffer")?;
             let mut samples = Vec::new();
             samples
                 .try_reserve_exact(count)
@@ -1372,7 +1374,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
                 .checked_mul(4)
                 .ok_or("RGBA8 output byte count overflows")?;
             let _rgba_lease =
-                reserve_key_memory(&policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
+                reserve_picture_memory("Halftone", &policy, rgba_bytes as u64, "RGBA8 PNG conversion buffer")?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(rgba_bytes)
                 .map_err(|e| format!("Halftone could not allocate RGBA8 buffer: {e}"))?;
@@ -1397,7 +1399,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
         if source_depth > 8 {
             write_samples16_as_ppm_streaming(output, w, h, &samples, &policy)?;
         } else {
-            write_samples_as_ppm_streaming(output, w, h, &samples, &policy)?;
+            write_samples_as_ppm_streaming("Halftone", output, w, h, &samples, &policy)?;
         }
         drop(samples);
         drop(samples_lease);
@@ -1438,7 +1440,7 @@ fn halftone_print_operation(source: &Path, output: &Path, x: &Value) -> R<Value>
             .ok_or("Video RGBA clip size overflows")?,
     )
     .map_err(|_| "Video RGBA clip size overflows")?;
-    let _clip_lease = reserve_key_memory(&policy, clip_bytes, "decoded RGBA video clip")?;
+    let _clip_lease = reserve_picture_memory("Halftone", &policy, clip_bytes, "decoded RGBA video clip")?;
 
     let mut halftone_report: Option<crate::halftone_print::Report> = None;
     for (frame, rgba_frame) in rgba_clip.frames.iter_mut().enumerate() {

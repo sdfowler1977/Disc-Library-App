@@ -70,12 +70,13 @@ struct OperationPreviewBundle {
     split_ratio: f64,
     meta_line: String,
 }
-struct MenuFrame {
+struct MenuFrame<L = crate::color_scopes::BudgetLease> {
     width: usize,
     height: usize,
     rgba: Vec<u8>,
-    _preview_lease: Option<crate::color_scopes::BudgetLease>,
+    _preview_lease: Option<L>,
 }
+type HalftoneFrame = MenuFrame<crate::memory_budget::DispatchLease>;
 fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame, String> {
     let count = frame.width.checked_mul(frame.height).ok_or("Preview geometry overflow")?;
     let bytes = count.checked_mul(4).ok_or("Preview byte count overflow")?;
@@ -97,7 +98,7 @@ fn color_frame_for_canvas(frame: crate::color_scopes::Frame) -> Result<MenuFrame
 }
 fn halftone_frame_for_canvas(
     preview: crate::halftone_print::Preview,
-) -> Result<MenuFrame, String> {
+) -> Result<HalftoneFrame, String> {
     let count = preview
         .width
         .checked_mul(preview.height)
@@ -106,15 +107,14 @@ fn halftone_frame_for_canvas(
     if preview.rgba.len() != bytes {
         return Err("Preview plane geometry mismatch".into());
     }
-    let lease = crate::color_scopes::reserve_budget(bytes as u64)?;
     Ok(MenuFrame {
         width: preview.width,
         height: preview.height,
         rgba: preview.rgba,
-        _preview_lease: Some(lease),
+        _preview_lease: Some(preview._lease),
     })
 }
-fn draw_color_frame(c: &mut Canvas, frame: &MenuFrame, x: i32, y: i32, w: i32, h: i32) {
+fn draw_color_frame<L>(c: &mut Canvas, frame: &MenuFrame<L>, x: i32, y: i32, w: i32, h: i32) {
     if frame.width == 0 || frame.height == 0 || w <= 0 || h <= 0 { return; }
     let scale = (c.px(w) as f64 / frame.width as f64)
         .min(c.px(h) as f64 / frame.height as f64);
@@ -10729,9 +10729,9 @@ struct OperationPanel {
     color_preview_key: String,
     color_preview_pending: String,
     color_preview_error: String,
-    halftone_frame: Option<MenuFrame>,
+    halftone_frame: Option<HalftoneFrame>,
     halftone_view: bool,
-    halftone_preview_rx: Option<Receiver<Result<MenuFrame, String>>>,
+    halftone_preview_rx: Option<Receiver<Result<HalftoneFrame, String>>>,
     halftone_preview_key: String,
     halftone_preview_pending: String,
     halftone_preview_error: String,
@@ -29245,9 +29245,11 @@ mod operation_tests {
         let preview = crate::engine_cli::halftone_preview(&request).unwrap();
         let mut policy = crate::memory_budget::shared_system_policy();
         policy.ceiling = Ceiling::Bytes(4 * PIXELS);
+        assert_eq!(preview._lease.host_bytes(), 4 * PIXELS);
         let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
         let frame = halftone_frame_for_canvas(preview).unwrap();
         assert_eq!(frame.rgba.len() as u64, 4 * PIXELS);
+        assert_eq!(frame._preview_lease.as_ref().unwrap().host_bytes(), 4 * PIXELS);
         let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
         drop(frame);
         {
@@ -29265,6 +29267,8 @@ mod operation_tests {
             let err = err.unwrap();
             assert!(err.contains("preview") && err.contains("sample"), "{err}");
         }
+        let retry = crate::engine_cli::halftone_preview(&request).unwrap();
+        assert_eq!(retry.rgba.len() as u64, 4 * PIXELS);
     }
 
     #[test]
@@ -29303,7 +29307,11 @@ mod operation_tests {
             "op:field:angle_step",
             "op:field:dither_strength",
             "op:field:intensity",
+            "op:field:ink",
+            "op:field:paper",
             "op:field:black_generation",
+            "op:field:workers",
+            "op:field:bitrate_kbps",
             "op:choice:shape:circle",
             "op:choice:mode:cmyk",
             "op:choice:dither:ordered",

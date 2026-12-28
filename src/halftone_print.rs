@@ -11,6 +11,7 @@
 //! the share of the cell its inked area covers, so a flat tone comes back as
 //! the same share of ink.
 
+use crate::memory_budget::{reserve_dispatch, BudgetPolicy, DispatchLease};
 use serde_json::{json, Value};
 use std::time::Instant;
 
@@ -377,7 +378,6 @@ impl Settings {
         let base = self.angle + self.angle_step * frame as f64;
         match self.mode {
             ColorMode::Monochrome => vec![Ink {
-                name: "ink",
                 reflectance: [
                     f64::from(self.ink[0]) / 255.0,
                     f64::from(self.ink[1]) / 255.0,
@@ -387,22 +387,18 @@ impl Settings {
             }],
             ColorMode::Cmyk => vec![
                 Ink {
-                    name: "cyan",
                     reflectance: [0.0, 1.0, 1.0],
                     angle: base + SEPARATION_OFFSETS[1],
                 },
                 Ink {
-                    name: "magenta",
                     reflectance: [1.0, 0.0, 1.0],
                     angle: base + SEPARATION_OFFSETS[2],
                 },
                 Ink {
-                    name: "yellow",
                     reflectance: [1.0, 1.0, 0.0],
                     angle: base + SEPARATION_OFFSETS[0],
                 },
                 Ink {
-                    name: "black",
                     reflectance: [0.0, 0.0, 0.0],
                     angle: base + SEPARATION_OFFSETS[3],
                 },
@@ -413,8 +409,6 @@ impl Settings {
 
 /// One ink the screen lays down.
 struct Ink {
-    /// The name the report lists the ink under.
-    name: &'static str,
     /// The share of each channel the ink leaves on the paper.
     reflectance: [f64; 3],
     /// The angle the screen of this ink sits at.
@@ -615,6 +609,32 @@ pub fn validate_defaults(input: &Value) -> R<()> {
     settings.validate()
 }
 
+/// Keep the reservation alive until the backing allocation has been freed.
+struct ScreenBuffer<T> {
+    data: Vec<T>,
+    lease: DispatchLease,
+}
+
+impl<T> ScreenBuffer<T> {
+    fn allocate(count: usize, policy: &BudgetPolicy, purpose: &str) -> R<Self> {
+        let byte_count = |len: usize| {
+            len.checked_mul(std::mem::size_of::<T>())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .ok_or_else(|| format!("Halftone {purpose} byte count overflows"))
+        };
+        let bytes = byte_count(count)?;
+        let mut lease = reserve_dispatch(policy, bytes, None)
+            .map_err(|err| format!("Halftone {purpose} ({bytes} bytes): {err}"))?;
+        let mut data = Vec::new();
+        data.try_reserve_exact(count)
+            .map_err(|err| format!("Halftone could not allocate {purpose}: {err}"))?;
+        lease
+            .resize(policy, byte_count(data.capacity())?)
+            .map_err(|err| format!("Halftone {purpose}: {err}"))?;
+        Ok(Self { data, lease })
+    }
+}
+
 /// The picture a live preview carries, as eight bit red, green, blue and
 /// alpha bytes.
 pub struct Preview {
@@ -624,6 +644,8 @@ pub struct Preview {
     pub height: usize,
     /// The pixels of the picture, red, green, blue and alpha each.
     pub rgba: Vec<u8>,
+    /// Moves to the canvas along with the pixels.
+    pub(crate) _lease: DispatchLease,
 }
 
 /// Screen the first frame of a source and return the picture the screen
@@ -636,41 +658,44 @@ pub fn preview(request: &Value) -> R<Preview> {
         .map(str::trim)
         .filter(|text| !text.is_empty())
         .ok_or("The halftone preview needs a source picture")?;
+    let policy = crate::memory_budget::shared_system_policy();
     let decoded = crate::color_scopes::read_source(
         std::path::Path::new(source),
         crate::color_scopes::VideoSelection::Default,
         false,
     )?;
-    let frame = decoded.frame;
-    let count = frame
-        .width
-        .checked_mul(frame.height)
+    let (width, height) = (decoded.frame.width, decoded.frame.height);
+    let count = width
+        .checked_mul(height)
         .ok_or("Picture dimensions overflow")?;
-    let mut samples = Vec::with_capacity(count);
+    let rgba_bytes = count
+        .checked_mul(4)
+        .ok_or("Halftone preview byte count overflows")?;
+    let plane_bytes = crate::color_scopes::frame_resident_bytes(&decoded.frame);
+    let planes = reserve_dispatch(&policy, plane_bytes, None)
+        .map_err(|err| format!("Halftone preview source planes: {err}"))?;
+    let frame = decoded.frame;
+    let mut samples = ScreenBuffer::allocate(count, &policy, "preview samples")?;
     for index in 0..count {
-        samples.push(crate::video_filters::Sample16 {
+        samples.data.push(crate::video_filters::Sample16 {
             r: frame.red[index],
             g: frame.green[index],
             b: frame.blue[index],
             a: frame.alpha.as_ref().map_or(65535, |plane| plane[index]),
         });
     }
-    screen_samples(
-        &mut samples,
-        frame.width,
-        frame.height,
-        &settings,
-        0,
-        &crate::memory_budget::shared_system_policy(),
-    )?;
-    let mut rgba = Vec::with_capacity(count * 4);
-    for sample in &samples {
-        rgba.extend_from_slice(&sample.to_rgba8());
+    drop(frame);
+    drop(planes);
+    screen_samples(&mut samples.data, width, height, &settings, 0, &policy)?;
+    let mut rgba = ScreenBuffer::allocate(rgba_bytes, &policy, "preview RGBA")?;
+    for sample in &samples.data {
+        rgba.data.extend_from_slice(&sample.to_rgba8());
     }
     Ok(Preview {
-        width: frame.width,
-        height: frame.height,
-        rgba,
+        width,
+        height,
+        rgba: rgba.data,
+        _lease: rgba.lease,
     })
 }
 
@@ -703,69 +728,75 @@ fn tones(settings: &Settings, rgb: [f64; 3]) -> [f64; 4] {
 }
 
 /// The dither state one screen run carries.
-struct Dither {
-    /// The dithering the screen carries.
-    mode: DitherMode,
-    /// The share of the ordered threshold the screen lays over the tone.
-    strength: f64,
-    /// The width of the picture, in pixels.
-    width: usize,
-    /// The error the row below the one being read carries, per ink.
-    errors: Vec<Vec<f64>>,
-    /// The error the next pixel of the row being read carries, per ink.
-    carries: Vec<f64>,
-    /// The error the row being read carries, per ink.
-    row: Vec<Vec<f64>>,
+enum Dither {
+    None,
+    Ordered(f64),
+    Diffusion {
+        width: usize,
+        /// Current and next row errors for each column of each separation.
+        errors: ScreenBuffer<[f64; 2]>,
+        carries: [f64; 4],
+    },
 }
 
 impl Dither {
     /// The dither state of a screen over a picture of the given width.
-    fn new(mode: DitherMode, strength: f64, inks: usize, width: usize) -> Self {
-        Dither {
-            mode,
-            strength,
-            width,
-            errors: vec![vec![0.0; width]; inks],
-            carries: vec![0.0; inks],
-            row: vec![vec![0.0; width]; inks],
+    fn new(settings: &Settings, inks: usize, width: usize, policy: &BudgetPolicy) -> R<Self> {
+        match settings.dither {
+            DitherMode::None => Ok(Self::None),
+            DitherMode::Ordered => Ok(Self::Ordered(settings.dither_strength)),
+            DitherMode::ErrorDiffusion => {
+                let count = width
+                    .checked_mul(inks)
+                    .ok_or("Halftone diffusion width overflows")?;
+                let mut errors = ScreenBuffer::allocate(count, policy, "diffusion rows")?;
+                errors.data.resize(count, [0.0; 2]);
+                Ok(Self::Diffusion {
+                    width,
+                    errors,
+                    carries: [0.0; 4],
+                })
+            }
         }
     }
 
     /// Take the error the row below carries as the error this row carries.
     fn begin_row(&mut self) {
-        for index in 0..self.row.len() {
-            std::mem::swap(&mut self.row[index], &mut self.errors[index]);
-            self.errors[index].iter_mut().for_each(|value| *value = 0.0);
-            self.carries[index] = 0.0;
+        if let Self::Diffusion { errors, carries, .. } = self {
+            for pair in &mut errors.data {
+                *pair = [pair[1], 0.0];
+            }
+            carries.fill(0.0);
         }
     }
 
     /// The tone the screen reads at a pixel, with the dithering laid over it.
     fn value(&self, index: usize, x: usize, y: usize, tone: f64) -> f64 {
-        match self.mode {
-            DitherMode::None => tone,
-            DitherMode::Ordered => tone + self.strength * (bayer(x, y) - 0.5),
+        match self {
+            Self::None => tone,
+            Self::Ordered(strength) => tone + strength * (bayer(x, y) - 0.5),
             // The error the screen carries stays inside the share of a cell,
             // so a tone the screen cannot reach does not run away with it.
-            DitherMode::ErrorDiffusion => {
-                (tone + self.row[index][x] + self.carries[index]).clamp(0.0, 1.0)
+            Self::Diffusion { width, errors, carries } => {
+                (tone + errors.data[index * width + x][0] + carries[index]).clamp(0.0, 1.0)
             }
         }
     }
 
     /// The tone the screen missed at a pixel, spread over the pixels around.
     fn residual(&mut self, index: usize, x: usize, value: f64, coverage: f64) {
-        if self.mode != DitherMode::ErrorDiffusion {
+        let Self::Diffusion { width, errors, carries } = self else {
             return;
-        }
+        };
+        let column = index * *width + x;
         let residual = value - coverage;
-        self.carries[index] = residual * (7.0 / 16.0);
+        carries[index] = residual * (7.0 / 16.0);
         if x > 0 {
-            self.errors[index][x - 1] += residual * (3.0 / 16.0);
+            errors.data[column - 1][1] += residual * (3.0 / 16.0);
         }
-        self.errors[index][x] += residual * (5.0 / 16.0);
-        if x + 1 < self.width {
-            self.errors[index][x + 1] += residual * (1.0 / 16.0);
+        errors.data[column][1] += residual * (5.0 / 16.0);
+        if x + 1 < *width {
+            errors.data[column + 1][1] += residual * (1.0 / 16.0);
         }
     }
 }
@@ -785,22 +816,18 @@ fn compose(settings: &Settings, inks: &[Ink], coverages: &[f64; 4]) -> [f64; 3] 
 
 /// How many bands a picture of `height` rows is screened in.
 ///
-/// Zero lets the active resource policy choose; an explicit worker count is
-/// bounded by the active Standard/Performance policy and left uncapped in YOLO
-/// mode (up to the picture's row count, since a band holds at least one row).
+/// Zero selects the policy default. Each band needs at least one row.
 pub fn effective_workers(
     height: usize,
     requested: usize,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> usize {
-    let max_bands = height.max(1);
-    let cores = policy.runtime_limits().cpu_cores.max(1);
-    match crate::chroma_key::policy_worker_limit(policy) {
-        Some(limit) if requested == 0 => limit.min(cores).clamp(1, max_bands),
-        Some(limit) => requested.clamp(1, limit.min(max_bands)),
-        None if requested == 0 => cores.clamp(1, max_bands),
-        None => requested.clamp(1, max_bands),
-    }
+    let workers = if requested == 0 {
+        crate::memory_budget::auto_parallel_encodes(policy.mode, policy.runtime_limits().cpu_cores)
+    } else {
+        requested
+    };
+    workers.min(height.max(1))
 }
 
 /// Screen one band of a picture and report what the band measured.
@@ -810,11 +837,12 @@ fn screen_band<P: ScreenPlane>(
     inks: &[Ink],
     lattices: &[Lattice],
     report: &mut Report,
-) {
+    policy: &BudgetPolicy,
+) -> R<()> {
     let width = plane.width();
     let height = plane.height();
     let top = plane.row_offset();
-    let mut dither = Dither::new(settings.dither, settings.dither_strength, inks.len(), width);
+    let mut dither = Dither::new(settings, inks.len(), width, policy)?;
     for y in 0..height {
         let row = top + y;
         dither.begin_row();
@@ -847,6 +875,7 @@ fn screen_band<P: ScreenPlane>(
             }
         }
     }
+    Ok(())
 }
 
 /// Screen a picture in place and report what the screen measured.
@@ -856,7 +885,7 @@ fn screen_band<P: ScreenPlane>(
 ///
 /// One picture is read in one run here. A picture that can be split into
 /// bands is read band by band on several workers instead.
-pub fn screen<P: ScreenPlane>(plane: &mut P, settings: &Settings, frame: u64) -> Report {
+pub fn screen<P: ScreenPlane>(plane: &mut P, settings: &Settings, frame: u64) -> R<Report> {
     let started = Instant::now();
     let (inks, lattices) = screen_setup(settings, frame);
     let mut report = Report {
@@ -865,12 +894,13 @@ pub fn screen<P: ScreenPlane>(plane: &mut P, settings: &Settings, frame: u64) ->
     };
     if plane.width() == 0 || plane.height() == 0 {
         report.elapsed_ms = started.elapsed().as_millis();
-        return report;
+        return Ok(report);
     }
     report.workers = 1;
-    screen_band(plane, settings, &inks, &lattices, &mut report);
+    let policy = crate::memory_budget::shared_system_policy();
+    screen_band(plane, settings, &inks, &lattices, &mut report, &policy)?;
     report.elapsed_ms = started.elapsed().as_millis();
-    report
+    Ok(report)
 }
 
 /// The inks and the screens they are laid down through, for one frame.
@@ -905,6 +935,7 @@ fn screen_planes<P: ScreenPlane>(
     settings: &Settings,
     inks: &[Ink],
     lattices: &[Lattice],
+    policy: &BudgetPolicy,
 ) -> R<Report> {
     let expected_pixels: u64 = planes.iter().try_fold(0u64, |acc, plane| {
         let band_pixels = u64::try_from(
@@ -931,8 +962,8 @@ fn screen_planes<P: ScreenPlane>(
                     inks: inks.len(),
                     ..Report::default()
                 };
-                screen_band(&mut plane, settings, inks, lattices, &mut band_report);
-                band_report
+                screen_band(&mut plane, settings, inks, lattices, &mut band_report, policy)?;
+                Ok::<_, String>(band_report)
             }) {
                 Ok(handle) => {
                     spawned_workers += 1;
@@ -951,7 +982,10 @@ fn screen_planes<P: ScreenPlane>(
         }
         for (band_index, handle) in handles {
             match handle.join() {
-                Ok(band_report) => report.merge(&band_report),
+                Ok(Ok(band_report)) => report.merge(&band_report),
+                Ok(Err(err)) => {
+                    worker_error.get_or_insert(err);
+                }
                 Err(payload) => {
                     if worker_error.is_none() {
                         worker_error = Some(format!(
@@ -1084,7 +1118,7 @@ pub fn screen_bytes(
             height,
             top: 0,
         };
-        screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+        screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
     } else {
         let plan = band_plan(height, settings.workers, policy);
         if plan.len() == 1 {
@@ -1095,7 +1129,7 @@ pub fn screen_bytes(
                 height,
                 top: 0,
             };
-            screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+            screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
         } else {
             let row_stride = width * 4;
             let mut rest = rgba;
@@ -1112,7 +1146,7 @@ pub fn screen_bytes(
                 });
                 top += band_rows;
             }
-            let band_report = screen_planes(planes, settings, &inks, &lattices)?;
+            let band_report = screen_planes(planes, settings, &inks, &lattices, policy)?;
             report.merge(&band_report);
         }
     }
@@ -1204,7 +1238,7 @@ pub fn screen_samples(
             height,
             top: 0,
         };
-        screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+        screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
     } else {
         let plan = band_plan(height, settings.workers, policy);
         if plan.len() == 1 {
@@ -1215,7 +1249,7 @@ pub fn screen_samples(
                 height,
                 top: 0,
             };
-            screen_band(&mut plane, settings, &inks, &lattices, &mut report);
+            screen_band(&mut plane, settings, &inks, &lattices, &mut report, policy)?;
         } else {
             let mut rest = samples;
             let mut top = 0;
@@ -1231,7 +1265,7 @@ pub fn screen_samples(
                 });
                 top += band_rows;
             }
-            let band_report = screen_planes(planes, settings, &inks, &lattices)?;
+            let band_report = screen_planes(planes, settings, &inks, &lattices, policy)?;
             report.merge(&band_report);
         }
     }
@@ -1500,6 +1534,27 @@ mod tests {
     }
 
     #[test]
+    fn oversized_buffers_fail_locally_and_stateless_screens_need_no_rows() {
+        let active = policy();
+        let mut settings = Settings::default();
+        for mode in [DitherMode::None, DitherMode::Ordered] {
+            settings.dither = mode;
+            Dither::new(&settings, 4, usize::MAX, &active).unwrap();
+        }
+        settings.dither = DitherMode::ErrorDiffusion;
+        let err = Dither::new(&settings, 4, usize::MAX, &active).err().unwrap();
+        assert!(err.contains("diffusion") && err.contains("overflows"), "{err}");
+        let err = ScreenBuffer::<crate::video_filters::Sample16>::allocate(
+            usize::MAX,
+            &active,
+            "preview samples",
+        )
+        .err()
+        .unwrap();
+        assert!(err.contains("preview samples") && err.contains("overflows"), "{err}");
+    }
+
+    #[test]
     fn explicit_workers_override_automatic_policy_in_every_mode() {
         use crate::memory_budget::ResourceMode;
         let mut active = policy();
@@ -1652,7 +1707,7 @@ mod tests {
             },
         ];
 
-        let err = screen_planes(planes, &settings, &inks, &lattices)
+        let err = screen_planes(planes, &settings, &inks, &lattices, &policy())
             .expect_err("a panicked worker band must not return a partial report");
         assert!(
             err.contains("panicked") && err.contains("injected halftone band panic"),
