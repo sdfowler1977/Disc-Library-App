@@ -649,6 +649,7 @@ pub(super) fn scene_audio_inputs(scene: Option<&super::scene::Scene>) -> Vec<Str
                         | SourceKind::Sdi
                         | SourceKind::AudioOutput
                         | SourceKind::ApplicationAudio
+                        | SourceKind::WebPage
                 )
         })
         .filter(|layer| seen.insert(&layer.source.id))
@@ -5493,6 +5494,18 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     }
                 }
             }
+            SourceKind::WebPage => {
+                let registry = crate::engine_cli::runtime_settings().ok();
+                if let Ok(request) =
+                    crate::web_page::scene_source_request(&id, w, h, registry.as_ref())
+                {
+                    if let Ok(src) =
+                        super::sources::WebPageFrameSource::open(request, clock.clone())
+                    {
+                        session.registry_mut().register(&id, Box::new(src));
+                    }
+                }
+            }
             SourceKind::Image | SourceKind::ImageSlideshow => {
                 let _ = session.registry_mut().register_image(&id, &id);
             }
@@ -5764,6 +5777,18 @@ pub(crate) fn register_scene_sources(
                 cfg.apply_source_id(&id)?;
                 let tel = session.registry_mut().register_sdi(&id, &cfg)?;
                 session.track_sdi_telemetry(tel);
+            }
+            SourceKind::WebPage if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let request =
+                    crate::web_page::scene_source_request(&id, width, height, registry.as_ref())?;
+                session.registry_mut().register(
+                    &id,
+                    Box::new(super::sources::WebPageFrameSource::open(request, clock.clone())?),
+                );
             }
             SourceKind::AudioOutput | SourceKind::ApplicationAudio if is_active => {
                 if session.registry_mut().contains(&id) {

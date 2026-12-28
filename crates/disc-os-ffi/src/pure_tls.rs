@@ -2905,6 +2905,34 @@ impl PureTlsStream {
         Self::connect_cancellable(host, port, timeout, timeout, low_latency, &never)
     }
 
+    pub fn from_tcp(host: &str, socket: TcpStream) -> R<Self> {
+        let clean_host = host.trim().trim_start_matches('[').trim_end_matches(']');
+        let io_timeout = socket
+            .read_timeout()
+            .ok()
+            .flatten()
+            .unwrap_or(Duration::from_secs(30));
+        let _ = socket.set_read_timeout(Some(io_timeout.min(Duration::from_millis(100))));
+        let _ = socket.set_write_timeout(Some(io_timeout.min(Duration::from_millis(250))));
+        let deadline = Instant::now() + io_timeout;
+        let never = AtomicBool::new(false);
+        let mut stream = Self {
+            socket,
+            read_key: None,
+            write_key: None,
+            plain_buf: Vec::new(),
+            plain_pos: 0,
+            handshake_buf: Vec::new(),
+            eof: false,
+            closed: false,
+            is_tls13: false,
+        };
+        stream.handshake(clean_host, deadline, &never)?;
+        let _ = stream.socket.set_read_timeout(Some(io_timeout));
+        let _ = stream.socket.set_write_timeout(Some(io_timeout));
+        Ok(stream)
+    }
+
     pub fn connect_cancellable(
         host: &str,
         port: u16,
@@ -3772,7 +3800,15 @@ impl PureTlsStream {
         deadline: Instant,
         cancel: &AtomicBool,
     ) -> R<()> {
-        self.write_record(CONTENT_APPLICATION_DATA, buf, Some(deadline), Some(cancel))
+        let prev = self.socket.write_timeout().ok().flatten();
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50))
+            .max(Duration::from_millis(1));
+        let _ = self.socket.set_write_timeout(Some(slice));
+        let res = self.write_record(CONTENT_APPLICATION_DATA, buf, Some(deadline), Some(cancel));
+        let _ = self.socket.set_write_timeout(prev);
+        res
     }
 
     pub fn read_with_cancel(
@@ -3781,7 +3817,15 @@ impl PureTlsStream {
         deadline: Instant,
         cancel: &AtomicBool,
     ) -> R<usize> {
-        self.read_app_data(buf, Some(deadline), Some(cancel))
+        let prev = self.socket.read_timeout().ok().flatten();
+        let slice = deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50))
+            .max(Duration::from_millis(1));
+        let _ = self.socket.set_read_timeout(Some(slice));
+        let res = self.read_app_data(buf, Some(deadline), Some(cancel));
+        let _ = self.socket.set_read_timeout(prev);
+        res
     }
 
     pub fn shutdown(&mut self) {
