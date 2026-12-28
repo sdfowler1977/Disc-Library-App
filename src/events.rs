@@ -547,7 +547,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
-    if a.capture.is_some() {
+    if a.has_active_capture() {
         a.stop_real_capture();
     }
     a.tray_replay

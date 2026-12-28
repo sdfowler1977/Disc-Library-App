@@ -458,11 +458,25 @@ fn read_media_inner(
     path: &Path,
     reorder_english_first: bool,
 ) -> Result<(MediaProgram, Vec<bool>), String> {
+    use std::io::Read;
     refuse_parent_dir_segments(path, "source")?;
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() < 4 {
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut head = [0u8; 16];
+    let mut head_len = 0usize;
+    while head_len < head.len() {
+        let n = file
+            .read(&mut head[head_len..])
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        head_len += n;
+    }
+    drop(file);
+    if head_len < 4 {
         return Err(format!("{}: file is empty or truncated", path.display()));
     }
+    let prefix = &head[..head_len];
     let finish_audio = |mut audio: Vec<Soundtrack>| -> Result<(MediaProgram, Vec<bool>), String> {
         if reorder_english_first {
             validate_soundtracks(&mut audio)?;
@@ -473,29 +487,32 @@ fn read_media_inner(
         Ok((MediaProgram::audio_only(audio), defaults))
     };
 
-    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
-    if bytes.len() >= 12
-        && (&bytes[..4] == b"RIFF" || &bytes[..4] == b"RF64")
-        && &bytes[8..12] == b"WAVE"
+    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE) — stream directly without double-reading file bytes.
+    if prefix.len() >= 12
+        && (&prefix[..4] == b"RIFF" || &prefix[..4] == b"RF64")
+        && &prefix[8..12] == b"WAVE"
     {
         return finish_audio(vec![read_wave(path)?]);
     }
 
     // 2. AIFF / AIFF-C (FORM....AIFF / AIFC)
-    if bytes.len() >= 12
-        && &bytes[..4] == b"FORM"
-        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+    if prefix.len() >= 12
+        && &prefix[..4] == b"FORM"
+        && (&prefix[8..12] == b"AIFF" || &prefix[8..12] == b"AIFC")
     {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         return finish_audio(vec![pcm_to_soundtrack(aiff::decode_aiff(&bytes)?)]);
     }
 
     // 3. FLAC (fLaC)
-    if &bytes[..4] == b"fLaC" {
+    if &prefix[..4] == b"fLaC" {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         return finish_audio(vec![pcm_to_soundtrack(flac::decode_flac(&bytes)?)]);
     }
 
     // 4. Ogg (Vorbis, Opus, Ogg FLAC — multi-track supported)
-    if &bytes[..4] == b"OggS" {
+    if &prefix[..4] == b"OggS" {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let audio: Vec<Soundtrack> = ogg::decode_ogg(&bytes)?
             .into_iter()
             .map(pcm_to_soundtrack)
@@ -504,10 +521,10 @@ fn read_media_inner(
     }
 
     // 5. ISO Base Media / QuickTime (MP4, M4A, M4B, M4V, ALAC, MOV — with or without leading ftyp)
-    if bytes.len() >= 12
-        && (&bytes[4..8] == b"ftyp"
+    if prefix.len() >= 12
+        && (&prefix[4..8] == b"ftyp"
             || (matches!(
-                &bytes[4..8],
+                &prefix[4..8],
                 b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
             ) && mp4::read_tracks(path).is_ok()))
     {
@@ -515,17 +532,19 @@ fn read_media_inner(
     }
 
     // 6. Matroska (MKV / MKA)
-    if bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+    if prefix[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return read_mkv_inner(path, reorder_english_first);
     }
 
     // 7. AC-3 elementary stream (0x0B77)
-    if bytes.len() >= 7 && bytes[0] == 0x0B && bytes[1] == 0x77 {
+    if prefix.len() >= 7 && prefix[0] == 0x0B && prefix[1] == 0x77 {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         return finish_audio(vec![crate::footage::pcm_from_ac3(&bytes)?]);
     }
 
     // 8. ID3v2-prefixed ADTS AAC or MPEG Audio Layer I / II / III
-    if bytes.starts_with(b"ID3") {
+    if prefix.starts_with(b"ID3") {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let off = crate::footage::skip_id3v2_prefix(&bytes);
         if bytes.len() >= off + 7
             && bytes[off] == 0xFF
@@ -538,16 +557,18 @@ fn read_media_inner(
     }
 
     // 9. Raw ADTS AAC (0xFFFx with layer bits == 0)
-    if bytes.len() >= 7
-        && bytes[0] == 0xFF
-        && (bytes[1] & 0xF0) == 0xF0
-        && (bytes[1] & 0x06) == 0
+    if prefix.len() >= 7
+        && prefix[0] == 0xFF
+        && (prefix[1] & 0xF0) == 0xF0
+        && (prefix[1] & 0x06) == 0
     {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         return finish_audio(vec![crate::footage::decode_adts(&bytes)?]);
     }
 
     // 10. Raw MPEG Audio Layer I / II / III (MPEG sync with layer != 0)
-    if bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 && (bytes[1] & 0x06) != 0 {
+    if prefix[0] == 0xFF && (prefix[1] & 0xE0) == 0xE0 && (prefix[1] & 0x06) != 0 {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         return finish_audio(vec![crate::footage::pcm_from_mp2(&bytes)?]);
     }
 
