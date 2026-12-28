@@ -8415,6 +8415,65 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "motion_tracking_masks" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": ["status", "track", "save_masks", "load_masks", "apply"]}),
+                );
+                for path_key in [
+                    "source",
+                    "source_path",
+                    "output",
+                    "report",
+                    "path",
+                    "masks_file",
+                    "track_file",
+                ] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                for list_key in ["points", "regions", "masks"] {
+                    props.insert(list_key.into(), json!({"type": ["array", "object"]}));
+                }
+                props.insert("track".into(), json!({"type": "object"}));
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("step".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert(
+                    "direction".into(),
+                    json!({"type": "string", "enum": ["forward", "backward", "both"]}),
+                );
+                props.insert("pyramid_levels".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("window".into(), json!({"type": "integer", "minimum": 3}));
+                props.insert("search_radius".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("max_iterations".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert(
+                    "confidence_floor".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert("feather".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("expansion".into(), json!({"type": "number"}));
+                props.insert(
+                    "opacity".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert("blur_radius".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("sharpen_amount".into(), json!({"type": "number", "minimum": 0}));
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert(
+                    "output_depth".into(),
+                    json!({"oneOf": [
+                        {"type": "string", "enum": ["source", "8", "10", "12", "16"]},
+                        {"type": "integer", "enum": [8, 10, 12, 16]}
+                    ]}),
+                );
+                props.insert(
+                    "alpha".into(),
+                    json!({"type": "string", "enum": ["preserve", "discard", "black"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "loudness_normalizer" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -8793,6 +8852,52 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
             } else if name == "premiere_ingest" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::premiere_ingest::IngestRequest::properties();
+            } else if name == "audials_autotag" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": crate::audials_autotag::ACTIONS
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "metadata": {"type": "string", "minLength": 1},
+                    "cover": {"type": "string", "minLength": 1},
+                    "output_format": {
+                        "type": "string",
+                        "enum": crate::audio_track_splitter::OUTPUT_FORMAT_CHOICES
+                    },
+                    "silence_threshold_db": {
+                        "type": "number",
+                        "minimum": -120.0,
+                        "maximum": 0.0
+                    },
+                    "min_silence_seconds": {
+                        "type": "number",
+                        "exclusiveMinimum": 0.0,
+                        "maximum": 30.0
+                    },
+                    "detect_fades": {"type": "boolean"},
+                    "padding_ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 20000
+                    },
+                    "min_track_seconds": {
+                        "type": "number",
+                        "minimum": 0.0,
+                        "maximum": 600.0
+                    },
+                    "write_tags": {"type": "boolean"},
+                    "embed_cover": {"type": "boolean"},
+                    "name_template": {"type": "string", "minLength": 1},
+                    "album": {"type": "string", "minLength": 0},
+                    "artist": {"type": "string", "minLength": 0},
+                    "genre": {"type": "string", "minLength": 0},
+                    "match_genre": {"type": "boolean"},
+                    "wishlist_dir": {"type": "string", "minLength": 1}
+                });
             } else if name == "captions" {
                 // The captions tool is strict on the wire: the shipped DZV3
                 // widget injects its typed field properties into this schema

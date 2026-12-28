@@ -1900,6 +1900,8 @@ impl App {
                     };
                     if setting_key == "audio_track_splitter.padding_ms" {
                         next = next.clamp(0, 10_000);
+                    } else if setting_key == "audials_autotag.padding_ms" {
+                        next = next.clamp(0, 20_000);
                     }
                     next.to_string()
                 }
@@ -1908,7 +1910,11 @@ impl App {
                     rule,
                     crate::settings_registry::SettingValue::Float(f),
                 ) => {
-                    let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
+                    let step = if matches!(
+                        setting_key,
+                        "audio_track_splitter.min_silence_seconds"
+                            | "audials_autotag.min_silence_seconds"
+                    ) {
                         if f < 2.0 { 0.1 } else { 0.5 }
                     } else if setting_key == "watch_folder_auto_convert.backoff_growth" {
                         0.25
@@ -1941,10 +1947,20 @@ impl App {
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }
-                    if setting_key == "audio_track_splitter.silence_threshold_db" {
+                    if matches!(
+                        setting_key,
+                        "audio_track_splitter.silence_threshold_db"
+                            | "audials_autotag.silence_threshold_db"
+                    ) {
                         next = next.clamp(-120.0, 0.0);
-                    } else if setting_key == "audio_track_splitter.min_silence_seconds" {
+                    } else if matches!(
+                        setting_key,
+                        "audio_track_splitter.min_silence_seconds"
+                            | "audials_autotag.min_silence_seconds"
+                    ) {
                         next = next.clamp(0.1, 30.0);
+                    } else if setting_key == "audials_autotag.min_track_seconds" {
+                        next = next.clamp(0.0, 600.0);
                     }
                     format!("{next:.2}")
                 }
