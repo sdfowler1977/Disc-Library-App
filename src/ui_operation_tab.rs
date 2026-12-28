@@ -9893,7 +9893,11 @@ impl App {
             .map(|(index, device)| {
                 let name = device["name"].as_str().unwrap_or_default();
                 let kind = if let Some(pid) = device["process_id"].as_str() {
-                    format!("Application {pid}")
+                    if name.contains(&format!("PID {pid}")) {
+                        "Application".to_owned()
+                    } else {
+                        format!("Application {pid}")
+                    }
                 } else if device["is_default"] == true {
                     "Default output".to_owned()
                 } else {
@@ -10649,6 +10653,10 @@ impl App {
                 ("preview_viewport", "compare") => "Compare",
                 ("preview_viewport", "guides") => "Guides",
                 ("preview_viewport", "scopes") => "Scopes",
+                ("desktop_audio_loopback", "list") => "Sources",
+                ("desktop_audio_loopback", "select") => "Select",
+                ("desktop_audio_loopback", "start") => "Start",
+                ("desktop_audio_loopback", "stop") => "Stop",
                 ("per_app_audio", "list_sessions") => "Sessions",
                 ("per_app_audio", "start") => "Start",
                 ("per_app_audio", "stop") => "Stop",
@@ -10945,8 +10953,14 @@ impl App {
                     &format!("op:toggle:{key}"),
                     &format!(
                         "{}: {}{}",
-                        key.replace('_', " "),
-                        self.operation.effective_bool(key),
+                        match (self.operation.kind, key) {
+                            ("desktop_audio_loopback", "enabled") => "Studio audio".to_owned(),
+                            ("desktop_audio_loopback", "native_format") => "Use source format".to_owned(),
+                            _ => key.replace('_', " "),
+                        },
+                        if self.operation.kind == "desktop_audio_loopback" {
+                            if self.operation.effective_bool(key) { "On" } else { "Off" }
+                        } else if self.operation.effective_bool(key) { "true" } else { "false" },
                         if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
                     ),
                     if self.operation.effective_bool(key) {
@@ -10984,6 +10998,9 @@ impl App {
                         ("preview_viewport", "output_bit_depth") => "Output depth".to_owned(),
                         ("preview_viewport", "accelerator") => "Accelerator".to_owned(),
                         ("per_app_audio", "match_priority") => "Window match priority".to_owned(),
+                        ("desktop_audio_loopback", "kind") => "Source type".into(),
+                        ("desktop_audio_loopback", "resource_mode") => "Resource mode".into(),
+                        ("desktop_audio_loopback", "wav_format") => "Wave format".into(),
                         ("per_app_audio", "mode") => "Audio to record".to_owned(),
                         ("photo_slideshow", "fit") => "Framing".into(),
                         ("photo_slideshow", "controls") => "Controls".into(),
@@ -11243,6 +11260,23 @@ impl App {
                     && key == "mkv_metadata_limit_bytes"
                 {
                     "MKV metadata limit (bytes, 0=uncapped)".to_owned()
+                } else if self.operation.kind == "desktop_audio_loopback" {
+                    match key {
+                        "device" => "Device ID or process ID",
+                        "device_name" => "Device or application name",
+                        "output" => "Output file",
+                        "sample_rate" => "Sample rate (Hz)",
+                        "channels" => "Channels",
+                        "bit_depth" => "Bit depth (16, 24 or 32 float)",
+                        "sync_offset_ms" => "Sync offset (ms)",
+                        "duration_ms" => "Duration (ms)",
+                        "queue_limit_ms" => "Queue (ms, 0 for unlimited)",
+                        "chunk_frames" => "Frames per chunk",
+                        "write_buffer_bytes" => "Write buffer (bytes)",
+                        "poll_interval_ms" => "Poll interval (ms)",
+                        "label" => "Session label",
+                        _ => key,
+                    }.to_owned()
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -11314,6 +11348,14 @@ impl App {
                 && self.operation.field("label").is_empty()
             {
                 "Stop all recordings"
+            } else if self.operation.kind == "desktop_audio_loopback" {
+                match self.operation.action {
+                    "list" => "Refresh sources",
+                    "select" => "Apply to Studio",
+                    "start" => "Start recording",
+                    "stop" => "Stop recording",
+                    _ => "Refresh status",
+                }
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
             } else {
