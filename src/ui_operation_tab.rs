@@ -28546,6 +28546,22 @@ mod operation_tests {
             frame_rgba.chunks_exact(4).any(|pixel| pixel[0] > 40),
             "the preview carries no paper"
         );
+        let dark_sum: u32 = frame_rgba
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 0)
+            .map(|(_, px)| u32::from(px[0]))
+            .sum();
+        let light_sum: u32 = frame_rgba
+            .chunks_exact(4)
+            .enumerate()
+            .filter(|(i, _)| i % 2 == 1)
+            .map(|(_, px)| u32::from(px[0]))
+            .sum();
+        assert!(
+            dark_sum < light_sum,
+            "the halftone preview inverted dark and light tones ({dark_sum} >= {light_sum})"
+        );
 
         // The screen view opens over the panel and closes again.
         app.action("op:halftone-view").unwrap();

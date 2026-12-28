@@ -679,17 +679,25 @@ fn tones(settings: &Settings, rgb: [f64; 3]) -> [f64; 4] {
     match settings.mode {
         ColorMode::Monochrome => {
             let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-            [luma, 0.0, 0.0, 0.0]
+            [(1.0 - luma).clamp(0.0, 1.0), 0.0, 0.0, 0.0]
         }
         ColorMode::Cmyk => {
-            let mut cyan = 1.0 - rgb[0];
-            let mut magenta = 1.0 - rgb[1];
-            let mut yellow = 1.0 - rgb[2];
-            let black = cyan.min(magenta).min(yellow) * settings.black_generation;
-            cyan -= black;
-            magenta -= black;
-            yellow -= black;
-            [cyan, magenta, yellow, black]
+            let cyan = 1.0 - rgb[0];
+            let magenta = 1.0 - rgb[1];
+            let yellow = 1.0 - rgb[2];
+            let black =
+                (cyan.min(magenta).min(yellow) * settings.black_generation).clamp(0.0, 1.0);
+            let denom = 1.0 - black;
+            if denom <= 0.0 {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                [
+                    ((cyan - black) / denom).clamp(0.0, 1.0),
+                    ((magenta - black) / denom).clamp(0.0, 1.0),
+                    ((yellow - black) / denom).clamp(0.0, 1.0),
+                    black,
+                ]
+            }
         }
     }
 }
@@ -825,9 +833,9 @@ fn screen_band<P: ScreenPlane>(
                 // the picture it read.
                 let inked = value > 0.0 && area <= value;
                 if inked {
-                    coverages[ink] = alpha;
+                    coverages[ink] = 1.0;
                 }
-                dither.residual(ink, x, value, if inked { 1.0 } else { 0.0 });
+                dither.residual(ink, x, value, coverages[ink]);
             }
             plane.write(index, compose(settings, inks, &coverages), alpha);
             report.pixels += 1;
@@ -969,21 +977,22 @@ fn screen_planes<P: ScreenPlane>(
     Ok(report)
 }
 
-/// The rows of every band a picture is read in.
+/// The rows of every band a picture is read in, distributed evenly across
+/// every effective worker so the requested worker count is honoured.
 fn band_plan(
     height: usize,
     workers: usize,
     policy: &crate::memory_budget::BudgetPolicy,
 ) -> Vec<usize> {
-    let rows = height.div_ceil(effective_workers(height, workers, policy));
-    let mut out = Vec::new();
-    let mut left = height;
-    while left > 0 {
-        let take = rows.min(left);
-        out.push(take);
-        left -= take;
+    if height == 0 {
+        return Vec::new();
     }
-    out
+    let bands = effective_workers(height, workers, policy);
+    let base = height / bands;
+    let extra = height % bands;
+    (0..bands)
+        .map(|index| base + usize::from(index < extra))
+        .collect()
 }
 
 /// A picture of eight bit pixels, held as red, green, blue and alpha bytes.
@@ -1088,21 +1097,21 @@ pub fn screen_bytes(
             };
             screen_band(&mut plane, settings, &inks, &lattices, &mut report);
         } else {
-            let chunk = plan[0] * width * 4;
+            let row_stride = width * 4;
+            let mut rest = rgba;
             let mut top = 0;
-            let planes: Vec<Bytes<'_>> = rgba
-                .chunks_mut(chunk)
-                .map(|data| {
-                    let band = Bytes {
-                        width,
-                        height: data.len() / (width * 4),
-                        top,
-                        data,
-                    };
-                    top += band.height;
-                    band
-                })
-                .collect();
+            let mut planes = Vec::with_capacity(plan.len());
+            for band_rows in plan {
+                let (data, tail) = rest.split_at_mut(band_rows * row_stride);
+                rest = tail;
+                planes.push(Bytes {
+                    width,
+                    height: band_rows,
+                    top,
+                    data,
+                });
+                top += band_rows;
+            }
             let band_report = screen_planes(planes, settings, &inks, &lattices)?;
             report.merge(&band_report);
         }
@@ -1208,21 +1217,20 @@ pub fn screen_samples(
             };
             screen_band(&mut plane, settings, &inks, &lattices, &mut report);
         } else {
-            let chunk = plan[0] * width;
+            let mut rest = samples;
             let mut top = 0;
-            let planes: Vec<Samples<'_>> = samples
-                .chunks_mut(chunk)
-                .map(|data| {
-                    let band = Samples {
-                        width,
-                        height: data.len() / width,
-                        top,
-                        data,
-                    };
-                    top += band.height;
-                    band
-                })
-                .collect();
+            let mut planes = Vec::with_capacity(plan.len());
+            for band_rows in plan {
+                let (data, tail) = rest.split_at_mut(band_rows * width);
+                rest = tail;
+                planes.push(Samples {
+                    width,
+                    height: band_rows,
+                    top,
+                    data,
+                });
+                top += band_rows;
+            }
             let band_report = screen_planes(planes, settings, &inks, &lattices)?;
             report.merge(&band_report);
         }
@@ -1258,14 +1266,14 @@ mod tests {
     #[test]
     fn the_ink_share_follows_the_tone() {
         for level in [0u8, 64, 128, 191, 255] {
-            let tone = f64::from(level) / 255.0;
+            let expected_ink = 1.0 - f64::from(level) / 255.0;
             let settings = Settings::from_json(&json!({"cell_size": 4})).expect("settings");
             let mut picture = flat_picture(32, 32, level);
             let report = screen_bytes(&mut picture, 32, 32, &settings, 0, &policy()).expect("screen");
             let share = coverage(&report, 0);
             assert!(
-                (share - tone).abs() < 0.06,
-                "level {level} laid down {share} of ink for a tone of {tone}"
+                (share - expected_ink).abs() < 0.06,
+                "level {level} laid down {share} of ink for an expected ink share of {expected_ink}"
             );
         }
     }
@@ -1290,13 +1298,172 @@ mod tests {
         for shape in DOT_SHAPES {
             let settings =
                 Settings::from_json(&json!({"cell_size": 6, "shape": shape})).expect("settings");
-            let mut full = flat_picture(24, 24, 255);
-            let report = screen_bytes(&mut full, 24, 24, &settings, 0, &policy()).expect("screen");
-            assert_eq!(report.ink_pixels, report.pixels, "the {shape} screen left paper");
-            let mut empty = flat_picture(24, 24, 0);
-            let report = screen_bytes(&mut empty, 24, 24, &settings, 0, &policy()).expect("screen");
-            assert_eq!(report.ink_pixels, 0, "the {shape} screen laid ink on black");
+            let mut black = flat_picture(24, 24, 0);
+            let report = screen_bytes(&mut black, 24, 24, &settings, 0, &policy()).expect("screen");
+            assert_eq!(report.ink_pixels, report.pixels, "the {shape} screen left paper on black");
+            assert!(
+                black.chunks_exact(4).all(|px| px == [0, 0, 0, 255]),
+                "the {shape} screen did not render black as solid black ink"
+            );
+            let mut white = flat_picture(24, 24, 255);
+            let report = screen_bytes(&mut white, 24, 24, &settings, 0, &policy()).expect("screen");
+            assert_eq!(report.ink_pixels, 0, "the {shape} screen laid ink on white");
+            assert!(
+                white.chunks_exact(4).all(|px| px == [255, 255, 255, 255]),
+                "the {shape} screen did not render white as clean paper"
+            );
         }
+    }
+
+    #[test]
+    fn monochrome_preserves_black_and_white_without_inversion() {
+        let settings = Settings::from_json(&json!({"cell_size": 4})).expect("settings");
+        let mut dark = flat_picture(32, 32, 64);
+        let mut light = flat_picture(32, 32, 191);
+        let dark_report = screen_bytes(&mut dark, 32, 32, &settings, 0, &policy()).expect("dark");
+        let light_report = screen_bytes(&mut light, 32, 32, &settings, 0, &policy()).expect("light");
+        assert!(
+            dark_report.ink_pixels > light_report.ink_pixels,
+            "dark grey must receive more black ink than light grey ({} vs {})",
+            dark_report.ink_pixels,
+            light_report.ink_pixels
+        );
+        let mean_luma = |rgba: &[u8]| -> f64 {
+            let sum: f64 = rgba
+                .chunks_exact(4)
+                .map(|px| f64::from(px[0]) / 255.0)
+                .sum();
+            sum / (rgba.len() / 4) as f64
+        };
+        assert!(
+            mean_luma(&dark) < mean_luma(&light),
+            "dark grey output must remain darker than light grey output"
+        );
+    }
+
+    #[test]
+    fn cmyk_black_generation_reproduces_mixed_colors_accurately() {
+        let cases = [
+            [0.2, 0.4, 0.6],
+            [0.15, 0.55, 0.35],
+            [0.8, 0.3, 0.2],
+            [0.5, 0.5, 0.5],
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+        ];
+        for bg in [0.0, 0.5, 1.0] {
+            let settings = Settings::from_json(&json!({
+                "mode": "cmyk",
+                "black_generation": bg,
+                "cell_size": 8,
+                "angle": 10.0,
+            }))
+            .expect("settings");
+            let inks = settings.inks(0);
+            for rgb in cases {
+                let separated = tones(&settings, rgb);
+                let reproduced = compose(&settings, &inks, &separated);
+                for ch in 0..3 {
+                    assert!(
+                        (reproduced[ch] - rgb[ch]).abs() < 1e-9,
+                        "CMYK continuous model mismatch for rgb={rgb:?} bg={bg} ch={ch}: got {} expected {}",
+                        reproduced[ch],
+                        rgb[ch]
+                    );
+                }
+            }
+
+            // Spatial average of a real screened picture of RGB (0.2, 0.4, 0.6)
+            // must reproduce (0.2, 0.4, 0.6) rather than shifting toward (0.36, 0.48, 0.6).
+            let width = 96usize;
+            let height = 96usize;
+            let mut picture = Vec::with_capacity(width * height * 4);
+            for _ in 0..width * height {
+                picture.extend_from_slice(&[51, 102, 153, 255]);
+            }
+            screen_bytes(&mut picture, width, height, &settings, 0, &policy()).expect("cmyk screen");
+            let count = (width * height) as f64;
+            let mut mean = [0.0f64; 3];
+            for px in picture.chunks_exact(4) {
+                mean[0] += f64::from(px[0]) / 255.0;
+                mean[1] += f64::from(px[1]) / 255.0;
+                mean[2] += f64::from(px[2]) / 255.0;
+            }
+            for ch in 0..3 {
+                mean[ch] /= count;
+            }
+            let target = [0.2, 0.4, 0.6];
+            for ch in 0..3 {
+                assert!(
+                    (mean[ch] - target[ch]).abs() < 0.04,
+                    "CMYK screened average shifted for bg={bg} ch={ch}: got {:.4} expected {:.4}",
+                    mean[ch],
+                    target[ch]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn straight_alpha_applies_partial_alpha_once() {
+        let settings = Settings::from_json(&json!({
+            "cell_size": 4,
+            "angle": 0.0,
+            "shape": "circle",
+            "mode": "monochrome",
+            "dither": "none",
+            "ink": "#000000",
+            "paper": "#ffffff",
+        }))
+        .expect("settings");
+
+        // 8-bit straight-alpha black pixel with alpha=128 stays solid black ink
+        // [0, 0, 0] with alpha=128 preserved verbatim, so compositing over white
+        // applies alpha once (127) rather than twice (191).
+        let mut rgba = vec![
+            0, 0, 0, 128,
+            255, 255, 255, 128,
+        ];
+        screen_bytes(&mut rgba, 2, 1, &settings, 0, &policy()).expect("screen 8-bit alpha");
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 128]);
+        assert_eq!(&rgba[4..8], &[255, 255, 255, 128]);
+        let a8 = f64::from(rgba[3]) / 255.0;
+        let composited_over_white = (a8 * f64::from(rgba[0]) + (1.0 - a8) * 255.0).round() as u8;
+        assert_eq!(composited_over_white, 127);
+
+        // 16-bit straight-alpha preserves verbatim alpha=40123 and writes unblended
+        // straight-alpha RGB so compositing over white applies alpha once (25412).
+        let alpha16 = 40123u16;
+        let mut samples = vec![
+            crate::video_filters::Sample16 { r: 0, g: 0, b: 0, a: alpha16 },
+            crate::video_filters::Sample16 { r: 65535, g: 65535, b: 65535, a: alpha16 },
+        ];
+        screen_samples(&mut samples, 2, 1, &settings, 0, &policy()).expect("screen 16-bit alpha");
+        assert_eq!([samples[0].r, samples[0].g, samples[0].b, samples[0].a], [0, 0, 0, alpha16]);
+        assert_eq!(
+            [samples[1].r, samples[1].g, samples[1].b, samples[1].a],
+            [65535, 65535, 65535, alpha16]
+        );
+        let a16 = f64::from(samples[0].a) / 65535.0;
+        let comp16 = (a16 * f64::from(samples[0].r) + (1.0 - a16) * 65535.0).round() as u16;
+        assert_eq!(comp16, 65535 - alpha16);
+    }
+
+    #[test]
+    fn band_plan_distributes_rows_evenly_across_requested_workers() {
+        let yolo = crate::memory_budget::BudgetPolicy::new(
+            crate::memory_budget::ResourceMode::Yolo,
+            crate::memory_budget::measure_cached(),
+        );
+        let plan = band_plan(128, 96, &yolo);
+        assert_eq!(plan.len(), 96);
+        assert_eq!(plan.iter().sum::<usize>(), 128);
+        assert_eq!(plan.iter().filter(|&&rows| rows == 2).count(), 32);
+        assert_eq!(plan.iter().filter(|&&rows| rows == 1).count(), 64);
+
+        assert_eq!(band_plan(29, 4, &yolo), vec![8, 7, 7, 7]);
+        assert_eq!(band_plan(4, 96, &yolo), vec![1, 1, 1, 1]);
+        assert!(band_plan(0, 96, &yolo).is_empty());
     }
 
     #[test]
@@ -1466,6 +1633,9 @@ mod tests {
             crate::memory_budget::measure_cached(),
         );
         assert_eq!(effective_workers(128, 96, &yolo), 96);
+        let plan = band_plan(128, 96, &yolo);
+        assert_eq!(plan.len(), 96);
+        assert_eq!(plan.iter().sum::<usize>(), 128);
 
         let one = Settings::from_json(&json!({"cell_size": 96, "workers": 1})).expect("settings");
         let many = Settings::from_json(&json!({"cell_size": 96, "workers": 96})).expect("settings");
@@ -1477,6 +1647,25 @@ mod tests {
         assert_eq!(one_report.pixels, 16 * 128);
         assert_eq!(many_report.pixels, 16 * 128);
         assert_eq!(one_report.ink_pixels, many_report.ink_pixels);
+        assert_eq!(many_report.workers, 96);
+
+        let mut single_s16 = vec![
+            crate::video_filters::Sample16 {
+                r: 32768,
+                g: 32768,
+                b: 32768,
+                a: 65535,
+            };
+            16 * 128
+        ];
+        let mut parallel_s16 = single_s16.clone();
+        let s16_one =
+            screen_samples(&mut single_s16, 16, 128, &one, 0, &yolo).expect("single s16");
+        let s16_many =
+            screen_samples(&mut parallel_s16, 16, 128, &many, 0, &yolo).expect("parallel s16");
+        assert_eq!(single_s16, parallel_s16);
+        assert_eq!(s16_one.ink_pixels, s16_many.ink_pixels);
+        assert_eq!(s16_many.workers, 96);
     }
 
     #[test]

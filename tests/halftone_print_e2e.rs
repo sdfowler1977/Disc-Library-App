@@ -245,13 +245,14 @@ fn cell_local(x: usize, y: usize, angle: f64, cell: f64) -> (f64, f64) {
     (cu - cu.floor() - 0.5, cv - cv.floor() - 0.5)
 }
 
-/// The one ink a monochrome screen lays down over a pixel: the tone of the
-/// pixel against the shape of the screen. The ink lands once the tone reaches
-/// the share of the cell the shape covers, and then it covers the pixel whole.
+/// The one ink a monochrome screen lays down over a pixel: darker luminance
+/// carries heavier ink coverage (`1 - luma`), so black pixels receive full
+/// ink and white pixels remain clean paper.
 fn monochrome_ink(pixel: [u8; 3], x: usize, y: usize, shape: &str, angle: f64, cell: f64) -> f64 {
-    let tone = 0.2126 * f64::from(pixel[0]) / 255.0
+    let luma = 0.2126 * f64::from(pixel[0]) / 255.0
         + 0.7152 * f64::from(pixel[1]) / 255.0
         + 0.0722 * f64::from(pixel[2]) / 255.0;
+    let tone = (1.0 - luma).clamp(0.0, 1.0);
     let (du, dv) = cell_local(x, y, angle, cell);
     let area = shape_area(shape, du, dv);
     if tone > 0.0 && area <= tone {
@@ -687,6 +688,14 @@ fn a_real_still_is_screened_and_the_bytes_match_the_published_geometry() {
 
     let (out_width, out_height, written) = read_ppm(&output);
     assert_eq!((out_width, out_height), (width, height));
+    assert!(
+        written[0..12].iter().all(|px| *px == [0, 0, 0]),
+        "black input row must screen to solid black ink"
+    );
+    assert!(
+        written[48..60].iter().all(|px| *px == [255, 255, 255]),
+        "white input row must screen to clean white paper"
+    );
 
     let mut expected = Vec::new();
     for (y, row) in rows.iter().enumerate() {
@@ -792,6 +801,40 @@ fn the_process_inks_lay_four_screens_down() {
     assert_eq!(names, vec!["cyan", "magenta", "yellow", "black"]);
     assert!(measured["coverage"].as_f64().expect("the coverage") > 0.0);
     assert!(output.is_file());
+
+    // Mixed-color CMYK reproduction: RGB (0.2, 0.4, 0.6) -> (51, 102, 153)
+    // must reproduce its target average RGB across black_generation settings
+    // rather than shifting toward (0.36, 0.48, 0.6).
+    let mixed_source = home.join("mixed-cmyk.ppm");
+    let mixed_rows = vec![vec![[51u8, 102, 153]; 96]; 96];
+    write_ppm_rows(&mixed_source, &mixed_rows);
+    for (tag, bg) in [("full-k", 1.0), ("half-k", 0.5)] {
+        let mixed_output = home.join(format!("mixed-cmyk-{tag}.ppm"));
+        cli_ok(
+            &home,
+            &json!({
+                "source": mixed_source,
+                "output": mixed_output,
+                "cell_size": 8,
+                "angle": 10.0,
+                "mode": "cmyk",
+                "dither": "none",
+                "black_generation": bg,
+            }),
+        );
+        let (w, h, pixels) = read_ppm(&mixed_output);
+        assert_eq!((w, h), (96, 96));
+        let count = pixels.len() as f64;
+        let mean_r = pixels.iter().map(|p| f64::from(p[0]) / 255.0).sum::<f64>() / count;
+        let mean_g = pixels.iter().map(|p| f64::from(p[1]) / 255.0).sum::<f64>() / count;
+        let mean_b = pixels.iter().map(|p| f64::from(p[2]) / 255.0).sum::<f64>() / count;
+        assert!(
+            (mean_r - 0.2).abs() < 0.04
+                && (mean_g - 0.4).abs() < 0.04
+                && (mean_b - 0.6).abs() < 0.04,
+            "CMYK mixed color reproduction shifted for {tag}: got ({mean_r:.4}, {mean_g:.4}, {mean_b:.4}), expected (0.2, 0.4, 0.6)"
+        );
+    }
 }
 
 /// The served surface screens the same picture the command line does.
@@ -1090,7 +1133,8 @@ fn read_png_ihdr(bytes: &[u8]) -> (u32, u32, u8, u8) {
 }
 
 /// Reference 16-bit halftone computation matching the published screen
-/// geometry and subtractive paper/ink composition at full 16-bit precision.
+/// geometry and straight-alpha subtractive paper/ink composition at full
+/// 16-bit precision.
 fn reference_monochrome_16(
     pixel: [u16; 4],
     x: usize,
@@ -1104,11 +1148,11 @@ fn reference_monochrome_16(
     let r = f64::from(pixel[0]) / 65535.0;
     let g = f64::from(pixel[1]) / 65535.0;
     let b = f64::from(pixel[2]) / 65535.0;
-    let a = f64::from(pixel[3]) / 65535.0;
-    let tone = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let tone = (1.0 - luma).clamp(0.0, 1.0);
     let (du, dv) = cell_local(x, y, angle, cell);
     let area = shape_area(shape, du, dv);
-    let coverage = if tone > 0.0 && area <= tone { a } else { 0.0 };
+    let coverage = if tone > 0.0 && area <= tone { 1.0 } else { 0.0 };
     let mut out = [0u16; 4];
     for c in 0..3 {
         let mut value = f64::from(paper[c]) / 255.0;
@@ -1219,7 +1263,8 @@ fn a_sixteen_bit_png_preserves_sixteen_bit_sample_precision_end_to_end() {
 
     // 2. 16-bit RGBA PNG (16/6) with a non-8-bit-quantized 16-bit alpha value
     // (40123, where 40123 % 257 = 31) verifies exact 16-bit alpha preservation
-    // and exact 16-bit subtractive blending (65535 - 40123 = 25412).
+    // and straight-alpha RGB (ink RGB is unpremultiplied, so compositing over
+    // white applies alpha once: 65535 - 40123 = 25412, not twice).
     let alpha16: u16 = 40123;
     assert_ne!(alpha16 % 257, 0);
     let mut rgba16_pixels = Vec::with_capacity(width * height);
@@ -1265,7 +1310,8 @@ fn a_sixteen_bit_png_preserves_sixteen_bit_sample_precision_end_to_end() {
         assert_eq!(comp.bit_depth, 16);
     }
 
-    let mut saw_blended_16bit_ink = false;
+    let mut saw_straight_alpha_ink = false;
+    let mut saw_straight_alpha_paper = false;
     for y in 0..height {
         for x in 0..width {
             let idx = y * width + x;
@@ -1287,15 +1333,23 @@ fn a_sixteen_bit_png_preserves_sixteen_bit_sample_precision_end_to_end() {
             ];
             assert_eq!(actual, expected, "16-bit RGBA sample mismatch at ({x}, {y})");
             assert_eq!(actual[3], alpha16, "16-bit alpha must be preserved verbatim");
-            if actual[0] == 25412 {
-                assert_ne!(actual[0] % 257, 0);
-                saw_blended_16bit_ink = true;
+            if y < 2 {
+                // Black rows receive solid straight-alpha black ink [0, 0, 0];
+                // compositing over white applies alpha once -> 65535 - 40123 = 25412.
+                assert_eq!(actual[0], 0);
+                let a = f64::from(actual[3]) / 65535.0;
+                let composited = (a * f64::from(actual[0]) + (1.0 - a) * 65535.0).round() as u16;
+                assert_eq!(composited, 25412);
+                saw_straight_alpha_ink = true;
+            } else {
+                assert_eq!(actual[0], 65535);
+                saw_straight_alpha_paper = true;
             }
         }
     }
     assert!(
-        saw_blended_16bit_ink,
-        "regression test must verify exact 16-bit alpha-blended RGB sample 25412"
+        saw_straight_alpha_ink && saw_straight_alpha_paper,
+        "regression test must verify straight-alpha 16-bit ink and paper samples"
     );
 
     // 3. Existing 8-bit PNG behavior remains intact (emits bit_depth=8 PNG).
@@ -1416,4 +1470,52 @@ fn cell_size_and_workers_above_64_work_over_cli_and_rpc() {
         fs::read(&cli_output).unwrap(),
         fs::read(&rpc_output).unwrap()
     );
+
+    // YOLO public CLI execution on 128 rows with workers=96 executes all 96
+    // requested workers without rounding down to 64 bands.
+    let tall_source = home.join("tall-128.ppm");
+    let tall_rows: Vec<Vec<[u8; 3]>> = (0..128)
+        .map(|y| {
+            let level = ((y * 2) % 256) as u8;
+            vec![[level, level, level]; 16]
+        })
+        .collect();
+    write_ppm_rows(&tall_source, &tall_rows);
+    let yolo_output = home.join("yolo-96-workers.ppm");
+    let yolo_req = json!({
+        "source": tall_source,
+        "output": yolo_output,
+        "cell_size": 96,
+        "angle": 0.0,
+        "shape": "circle",
+        "mode": "monochrome",
+        "dither": "none",
+        "workers": 96,
+    });
+    let yolo_out = bin_cmd(&home)
+        .args(["--yolo", "--halftone-print", &yolo_req.to_string()])
+        .output()
+        .expect("run disc-library --yolo --halftone-print");
+    assert!(
+        yolo_out.status.success(),
+        "YOLO CLI halftone_print failed: stderr={}",
+        String::from_utf8_lossy(&yolo_out.stderr)
+    );
+    let yolo_res: Value = serde_json::from_slice(&yolo_out.stdout).expect("YOLO JSON");
+    assert_eq!(yolo_res["halftone"]["cell_size"], json!(96));
+    assert_eq!(yolo_res["halftone"]["workers"], json!(96));
+    let mut tall_expected = Vec::new();
+    for (y, row) in tall_rows.iter().enumerate() {
+        tall_expected.extend(reference_row(
+            row,
+            "circle",
+            0.0,
+            96.0,
+            [0, 0, 0],
+            [255, 255, 255],
+            y,
+        ));
+    }
+    let (_, _, yolo_written) = read_ppm(&yolo_output);
+    assert_eq!(yolo_written, tall_expected);
 }
