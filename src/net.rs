@@ -1186,7 +1186,10 @@ fn rpc(a: &dyn App, b: &V) -> Option<V> {
             let args = p.get("arguments").cloned().unwrap_or(json!({}));
             match command(a, p["name"].as_str().unwrap_or(""), &args) {
                 Ok(result) => {
-                    json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":false})
+                    // Preserve per-item results when a library batch has scoped I/O failures.
+                    let failed = p["name"] == "library_export"
+                        && result["errors"].as_array().is_some_and(|errors| !errors.is_empty());
+                    json!({"content":[{"type":"text","text":result.to_string()}],"structuredContent":result,"isError":failed})
                 }
                 Err(e) => json!({"content":[{"type":"text","text":e}],"isError":true}),
             }

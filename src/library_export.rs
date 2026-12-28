@@ -616,10 +616,18 @@ impl<'a> XmlReader<'a> {
 
     fn read_name(&mut self) -> R<String> {
         let start = self.pos;
+        if !self
+            .data
+            .get(start)
+            .is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b':') || *b >= 128)
+        {
+            return Err("Invalid XML name".into());
+        }
         while self.pos < self.data.len() {
             let byte = self.data[self.pos];
             if byte.is_ascii_alphanumeric()
-                || matches!(byte, b'_' | b'-' | b'.' | b':' | b'[' | b']')
+                || byte >= 128
+                || matches!(byte, b'_' | b'-' | b'.' | b':')
             {
                 self.pos += 1;
             } else {
@@ -644,6 +652,9 @@ impl<'a> XmlReader<'a> {
         self.pos += 1;
         let start = self.pos;
         while self.pos < self.data.len() && self.data[self.pos] != quote {
+            if self.data[self.pos] == b'<' {
+                return Err("Invalid XML attribute".into());
+            }
             self.pos += 1;
         }
         if self.pos >= self.data.len() {
@@ -675,7 +686,12 @@ impl<'a> XmlReader<'a> {
         Err("Unterminated markup section".into())
     }
 
-    fn parse_element(&mut self) -> R<XmlNode> {
+    fn parse_element(&mut self, depth: usize) -> R<XmlNode> {
+        // The served JSON reader supports 128 nested arrays/objects. Each
+        // element adds its object and a children array below the RPC wrapper.
+        if depth * 2 + 8 >= 128 {
+            return Err("NFO nesting exceeds the JSON transport depth".into());
+        }
         self.expect(b'<')?;
         let name = self.read_name()?;
         let mut node = XmlNode::new(&name);
@@ -747,7 +763,7 @@ impl<'a> XmlReader<'a> {
                     self.skip_until(b"?>")?;
                     continue;
                 }
-                let child = self.parse_element()?;
+                let child = self.parse_element(depth + 1)?;
                 node.children.push(child);
                 continue;
             }
@@ -809,7 +825,7 @@ pub fn parse_xml(bytes: &[u8]) -> R<XmlNode> {
             }
             continue;
         }
-        let node = reader.parse_element()?;
+        let node = reader.parse_element(0)?;
         if root.is_some() {
             return Err(format!(
                 "The document holds more than one element root at <{}>",
@@ -1592,6 +1608,9 @@ type Edit = (usize, usize, Vec<u8>);
 
 fn range(reader: &mut (impl Read + Seek), start: usize, end: usize) -> R<Vec<u8>> {
     let len = end.checked_sub(start).ok_or("Invalid metadata range")?;
+    if len > 16 {
+        crate::parse_budget::ParseBudget::system().check(len)?;
+    }
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
@@ -1769,6 +1788,30 @@ fn segment(reader: &mut (impl Read + Seek), len: usize, indices: bool) -> R<Segm
         return Ok(seg);
     }
     Err("The Matroska file holds no Segment element".into())
+}
+
+pub fn mkv_cover(data: &[u8]) -> R<Option<Cover>> {
+    match segment(&mut std::io::Cursor::new(data), data.len(), false)?.attachments {
+        Some((_, _, body)) => attachment_cover(&body),
+        None => Ok(None),
+    }
+}
+
+pub fn mkv_embed(data: &[u8], cover: &Cover, file_name: &str) -> R<Vec<u8>> {
+    let mut input = std::io::Cursor::new(data);
+    let edits = mkv_edits(segment(&mut input, data.len(), true)?, cover, file_name)?;
+    let mut output = Vec::new();
+    copy_edits(&mut input, &mut output, data.len(), &edits)?;
+    Ok(output)
+}
+
+pub fn mp4_embed(data: &[u8], cover: &Cover) -> R<Vec<u8>> {
+    let mut input = std::io::Cursor::new(data);
+    let (start, end) = movie_span(&mut input, data.len())?;
+    let movie = mp4_movie(&data[start..end], end as u64, cover)?;
+    let mut output = Vec::new();
+    copy_edits(&mut input, &mut output, data.len(), &[(start, end, movie)])?;
+    Ok(output)
 }
 
 fn attachment_cover(body: &[u8]) -> R<Option<Cover>> {
@@ -2056,7 +2099,31 @@ fn flac_picture_block(cover: &Cover, last: bool) -> Vec<u8> {
     body.extend_from_slice(&0u32.to_be_bytes());
     body.extend_from_slice(&width.to_be_bytes());
     body.extend_from_slice(&height.to_be_bytes());
-    body.extend_from_slice(&24u32.to_be_bytes());
+    let depth = match cover.mime.as_str() {
+        "image/png" if cover.bytes.len() >= 26 => {
+            let channels = match cover.bytes[25] {
+                0 | 3 => 1,
+                2 => 3,
+                4 => 2,
+                6 => 4,
+                _ => 0,
+            };
+            u32::from(cover.bytes[24]) * channels
+        }
+        "image/bmp" if cover.bytes.len() >= 30 => {
+            u16::from_le_bytes([cover.bytes[28], cover.bytes[29]]) as u32
+        }
+        "image/gif" => u32::from((cover.bytes[10] & 7) + 1),
+        "image/jpeg" => cover
+            .bytes
+            .windows(10)
+            .find(|w| {
+                w[0] == 0xff && matches!(w[1],0xc0..=0xc3|0xc5..=0xc7|0xc9..=0xcb|0xcd..=0xcf)
+            })
+            .map_or(0, |w| u32::from(w[4]) * u32::from(w[9])),
+        _ => 0,
+    };
+    body.extend_from_slice(&depth.to_be_bytes());
     body.extend_from_slice(&0u32.to_be_bytes());
     body.extend_from_slice(&(cover.bytes.len() as u32).to_be_bytes());
     body.extend_from_slice(&cover.bytes);
@@ -2071,7 +2138,7 @@ fn flac_picture_block(cover: &Cover, last: bool) -> Vec<u8> {
     out
 }
 
-/// Writes a cover into a FLAC file, replacing existing picture blocks and
+/// Writes a cover into a FLAC file, replacing front cover blocks and
 /// keeping every other metadata block and the whole audio stream.
 pub fn flac_embed(data: &[u8], cover: &Cover) -> R<Vec<u8>> {
     let (blocks, audio_start) = flac_blocks(data)?;
@@ -2293,7 +2360,10 @@ fn disc_structure(path: &Path) -> Option<&'static str> {
 }
 
 fn read_file(path: &Path) -> R<Vec<u8>> {
-    std::fs::read(path).map_err(|error| format!("{} could not be read: {error}", path.display()))
+    let mut file = std::fs::File::open(path)
+        .map_err(|error| format!("{} could not be read: {error}", path.display()))?;
+    let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    range(&mut file, 0, len).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn cover_of(path: &Path) -> R<Option<Cover>> {
@@ -2741,7 +2811,8 @@ fn resolve_metadata(item: &ScanItem, overrides: &Metadata) -> R<Metadata> {
         ..Metadata::default()
     };
     if let Some(path) = &item.nfo {
-        let document = parse_xml(&read_file(path)?)?;
+        let document =
+            parse_xml(&read_file(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
         let from_nfo = metadata_from_nfo(&document);
         apply_overrides(&mut meta, &from_nfo);
     }
@@ -2846,9 +2917,13 @@ fn render_template(template: &str, values: &BTreeMap<String, String>) -> R<Strin
             let width: usize = width
                 .parse()
                 .map_err(|_| format!("The template {template:?} has a malformed width"))?;
-            if width > 255 {
-                return Err("The template width exceeds a filesystem component".into());
+            // A placeholder is always one component. A path cannot contain
+            // more UTF-16 units than the platform path representation.
+            #[cfg(windows)]
+            if width > u16::MAX as usize / 2 {
+                return Err("Template exceeds the system path representation".into());
             }
+            crate::parse_budget::ParseBudget::system().check(width)?;
             if rendered.len() < width {
                 rendered = format!("{}{rendered}", "0".repeat(width - rendered.len()));
             }
@@ -3241,7 +3316,22 @@ fn publish(path: &Path, replace: bool, build: impl FnOnce(&mut std::fs::File) ->
         if replace {
             std::fs::rename(&tmp, path)
         } else {
-            std::fs::hard_link(&tmp, path)
+            match std::fs::hard_link(&tmp, path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+                Err(_) => {
+                    // Removable volumes need not implement hard links.
+                    let mut dst = std::fs::File::create_new(path).map_err(|e| e.to_string())?;
+                    let result = std::fs::File::open(&tmp)
+                        .and_then(|mut src| std::io::copy(&mut src, &mut dst))
+                        .and_then(|_| dst.sync_all());
+                    if result.is_err() {
+                        drop(dst);
+                        let _ = std::fs::remove_file(path);
+                    }
+                    result
+                }
+            }
         }
         .map_err(|e| format!("Cannot publish {}: {e}", path.display()))
     });
@@ -3257,54 +3347,53 @@ fn write_file(path: &Path, bytes: &[u8], replace: bool) -> R<()> {
     })
 }
 
-/// Runs `work` over every index across `workers` threads. Zero workers means
-/// every logical core; the result order follows the input order.
-fn parallel_map<T, O, F>(items: &[T], workers: i64, work: F) -> Vec<R<O>>
+/// Work in source order in batches sized to the usable CPU topology. The
+/// consumer publishes a batch before retaining more pictures from the next.
+fn parallel_map<'a, T: Sync, O: Send + 'a, F>(
+    items: &'a [T],
+    workers: i64,
+    work: F,
+) -> impl Iterator<Item = R<O>> + 'a
 where
-    T: Sync,
-    O: Send,
-    F: Fn(usize, &T) -> R<O> + Sync,
+    F: Fn(usize, &T) -> R<O> + Sync + 'a,
 {
-    use std::sync::Mutex;
-    let total = items.len();
-    if total == 0 {
-        return Vec::new();
-    }
-    let available = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(1)
-        .min(total);
-    let threads = if workers == 0 {
-        available
+    let cores = crate::memory_budget::host_cpu_cores();
+    let width = if workers == 0 {
+        cores
     } else {
-        (workers as usize).clamp(1, available)
+        (workers as usize).clamp(1, cores)
     };
-    let slots: Vec<Mutex<Option<R<O>>>> = (0..total).map(|_| Mutex::new(None)).collect();
-    if threads == 1 {
-        for index in 0..total {
-            let value = work(index, &items[index]);
-            *slots[index].lock().expect("a slot") = Some(value);
-        }
-    } else {
-        std::thread::scope(|scope| {
-            let work = &work;
-            let slots = &slots;
-            for worker in 0..threads {
-                scope.spawn(move || {
-                    let mut index = worker;
-                    while index < total {
-                        let value = work(index, &items[index]);
-                        *slots[index].lock().expect("a slot") = Some(value);
-                        index += threads;
-                    }
-                });
+    items
+        .chunks(width)
+        .enumerate()
+        .flat_map(move |(batch, chunk)| {
+            if chunk.len() == 1 {
+                return vec![work(batch * width, &chunk[0])];
             }
-        });
-    }
-    slots
-        .into_iter()
-        .map(|slot| slot.into_inner().expect("a slot").expect("a filled slot"))
-        .collect()
+            let work = &work;
+            std::thread::scope(|scope| {
+                let mut tasks = Vec::with_capacity(chunk.len());
+                for (offset, item) in chunk.iter().enumerate().skip(1) {
+                    let run = move || work(batch * width + offset, item);
+                    // If the OS cannot start another thread, run just that item here.
+                    tasks.push(
+                        std::thread::Builder::new()
+                            .spawn_scoped(scope, run)
+                            .map_err(|_| run()),
+                    );
+                }
+                let mut results = vec![work(batch * width, &chunk[0])];
+                for task in tasks {
+                    results.push(match task {
+                        Ok(handle) => handle
+                            .join()
+                            .unwrap_or_else(|_| Err("Library worker failed".into())),
+                        Err(result) => result,
+                    });
+                }
+                results
+            })
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -3363,7 +3452,7 @@ fn run_scan(fields: &Map<String, Value>) -> R<Value> {
         .unwrap_or_else(|| root.clone());
     let items = walk_library(&base, &wanted, false)?;
     let reported = parallel_map(&items, workers, |_index, item| {
-        let cover = cover_of(&item.path)?;
+        let cover = cover_of(&item.path).map_err(|e| format!("{}: {e}", item.path.display()))?;
         let mut entry = scan_item_json(item);
         if let Some(cover) = &cover {
             entry["cover"] = cover.summary();
@@ -3514,7 +3603,7 @@ fn run_embed_art(fields: &Map<String, Value>) -> R<Value> {
     if !metadata.is_file() {
         return Err(format!("{} is not a file", source.display()));
     }
-    let cover = if let Some(art) = art {
+    let cover = if let Some(ref art) = art {
         Cover::picture(read_file(Path::new(&art))?)?
     } else {
         cover_of(&source)?.ok_or_else(|| {
@@ -3528,6 +3617,13 @@ fn run_embed_art(fields: &Map<String, Value>) -> R<Value> {
         Some(output) => PathBuf::from(output),
         None => source.clone(),
     };
+    if inspect(&target)?.is_some() {
+        if let Some(art) = art {
+            if canonical_of(Path::new(&art))? == canonical_of(&target)? {
+                return Err("The output cannot replace the artwork file".into());
+            }
+        }
+    }
     embed_into(&source, &cover, &target, false)?;
     Ok(json!({
         "operation": "library_export",
@@ -3570,7 +3666,13 @@ fn embed_into(source: &Path, cover: &Cover, target: &Path, dry_run: bool) -> R<u
         size = size - (end - start) + new.len();
     }
     if !dry_run {
-        publish(target, true, |out| copy_edits(&mut file, out, len, &edits))?;
+        publish(target, true, |out| {
+            copy_edits(&mut file, out, len, &edits)?;
+            if out.stream_position().map_err(|e| e.to_string())? != size as u64 {
+                return Err("The staged output length differs from the edit plan".into());
+            }
+            Ok(())
+        })?;
     }
     Ok(size as u64)
 }
@@ -3652,6 +3754,7 @@ fn run_export(fields: &Map<String, Value>) -> R<Value> {
             let episode = item.kind == "episode";
             let folder = PathBuf::from(render(if episode { &show_folder } else { &movie_folder })?);
             let nfo = folder.join(render(if episode { &show_nfo } else { &movie_nfo })?);
+            safe_child(&export_root, &nfo)?;
             let show_key = (path_key(&nfo), values["showtitle"].clone());
             let shared = episode && shows.contains(&show_key);
             let mut pending = Vec::new();

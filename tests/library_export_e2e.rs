@@ -353,14 +353,14 @@ fn mp4_indicator(mime: &str) -> u32 {
     match mime {
         "image/jpeg" => 13,
         "image/png" => 14,
-        "image/gif" => 15,
+        "image/gif" => 12,
         _ => 0,
     }
 }
 
 fn mp4_data_box(mime: &str, bytes: &[u8]) -> Vec<u8> {
-    let mut payload = vec![0u8; 4];
-    payload.extend_from_slice(&mp4_indicator(mime).to_be_bytes());
+    let mut payload = mp4_indicator(mime).to_be_bytes().to_vec();
+    payload.extend_from_slice(&[0; 4]);
     payload.extend_from_slice(bytes);
     iso_box(b"data", &payload)
 }
@@ -1751,6 +1751,13 @@ fn served_rpc_exposes_a_closed_schema_and_runs_operations() {
     assert!(scratch
         .join("published/Alpha Movie (2020)/movie.nfo")
         .is_file());
+    let collision = harness.call_tool(
+        "library_export",
+        json!({"action":"export","root":root,"output":scratch.join("published"),"collision":"fail"}),
+    );
+    assert_eq!(collision["isError"], true, "{collision}");
+    assert_eq!(collision["structuredContent"]["written"], 0);
+    assert_eq!(collision["structuredContent"]["success"], false);
     let unrelated = harness.call_tool("settings_get", json!({"key":"library_export"}));
     assert_eq!(unrelated["isError"], false, "{unrelated}");
     // Schema and operation errors are confined to the request.
@@ -2025,4 +2032,76 @@ fn malformed_metadata_and_failed_publication_leave_sources_intact() {
     request["movie_nfo_template"] = json!("../outside.nfo");
     assert_eq!(cli_ok(library, &request)["success"], false);
     assert!(!output.join("outside.nfo").exists());
+}
+
+#[test]
+fn deterministic_collisions_and_many_existing_files() {
+    let scratch = ScratchDir::new("same-names");
+    let root = scratch.library();
+    for (folder, width) in [("left", 3), ("right", 7)] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(
+            root.join(folder).join("Title.mp4"),
+            mp4_fixture(Some(("image/png", &png_fixture(width, 3)))),
+        )
+        .unwrap();
+    }
+    let out = scratch.join("covers");
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("Title-poster.png"), b"unrelated").unwrap();
+    for n in 1..=1000 {
+        fs::write(out.join(format!("Title-poster ({n}).png")), b"").unwrap();
+    }
+    let result = cli_ok(
+        root,
+        &json!({"action":"extract_art","root":root,"output":out,"workers":2}),
+    );
+    assert_eq!(result["written"], 2, "{result}");
+    assert_eq!(
+        fs::read(out.join("Title-poster (1001).png")).unwrap(),
+        png_fixture(3, 3)
+    );
+    assert_eq!(
+        fs::read(out.join("Title-poster (1002).png")).unwrap(),
+        png_fixture(7, 3)
+    );
+    assert_eq!(
+        fs::read(out.join("Title-poster.png")).unwrap(),
+        b"unrelated"
+    );
+}
+
+#[test]
+fn non_cover_attachments_and_back_pictures_survive() {
+    let scratch = ScratchDir::new("attachments");
+    let root = scratch.library();
+    let art = root.join("replacement.png");
+    let image = png_fixture(12, 8);
+    fs::write(&art, &image).unwrap();
+    let mkv = root.join("Movie.mkv");
+    let font = b"font data to preserve";
+    fs::write(
+        &mkv,
+        mkv_fixture(Some(("captions.ttf", "font/ttf", font)), 50, 60),
+    )
+    .unwrap();
+    let flac = root.join("Audio.flac");
+    let back = png_fixture(8, 12);
+    let mut original = flac_fixture(Some(("image/png", &back)), &[1, 2, 3]);
+    original[46..50].copy_from_slice(&4u32.to_be_bytes());
+    fs::write(&flac, &original).unwrap();
+    for path in [&mkv, &flac] {
+        cli_ok(root, &json!({"action":"embed_art","source":path,"art":art}));
+        let result = cli_ok(root, &json!({"action":"extract_art","source":path}));
+        assert_eq!(
+            fs::read(result["files"][0]["written"].as_str().unwrap()).unwrap(),
+            image
+        );
+    }
+    let bytes = fs::read(&mkv).unwrap();
+    assert!(bytes.windows(font.len()).any(|w| w == font));
+    assert_eq!(ebml_find(&bytes, ATTACHED_FILE_ID).len(), 2);
+    let bytes = fs::read(&flac).unwrap();
+    assert!(bytes.windows(back.len()).any(|w| w == back));
+    assert_eq!(flac_picture_count(&bytes), 2);
 }
