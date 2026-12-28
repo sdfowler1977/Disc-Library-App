@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4d93bcfacee3649c2fe26114fdc87c138718cbb628bea2a11c9ddccdfa2b0b1e",
+  "content_digest": "sha256:9a693957f11d88e4fd45f2e2c29d49ed912eef5349e1e8f27d803ed8165cca65",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -114,6 +114,42 @@
         "inverted:bool",
         "blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference",
         "bitrate_kbps:uint"
+      ]
+    },
+    "auto_reframe": {
+      "label": "Automatic reframe",
+      "fields": [
+        "source:path",
+        "output:path",
+        "aspect:choice:9:16|1:1|4:5|16:9|3:4|4:3|21:9|2:3",
+        "fill:choice:crop|blur",
+        "container:choice:auto|mp4|mkv",
+        "tracking_speed:float",
+        "smoothing:float",
+        "safe_margin:float",
+        "output_width:uint",
+        "output_height:uint",
+        "bitrate_kbps:uint",
+        "blur_radius:uint",
+        "tightest_share:float",
+        "subject_share:float",
+        "grid_columns:uint",
+        "grid_cell_min:uint",
+        "grid_cell_max:uint",
+        "skin_cb_min:uint",
+        "skin_cb_max:uint",
+        "skin_cr_min:uint",
+        "skin_cr_max:uint",
+        "histogram_bins:uint",
+        "histogram_sample_limit:uint",
+        "motion_weight:float",
+        "saliency_weight:float",
+        "person_weight:float",
+        "center_prior:float",
+        "cut_distance_percent:uint",
+        "cut_change_percent:uint",
+        "cut_block_level:uint",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|width.float|height.float"
       ]
     },
     "chroma_key": {

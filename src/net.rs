@@ -458,6 +458,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_mastering"
                 | "audio_route"
                 | "audio_ducking"
+                | "auto_reframe"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "library_export"
@@ -476,7 +477,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             }
         }
         for field in fields["fields"].as_array().into_iter().flatten().filter_map(V::as_str) {
-            let mut parts = field.split(':');
+            let mut parts = field.splitn(3, ':');
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
             match key {
