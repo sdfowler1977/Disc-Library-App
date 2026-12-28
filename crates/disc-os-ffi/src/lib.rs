@@ -21,6 +21,8 @@ pub mod simd;
 pub mod simd_kernels;
 pub mod stop_signal;
 pub mod tls_http;
+#[cfg(target_os = "linux")]
+pub(crate) mod tls_rust;
 pub mod tray_win;
 pub mod umask;
 #[cfg(windows)]
@@ -39,6 +41,9 @@ pub mod h264_annexb;
 pub mod midi;
 pub mod vcam_com;
 pub mod vcam_win;
+#[cfg(target_os = "linux")]
+pub mod camera_output;
+pub mod v4l2_sdi;
 pub mod wayland_pipewire;
 #[cfg(windows)]
 pub mod media_mf;
@@ -97,6 +102,22 @@ pub(crate) mod win_kernel {
         pub(crate) fn GetFileInformationByHandle(
             handle: *mut core::ffi::c_void,
             info: *mut ByHandleFileInformation,
+        ) -> i32;
+    }
+}
+
+/// Canonical Windows dwmapi declarations shared across all Windows FFI
+/// modules in this crate so `DwmGetWindowAttribute` has a single extern
+/// signature everywhere.
+#[cfg(windows)]
+pub(crate) mod win_dwm {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        pub(crate) fn DwmGetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *mut core::ffi::c_void,
+            cb_attribute: u32,
         ) -> i32;
     }
 }

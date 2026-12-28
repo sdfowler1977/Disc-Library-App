@@ -31,6 +31,11 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
         if schema["enum"].is_array() && value.is_string() {
             match path {
                 "dvd_remote.action" => return Err(format!("Unknown dvd_remote action {value}")),
+                "audio_reverb.action" => {
+                    return Err(format!(
+                        "Unknown audio_reverb action {value}. It reads render, monitor."
+                    ));
+                }
                 "recording_recovery_prompt.action"
                 | "radio_recorder.action"
                 | "podcast_manager.action" => {

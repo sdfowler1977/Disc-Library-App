@@ -1,14 +1,307 @@
 //! Thin safe wrappers for the device surface the dual-mode capture engine
 //! consumes: monitors with geometry and DPI scale, top-level windows, a screen
-//! region grab, camera and microphone devices, SDI hardware probes (DeckLink
-//! and AJA) and keep-awake. Every unsafe FFI block stays in this crate; the
-//! capture policy and orchestration live in src.
+//! region grab, camera and microphone devices, broadcast SDI hardware probes,
+//! and keep-awake. Every unsafe FFI block stays in this crate; the capture
+//! policy and orchestration live in src.
 //!
 //! The Linux paths degrade gracefully: a missing X11 or SDI device simply
 //! reports no devices instead of failing, so headless runs keep working.
 use std::path::Path;
 
 pub type R<T> = Result<T, String>;
+
+/// Runtime-selectable window and display capture backend.
+///
+/// `Auto` selects the best native method for the active operating system and
+/// falls back automatically if unavailable. Explicit choices run the requested
+/// backend first and report truthfully if a fallback was required.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowCaptureMethod {
+    #[default]
+    Auto,
+    /// Windows Graphics Capture (`Windows.Graphics.Capture`).
+    Wgc,
+    /// Windows DXGI Desktop Duplication / DWM composited surface.
+    DxgiDwm,
+    /// Windows GDI `BitBlt` (with `CAPTUREBLT` + cursor overlay when enabled).
+    BitBlt,
+    /// Windows GDI `PrintWindow` (`PW_RENDERFULLCONTENT` + cursor overlay when enabled).
+    PrintWindow,
+    /// Linux X11 root `XGetImage` (with XFixes cursor overlay when enabled).
+    X11XImage,
+    /// Linux X11 window/composite drawable capture (with XFixes cursor overlay when enabled).
+    X11Composite,
+    /// Linux Wayland `xdg-desktop-portal` ScreenCast + PipeWire (`cursor_mode` Embedded/Hidden).
+    WaylandPipeWire,
+}
+
+impl WindowCaptureMethod {
+    pub const ALL: [WindowCaptureMethod; 8] = [
+        WindowCaptureMethod::Auto,
+        WindowCaptureMethod::Wgc,
+        WindowCaptureMethod::DxgiDwm,
+        WindowCaptureMethod::BitBlt,
+        WindowCaptureMethod::PrintWindow,
+        WindowCaptureMethod::X11XImage,
+        WindowCaptureMethod::X11Composite,
+        WindowCaptureMethod::WaylandPipeWire,
+    ];
+
+    pub const ALL_NAMES: &'static [&'static str] = &[
+        "auto",
+        "wgc",
+        "dxgi_dwm",
+        "bitblt",
+        "print_window",
+        "x11_ximage",
+        "x11_composite",
+        "wayland_pipewire",
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Wgc => "wgc",
+            Self::DxgiDwm => "dxgi_dwm",
+            Self::BitBlt => "bitblt",
+            Self::PrintWindow => "print_window",
+            Self::X11XImage => "x11_ximage",
+            Self::X11Composite => "x11_composite",
+            Self::WaylandPipeWire => "wayland_pipewire",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Wgc => "WGC",
+            Self::DxgiDwm => "DXGI",
+            Self::BitBlt => "BitBlt",
+            Self::PrintWindow => "PrintWin",
+            Self::X11XImage => "X11",
+            Self::X11Composite => "X11 Comp",
+            Self::WaylandPipeWire => "PipeWire",
+        }
+    }
+
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" | "automatic" => Ok(Self::Auto),
+            "wgc" | "windows_graphics_capture" => Ok(Self::Wgc),
+            "dxgi_dwm" | "dxgi" | "dwm" | "dwm_thumbnail" => Ok(Self::DxgiDwm),
+            "bitblt" | "gdi" | "gdi_bitblt" => Ok(Self::BitBlt),
+            "print_window" | "printwindow" | "gdi_print_window" => Ok(Self::PrintWindow),
+            "x11_ximage" | "x11" | "ximage" | "xgetimage" => Ok(Self::X11XImage),
+            "x11_composite" | "xcomposite" | "composite" => Ok(Self::X11Composite),
+            "wayland_pipewire" | "wayland" | "pipewire" => Ok(Self::WaylandPipeWire),
+            other => Err(format!(
+                "'{other}' is not a capture method; expected one of {}",
+                Self::ALL_NAMES.join(", ")
+            )),
+        }
+    }
+
+    /// Native methods selectable on the active OS (always beginning with `Auto`).
+    pub fn available_for_platform() -> &'static [Self] {
+        #[cfg(windows)]
+        {
+            &[Self::Auto, Self::Wgc, Self::DxgiDwm, Self::BitBlt, Self::PrintWindow]
+        }
+        #[cfg(target_os = "linux")]
+        {
+            &[Self::Auto, Self::WaylandPipeWire, Self::X11Composite, Self::X11XImage]
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            &[Self::Auto]
+        }
+    }
+
+    pub fn is_supported_on_platform(self) -> bool {
+        Self::available_for_platform().contains(&self)
+    }
+
+    /// Resolve whether this capture method can execute directly for the target
+    /// kind (`is_window`: `true` for a window handle/ID, `false` for a display
+    /// or virtual-screen region).
+    ///
+    /// Returns `(effective_method, fallback_reason)` where `fallback_reason` is
+    /// `Some(...)` whenever the requested method is inapplicable to that target
+    /// kind and falls back to the truthful backend that actually executes.
+    pub fn resolve_for_target(self, is_window: bool) -> (Self, Option<String>) {
+        match (self, is_window) {
+            (Self::PrintWindow, false) => (
+                Self::BitBlt,
+                Some(
+                    "requested 'print_window' requires a window handle and cannot capture a display or region; fell back to 'bitblt'"
+                        .to_owned(),
+                ),
+            ),
+            (Self::X11Composite, false) => (
+                Self::X11XImage,
+                Some(
+                    "requested 'x11_composite' requires a window target and cannot capture a display or region; fell back to 'x11_ximage'"
+                        .to_owned(),
+                ),
+            ),
+            _ => (self, None),
+        }
+    }
+}
+
+/// Verify that Windows Graphics Capture can honor the requested cursor state.
+///
+/// Windows 10 1803–1909 supports WGC without `IGraphicsCaptureSession2`, in
+/// which case WGC unconditionally captures the mouse pointer. When the caller
+/// requests `capture_cursor == false` and cursor control is unavailable, WGC
+/// must refuse to start so capture falls back to a cursor-excluding backend
+/// rather than reporting cursor-off while the pointer is captured.
+pub fn validate_wgc_cursor_capability(
+    capture_cursor: bool,
+    cursor_control_supported: bool,
+) -> R<()> {
+    if !capture_cursor && !cursor_control_supported {
+        return Err(
+            "Windows Graphics Capture cannot disable cursor capture without IGraphicsCaptureSession2 (Windows 10 2004+); use a cursor-excluding backend"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Dispatch a capture backend according to `requested`, target kind
+/// (`is_window`), and `default_chain`, enforcing target applicability and
+/// returning the exact backend that produced the frame together with any
+/// truthful fallback reason.
+pub fn dispatch_capture_with_fallbacks<T, F>(
+    requested: WindowCaptureMethod,
+    is_window: bool,
+    default_chain: &[WindowCaptureMethod],
+    mut try_backend: F,
+) -> R<(T, WindowCaptureMethod, Option<String>)>
+where
+    F: FnMut(WindowCaptureMethod) -> R<T>,
+{
+    if requested == WindowCaptureMethod::Auto {
+        let mut last_err = String::new();
+        for &candidate in default_chain {
+            match try_backend(candidate) {
+                Ok(val) => return Ok((val, candidate, None)),
+                Err(err) => last_err = err,
+            }
+        }
+        return Err(format!("All automatic window capture methods failed: {last_err}"));
+    }
+
+    let (effective, target_fallback) = requested.resolve_for_target(is_window);
+    match try_backend(effective) {
+        Ok(val) => Ok((val, effective, target_fallback)),
+        Err(primary_err) => {
+            let reason_prefix = match target_fallback {
+                Some(ref tf) => format!(
+                    "{tf}; '{}' also failed ({primary_err})",
+                    effective.as_str()
+                ),
+                None => format!("requested '{}' unavailable ({primary_err})", requested.as_str()),
+            };
+            for &candidate in default_chain {
+                if candidate == requested || candidate == effective {
+                    continue;
+                }
+                if let Ok(val) = try_backend(candidate) {
+                    return Ok((
+                        val,
+                        candidate,
+                        Some(format!(
+                            "{reason_prefix}; fell back to '{}'",
+                            candidate.as_str()
+                        )),
+                    ));
+                }
+            }
+            Err(format!(
+                "Window capture method '{}' failed ({primary_err}) and all fallbacks failed",
+                requested.as_str()
+            ))
+        }
+    }
+}
+
+/// Runtime options governing window/display capture method and cursor inclusion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WindowCaptureOptions {
+    pub method: WindowCaptureMethod,
+    pub capture_cursor: bool,
+}
+
+impl Default for WindowCaptureOptions {
+    fn default() -> Self {
+        Self {
+            method: WindowCaptureMethod::Auto,
+            capture_cursor: true,
+        }
+    }
+}
+
+/// One captured BGRA frame together with the actual method that produced it.
+#[derive(Clone, Debug)]
+pub struct WindowCaptureFrame {
+    pub width: usize,
+    pub height: usize,
+    pub bgra: Vec<u8>,
+    pub method_used: WindowCaptureMethod,
+    pub fallback_reason: Option<String>,
+}
+
+/// Alpha-blend a premultiplied ARGB cursor image (such as Linux `XFixesCursorImage`)
+/// onto a top-down opaque BGRA frame at `(dst_x, dst_y)` relative to the frame origin.
+/// Returns `true` if at least one non-transparent cursor pixel modified the frame.
+pub fn alpha_blend_argb_cursor_onto_bgra(
+    bgra: &mut [u8],
+    frame_w: usize,
+    frame_h: usize,
+    cursor_argb: &[u32],
+    cursor_w: usize,
+    cursor_h: usize,
+    dst_x: i32,
+    dst_y: i32,
+) -> bool {
+    if frame_w == 0 || frame_h == 0 || cursor_w == 0 || cursor_h == 0 {
+        return false;
+    }
+    if bgra.len() < frame_w * frame_h * 4 || cursor_argb.len() < cursor_w * cursor_h {
+        return false;
+    }
+    let mut modified = false;
+    for cy in 0..cursor_h {
+        let fy = dst_y + cy as i32;
+        if fy < 0 || fy >= frame_h as i32 {
+            continue;
+        }
+        for cx in 0..cursor_w {
+            let fx = dst_x + cx as i32;
+            if fx < 0 || fx >= frame_w as i32 {
+                continue;
+            }
+            let px = cursor_argb[cy * cursor_w + cx];
+            let a = (px >> 24) & 0xFF;
+            if a == 0 {
+                continue;
+            }
+            let r = (px >> 16) & 0xFF;
+            let g = (px >> 8) & 0xFF;
+            let b = px & 0xFF;
+            let off = (fy as usize * frame_w + fx as usize) * 4;
+            let inv = 255 - a;
+            bgra[off] = (b + ((u32::from(bgra[off]) * inv) / 255)).min(255) as u8;
+            bgra[off + 1] = (g + ((u32::from(bgra[off + 1]) * inv) / 255)).min(255) as u8;
+            bgra[off + 2] = (r + ((u32::from(bgra[off + 2]) * inv) / 255)).min(255) as u8;
+            bgra[off + 3] = 0xFF;
+            modified = true;
+        }
+    }
+    modified
+}
 
 /// A rectangle in virtual-screen coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -513,9 +806,9 @@ pub struct CameraInfo {
     pub kind: DeviceKind,
 }
 
-/// One detected SDI interface. The capability flags describe the vendor SDK
-/// surface (timecode input/output and key/fill are present on every current
-/// generation DeckLink and AJA SDI product); presence itself is probed.
+/// One detected SDI interface with truthfully queried capability flags.
+/// Unprobed driver-only nodes report `false` for capabilities until verified
+/// by a live OS/device query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SdiDevice {
     pub vendor: String,
@@ -523,6 +816,22 @@ pub struct SdiDevice {
     pub timecode_in: bool,
     pub timecode_out: bool,
     pub key_fill: bool,
+}
+
+/// One OS-level SDI capture endpoint combining truthfully queried device
+/// capabilities with the live OS video/audio capture handles when published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdiEndpoint {
+    pub id: String,
+    pub device: SdiDevice,
+    pub video_device: Option<CameraInfo>,
+    pub audio_device: Option<CameraInfo>,
+    pub node_path: Option<String>,
+    pub transport_kind: &'static str,
+    pub supports_10bit: bool,
+    pub supported_pixel_formats: Vec<String>,
+    pub live_capture_supported: bool,
+    pub capability_source: &'static str,
 }
 
 /// What this platform can do, so the engine can disable paths honestly.
@@ -606,33 +915,119 @@ pub fn owning_monitor(monitors: &[MonitorInfo], window: &CaptureRect) -> Option<
     best.map(|(_, index)| index)
 }
 
-/// Canonical SDI vendor entry with the documented SDK capability flags.
-pub fn sdi_device_for_vendor(vendor: &str) -> Option<SdiDevice> {
-    let canonical = match vendor.to_ascii_lowercase().as_str() {
-        "decklink" | "blackmagic" | "blackmagicdesign" => "DeckLink",
-        "aja" | "ajantv1" | "konactv" => "AJA",
-        _ => return None,
-    };
+/// Classify an OS capture device friendly name using neutral broadcast SDI
+/// interface tokens. Returns `None` for ordinary webcams, virtual cameras, and
+/// non-SDI adapters. Hardware without "SDI" in its display name is additionally
+/// detected by live pixel-format (`v210`/`r210`) and DV-timing capability probes.
+pub fn classify_sdi_vendor(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("virtual") || lower.contains("loopback") {
+        return None;
+    }
+    if has_sdi_token(&lower)
+        || lower.contains("serial digital")
+        || lower.contains("smpte")
+        || lower.contains("quad-link")
+        || lower.contains("dual-link")
+        || lower.contains("bnc capture")
+    {
+        return Some("SDI");
+    }
+    None
+}
+
+fn has_sdi_token(lower: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "sdi"
+                    | "hdsdi"
+                    | "3gsdi"
+                    | "6gsdi"
+                    | "12gsdi"
+                    | "24gsdi"
+                    | "sdi1"
+                    | "sdi2"
+                    | "sdi3"
+                    | "sdi4"
+                    | "sdi5"
+                    | "sdi6"
+                    | "sdi7"
+                    | "sdi8"
+                    | "sdi9"
+                    | "sdi10"
+                    | "sdi11"
+                    | "sdi12"
+                    | "sdi13"
+                    | "sdi14"
+                    | "sdi15"
+                    | "sdi16"
+            )
+        })
+}
+
+/// True when an OS capture device friendly name identifies SDI hardware.
+pub fn is_sdi_capture_name(name: &str) -> bool {
+    classify_sdi_vendor(name).is_some()
+}
+
+/// Pair an OS SDI video capture device with its matching embedded audio capture
+/// device from the enumerated microphone/audio-capture list.
+pub fn pair_sdi_audio_device(video: &CameraInfo, audio_devices: &[CameraInfo]) -> Option<CameraInfo> {
+    let video_lower = video.name.trim().to_ascii_lowercase();
+    let video_class = classify_sdi_vendor(&video.name);
+    let mut best: Option<(u8, &CameraInfo)> = None;
+    for candidate in audio_devices {
+        if candidate.kind != DeviceKind::Microphone {
+            continue;
+        }
+        let cand_lower = candidate.name.trim().to_ascii_lowercase();
+        let score = if cand_lower == video_lower {
+            4
+        } else if cand_lower.contains(&video_lower) || video_lower.contains(&cand_lower) {
+            3
+        } else if video_class.is_some() && classify_sdi_vendor(&candidate.name) == video_class {
+            2
+        } else if has_sdi_token(&cand_lower) {
+            1
+        } else {
+            0
+        };
+        if score > 0 && best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, cam)| cam.clone())
+}
+
+/// Canonical neutral SDI interface entry for an unprobed driver node.
+/// Capability flags remain `false` until a live OS device query verifies them.
+pub fn sdi_device_for_vendor(interface_kind: &str) -> Option<SdiDevice> {
+    let lower = interface_kind.trim().to_ascii_lowercase();
+    if lower.is_empty() || (!has_sdi_token(&lower) && !lower.contains("serial digital")) {
+        return None;
+    }
     Some(SdiDevice {
-        vendor: canonical.to_string(),
-        model: format!("{canonical} SDI interface"),
-        timecode_in: true,
-        timecode_out: true,
-        key_fill: true,
+        vendor: "SDI".to_string(),
+        model: "SDI interface".to_string(),
+        timecode_in: false,
+        timecode_out: false,
+        key_fill: false,
     })
 }
 
-/// Parse a Linux SDI device-node name (for example `blackmagic0` or
-/// `ajantv1`) into an [`SdiDevice`]; `None` when the node is not an SDI device.
+/// Parse a Linux SDI device-node name (for example `sdi0` or `sdi1`) into an
+/// [`SdiDevice`]; `None` when the node is not an SDI device.
 pub fn sdi_probe_from_node(name: &str) -> Option<SdiDevice> {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("blackmagic") {
-        sdi_device_for_vendor("decklink")
-    } else if lower.starts_with("aja") {
-        sdi_device_for_vendor("aja")
-    } else {
-        None
+    if let Some(rest) = lower.strip_prefix("sdi") {
+        if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+            return sdi_device_for_vendor("sdi");
+        }
     }
+    None
 }
 
 /// Camera device nodes under `root` named `video<digits>`, sorted by index.
@@ -809,12 +1204,6 @@ mod platform {
     }
     use crate::win_kernel::CloseHandle;
 
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(key: P, sub: *const u16, options: u32, access: u32, result: *mut P) -> i32;
-        fn RegCloseKey(key: P) -> i32;
-    }
-
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(p: *mut u16);
@@ -825,8 +1214,6 @@ mod platform {
         fn MFEnumDeviceSources(attributes: P, activates: *mut *mut P, count: *mut u32) -> i32;
     }
 
-    const HKLM: P = (i32::MIN + 2) as isize as P;
-    const KEY_READ: u32 = 0x0002_0019;
     const SRCCOPY: u32 = 0x00CC_0020;
     const MDT_EFFECTIVE_DPI: i32 = 0;
     /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, a pseudo-handle value of -4.
@@ -1168,58 +1555,106 @@ mod platform {
         })
     }
 
-    fn registry_key_exists(sub: &str) -> bool {
-        let wide_name = wide(sub);
-        let mut key = std::ptr::null_mut();
-        // SAFETY: a valid machine-root pseudo-handle and a NUL-terminated wide
-        // sub-key name; RegOpenKeyExW only writes the output handle on success.
-        let opened = unsafe {
-            RegOpenKeyExW(
-                HKLM,
-                wide_name.as_ptr(),
-                0,
-                KEY_READ,
-                &mut key,
-            )
-        };
-        if opened == 0 && !key.is_null() {
-            // SAFETY: key was opened by the call above and is closed exactly once.
-            unsafe { RegCloseKey(key) };
-            true
-        } else {
-            false
-        }
-    }
-
-    fn dll_present(name: &str) -> bool {
-        let wide_name = wide(name);
-        // SAFETY: a NUL-terminated wide DLL name; a null result means the DLL
-        // is not installed, and any loaded module is released before returning.
-        unsafe {
-            let module = LoadLibraryExW(wide_name.as_ptr(), std::ptr::null_mut(), 0);
-            if module.is_null() {
-                false
-            } else {
-                FreeLibrary(module);
-                true
-            }
-        }
-    }
-
-    /// Probe for installed DeckLink and AJA driver-level SDI support.
+    /// Probe OS media capture devices that advertise broadcast
+    /// SDI support via neutral SDI naming or native 10-bit SDI pixel formats.
     pub fn probe_sdi_devices() -> Vec<SdiDevice> {
-        let mut found = Vec::new();
-        if dll_present("DeckLinkApi.dll") || registry_key_exists("SOFTWARE\\Blackmagic Design\\DeckLink") {
-            if let Some(device) = super::sdi_device_for_vendor("decklink") {
-                found.push(device);
+        super::probe_sdi_endpoints()
+            .into_iter()
+            .map(|ep| ep.device)
+            .collect()
+    }
+
+    /// Queried OS media capture capabilities for one video capture device.
+    #[derive(Clone, Debug, Default)]
+    pub struct MfDeviceQuery {
+        pub supported_pixel_formats: Vec<String>,
+        pub supports_10bit: bool,
+        pub supports_alpha_format: bool,
+        pub has_sdi_broadcast_fourcc: bool,
+        pub timecode_in: bool,
+    }
+
+    /// Inspect actual OS media capture types on one capture device
+    /// so reported pixel formats, 10-bit support, alpha support, and timecode
+    /// capability reflect real hardware support rather than hardcoded claims.
+    pub fn query_mf_sdi_capabilities(device: &super::CameraInfo) -> Option<MfDeviceQuery> {
+        use crate::media_mf::{g, SUB, V};
+        let reader = open_capture_device(device).ok()?;
+        let mut q = MfDeviceQuery::default();
+        // MF_MT_VIDEO_TIMECODE / SMPTE ancillary timecode marker GUID.
+        const MF_MT_ORIGINAL_4CC: crate::media_mf::G =
+            g(0xd7be3fe0_2bc7_492d_b843_61a1919b70c3);
+        const MF_MT_MPEG2_FLAGS: crate::media_mf::G =
+            g(0x31e3991d_f701_4b2f_b426_8ae3bda9e04b);
+        let _ = MF_MT_MPEG2_FLAGS;
+        for idx in 0..128u32 {
+            let Ok(Some(mt)) = reader.native_media_type(V, idx) else {
+                break;
+            };
+            let fourcc = mt.id(SUB);
+            let orig_fourcc = mt.get(MF_MT_ORIGINAL_4CC);
+            for code in [fourcc, orig_fourcc] {
+                if code == 0 {
+                    continue;
+                }
+                let bytes = code.to_le_bytes();
+                match &bytes {
+                    b"v210" | b"V210" => {
+                        q.supports_10bit = true;
+                        q.has_sdi_broadcast_fourcc = true;
+                        if !q.supported_pixel_formats.iter().any(|s| s == "v210") {
+                            q.supported_pixel_formats.push("v210".into());
+                        }
+                    }
+                    b"r210" | b"R210" | b"v216" | b"Y210" | b"P010" => {
+                        q.supports_10bit = true;
+                        q.has_sdi_broadcast_fourcc = true;
+                        let label = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                        if !q.supported_pixel_formats.iter().any(|s| s == &label) {
+                            q.supported_pixel_formats.push(label);
+                        }
+                    }
+                    b"HDYC" | b"UYVY" | b"2vuy" => {
+                        if &bytes == b"HDYC" {
+                            q.has_sdi_broadcast_fourcc = true;
+                        }
+                        if !q.supported_pixel_formats.iter().any(|s| s == "uyvy8") {
+                            q.supported_pixel_formats.push("uyvy8".into());
+                        }
+                    }
+                    b"YUY2" | b"YUYV" => {
+                        if !q.supported_pixel_formats.iter().any(|s| s == "yuyv8") {
+                            q.supported_pixel_formats.push("yuyv8".into());
+                        }
+                    }
+                    _ => {
+                        // D3DFMT_A8R8G8B8 = 21 (alpha), D3DFMT_X8R8G8B8 = 22 (RGB32)
+                        if code == 21 {
+                            q.supports_alpha_format = true;
+                            if !q.supported_pixel_formats.iter().any(|s| s == "bgra8") {
+                                q.supported_pixel_formats.push("bgra8".into());
+                            }
+                        } else if code == 22 {
+                            if !q.supported_pixel_formats.iter().any(|s| s == "bgra8") {
+                                q.supported_pixel_formats.push("bgra8".into());
+                            }
+                        }
+                    }
+                }
             }
         }
-        if dll_present("LibAJA.dll") || registry_key_exists("SOFTWARE\\AJA") {
-            if let Some(device) = super::sdi_device_for_vendor("aja") {
-                found.push(device);
+        // Check if the capture source exposes a secondary binary/ancillary stream
+        // (stream 1 or 2) carrying SMPTE timecode/VANC metadata.
+        const MF_MEDIATYPE_BINARY: u32 = 0x72178C25;
+        for stream_idx in 1..4u32 {
+            if let Ok(Some(mt)) = reader.native_media_type(stream_idx, 0) {
+                if mt.id(crate::media_mf::MAJOR) == MF_MEDIATYPE_BINARY {
+                    q.timecode_in = true;
+                    break;
+                }
             }
         }
-        found
+        Some(q)
     }
 
     macro_rules! vcall {
@@ -1250,7 +1685,7 @@ mod platform {
         mut visit: impl FnMut(&super::CameraInfo, P),
     ) -> Vec<super::CameraInfo> {
         let mut found = Vec::new();
-        // SAFETY: the session starts one COM apartment and Media Foundation for
+        // SAFETY: the session starts one COM apartment and OS media capture session for
         // this call and shuts both down on drop.
         let session = match crate::media_mf::Session::new() {
             Ok(s) => s,
@@ -1317,7 +1752,7 @@ mod platform {
         found
     }
 
-    /// Enumerate cameras and microphones through Media Foundation.
+    /// Enumerate cameras and microphones through the OS media capture API.
     pub fn list_cameras() -> Vec<super::CameraInfo> {
         let mut found = enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID, |_, _| {});
         found.extend(enumerate_mf(super::DeviceKind::Microphone, AUDCAP_GUID, |_, _| {}));
@@ -1358,6 +1793,66 @@ mod platform {
         reader
     }
 
+    /// List the video capture devices the platform exposes.
+    pub fn list_video_capture_devices() -> Vec<super::CaptureDeviceInfo> {
+        let mut found = Vec::new();
+        enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID, |device, _| {
+            found.push(super::CaptureDeviceInfo {
+                index: device.index,
+                name: device.name.clone(),
+                path: String::new(),
+                driver: String::new(),
+                card: String::new(),
+                bus: String::new(),
+            });
+        });
+        found
+    }
+
+    /// Open one video capture device and keep its media source beside the
+    /// reader, so the camera controls the source exposes stay reachable.
+    pub fn open_capture_source(device: &super::CameraInfo) -> Result<(P, crate::media_mf::C), String> {
+        use crate::media_mf::{g, C, G};
+        const MEDIA_SOURCE: G = g(0x279a808d_aec7_40c8_9c6b_a6b492c78a66);
+        let subtype = match device.kind {
+            super::DeviceKind::Camera => VIDCAP_GUID,
+            super::DeviceKind::Microphone => AUDCAP_GUID,
+        };
+        let mut opened: Result<(P, C), String> =
+            Err(format!("{} is no longer connected", device.name));
+        enumerate_mf(device.kind, subtype, |candidate, activate| {
+            if candidate != device {
+                return;
+            }
+            let mut source: P = std::ptr::null_mut();
+            // SAFETY: IMFActivate::ActivateObject follows IMFAttributes at
+            // slot 33. The enumerator owns activate until this callback exits.
+            let hr = vcall!(activate, 33, *const G => &MEDIA_SOURCE, *mut P => &mut source);
+            if hr < 0 || source.is_null() {
+                opened = Err(format!("Cannot open {} ({hr:#x})", device.name));
+                return;
+            }
+            // SAFETY: ActivateObject returned an owned IMFMediaSource. The
+            // reader takes its own reference and this one is released below.
+            let reader = unsafe { C::from_device(source) };
+            match reader {
+                Ok(reader) => {
+                    // SAFETY: the source is live and AddRef returns one owned
+                    // reference the caller releases.
+                    vcall!(source, 1);
+                    opened = Ok((source, reader));
+                }
+                Err(error) => {
+                    // SAFETY: the source is live and Shutdown releases it.
+                    vcall!(source, 12);
+                    opened = Err(error);
+                }
+            }
+            vcall!(source, 2);
+        });
+        opened
+    }
+
     // The in-house window observer. A window event hook is installed out of
     // context, so the observer never enters the target process and never has
     // to share an address space with the game.
@@ -1387,10 +1882,7 @@ mod platform {
         fn GetCursorPos(point: *mut Point) -> i32;
     }
 
-    #[link(name = "dwmapi")]
-    extern "system" {
-        fn DwmGetWindowAttribute(window: H, attribute: u32, value: *mut u32, size: u32) -> i32;
-    }
+    use crate::win_dwm::DwmGetWindowAttribute;
 
     const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
     const EVENT_OBJECT_REORDER: u32 = 0x8004;
@@ -1463,7 +1955,14 @@ mod platform {
         // still reports it as visible.
         let mut cloaked = 0u32;
         // SAFETY: the attribute value is a u32 out parameter of the documented size.
-        let _ = unsafe { DwmGetWindowAttribute(window, DWMWA_CLOAKED, &mut cloaked, 4) };
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                window,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast::<std::ffi::c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
         let visible = visible && cloaked == 0;
         let rect = super::CaptureRect::new(
             bounds.l,
@@ -1758,6 +2257,36 @@ mod platform {
         display: x11::P,
         root: x11::H,
         bounds: CaptureRect,
+        options: super::WindowCaptureOptions,
+    }
+
+    fn composite_xfixes_cursor_onto_bgra(
+        display: x11::P,
+        bgra: &mut [u8],
+        w: usize,
+        h: usize,
+        origin_x: i32,
+        origin_y: i32,
+    ) {
+        let Some(img) = x11::safe_XFixesGetCursorImage(display) else {
+            return;
+        };
+        let cw = usize::from(img.width);
+        let ch = usize::from(img.height);
+        if cw > 0 && ch > 0 {
+            let dst_x = i32::from(img.x) - i32::from(img.xhot) - origin_x;
+            let dst_y = i32::from(img.y) - i32::from(img.yhot) - origin_y;
+            let _ = super::alpha_blend_argb_cursor_onto_bgra(
+                bgra,
+                w,
+                h,
+                &img.pixels,
+                cw,
+                ch,
+                dst_x,
+                dst_y,
+            );
+        }
     }
 
     // SAFETY: Each `X11CaptureSession` exclusively owns its pure-Rust X11
@@ -1766,6 +2295,10 @@ mod platform {
 
     impl X11CaptureSession {
         pub fn open() -> super::R<Self> {
+            Self::open_with_options(super::WindowCaptureOptions::default())
+        }
+
+        pub fn open_with_options(options: super::WindowCaptureOptions) -> super::R<Self> {
             let display = open_display_resilient();
             if display.is_null() {
                 return Err(
@@ -1779,6 +2312,7 @@ mod platform {
                 display,
                 root,
                 bounds,
+                options,
             })
         }
 
@@ -1787,7 +2321,132 @@ mod platform {
         }
 
         pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> super::R<(usize, usize, Vec<u8>)> {
-            capture_region_on_display(self.display, self.root, rect)
+            let (w, h, mut bgra) = capture_region_on_display(self.display, self.root, rect)?;
+            if self.options.capture_cursor {
+                let origin_x = rect.x.max(self.bounds.x);
+                let origin_y = rect.y.max(self.bounds.y);
+                composite_xfixes_cursor_onto_bgra(
+                    self.display,
+                    &mut bgra,
+                    w,
+                    h,
+                    origin_x,
+                    origin_y,
+                );
+            }
+            Ok((w, h, bgra))
+        }
+
+        pub fn capture_window_bgra(
+            &mut self,
+            window_id: u64,
+            rect_override: Option<CaptureRect>,
+        ) -> super::R<super::WindowCaptureFrame> {
+            use super::{WindowCaptureFrame, WindowCaptureMethod as M};
+            let attr = x11::safe_XGetWindowAttributes(self.display, window_id as x11::H)
+                .ok_or_else(|| format!("X11 window {window_id} is unavailable"))?;
+            if attr.width < 2 || attr.height < 2 {
+                return Err(format!("X11 window {window_id} is unavailable"));
+            }
+            let (wx, wy, _) = x11::safe_XTranslateCoordinates(
+                self.display,
+                window_id as x11::H,
+                self.root,
+                0,
+                0,
+            )
+            .unwrap_or((attr.x, attr.y, 0));
+            let win_rect = rect_override.unwrap_or_else(|| {
+                CaptureRect::new(wx, wy, attr.width as u32, attr.height as u32).even()
+            });
+            let try_composite = || -> super::R<(usize, usize, Vec<u8>, i32, i32)> {
+                let sub_x = (win_rect.x - wx).max(0);
+                let sub_y = (win_rect.y - wy).max(0);
+                let max_w = (attr.width - sub_x).max(0) as u32;
+                let max_h = (attr.height - sub_y).max(0) as u32;
+                let w = win_rect.width.min(max_w) & !1;
+                let h = win_rect.height.min(max_h) & !1;
+                if w < 2 || h < 2 {
+                    return Err("X11 window capture rectangle collapsed below 2x2".into());
+                }
+                let bgra = x11::safe_XCompositeCaptureWindowBgra(
+                    self.display,
+                    window_id as x11::H,
+                    sub_x,
+                    sub_y,
+                    w,
+                    h,
+                )?;
+                Ok((w as usize, h as usize, bgra, wx + sub_x, wy + sub_y))
+            };
+
+            let prefer_composite = matches!(self.options.method, M::Auto | M::X11Composite);
+            let (w, h, mut bgra, origin_x, origin_y, method_used, fallback_reason) =
+                if prefer_composite {
+                    match try_composite() {
+                        Ok((w, h, bgra, ox, oy)) => {
+                            (w, h, bgra, ox, oy, M::X11Composite, None)
+                        }
+                        Err(err) => {
+                            let (w, h, bgra) =
+                                capture_region_on_display(self.display, self.root, win_rect)?;
+                            let reason = if self.options.method == M::X11Composite {
+                                Some(format!(
+                                    "requested 'x11_composite' unavailable ({err}); fell back to 'x11_ximage'"
+                                ))
+                            } else {
+                                None
+                            };
+                            (
+                                w,
+                                h,
+                                bgra,
+                                win_rect.x.max(self.bounds.x),
+                                win_rect.y.max(self.bounds.y),
+                                M::X11XImage,
+                                reason,
+                            )
+                        }
+                    }
+                } else {
+                    let (w, h, bgra) =
+                        capture_region_on_display(self.display, self.root, win_rect)?;
+                    let reason = if self.options.method != M::X11XImage {
+                        Some(format!(
+                            "requested '{}' unavailable on X11; fell back to 'x11_ximage'",
+                            self.options.method.as_str()
+                        ))
+                    } else {
+                        None
+                    };
+                    (
+                        w,
+                        h,
+                        bgra,
+                        win_rect.x.max(self.bounds.x),
+                        win_rect.y.max(self.bounds.y),
+                        M::X11XImage,
+                        reason,
+                    )
+                };
+
+            if self.options.capture_cursor {
+                composite_xfixes_cursor_onto_bgra(
+                    self.display,
+                    &mut bgra,
+                    w,
+                    h,
+                    origin_x,
+                    origin_y,
+                );
+            }
+            Ok(WindowCaptureFrame {
+                width: w,
+                height: h,
+                bgra,
+                method_used,
+                fallback_reason,
+            })
         }
     }
 
@@ -2220,7 +2879,7 @@ mod platform {
         true
     }
 
-    /// Probe for Blackmagic `/dev/blackmagic*` and AJA `/dev/aja*` device nodes.
+    /// Probe for Linux `/dev/sdi*` device nodes.
     pub fn probe_sdi_devices() -> Vec<SdiDevice> {
         super::sdi_devices_under(std::path::Path::new("/dev"))
     }
@@ -2586,6 +3245,110 @@ pub fn capture_region_bgra(rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
     }
 }
 
+/// Grab one virtual-screen region using the chosen `WindowCaptureMethod` and
+/// `capture_cursor` option, returning the captured BGRA frame and actual method used.
+pub fn capture_region_bgra_with_options(
+    rect: CaptureRect,
+    options: WindowCaptureOptions,
+) -> R<WindowCaptureFrame> {
+    #[cfg(windows)]
+    {
+        crate::capture_win::capture_region_bgra_with_options(rect, options)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut session = LinuxDisplaySession::open_with_options(options)?;
+        let (width, height, bgra) = session.capture_region_bgra(rect)?;
+        Ok(WindowCaptureFrame {
+            width,
+            height,
+            bgra,
+            method_used: session.method_used(),
+            fallback_reason: session.fallback_reason().map(str::to_owned),
+        })
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (rect, options);
+        Err("no screen capture path on this platform".to_string())
+    }
+}
+
+/// Grab one top-level window (by OS window identifier / HWND) using the chosen
+/// `WindowCaptureMethod` and `capture_cursor` option, returning the captured BGRA
+/// frame and actual method used.
+pub fn capture_window_bgra_with_options(
+    window_id: u64,
+    rect_override: Option<CaptureRect>,
+    options: WindowCaptureOptions,
+) -> R<WindowCaptureFrame> {
+    #[cfg(windows)]
+    {
+        let hwnd = window_id as crate::capture_win::H;
+        if hwnd <= 0 {
+            return Err("Window capture requires a positive HWND".into());
+        }
+        let target = rect_override
+            .or_else(|| crate::capture_win::window_bounds(hwnd))
+            .ok_or_else(|| format!("Window {window_id} has no readable bounds"))?
+            .even();
+        if target.width < 2 || target.height < 2 {
+            return Err(format!(
+                "Window {window_id} bounds {}x{} are too small to capture",
+                target.width, target.height
+            ));
+        }
+        let w = target.width as usize;
+        let h = target.height as usize;
+        let mut bgra = vec![0u8; w * h * 4];
+        let (method_used, fallback_reason) = crate::capture_win::capture_window_bgra_with_options(
+            hwnd,
+            w as i32,
+            h as i32,
+            &mut bgra,
+            options,
+        )?;
+        Ok(WindowCaptureFrame {
+            width: w,
+            height: h,
+            bgra,
+            method_used,
+            fallback_reason,
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if matches!(
+            options.method,
+            WindowCaptureMethod::WaylandPipeWire | WindowCaptureMethod::Auto
+        ) && crate::wayland_pipewire::is_wayland_session()
+        {
+            if let Ok(mut pw) =
+                crate::wayland_pipewire::WaylandPipeWireSession::open_with_cursor(
+                    options.capture_cursor,
+                )
+            {
+                let rect = rect_override.unwrap_or_else(|| pw.bounds()).even();
+                let (width, height, bgra) = pw.capture_region_bgra(rect)?;
+                return Ok(WindowCaptureFrame {
+                    width,
+                    height,
+                    bgra,
+                    method_used: WindowCaptureMethod::WaylandPipeWire,
+                    fallback_reason: None,
+                });
+            }
+        }
+        let mut session = platform::X11CaptureSession::open_with_options(options)?;
+        session.capture_window_bgra(window_id, rect_override)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (window_id, rect_override, options);
+        Err("no window capture path on this platform".to_string())
+    }
+}
+
 #[cfg(windows)]
 pub use platform::open_capture_device;
 
@@ -2596,42 +3359,133 @@ pub use platform::X11CaptureSession;
 /// Unified Linux persistent display capture session: prefers pure-Rust Wayland
 /// capture (`zwlr_screencopy_manager_v1` / `xdg-desktop-portal` + PipeWire
 /// socket wire protocol) when running under Wayland, and falls back seamlessly
-/// to `X11CaptureSession`.
+/// to `X11CaptureSession`, honoring `WindowCaptureMethod` and `capture_cursor`.
 #[cfg(target_os = "linux")]
 pub enum LinuxDisplaySession {
-    WaylandPipeWire(crate::wayland_pipewire::WaylandPipeWireSession),
-    X11(platform::X11CaptureSession),
+    WaylandPipeWire {
+        session: crate::wayland_pipewire::WaylandPipeWireSession,
+        fallback_reason: Option<String>,
+    },
+    X11 {
+        session: platform::X11CaptureSession,
+        method_used: WindowCaptureMethod,
+        fallback_reason: Option<String>,
+    },
 }
 
 #[cfg(target_os = "linux")]
 impl LinuxDisplaySession {
     pub fn open() -> R<Self> {
-        if crate::wayland_pipewire::is_wayland_session() {
-            if let Ok(pw) = crate::wayland_pipewire::WaylandPipeWireSession::open() {
-                return Ok(Self::WaylandPipeWire(pw));
+        Self::open_with_options(WindowCaptureOptions::default())
+    }
+
+    pub fn open_with_options(options: WindowCaptureOptions) -> R<Self> {
+        let want_wayland = match options.method {
+            WindowCaptureMethod::WaylandPipeWire => true,
+            WindowCaptureMethod::Auto => crate::wayland_pipewire::is_wayland_session(),
+            _ => false,
+        };
+        let mut fallback_reason = None;
+        if want_wayland {
+            match crate::wayland_pipewire::WaylandPipeWireSession::open_with_cursor(
+                options.capture_cursor,
+            ) {
+                Ok(session) => {
+                    return Ok(Self::WaylandPipeWire {
+                        session,
+                        fallback_reason: None,
+                    });
+                }
+                Err(err) => {
+                    if options.method == WindowCaptureMethod::WaylandPipeWire {
+                        fallback_reason = Some(format!(
+                            "requested 'wayland_pipewire' unavailable ({err}); fell back to 'x11_ximage'"
+                        ));
+                    }
+                }
             }
+        } else if !matches!(
+            options.method,
+            WindowCaptureMethod::Auto
+                | WindowCaptureMethod::X11XImage
+                | WindowCaptureMethod::X11Composite
+        ) {
+            fallback_reason = Some(format!(
+                "requested '{}' is not native on Linux; fell back to 'x11_ximage'",
+                options.method.as_str()
+            ));
         }
-        Ok(Self::X11(platform::X11CaptureSession::open()?))
+        let session = platform::X11CaptureSession::open_with_options(options)?;
+        // Display/region capture on X11 always reads the root drawable via
+        // XGetImage (`X11XImage`); `X11Composite` only applies to window
+        // targets (handled by `capture_window_bgra`). Never claim `X11Composite`
+        // for a display-region session.
+        let (resolved_method, target_fallback) = options.method.resolve_for_target(false);
+        let method_used = match resolved_method {
+            WindowCaptureMethod::X11XImage => WindowCaptureMethod::X11XImage,
+            _ => WindowCaptureMethod::X11XImage,
+        };
+        let fallback_reason = fallback_reason.or(target_fallback);
+        Ok(Self::X11 {
+            session,
+            method_used,
+            fallback_reason,
+        })
+    }
+
+    pub fn method_used(&self) -> WindowCaptureMethod {
+        match self {
+            Self::WaylandPipeWire { .. } => WindowCaptureMethod::WaylandPipeWire,
+            Self::X11 { method_used, .. } => *method_used,
+        }
+    }
+
+    pub fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::WaylandPipeWire { fallback_reason, .. } => fallback_reason.as_deref(),
+            Self::X11 { fallback_reason, .. } => fallback_reason.as_deref(),
+        }
     }
 
     pub fn backend_label(&self) -> &'static str {
         match self {
-            Self::WaylandPipeWire(_) => "Wayland PipeWire ScreenCast",
-            Self::X11(_) => "X11",
+            Self::WaylandPipeWire { .. } => "Wayland PipeWire ScreenCast",
+            Self::X11 { .. } => "X11",
         }
     }
 
     pub fn capture_region_bgra(&mut self, rect: CaptureRect) -> R<(usize, usize, Vec<u8>)> {
         match self {
-            Self::WaylandPipeWire(pw) => pw.capture_region_bgra(rect),
-            Self::X11(x11) => x11.capture_region_bgra(rect),
+            Self::WaylandPipeWire { session, .. } => session.capture_region_bgra(rect),
+            Self::X11 { session, .. } => session.capture_region_bgra(rect),
+        }
+    }
+
+    pub fn capture_window_bgra(
+        &mut self,
+        window_id: u64,
+        rect_override: Option<CaptureRect>,
+    ) -> R<WindowCaptureFrame> {
+        match self {
+            Self::WaylandPipeWire { session, fallback_reason } => {
+                let rect = rect_override.unwrap_or_else(|| session.bounds()).even();
+                let (width, height, bgra) = session.capture_region_bgra(rect)?;
+                Ok(WindowCaptureFrame {
+                    width,
+                    height,
+                    bgra,
+                    method_used: WindowCaptureMethod::WaylandPipeWire,
+                    fallback_reason: fallback_reason.clone(),
+                })
+            }
+            Self::X11 { session, .. } => session.capture_window_bgra(window_id, rect_override),
         }
     }
 
     pub fn bounds(&self) -> CaptureRect {
         match self {
-            Self::WaylandPipeWire(pw) => pw.bounds(),
-            Self::X11(x11) => x11.bounds(),
+            Self::WaylandPipeWire { session, .. } => session.bounds(),
+            Self::X11 { session, .. } => session.bounds(),
         }
     }
 }
@@ -2666,7 +3520,7 @@ pub fn set_dpi_awareness() -> bool {
     }
 }
 
-/// Probe for installed DeckLink and AJA driver-level SDI support.
+/// Probe for broadcast SDI devices on this host.
 pub fn probe_sdi_devices() -> Vec<SdiDevice> {
     #[cfg(windows)]
     {
@@ -2674,12 +3528,175 @@ pub fn probe_sdi_devices() -> Vec<SdiDevice> {
     }
     #[cfg(target_os = "linux")]
     {
-        platform::probe_sdi_devices()
+        probe_sdi_endpoints()
+            .into_iter()
+            .map(|ep| ep.device)
+            .collect()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
     }
+}
+
+/// Finalize `key_fill` capability across a set of probed live SDI endpoints:
+/// key/fill is supported only when an endpoint natively carries an alpha pixel
+/// format OR at least two live SDI video capture endpoints exist for dual-link
+/// fill + key pairing. Never fabricates capability on a lone non-alpha endpoint.
+pub fn finalize_sdi_endpoint_key_fill(endpoints: &mut [SdiEndpoint], alpha_flags: &[bool]) {
+    let live_video_count = endpoints
+        .iter()
+        .filter(|ep| ep.live_capture_supported && ep.video_device.is_some())
+        .count();
+    let dual_link_available = live_video_count >= 2;
+    for (idx, ep) in endpoints.iter_mut().enumerate() {
+        if ep.live_capture_supported {
+            let has_alpha = alpha_flags.get(idx).copied().unwrap_or(false);
+            ep.device.key_fill = has_alpha || dual_link_available;
+        } else {
+            ep.device.key_fill = false;
+        }
+    }
+}
+
+/// Probe OS-level SDI capture endpoints (live OS media capture / V4L2 handles
+/// paired with embedded audio endpoints) and query real device capabilities
+/// rather than hardcoding capability flags.
+pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
+    let mut endpoints = Vec::new();
+    let mut alpha_flags = Vec::new();
+    let cameras = list_cameras();
+    let audio_devices: Vec<CameraInfo> = cameras
+        .iter()
+        .filter(|c| c.kind == DeviceKind::Microphone)
+        .cloned()
+        .collect();
+
+    #[cfg(windows)]
+    {
+        for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
+            let name_match = classify_sdi_vendor(&cam.name).is_some();
+            // Skip probing virtual cameras; for real cameras, inspect native
+            // OS media capture types when name matches SDI or when
+            // checking for broadcast v210/HDYC SDI hardware.
+            let lower = cam.name.to_ascii_lowercase();
+            if lower.contains("virtual") || lower.contains("loopback") {
+                continue;
+            }
+            let queried = platform::query_mf_sdi_capabilities(cam);
+            let is_sdi = name_match
+                || queried
+                    .as_ref()
+                    .is_some_and(|q| q.has_sdi_broadcast_fourcc);
+            if is_sdi {
+                let audio = pair_sdi_audio_device(cam, &audio_devices);
+                let idx = endpoints.len();
+                let (supported_pixel_formats, supports_10bit, supports_alpha, timecode_in, cap_src) =
+                    match queried {
+                        Some(q) => (
+                            q.supported_pixel_formats,
+                            q.supports_10bit,
+                            q.supports_alpha_format,
+                            q.timecode_in,
+                            "media_foundation_media_types",
+                        ),
+                        None => (Vec::new(), false, false, false, "media_foundation_unqueried"),
+                    };
+                endpoints.push(SdiEndpoint {
+                    id: format!("sdi:{idx}"),
+                    device: SdiDevice {
+                        vendor: "SDI".to_owned(),
+                        model: cam.name.clone(),
+                        timecode_in,
+                        timecode_out: false,
+                        key_fill: supports_alpha,
+                    },
+                    video_device: Some(cam.clone()),
+                    audio_device: audio,
+                    node_path: None,
+                    transport_kind: "media_foundation",
+                    supports_10bit,
+                    supported_pixel_formats,
+                    live_capture_supported: true,
+                    capability_source: cap_src,
+                });
+                alpha_flags.push(supports_alpha);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
+            let sys_name = std::fs::read_to_string(format!(
+                "/sys/class/video4linux/video{}/name",
+                cam.index
+            ))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+            let name_match = classify_sdi_vendor(&sys_name).is_some();
+            if let Ok(v4l2_caps) = crate::v4l2_sdi::probe_v4l2_device(&cam.name, name_match) {
+                if v4l2_caps.is_sdi_capable {
+                    let idx = endpoints.len();
+                    let model = if !v4l2_caps.card.is_empty() {
+                        v4l2_caps.card.clone()
+                    } else if !sys_name.is_empty() {
+                        sys_name
+                    } else {
+                        cam.name.clone()
+                    };
+                    endpoints.push(SdiEndpoint {
+                        id: format!("sdi:{idx}"),
+                        device: SdiDevice {
+                            vendor: "SDI".to_owned(),
+                            model,
+                            timecode_in: v4l2_caps.timecode_in,
+                            timecode_out: v4l2_caps.timecode_out,
+                            key_fill: v4l2_caps.supports_alpha_format,
+                        },
+                        video_device: Some(cam.clone()),
+                        audio_device: None,
+                        node_path: Some(cam.name.clone()),
+                        transport_kind: "v4l2",
+                        supports_10bit: v4l2_caps.supports_10bit,
+                        supported_pixel_formats: v4l2_caps.supported_pixel_formats,
+                        live_capture_supported: v4l2_caps.supports_capture,
+                        capability_source: "v4l2_ioctl",
+                    });
+                    alpha_flags.push(v4l2_caps.supports_alpha_format);
+                }
+            }
+        }
+
+        // Include any unattached Linux `/dev/sdi*` driver nodes honestly as
+        // driver-only unverified endpoints without fabricating capabilities.
+        for dev in platform::probe_sdi_devices() {
+            let already = endpoints
+                .iter()
+                .any(|ep| ep.device.model.eq_ignore_ascii_case(&dev.model));
+            if !already {
+                let idx = endpoints.len();
+                endpoints.push(SdiEndpoint {
+                    id: format!("sdi:{idx}"),
+                    device: dev,
+                    video_device: None,
+                    audio_device: None,
+                    node_path: None,
+                    transport_kind: "driver_only",
+                    supports_10bit: false,
+                    supported_pixel_formats: Vec::new(),
+                    live_capture_supported: false,
+                    capability_source: "driver_node_unverified",
+                });
+                alpha_flags.push(false);
+            }
+        }
+    }
+
+    finalize_sdi_endpoint_key_fill(&mut endpoints, &alpha_flags);
+    let _ = audio_devices;
+    endpoints
 }
 
 /// Enumerate cameras and microphones.
@@ -2712,6 +3729,1504 @@ pub fn active_window_info() -> Option<(String, String)> {
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         None
+    }
+}
+
+/// A video capture device the engine can open: a UVC webcam, an HDMI or USB
+/// capture card, or a composite or S-video grabber.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CaptureDeviceInfo {
+    pub index: u32,
+    pub name: String,
+    pub path: String,
+    pub driver: String,
+    pub card: String,
+    pub bus: String,
+}
+
+/// One frame rate a device reports for a frame size. A discrete rate carries
+/// its numerator and denominator; a stepwise device reports a range instead.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFrameRate {
+    pub numerator: u32,
+    pub denominator: u32,
+    pub stepwise: bool,
+    pub minimum: (u32, u32),
+    pub maximum: (u32, u32),
+    pub step: (u32, u32),
+}
+
+impl DeviceFrameRate {
+    /// The rate in whole frames per second, or zero when the device reports a
+    /// rate below one frame per second or a range instead of one rate.
+    pub fn frames_per_second(&self) -> u32 {
+        if self.denominator == 0 {
+            return 0;
+        }
+        self.numerator / self.denominator.max(1)
+    }
+}
+
+/// The pixel formats the operating system capture interfaces name, carried as
+/// four-character codes.
+pub mod fourcc {
+    pub const YUYV: u32 = 0x5659_5559;
+    pub const UYVY: u32 = 0x5956_5955;
+    pub const NV12: u32 = 0x3231_564E;
+    pub const NV21: u32 = 0x3132_564E;
+    pub const NV16: u32 = 0x3631_564E;
+    pub const NV61: u32 = 0x3136_564E;
+    pub const YU12: u32 = 0x3231_5559;
+    pub const YV12: u32 = 0x3231_5659;
+    pub const RGB24: u32 = 0x3342_4752;
+    pub const BGR24: u32 = 0x3352_4742;
+    pub const RGB32: u32 = 0x3442_4752;
+    pub const BGR32: u32 = 0x3452_4742;
+    pub const MJPEG: u32 = 0x4750_4A4D;
+}
+
+/// One frame size a device reports for a pixel format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFrameSize {
+    pub width: u32,
+    pub height: u32,
+    pub stepwise: bool,
+    pub minimum_width: u32,
+    pub maximum_width: u32,
+    pub step_width: u32,
+    pub minimum_height: u32,
+    pub maximum_height: u32,
+    pub step_height: u32,
+    pub rates: Vec<DeviceFrameRate>,
+}
+
+/// One pixel format a device exposes, with every frame size and rate it
+/// supports for that format.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceFormat {
+    pub index: u32,
+    pub fourcc: u32,
+    pub name: String,
+    pub sizes: Vec<DeviceFrameSize>,
+}
+
+/// One physical or logical input a device routes to the capture stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceInput {
+    pub index: u32,
+    pub name: String,
+    pub kind: u32,
+    pub status: u32,
+}
+
+/// One named entry of a menu control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceControlMenuEntry {
+    pub index: u32,
+    pub name: String,
+    pub value: i64,
+}
+
+/// One camera control a device exposes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceControl {
+    pub id: u32,
+    pub name: String,
+    pub kind: u32,
+    pub minimum: i64,
+    pub maximum: i64,
+    pub step: i64,
+    pub default: i64,
+    pub value: i64,
+    pub flags: u32,
+    pub menu: Vec<DeviceControlMenuEntry>,
+}
+
+/// Everything a device reports about itself: its pixel formats with the frame
+/// sizes and rates each supports, its inputs and its camera controls.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceCapabilities {
+    pub formats: Vec<DeviceFormat>,
+    pub inputs: Vec<DeviceInput>,
+    pub controls: Vec<DeviceControl>,
+}
+
+/// The picture settings one capture session asks the device for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureRequest {
+    pub width: u32,
+    pub height: u32,
+    pub fourcc: u32,
+    pub rate_numerator: u32,
+    pub rate_denominator: u32,
+    pub input: Option<u32>,
+}
+
+/// One captured picture in the pixel format the device delivered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaptureFrame {
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    pub fourcc: u32,
+    pub pts_ms: u64,
+    pub data: Vec<u8>,
+}
+
+/// List every video capture device the operating system exposes.
+pub fn list_capture_devices() -> Vec<CaptureDeviceInfo> {
+    capture_runtime::list_devices()
+}
+
+/// Read one device's pixel formats, inputs and camera controls.
+pub fn device_capabilities(info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+    capture_runtime::capabilities(info)
+}
+
+/// A live capture session on one device.
+pub struct CaptureSession {
+    runtime: capture_runtime::Session,
+}
+
+impl CaptureSession {
+    /// Open the device and start delivering pictures in the requested format.
+    pub fn open(info: &CaptureDeviceInfo, request: &CaptureRequest) -> R<Self> {
+        Ok(Self {
+            runtime: capture_runtime::Session::open(info, request)?,
+        })
+    }
+
+    /// The next picture the device delivered, or `None` when none arrived.
+    pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+        self.runtime.read_frame()
+    }
+
+    /// Write one camera control on the running device.
+    pub fn set_control(&mut self, id: u32, value: i64) -> R<()> {
+        self.runtime.set_control(id, value)
+    }
+
+    /// Read one camera control back from the running device.
+    pub fn control_value(&self, id: u32) -> R<i64> {
+        self.runtime.control_value(id)
+    }
+
+    /// The frame interval the device negotiated, in milliseconds.
+    pub fn frame_interval_ms(&self) -> u64 {
+        self.runtime.frame_interval_ms()
+    }
+
+    /// Stop the stream and release the device.
+    pub fn stop(&mut self) {
+        self.runtime.stop();
+    }
+}
+
+impl Drop for CaptureSession {
+    fn drop(&mut self) {
+        self.runtime.stop();
+    }
+}
+
+// SAFETY: a session owns its device descriptor, its mmap mappings and its
+// buffers outright and no second owner shares them, so handing a session to
+// another thread hands the whole capture with it. The capture worker in the
+// product crate records on its own thread and stops it through a flag.
+unsafe impl Send for CaptureSession {}
+
+/// The video capture device runtime for platforms without one.
+#[cfg(not(any(windows, target_os = "linux")))]
+mod capture_runtime {
+    use super::{
+        CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, R,
+    };
+
+    pub fn list_devices() -> Vec<CaptureDeviceInfo> {
+        Vec::new()
+    }
+
+    pub fn capabilities(_info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+        Err("Video capture devices are not exposed on this platform".into())
+    }
+
+    pub struct Session;
+
+    impl Session {
+        pub fn open(_info: &CaptureDeviceInfo, _request: &CaptureRequest) -> R<Self> {
+            Err("Video capture devices are not exposed on this platform".into())
+        }
+        pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+            Ok(None)
+        }
+        pub fn set_control(&mut self, _id: u32, _value: i64) -> R<()> {
+            Err("Video capture devices are not exposed on this platform".into())
+        }
+        pub fn control_value(&self, _id: u32) -> R<i64> {
+            Err("Video capture devices are not exposed on this platform".into())
+        }
+        pub fn frame_interval_ms(&self) -> u64 {
+            0
+        }
+        pub fn stop(&mut self) {}
+    }
+}
+
+/// The Linux video capture device runtime, built on the kernel's V4L2
+/// interface. Every unsafe block stays in this module.
+#[cfg(target_os = "linux")]
+mod capture_runtime {
+    #![allow(non_snake_case)]
+    use super::{
+        CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, DeviceControl,
+        DeviceControlMenuEntry, DeviceFormat, DeviceFrameRate, DeviceFrameSize, DeviceInput, R,
+    };
+    use std::collections::VecDeque;
+    use std::ffi::{c_char, c_int, c_ulong, c_void, CString};
+    use std::ptr;
+    use std::time::Instant;
+
+    const O_RDWR: c_int = 0o2;
+    const O_NONBLOCK: c_int = 0o4000;
+    const PROT_READ: c_int = 0o1;
+    const PROT_WRITE: c_int = 0o2;
+    const MAP_SHARED: c_int = 0o01;
+    const POLLIN: i16 = 0x001;
+
+    const V4L2_BUF_TYPE_VIDEO_CAPTURE: u32 = 1;
+    const V4L2_MEMORY_MMAP: u32 = 1;
+    const V4L2_FIELD_NONE: u32 = 1;
+    const V4L2_CAP_VIDEO_CAPTURE: u32 = 0x0000_0001;
+    const V4L2_CAP_STREAMING: u32 = 0x0400_0000;
+    // linux/videodev2.h numbers both the frame-size and frame-interval type
+    // enums DISCRETE = 1, CONTINUOUS = 2, STEPWISE = 3.
+    const V4L2_FRMSIZE_TYPE_DISCRETE: u32 = 1;
+    const V4L2_FRMSIZE_TYPE_CONTINUOUS: u32 = 2;
+    const V4L2_FRMSIZE_TYPE_STEPWISE: u32 = 3;
+    const V4L2_FRMIVAL_TYPE_DISCRETE: u32 = 1;
+    const V4L2_FRMIVAL_TYPE_CONTINUOUS: u32 = 2;
+    const V4L2_FRMIVAL_TYPE_STEPWISE: u32 = 3;
+    const V4L2_CTRL_FLAG_NEXT_CTRL: u32 = 0x8000_0000;
+    const V4L2_CTRL_TYPE_INTEGER: u32 = 1;
+    const V4L2_CTRL_TYPE_BOOLEAN: u32 = 2;
+    const V4L2_CTRL_TYPE_MENU: u32 = 3;
+    const V4L2_CTRL_TYPE_INTEGER64: u32 = 5;
+    const V4L2_CAP_TIMEPERFRAME: u32 = 0x0000_1000;
+    const V4L2_MODE_HIGHQUALITY: u32 = 0x0000_0001;
+
+    const VIDIOC_QUERYCAP: c_ulong = 0x8068_5600;
+    const VIDIOC_ENUM_FMT: c_ulong = 0xC040_5602;
+    const VIDIOC_S_FMT: c_ulong = 0xC0D0_5605;
+    const VIDIOC_REQBUFS: c_ulong = 0xC014_5608;
+    const VIDIOC_QUERYBUF: c_ulong = 0xC058_5609;
+    const VIDIOC_S_PARM: c_ulong = 0xC0CC_5616;
+    const VIDIOC_S_CTRL: c_ulong = 0xC008_561C;
+    const VIDIOC_G_CTRL: c_ulong = 0xC008_561B;
+    const VIDIOC_QBUF: c_ulong = 0xC058_560F;
+    const VIDIOC_DQBUF: c_ulong = 0xC058_5611;
+    const VIDIOC_STREAMON: c_ulong = 0x4004_5612;
+    const VIDIOC_STREAMOFF: c_ulong = 0x4004_5613;
+    const VIDIOC_S_INPUT: c_ulong = 0xC004_5627;
+    const VIDIOC_QUERYCTRL: c_ulong = 0xC044_5624;
+    const VIDIOC_QUERYMENU: c_ulong = 0xC02C_5625;
+    const VIDIOC_ENUMINPUT: c_ulong = 0xC050_561A;
+    const VIDIOC_ENUM_FRAMESIZES: c_ulong = 0xC02C_564A;
+    const VIDIOC_ENUM_FRAMEINTERVALS: c_ulong = 0xC034_564B;
+
+    const BUFFER_COUNT: u32 = 4;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Capability {
+        driver: [u8; 16],
+        card: [u8; 32],
+        bus_info: [u8; 32],
+        version: u32,
+        capabilities: u32,
+        device_caps: u32,
+        reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FrameSize {
+        index: u32,
+        pixel_format: u32,
+        kind: u32,
+        values: [u32; 6],
+        reserved: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FrameInterval {
+        index: u32,
+        pixel_format: u32,
+        width: u32,
+        height: u32,
+        kind: u32,
+        values: [u32; 6],
+        reserved: [u32; 2],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Input {
+        index: u32,
+        name: [u8; 32],
+        kind: u32,
+        audioset: u32,
+        tuner: u32,
+        standard: u64,
+        status: u32,
+        capabilities: u32,
+        reserved: [u32; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct QueryControl {
+        id: u32,
+        kind: u32,
+        name: [u8; 32],
+        minimum: i32,
+        maximum: i32,
+        step: i32,
+        default_value: i32,
+        flags: u32,
+        reserved: [u32; 2],
+    }
+
+    #[repr(C, packed)]
+    #[derive(Default, Clone, Copy)]
+    struct QueryMenu {
+        id: u32,
+        index: u32,
+        payload: [u8; 32],
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Control {
+        id: u32,
+        value: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct PixelFormat {
+        width: u32,
+        height: u32,
+        pixel_format: u32,
+        field: u32,
+        bytes_per_line: u32,
+        size_image: u32,
+        color_space: u32,
+        priv_: u32,
+        flags: u32,
+        ycbcr_enc: u32,
+        quantization: u32,
+        xfer_func: u32,
+    }
+
+    #[repr(C)]
+    struct Format {
+        kind: u32,
+        pad: [u8; 4],
+        pix: PixelFormat,
+        rest: [u8; 152],
+    }
+
+    impl Default for Format {
+        fn default() -> Self {
+            Self {
+                kind: 0,
+                pad: [0; 4],
+                pix: PixelFormat::default(),
+                rest: [0; 152],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct CaptureParameter {
+        capability: u32,
+        capture_mode: u32,
+        time_per_frame_numerator: u32,
+        time_per_frame_denominator: u32,
+        extended_mode: u32,
+        read_buffers: u32,
+        reserved: [u32; 4],
+    }
+
+    #[repr(C)]
+    struct StreamParameter {
+        kind: u32,
+        capture: CaptureParameter,
+        rest: [u8; 160],
+    }
+
+    impl Default for StreamParameter {
+        fn default() -> Self {
+            Self {
+                kind: 0,
+                capture: CaptureParameter::default(),
+                rest: [0; 160],
+            }
+        }
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct RequestBuffers {
+        count: u32,
+        kind: u32,
+        memory: u32,
+        capabilities: u32,
+        flags: u8,
+        reserved: [u8; 3],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct TimeCode {
+        kind: u32,
+        flags: u32,
+        frames: u8,
+        seconds: u8,
+        minutes: u8,
+        hours: u8,
+        user_bits: [u8; 4],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Buffer {
+        index: u32,
+        kind: u32,
+        bytes_used: u32,
+        flags: u32,
+        field: u32,
+        timestamp_seconds: i64,
+        timestamp_microseconds: i64,
+        time_code: TimeCode,
+        sequence: u32,
+        memory: u32,
+        offset: u64,
+        length: u32,
+        reserved_2: u32,
+        reserved: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct PollSet {
+        fd: c_int,
+        events: i16,
+        revents: i16,
+    }
+
+    #[link(name = "c")]
+    extern "C" {
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
+        fn close(fd: c_int) -> c_int;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
+        fn mmap(
+            addr: *mut c_void,
+            length: usize,
+            prot: c_int,
+            flags: c_int,
+            fd: c_int,
+            offset: i64,
+        ) -> *mut c_void;
+        fn munmap(addr: *mut c_void, length: usize) -> c_int;
+        fn poll(set: *mut PollSet, count: usize, timeout: c_int) -> c_int;
+    }
+
+    fn errno_text(what: &str) -> String {
+        format!("{what}: {}", std::io::Error::last_os_error())
+    }
+
+    fn text(bytes: &[u8]) -> String {
+        let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+    }
+
+    fn path_of(info: &CaptureDeviceInfo) -> R<CString> {
+        if info.path.is_empty() {
+            return Err(format!("{} has no device node", info.name));
+        }
+        CString::new(info.path.clone()).map_err(|_| "The device path holds a NUL byte".to_owned())
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct FormatDescriptor {
+        index: u32,
+        kind: u32,
+        flags: u32,
+        description: [u8; 32],
+        pixel_format: u32,
+        media_bus_code: u32,
+        reserved: [u32; 3],
+    }
+
+    fn query_capability(fd: c_int) -> R<Capability> {
+        let mut capability = Capability::default();
+        // SAFETY: the file descriptor is open and `capability` outlives the call.
+        let code = unsafe { ioctl(fd, VIDIOC_QUERYCAP, &mut capability as *mut Capability) };
+        if code < 0 {
+            return Err(errno_text("The device does not answer a capability query"));
+        }
+        Ok(capability)
+    }
+
+    fn captures_video(capability: &Capability) -> bool {
+        let caps = if capability.device_caps != 0 {
+            capability.device_caps
+        } else {
+            capability.capabilities
+        };
+        caps & V4L2_CAP_VIDEO_CAPTURE != 0 && caps & V4L2_CAP_STREAMING != 0
+    }
+
+    pub fn list_devices() -> Vec<CaptureDeviceInfo> {
+        let mut found = Vec::new();
+        let directory = match std::fs::read_dir("/dev") {
+            Ok(directory) => directory,
+            Err(_) => return found,
+        };
+        let mut nodes: Vec<(String, std::path::PathBuf)> = Vec::new();
+        use std::os::unix::fs::FileTypeExt;
+        for entry in directory.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with("video") {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = match std::fs::metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(_) => continue,
+            };
+            // Only a character device node carries a V4L2 interface.
+            if !metadata.file_type().is_char_device() {
+                continue;
+            }
+            nodes.push((name, path));
+        }
+        nodes.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in nodes {
+            let Ok(path_text) = CString::new(path.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: the path is NUL terminated and the descriptor is closed below.
+            let fd = unsafe { open(path_text.as_ptr(), O_RDWR | O_NONBLOCK) };
+            if fd < 0 {
+                continue;
+            }
+            let capability = query_capability(fd);
+            // SAFETY: the descriptor came from `open` above.
+            unsafe { close(fd) };
+            let Ok(capability) = capability else { continue };
+            if !captures_video(&capability) {
+                continue;
+            }
+            let card = text(&capability.card);
+            found.push(CaptureDeviceInfo {
+                index: found.len() as u32,
+                name: if card.is_empty() {
+                    name
+                } else {
+                    card.clone()
+                },
+                path: path.to_string_lossy().into_owned(),
+                driver: text(&capability.driver),
+                card,
+                bus: text(&capability.bus_info),
+            });
+        }
+        found
+    }
+
+    fn enumerate_formats(fd: c_int) -> R<Vec<DeviceFormat>> {
+        let mut formats = Vec::new();
+        for index in 0u32.. {
+            let mut descriptor = FormatDescriptor::default();
+            descriptor.index = index;
+            descriptor.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            // SAFETY: the descriptor is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_ENUM_FMT, &mut descriptor as *mut FormatDescriptor) };
+            if code < 0 {
+                break;
+            }
+            let sizes = enumerate_sizes(fd, descriptor.pixel_format)?;
+            formats.push(DeviceFormat {
+                index,
+                fourcc: descriptor.pixel_format,
+                name: text(&descriptor.description),
+                sizes,
+            });
+        }
+        Ok(formats)
+    }
+
+    fn enumerate_sizes(fd: c_int, pixel_format: u32) -> R<Vec<DeviceFrameSize>> {
+        let mut sizes = Vec::new();
+        for index in 0u32.. {
+            let mut size = FrameSize::default();
+            size.index = index;
+            size.pixel_format = pixel_format;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &mut size as *mut FrameSize) };
+            if code < 0 {
+                break;
+            }
+            match size.kind {
+                V4L2_FRMSIZE_TYPE_DISCRETE => {
+                    let width = size.values[0];
+                    let height = size.values[1];
+                    let rates = enumerate_intervals(fd, pixel_format, width, height)?;
+                    sizes.push(DeviceFrameSize {
+                        width,
+                        height,
+                        stepwise: false,
+                        minimum_width: width,
+                        maximum_width: width,
+                        step_width: 0,
+                        minimum_height: height,
+                        maximum_height: height,
+                        step_height: 0,
+                        rates,
+                    });
+                }
+                // A continuous device answers with the one range that covers
+                // every size it accepts, so there is no discrete size to list.
+                V4L2_FRMSIZE_TYPE_CONTINUOUS => {}
+                V4L2_FRMSIZE_TYPE_STEPWISE => {
+                    let (minimum_width, maximum_width, step_width) =
+                        (size.values[0], size.values[1], size.values[2]);
+                    let (minimum_height, maximum_height, step_height) =
+                        (size.values[3], size.values[4], size.values[5]);
+                    let rates = enumerate_intervals(
+                        fd,
+                        pixel_format,
+                        maximum_width.max(minimum_width),
+                        maximum_height.max(minimum_height),
+                    )?;
+                    sizes.push(DeviceFrameSize {
+                        width: minimum_width,
+                        height: minimum_height,
+                        stepwise: true,
+                        minimum_width,
+                        maximum_width,
+                        step_width,
+                        minimum_height,
+                        maximum_height,
+                        step_height,
+                        rates,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(sizes)
+    }
+
+    fn enumerate_intervals(
+        fd: c_int,
+        pixel_format: u32,
+        width: u32,
+        height: u32,
+    ) -> R<Vec<DeviceFrameRate>> {
+        let mut rates = Vec::new();
+        for index in 0u32.. {
+            let mut interval = FrameInterval::default();
+            interval.index = index;
+            interval.pixel_format = pixel_format;
+            interval.width = width;
+            interval.height = height;
+            // SAFETY: the request is initialized and outlives the call.
+            let code =
+                unsafe { ioctl(fd, VIDIOC_ENUM_FRAMEINTERVALS, &mut interval as *mut FrameInterval) };
+            if code < 0 {
+                break;
+            }
+            // The kernel answers with a frame interval, the seconds one
+            // picture occupies. The product carries a rate everywhere else,
+            // so each fraction is turned over here and never again below.
+            let rate = |numer: u32, denom: u32| (denom, numer);
+            match interval.kind {
+                V4L2_FRMIVAL_TYPE_DISCRETE => {
+                    let (numerator, denominator) =
+                        rate(interval.values[0], interval.values[1]);
+                    rates.push(DeviceFrameRate {
+                        numerator,
+                        denominator,
+                        stepwise: false,
+                        minimum: (numerator, denominator),
+                        maximum: (numerator, denominator),
+                        step: (0, 0),
+                    })
+                }
+                // A continuous device reports the one interval range that
+                // covers every rate it accepts, so there is no discrete rate.
+                V4L2_FRMIVAL_TYPE_CONTINUOUS => {}
+                // The longest interval in a stepwise range is its slowest
+                // rate and the shortest its fastest, so the bounds swap.
+                V4L2_FRMIVAL_TYPE_STEPWISE => {
+                    let slowest = rate(interval.values[2], interval.values[3]);
+                    let fastest = rate(interval.values[0], interval.values[1]);
+                    rates.push(DeviceFrameRate {
+                        numerator: 0,
+                        denominator: 0,
+                        stepwise: true,
+                        minimum: slowest,
+                        maximum: fastest,
+                        step: rate(interval.values[4], interval.values[5]),
+                    })
+                }
+                _ => {}
+            }
+        }
+        Ok(rates)
+    }
+
+    fn enumerate_inputs(fd: c_int) -> R<Vec<DeviceInput>> {
+        let mut inputs = Vec::new();
+        for index in 0u32.. {
+            let mut input = Input::default();
+            input.index = index;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_ENUMINPUT, &mut input as *mut Input) };
+            if code < 0 {
+                break;
+            }
+            inputs.push(DeviceInput {
+                index,
+                name: text(&input.name),
+                kind: input.kind,
+                status: input.status,
+            });
+        }
+        Ok(inputs)
+    }
+
+    fn enumerate_controls(fd: c_int) -> R<Vec<DeviceControl>> {
+        let mut controls = Vec::new();
+        let mut id = V4L2_CTRL_FLAG_NEXT_CTRL;
+        loop {
+            let mut query = QueryControl::default();
+            query.id = id;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(fd, VIDIOC_QUERYCTRL, &mut query as *mut QueryControl) };
+            if code < 0 {
+                // The driver has no further control to describe.
+                break;
+            }
+            let kind = match query.kind {
+                V4L2_CTRL_TYPE_INTEGER => 0,
+                V4L2_CTRL_TYPE_BOOLEAN => 1,
+                V4L2_CTRL_TYPE_MENU => 2,
+                V4L2_CTRL_TYPE_INTEGER64 => 3,
+                _ => 4,
+            };
+            let mut menu = Vec::new();
+            if kind == 2 || kind == 3 {
+                for entry in 0u32.. {
+                    let mut item = QueryMenu::default();
+                    item.id = query.id;
+                    item.index = entry;
+                    // SAFETY: the request is initialized and outlives the call.
+                    let item_code =
+                        unsafe { ioctl(fd, VIDIOC_QUERYMENU, &mut item as *mut QueryMenu) };
+                    if item_code < 0 {
+                        break;
+                    }
+                    menu.push(DeviceControlMenuEntry {
+                        index: entry,
+                        name: text(&item.payload),
+                        value: if kind == 3 {
+                            i64::from_le_bytes(item.payload[..8].try_into().unwrap_or([0; 8]))
+                        } else {
+                            i64::from(entry)
+                        },
+                    });
+                }
+            }
+            let value = {
+                let mut control = Control::default();
+                control.id = query.id;
+                // SAFETY: the request is initialized and outlives the call.
+                let value_code = unsafe { ioctl(fd, VIDIOC_G_CTRL, &mut control as *mut Control) };
+                if value_code < 0 {
+                    i64::from(query.default_value)
+                } else {
+                    i64::from(control.value)
+                }
+            };
+            controls.push(DeviceControl {
+                id: query.id,
+                name: text(&query.name),
+                kind,
+                minimum: i64::from(query.minimum),
+                maximum: i64::from(query.maximum),
+                step: i64::from(query.step),
+                default: i64::from(query.default_value),
+                value,
+                flags: query.flags,
+                menu,
+            });
+            id = query.id | V4L2_CTRL_FLAG_NEXT_CTRL;
+        }
+        Ok(controls)
+    }
+
+    pub fn capabilities(info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+        let path = path_of(info)?;
+        // SAFETY: the path is NUL terminated and the descriptor is closed below.
+        let fd = unsafe { open(path.as_ptr(), O_RDWR | O_NONBLOCK) };
+        if fd < 0 {
+            return Err(errno_text(&format!("Cannot open {}", info.path)));
+        }
+        let result = (|| {
+            let capability = query_capability(fd)?;
+            let caps = if capability.device_caps != 0 {
+                capability.device_caps
+            } else {
+                capability.capabilities
+            };
+            if caps & V4L2_CAP_VIDEO_CAPTURE == 0 {
+                return Err(format!("{} does not capture video", info.name));
+            }
+            Ok(DeviceCapabilities {
+                formats: enumerate_formats(fd)?,
+                inputs: enumerate_inputs(fd)?,
+                controls: enumerate_controls(fd)?,
+            })
+        })();
+        // SAFETY: the descriptor came from `open` above.
+        unsafe { close(fd) };
+        result
+    }
+
+    struct Mapped {
+        address: *mut c_void,
+        length: usize,
+    }
+
+    pub struct Session {
+        fd: c_int,
+        mapped: Vec<Mapped>,
+        queued: VecDeque<u32>,
+        captured: VecDeque<u32>,
+        width: u32,
+        height: u32,
+        stride: u32,
+        pixel_format: u32,
+        interval_ms: u64,
+        started: Instant,
+        stopped: bool,
+    }
+
+    impl Session {
+        pub fn open(info: &CaptureDeviceInfo, request: &CaptureRequest) -> R<Self> {
+            let path = path_of(info)?;
+            // SAFETY: the path is NUL terminated; the descriptor lives in the session.
+            let fd = unsafe { open(path.as_ptr(), O_RDWR | O_NONBLOCK) };
+            if fd < 0 {
+                return Err(errno_text(&format!("Cannot open {}", info.path)));
+            }
+            let mut session = Session {
+                fd,
+                mapped: Vec::new(),
+                queued: VecDeque::new(),
+                captured: VecDeque::new(),
+                width: request.width,
+                height: request.height,
+                stride: 0,
+                pixel_format: request.fourcc,
+                interval_ms: 33,
+                started: Instant::now(),
+                stopped: false,
+            };
+            if let Err(error) = session.configure(request) {
+                session.teardown();
+                return Err(error);
+            }
+            Ok(session)
+        }
+
+        fn configure(&mut self, request: &CaptureRequest) -> R<()> {
+            if let Some(input) = request.input {
+                let mut selection = Input::default();
+                selection.index = input;
+                // SAFETY: the request is initialized and outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_S_INPUT, &mut selection as *mut Input) };
+                if code < 0 {
+                    return Err(errno_text(&format!("Cannot select input {input}")));
+                }
+            }
+            let mut format = Format::default();
+            format.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            format.pix.width = request.width;
+            format.pix.height = request.height;
+            format.pix.pixel_format = request.fourcc;
+            format.pix.field = V4L2_FIELD_NONE;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_S_FMT, &mut format as *mut Format) };
+            if code < 0 {
+                return Err(errno_text("The device refuses the requested picture format"));
+            }
+            self.width = format.pix.width.max(1);
+            self.height = format.pix.height.max(1);
+            self.stride = if format.pix.bytes_per_line > 0 {
+                format.pix.bytes_per_line
+            } else {
+                self.width * bytes_per_pixel(request.fourcc).max(1)
+            };
+            self.pixel_format = format.pix.pixel_format;
+
+            let mut parameter = StreamParameter::default();
+            parameter.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            parameter.capture.capability = V4L2_CAP_TIMEPERFRAME;
+            parameter.capture.capture_mode = V4L2_MODE_HIGHQUALITY;
+            parameter.capture.time_per_frame_numerator = request.rate_denominator.max(1);
+            parameter.capture.time_per_frame_denominator = request.rate_numerator.max(1);
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_S_PARM, &mut parameter as *mut StreamParameter) };
+            if code >= 0 {
+                self.interval_ms = interval_milliseconds(
+                    request.rate_numerator,
+                    request.rate_denominator,
+                );
+            }
+
+            let mut buffers = RequestBuffers::default();
+            buffers.count = BUFFER_COUNT;
+            buffers.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buffers.memory = V4L2_MEMORY_MMAP;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_REQBUFS, &mut buffers as *mut RequestBuffers) };
+            if code < 0 || buffers.count == 0 {
+                return Err(errno_text("The device cannot map capture buffers"));
+            }
+            for index in 0..buffers.count {
+                let mut buffer = Buffer::default();
+                buffer.index = index;
+                buffer.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                buffer.memory = V4L2_MEMORY_MMAP;
+                // SAFETY: the request is initialized and outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_QUERYBUF, &mut buffer as *mut Buffer) };
+                if code < 0 {
+                    return Err(errno_text("The device cannot describe a capture buffer"));
+                }
+                let length = buffer.length.max(1) as usize;
+                // SAFETY: the offset and length come from the driver for this buffer.
+                let address = unsafe {
+                    mmap(
+                        ptr::null_mut(),
+                        length,
+                        PROT_READ | PROT_WRITE,
+                        MAP_SHARED,
+                        self.fd,
+                        buffer.offset as i64,
+                    )
+                };
+                if address == ptr::null_mut() {
+                    return Err(errno_text("The capture buffer cannot be mapped"));
+                }
+                self.mapped.push(Mapped {
+                    address,
+                    length,
+                });
+                let mut queue = buffer;
+                queue.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                // SAFETY: the buffer is mapped and the request outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_QBUF, &mut queue as *mut Buffer) };
+                if code < 0 {
+                    return Err(errno_text("The device refuses a queued capture buffer"));
+                }
+                self.queued.push_back(index);
+            }
+            let mut kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            // SAFETY: the buffer type outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_STREAMON, &mut kind as *mut u32) };
+            if code < 0 {
+                return Err(errno_text("The capture stream will not start"));
+            }
+            Ok(())
+        }
+
+        fn dequeue(&mut self) -> R<Option<CaptureFrame>> {
+            let mut buffer = Buffer::default();
+            buffer.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buffer.memory = V4L2_MEMORY_MMAP;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_DQBUF, &mut buffer as *mut Buffer) };
+            if code < 0 {
+                return Ok(None);
+            }
+            let index = buffer.index as usize;
+            let Some(mapped) = self.mapped.get(index) else {
+                return Ok(None);
+            };
+            let used = if buffer.bytes_used > 0 {
+                buffer.bytes_used as usize
+            } else {
+                mapped.length
+            };
+            let used = used.min(mapped.length);
+            // SAFETY: the mapping covers `length` bytes and `used` is within it.
+            let data = unsafe {
+                std::slice::from_raw_parts(mapped.address as *const u8, used).to_vec()
+            };
+            let elapsed = self.started.elapsed().as_millis() as u64;
+            let pts_ms = if buffer.timestamp_seconds > 0 || buffer.timestamp_microseconds > 0 {
+                (buffer.timestamp_seconds.max(0) as u64) * 1000
+                    + (buffer.timestamp_microseconds.max(0) as u64) / 1000
+            } else {
+                elapsed
+            };
+            self.captured.push_back(buffer.index);
+            let frame = CaptureFrame {
+                width: self.width,
+                height: self.height,
+                stride: self.stride,
+                fourcc: self.pixel_format,
+                pts_ms,
+                data,
+            };
+            Ok(Some(frame))
+        }
+
+        fn requeue(&mut self) -> R<()> {
+            while let Some(index) = self.captured.pop_front() {
+                let slot = index as usize;
+                let mut buffer = Buffer::default();
+                buffer.index = index;
+                buffer.kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+                buffer.memory = V4L2_MEMORY_MMAP;
+                // SAFETY: the index names a mapped buffer and the request outlives the call.
+                let code = unsafe { ioctl(self.fd, VIDIOC_QBUF, &mut buffer as *mut Buffer) };
+                if code < 0 {
+                    return Err(errno_text("A capture buffer cannot be returned to the device"));
+                }
+                self.queued.push_back(index);
+                let _ = slot;
+            }
+            Ok(())
+        }
+
+        pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+            if self.stopped {
+                return Ok(None);
+            }
+            if self.captured.is_empty() {
+                let mut set = PollSet::default();
+                set.fd = self.fd;
+                set.events = POLLIN;
+                // SAFETY: the poll set is initialized and outlives the call.
+                let ready = unsafe { poll(&mut set, 1, self.interval_ms.min(1000) as c_int) };
+                if ready < 0 {
+                    return Err(errno_text("The capture stream stopped answering"));
+                }
+                if ready == 0 {
+                    return Ok(None);
+                }
+            }
+            let frame = self.dequeue()?;
+            self.requeue()?;
+            Ok(frame)
+        }
+
+        pub fn set_control(&mut self, id: u32, value: i64) -> R<()> {
+            let mut control = Control::default();
+            control.id = id;
+            control.value = value as i32;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_S_CTRL, &mut control as *mut Control) };
+            if code < 0 {
+                return Err(errno_text(&format!("The device refuses control {id:#x}")));
+            }
+            Ok(())
+        }
+
+        pub fn control_value(&self, id: u32) -> R<i64> {
+            let mut control = Control::default();
+            control.id = id;
+            // SAFETY: the request is initialized and outlives the call.
+            let code = unsafe { ioctl(self.fd, VIDIOC_G_CTRL, &mut control as *mut Control) };
+            if code < 0 {
+                return Err(errno_text(&format!("The device does not report control {id:#x}")));
+            }
+            Ok(i64::from(control.value))
+        }
+
+        pub fn frame_interval_ms(&self) -> u64 {
+            self.interval_ms
+        }
+
+        fn teardown(&mut self) {
+            if self.stopped {
+                return;
+            }
+            self.stopped = true;
+            let mut kind = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            // SAFETY: the buffer type outlives the call.
+            unsafe { ioctl(self.fd, VIDIOC_STREAMOFF, &mut kind as *mut u32) };
+            for mapped in self.mapped.drain(..) {
+                // SAFETY: the mapping came from `mmap` with this length.
+                unsafe { munmap(mapped.address, mapped.length) };
+            }
+            // SAFETY: the descriptor came from `open`.
+            unsafe { close(self.fd) };
+        }
+
+        pub fn stop(&mut self) {
+            self.teardown();
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.teardown();
+        }
+    }
+
+    fn bytes_per_pixel(fourcc: u32) -> u32 {
+        use super::fourcc as F;
+        match fourcc {
+            F::YUYV | F::UYVY | F::NV16 | F::NV61 => 2,
+            F::NV12 | F::NV21 | F::YU12 | F::YV12 => 1,
+            F::RGB24 | F::BGR24 => 3,
+            F::RGB32 | F::BGR32 | F::MJPEG => 4,
+            _ => 1,
+        }
+    }
+
+    fn interval_milliseconds(numerator: u32, denominator: u32) -> u64 {
+        let numerator = numerator.max(1) as u64;
+        let denominator = denominator.max(1) as u64;
+        ((denominator * 1000 + numerator - 1) / numerator).max(1)
+    }
+}
+
+/// The Windows video capture device runtime, built on Media Foundation. Every
+/// unsafe block stays in this module.
+#[cfg(windows)]
+mod capture_runtime {
+    #![allow(non_snake_case)]
+    use super::{
+        CaptureDeviceInfo, CaptureFrame, CaptureRequest, DeviceCapabilities, DeviceControl,
+        DeviceControlMenuEntry, DeviceFormat, DeviceFrameRate, DeviceFrameSize, R,
+    };
+    use crate::media_mf as mf;
+    use std::ffi::c_void;
+
+    type P = *mut c_void;
+
+    macro_rules! vcall {
+        ($o:expr, $i:expr $(, $t:ty => $v:expr)* $(,)?) => {{
+            let ptr: P = $o;
+            let f: unsafe extern "system" fn(P, $($t),*) -> i32 =
+                unsafe { std::mem::transmute(*(*(ptr as *const *const P)).add($i)) };
+            unsafe { f(ptr, $($v),*) }
+        }};
+    }
+
+    /// The camera control interface a video proc amp source exposes.
+    const VIDEO_PROC_AMP: mf::G = mf::g(0xc6e13360_30ac_11d0_a18c_00a0c9118956);
+    /// The camera control interface a pan tilt zoom source exposes.
+    const CAMERA_CONTROL: mf::G = mf::g(0xc6e13370_30ac_11d0_a18c_00a0c9118956);
+
+    /// The major type every Media Foundation video format carries.
+    const MEDIA_TYPE_VIDEO: u32 = 0x7364_6976;
+
+    const PROC_AMP_BASE: u32 = 0x0000_0100;
+    const CAMERA_BASE: u32 = 0x0000_0200;
+
+    const PROC_AMP_NAMES: [&str; 10] = [
+        "Brightness",
+        "Contrast",
+        "Hue",
+        "Saturation",
+        "Sharpness",
+        "Gamma",
+        "Color Enable",
+        "White Balance",
+        "Backlight Compensation",
+        "Gain",
+    ];
+    const CAMERA_NAMES: [&str; 7] = [
+        "Pan",
+        "Tilt",
+        "Roll",
+        "Zoom",
+        "Exposure",
+        "Iris",
+        "Focus",
+    ];
+
+    fn query(source: P, iid: mf::G) -> Option<P> {
+        let mut out: P = std::ptr::null_mut();
+        // SAFETY: the source is live and slot 0 is IUnknown::QueryInterface.
+        let hr = vcall!(source, 0, *const mf::G => &iid, *mut P => &mut out);
+        if hr < 0 || out.is_null() {
+            return None;
+        }
+        Some(out)
+    }
+
+    fn control_table(source: P, base: u32, names: &[&str]) -> Vec<DeviceControl> {
+        let mut controls = Vec::new();
+        for (property, name) in names.iter().enumerate() {
+            let mut minimum = 0i32;
+            let mut maximum = 0i32;
+            let mut step = 0i32;
+            let mut default = 0i32;
+            let mut flags = 0i32;
+            // SAFETY: the interface is live and the five out pointers are valid.
+            let hr = vcall!(
+                source,
+                3,
+                i32 => property as i32,
+                *mut i32 => &mut minimum,
+                *mut i32 => &mut maximum,
+                *mut i32 => &mut step,
+                *mut i32 => &mut default,
+                *mut i32 => &mut flags
+            );
+            if hr < 0 {
+                continue;
+            }
+            let mut value = default;
+            let mut value_flags = 0i32;
+            // SAFETY: the interface is live and both out pointers are valid.
+            let value_hr = vcall!(
+                source,
+                4,
+                i32 => property as i32,
+                *mut i32 => &mut value,
+                *mut i32 => &mut value_flags
+            );
+            if value_hr < 0 {
+                value = default;
+            }
+            controls.push(DeviceControl {
+                id: base + property as u32,
+                name: (*name).to_owned(),
+                kind: 0,
+                minimum: i64::from(minimum),
+                maximum: i64::from(maximum),
+                step: i64::from(step),
+                default: i64::from(default),
+                value: i64::from(value),
+                flags: 0,
+                menu: Vec::<DeviceControlMenuEntry>::new(),
+            });
+        }
+        controls
+    }
+
+    pub fn list_devices() -> Vec<CaptureDeviceInfo> {
+        super::platform::list_video_capture_devices()
+    }
+
+    pub fn capabilities(info: &CaptureDeviceInfo) -> R<DeviceCapabilities> {
+        let device = super::CameraInfo {
+            index: info.index,
+            name: info.name.clone(),
+            kind: super::DeviceKind::Camera,
+        };
+        let (source, reader) = super::platform::open_capture_source(&device)?;
+        let mut formats: Vec<DeviceFormat> = Vec::new();
+        for index in 0u32.. {
+            let Ok(Some(kind)) = reader.native_media_type(mf::V, index) else {
+                break;
+            };
+            if kind.id(mf::MAJOR) != MEDIA_TYPE_VIDEO {
+                break;
+            }
+            let subtype = kind.id(mf::SUB);
+            let (width, height) = kind.ratio(mf::SIZE);
+            let (numerator, denominator) = kind.ratio(mf::RATE);
+            if width == 0 || height == 0 {
+                continue;
+            }
+            let rate = DeviceFrameRate {
+                numerator,
+                denominator,
+                stepwise: false,
+                minimum: (numerator, denominator),
+                maximum: (numerator, denominator),
+                step: (0, 0),
+            };
+            let size = DeviceFrameSize {
+                width,
+                height,
+                stepwise: false,
+                minimum_width: width,
+                maximum_width: width,
+                step_width: 0,
+                minimum_height: height,
+                maximum_height: height,
+                step_height: 0,
+                rates: vec![rate],
+            };
+            match formats.iter_mut().find(|f| f.fourcc == subtype) {
+                Some(format) => format.sizes.push(size),
+                None => formats.push(DeviceFormat {
+                    index: formats.len() as u32,
+                    fourcc: subtype,
+                    name: format!("{subtype:08X}"),
+                    sizes: vec![size],
+                }),
+            }
+        }
+        // SAFETY: the source is live for the lifetime of this call.
+        let mut controls = control_table(source, PROC_AMP_BASE, &PROC_AMP_NAMES);
+        // SAFETY: the source is live for the lifetime of this call.
+        controls.extend(control_table(source, CAMERA_BASE, &CAMERA_NAMES));
+        // SAFETY: the caller added one reference to the source above.
+        vcall!(source, 2);
+        Ok(DeviceCapabilities {
+            formats,
+            inputs: Vec::new(),
+            controls,
+        })
+    }
+
+    pub struct Session {
+        reader: mf::C,
+        proc_amp: Option<P>,
+        camera: Option<P>,
+        width: u32,
+        height: u32,
+        fourcc: u32,
+        interval_ms: u64,
+        started: std::time::Instant,
+        stopped: bool,
+    }
+
+    impl Session {
+        pub fn open(info: &CaptureDeviceInfo, request: &CaptureRequest) -> R<Self> {
+            let device = super::CameraInfo {
+                index: info.index,
+                name: info.name.clone(),
+                kind: super::DeviceKind::Camera,
+            };
+            let (source, reader) = super::platform::open_capture_source(&device)?;
+            let subtype = mf::kind(request.fourcc);
+            let media = mf::C::ty(mf::VID, subtype)?;
+            media.pair(mf::SIZE, (request.width, request.height))?;
+            media.pair(
+                mf::RATE,
+                (request.rate_numerator, request.rate_denominator),
+            )?;
+            reader.select(mf::V, true)?;
+            reader.set(mf::V, &media)?;
+            let interval = {
+                let numerator = request.rate_numerator.max(1) as u64;
+                let denominator = request.rate_denominator.max(1) as u64;
+                ((denominator * 1000 + numerator - 1) / numerator).max(1)
+            };
+            // SAFETY: the source is live; a missing control interface is simply
+            // absent and reported as no such control.
+            let proc_amp = query(source, VIDEO_PROC_AMP);
+            // SAFETY: the source is live.
+            let camera = query(source, CAMERA_CONTROL);
+            // SAFETY: the caller added one reference to the source above.
+            vcall!(source, 2);
+            Ok(Self {
+                reader,
+                proc_amp,
+                camera,
+                width: request.width,
+                height: request.height,
+                fourcc: request.fourcc,
+                interval_ms: interval,
+                started: std::time::Instant::now(),
+                stopped: false,
+            })
+        }
+
+        pub fn read_frame(&mut self) -> R<Option<CaptureFrame>> {
+            if self.stopped {
+                return Ok(None);
+            }
+            let (sample, timestamp, _flags) = self.reader.read(mf::V)?;
+            let data = sample.pixels(|bytes| Ok(bytes.to_vec()))?;
+            let pts_ms = if timestamp > 0 {
+                (timestamp / 10_000) as u64
+            } else {
+                self.started.elapsed().as_millis() as u64
+            };
+            Ok(Some(CaptureFrame {
+                width: self.width,
+                height: self.height,
+                stride: self.width * 2,
+                fourcc: self.fourcc,
+                pts_ms,
+                data,
+            }))
+        }
+
+        pub fn set_control(&mut self, id: u32, value: i64) -> R<()> {
+            let (source, property) = if id >= CAMERA_BASE {
+                (self.camera, id - CAMERA_BASE)
+            } else {
+                (self.proc_amp, id - PROC_AMP_BASE)
+            };
+            let Some(source) = source else {
+                return Err(format!("The device exposes no control {id:#x}"));
+            };
+            // SAFETY: the control interface is live and the value fits a long.
+            let hr = vcall!(source, 5, i32 => property as i32, i32 => value as i32, i32 => 0x2);
+            if hr < 0 {
+                return Err(format!("The device refuses control {id:#x} ({hr:#x})"));
+            }
+            Ok(())
+        }
+
+        pub fn control_value(&self, id: u32) -> R<i64> {
+            let (source, property) = if id >= CAMERA_BASE {
+                (self.camera, id - CAMERA_BASE)
+            } else {
+                (self.proc_amp, id - PROC_AMP_BASE)
+            };
+            let Some(source) = source else {
+                return Err(format!("The device exposes no control {id:#x}"));
+            };
+            let mut value = 0i32;
+            let mut flags = 0i32;
+            // SAFETY: the control interface is live and both out pointers are valid.
+            let hr = vcall!(
+                source,
+                4,
+                i32 => property as i32,
+                *mut i32 => &mut value,
+                *mut i32 => &mut flags
+            );
+            if hr < 0 {
+                return Err(format!("The device does not report control {id:#x}"));
+            }
+            Ok(i64::from(value))
+        }
+
+        pub fn frame_interval_ms(&self) -> u64 {
+            self.interval_ms
+        }
+
+        pub fn stop(&mut self) {
+            self.stopped = true;
+        }
+    }
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            self.stopped = true;
+        }
     }
 }
 
@@ -2818,26 +5333,110 @@ mod tests {
     }
 
     #[test]
-    fn sdi_node_scan_reports_decklink_and_aja() {
+    fn sdi_node_scan_reports_neutral_sdi_nodes_without_fabricating_caps() {
         let dir = temp_dir("sdi");
-        for name in ["blackmagic0", "blackmagic12", "ajantv1", "video0", "README"] {
+        for name in ["sdi0", "sdi12", "video0", "README"] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
         let found = sdi_devices_under(&dir);
         let vendors: Vec<&str> = found.iter().map(|d| d.vendor.as_str()).collect();
-        assert_eq!(vendors, vec!["AJA", "DeckLink", "DeckLink"]);
-        assert!(found.iter().all(|d| d.timecode_in && d.timecode_out && d.key_fill));
+        assert_eq!(vendors, vec!["SDI", "SDI"]);
+        assert!(
+            found
+                .iter()
+                .all(|d| !d.timecode_in && !d.timecode_out && !d.key_fill),
+            "unprobed driver nodes must not fabricate capability flags"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sdi_vendor_aliases_canonicalise() {
-        assert_eq!(sdi_device_for_vendor("decklink").unwrap().vendor, "DeckLink");
-        assert_eq!(sdi_device_for_vendor("Blackmagic").unwrap().vendor, "DeckLink");
-        assert_eq!(sdi_device_for_vendor("AJANTV1").unwrap().vendor, "AJA");
-        assert!(sdi_device_for_vendor("matrox").is_none());
-        assert!(sdi_probe_from_node("blackmagic7").is_some());
-        assert!(sdi_probe_from_node("ajantv1").is_some());
+    fn sdi_capture_name_classification_audio_pairing_and_key_fill_truthfulness() {
+        assert_eq!(classify_sdi_vendor("Broadcast 12G-SDI Input 1"), Some("SDI"));
+        assert_eq!(classify_sdi_vendor("3G-SDI Capture Channel 2"), Some("SDI"));
+        assert_eq!(classify_sdi_vendor("SMPTE Serial Digital In 1"), Some("SDI"));
+        assert_eq!(classify_sdi_vendor("Integrated Webcam"), None);
+        assert_eq!(classify_sdi_vendor("SDI Virtual Camera"), None);
+        assert_eq!(classify_sdi_vendor("USB Capture Dongle"), None);
+        assert!(is_sdi_capture_name("Quad-Link HD-SDI Input 3"));
+        assert!(!is_sdi_capture_name("USB HD Webcam"));
+
+        let vid = CameraInfo {
+            index: 0,
+            name: "Broadcast 12G-SDI Input 1".into(),
+            kind: DeviceKind::Camera,
+        };
+        let audio = vec![
+            CameraInfo {
+                index: 0,
+                name: "Headset Microphone".into(),
+                kind: DeviceKind::Microphone,
+            },
+            CameraInfo {
+                index: 1,
+                name: "Broadcast 12G-SDI Input 1 Audio".into(),
+                kind: DeviceKind::Microphone,
+            },
+        ];
+        let paired = pair_sdi_audio_device(&vid, &audio).expect("must pair SDI audio");
+        assert_eq!(paired.index, 1);
+
+        // Single non-alpha SDI endpoint must report key_fill = false; adding a second
+        // live SDI endpoint enables dual-link key/fill honestly.
+        let mut single = vec![SdiEndpoint {
+            id: "sdi:0".into(),
+            device: SdiDevice {
+                vendor: "SDI".into(),
+                model: "Broadcast 12G-SDI Input 1".into(),
+                timecode_in: false,
+                timecode_out: false,
+                key_fill: true,
+            },
+            video_device: Some(vid.clone()),
+            audio_device: None,
+            node_path: Some("/dev/video0".into()),
+            transport_kind: "v4l2",
+            supports_10bit: true,
+            supported_pixel_formats: vec!["v210".into()],
+            live_capture_supported: true,
+            capability_source: "v4l2_ioctl",
+        }];
+        finalize_sdi_endpoint_key_fill(&mut single, &[false]);
+        assert!(!single[0].device.key_fill, "single YUV-only SDI input has no key/fill");
+
+        single.push(SdiEndpoint {
+            id: "sdi:1".into(),
+            device: SdiDevice {
+                vendor: "SDI".into(),
+                model: "Broadcast 12G-SDI Input 2".into(),
+                timecode_in: false,
+                timecode_out: false,
+                key_fill: false,
+            },
+            video_device: Some(CameraInfo {
+                index: 1,
+                name: "Broadcast 12G-SDI Input 2".into(),
+                kind: DeviceKind::Camera,
+            }),
+            audio_device: None,
+            node_path: Some("/dev/video1".into()),
+            transport_kind: "v4l2",
+            supports_10bit: true,
+            supported_pixel_formats: vec!["v210".into()],
+            live_capture_supported: true,
+            capability_source: "v4l2_ioctl",
+        });
+        finalize_sdi_endpoint_key_fill(&mut single, &[false, false]);
+        assert!(single[0].device.key_fill && single[1].device.key_fill);
+    }
+
+    #[test]
+    fn sdi_neutral_interface_helpers_reject_non_sdi_nodes() {
+        assert_eq!(sdi_device_for_vendor("sdi").unwrap().vendor, "SDI");
+        assert_eq!(sdi_device_for_vendor("12gsdi").unwrap().vendor, "SDI");
+        assert!(sdi_device_for_vendor("webcam").is_none());
+        assert!(sdi_probe_from_node("sdi0").is_some());
+        assert!(sdi_probe_from_node("sdi7").is_some());
         assert!(sdi_probe_from_node("video0").is_none());
     }
 
