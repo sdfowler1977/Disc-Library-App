@@ -18,12 +18,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::mem::size_of;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -487,7 +487,8 @@ pub fn config_from_request(fields: &Map<String, Value>) -> R<SequenceConfig> {
         Some(image_name)
     };
     config.overwrite = field_bool(fields, "overwrite", false)?;
-    config.workers = field_uint(fields, "workers", 0)? as usize;
+    config.workers = usize::try_from(field_uint(fields, "workers", 0)?)
+        .map_err(|_| "the worker count exceeds the system's address range")?;
     let (resource_mode, memory_budget_bytes, yolo) = parse_budget_overrides(fields)?;
     config.resource_mode = resource_mode;
     config.memory_budget_bytes = memory_budget_bytes;
@@ -645,6 +646,8 @@ pub struct StreamBudget {
     pub workers: usize,
     /// Bounded in-flight channel depth between producer and workers.
     pub queue_capacity: usize,
+    /// Frames being encoded or waiting in the channel, excluding idle workers.
+    pipeline_slots: usize,
     /// Frame cache capacity for streaming video readers.
     pub reader_cache_frames: usize,
     /// Whether video readers evict cached frames after each load under tight budgets.
@@ -734,36 +737,26 @@ impl StreamBudget {
                 .unwrap_or(usize::MAX)
         };
 
-        // Honor explicit user-requested worker counts without clamping to host cores;
-        // when workers == 0, scale automatically (YOLO uses all host cores).
-        let workers = if mode.is_yolo() {
-            let base = if config.workers > 0 {
-                config.workers
-            } else {
-                host
-            };
-            base.min(target_frames).max(1)
+        let workers = if config.workers != 0 {
+            config.workers
+        } else if mode.is_yolo() {
+            host.min(target_frames)
         } else {
-            let base = if config.workers > 0 {
-                config.workers
-            } else {
-                auto_parallel_encodes(mode, host)
-            };
-            base.min(total_slots).min(target_frames).max(1)
+            auto_parallel_encodes(mode, host)
+                .min(total_slots)
+                .min(target_frames)
+                .max(1)
         };
 
-        let queue_capacity = if uncapped {
-            workers.saturating_mul(2)
-        } else {
-            total_slots
-                .saturating_sub(workers)
-                .min(workers.saturating_mul(2))
-        };
+        // Limit resident frames independently of the requested worker pool.
+        // At most two queued frames per worker can wait behind active work.
+        let pipeline_slots = total_slots.min(target_frames).min(workers.saturating_mul(3));
+        let queue_capacity = pipeline_slots.saturating_sub(workers);
 
         let (reader_cache_frames, clear_reader_cache_after_frame) = if uncapped {
             (source_frames.max(YOLO_MIN_READ_CACHE_FRAMES), false)
         } else {
-            let pipeline_bytes = ((workers + queue_capacity) as u64).saturating_mul(per_frame_bytes);
+            let pipeline_bytes = (pipeline_slots as u64).saturating_mul(per_frame_bytes);
             let cache_budget = available_for_pipeline.saturating_sub(pipeline_bytes);
             let cache_slots =
                 usize::try_from(cache_budget / decoded_frame_bytes.max(1)).unwrap_or(usize::MAX);
@@ -790,6 +783,7 @@ impl StreamBudget {
             manifest_bytes,
             workers,
             queue_capacity,
+            pipeline_slots,
             reader_cache_frames,
             clear_reader_cache_after_frame,
         })
@@ -798,8 +792,7 @@ impl StreamBudget {
     /// Active pipeline reservation in bytes for the in-flight working set plus planning metadata.
     fn pipeline_reservation_bytes(&self) -> u64 {
         let streaming = self.planning_bytes.saturating_add(
-            ((self.workers + self.queue_capacity).max(1) as u64)
-                .saturating_mul(self.per_frame_bytes),
+            (self.pipeline_slots as u64).saturating_mul(self.per_frame_bytes),
         );
         streaming.max(self.manifest_bytes)
     }
@@ -3192,10 +3185,14 @@ fn validate_sequence_plan(
                 "multi-frame export ({count} frames) collides on output file {name:?}; include {{frame}} or {{source_frame}} in name_pattern so every frame writes a distinct file"
             ));
         }
-        if !config.overwrite && candidate.exists() {
-            return Err(format!(
-                "{name} is already there; the export refuses to write over it"
-            ));
+        if !config.overwrite {
+            match fs::symlink_metadata(&candidate) {
+                Ok(_) => return Err(format!(
+                    "{name} is already there; the export refuses to write over it"
+                )),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("checking {}: {e}", candidate.display())),
+            }
         }
         if index == 0 {
             first_headerless = headerless(&name);
@@ -3205,6 +3202,36 @@ fn validate_sequence_plan(
         prev_name = Some(name);
     }
     Ok((first_headerless, first_source_frame, last_source_frame))
+}
+
+/// Never open an existing output for writing. Exclusive creation protects
+/// new frames even if a link appears after planning. For replacement, rename
+/// a completed sibling over the directory entry without following its target.
+fn write_frame(path: &Path, bytes: &[u8], overwrite: bool) -> std::io::Result<()> {
+    if !overwrite {
+        return File::create_new(path)?.write_all(bytes);
+    }
+
+    static NEXT_STAGE: AtomicU64 = AtomicU64::new(0);
+    let (stage, mut file) = loop {
+        let id = NEXT_STAGE.fetch_add(1, Ordering::Relaxed);
+        let stage = path.with_file_name(format!(".sgi-{}-{id}.tmp", std::process::id()));
+        if stage == path {
+            continue;
+        }
+        match File::create_new(&stage) {
+            Ok(file) => break (stage, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let result = file.write_all(bytes);
+    drop(file);
+    let result = result.and_then(|()| fs::rename(&stage, path));
+    if result.is_err() {
+        let _ = fs::remove_file(stage);
+    }
+    result
 }
 
 /// Writes the frames of the sequence into the output folder.
@@ -3241,9 +3268,10 @@ fn write_sequence(
 
     fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
 
-    let workers = budget.workers.max(1).min(count.max(1) as usize);
     let (sender, receiver) = mpsc::sync_channel::<Job>(budget.queue_capacity);
-    let receiver = Mutex::new(receiver);
+    let receiver = Arc::new(Mutex::new(receiver));
+    let (released, available) = mpsc::channel();
+    let slots = budget.pipeline_slots as u64;
     let failed = AtomicBool::new(false);
     let written: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::with_capacity(
         usize::try_from(count).unwrap_or(0),
@@ -3255,15 +3283,16 @@ fn write_sequence(
     let peak_resident = AtomicU64::new(budget.planning_bytes);
     let planning_base = budget.planning_bytes;
 
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            let receiver = &receiver;
+    thread::scope(|scope| -> R<()> {
+        for _ in 0..budget.workers {
+            let receiver = Arc::clone(&receiver);
+            let released = released.clone();
             let failed = &failed;
             let written = &written;
             let inflight_bytes = &inflight_bytes;
             let latest_cache_bytes = &latest_cache_bytes;
             let peak_resident = &peak_resident;
-            scope.spawn(move || loop {
+            let worker = move || loop {
                 if failed.load(Ordering::Relaxed) {
                     break;
                 }
@@ -3281,12 +3310,6 @@ fn write_sequence(
                     if path.parent() != Some(output) {
                         return Err(format!(
                             "output file {:?} escapes the selected output directory",
-                            job.name
-                        ));
-                    }
-                    if path.exists() && !config.overwrite {
-                        return Err(format!(
-                            "{} is already there; the export refuses to write over it",
                             job.name
                         ));
                     }
@@ -3310,7 +3333,7 @@ fn write_sequence(
                     // resident capacity of `bytes` while writing to disk.
                     encode_guard.resize(bytes.capacity() as u64);
                     let encoded_len = bytes.len() as u64;
-                    let write_res = fs::write(&path, &bytes)
+                    let write_res = write_frame(&path, &bytes, config.overwrite)
                         .map_err(|e| format!("writing {}: {e}", job.name));
                     drop(bytes);
                     drop(encode_guard);
@@ -3330,12 +3353,25 @@ fn write_sequence(
                         if guard.is_none() {
                             *guard = Some(error);
                         }
-                        break;
                     }
                 }
-            });
+                if count > slots {
+                    let _ = released.send(());
+                }
+            };
+            thread::Builder::new()
+                .spawn_scoped(scope, worker)
+                .map_err(|e| format!("starting an SGI export worker: {e}"))?;
         }
+        // A blocked producer must wake up when the last writer fails.
+        drop(receiver);
+        drop(released);
         for index in 0..count {
+            // Reserve the slot before decoding the next picture. If all
+            // writers fail, dropping their senders also wakes this waiter.
+            if index >= slots && available.recv().is_err() {
+                break;
+            }
             if failed.load(Ordering::Relaxed) {
                 break;
             }
@@ -3383,7 +3419,8 @@ fn write_sequence(
             }
         }
         drop(sender);
-    });
+        Ok(())
+    })?;
     if let Some(error) = failure.lock().expect("the failure is not poisoned").take() {
         return Err(error);
     }
@@ -4604,6 +4641,61 @@ mod tests {
         let (frame, _) = stream.load_frame(0).expect("streams frame 0");
         assert_eq!(channel_values(&frame, 3, 8), channel_values(&first, 3, 8));
         let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn frame_publication_respects_late_collisions_and_cleans_failed_replacements() {
+        let root = std::env::temp_dir().join(format!("sgi-publish-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let config = SequenceConfig {
+            name_pattern: "frame.sgi".into(),
+            ..Default::default()
+        };
+        validate_sequence_plan(&root, &config, "clip", 0, 1, &|n| n).unwrap();
+        let frame = root.join("frame.sgi");
+        let outside = root.with_extension("sentinel");
+        let bytes = encode_frame(&test_picture(), &config, "clip", false).unwrap();
+        // A competing writer installs another name for a file after planning.
+        File::create_new(&outside)
+            .unwrap()
+            .write_all(b"keep")
+            .unwrap();
+        fs::hard_link(&outside, &frame).unwrap();
+        assert_eq!(
+            write_frame(&frame, &bytes, false).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&frame).unwrap(), b"keep");
+        write_frame(&frame, &bytes, true).unwrap();
+        assert_eq!(fs::read(&outside).unwrap(), b"keep");
+        assert_eq!(fs::read(&frame).unwrap(), bytes);
+
+        // A failed rename must wake a producer waiting for its only frame
+        // slot, leave the directory intact and clean up its staging file.
+        let config = SequenceConfig {
+            name_pattern: "occupied-{frame}.sgi".into(),
+            frame_digits: 1,
+            start_number: 1,
+            overwrite: true,
+            workers: 2,
+            resource_mode: Some(ResourceMode::Standard),
+            memory_budget_bytes: 1024,
+            ..Default::default()
+        };
+        let budget = StreamBudget::plan(&config, 6, 4, 3, 3).unwrap();
+        assert_eq!((budget.workers, budget.pipeline_slots), (2, 1));
+        let occupied = root.join("occupied-1.sgi");
+        fs::create_dir(&occupied).unwrap();
+        let error = write_sequence(&root, &config, &budget, "clip", 0, 3, &|n| n, |_| {
+            Ok((test_picture(), 0))
+        })
+        .err()
+        .expect("the occupied frame must fail");
+        assert!(error.contains("occupied-1.sgi"), "{error}");
+        assert!(occupied.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_file(outside).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

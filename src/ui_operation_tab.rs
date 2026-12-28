@@ -33138,6 +33138,28 @@ mod operation_tests {
     }
 
     #[test]
+    fn sgi_rgb_sequence_and_contact_sheet_gui_send_the_selected_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("sequence-sheet-actions");
+        let mut app = App::new(start(true));
+        app.action("operations_page").unwrap();
+        for (kind, action) in [
+            ("sgi_rgb_sequence", "export"),
+            ("sgi_rgb_sequence", "export_timeline"),
+            ("contact_sheet", "export"),
+            ("sgi_rgb_sequence", "probe"),
+        ] {
+            app.action(&format!("op:kind:{kind}")).unwrap();
+            if action != "export" {
+                app.action(&format!("op:action:{action}")).unwrap();
+            }
+            let request: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(request["action"], action, "{kind} request: {request}");
+        }
+    }
+
+    #[test]
     fn sgi_rgb_sequence_gui_exposes_budget_controls_and_exports_standard_sgi() {
         let _lock = crate::overrides::test_env_lock();
         let data_dir = crate::overrides::TestDataDir::new("sgi-rgb-sequence-gui");

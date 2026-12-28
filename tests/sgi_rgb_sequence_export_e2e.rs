@@ -824,6 +824,23 @@ fn the_overwrite_policy_never_destroys_an_unowned_file() {
         "the unowned file keeps its bytes"
     );
 
+    // Refusal applies to a regular frame inside an existing output directory, too.
+    fs::write(first, b"keep this frame").unwrap();
+    let error = cli_fails(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "source": source,
+                "output_dir": out,
+                "overwrite": false,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(error.contains("already"), "{error}");
+    assert_eq!(fs::read(first).unwrap(), b"keep this frame");
+
     // Overwrite rewrites the file it is allowed to rewrite, and only that one.
     let answer = export(
         &data,
@@ -844,6 +861,68 @@ fn the_overwrite_policy_never_destroys_an_unowned_file() {
         written,
         "the same picture is written again"
     );
+}
+
+#[test]
+fn overwrite_replaces_a_symlink_without_writing_outside_the_sequence() {
+    let scratch = Scratch::new("link-containment");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &[fixture_picture(0)]);
+    let out = root.join("out");
+    fs::create_dir(&out).unwrap();
+    let outside = std::path::absolute(root.join("outside.sgi")).unwrap();
+    let sentinel = b"outside the sequence";
+    fs::write(&outside, sentinel).unwrap();
+    let frame = out.join("escape.sgi");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, &frame).expect("create the file symlink");
+    #[cfg(windows)]
+    if let Err(err) = std::os::windows::fs::symlink_file(&outside, &frame) {
+        assert_eq!(
+            err.raw_os_error(),
+            Some(1314),
+            "create the file symlink: {err}"
+        );
+        eprintln!("Windows denied symlink creation (1314), exercising a hard link instead");
+        fs::hard_link(&outside, &frame).expect("create the file hard link");
+    }
+    let is_symlink = fs::symlink_metadata(&frame).unwrap().is_symlink();
+    #[cfg(unix)]
+    assert!(is_symlink);
+    if is_symlink {
+        assert_eq!(fs::read_link(&frame).unwrap(), outside);
+        eprintln!("Verified a file symlink from the output directory to the outside sentinel");
+    }
+    assert_eq!(fs::read(&frame).unwrap(), sentinel);
+
+    let mut request = json!({
+        "source": source,
+        "output_dir": out,
+        "name_pattern": "escape.sgi",
+        "overwrite": false,
+    });
+    let error = cli_fails(&data, &["--sgi-rgb-sequence", &request.to_string()]);
+    assert!(error.contains("escape.sgi"), "{error}");
+    assert_eq!(fs::read(&outside).unwrap(), sentinel);
+    assert_eq!(fs::symlink_metadata(&frame).unwrap().is_symlink(), is_symlink);
+
+    request["overwrite"] = json!(true);
+    let answer = export(&data, request);
+    assert_eq!(answer["frames"], 1);
+    assert!(
+        fs::read(&outside).unwrap() == sentinel,
+        "the outside sentinel changed"
+    );
+    assert!(fs::symlink_metadata(&frame).unwrap().is_file());
+    assert_samples(
+        &probe(&data, &frame),
+        &expected_samples(0, 3, 8),
+        "replacement",
+    );
+    assert_eq!(fs::read_dir(&out).unwrap().count(), 1);
+    eprintln!("Outside sentinel unchanged, replacement is a regular SGI frame with every sample intact");
 }
 
 #[test]
@@ -1221,6 +1300,36 @@ fn the_served_surface_exports_and_probes_an_sgi_sequence() {
     let sgi = Path::new(result["files"][0]["path"].as_str().expect("a file path"));
     assert!(sgi.exists(), "the served export wrote its SGI file");
 
+    // The same server must refuse a collision and then replace only the
+    // selected name when the caller explicitly enables overwrite.
+    let outside = root.join("served-sentinel");
+    fs::write(&outside, b"untouched").unwrap();
+    let linked = out.join("linked.sgi");
+    fs::hard_link(&outside, &linked).unwrap();
+    let mut request = json!({
+        "source": source,
+        "output_dir": out,
+        "name_pattern": "linked.sgi",
+        "frame_start": 1,
+        "frame_end": 1,
+        "bit_depth": "16",
+        "overwrite": false,
+    });
+    let (status, refused) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "sgi_rgb_sequence", "arguments": request},
+    }));
+    assert_eq!(status, 200);
+    assert!(refused.get("error").is_some() || refused["result"]["isError"] == true);
+    assert_eq!(fs::read(&linked).unwrap(), b"untouched");
+    request["overwrite"] = json!(true);
+    let replaced = server.call("sgi_rgb_sequence", request);
+    assert_ne!(replaced["isError"], true, "{replaced}");
+    assert_eq!(fs::read(&outside).unwrap(), b"untouched");
+    assert_eq!(fs::read(&linked).unwrap(), fs::read(sgi).unwrap());
+
     // The served file reads back sample for sample.
     let probed = server.call(
         "sgi_rgb_sequence",
@@ -1468,6 +1577,20 @@ fn streaming_folder_and_timeline_honor_standard_performance_and_yolo_memory_budg
     assert_eq!(folder_std["frames"], json!(FRAMES as u64));
     let f0 = Path::new(folder_std["files"][0]["path"].as_str().unwrap());
     assert_eq!(independent_decode_standard_sgi(f0), expected_samples(0, 3, 8));
+
+    let explicit = export(
+        &data,
+        json!({
+            "source": folder,
+            "output_dir": root.join("folder-explicit"),
+            "resource_mode": "standard",
+            "workers": 2,
+            "memory_budget_bytes": one_frame_budget,
+        }),
+    );
+    assert_eq!(explicit["workers"], 2);
+    assert!(explicit["peak_resident_bytes"].as_u64().unwrap() <= one_frame_budget);
+    assert_eq!(explicit["frames"], FRAMES);
 
     // 2. Budget smaller than one frame is refused in Standard and Performance modes...
     let too_small = 1024u64;
@@ -1815,6 +1938,20 @@ fn explicit_workers_are_honored_and_yolo_auto_uses_available_cores() {
     let data = scratch.data();
     let source = root.join("source.mov");
     write_uncompressed_rgba(&source, &fixture_pictures());
+
+    for mode in ["standard", "performance", "yolo"] {
+        let answer = export(
+            &data,
+            json!({
+                "source": source,
+                "output_dir": root.join(mode),
+                "resource_mode": mode,
+                "workers": FRAMES + 1,
+            }),
+        );
+        assert_eq!(answer["workers"], FRAMES + 1, "{mode}");
+        assert_eq!(answer["frames"], FRAMES, "{mode}");
+    }
 
     // Explicit workers=1 in YOLO is honored per R16 (not overridden).
     let explicit_one = export(
