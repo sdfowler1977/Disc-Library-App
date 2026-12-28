@@ -887,3 +887,438 @@ fn container_vc3_max_slice_bytes_extended_formats_and_over_4096_frames() {
     );
     assert_eq!(probe_4097["frames"], json!(4097));
 }
+
+/// Write a real interlaced 4:2:0 picture where even lines (top field) and odd
+/// lines (bottom field) carry distinct spatial content so field interleaving
+/// bugs are caught immediately.
+fn write_interlaced_picture(path: &Path, width: usize, height: usize, frames: usize) -> Vec<u8> {
+    let luma_bytes = width * height;
+    let cw = width / 2;
+    let ch = height / 2;
+    let mut out = Vec::with_capacity(frames * (luma_bytes + 2 * cw * ch));
+    for index in 0..frames {
+        let mut y = vec![0u8; luma_bytes];
+        for row in 0..height {
+            let is_bottom = (row & 1) == 1;
+            for col in 0..width {
+                let base = if is_bottom {
+                    // Bottom field: reverse horizontal ramp shifted by frame index
+                    200usize.saturating_sub(col * 160 / width.max(1))
+                } else {
+                    // Top field: forward horizontal ramp + vertical gradient
+                    24 + (col * 160 / width.max(1)) + (row * 24 / height.max(1))
+                };
+                y[row * width + col] = ((base + index * 5) % 219 + 16) as u8;
+            }
+        }
+        let mut u = vec![0u8; cw * ch];
+        let mut v = vec![0u8; cw * ch];
+        for row in 0..ch {
+            for col in 0..cw {
+                u[row * cw + col] = (80 + (col * 96 / cw.max(1)) + index) as u8;
+                v[row * cw + col] = (80 + (row * 96 / ch.max(1))) as u8;
+            }
+        }
+        out.extend_from_slice(&y);
+        out.extend_from_slice(&u);
+        out.extend_from_slice(&v);
+    }
+    fs::write(path, &out).unwrap();
+    out
+}
+
+fn have_ffmpeg() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn psnr_u8(a: &[u8], b: &[u8]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let mse: f64 = a[..n]
+        .iter()
+        .zip(b[..n].iter())
+        .map(|(&x, &y)| {
+            let d = f64::from(x) - f64::from(y);
+            d * d
+        })
+        .sum::<f64>()
+        / n as f64;
+    if mse <= 0.0 {
+        return 999.0;
+    }
+    10.0 * ((255.0 * 255.0) / mse).log10()
+}
+
+/// Regression: interlaced 1080i VC-3 encodes two SMPTE ST 2019-1 field coding
+/// units (CIDs 1241, 1242, 1243), round-trips cleanly in both bare `.vc3` and
+/// `.mov` containers, and decodes cleanly in an independent decoder (FFmpeg)
+/// when available.
+#[test]
+fn interlaced_1080i_field_coding_round_trips_and_decodes_independently() {
+    let scratch = ScratchDir::new("interlaced_1080i");
+    let width = 1920usize;
+    let height = 1080usize;
+    let source = scratch.path().join("src_1080i.yuv");
+    let src_bytes = write_interlaced_picture(&source, width, height, 2);
+
+    let cases: [(&str, Option<&str>, u8, u32, u32, usize, usize); 4] = [
+        ("hd_1080i_8bit_185m", Some("vc3_hd"), 8, 185, 1243, 917_504, 458_752),
+        ("hd_1080i_8bit_120m", Some("vc3_hd"), 8, 120, 1242, 606_208, 303_104),
+        ("hd_1080i_10bit_185m", Some("vc3_hd"), 10, 185, 1241, 917_504, 458_752),
+        // Default family (vc3_hr) with 1080i dimensions must still select HD field CID 1243.
+        ("default_family_1080i_8bit", None, 8, 185, 1243, 917_504, 458_752),
+    ];
+
+    for (tag, family, depth, mbps, expected_cid, expected_frame_bytes, expected_cu_bytes) in cases {
+        let stream = scratch.path().join(format!("{tag}.vc3"));
+        let mut req = json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "frames": 2,
+            "width": width,
+            "height": height,
+            "bit_depth": depth,
+            "chroma": "422",
+            "interlaced": true,
+            "bitrate_mbps": mbps,
+            "frame_rate": 25,
+        });
+        if let Some(fam) = family {
+            req["family"] = json!(fam);
+        }
+        let enc = cli_ok(scratch.path(), &req);
+        assert_eq!(enc["report"]["frames"], json!(2), "{tag} frame count");
+        assert_eq!(
+            enc["report"]["frames_detail"][0]["cid"],
+            json!(expected_cid),
+            "{tag} CID"
+        );
+        assert_eq!(
+            enc["report"]["frames_detail"][0]["interlaced"],
+            json!(true),
+            "{tag} interlaced flag"
+        );
+
+        let raw = fs::read(&stream).unwrap();
+        assert_eq!(
+            raw.len(),
+            expected_frame_bytes * 2,
+            "{tag} 2-frame stream byte length"
+        );
+        // Verify Field 0 and Field 1 headers in Frame 0.
+        assert_eq!(&raw[0..8], &[0x00, 0x00, 0x02, 0x80, 0x01, 0x02, 0x80, 0xA0], "{tag} field 0 prefix");
+        assert_eq!(u16::from_be_bytes([raw[0x18], raw[0x19]]), 540, "{tag} field 0 ALPF");
+        assert_eq!(u16::from_be_bytes([raw[0x1A], raw[0x1B]]), 1920, "{tag} field 0 SPL");
+        assert_eq!(raw[0x22], 0x8C, "{tag} field 0 SST interlaced bit");
+        assert_eq!(u16::from_be_bytes([raw[0x16C], raw[0x16D]]), 34, "{tag} field 0 mb_h");
+        assert_eq!(
+            &raw[expected_cu_bytes - 4..expected_cu_bytes],
+            &[0x60, 0x0D, 0xC0, 0xDE],
+            "{tag} field 0 EOF"
+        );
+        let f1 = &raw[expected_cu_bytes..expected_frame_bytes];
+        assert_eq!(&f1[0..8], &[0x00, 0x00, 0x02, 0x80, 0x01, 0x03, 0x80, 0xA0], "{tag} field 1 prefix");
+        assert_eq!(u16::from_be_bytes([f1[0x18], f1[0x19]]), 540, "{tag} field 1 ALPF");
+        assert_eq!(u16::from_be_bytes([f1[0x16C], f1[0x16D]]), 34, "{tag} field 1 mb_h");
+        assert_eq!(
+            &f1[expected_cu_bytes - 4..expected_cu_bytes],
+            &[0x60, 0x0D, 0xC0, 0xDE],
+            "{tag} field 1 EOF"
+        );
+
+        let probe = cli_ok(
+            scratch.path(),
+            &json!({"action": "probe", "source": stream.to_string_lossy()}),
+        );
+        assert_eq!(probe["frames"], json!(2), "{tag} probe frame count");
+        assert_eq!(probe["report"]["frames_detail"][0]["height"], json!(1080), "{tag} probe height");
+        assert_eq!(probe["report"]["frames_detail"][0]["interlaced"], json!(true), "{tag} probe interlaced");
+
+        let decoded = scratch.path().join(format!("{tag}.raw"));
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": stream.to_string_lossy(),
+                "output": decoded.to_string_lossy(),
+                "reference": source.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["frames"], json!(2), "{tag} decode count");
+        assert_eq!(dec["width"], json!(1920), "{tag} decode width");
+        assert_eq!(dec["height"], json!(1080), "{tag} decode height");
+        assert_eq!(dec["interlaced"], json!(true), "{tag} decode interlaced");
+        let psnr = dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0);
+        assert!(psnr > 30.0, "{tag} product decode luma PSNR too low: {psnr:.2} dB");
+
+        // Independent FFmpeg decode verification when FFmpeg is available.
+        if have_ffmpeg() {
+            let ff_out = scratch.path().join(format!("{tag}_ffmpeg.yuv"));
+            let ff = Command::new("ffmpeg")
+                .args([
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    stream.to_str().unwrap(),
+                    "-f",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "yuv422p",
+                    ff_out.to_str().unwrap(),
+                    "-y",
+                ])
+                .output()
+                .expect("run ffmpeg decode");
+            assert!(
+                ff.status.success(),
+                "{tag} independent FFmpeg decode failed: {}",
+                String::from_utf8_lossy(&ff.stderr)
+            );
+            let ff_raw = fs::read(&ff_out).unwrap();
+            let frame_422_len = width * height * 2;
+            assert_eq!(
+                ff_raw.len(),
+                frame_422_len * 2,
+                "{tag} FFmpeg decoded unexpected byte length"
+            );
+            let ff_y0 = &ff_raw[0..width * height];
+            let src_y0 = &src_bytes[0..width * height];
+            let ff_psnr = psnr_u8(ff_y0, src_y0);
+            assert!(
+                ff_psnr > 30.0,
+                "{tag} independent FFmpeg decode PSNR too low: {ff_psnr:.2} dB"
+            );
+        }
+    }
+
+    // Also test interlaced MOV container round-trip + independent FFmpeg decode.
+    let mov_path = scratch.path().join("interlaced_1080i.mov");
+    let _ = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": mov_path.to_string_lossy(),
+            "frames": 2,
+            "family": "vc3_hd",
+            "width": width,
+            "height": height,
+            "bit_depth": 8,
+            "chroma": "422",
+            "interlaced": true,
+            "bitrate_mbps": 185,
+            "frame_rate": 25,
+        }),
+    );
+    let mov_probe = cli_ok(
+        scratch.path(),
+        &json!({"action": "probe", "source": mov_path.to_string_lossy()}),
+    );
+    assert_eq!(mov_probe["frames"], json!(2));
+    assert_eq!(mov_probe["report"]["frames_detail"][0]["interlaced"], json!(true));
+    if have_ffmpeg() {
+        let ff = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                mov_path.to_str().unwrap(),
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .expect("run ffmpeg on interlaced MOV");
+        assert!(
+            ff.status.success(),
+            "independent FFmpeg decode of interlaced MOV failed: {}",
+            String::from_utf8_lossy(&ff.stderr)
+        );
+    }
+
+    // Reverse direction: encode 1080i with FFmpeg and decode with Disc Library.
+    if have_ffmpeg() {
+        let ff_ref = scratch.path().join("ffmpeg_1080i_ref.vc3");
+        let ff_enc = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "yuv420p",
+                "-s:v",
+                "1920x1080",
+                "-r",
+                "25",
+                "-i",
+                source.to_str().unwrap(),
+                "-c:v",
+                "dnxhd",
+                "-b:v",
+                "185M",
+                "-pix_fmt",
+                "yuv422p",
+                "-flags",
+                "+ilme+ildct",
+                "-vf",
+                "setfield=tff",
+                "-frames:v",
+                "2",
+                "-f",
+                "dnxhd",
+                ff_ref.to_str().unwrap(),
+                "-y",
+            ])
+            .output()
+            .expect("run ffmpeg 1080i encode");
+        assert!(
+            ff_enc.status.success(),
+            "FFmpeg 1080i reference encode failed: {}",
+            String::from_utf8_lossy(&ff_enc.stderr)
+        );
+        let dec = cli_ok(
+            scratch.path(),
+            &json!({
+                "action": "decode",
+                "source": ff_ref.to_string_lossy(),
+                "reference": source.to_string_lossy(),
+            }),
+        );
+        assert_eq!(dec["frames"], json!(2));
+        assert_eq!(dec["width"], json!(1920));
+        assert_eq!(dec["height"], json!(1080));
+        assert_eq!(dec["interlaced"], json!(true));
+        let psnr = dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0);
+        assert!(
+            psnr > 30.0,
+            "Disc Library decode of FFmpeg 1080i reference had low PSNR: {psnr:.2} dB"
+        );
+    }
+}
+
+/// Regression: VC-3 alpha must use normative SMPTE ST 2019-1 signaling (bit 0
+/// of header byte 0x07) and inline DCT alpha macroblocks, never the private
+/// 0x24 flag or VC3A payload.
+#[test]
+fn alpha_uses_normative_header_bit_and_inline_layout_visible_to_independent_decoders() {
+    let scratch = ScratchDir::new("normative_alpha");
+    let width = 320usize;
+    let height = 240usize;
+    let source = scratch.path().join("src.yuv");
+    let alpha_path = scratch.path().join("alpha.raw");
+    write_real_picture(&source, width, height, 1);
+    write_independent_alpha(&alpha_path, width, height, 1);
+
+    let stream = scratch.path().join("normative_alpha.vc3");
+    let _ = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "alpha_source": alpha_path.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "frames": 1,
+            "width": width,
+            "height": height,
+            "bit_depth": 10,
+            "chroma": "444",
+            "alpha": true,
+            "bitrate_mbps": 440,
+        }),
+    );
+
+    let bytes = fs::read(&stream).unwrap();
+    assert_eq!(bytes[0x07], 0xA1, "header byte 0x07 must set standard ALP bit 0 (0xA1)");
+    assert_eq!(bytes[0x24] & 0x01, 0, "private 0x24 alpha flag must not be set");
+    assert_eq!(&bytes[0x30..0x38], &[0u8; 8], "timecode header bytes 0x30..0x38 must not hold private alpha offsets");
+    assert!(
+        !bytes.windows(4).any(|w| w == b"VC3A"),
+        "stream must not contain private VC3A payload"
+    );
+    // SMPTE ST 2019-1 Eq. 7.1 size for 320x240 CID 1270 with f_A = 0.5:
+    // round_4096((3 * 300 * 1835008) / 16320) = 102400 bytes.
+    assert_eq!(bytes.len(), 102_400, "alpha frame must match SMPTE ST 2019-1 Eq. 7.1 size");
+
+    let decoded = scratch.path().join("normative_alpha.raw");
+    let dec = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": stream.to_string_lossy(),
+            "output": decoded.to_string_lossy(),
+            "reference": source.to_string_lossy(),
+            "alpha_source": alpha_path.to_string_lossy(),
+        }),
+    );
+    assert_eq!(dec["alpha"], json!(true));
+    assert_eq!(decoded.metadata().unwrap().len(), (4 * width * height) as u64);
+    assert!(dec["psnr_luma_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+    assert!(dec["psnr_alpha_worst_db"].as_f64().unwrap_or(0.0) > 30.0);
+
+    // Independent FFmpeg check: FFmpeg must parse header byte 0x07 bit 0 (recognizing
+    // the standard alpha flag) and decode the video plane with zero decode errors.
+    if have_ffmpeg() {
+        let ff = Command::new("ffmpeg")
+            .args([
+                "-hide_banner",
+                "-loglevel",
+                "verbose",
+                "-i",
+                stream.to_str().unwrap(),
+                "-f",
+                "null",
+                "-",
+            ])
+            .output()
+            .expect("run ffmpeg on alpha stream");
+        let log = String::from_utf8_lossy(&ff.stderr);
+        assert!(
+            ff.status.success(),
+            "independent FFmpeg decode of normative alpha stream failed: {log}"
+        );
+        assert!(
+            log.to_ascii_lowercase().contains("alpha"),
+            "independent FFmpeg did not detect the standard alpha indicator in byte 0x07: {log}"
+        );
+    }
+}
+
+/// Regression: out-of-range integer JSON settings must be refused before
+/// narrowing instead of wrapping into valid values.
+#[test]
+fn out_of_range_json_integer_settings_are_refused_without_wrapping() {
+    let scratch = ScratchDir::new("checked_json");
+    let invalid_cases = [
+        json!({"action": "settings", "width": 4294969216u64}),
+        json!({"action": "settings", "height": 4294968376u64}),
+        json!({"action": "settings", "width": 4294967296u64}),
+        json!({"action": "settings", "bit_depth": 264u64}),
+        json!({"action": "settings", "bit_depth": "266"}),
+        json!({"action": "settings", "bitrate_mbps": 4294967481u64}),
+        json!({"action": "settings", "intra_quantisation_bias": 4294967296i64}),
+        json!({"action": "settings", "intra_quantisation_bias": -4294967296i64}),
+        json!({"action": "settings", "quantisation_scale": 65540u64}),
+        json!({"action": "settings", "max_slice_bytes": 4294967360u64}),
+        json!({"action": "settings", "frame_rate": 4294967321u64}),
+        json!({"action": "settings", "width": -1920i64}),
+    ];
+    for req in invalid_cases {
+        let err = cli_err(scratch.path(), &req);
+        assert!(
+            !err.is_empty(),
+            "expected refusal for out-of-range request {req}"
+        );
+    }
+}

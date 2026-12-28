@@ -74,7 +74,14 @@ fn vc3_settings_from_request(map: &Map<String, Value>) -> R<Vc3Settings> {
         (Some(item), None) => {
             object.insert("frame_rate".to_owned(), item.clone());
         }
-        _ => {}
+        (None, Some(item)) => {
+            object.insert("frame_rate_denominator".to_owned(), item.clone());
+        }
+        (Some(n), Some(d)) => {
+            object.insert("frame_rate".to_owned(), n.clone());
+            object.insert("frame_rate_denominator".to_owned(), d.clone());
+        }
+        (None, None) => {}
     }
     Vc3Settings::from_json(&Value::Object(object))
 }
@@ -324,11 +331,20 @@ pub fn operation(input: &Value) -> R<Value> {
 
 fn vc3_encode_operation(map: &Map<String, Value>) -> R<Value> {
     let settings = vc3_settings_from_request(map)?;
-    let frames = map
-        .get("frames")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .max(1) as usize;
+    let frames = match map.get("frames") {
+        None | Some(Value::Null) => 1usize,
+        Some(val) => {
+            let raw = val
+                .as_u64()
+                .ok_or_else(|| format!("vc3_codec: invalid frames {val}"))?;
+            let count = usize::try_from(raw)
+                .map_err(|_| format!("vc3_codec: frames {raw} is out of range"))?;
+            if count == 0 {
+                return Err("vc3_codec: frames must be at least 1".into());
+            }
+            count
+        }
+    };
     let source = map.get("source").and_then(Value::as_str);
     let alpha_source = map.get("alpha_source").and_then(Value::as_str);
     let output = map
@@ -803,7 +819,7 @@ fn scan_smpte_vc3_units(bytes: &[u8]) -> Vec<Vec<u8>> {
             && matches!(bytes[pos + 4], 0x01 | 0x02 | 0x03)
             && matches!(bytes[pos + 5], 0x01 | 0x02 | 0x03)
             && bytes[pos + 6] == 0x80
-            && bytes[pos + 7] == 0xA0
+            && (bytes[pos + 7] & 0xF8) == 0xA0
         {
             if let Ok(len) = vc3_access_unit_length(&bytes[pos..]) {
                 if len >= 0x280 && pos + len <= bytes.len() {
@@ -859,6 +875,7 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
         "cid": frames[0].cid,
         "chroma": frames[0].chroma.label(),
         "alpha": frames[0].alpha,
+        "interlaced": frames[0].interlaced,
     });
     if let Some(path) = map.get("output").and_then(Value::as_str) {
         let bytes = vc3_write_decoded_planes(Path::new(path), &frames)?;
@@ -881,6 +898,7 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
         let mut luma_sum = 0.0f64;
         let mut chroma_worst = f64::INFINITY;
         let mut alpha_worst = f64::INFINITY;
+        let mut alpha_measured = false;
         let mut measured = 0usize;
 
         for (idx, frame) in frames.iter().enumerate() {
@@ -925,6 +943,7 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
                     if a_slice.len() == luma_bytes {
                         let a_ref = lift_u8_plane(a_slice, width, height, width, height, depth);
                         alpha_worst = alpha_worst.min(frame.psnr(&a_ref, Vc3PlaneComponent::Alpha));
+                        alpha_measured = true;
                     }
                 } else if is_444a {
                     let a_ref = lift_u8_plane(
@@ -936,6 +955,7 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
                         depth,
                     );
                     alpha_worst = alpha_worst.min(frame.psnr(&a_ref, Vc3PlaneComponent::Alpha));
+                    alpha_measured = true;
                 }
             }
             measured += 1;
@@ -950,7 +970,7 @@ fn vc3_decode_operation(map: &Map<String, Value>) -> R<Value> {
         report["psnr_luma_mean_db"] = json!(round3(luma_sum / measured as f64));
         report["psnr_luma_worst_db"] = json!(round3(luma_worst));
         report["psnr_cb_worst_db"] = json!(round3(chroma_worst));
-        if alpha_worst.is_finite() {
+        if alpha_measured {
             report["psnr_alpha_worst_db"] = json!(round3(alpha_worst));
         }
     }
