@@ -1426,21 +1426,21 @@ pub(crate) fn hum_harmonics_below_nyquist(
     let ratio = nyquist / hum_frequency;
     if !ratio.is_finite() || ratio >= requested as f64 {
         let mut count = requested;
-        if count > 0 && !(hum_frequency * count as f64 < nyquist) {
+        if count > 0 && !(hum_frequency * (count as f64) < nyquist) {
             count -= 1;
         }
         return count;
     }
     let mut below = ratio.floor() as usize;
     for _ in 0..4 {
-        if below > 0 && !(hum_frequency * below as f64 < nyquist) {
+        if below > 0 && !(hum_frequency * (below as f64) < nyquist) {
             below -= 1;
         } else {
             break;
         }
     }
     for _ in 0..4 {
-        if below < requested && hum_frequency * (below as f64 + 1.0) < nyquist {
+        if below < requested && hum_frequency * ((below as f64) + 1.0) < nyquist {
             below += 1;
         } else {
             break;
