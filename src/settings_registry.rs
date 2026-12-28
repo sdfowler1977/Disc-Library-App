@@ -5322,6 +5322,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"bit_depth":24,"row_order":"bottom_up","alpha":"source","prefix":"frame","start_number":1,"digits":4,"overwrite":false}"#,
     ),
     (
+        "psd_sequence",
+        "Layered document image sequence export and import (source, timeline, sources, output, compression, alpha, bit_depth, frame_start, frame_end, fps, denominator, prefix, start_number, digits, overwrite, workers, bitrate_kbps)",
+        r#"{"compression":"rle","alpha":"source","bit_depth":8,"prefix":"frame","start_number":1,"digits":4,"overwrite":false,"bitrate_kbps":8000}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -6508,6 +6513,62 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "bmp_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.compression", "Way the picture of a written document is stored", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["raw", "rle", "zip", "zip_prediction"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.alpha", "Where the transparency of a written picture comes from", ValueType::Text, Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(&["source", "opaque"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.bit_depth", "Bits each sample of a written picture carries", ValueType::Int, Unit::None,
+        SettingValue::Int(8), Rule::BoundedInt { min: 8, max: 16 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.frame_start", "First frame of the written sequence", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.frame_end", "Last frame of the written sequence (empty runs to the end of the source)", ValueType::Text, Unit::Count,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.fps", "Numerator of the frame rate of the written sequence", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.denominator", "Denominator of the frame rate of the written sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.prefix", "Text every written file name starts with", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.start_number", "Number the first written file carries", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.digits", "Digits the number of a written file is padded to", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.overwrite", "Whether a file this operation wrote may be written again", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "psd_sequence.bitrate_kbps", "Bit rate of the movie the import writes", ValueType::Int, Unit::None,
+        SettingValue::Int(8000), Rule::PositiveU32, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),

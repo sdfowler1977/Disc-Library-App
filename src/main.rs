@@ -130,6 +130,7 @@ mod webp_sequence;
 mod jpeg_sequence;
 mod qoi_sequence;
 mod bmp_sequence;
+mod psd_sequence;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;
