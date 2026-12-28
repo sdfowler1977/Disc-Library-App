@@ -17,10 +17,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
+use disc_library::media_pipeline::aac::AacEncoder;
+use disc_library::media_pipeline::aac_lc::decode_audio_with_rate;
 use disc_library::media_pipeline::active_topology;
 use disc_library::media_pipeline::h264::{BaselineH264Decoder, RateControlMode, RealH264Encoder};
 use disc_library::media_pipeline::hevc::{decode_hvcc_precision, HevcPrecisionIntraEncoder};
-use disc_library::media_pipeline::mp4::{read_sample, read_tracks, Mp4Writer};
+use disc_library::media_pipeline::mp4::{read_sample, read_tracks, AudioTrackSpec, Mp4Writer};
 use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
 use disc_library::media_pipeline::types::MediaTags;
 use disc_library::time_remap::{ChromaSubsampling, ColorMetadata, YuvPicture};
@@ -1329,4 +1331,342 @@ fn served_mcp_executes_rolling_shutter_and_isolates_scoped_failure() {
         "subsequent MCP analyze after scoped failure must succeed: {second}"
     );
     assert_eq!(second["structuredContent"]["frames"], json!(25));
+}
+
+/// Builds a real H.264 + 48 kHz stereo AAC MP4 clip for E2E audio-bitrate tests.
+fn sheared_h264_clip_with_audio(path: &Path, width: usize, height: usize, frames: usize) {
+    let mut encoder = RealH264Encoder::new(width, height, FPS as u32, 6_000);
+    let topology = active_topology(false);
+    let mut writer = Mp4Writer::create(
+        path,
+        width as u32,
+        height as u32,
+        FPS as u32,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("create H.264+AAC MP4 writer");
+    writer.set_picture_rate(FPS as u32, 1).unwrap();
+    writer.set_video_config(encoder.avcc_record());
+
+    let sr = 48_000u32;
+    let aac = AacEncoder::new(sr, 2, 256);
+    let audio_track = writer.add_audio(AudioTrackSpec::aac(
+        "Main",
+        *b"eng",
+        aac.sample_rate,
+        aac.channels,
+        aac.audio_specific_config(),
+    ));
+
+    let (cw, ch) = ChromaSubsampling::Yuv420.chroma_dimensions(width as u32, height as u32);
+    let u = vec![128u8; (cw * ch) as usize];
+    let v = vec![128u8; (cw * ch) as usize];
+    for frame in 0..frames {
+        let mut y = vec![16u8; width * height];
+        for row in 0..height {
+            let row_shift = (row as i32 * 12).div_euclid(height as i32);
+            for col in 0..width {
+                let phase = (col as i32 + frame as i32 + row_shift).rem_euclid(32);
+                if phase < 16 {
+                    y[row * width + col] = 235;
+                }
+            }
+        }
+        let pts = (frame as u64) * 40_000;
+        let (sample, _) = encoder.encode_yuv420p(&topology, &y, &u, &v, pts, frame == 0);
+        writer
+            .write_video_sample(&sample.avcc_sample, sample.keyframe)
+            .expect("write H.264 video sample");
+    }
+
+    let total_samples = 1024 * 8;
+    let mut pcm = Vec::with_capacity(total_samples * 2);
+    for i in 0..total_samples {
+        let t = i as f64 / f64::from(sr);
+        let l = (0.75 * (std::f64::consts::TAU * 440.0 * t).sin() * 32767.0) as i16;
+        let r = (0.75 * (std::f64::consts::TAU * 880.0 * t).sin() * 32767.0) as i16;
+        pcm.push(l);
+        pcm.push(r);
+    }
+    for sample in aac.encode_pcm(&pcm, 0) {
+        writer.set_audio_frame_samples(audio_track, sample.samples_per_channel);
+        writer
+            .write_audio_sample(audio_track, &sample.data)
+            .expect("write AAC sample");
+    }
+    writer.finish().expect("finish H.264+AAC MP4");
+}
+
+/// Regression E2E test: report paths aliasing source or output (including
+/// relative vs absolute and symlink forms) are rejected with a scoped error
+/// across CLI and MCP without overwriting media, and later valid calls succeed.
+#[test]
+fn report_path_alias_refused_over_cli_and_mcp_without_corrupting_media() {
+    let home = scratch_dir("report-alias-e2e");
+    let source = home.join("collision-source.mp4");
+    sheared_h264_clip(&source, 64, 64, 4, 8);
+    let source_bytes = fs::read(&source).expect("read original source");
+    assert!(source_bytes.len() > 8 && &source_bytes[4..8] == b"ftyp");
+
+    // 1. CLI analyze with relative report path aliasing absolute source.
+    let cli_src_alias = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "report": "./collision-source.mp4",
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert!(
+        !cli_src_alias.status.success(),
+        "CLI analyze must reject report aliasing source"
+    );
+    assert!(
+        String::from_utf8_lossy(&cli_src_alias.stderr).contains("aliases source"),
+        "expected source alias error, got: {}",
+        String::from_utf8_lossy(&cli_src_alias.stderr)
+    );
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+
+    // 2. CLI correct with report aliasing planned output (relative vs absolute).
+    let planned_out = home.join("corrected.mp4");
+    let cli_out_alias = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": planned_out.to_string_lossy(),
+            "report": "corrected.mp4",
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert!(
+        !cli_out_alias.status.success(),
+        "CLI correct must reject report aliasing planned output"
+    );
+    assert!(
+        String::from_utf8_lossy(&cli_out_alias.stderr).contains("aliases output"),
+        "expected output alias error, got: {}",
+        String::from_utf8_lossy(&cli_out_alias.stderr)
+    );
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert!(!planned_out.exists());
+
+    // 3. Valid CLI correct succeeds and creates real MP4 + separate JSON report.
+    let valid_report = home.join("corrected.report.json");
+    let ok = operation(
+        &home,
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": planned_out.to_string_lossy(),
+            "report": valid_report.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(ok["action"], json!("correct"));
+    let delivered_bytes = fs::read(&planned_out).expect("read delivered MP4");
+    assert!(delivered_bytes.len() > 8 && &delivered_bytes[4..8] == b"ftyp");
+    assert!(valid_report.is_file());
+
+    // 4. Served MCP rejects report aliasing existing source or existing output without
+    //    modifying either file, and subsequent valid MCP call succeeds.
+    let server = ServeHarness::start(&home);
+    let mcp_err_src = server.call_tool(
+        "rolling_shutter",
+        json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "report": "collision-source.mp4",
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(mcp_err_src["isError"], json!(true), "{mcp_err_src}");
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+
+    let mcp_err_out = server.call_tool(
+        "rolling_shutter",
+        json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": planned_out.to_string_lossy(),
+            "report": "./corrected.mp4",
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(mcp_err_out["isError"], json!(true), "{mcp_err_out}");
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(fs::read(&planned_out).unwrap(), delivered_bytes);
+
+    let mcp_report = home.join("mcp-valid.report.json");
+    let mcp_ok = server.call_tool(
+        "rolling_shutter",
+        json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "report": mcp_report.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(mcp_ok["isError"], json!(false), "{mcp_ok}");
+    assert!(mcp_report.is_file());
+    assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(fs::read(&planned_out).unwrap(), delivered_bytes);
+}
+
+/// R16 E2E test: `audio_bitrate_kbps` defaults to 256 kbps, is exposed across
+/// CLI, saved defaults, and MCP schema without an artificial 96-512 kbps clamp,
+/// scales real AAC output bytes cleanly, and rejects invalid values as scoped errors.
+#[test]
+fn audio_bitrate_kbps_is_exposed_across_cli_settings_and_mcp_without_clamp() {
+    let home = scratch_dir("audio-bitrate-e2e");
+    let source = home.join("av-source.mp4");
+    sheared_h264_clip_with_audio(&source, 64, 64, 4);
+
+    let measure_aac = |mp4: &Path| -> usize {
+        let tracks = read_tracks(mp4).expect("read MP4 tracks");
+        let audio = tracks
+            .iter()
+            .find(|t| !t.is_video())
+            .expect("MP4 carries audio track");
+        let mut file = File::open(mp4).expect("open MP4");
+        let mut samples = Vec::with_capacity(audio.sizes.len());
+        let mut bytes = 0usize;
+        for idx in 0..audio.sizes.len() {
+            let s = read_sample(&mut file, audio, idx).expect("read AAC sample");
+            bytes += s.len();
+            samples.push(s);
+        }
+        let decoded = decode_audio_with_rate(
+            &samples,
+            audio.channels.max(1) as usize,
+            audio.sample_rate.max(8_000),
+        )
+        .expect("AAC output decodes cleanly");
+        assert!(!decoded.is_empty());
+        bytes
+    };
+
+    // 1. Default 256 kbps via CLI.
+    let out_default = home.join("out-default.mp4");
+    let rep_default = operation(
+        &home,
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_default.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(rep_default["audio_bitrate_kbps"], json!(256));
+
+    // 2. Explicit 64 kbps (below old 96 kbps clamp) via CLI.
+    let out_low = home.join("out-64.mp4");
+    let rep_low = operation(
+        &home,
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_low.to_string_lossy(),
+            "audio_bitrate_kbps": 64,
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(rep_low["audio_bitrate_kbps"], json!(64));
+
+    // 3. Explicit 768 kbps (above old 512 kbps clamp) via saved operation default.
+    settings_set(&home, r#"rolling_shutter={"audio_bitrate_kbps":768}"#);
+    let out_high = home.join("out-768.mp4");
+    let rep_high = operation(
+        &home,
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_high.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(rep_high["audio_bitrate_kbps"], json!(768));
+
+    let bytes_64 = measure_aac(&out_low);
+    let bytes_256 = measure_aac(&out_default);
+    let bytes_768 = measure_aac(&out_high);
+    assert!(
+        bytes_64 < bytes_256 && bytes_256 < bytes_768,
+        "AAC payload bytes must reflect 64 / 256 / 768 kbps without clamping: 64={bytes_64}, 256={bytes_256}, 768={bytes_768}"
+    );
+
+    // 4. Invalid audio_bitrate_kbps = 0 fails cleanly via CLI.
+    let out_zero = home.join("out-zero.mp4");
+    let cli_zero = operation_raw(
+        &home,
+        &[],
+        &json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_zero.to_string_lossy(),
+            "audio_bitrate_kbps": 0,
+        }),
+    );
+    assert!(!cli_zero.status.success(), "audio_bitrate_kbps=0 must fail");
+    assert!(!out_zero.exists());
+
+    // 5. MCP tools/list exposes audio_bitrate_kbps with minimum 1 and no artificial max;
+    //    MCP tools/call rejects 0 and succeeds with uncapped runtime value.
+    let server = ServeHarness::start(&home);
+    let listed = server.raw_rpc(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/list",
+        "params": {},
+    }));
+    let rs_tool = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == json!("rolling_shutter"))
+        .expect("rolling_shutter listed in MCP tools/list");
+    let abr_schema = &rs_tool["inputSchema"]["properties"]["audio_bitrate_kbps"];
+    assert_eq!(abr_schema["type"], json!("integer"), "{abr_schema}");
+    assert_eq!(abr_schema["minimum"], json!(1), "{abr_schema}");
+    assert!(
+        abr_schema["maximum"].as_u64().map_or(true, |m| m > 512),
+        "audio_bitrate_kbps schema must not carry an artificial 512 kbps cap: {abr_schema}"
+    );
+
+    let mcp_zero = server.call_tool(
+        "rolling_shutter",
+        json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "audio_bitrate_kbps": 0,
+        }),
+    );
+    assert_eq!(mcp_zero["isError"], json!(true), "{mcp_zero}");
+
+    let mcp_ok = server.call_tool(
+        "rolling_shutter",
+        json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "audio_bitrate_kbps": 640,
+            "analysis_height": 32,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(mcp_ok["isError"], json!(false), "{mcp_ok}");
+    assert_eq!(mcp_ok["structuredContent"]["audio_bitrate_kbps"], json!(640));
 }

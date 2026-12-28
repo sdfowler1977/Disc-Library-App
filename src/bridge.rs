@@ -3191,6 +3191,27 @@ impl Studio {
             "scope_chroma": m.scope_chroma,
             "scope_audio": m.scope_audio,
         }));
+        let cap_source_is_window = st
+            .limits
+            .get_text(crate::capture_select::SOURCE_KEY)
+            .ok()
+            .and_then(|s| crate::capture_select::SourceSelection::parse(&s).ok())
+            .map(|sel| sel.is_window())
+            .unwrap_or_else(|| {
+                matches!(
+                    st.settings.basic.focus,
+                    crate::screen_capture::config::MonitorFocus::Window(_)
+                )
+            });
+        let cap_window_method_raw = st
+            .limits
+            .get_text("capture.window_method")
+            .unwrap_or_else(|_| st.settings.basic.window_method.clone());
+        let cap_window_method =
+            disc_os_ffi::capture_devices::WindowCaptureMethod::parse(&cap_window_method_raw)
+                .unwrap_or_default();
+        let (effective_window_method, window_method_fallback_reason) =
+            cap_window_method.resolve_for_target(cap_source_is_window);
         Ok(json!({
             "capture": capture,
             "stream": st.stream.as_ref().map(|running| {
@@ -3229,6 +3250,10 @@ impl Studio {
                 "constant_frame_rate": !st.settings.studio.timing.eq_ignore_ascii_case("vfr"),
                 "multi_track_audio": st.settings.studio.audio_tracks.len() > 1 || st.application_inputs.iter().any(|s| s.isolated),
                 "transition": st.transition,
+                "window_method": cap_window_method.as_str(),
+                "effective_window_method": effective_window_method.as_str(),
+                "window_method_fallback_reason": window_method_fallback_reason,
+                "capture_cursor": st.limits.get_bool("capture.capture_cursor").unwrap_or(st.settings.basic.capture_cursor),
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
@@ -3515,6 +3540,8 @@ impl Studio {
             settings.basic.capture_region = None;
             settings.basic.region_mode = "manual".to_owned();
             settings.basic.dpi_framing = true;
+            settings.basic.window_method = "auto".to_owned();
+            settings.basic.capture_cursor = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -3867,6 +3894,8 @@ impl Studio {
             settings.basic.capture_region = None;
             settings.basic.region_mode = "manual".to_owned();
             settings.basic.dpi_framing = true;
+            settings.basic.window_method = "auto".to_owned();
+            settings.basic.capture_cursor = true;
             settings.studio.encoder = match st.profile.preference.as_str() {
                 "software" => EncoderPreference::Software,
                 "hardware" => EncoderPreference::Hardware,
@@ -7875,6 +7904,102 @@ fn drive(x: &V) -> R<disc::Drive> {
 fn record(j: &Job) -> V {
     json!({"job_id":j.id,"name":j.title(),"phase":j.phase,"paused":j.paused.load(Ordering::Relaxed),"progress":j.pct,"message":j.note,"feature_count":j.options.len(),"feature":j.pick+1,"exchange_job":j.remote_id,"output_available":j.phase=="Saved","recovery_preview":j.recovery_preview().is_some()})
 }
+
+/// The fields the music video rip tool accepts on the wire.
+///
+/// The list is written one field at a time, so the tool may grow a field
+/// without the shape of the schema changing around it.
+fn music_video_rip_properties() -> V {
+    let mut properties = serde_json::Map::new();
+    for (name, schema) in [
+        (
+            "action",
+            json!({
+                "type": "string",
+                "enum": ["status", "detect", "rip", "identify", "lyrics"]
+            }),
+        ),
+        ("input", json!({"type": ["string", "object"], "minLength": 1})),
+        ("output_dir", json!({"type": "string", "minLength": 1})),
+        ("output", json!({"type": "string", "minLength": 1})),
+        ("catalog_dir", json!({"type": "string", "minLength": 1})),
+        ("cover_path", json!({"type": "string", "minLength": 1})),
+        (
+            "container",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::CONTAINERS
+            }),
+        ),
+        (
+            "cut_mode",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::CUT_MODES
+            }),
+        ),
+        (
+            "lyrics_source",
+            json!({
+                "type": "string",
+                "enum": crate::music_video_rip::LYRICS_SOURCES
+            }),
+        ),
+        ("name_template", json!({"type": "string", "minLength": 1})),
+        ("write_tags", json!({"type": "boolean"})),
+        ("write_cover", json!({"type": "boolean"})),
+        ("write_lyrics_sidecar", json!({"type": "boolean"})),
+        ("overwrite", json!({"type": "boolean"})),
+        ("video_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+        ("audio_bitrate_kbps", json!({"type": "integer", "minimum": 0})),
+        ("workers", json!({"type": "integer", "minimum": 0})),
+        ("sensitivity", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("min_clip_ms", json!({"type": "integer", "minimum": 0})),
+        ("max_clip_ms", json!({"type": "integer", "minimum": 0})),
+        (
+            "silence_db",
+            json!({"type": "number", "minimum": -120.0, "maximum": 0.0}),
+        ),
+        ("min_silence_ms", json!({"type": "integer", "minimum": 0})),
+        ("boundary_window_ms", json!({"type": "integer", "minimum": 0})),
+        (
+            "confidence_floor",
+            json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+        ),
+        (
+            "confidence_span",
+            json!({"type": "number", "minimum": 0.0, "maximum": 1.0}),
+        ),
+        ("level_window_ms", json!({"type": "integer", "minimum": 1})),
+        ("level_hop_ms", json!({"type": "integer", "minimum": 1})),
+        ("fft_size", json!({"type": "integer", "minimum": 16})),
+        ("frame_hop_ms", json!({"type": "integer", "minimum": 1})),
+        ("peak_floor_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("peaks_per_frame", json!({"type": "integer", "minimum": 1})),
+        ("peak_tolerance", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("spectral_change_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("onset_match_ms", json!({"type": "integer", "minimum": 0})),
+        ("tempo_min_bpm", json!({"type": "number", "exclusiveMinimum": 0.0})),
+        ("tempo_max_bpm", json!({"type": "number", "exclusiveMinimum": 0.0})),
+        ("grid_size", json!({"type": "integer", "minimum": 2})),
+        ("black_luma", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("shot_change_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("still_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("title_card_frames", json!({"type": "integer", "minimum": 1})),
+        ("title_card_extreme_percent", json!({"type": "integer", "minimum": 0, "maximum": 100})),
+        ("overlay_change_level", json!({"type": "integer", "minimum": 0, "maximum": 255})),
+        ("silence_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("spectral_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("onset_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("shot_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("title_card_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("letterbox_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+        ("overlay_weight", json!({"type": "number", "minimum": 0.0, "maximum": 1.0})),
+    ] {
+        properties.insert(name.to_owned(), schema);
+    }
+    V::Object(properties)
+}
 impl Desktop {
     fn start(&self, mut job: Job, c: Config, approved: bool) -> R<V> {
         c.validate()?;
@@ -7971,11 +8096,11 @@ impl Desktop {
  tool("studio_events","Read recent structured studio events. After filters by sequence number.","after?:n limit?:n"),
  tool("display_list","List every display the desktop reports: position in the virtual desktop, reported and physical size, scale, density and the primary flag. A layout path reads a described desktop instead of the live one.","layout?"),
  tool("window_list","List every window the desktop reports with bounds, title, owning display index and visibility.",""),
- tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitor:ID, monitors:N,M or window:ID. The optional region x,y,w,h frames the selection in physical pixels and persists with the choice.","source region? layout?"),
+ tool("capture_select_source","Choose the capture source: auto, primary, all, a display index or a comma list, monitor:N, monitor:ID, monitors:N,M or window:ID. Optional region x,y,w,h, window_method, and capture_cursor persist with the choice.","source region? window_method? capture_cursor?:b layout?"),
  tool("capture_region_detect","Measure the content region the selection carries. The measured crop removes black borders and stands on its own; with ai standing the adviser tightens it and the proposal stays advisory.","source? ai?:b layout?"),
  tool("capture_region_set","Set the manual capture region as x,y,w,h in physical pixels. An empty region clears it and the selection frames itself.","region layout?"),
- tool("capture_settings","Read the capture settings the product runs with - source, region, region mode, DPI-aware framing - and the command-line, environment, config or GUI layer each came from.",""),
- tool("capture_display","Capture the selected display, monitor set, or window to an output file using the saved or overridden source, region, region mode, and DPI-aware framing. Output format strictly matches the file extension.","out source? region? ai?:b dpi_framing?:b layout?"),
+ tool("capture_settings","Read the capture settings the product runs with - source, region, region mode, DPI-aware framing, window capture method, and cursor capture on/off - and the layer each came from.",""),
+ tool("capture_display","Capture the selected display, monitor set, or window to an output file using the saved or overridden source, region, region mode, DPI-aware framing, window_method, and capture_cursor. Output format strictly matches the file extension.","out source? region? ai?:b dpi_framing?:b window_method? capture_cursor?:b layout?"),
  tool("accelerator.probe","Inspect current accelerator selection and device availability.",""),
  tool("accelerator.select","Select an accelerator and processing budget.","accelerator tile?:n halo?:n budget_ms?:f"),
  tool("accelerator.bench","Process a PPM frame and save a new output frame.","input out scale?:n backend?:s accelerator?:s tile?:n halo?:n budget_ms?:f"),
@@ -8030,6 +8155,15 @@ impl Desktop {
             ) {
                 entry["inputSchema"]["properties"]["region"] =
                     json!({"type":"string","minLength":0});
+            }
+            if matches!(
+                entry["name"].as_str(),
+                Some("capture_select_source" | "capture_display")
+            ) {
+                entry["inputSchema"]["properties"]["window_method"] = json!({
+                    "type": "string",
+                    "enum": disc_os_ffi::capture_devices::WindowCaptureMethod::ALL_NAMES
+                });
             }
             if entry["name"] == "settings_set" {
                 entry["inputSchema"]["properties"]["value"] =
@@ -9501,6 +9635,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "music_video_rip" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = music_video_rip_properties();
             } else if name == "spectral_audio_editor" {
                 entry["inputSchema"]["properties"] = json!({
                     "action": {
@@ -10051,6 +10188,82 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "downmix": {"type": "boolean"},
                     "stems_dir": {"type": "string", "minLength": 1},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+            } else if name == "speech_boost" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304},
+                    "enabled": {"type": "boolean"},
+                    "name": {"type": "string"},
+                    "language": {"type": "string"},
+                    "boost_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "band_center_hz": {"type": "number", "exclusiveMinimum": 0.0},
+                    "band_width_hz": {"type": "number", "exclusiveMinimum": 0.0},
+                    "reduction_db": {"type": "number", "minimum": 0.0},
+                    "band_low_hz": {"type": "number", "minimum": 0.0},
+                    "band_high_hz": {"type": "number", "minimum": 0.0},
+                    "gate_floor_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "gate_ceiling_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "analysis_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "modulation_window_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "modulation_floor": {"type": "number", "minimum": 0.0},
+                    "modulation_ceiling": {"type": "number", "exclusiveMinimum": 0.0},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "rumble_cutoff_hz": {"type": "number", "minimum": 0.0},
+                    "hum_frequency_hz": {"type": "number", "minimum": 0.0},
+                    "hum_harmonics": {"type": "integer", "minimum": 1},
+                    "hum_resonance": {"type": "number", "exclusiveMinimum": 0.0},
+                    "presence_frequency_hz": {"type": "number", "minimum": 0.0},
+                    "presence_gain_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "trim_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "limit": {"type": "boolean"},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "limiter_attack_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
+                });
+            } else if name == "audio_ducking" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["duck", "route", "status"]},
+                    "sources": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "source": {"type": "string", "minLength": 1},
+                                "role": {"type": "string", "enum": ["key", "ducked"]},
+                                "track": {"type": "integer", "minimum": 1},
+                                "monitor": {"type": "boolean"},
+                                "gain_db": {"type": "number", "minimum": -24.0, "maximum": 24.0},
+                                "mute": {"type": "boolean"},
+                                "audio_track": {"type": "integer", "minimum": 0}
+                            },
+                            "required": ["source"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "output": {"type": "string", "minLength": 1},
+                    "tracks_dir": {"type": "string", "minLength": 1},
+                    "monitor": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304},
+                    "threshold_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "ratio": {"type": "number", "minimum": 1.0, "maximum": 20.0},
+                    "amount_db": {"type": "number", "minimum": 0.0, "maximum": 40.0},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "hold_ms": {"type": "number", "minimum": 0.0, "maximum": 5000.0},
+                    "max_output_tracks": {"type": "integer", "minimum": 1}
                 });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -11665,6 +11878,17 @@ impl App for Desktop {
                 if let Some(region_raw) = region_opt {
                     updates.push((crate::capture_select::REGION_KEY, region_raw));
                 }
+                let method_opt = x.get("window_method").and_then(V::as_str).map(str::trim);
+                if let Some(method_raw) = method_opt.filter(|v| !v.is_empty()) {
+                    updates.push((crate::capture_select::WINDOW_METHOD_KEY, method_raw));
+                }
+                let cursor_str = x
+                    .get("capture_cursor")
+                    .and_then(V::as_bool)
+                    .map(|b| if b { "true" } else { "false" });
+                if let Some(cursor_raw) = cursor_str {
+                    updates.push((crate::capture_select::CAPTURE_CURSOR_KEY, cursor_raw));
+                }
                 let updated = if let Some(layout_path) = x["layout"]
                     .as_str()
                     .map(str::trim)
@@ -11777,18 +12001,34 @@ impl App for Desktop {
                     None => settings.region_mode == crate::capture_select::RegionMode::Ai,
                 };
                 let dpi_framing = x["dpi_framing"].as_bool().unwrap_or(settings.dpi_framing);
+                let window_method = match x["window_method"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                {
+                    Some(raw) => disc_os_ffi::capture_devices::WindowCaptureMethod::parse(raw)?,
+                    None => settings.window_method,
+                };
+                let capture_cursor = x["capture_cursor"]
+                    .as_bool()
+                    .unwrap_or(settings.capture_cursor);
+                let options = disc_os_ffi::capture_devices::WindowCaptureOptions {
+                    method: window_method,
+                    capture_cursor,
+                };
                 let layout = x["layout"]
                     .as_str()
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .map(std::path::Path::new);
-                let outcome = crate::capture_select::capture_one_shot_with_layout(
+                let outcome = crate::capture_select::capture_one_shot_with_options(
                     &selection,
                     region,
                     ai_region,
                     std::path::Path::new(out),
                     dpi_framing,
                     layout,
+                    options,
                 )?;
                 Ok(json!({
                     "out": outcome.out.display().to_string(),
@@ -11796,6 +12036,10 @@ impl App for Desktop {
                     "width": outcome.resolved.width,
                     "height": outcome.resolved.height,
                     "dpi_framing": dpi_framing,
+                    "method_requested": outcome.method_requested.as_str(),
+                    "method_used": outcome.method_used.as_str(),
+                    "capture_cursor": outcome.capture_cursor,
+                    "fallback_reason": outcome.fallback_reason,
                     "resolved": outcome.resolved.to_json(),
                     "detection": outcome.detection.as_ref().map(|d| d.to_json()),
                 }))

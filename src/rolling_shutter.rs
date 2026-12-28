@@ -43,7 +43,7 @@ use crate::media_pipeline::{
 use crate::memory_budget::{host_cpu_cores, shared_mode, BudgetLease, ResourceMode};
 use crate::time_remap::{ChromaSubsampling, ColorMetadata, Colour, Picture, YuvPicture};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 pub type R<T> = Result<T, String>;
 
@@ -56,6 +56,8 @@ pub const BORDERS: [&str; 3] = ["reflect", "clamp", "crop"];
 
 /// The default output bitrate in kilobits per second.
 pub const DEFAULT_BITRATE_KBPS: u32 = 8_000;
+/// The default output audio bitrate in kilobits per second.
+pub const DEFAULT_AUDIO_BITRATE_KBPS: u32 = 256;
 /// The default correction strength: the measured shear removed in full.
 pub const DEFAULT_CORRECTION_STRENGTH: f64 = 1.0;
 /// The default wobble correction strength.
@@ -114,6 +116,8 @@ pub struct Settings {
     pub workers: usize,
     /// The output bitrate in kilobits per second.
     pub bitrate_kbps: u32,
+    /// The output audio bitrate in kilobits per second.
+    pub audio_bitrate_kbps: u32,
     /// The frame the preview action corrects; absent corrects the middle.
     pub frame: Option<usize>,
     /// The timestamp in milliseconds the preview action corrects.
@@ -139,6 +143,7 @@ impl Default for Settings {
             border: "reflect".into(),
             workers: 0,
             bitrate_kbps: DEFAULT_BITRATE_KBPS,
+            audio_bitrate_kbps: DEFAULT_AUDIO_BITRATE_KBPS,
             frame: None,
             timestamp_ms: None,
         }
@@ -275,6 +280,11 @@ fn read_settings(input: &Value) -> R<Settings> {
     }
     settings.workers = count_of_usize(input, "workers")?.unwrap_or(0);
     settings.bitrate_kbps = count_of_u32(input, "bitrate_kbps")?.unwrap_or(DEFAULT_BITRATE_KBPS);
+    settings.audio_bitrate_kbps = match count_of_u32(input, "audio_bitrate_kbps")? {
+        None => DEFAULT_AUDIO_BITRATE_KBPS,
+        Some(0) => return Err("audio_bitrate_kbps must be at least 1".into()),
+        Some(value) => value,
+    };
     settings.frame = count_of_usize(input, "frame")?;
     settings.timestamp_ms = number_of(input, "timestamp_ms")?
         .map(|value| {
@@ -316,7 +326,157 @@ pub fn validate_request(input: &Value) -> R<Request> {
     if settings.output.is_empty() && settings.action == "correct" {
         return Err("Provide output with the operation, or use the analyze or preview action".into());
     }
+    validate_output_paths(&settings)?;
     Ok(Request { settings })
+}
+
+fn resolve_path_components(path: &Path, symlink_hops: usize) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    if let Ok(canon) = std::fs::canonicalize(&absolute) {
+        return canon;
+    }
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            Component::Normal(segment) => {
+                resolved.push(segment);
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                } else if symlink_hops > 0 {
+                    if let Ok(target) = std::fs::read_link(&resolved) {
+                        let base = resolved.parent().map(Path::to_path_buf).unwrap_or_default();
+                        let next = if target.is_absolute() {
+                            target
+                        } else {
+                            base.join(target)
+                        };
+                        resolved = resolve_path_components(&next, symlink_hops - 1);
+                    }
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Normalizes a path to a canonicalized absolute form, resolving symlinks
+/// (including symlinked ancestors and dangling symlinks) and collapsing `.`/`..`
+/// components even when the final file does not yet exist on disk.
+fn normalize_path(path: &Path) -> PathBuf {
+    resolve_path_components(path, 16)
+}
+
+#[cfg(windows)]
+fn path_comparison_key(path: &Path) -> String {
+    let normalized = normalize_path(path);
+    let raw = normalized.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+    stripped.to_lowercase()
+}
+
+/// True when two paths refer to the same underlying file or planned target,
+/// including relative vs absolute forms, `.`/`..`, symlinks, and hard links.
+fn same_path(left: &Path, right: &Path) -> bool {
+    if disc_os_ffi::fs::same_file_identity(left, right) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        path_comparison_key(left) == path_comparison_key(right)
+    }
+    #[cfg(not(windows))]
+    {
+        normalize_path(left) == normalize_path(right)
+    }
+}
+
+fn check_report_path_aliases(
+    report: &Path,
+    source: &Path,
+    output: Option<&Path>,
+    preview: Option<&Path>,
+) -> R<()> {
+    if same_path(report, source) {
+        return Err(format!(
+            "Refusing to write report to {}: report path aliases source {}",
+            report.display(),
+            source.display()
+        ));
+    }
+    if let Some(output) = output {
+        if same_path(report, output) {
+            return Err(format!(
+                "Refusing to write report to {}: report path aliases output {}",
+                report.display(),
+                output.display()
+            ));
+        }
+    }
+    if let Some(preview) = preview {
+        if same_path(report, preview) {
+            return Err(format!(
+                "Refusing to write report to {}: report path aliases preview output {}",
+                report.display(),
+                preview.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_output_paths(settings: &Settings) -> R<()> {
+    let source = Path::new(&settings.source);
+    let output = (!settings.output.is_empty()).then_some(Path::new(&settings.output));
+    if settings.action == "correct" {
+        if let Some(out) = output {
+            if same_path(source, out) {
+                return Err(format!(
+                    "Refusing to write output to {}: output path aliases source {}",
+                    out.display(),
+                    source.display()
+                ));
+            }
+        }
+    }
+    let preview = if settings.action == "preview" {
+        let preview_str = preview_path(settings)?;
+        let preview_p = PathBuf::from(preview_str);
+        if same_path(source, &preview_p) {
+            return Err(format!(
+                "Refusing to write preview to {}: preview path aliases source {}",
+                preview_p.display(),
+                source.display()
+            ));
+        }
+        Some(preview_p)
+    } else {
+        None
+    };
+    if let Some(ref report) = settings.report {
+        check_report_path_aliases(Path::new(report), source, output, preview.as_deref())?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1549,6 +1709,7 @@ fn write_precision_clip(
     frames: &[PrecisionFrame],
     audio: &[Soundtrack],
     bitrate_kbps: u32,
+    audio_bitrate_kbps: u32,
     yolo: bool,
 ) -> R<(&'static str, u8)> {
     if path.exists() {
@@ -1571,6 +1732,9 @@ fn write_precision_clip(
         _ => return Err("Video output must be MP4 or MOV".into()),
     };
 
+    if audio_bitrate_kbps == 0 {
+        return Err("audio_bitrate_kbps must be at least 1".into());
+    }
     for sound in audio {
         if !matches!(sound.channels, 1 | 2 | 6)
             || sound.sample_rate == 0
@@ -1580,6 +1744,23 @@ fn write_precision_clip(
         }
         if sound.samples.iter().any(|sample| !sample.is_finite()) {
             return Err("The soundtrack contains a nonfinite sample".into());
+        }
+        let rate = if matches!(
+            sound.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            sound.sample_rate
+        } else {
+            48_000
+        };
+        let approx_frame_bytes = u128::from(audio_bitrate_kbps)
+            .saturating_mul(1_000)
+            .saturating_mul(1024)
+            / (u128::from(rate) * 8);
+        if approx_frame_bytes > u128::from(u32::MAX) {
+            return Err(format!(
+                "audio_bitrate_kbps {audio_bitrate_kbps} exceeds the MP4 sample size limit at {rate} Hz"
+            ));
         }
     }
 
@@ -1617,11 +1798,6 @@ fn write_precision_clip(
         color.full_range,
     );
 
-    let audio_bitrate = if bitrate_kbps > 0 {
-        (bitrate_kbps / 8).clamp(96, 512)
-    } else {
-        256
-    };
     let mut audio_encoders = Vec::with_capacity(audio.len());
     for track in audio {
         let rate = if matches!(
@@ -1632,7 +1808,7 @@ fn write_precision_clip(
         } else {
             48_000
         };
-        let enc = AacEncoder::new(rate, track.channels as u16, audio_bitrate);
+        let enc = AacEncoder::new(rate, track.channels as u16, audio_bitrate_kbps);
         let index = writer.add_audio(AudioTrackSpec::aac(
             &track.name,
             track.language,
@@ -1894,7 +2070,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 workers,
                 mode,
             );
-            write_report(&settings.report, &report)?;
+            write_report(&settings, None, &report)?;
             Ok(report)
         }
         "preview" => {
@@ -1979,7 +2155,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 workers,
                 mode,
             );
-            write_report(&settings.report, &report)?;
+            write_report(&settings, Some(&preview_path), &report)?;
             Ok(report)
         }
         _ => {
@@ -2018,6 +2194,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 &warped,
                 &audio,
                 settings.bitrate_kbps,
+                settings.audio_bitrate_kbps,
                 yolo,
             )
             .map_err(|e| format!("Could not write {}: {e}", settings.output))?;
@@ -2068,7 +2245,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 workers,
                 mode,
             );
-            write_report(&settings.report, &report)?;
+            write_report(&settings, None, &report)?;
             Ok(report)
         }
     }
@@ -2131,8 +2308,15 @@ fn preview_path(settings: &Settings) -> R<String> {
     Ok("rolling-shutter.preview.ppm".into())
 }
 
-fn write_report(path: &Option<String>, report: &Value) -> R<()> {
-    if let Some(path) = path {
+fn write_report(settings: &Settings, preview: Option<&str>, report: &Value) -> R<()> {
+    if let Some(ref path) = settings.report {
+        let output = (!settings.output.is_empty()).then_some(Path::new(&settings.output));
+        check_report_path_aliases(
+            Path::new(path),
+            Path::new(&settings.source),
+            output,
+            preview.map(Path::new),
+        )?;
         std::fs::write(
             path,
             serde_json::to_vec_pretty(report).map_err(|e| e.to_string())?,
@@ -2270,6 +2454,8 @@ fn measurement_report(
         "analysis_height": settings.analysis_height,
         "effective_analysis_height": effective_analysis_height,
         "workers": effective_workers,
+        "bitrate_kbps": settings.bitrate_kbps,
+        "audio_bitrate_kbps": settings.audio_bitrate_kbps,
         "resource_mode": mode.key(),
         "yolo_uncapped": mode.is_yolo(),
         "measurement": {
@@ -2297,7 +2483,7 @@ fn measurement_report(
 }
 
 /// The fields a saved rolling-shutter default may carry.
-pub const SAVED_DEFAULT_FIELDS: [&str; 12] = [
+pub const SAVED_DEFAULT_FIELDS: [&str; 13] = [
     "correction_strength",
     "wobble_strength",
     "scan_direction",
@@ -2310,6 +2496,7 @@ pub const SAVED_DEFAULT_FIELDS: [&str; 12] = [
     "border",
     "workers",
     "bitrate_kbps",
+    "audio_bitrate_kbps",
 ];
 
 #[cfg(test)]
@@ -3282,5 +3469,412 @@ mod tests {
         assert_eq!(ok10["action"], json!("preview"));
         let ppm10 = std::fs::read(dir.join("out10.preview.ppm")).expect("read 16-bit preview");
         assert!(ppm10.starts_with(b"P6\n256 256\n65535\n"));
+    }
+
+    fn write_h264_mp4_with_audio(path: &Path, width: usize, height: usize, frames: usize) {
+        let mut enc = RealH264Encoder::new(width, height, 25, 8_000);
+        let topology = crate::media_pipeline::active_topology(false);
+        let mut writer =
+            Mp4Writer::create(path, width as u32, height as u32, 25, &MediaTags::default(), &[])
+                .expect("create mp4 writer with audio");
+        writer.set_picture_rate(25, 1).unwrap();
+        writer.set_video_config(enc.avcc_record());
+
+        let sr = 48_000u32;
+        let aac = AacEncoder::new(sr, 2, 256);
+        let audio_track = writer.add_audio(AudioTrackSpec::aac(
+            "Main",
+            *b"eng",
+            aac.sample_rate,
+            aac.channels,
+            aac.audio_specific_config(),
+        ));
+
+        let (cw, ch) = ChromaSubsampling::Yuv420.chroma_dimensions(width as u32, height as u32);
+        for f in 0..frames {
+            let mut y = vec![32u8; width * height];
+            for row in 0..height {
+                for col in 0..width {
+                    if (col + f + row / 8) % 32 < 16 {
+                        y[row * width + col] = 220;
+                    }
+                }
+            }
+            let u = vec![128u8; (cw * ch) as usize];
+            let v = vec![128u8; (cw * ch) as usize];
+            let pts = (f as u64) * 40_000;
+            let (sample, _) = enc.encode_yuv420p(&topology, &y, &u, &v, pts, f == 0);
+            writer
+                .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                .unwrap();
+        }
+
+        // Write 8 AAC frames (~170 ms) of loud stereo tones so bitrate changes
+        // measurably affect both quantization and coded frame size.
+        let total_samples = 1024 * 8;
+        let mut pcm = Vec::with_capacity(total_samples * 2);
+        for i in 0..total_samples {
+            let t = i as f64 / f64::from(sr);
+            let l = (0.75 * (std::f64::consts::TAU * 440.0 * t).sin() * 32767.0) as i16;
+            let r = (0.75 * (std::f64::consts::TAU * 880.0 * t).sin() * 32767.0) as i16;
+            pcm.push(l);
+            pcm.push(r);
+        }
+        for sample in aac.encode_pcm(&pcm, 0) {
+            writer.set_audio_frame_samples(audio_track, sample.samples_per_channel);
+            writer
+                .write_audio_sample(audio_track, &sample.data)
+                .unwrap();
+        }
+        writer.finish().expect("finish h264+aac mp4");
+    }
+
+    fn try_symlink_file(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("create unix file symlink");
+            true
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+
+    fn try_symlink_dir(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).expect("create unix dir symlink");
+            true
+        }
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        }
+    }
+
+    #[test]
+    fn report_path_aliasing_source_or_output_is_rejected_without_overwriting_media() {
+        let _guard = BudgetTestGuard::lock();
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Uncapped,
+            reserve: None,
+        });
+
+        let dir = test_dir("report-path-alias");
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let source = dir.join("clip.mp4");
+        write_h264_mp4(&source, 64, 64, 4);
+        let source_bytes = std::fs::read(&source).expect("read original source bytes");
+
+        // 1. Exact, dot-dot, hard-link, and symlink aliases against source during analyze.
+        let mut source_aliases = vec![
+            source.clone(),
+            sub.join("..").join("clip.mp4"),
+            dir.join(".").join("clip.mp4"),
+        ];
+        let hard_source = dir.join("hard_clip.mp4");
+        if std::fs::hard_link(&source, &hard_source).is_ok() {
+            source_aliases.push(hard_source);
+        }
+        let sym_source = dir.join("sym_clip.mp4");
+        if try_symlink_file(&source, &sym_source) {
+            source_aliases.push(sym_source);
+        }
+        let sym_dir = dir.join("sym_dir");
+        let has_sym_dir = try_symlink_dir(&dir, &sym_dir);
+        if has_sym_dir {
+            source_aliases.push(sym_dir.join("clip.mp4"));
+        }
+
+        for alias in &source_aliases {
+            let err = operation(&json!({
+                "action": "analyze",
+                "source": source.to_string_lossy(),
+                "report": alias.to_string_lossy(),
+                "analysis_height": 32,
+                "workers": 1,
+            }))
+            .expect_err(&format!(
+                "analyze must reject report path aliasing source: {}",
+                alias.display()
+            ));
+            assert!(
+                err.contains("aliases source"),
+                "expected scoped alias error, got: {err}"
+            );
+            assert_eq!(
+                std::fs::read(&source).unwrap(),
+                source_bytes,
+                "source bytes must be untouched after rejected report alias {}",
+                alias.display()
+            );
+        }
+
+        // 2. Existing delivered output: rejected alias must preserve both source and output bytes.
+        let existing_out = dir.join("delivered.mp4");
+        let valid_report_1 = dir.join("delivered.report.json");
+        let first_ok = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": existing_out.to_string_lossy(),
+            "report": valid_report_1.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("initial valid correct succeeds");
+        assert_eq!(first_ok["action"], json!("correct"));
+        let existing_out_bytes = std::fs::read(&existing_out).expect("read delivered output");
+
+        let mut existing_out_aliases = vec![
+            existing_out.clone(),
+            sub.join("..").join("delivered.mp4"),
+        ];
+        let sym_out = dir.join("sym_delivered.mp4");
+        if try_symlink_file(&existing_out, &sym_out) {
+            existing_out_aliases.push(sym_out);
+        }
+        if has_sym_dir {
+            existing_out_aliases.push(sym_dir.join("delivered.mp4"));
+        }
+        for alias in &existing_out_aliases {
+            let err = operation(&json!({
+                "action": "correct",
+                "source": source.to_string_lossy(),
+                "output": existing_out.to_string_lossy(),
+                "report": alias.to_string_lossy(),
+                "analysis_height": 32,
+                "workers": 1,
+            }))
+            .expect_err("correct must reject report aliasing existing output");
+            assert!(
+                err.contains("aliases output"),
+                "expected output alias error, got: {err}"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+            assert_eq!(std::fs::read(&existing_out).unwrap(), existing_out_bytes);
+        }
+
+        // 3. Brand-new output path: report aliasing planned output (including via symlinked dir
+        //    or dangling symlink) must fail before writing either output or report.
+        let fresh_out = dir.join("fresh.mp4");
+        let mut fresh_aliases = vec![fresh_out.clone(), sub.join("..").join("fresh.mp4")];
+        if has_sym_dir {
+            fresh_aliases.push(sym_dir.join("fresh.mp4"));
+        }
+        let dangling_report = dir.join("dangling_to_fresh.json");
+        if try_symlink_file(&fresh_out, &dangling_report) {
+            fresh_aliases.push(dangling_report);
+        }
+        for alias in &fresh_aliases {
+            let err = operation(&json!({
+                "action": "correct",
+                "source": source.to_string_lossy(),
+                "output": fresh_out.to_string_lossy(),
+                "report": alias.to_string_lossy(),
+                "analysis_height": 32,
+                "workers": 1,
+            }))
+            .expect_err("correct must reject report aliasing planned output");
+            assert!(
+                err.contains("aliases output"),
+                "expected planned output alias error, got: {err}"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+            assert!(
+                !fresh_out.exists(),
+                "planned output must not be created or overwritten with JSON"
+            );
+        }
+
+        // 4. Preview action: report aliasing the preview PPM path must be rejected cleanly.
+        let preview_base = dir.join("prev.mp4");
+        let preview_ppm = dir.join("prev.preview.ppm");
+        let preview_err = operation(&json!({
+            "action": "preview",
+            "source": source.to_string_lossy(),
+            "output": preview_base.to_string_lossy(),
+            "report": preview_ppm.to_string_lossy(),
+            "frame": 0,
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect_err("preview must reject report aliasing preview output");
+        assert!(
+            preview_err.contains("aliases preview"),
+            "expected preview alias error, got: {preview_err}"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        assert!(!preview_ppm.exists());
+
+        // 5. Direct write_report defense-in-depth rejects source/output/preview aliases.
+        let mut direct_settings = Settings::default();
+        direct_settings.source = source.to_string_lossy().into_owned();
+        direct_settings.output = existing_out.to_string_lossy().into_owned();
+        direct_settings.report = Some(source.to_string_lossy().into_owned());
+        assert!(write_report(&direct_settings, None, &json!({"ok": true})).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        direct_settings.report = Some(existing_out.to_string_lossy().into_owned());
+        assert!(write_report(&direct_settings, None, &json!({"ok": true})).is_err());
+        assert_eq!(std::fs::read(&existing_out).unwrap(), existing_out_bytes);
+
+        // 6. Later valid call succeeds and writes both valid MP4 and valid JSON report.
+        let valid_report_2 = dir.join("fresh.report.json");
+        let recovered = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": fresh_out.to_string_lossy(),
+            "report": valid_report_2.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("later valid correct call must succeed");
+        assert_eq!(recovered["action"], json!("correct"));
+        assert!(fresh_out.is_file());
+        let fresh_bytes = std::fs::read(&fresh_out).unwrap();
+        assert!(
+            fresh_bytes.len() > 8 && &fresh_bytes[4..8] == b"ftyp",
+            "delivered output must remain a real MP4 container"
+        );
+        let written_report: Value =
+            serde_json::from_slice(&std::fs::read(&valid_report_2).unwrap())
+                .expect("report JSON parses");
+        assert_eq!(written_report["operation"], json!("rolling_shutter"));
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn audio_bitrate_kbps_defaults_to_256_is_uncapped_and_rejects_invalid() {
+        let _guard = BudgetTestGuard::lock();
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Uncapped,
+            reserve: None,
+        });
+
+        assert_eq!(Settings::default().audio_bitrate_kbps, 256);
+        let default_req = validate_request(&json!({
+            "action": "analyze",
+            "source": "clip.mp4",
+        }))
+        .expect("default request validates");
+        assert_eq!(default_req.settings.audio_bitrate_kbps, 256);
+
+        // Saved defaults accept values below 96 kbps and above 512 kbps (no artificial clamp),
+        // and reject invalid values as scoped errors.
+        for valid in [1u32, 32, 64, 256, 768, 1024] {
+            validate_defaults(&json!({"audio_bitrate_kbps": valid}))
+                .unwrap_or_else(|e| panic!("expected audio_bitrate_kbps={valid} to validate: {e}"));
+        }
+        for invalid in [json!(0), json!(-32), json!(128.5), json!("high")] {
+            assert!(
+                validate_defaults(&json!({"audio_bitrate_kbps": invalid})).is_err(),
+                "expected invalid audio_bitrate_kbps={invalid} to fail"
+            );
+        }
+
+        // Real H.264 + stereo AAC MP4: encode at 64 kbps, default 256 kbps, and 768 kbps
+        // (both sides of the removed 96-512 kbps clamp) and verify decodable audio bytes scale.
+        let dir = test_dir("audio-bitrate-kbps");
+        let source = dir.join("av_source.mp4");
+        write_h264_mp4_with_audio(&source, 64, 64, 4);
+
+        let total_audio_bytes = |mp4_path: &Path| -> (usize, usize) {
+            let tracks = crate::media_pipeline::mp4::read_tracks(mp4_path).expect("read MP4 tracks");
+            let audio = tracks
+                .iter()
+                .find(|t| !t.is_video())
+                .expect("output MP4 must retain audio track");
+            let mut file = std::fs::File::open(mp4_path).expect("open output MP4");
+            let mut samples = Vec::with_capacity(audio.sizes.len());
+            let mut total_bytes = 0usize;
+            for i in 0..audio.sizes.len() {
+                let s = crate::media_pipeline::mp4::read_sample(&mut file, audio, i)
+                    .expect("read AAC sample");
+                total_bytes += s.len();
+                samples.push(s);
+            }
+            let decoded = crate::media_pipeline::aac_lc::decode_audio_with_rate(
+                &samples,
+                audio.channels.max(1) as usize,
+                audio.sample_rate.max(8_000),
+            )
+            .expect("encoded AAC frames must decode cleanly");
+            assert!(!decoded.is_empty());
+            (total_bytes, decoded.len())
+        };
+
+        let out_low = dir.join("out_64.mp4");
+        let rep_low = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_low.to_string_lossy(),
+            "audio_bitrate_kbps": 64,
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("correct at 64 kbps succeeds");
+        assert_eq!(rep_low["audio_bitrate_kbps"], json!(64));
+
+        let out_default = dir.join("out_default.mp4");
+        let rep_default = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_default.to_string_lossy(),
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("correct at default 256 kbps succeeds");
+        assert_eq!(rep_default["audio_bitrate_kbps"], json!(256));
+
+        let out_high = dir.join("out_768.mp4");
+        let rep_high = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_high.to_string_lossy(),
+            "audio_bitrate_kbps": 768,
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect("correct at 768 kbps succeeds");
+        assert_eq!(rep_high["audio_bitrate_kbps"], json!(768));
+
+        let (bytes_64, _) = total_audio_bytes(&out_low);
+        let (bytes_256, _) = total_audio_bytes(&out_default);
+        let (bytes_768, _) = total_audio_bytes(&out_high);
+        assert!(
+            bytes_64 < bytes_256 && bytes_256 < bytes_768,
+            "expected encoded AAC bytes to scale across 64 / 256 / 768 kbps without clamping: 64={bytes_64}, 256={bytes_256}, 768={bytes_768}"
+        );
+
+        // Zero and overflowing bitrates fail as scoped errors without leaving a corrupt file.
+        let out_zero = dir.join("out_zero.mp4");
+        let err_zero = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_zero.to_string_lossy(),
+            "audio_bitrate_kbps": 0,
+        }))
+        .expect_err("audio_bitrate_kbps=0 must fail");
+        assert!(err_zero.contains("at least 1"), "got: {err_zero}");
+        assert!(!out_zero.exists());
+
+        let out_overflow = dir.join("out_overflow.mp4");
+        let err_overflow = operation(&json!({
+            "action": "correct",
+            "source": source.to_string_lossy(),
+            "output": out_overflow.to_string_lossy(),
+            "audio_bitrate_kbps": u32::MAX,
+            "analysis_height": 32,
+            "workers": 1,
+        }))
+        .expect_err("overflowing audio_bitrate_kbps must fail as scoped error");
+        assert!(
+            err_overflow.contains("MP4 sample size limit"),
+            "got: {err_overflow}"
+        );
+        assert!(!out_overflow.exists());
     }
 }

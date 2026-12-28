@@ -131,9 +131,19 @@ const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: G = g(0x3628e81b3cac4c60b7f423ce0e0c33
 const IID_IGRAPHICS_CAPTURE_ITEM: G = g(0x79c3f95b31f74ec2a464632ef5d30760);
 const IID_ID3D11_CAPTURE_FRAME_POOL: G = g(0x24eb6d221975422e82e7780dbd8ddf24);
 const IID_ID3D11_CAPTURE_FRAME_POOL_STATICS: G = g(0x7784056a67aa4d53ae541088d5a8ca21);
+const IID_ID3D11_CAPTURE_FRAME_POOL_STATICS2: G = g(0x589b103f6bbc5df5a99102e28b3b66d5);
+const IID_IDIRECT3D_DEVICE: G = g(0xa37624ab8d5f46509d3e9eae3d9bc670);
+const IID_IDIRECT3D_DXGI_INTERFACE_ACCESS: G = g(0xa9b3d0123df24ee3b8d18695f457d3c1);
 const IID_GRAPHICS_CAPTURE_SESSION2: G = g(0x2c39ae407d2e5044804e8b6799d4cf9e);
 const IID_GRAPHICS_CAPTURE_SESSION_STATICS: G = g(0x2224a540597449aab2320882536f4cb5);
 const IID_ICLOSABLE: G = g(0x30d5a8297fa4402683bbd75bae4ea99e);
+const D3D11_CREATE_DEVICE_BGRA_SUPPORT: u32 = 0x20;
+const SRCCOPY: u32 = 0x00CC_0020;
+const CAPTUREBLT: u32 = 0x4000_0000;
+const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const CURSOR_SHOWING: u32 = 0x0000_0001;
+const DI_NORMAL: u32 = 0x0003;
 
 pub(crate) const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
 pub(crate) const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
@@ -161,6 +171,32 @@ pub(crate) struct Rect {
     pub(crate) t: i32,
     pub(crate) r: i32,
     pub(crate) b: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct WinPoint {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CursorInfo {
+    cb_size: u32,
+    flags: u32,
+    h_cursor: H,
+    pt_screen_pos: WinPoint,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IconInfo {
+    f_icon: i32,
+    x_hotspot: u32,
+    y_hotspot: u32,
+    hbm_mask: H,
+    hbm_color: H,
 }
 
 #[repr(C)]
@@ -511,6 +547,7 @@ use crate::win_kernel::CloseHandle;
 extern "system" {
     fn GetSystemMetrics(i: i32) -> i32;
     fn GetDC(w: H) -> H;
+    fn GetWindowDC(w: H) -> H;
     fn ReleaseDC(w: H, dc: H) -> i32;
     fn GetWindowRect(w: H, r: *mut Rect) -> i32;
     fn IsWindowVisible(w: H) -> i32;
@@ -518,12 +555,32 @@ extern "system" {
     fn GetWindowThreadProcessId(w: H, pid: *mut u32) -> u32;
     fn EnumWindows(cb: unsafe extern "system" fn(H, isize) -> i32, lparam: isize) -> i32;
     fn PrintWindow(w: H, dc: H, flags: u32) -> i32;
+    fn GetCursorInfo(pci: *mut CursorInfo) -> i32;
+    fn GetIconInfo(hicon: H, piconinfo: *mut IconInfo) -> i32;
+    fn CopyIcon(hicon: H) -> H;
+    fn DestroyIcon(hicon: H) -> i32;
+    fn DrawIconEx(
+        hdc: H,
+        x_left: i32,
+        y_top: i32,
+        h_icon: H,
+        cx_width: i32,
+        cy_width: i32,
+        istep_if_ani_cur: u32,
+        hbr_flicker_free_draw: H,
+        di_flags: u32,
+    ) -> i32;
+}
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(hwnd: H, dw_attribute: u32, pv_attribute: P, cb_attribute: u32) -> i32;
 }
 #[link(name = "gdi32")]
 extern "system" {
     fn CreateCompatibleDC(dc: H) -> H;
     fn DeleteDC(dc: H) -> i32;
     fn CreateCompatibleBitmap(dc: H, w: i32, h: i32) -> H;
+    fn GdiFlush() -> i32;
     fn SelectObject(dc: H, obj: H) -> H;
     fn DeleteObject(obj: H) -> i32;
     fn BitBlt(dst: H, x: i32, y: i32, w: i32, h: i32, src: H, sx: i32, sy: i32, rop: u32) -> i32;
@@ -543,6 +600,7 @@ extern "system" {
         feature_level: *mut u32,
         ctx: *mut P,
     ) -> i32;
+    fn CreateDirect3D11DeviceFromDXGIDevice(dxgi_device: P, graphics_device: *mut P) -> i32;
 }
 #[link(name = "dxgi")]
 extern "system" {
@@ -695,7 +753,7 @@ unsafe extern "system" fn enum_win_cb(hwnd: H, lparam: isize) -> i32 {
 /// Decode a source hwnd into a display index: 0 means the default (primary) display,
 /// a negative hwnd `-i` means display `i` in enumerate_displays() order. Positive hwnds
 /// are window handles and map to no display.
-fn display_index_for_hwnd(hwnd: H) -> Option<usize> {
+pub fn display_index_for_hwnd(hwnd: isize) -> Option<usize> {
     if hwnd == 0 {
         Some(0)
     } else if hwnd < 0 {
@@ -948,16 +1006,19 @@ fn create_device(adapter: Option<&Com>) -> R<(Com, Com)> {
         Some(a) => a.0,
         None => nil(),
     };
+    // D3D11 requires D3D_DRIVER_TYPE_UNKNOWN (0) when an explicit IDXGIAdapter is provided,
+    // and D3D_DRIVER_TYPE_HARDWARE (1) when adapter_ptr is null.
+    let driver_type = if adapter_ptr.is_null() { 1 } else { 0 };
     // SAFETY: D3D11CreateDevice takes a nullable IDXGIAdapter pointer, scalar driver type
-    // and flag arguments, a null feature-level array, and valid out pointers for the new
-    // device and context objects.
+    // and flag arguments (D3D11_CREATE_DEVICE_BGRA_SUPPORT for WGC/Direct2D/MF interop),
+    // a null feature-level array, and valid out pointers for the new device and context objects.
     ck(
         unsafe {
             D3D11CreateDevice(
                 adapter_ptr,
-                1, // D3D_DRIVER_TYPE_HARDWARE
+                driver_type,
                 0,
-                0,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                 std::ptr::null(),
                 0,
                 7, // D3D11_SDK_VERSION
@@ -1054,6 +1115,20 @@ impl DxgiDuplicator {
     /// Acquire the next desktop frame via IDXGIOutputDuplication::AcquireNextFrame.
     /// Returns Ok(true) if a new frame was copied into bgra_out, Ok(false) on timeout (screen unchanged).
     pub fn acquire_bgra(&mut self, timeout_ms: u32, dst_w: usize, dst_h: usize, bgra_out: &mut [u8]) -> R<bool> {
+        self.acquire_crop_bgra(timeout_ms, 0, 0, dst_w, dst_h, bgra_out)
+    }
+
+    /// Acquire the next desktop frame and copy the `(crop_x, crop_y, dst_w, dst_h)`
+    /// sub-rectangle into `bgra_out`, forcing opaque alpha (`0xFF`).
+    pub fn acquire_crop_bgra(
+        &mut self,
+        timeout_ms: u32,
+        crop_x: usize,
+        crop_y: usize,
+        dst_w: usize,
+        dst_h: usize,
+        bgra_out: &mut [u8],
+    ) -> R<bool> {
         let mut info = DxgiOutduplFrameInfo::default();
         let mut res = Com::default();
         // IDXGIOutputDuplication::AcquireNextFrame is vtable slot 8.
@@ -1139,15 +1214,17 @@ impl DxgiDuplicator {
             return ck(mhr, "ID3D11DeviceContext::Map").map(|_| false);
         }
 
-        let copy_w = dst_w.min(tw);
-        let copy_h = dst_h.min(th);
+        let avail_w = tw.saturating_sub(crop_x);
+        let avail_h = th.saturating_sub(crop_y);
+        let copy_w = dst_w.min(avail_w);
+        let copy_h = dst_h.min(avail_h);
         let pitch = mapped.row_pitch as usize;
-        // SAFETY: Map returned a readable staging surface of at least copy_h rows with
-        // row_pitch bytes of stride, and bgra_out holds at least copy_h * dst_w * 4 bytes;
+        // SAFETY: Map returned a readable staging surface of at least crop_y + copy_h rows
+        // with row_pitch bytes of stride, and bgra_out holds at least copy_h * dst_w * 4 bytes;
         // each row copies copy_w * 4 non-overlapping bytes.
         unsafe {
             for y in 0..copy_h {
-                let src_row = mapped.p_data.add(y * pitch);
+                let src_row = mapped.p_data.add((crop_y + y) * pitch + crop_x * 4);
                 let dst_row = bgra_out.as_mut_ptr().add(y * dst_w * 4);
                 std::ptr::copy_nonoverlapping(src_row, dst_row, copy_w * 4);
             }
@@ -1156,6 +1233,9 @@ impl DxgiDuplicator {
         vcall_void!(self.ctx, 15, P => self.staging.0, u32 => 0);
         // IDXGIOutputDuplication::ReleaseFrame (vtable 14)
         let _ = vcall!(self.dup, 14);
+        for px in bgra_out.chunks_exact_mut(4) {
+            px[3] = 0xFF;
+        }
         Ok(true)
     }
 }
@@ -1164,9 +1244,7 @@ impl DxgiDuplicator {
 /// this handle is held, so a hardware encoder can consume `texture_raw()` directly and
 /// the GPU-to-CPU staging readback is bypassed entirely.
 pub struct WgcFrameLease {
-    /// Held only for its lifetime: the frame reference keeps the pool buffer (and its
-    /// texture) valid for hardware encoding; nothing reads it directly.
-    #[allow(dead_code)]
+    /// Closed via `IClosable::Close` on drop so the frame pool recycles buffers immediately.
     frame: Com,
     texture: Com,
     /// Captured content width in pixels (may be smaller than the texture while a window resizes).
@@ -1177,6 +1255,12 @@ pub struct WgcFrameLease {
     pub system_time_100ns: i64,
     /// QueryPerformanceCounter stamp taken when the frame was acquired (monotonic).
     pub qpc: i64,
+}
+
+impl Drop for WgcFrameLease {
+    fn drop(&mut self) {
+        close_iclosable(&self.frame);
+    }
 }
 
 impl WgcFrameLease {
@@ -1194,6 +1278,9 @@ impl WgcFrameLease {
 pub struct WgcSession {
     dev: Com,
     ctx: Com,
+    /// WinRT `IDirect3DDevice` wrapper kept alive for the lifetime of the frame pool.
+    #[allow(dead_code)]
+    winrt_dev: Com,
     pool: Com,
     session: Com,
     /// Held only for its lifetime: the capture item keeps the capture region pinned for
@@ -1203,6 +1290,53 @@ pub struct WgcSession {
     staging: Com,
     width: usize,
     height: usize,
+    cursor_capture_enabled: bool,
+    cursor_control_supported: bool,
+}
+
+/// Wrap an `ID3D11Device` into a WinRT `Windows.Graphics.DirectX.Direct3D11.IDirect3DDevice`.
+fn create_winrt_d3d_device(dev: &Com) -> R<Com> {
+    let mut dxgi_dev = Com::default();
+    ck(
+        vcall!(dev, 0, *const G => &IID_IDXGIDEVICE, *mut P => &mut dxgi_dev.0),
+        "QI IDXGIDevice(WGC)",
+    )?;
+    let mut inspectable = Com::default();
+    // SAFETY: dxgi_dev.0 is a live IDXGIDevice; inspectable.0 receives an owned IInspectable*.
+    ck(
+        unsafe { CreateDirect3D11DeviceFromDXGIDevice(dxgi_dev.0, &mut inspectable.0) },
+        "CreateDirect3D11DeviceFromDXGIDevice",
+    )?;
+    let mut winrt_dev = Com::default();
+    ck(
+        vcall!(inspectable, 0, *const G => &IID_IDIRECT3D_DEVICE, *mut P => &mut winrt_dev.0),
+        "QI IDirect3DDevice",
+    )?;
+    Ok(winrt_dev)
+}
+
+/// Apply `IGraphicsCaptureSession2::put_IsCursorCaptureEnabled` and read back
+/// `get_IsCursorCaptureEnabled` to confirm the OS honored the requested state.
+fn try_apply_wgc_cursor_capture(session: &Com, capture_cursor: bool) -> bool {
+    let mut session2 = Com::default();
+    if vcall!(
+        session,
+        0,
+        *const G => &IID_GRAPHICS_CAPTURE_SESSION2,
+        *mut P => &mut session2.0
+    ) < 0 || session2.0.is_null()
+    {
+        return false;
+    }
+    if vcall!(session2, 7, u8 => u8::from(capture_cursor)) < 0 {
+        return false;
+    }
+    let mut actual = 0u8;
+    if vcall!(session2, 6, *mut u8 => &mut actual) >= 0 {
+        (actual != 0) == capture_cursor
+    } else {
+        true
+    }
 }
 
 /// True when the OS supports Windows Graphics Capture.
@@ -1221,9 +1355,15 @@ impl WgcSession {
 }
 
 impl WgcSession {
-    /// Open a capture session: a window when `hwnd > 0`, otherwise the display selected
-    /// by the source encoding (0 = primary, negative `-i` = display index `i`).
+    /// Open a capture session with cursor capture enabled by default: a window when `hwnd > 0`,
+    /// otherwise the display selected by the source encoding (0 = primary, negative `-i` = display index `i`).
     pub fn open(hwnd: H) -> R<Self> {
+        Self::open_with_cursor(hwnd, true)
+    }
+
+    /// Open a capture session with explicit runtime cursor capture on/off.
+    pub fn open_with_cursor(hwnd: H, capture_cursor: bool) -> R<Self> {
+        let _ = crate::capture_devices::set_dpi_awareness();
         if !Self::is_supported() {
             return Err("Windows Graphics Capture unavailable".into());
         }
@@ -1263,25 +1403,40 @@ impl WgcSession {
             Some(adp) => create_device(Some(&adp))?,
             None => create_device(None)?,
         };
-        let pool_statics = winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS)?;
-        let mut pool = Com::default();
-        // IDirect3D11CaptureFramePoolStatics inherits IInspectable (6 slots), so Create
-        // sits at slot 6 with (ID3D11Device, DirectXPixelFormat, numberOfBuffers, SizeInt32).
+        let winrt_dev = create_winrt_d3d_device(&dev)?;
         let pool_size = SizeI32 { width: pw as i32, height: ph as i32 };
-        ck(
-            vcall!(
-                pool_statics,
-                6,
-                P => dev.0,
-                i32 => WGC_PIXEL_FORMAT_BGRA,
-                i32 => WGC_POOL_BUFFERS,
-                SizeI32 => pool_size,
-                *mut P => &mut pool.0
-            ),
-            "Direct3D11CaptureFramePoolStatics::Create",
-        )?;
-        // Defensive QI: confirm the statics handout really is a frame pool (same IID, so
-        // this always succeeds and only costs an AddRef).
+        let mut pool = Com::default();
+        // Prefer IDirect3D11CaptureFramePoolStatics2::CreateFreeThreaded (slot 6) so WGC works
+        // on MTA worker threads, CLI, and headless tests without requiring a UI DispatcherQueue.
+        let free_threaded_ok = match winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS2) {
+            Ok(statics2) => {
+                vcall!(
+                    statics2,
+                    6,
+                    P => winrt_dev.0,
+                    i32 => WGC_PIXEL_FORMAT_BGRA,
+                    i32 => WGC_POOL_BUFFERS,
+                    SizeI32 => pool_size,
+                    *mut P => &mut pool.0
+                ) >= 0 && !pool.0.is_null()
+            }
+            Err(_) => false,
+        };
+        if !free_threaded_ok {
+            let pool_statics = winrt_factory(WGC_POOL_CLASS, &IID_ID3D11_CAPTURE_FRAME_POOL_STATICS)?;
+            ck(
+                vcall!(
+                    pool_statics,
+                    6,
+                    P => winrt_dev.0,
+                    i32 => WGC_PIXEL_FORMAT_BGRA,
+                    i32 => WGC_POOL_BUFFERS,
+                    SizeI32 => pool_size,
+                    *mut P => &mut pool.0
+                ),
+                "Direct3D11CaptureFramePoolStatics::Create",
+            )?;
+        }
         let mut pool_qi = Com::default();
         ck(
             vcall!(pool, 0, *const G => &IID_ID3D11_CAPTURE_FRAME_POOL, *mut P => &mut pool_qi.0),
@@ -1294,26 +1449,36 @@ impl WgcSession {
             vcall!(pool, 10, P => item.0, *mut P => &mut session.0),
             "Direct3D11CaptureFramePool::CreateCaptureSession",
         )?;
-        // GraphicsCaptureSession inherits IInspectable (6 slots), so StartCapture is slot 6.
-        ck(vcall!(session, 6), "GraphicsCaptureSession::StartCapture")?;
-        // Match desktop-duplication cursor semantics where the OS allows it (best effort).
+        // Set cursor capture BEFORE StartCapture so frame 0 already honors the runtime option.
         // IGraphicsCaptureSession2 inherits IInspectable (6 slots): get_IsCursorCaptureEnabled=6,
         // put_IsCursorCaptureEnabled=7 on its own QI'd vtable.
-        let mut session2 = Com::default();
-        if vcall!(session, 0, *const G => &IID_GRAPHICS_CAPTURE_SESSION2, *mut P => &mut session2.0) >= 0
-            && !session2.0.is_null()
-        {
-            let _ = vcall!(session2, 7, bool => true);
+        let cursor_control_supported = try_apply_wgc_cursor_capture(&session, capture_cursor);
+        // Never start WGC when the caller asked for cursor-off and IGraphicsCaptureSession2
+        // cursor control is unavailable: Windows 10 < 2004 WGC always bakes the cursor into
+        // frames, so refusing here forces fallback to a cursor-excluding backend instead of
+        // reporting cursor-off while capturing the pointer.
+        if let Err(err) = crate::capture_devices::validate_wgc_cursor_capability(
+            capture_cursor,
+            cursor_control_supported,
+        ) {
+            close_iclosable(&session);
+            close_iclosable(&pool);
+            return Err(err);
         }
+        // GraphicsCaptureSession inherits IInspectable (6 slots), so StartCapture is slot 6.
+        ck(vcall!(session, 6), "GraphicsCaptureSession::StartCapture")?;
         Ok(Self {
             dev,
             ctx,
+            winrt_dev,
             pool,
             session,
             item,
             staging: Com::default(),
             width: pw,
             height: ph,
+            cursor_capture_enabled: capture_cursor,
+            cursor_control_supported,
         })
     }
 
@@ -1324,6 +1489,26 @@ impl WgcSession {
     /// Capture region height in physical pixels.
     pub fn height(&self) -> usize {
         self.height
+    }
+    /// Whether cursor capture was requested for this WGC session.
+    pub fn capture_cursor(&self) -> bool {
+        self.cursor_capture_enabled
+    }
+    /// Whether the OS accepted `IGraphicsCaptureSession2::put_IsCursorCaptureEnabled`.
+    pub fn cursor_control_supported(&self) -> bool {
+        self.cursor_control_supported
+    }
+    /// Dynamically toggle cursor capture on an active WGC session.
+    /// Returns an error if `enabled == false` cannot be enforced by the OS so callers
+    /// never leave the pointer visible while reporting cursor-off.
+    pub fn set_cursor_capture(&mut self, enabled: bool) -> R<bool> {
+        if !try_apply_wgc_cursor_capture(&self.session, enabled) {
+            crate::capture_devices::validate_wgc_cursor_capability(enabled, false)?;
+            return Ok(false);
+        }
+        self.cursor_capture_enabled = enabled;
+        self.cursor_control_supported = true;
+        Ok(true)
     }
     /// Raw ID3D11Device pointer backing the frame pool (for encoder interop).
     pub fn device_raw(&self) -> P {
@@ -1348,14 +1533,29 @@ impl WgcSession {
         let frame = Com(frame_ptr);
         let mut surface = Com::default();
         // IDirect3D11CaptureFrame inherits IInspectable (6 slots): get_Surface=6,
-        // get_SystemRelativeTime=7, get_ContentSize=8. The surface is statically
-        // IDirect3DSurface; the concrete object is an ID3D11Texture2D.
+        // get_SystemRelativeTime=7, get_ContentSize=8.
         ck(vcall!(frame, 6, *mut P => &mut surface.0), "Direct3D11CaptureFrame::get_Surface")?;
+        let mut access = Com::default();
+        // IDirect3DSurface wraps a DXGI/D3D11 texture exposed through IDirect3DDxgiInterfaceAccess
+        // (inherits IUnknown: 3 slots, GetInterface is slot 3).
         let mut texture = Com::default();
-        ck(
-            vcall!(surface, 0, *const G => &IID_ID3D11_TEXTURE2D, *mut P => &mut texture.0),
-            "QI ID3D11Texture2D",
-        )?;
+        let access_hr = vcall!(
+            surface,
+            0,
+            *const G => &IID_IDIRECT3D_DXGI_INTERFACE_ACCESS,
+            *mut P => &mut access.0
+        );
+        if access_hr >= 0 && !access.0.is_null() {
+            ck(
+                vcall!(access, 3, *const G => &IID_ID3D11_TEXTURE2D, *mut P => &mut texture.0),
+                "IDirect3DDxgiInterfaceAccess::GetInterface(ID3D11Texture2D)",
+            )?;
+        } else {
+            ck(
+                vcall!(surface, 0, *const G => &IID_ID3D11_TEXTURE2D, *mut P => &mut texture.0),
+                "QI ID3D11Texture2D",
+            )?;
+        }
         let mut system_time = 0i64;
         let _ = vcall!(frame, 7, *mut i64 => &mut system_time);
         let mut content = SizeI32::default();
@@ -1374,10 +1574,55 @@ impl WgcSession {
         }))
     }
 
+    /// Poll `next_bgra` until a frame arrives or `timeout_ms` elapses.
+    pub fn next_bgra_wait(
+        &mut self,
+        timeout_ms: u32,
+        dst_w: usize,
+        dst_h: usize,
+        bgra_out: &mut [u8],
+    ) -> R<bool> {
+        self.next_crop_bgra_wait(timeout_ms, 0, 0, dst_w, dst_h, bgra_out)
+    }
+
+    /// Poll `next_crop_bgra` until a frame arrives or `timeout_ms` elapses.
+    pub fn next_crop_bgra_wait(
+        &mut self,
+        timeout_ms: u32,
+        crop_x: usize,
+        crop_y: usize,
+        dst_w: usize,
+        dst_h: usize,
+        bgra_out: &mut [u8],
+    ) -> R<bool> {
+        let deadline = Instant::now() + std::time::Duration::from_millis(u64::from(timeout_ms));
+        loop {
+            if self.next_crop_bgra(crop_x, crop_y, dst_w, dst_h, bgra_out)? {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// CPU-readback mirror of DxgiDuplicator::acquire_bgra: Ok(true) when a new frame was
     /// copied into bgra_out, Ok(false) when no new frame has arrived. Callers that only
     /// need GPU-side pixels should use try_next_frame and skip this readback entirely.
     pub fn next_bgra(&mut self, dst_w: usize, dst_h: usize, bgra_out: &mut [u8]) -> R<bool> {
+        self.next_crop_bgra(0, 0, dst_w, dst_h, bgra_out)
+    }
+
+    /// CPU-readback of a `(crop_x, crop_y, dst_w, dst_h)` sub-rectangle of the next WGC frame.
+    pub fn next_crop_bgra(
+        &mut self,
+        crop_x: usize,
+        crop_y: usize,
+        dst_w: usize,
+        dst_h: usize,
+        bgra_out: &mut [u8],
+    ) -> R<bool> {
         let lease = match self.try_next_frame()? {
             Some(l) => l,
             None => return Ok(false),
@@ -1433,21 +1678,26 @@ impl WgcSession {
             return ck(mhr, "ID3D11DeviceContext::Map").map(|_| false);
         }
 
-        let copy_w = dst_w.min(tw);
-        let copy_h = dst_h.min(th);
+        let avail_w = tw.saturating_sub(crop_x);
+        let avail_h = th.saturating_sub(crop_y);
+        let copy_w = dst_w.min(avail_w);
+        let copy_h = dst_h.min(avail_h);
         let pitch = mapped.row_pitch as usize;
-        // SAFETY: Map returned a readable staging surface of at least copy_h rows with
-        // row_pitch bytes of stride, and bgra_out holds at least copy_h * dst_w * 4 bytes;
+        // SAFETY: Map returned a readable staging surface of at least crop_y + copy_h rows
+        // with row_pitch bytes of stride, and bgra_out holds at least copy_h * dst_w * 4 bytes;
         // each row copies copy_w * 4 non-overlapping bytes.
         unsafe {
             for y in 0..copy_h {
-                let src_row = mapped.p_data.add(y * pitch);
+                let src_row = mapped.p_data.add((crop_y + y) * pitch + crop_x * 4);
                 let dst_row = bgra_out.as_mut_ptr().add(y * dst_w * 4);
                 std::ptr::copy_nonoverlapping(src_row, dst_row, copy_w * 4);
             }
         }
         vcall_void!(self.ctx, 15, P => self.staging.0, u32 => 0);
         drop(lease);
+        for px in bgra_out.chunks_exact_mut(4) {
+            px[3] = 0xFF;
+        }
         Ok(true)
     }
 }
@@ -3306,35 +3556,264 @@ pub fn source_dimensions(hwnd: H) -> (i32, i32) {
     }
 }
 
-/// Grab `w` x `h` BGRA pixels for a source: PrintWindow for a window (hwnd > 0), or a
-/// BitBlt of the selected display's own region from the virtual-screen DC for display
-/// sources (hwnd == 0 primary, hwnd < 0 display index).
-pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()> {
+/// Query a window's visible screen bounds using DWM extended frame bounds when
+/// available, falling back to `GetWindowRect`.
+pub fn window_bounds(hwnd: H) -> Option<crate::capture_devices::CaptureRect> {
+    if hwnd <= 0 {
+        return None;
+    }
     let _ = crate::capture_devices::set_dpi_awareness();
-    let (dc_target, sx, sy) = match display_index_for_hwnd(hwnd) {
+    let mut r = Rect::default();
+    // SAFETY: r is a valid writable Rect matching DWMWA_EXTENDED_FRAME_BOUNDS size.
+    let dwm_hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut Rect as P,
+            std::mem::size_of::<Rect>() as u32,
+        )
+    };
+    if dwm_hr < 0 || r.r <= r.l || r.b <= r.t {
+        // SAFETY: r is a valid writable Rect.
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 || r.r <= r.l || r.b <= r.t {
+            return None;
+        }
+    }
+    Some(crate::capture_devices::CaptureRect::new(
+        r.l,
+        r.t,
+        (r.r - r.l) as u32,
+        (r.b - r.t) as u32,
+    ))
+}
+
+/// Draw the live Win32 cursor onto `mem_dc` relative to virtual-screen `(origin_x, origin_y)`.
+/// Returns `true` when the cursor was visible and drawn.
+pub(crate) unsafe fn draw_cursor_on_dc(mem_dc: H, origin_x: i32, origin_y: i32) -> bool {
+    let mut ci = CursorInfo {
+        cb_size: std::mem::size_of::<CursorInfo>() as u32,
+        ..CursorInfo::default()
+    };
+    if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 || ci.h_cursor == 0 {
+        return false;
+    }
+    let icon = CopyIcon(ci.h_cursor);
+    let draw_handle = if icon != 0 { icon } else { ci.h_cursor };
+    let mut ii = IconInfo::default();
+    let (hot_x, hot_y) = if GetIconInfo(draw_handle, &mut ii) != 0 {
+        if ii.hbm_mask != 0 {
+            DeleteObject(ii.hbm_mask);
+        }
+        if ii.hbm_color != 0 {
+            DeleteObject(ii.hbm_color);
+        }
+        (ii.x_hotspot as i32, ii.y_hotspot as i32)
+    } else {
+        (0, 0)
+    };
+    let dx = ci.pt_screen_pos.x - origin_x - hot_x;
+    let dy = ci.pt_screen_pos.y - origin_y - hot_y;
+    let drawn = DrawIconEx(mem_dc, dx, dy, draw_handle, 0, 0, 0, 0, DI_NORMAL) != 0;
+    if icon != 0 {
+        DestroyIcon(icon);
+    }
+    drawn
+}
+
+/// Composite the live Win32 mouse cursor onto a top-down BGRA buffer whose top-left
+/// sits at virtual-screen `(origin_x, origin_y)`.
+pub fn composite_cursor_on_bgra(
+    bgra: &mut [u8],
+    width: usize,
+    height: usize,
+    origin_x: i32,
+    origin_y: i32,
+) -> bool {
+    if width == 0 || height == 0 || bgra.len() < width * height * 4 {
+        return false;
+    }
+    // SAFETY: GetCursorInfo/GetIconInfo/CreateDIBSection/DrawIconEx operate on
+    // checked GDI handles and bounded slice regions, releasing every handle on exit.
+    unsafe {
+        let mut ci = CursorInfo {
+            cb_size: std::mem::size_of::<CursorInfo>() as u32,
+            ..CursorInfo::default()
+        };
+        if GetCursorInfo(&mut ci) == 0 || (ci.flags & CURSOR_SHOWING) == 0 || ci.h_cursor == 0 {
+            return false;
+        }
+        let icon = CopyIcon(ci.h_cursor);
+        let draw_handle = if icon != 0 { icon } else { ci.h_cursor };
+        let mut ii = IconInfo::default();
+        let (hot_x, hot_y) = if GetIconInfo(draw_handle, &mut ii) != 0 {
+            if ii.hbm_mask != 0 {
+                DeleteObject(ii.hbm_mask);
+            }
+            if ii.hbm_color != 0 {
+                DeleteObject(ii.hbm_color);
+            }
+            (ii.x_hotspot as i32, ii.y_hotspot as i32)
+        } else {
+            (0, 0)
+        };
+        let cx = ci.pt_screen_pos.x - origin_x - hot_x;
+        let cy = ci.pt_screen_pos.y - origin_y - hot_y;
+        // Skip GDI allocation when the cursor lies well outside the frame.
+        let pad = 128i32;
+        if cx >= width as i32 || cy >= height as i32 || cx + pad <= 0 || cy + pad <= 0 {
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
+            return false;
+        }
+        let px0 = cx.max(0) as usize;
+        let py0 = cy.max(0) as usize;
+        let px1 = (cx + pad).min(width as i32).max(px0 as i32) as usize;
+        let py1 = (cy + pad).min(height as i32).max(py0 as i32) as usize;
+        let pw = px1 - px0;
+        let ph = py1 - py0;
+        if pw == 0 || ph == 0 {
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
+            return false;
+        }
+        let screen_dc = GetDC(0);
+        if screen_dc == 0 {
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
+            return false;
+        }
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mut bits: *mut u32 = std::ptr::null_mut();
+        let dib = crate::platform_win::create_top_down_dib_32(
+            screen_dc,
+            pw as i32,
+            ph as i32,
+            &mut bits,
+        );
+        if mem_dc == 0 || dib == 0 || bits.is_null() {
+            if dib != 0 {
+                DeleteObject(dib);
+            }
+            if mem_dc != 0 {
+                DeleteDC(mem_dc);
+            }
+            ReleaseDC(0, screen_dc);
+            if icon != 0 {
+                DestroyIcon(icon);
+            }
+            return false;
+        }
+        let old = SelectObject(mem_dc, dib);
+        let dib_slice = std::slice::from_raw_parts_mut(bits as *mut u8, pw * ph * 4);
+        for row in 0..ph {
+            let src_off = ((py0 + row) * width + px0) * 4;
+            let dst_off = row * pw * 4;
+            dib_slice[dst_off..dst_off + pw * 4].copy_from_slice(&bgra[src_off..src_off + pw * 4]);
+        }
+        let drawn = DrawIconEx(
+            mem_dc,
+            cx - px0 as i32,
+            cy - py0 as i32,
+            draw_handle,
+            0,
+            0,
+            0,
+            0,
+            DI_NORMAL,
+        ) != 0;
+        let _ = GdiFlush();
+        if drawn {
+            for row in 0..ph {
+                let src_off = row * pw * 4;
+                let dst_off = ((py0 + row) * width + px0) * 4;
+                let dst_row = &mut bgra[dst_off..dst_off + pw * 4];
+                dst_row.copy_from_slice(&dib_slice[src_off..src_off + pw * 4]);
+                for px in dst_row.chunks_exact_mut(4) {
+                    px[3] = 0xFF;
+                }
+            }
+        }
+        SelectObject(mem_dc, old);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        ReleaseDC(0, screen_dc);
+        if icon != 0 {
+            DestroyIcon(icon);
+        }
+        drawn
+    }
+}
+
+fn capture_gdi_window_or_display(
+    hwnd: H,
+    w: i32,
+    h: i32,
+    out_bgra: &mut [u8],
+    use_print_window: bool,
+    capture_cursor: bool,
+) -> R<()> {
+    if use_print_window && hwnd <= 0 {
+        return Err(
+            "PrintWindow requires a window handle (HWND > 0) and cannot capture a display handle"
+                .into(),
+        );
+    }
+    let _ = crate::capture_devices::set_dpi_awareness();
+    let (dc_target, sx, sy, origin_x, origin_y, use_window_dc) = match display_index_for_hwnd(hwnd) {
         Some(idx) => {
             let (l, t) = display_at(idx).map(|d| (d.left, d.top)).unwrap_or((0, 0));
-            (0, l, t)
+            (0, l, t, l, t, false)
         }
-        None => (hwnd, 0, 0),
+        None => {
+            let mut wr = Rect::default();
+            // SAFETY: wr is a valid writable Rect.
+            let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+            (hwnd, 0, 0, wr.l, wr.t, true)
+        }
     };
-    // SAFETY: GetDC/CreateCompatibleDC/CreateCompatibleBitmap/SelectObject/BitBlt/GetDIBits
-    // take scalar handle arguments; out_bgra holds at least w * h * 4 bytes for the DIB read.
+    // SAFETY: GetDC/GetWindowDC/CreateCompatibleDC/CreateCompatibleBitmap/SelectObject/
+    // PrintWindow/BitBlt/DrawIconEx/GetDIBits operate on checked handles and owned out_bgra.
     unsafe {
-        let src_dc = GetDC(dc_target);
+        let src_dc = if use_window_dc {
+            let wdc = GetWindowDC(dc_target);
+            if wdc != 0 { wdc } else { GetDC(dc_target) }
+        } else {
+            GetDC(dc_target)
+        };
         if src_dc == 0 {
             return Err("GetDC failed".into());
         }
         let mem_dc = CreateCompatibleDC(src_dc);
         let bmp = CreateCompatibleBitmap(src_dc, w, h);
-        let old = SelectObject(mem_dc, bmp);
-        if hwnd > 0 {
-            let ok = PrintWindow(hwnd, mem_dc, 2);
-            if ok == 0 {
-                BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, 0x00CC0020);
+        if mem_dc == 0 || bmp == 0 {
+            if bmp != 0 {
+                DeleteObject(bmp);
             }
+            if mem_dc != 0 {
+                DeleteDC(mem_dc);
+            }
+            ReleaseDC(dc_target, src_dc);
+            return Err("GDI bitmap creation failed".into());
+        }
+        let old = SelectObject(mem_dc, bmp);
+        let ok = if use_print_window {
+            // Never silently fall back to BitBlt inside PrintWindow: if PrintWindow
+            // fails, return Err so the dispatcher runs a fallback backend and records
+            // the truthful method_used and fallback_reason.
+            PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0
+                || PrintWindow(hwnd, mem_dc, 0) != 0
+        } else if hwnd > 0 {
+            BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY | CAPTUREBLT) != 0
+                || BitBlt(mem_dc, 0, 0, w, h, src_dc, 0, 0, SRCCOPY) != 0
         } else {
-            BitBlt(mem_dc, 0, 0, w, h, src_dc, sx, sy, 0x00CC0020);
+            BitBlt(mem_dc, 0, 0, w, h, src_dc, sx, sy, SRCCOPY | CAPTUREBLT) != 0
+                || BitBlt(mem_dc, 0, 0, w, h, src_dc, sx, sy, SRCCOPY) != 0
+        };
+        if ok && capture_cursor {
+            let _ = draw_cursor_on_dc(mem_dc, origin_x, origin_y);
         }
         let mut bmi = BitmapInfoHeader {
             size: std::mem::size_of::<BitmapInfoHeader>() as u32,
@@ -3349,24 +3828,288 @@ pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()
             clr_used: 0,
             clr_important: 0,
         };
-        GetDIBits(
-            mem_dc,
-            bmp,
-            0,
-            h as u32,
-            out_bgra.as_mut_ptr() as P,
-            &mut bmi,
-            0,
-        );
+        if ok {
+            GetDIBits(
+                mem_dc,
+                bmp,
+                0,
+                h as u32,
+                out_bgra.as_mut_ptr() as P,
+                &mut bmi,
+                0,
+            );
+        }
         SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(dc_target, src_dc);
+        if !ok {
+            return Err(if use_print_window {
+                "PrintWindow failed for target window".into()
+            } else {
+                "GDI capture failed".into()
+            });
+        }
     }
     for px in out_bgra.chunks_exact_mut(4) {
         px[3] = 0xFF;
     }
     Ok(())
+}
+
+fn find_display_for_rect(rect: crate::capture_devices::CaptureRect) -> Option<(usize, DisplayInfo)> {
+    let displays = enumerate_displays().ok()?;
+    let mut best: Option<(u64, usize, DisplayInfo)> = None;
+    for (idx, d) in displays.into_iter().enumerate() {
+        let dr = crate::capture_devices::CaptureRect::new(
+            d.left,
+            d.top,
+            d.width().max(0) as u32,
+            d.height().max(0) as u32,
+        );
+        let overlap = dr.intersection(&rect).map(|r| r.area()).unwrap_or(0);
+        if overlap > 0 && best.as_ref().map(|(a, _, _)| overlap > *a).unwrap_or(true) {
+            best = Some((overlap, idx, d));
+        }
+    }
+    best.map(|(_, idx, d)| (idx, d))
+}
+
+fn capture_dxgi_dwm_into(
+    hwnd: H,
+    w: usize,
+    h: usize,
+    out_bgra: &mut [u8],
+    capture_cursor: bool,
+) -> R<()> {
+    let (disp_idx, origin_x, origin_y, crop_x, crop_y) = match display_index_for_hwnd(hwnd) {
+        Some(idx) => {
+            let d = display_at(idx).ok_or_else(|| format!("display index {idx} out of range"))?;
+            (idx, d.left, d.top, 0usize, 0usize)
+        }
+        None => {
+            let rect = window_bounds(hwnd)
+                .ok_or_else(|| format!("window {hwnd} has no DWM/Win32 bounds"))?;
+            let (idx, d) = find_display_for_rect(rect)
+                .ok_or_else(|| format!("window {hwnd} does not intersect any DXGI display"))?;
+            let cx = (rect.x - d.left).max(0) as usize;
+            let cy = (rect.y - d.top).max(0) as usize;
+            (idx, rect.x, rect.y, cx, cy)
+        }
+    };
+    let mut dup = DxgiDuplicator::open_at(disp_idx)?;
+    let mut got = false;
+    for _ in 0..8 {
+        if dup.acquire_crop_bgra(60, crop_x, crop_y, w, h, out_bgra)? {
+            got = true;
+            break;
+        }
+    }
+    if !got {
+        return Err("DXGI Desktop Duplication timed out waiting for desktop frame".into());
+    }
+    if capture_cursor {
+        let _ = composite_cursor_on_bgra(out_bgra, w, h, origin_x, origin_y);
+    }
+    Ok(())
+}
+
+fn capture_wgc_into(
+    hwnd: H,
+    w: usize,
+    h: usize,
+    out_bgra: &mut [u8],
+    capture_cursor: bool,
+) -> R<()> {
+    let mut session = WgcSession::open_with_cursor(hwnd, capture_cursor)?;
+    if !session.next_bgra_wait(800, w, h, out_bgra)? {
+        return Err("Windows Graphics Capture timed out waiting for first frame".into());
+    }
+    if capture_cursor && !session.cursor_control_supported() {
+        let (ox, oy) = match display_index_for_hwnd(hwnd) {
+            Some(idx) => display_at(idx).map(|d| (d.left, d.top)).unwrap_or((0, 0)),
+            None => window_bounds(hwnd).map(|r| (r.x, r.y)).unwrap_or((0, 0)),
+        };
+        let _ = composite_cursor_on_bgra(out_bgra, w, h, ox, oy);
+    }
+    Ok(())
+}
+
+/// Grab `w` x `h` BGRA pixels for a window (`hwnd > 0`) or display (`hwnd <= 0`)
+/// using the selected `WindowCaptureMethod` and `capture_cursor` setting, with
+/// automatic default selection and truthful fallback reporting.
+pub fn capture_window_bgra_with_options(
+    hwnd: H,
+    w: i32,
+    h: i32,
+    out_bgra: &mut [u8],
+    options: crate::capture_devices::WindowCaptureOptions,
+) -> R<(crate::capture_devices::WindowCaptureMethod, Option<String>)> {
+    use crate::capture_devices::WindowCaptureMethod as M;
+    if w < 2 || h < 2 {
+        return Err(format!("Capture dimensions {w}x{h} are too small"));
+    }
+    let uw = w as usize;
+    let uh = h as usize;
+    if out_bgra.len() < uw * uh * 4 {
+        return Err("Output BGRA buffer too small".into());
+    }
+    let is_window = hwnd > 0;
+    let default_chain: &[M] = if is_window {
+        &[M::Wgc, M::DxgiDwm, M::PrintWindow, M::BitBlt]
+    } else {
+        &[M::Wgc, M::DxgiDwm, M::BitBlt]
+    };
+
+    let ((), method_used, fallback_reason) =
+        crate::capture_devices::dispatch_capture_with_fallbacks(
+            options.method,
+            is_window,
+            default_chain,
+            |m| match m {
+                M::Wgc => capture_wgc_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
+                M::DxgiDwm => capture_dxgi_dwm_into(hwnd, uw, uh, out_bgra, options.capture_cursor),
+                M::PrintWindow => {
+                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, true, options.capture_cursor)
+                }
+                M::BitBlt => {
+                    capture_gdi_window_or_display(hwnd, w, h, out_bgra, false, options.capture_cursor)
+                }
+                M::Auto | M::X11XImage | M::X11Composite | M::WaylandPipeWire => {
+                    Err(format!("Method '{}' is not a native Windows capture backend", m.as_str()))
+                }
+            },
+        )?;
+    Ok((method_used, fallback_reason))
+}
+
+/// Grab one virtual-screen region using the requested `WindowCaptureMethod` and
+/// `capture_cursor` option on Windows.
+pub fn capture_region_bgra_with_options(
+    rect: crate::capture_devices::CaptureRect,
+    options: crate::capture_devices::WindowCaptureOptions,
+) -> R<crate::capture_devices::WindowCaptureFrame> {
+    use crate::capture_devices::{WindowCaptureFrame, WindowCaptureMethod as M};
+    let w = (rect.width as usize) & !1;
+    let h = (rect.height as usize) & !1;
+    if w < 2 || h < 2 {
+        return Err(format!("Capture region {}x{} is too small", rect.width, rect.height));
+    }
+
+    let try_wgc_region = || -> R<(usize, usize, Vec<u8>)> {
+        let (idx, d) = find_display_for_rect(rect)
+            .ok_or_else(|| "Region does not intersect any DXGI display".to_string())?;
+        let d_rect = crate::capture_devices::CaptureRect::new(
+            d.left,
+            d.top,
+            d.width().max(0) as u32,
+            d.height().max(0) as u32,
+        );
+        // WGC captures a single monitor; multi-monitor spans must fall back to virtual-screen BitBlt.
+        let covers_all = rect.x >= d_rect.x
+            && rect.y >= d_rect.y
+            && i64::from(rect.x) + i64::from(w as u32) <= i64::from(d_rect.x) + i64::from(d_rect.width)
+            && i64::from(rect.y) + i64::from(h as u32) <= i64::from(d_rect.y) + i64::from(d_rect.height);
+        if !covers_all {
+            return Err("Region spans multiple monitors; WGC captures one monitor at a time".into());
+        }
+        let hwnd = if idx == 0 { 0 } else { -(idx as H) };
+        let mut session = WgcSession::open_with_cursor(hwnd, options.capture_cursor)?;
+        let mut bgra = vec![0u8; w * h * 4];
+        let crop_x = (rect.x - d.left).max(0) as usize;
+        let crop_y = (rect.y - d.top).max(0) as usize;
+        if !session.next_crop_bgra_wait(800, crop_x, crop_y, w, h, &mut bgra)? {
+            return Err("WGC region capture timed out waiting for frame".into());
+        }
+        if options.capture_cursor && !session.cursor_control_supported() {
+            let _ = composite_cursor_on_bgra(&mut bgra, w, h, rect.x, rect.y);
+        }
+        Ok((w, h, bgra))
+    };
+
+    let try_dxgi_region = || -> R<(usize, usize, Vec<u8>)> {
+        let (idx, d) = find_display_for_rect(rect)
+            .ok_or_else(|| "Region does not intersect any DXGI display".to_string())?;
+        let d_rect = crate::capture_devices::CaptureRect::new(
+            d.left,
+            d.top,
+            d.width().max(0) as u32,
+            d.height().max(0) as u32,
+        );
+        let covers_all = rect.x >= d_rect.x
+            && rect.y >= d_rect.y
+            && i64::from(rect.x) + i64::from(w as u32) <= i64::from(d_rect.x) + i64::from(d_rect.width)
+            && i64::from(rect.y) + i64::from(h as u32) <= i64::from(d_rect.y) + i64::from(d_rect.height);
+        if !covers_all {
+            return Err("Region spans multiple monitors; DXGI captures one output at a time".into());
+        }
+        let mut dup = DxgiDuplicator::open_at(idx)?;
+        let mut bgra = vec![0u8; w * h * 4];
+        let crop_x = (rect.x - d.left).max(0) as usize;
+        let crop_y = (rect.y - d.top).max(0) as usize;
+        let mut got = false;
+        for _ in 0..8 {
+            if dup.acquire_crop_bgra(60, crop_x, crop_y, w, h, &mut bgra)? {
+                got = true;
+                break;
+            }
+        }
+        if !got {
+            return Err("DXGI Desktop Duplication timed out".into());
+        }
+        if options.capture_cursor {
+            let _ = composite_cursor_on_bgra(&mut bgra, w, h, rect.x, rect.y);
+        }
+        Ok((w, h, bgra))
+    };
+
+    let try_bitblt_region = || -> R<(usize, usize, Vec<u8>)> {
+        let (gw, gh, mut bgra) = crate::capture_devices::capture_region_bgra(rect)?;
+        if options.capture_cursor {
+            let _ = composite_cursor_on_bgra(&mut bgra, gw, gh, rect.x, rect.y);
+        }
+        Ok((gw, gh, bgra))
+    };
+
+    let ((width, height, bgra), method_used, fallback_reason) =
+        crate::capture_devices::dispatch_capture_with_fallbacks(
+            options.method,
+            false,
+            &[M::Wgc, M::DxgiDwm, M::BitBlt],
+            |m| match m {
+                M::Wgc => try_wgc_region(),
+                M::DxgiDwm => try_dxgi_region(),
+                M::BitBlt => try_bitblt_region(),
+                M::PrintWindow => Err(
+                    "PrintWindow requires a window handle and cannot capture a display region"
+                        .into(),
+                ),
+                other => Err(format!(
+                    "Method '{}' is not a native Windows capture backend",
+                    other.as_str()
+                )),
+            },
+        )?;
+    Ok(WindowCaptureFrame {
+        width,
+        height,
+        bgra,
+        method_used,
+        fallback_reason,
+    })
+}
+
+/// Grab `w` x `h` BGRA pixels for a source using automatic method selection and
+/// cursor capture enabled (legacy compatibility wrapper).
+pub fn capture_window_bgra(hwnd: H, w: i32, h: i32, out_bgra: &mut [u8]) -> R<()> {
+    capture_window_bgra_with_options(
+        hwnd,
+        w,
+        h,
+        out_bgra,
+        crate::capture_devices::WindowCaptureOptions::default(),
+    )
+    .map(|_| ())
 }
 
 /// Join a capture worker thread.
@@ -3749,8 +4492,8 @@ pub struct WgcZeroCopyPipeline {
 }
 
 impl WgcZeroCopyPipeline {
-    /// Open WGC on `hwnd` (0 = primary, `-i` = display `i`, `>0` = window),
-    /// bind `sink_writer` to the WGC D3D11 device via `IMFDXGIDeviceManager`,
+    /// Open WGC on `hwnd` (0 = primary, `-i` = display `i`, `>0` = window) with cursor capture
+    /// enabled by default, bind `sink_writer` to the WGC D3D11 device via `IMFDXGIDeviceManager`,
     /// and prepare the GPU `ID3D11VideoProcessor` for `(dst_w, dst_h)`.
     pub fn open_for_sink_writer(
         hwnd: H,
@@ -3760,7 +4503,21 @@ impl WgcZeroCopyPipeline {
         fps: u32,
         pixel_format: crate::media_mf::PixelFormat,
     ) -> R<Self> {
-        let wgc = WgcSession::open(hwnd)?;
+        Self::open_for_sink_writer_with_cursor(hwnd, sink_writer, dst_w, dst_h, fps, pixel_format, true)
+    }
+
+    /// Open WGC on `hwnd` with explicit runtime cursor capture on/off, bind `sink_writer` to
+    /// the WGC D3D11 device via `IMFDXGIDeviceManager`, and prepare the GPU `ID3D11VideoProcessor`.
+    pub fn open_for_sink_writer_with_cursor(
+        hwnd: H,
+        sink_writer: &mut Mp4SinkWriter,
+        dst_w: u32,
+        dst_h: u32,
+        fps: u32,
+        pixel_format: crate::media_mf::PixelFormat,
+        capture_cursor: bool,
+    ) -> R<Self> {
+        let wgc = WgcSession::open_with_cursor(hwnd, capture_cursor)?;
         let src_w = wgc.width() as u32;
         let src_h = wgc.height() as u32;
         // SAFETY: `wgc.device_raw()` is a live ID3D11Device kept alive by `self.wgc`.
@@ -3782,6 +4539,11 @@ impl WgcZeroCopyPipeline {
             processor,
             last_lease: None,
         })
+    }
+
+    /// Dynamically toggle cursor capture on this zero-copy WGC pipeline.
+    pub fn set_cursor_capture(&mut self, enabled: bool) -> R<bool> {
+        self.wgc.set_cursor_capture(enabled)
     }
 
     /// Capture the next WGC GPU texture (or reuse the latest GPU texture when the
