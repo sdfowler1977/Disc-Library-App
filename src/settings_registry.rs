@@ -4293,6 +4293,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "cineon_sequence_export",
+        "Cineon sequence export (source, output, bit depth, orientation, encoding, frame range, naming, probe)",
+        "{}",
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -4746,6 +4751,52 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.bit_depth", "Cineon sequence export bit depth", ValueType::Text, Unit::Choice,
+        SettingValue::Text("10".into()), Rule::Choice(&["8", "10", "12", "16"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.orientation", "Cineon sequence export image orientation", ValueType::Text, Unit::Choice,
+        SettingValue::Text("left_to_right_top_to_bottom".into()),
+        Rule::Choice(&["left_to_right_top_to_bottom", "right_to_left_top_to_bottom", "left_to_right_bottom_to_top", "right_to_left_bottom_to_top", "top_to_bottom_left_to_right", "top_to_bottom_right_to_left", "bottom_to_top_left_to_right", "bottom_to_top_right_to_left"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.encoding", "Cineon sequence export sample transfer", ValueType::Text, Unit::Choice,
+        SettingValue::Text("log".into()), Rule::Choice(&["log", "linear"]), BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.name_pattern", "Cineon sequence export output name pattern", ValueType::Text, Unit::None,
+        SettingValue::Text("{name}_{frame}.cin".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.output_dir", "Cineon sequence export output folder", ValueType::Text, Unit::Folder,
+        SettingValue::Text("".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.frame_digits", "Cineon sequence export frame number digits", ValueType::Int, Unit::Count,
+        SettingValue::Int(4), Rule::BoundedInt { min: 1, max: 12 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.first_frame", "Cineon sequence export first frame", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.frame_count", "Cineon sequence export frame count (zero for all)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.frame_step", "Cineon sequence export frame step", ValueType::Int, Unit::Count,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.fps", "Cineon sequence export timeline frame rate numerator", ValueType::Int, Unit::FramesPerSecond,
+        SettingValue::Int(24), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "cineon_sequence_export.denominator", "Cineon sequence export timeline frame rate denominator", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -6990,6 +7041,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "cineon_sequence_export"
+        || key.starts_with("cineon_sequence_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

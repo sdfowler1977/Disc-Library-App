@@ -6375,6 +6375,7 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "broadcast_capture"
+                | "cineon_sequence_export"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -7321,6 +7322,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "cineon_sequence_export" {
+                "export"
             } else {
                 "render"
             };
