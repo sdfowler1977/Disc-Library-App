@@ -7676,6 +7676,11 @@ pub fn operation_cancellable(
             let x = operation_input(name, input, false)?;
             crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
         }
+        "tiff_sequence_export" => {
+            sync_memory_budget_settings()?;
+            let x = operation_input(name, input, false)?;
+            crate::tiff_sequence::operation_with_cancel(&x, Some(cancel))
+        }
         _ => execute_operation(name, input, false, None),
     }
 }
@@ -8302,6 +8307,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "png_sequence" => Some("png_sequence."),
+        "tiff_sequence_export" => Some("tiff_sequence."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
         "webp_sequence" => Some("webp_sequence."),
         "jpeg_sequence" => Some("jpeg_sequence."),
@@ -9166,6 +9172,7 @@ fn run_operation_inner(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "png_sequence" => crate::png_sequence::operation(&x),
+        "tiff_sequence_export" => crate::tiff_sequence::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "jpeg_sequence" => crate::jpeg_sequence::operation(&x),

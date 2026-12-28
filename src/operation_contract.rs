@@ -199,6 +199,30 @@ fn properties(name: &str, props: &mut Value) {
             props["presets"]["items"] = profile.clone();
             props["preset"] = json!({"anyOf":[text,profile]});
         }
+        "tiff_sequence_export" => {
+            // A panel choice control answers with text and the command line
+            // and RPC answer with a number, so both spellings are accepted.
+            props["bits_per_sample"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 8, 16, 32, 64, "1", "8", "16", "32", "64"]
+            });
+            props["resolution_unit"] = json!({
+                "type": ["integer", "string"],
+                "enum": [1, 2, 3, "1", "2", "3"]
+            });
+            props["step"] = json!({
+                "type": ["integer", "string"],
+                "minimum": 1
+            });
+            props["channel_bits"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "integer", "minimum": 1, "maximum": 64}
+            });
+            props["channel_sample_formats"] = json!({
+                "type": ["string", "array"],
+                "items": {"type": "string", "enum": ["unsigned", "signed", "float"]}
+            });
+        }
         _ => sound::properties(name, props),
     }
 }

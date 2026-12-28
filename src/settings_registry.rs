@@ -970,6 +970,14 @@ pub enum Rule {
     GainDb,
     /// One of a fixed set of names.
     Choice(&'static [&'static str]),
+    /// One of a fixed set of whole numbers.
+    IntChoice(&'static [i64]),
+    /// A non-negative finite TIFF resolution fitting in a 32-bit RATIONAL.
+    TiffResolution,
+    /// Optional comma-separated per-channel TIFF bit widths (each 1..=64).
+    TiffChannelBits,
+    /// Optional comma-separated per-channel TIFF sample formats (`unsigned`, `signed`, `float`).
+    TiffChannelSampleFormats,
     /// A current picture compute route, including an exact discovered device.
     Accelerator,
     /// Any dynamically discovered compute device (`cpu`, `auto`, `dsp`,
@@ -1210,6 +1218,38 @@ impl Rule {
                 Some(_) => Err(format!("use one of: {}", names.join(", "))),
                 None => Err("the value must be a name".to_owned()),
             },
+            Rule::IntChoice(allowed) => match value {
+                SettingValue::Int(v) if allowed.contains(v) => Ok(()),
+                SettingValue::Int(_) => Err(format!(
+                    "use one of: {}",
+                    allowed
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )),
+                _ => Err("the value must be a whole number".to_owned()),
+            },
+            Rule::TiffResolution => match value {
+                SettingValue::Float(v)
+                    if v.is_finite() && *v >= 0.0 && *v <= f64::from(u32::MAX) =>
+                {
+                    Ok(())
+                }
+                SettingValue::Float(_) => Err(format!(
+                    "the value must be a finite number between 0 and {}",
+                    u32::MAX
+                )),
+                _ => Err("the value must be a number".to_owned()),
+            },
+            Rule::TiffChannelBits => match value.as_text() {
+                Some(text) => validate_tiff_channel_bits(text),
+                None => Err("tiff_sequence.channel_bits must be text".to_owned()),
+            },
+            Rule::TiffChannelSampleFormats => match value.as_text() {
+                Some(text) => validate_tiff_channel_sample_formats(text),
+                None => Err("tiff_sequence.channel_sample_formats must be text".to_owned()),
+            },
             Rule::Accelerator => match value.as_text() {
                 Some(name) if matches!(name, "auto" | "cpu" | "gpu" | "npu" | "dsp") => Ok(()),
                 Some(name)
@@ -1293,6 +1333,44 @@ impl Rule {
             },
         }
     }
+}
+
+fn validate_tiff_channel_bits(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err("tiff_sequence.channel_bits contains an empty entry".to_owned());
+        }
+        let bits = token.parse::<u16>().map_err(|_| {
+            format!("tiff_sequence.channel_bits entry {token:?} must be an integer from 1 to 64")
+        })?;
+        if !(1..=64).contains(&bits) {
+            return Err(format!(
+                "tiff_sequence.channel_bits entry {bits} must be between 1 and 64"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_tiff_channel_sample_formats(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if !matches!(token, "unsigned" | "signed" | "float") {
+            return Err(format!(
+                "tiff_sequence.channel_sample_formats entry {token:?} must be one of: unsigned, signed, float"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn validate_cineon_sources_json(raw: &str) -> Result<(), String> {
@@ -1744,6 +1822,10 @@ fn bound_for(rule: &Rule) -> UpperBound {
         Rule::Mpeg1Layer3Bitrate => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(320),
             quantity: "the MPEG-1 Layer III bitrate table maximum",
+        },
+        Rule::TiffResolution => UpperBound::PhysicalMaximum {
+            value: SettingValue::Float(f64::from(u32::MAX)),
+            quantity: "TIFF 32-bit RATIONAL numerator",
         },
         _ => UpperBound::Unbounded,
     }
@@ -5210,6 +5292,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "tiff_sequence_export",
+        "TIFF image-sequence export (source, output, start, end, count, step, start_time_ms, end_time_ms, bits_per_sample, sample_format, channel_bits, channel_sample_formats, compression, compression_level, predictor, planar, big_tiff, big_endian, rows_per_strip, pixel_format, resolution_x, resolution_y, resolution_unit, workers, overwrite)",
+        "{}",
+    ),
+    (
         "cineon_sequence_export",
         "Cineon sequence export (source, output_dir, bit_depth, orientation, encoding, frame range, naming, timeline text/text_file/sources, probe)",
         "{}",
@@ -6060,6 +6147,132 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
     ));
+    for (key, label, unit, value, rule) in [
+        (
+            "tiff_sequence.bits_per_sample",
+            "TIFF sequence sample width in bits",
+            Unit::Choice,
+            8,
+            Rule::IntChoice(&[1, 8, 16, 32, 64]),
+        ),
+        (
+            "tiff_sequence.compression_level",
+            "TIFF sequence Deflate search effort",
+            Unit::None,
+            6,
+            Rule::BoundedInt { min: 0, max: 12 },
+        ),
+        (
+            "tiff_sequence.rows_per_strip",
+            "TIFF sequence rows per strip (zero holds the whole picture)",
+            Unit::None,
+            0,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tiff_sequence.step",
+            "TIFF sequence frame step",
+            Unit::None,
+            1,
+            Rule::AtLeastOne,
+        ),
+        (
+            "tiff_sequence.workers",
+            "TIFF sequence export workers (zero takes the measured CPU topology)",
+            Unit::None,
+            0,
+            Rule::NonNegative,
+        ),
+        (
+            "tiff_sequence.resolution_unit",
+            "TIFF sequence resolution unit (1 = none, 2 = inches, 3 = centimetres)",
+            Unit::Choice,
+            2,
+            Rule::IntChoice(&[1, 2, 3]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, unit,
+            SettingValue::Int(value), rule, BOTH_MODES, 2,
+        ));
+    }
+    for (key, label) in [
+        (
+            "tiff_sequence.resolution_x",
+            "TIFF sequence horizontal resolution in the selected unit (zero omits the tag)",
+        ),
+        (
+            "tiff_sequence.resolution_y",
+            "TIFF sequence vertical resolution in the selected unit (zero omits the tag)",
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Float, Unit::None,
+            SettingValue::Float(0.0), Rule::TiffResolution, BOTH_MODES, 2,
+        ));
+    }
+    entries.push(descriptor(
+        "tiff_sequence.compression", "TIFF sequence strip compression", ValueType::Text, Unit::Choice,
+        SettingValue::Text("none".into()),
+        Rule::Choice(&["none", "lzw", "deflate", "deflate_legacy", "packbits"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.sample_format", "TIFF sequence sample storage", ValueType::Text, Unit::Choice,
+        SettingValue::Text("unsigned".into()),
+        Rule::Choice(&["unsigned", "signed", "float"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.channel_bits",
+        "Optional comma-separated per-channel TIFF bit widths (1 to 64 per channel)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::TiffChannelBits,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.channel_sample_formats",
+        "Optional comma-separated per-channel TIFF sample formats (unsigned, signed, float)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::TiffChannelSampleFormats,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "tiff_sequence.pixel_format", "TIFF sequence colour layout", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "gray", "rgb", "rgba", "cmyk"]),
+        BOTH_MODES, 2,
+    ));
+    for (key, label) in [
+        (
+            "tiff_sequence.predictor",
+            "Store TIFF sequence samples as differences from an earlier one",
+        ),
+        (
+            "tiff_sequence.planar",
+            "Store each TIFF sequence plane in its own strip section",
+        ),
+        ("tiff_sequence.big_tiff", "Write the TIFF sequence as BigTIFF"),
+        (
+            "tiff_sequence.big_endian",
+            "Write the TIFF sequence most-significant-byte-first",
+        ),
+        (
+            "tiff_sequence.overwrite",
+            "Replace a TIFF sequence file that already exists",
+        ),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Bool, Unit::None,
+            SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+        ));
+    }
     entries.push(descriptor(
         "cineon_sequence_export.bit_depth", "Cineon sequence export bit depth", ValueType::Text, Unit::Choice,
         SettingValue::Text("10".into()), Rule::Choice(&["8", "10", "12", "16"]), BOTH_MODES, 2,
@@ -10051,6 +10264,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("alpha_channel_export.")
         || key == "png_sequence"
         || key.starts_with("png_sequence.")
+        || key == "tiff_sequence_export"
+        || key.starts_with("tiff_sequence.")
         || key == "cineon_sequence_export"
         || key.starts_with("cineon_sequence_export.")
         || key == "webp_sequence"

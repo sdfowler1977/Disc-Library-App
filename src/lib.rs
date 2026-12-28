@@ -211,6 +211,7 @@ pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
 pub mod preview_viewport;
+pub mod tiff;
 pub mod bdmv_reader;
 pub mod disc_optical;
 pub mod dvd_remote;
