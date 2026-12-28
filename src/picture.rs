@@ -952,7 +952,7 @@ fn video_operation(name: &str, source: &Path, output: &Path, x: &Value) -> R<Val
         _ => return Err(format!("Unknown picture operation: {name}")),
     }
     crate::footage::write_with_audio(output, &clip, integer(x, "bitrate_kbps", 8000)?,
-        &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref())?;
+        &crate::media_pipeline::types::MediaTags::default(), compressed_audio.as_deref(), None)?;
     Ok(
         json!({"output":output,"width":width,"height":height,"frames":count,"format":"video","audio_preserved":compressed_audio.as_ref().is_some_and(|tracks| !tracks.is_empty()) || !clip.audio.is_empty()}),
     )
