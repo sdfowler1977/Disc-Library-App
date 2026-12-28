@@ -30,7 +30,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1271,7 +1271,7 @@ pub fn parse_cea_capture(text: &str, service_column: bool) -> R<Vec<CapturedPack
 // ---------------------------------------------------------------------------
 
 /// What a caption source turned out to be.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TrackKind {
     /// A sidecar file: SRT, WebVTT, ASS, TTML, SCC or MCC.
     Sidecar,
@@ -1293,7 +1293,7 @@ impl TrackKind {
 }
 
 /// One caption event with playback timing and plain text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoadedCue {
     /// The presentation time the caption appears at, in milliseconds.
     pub start_ms: u64,
@@ -2306,11 +2306,11 @@ pub struct LiveCaptionConfig {
     pub yolo: bool,
 }
 
-/// One ordered live ingest event recorded for lossless cross-process replay of
-/// stateful CEA-608, CEA-708/DTVCC, SEI, and live cue decoders.
+/// One ordered incremental live ingest or counter-sync record appended to the
+/// durable NDJSON journal (`DISC_LIBRARY_DATA/live_caption_session.journal`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum PersistedIngestEvent {
+enum PersistedJournalEntry {
     Cea608 {
         channel: u8,
         payload_hex: String,
@@ -2330,20 +2330,102 @@ enum PersistedIngestEvent {
         end_ms: u64,
         text: String,
     },
+    Counters {
+        last_pts_ms: u64,
+        frames_processed: u64,
+        frames_burned: u64,
+        glyphs_burned: u64,
+    },
 }
 
-/// Durable on-disk snapshot of an active live caption session under
+/// One framed journal line bound to a specific session instance and monotonic
+/// revision so crash recovery and incremental tail-reads are idempotent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedJournalRecord {
+    session_id: u64,
+    revision: u64,
+    entry: PersistedJournalEntry,
+}
+
+/// Lossless snapshot of the live CEA-608, CEA-708/DTVCC, and SEI assembly
+/// decoders stored inside a checkpoint so reloading never replays historical
+/// packet logs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedDecoderState {
+    cea608: [captions_engine::Cea608Snapshot; 4],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    cea708: BTreeMap<u8, (captions_engine::Cea708Snapshot, u64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dtvcc_buf: Vec<u8>,
+    #[serde(default)]
+    dtvcc_expected: usize,
+    #[serde(default)]
+    dtvcc_pts_ms: u64,
+}
+
+/// Durable on-disk checkpoint of an active live caption session under
 /// `DISC_LIBRARY_DATA/live_caption_session.json`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedLiveSession {
+    #[serde(default)]
+    session_id: u64,
+    #[serde(default)]
+    checkpoint_seq: u64,
     config: LiveCaptionConfig,
     source_path: Option<PathBuf>,
-    ingest_log: Vec<PersistedIngestEvent>,
+    #[serde(default)]
+    source_kind: Option<TrackKind>,
+    #[serde(default)]
+    decoder_state: Option<PersistedDecoderState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    completed_cues: Vec<LoadedCue>,
+    /// Legacy full-history event log retained solely for one-time migration of
+    /// pre-journal snapshots on disk; never populated by new checkpoints.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ingest_log: Vec<PersistedJournalEntry>,
+    #[serde(default)]
+    packets_ingested: u64,
     last_pts_ms: u64,
     frames_processed: u64,
     frames_burned: u64,
     glyphs_burned: u64,
     revision: u64,
+}
+
+/// Fixed-size O(1) metadata stamp stored under
+/// `DISC_LIBRARY_DATA/live_caption_session.meta` so callers detect external
+/// session replacement or compaction without reading or parsing the full
+/// checkpoint file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct PersistedSessionMeta {
+    session_id: u64,
+    checkpoint_seq: u64,
+    checkpoint_bytes: u64,
+    revision: u64,
+}
+
+/// Proof token representing ownership of the cross-process live session store
+/// lock (`DISC_LIBRARY_DATA/live_caption_session.lock`).
+///
+/// Strict global lock hierarchy across all live caption paths (NEVER acquire a
+/// lower-numbered lock while holding a higher-numbered lock):
+///   1. `LiveSessionStoreLock` (`lock_live_session_store()`)
+///   2. `Arc<Mutex<LiveCaptionSession>>` (per-session mutex)
+///   3. `ACTIVE_LIVE_SESSION` (`live_session_slot()`, leaf pointer swap/clone)
+struct LiveSessionStoreLock {
+    _file: std::fs::File,
+}
+
+fn next_live_session_id() -> u64 {
+    static SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let mixed = nanos ^ pid.rotate_left(21) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    mixed.max(1)
 }
 
 fn encode_hex_bytes(bytes: &[u8]) -> String {
@@ -2359,24 +2441,34 @@ fn live_session_state_path() -> PathBuf {
     crate::queue::home().join("live_caption_session.json")
 }
 
+fn live_session_journal_path() -> PathBuf {
+    crate::queue::home().join("live_caption_session.journal")
+}
+
+fn live_session_meta_path() -> PathBuf {
+    crate::queue::home().join("live_caption_session.meta")
+}
+
 fn live_session_lock_path() -> PathBuf {
     crate::queue::home().join("live_caption_session.lock")
 }
 
-fn lock_live_session_store() -> R<std::fs::File> {
+fn ensure_not_symlink(path: &Path) -> R<()> {
+    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return Err(format!("{} must not be a symbolic link", path.display()));
+    }
+    Ok(())
+}
+
+fn lock_live_session_store() -> R<LiveSessionStoreLock> {
     let dir = crate::queue::home();
     std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
     let lock_path = live_session_lock_path();
     let state_path = live_session_state_path();
-    for guarded in [&lock_path, &state_path] {
-        if std::fs::symlink_metadata(guarded)
-            .is_ok_and(|meta| meta.file_type().is_symlink())
-        {
-            return Err(format!(
-                "{} must not be a symbolic link",
-                guarded.display()
-            ));
-        }
+    let journal_path = live_session_journal_path();
+    let meta_path = live_session_meta_path();
+    for guarded in [&lock_path, &state_path, &journal_path, &meta_path] {
+        ensure_not_symlink(guarded)?;
     }
     let lock = std::fs::File::options()
         .create(true)
@@ -2385,29 +2477,11 @@ fn lock_live_session_store() -> R<std::fs::File> {
         .open(&lock_path)
         .map_err(|error| error.to_string())?;
     lock.lock().map_err(|error| error.to_string())?;
-    Ok(lock)
+    Ok(LiveSessionStoreLock { _file: lock })
 }
 
-fn save_persisted_live_session_unlocked(session: &LiveCaptionSession) -> R<PathBuf> {
-    let path = live_session_state_path();
-    let snapshot = PersistedLiveSession {
-        config: session.config.clone(),
-        source_path: session.source_path.clone(),
-        ingest_log: session.ingest_log.clone(),
-        last_pts_ms: session.last_pts_ms,
-        frames_processed: session.frames_processed,
-        frames_burned: session.frames_burned,
-        glyphs_burned: session.glyphs_burned,
-        revision: session.revision,
-    };
-    let bytes = serde_json::to_vec_pretty(&snapshot)
-        .map_err(|error| format!("Cannot serialize live caption session: {error}"))?;
-    let _ = staged_write(&path, &bytes, "live caption session", true)?;
-    Ok(path)
-}
-
-fn load_persisted_live_session_unlocked() -> R<Option<(LiveCaptionSession, PathBuf)>> {
-    let path = live_session_state_path();
+fn read_session_meta_locked(_store: &LiveSessionStoreLock) -> R<Option<PersistedSessionMeta>> {
+    let path = live_session_meta_path();
     match std::fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -2417,79 +2491,279 @@ fn load_persisted_live_session_unlocked() -> R<Option<(LiveCaptionSession, PathB
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
     }
+    let raw = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read {}: {error}", path.display())),
+    };
+    Ok(serde_json::from_slice(&raw).ok())
+}
+
+fn write_checkpoint_snapshot_locked(
+    _store: &LiveSessionStoreLock,
+    snapshot: &PersistedLiveSession,
+    yolo: bool,
+) -> R<(PathBuf, u64)> {
+    let state_path = live_session_state_path();
+    let journal_path = live_session_journal_path();
+    let meta_path = live_session_meta_path();
+    ensure_not_symlink(&state_path)?;
+    ensure_not_symlink(&journal_path)?;
+    ensure_not_symlink(&meta_path)?;
+
+    let bytes = serde_json::to_vec(snapshot)
+        .map_err(|error| format!("Cannot serialize live caption session: {error}"))?;
+    let _lease = reserve_budget(
+        bytes.len() as u64,
+        "live caption session checkpoint",
+        yolo,
+    )?;
+    let written = staged_write(&state_path, &bytes, "live caption session", true)?;
+
+    // Truncate the append-only journal now that the checkpoint captures all
+    // state up to `snapshot.revision`. If the process were to crash before
+    // truncation, journal replay skips records with `revision <= snapshot.revision`.
+    let journal_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&journal_path)
+        .map_err(|error| {
+            format!(
+                "Cannot reset live caption journal {}: {error}",
+                journal_path.display()
+            )
+        })?;
+    drop(journal_file);
+
+    let meta = PersistedSessionMeta {
+        session_id: snapshot.session_id,
+        checkpoint_seq: snapshot.checkpoint_seq,
+        checkpoint_bytes: written,
+        revision: snapshot.revision,
+    };
+    let meta_bytes = serde_json::to_vec(&meta)
+        .map_err(|error| format!("Cannot serialize live caption metadata: {error}"))?;
+    let _ = staged_write(&meta_path, &meta_bytes, "live caption metadata", true)?;
+    Ok((state_path, written))
+}
+
+fn append_journal_records_locked(
+    _store: &LiveSessionStoreLock,
+    records: &[PersistedJournalRecord],
+    yolo: bool,
+) -> R<u64> {
+    if records.is_empty() {
+        return Ok(0);
+    }
+    let journal_path = live_session_journal_path();
+    ensure_not_symlink(&journal_path)?;
+    let mut buf = Vec::with_capacity(records.len() * 128);
+    for record in records {
+        serde_json::to_writer(&mut buf, record)
+            .map_err(|error| format!("Cannot serialize live caption journal record: {error}"))?;
+        buf.push(b'\n');
+    }
+    let _lease = reserve_budget(buf.len() as u64, "live caption journal append", yolo)?;
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&journal_path)
+        .map_err(|error| {
+            format!(
+                "Cannot open live caption journal {}: {error}",
+                journal_path.display()
+            )
+        })?;
+    file.write_all(&buf).map_err(|error| {
+        format!(
+            "Cannot append to live caption journal {}: {error}",
+            journal_path.display()
+        )
+    })?;
+    Ok(buf.len() as u64)
+}
+
+fn journal_file_len_locked(_store: &LiveSessionStoreLock) -> R<u64> {
+    let journal_path = live_session_journal_path();
+    match std::fs::symlink_metadata(&journal_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "{} must not be a symbolic link",
+                    journal_path.display()
+                ));
+            }
+            Ok(meta.len())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(error) => Err(format!(
+            "Cannot inspect live caption journal {}: {error}",
+            journal_path.display()
+        )),
+    }
+}
+
+fn read_journal_tail_locked(
+    _store: &LiveSessionStoreLock,
+    from_offset: u64,
+    yolo: bool,
+) -> R<(Vec<PersistedJournalRecord>, u64)> {
+    let journal_path = live_session_journal_path();
+    let file_len = journal_file_len_locked(_store)?;
+    if file_len <= from_offset {
+        return Ok((Vec::new(), file_len));
+    }
+    let delta = file_len - from_offset;
+    let _lease = reserve_budget(delta, "live caption journal tail read", yolo)?;
+    let mut file = std::fs::File::open(&journal_path).map_err(|error| {
+        format!(
+            "Cannot read live caption journal {}: {error}",
+            journal_path.display()
+        )
+    })?;
+    file.seek(SeekFrom::Start(from_offset)).map_err(|error| {
+        format!(
+            "Cannot seek live caption journal {}: {error}",
+            journal_path.display()
+        )
+    })?;
+    let mut buf = Vec::with_capacity(usize::try_from(delta).unwrap_or(0));
+    file.take(delta).read_to_end(&mut buf).map_err(|error| {
+        format!(
+            "Cannot read live caption journal {}: {error}",
+            journal_path.display()
+        )
+    })?;
+    // Consume only complete newline-terminated records so an interrupted write
+    // never drops or corrupts trailing state.
+    let complete_len = buf
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let mut records = Vec::new();
+    for line in buf[..complete_len].split(|&b| b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(record) = serde_json::from_slice::<PersistedJournalRecord>(line) {
+            records.push(record);
+        }
+    }
+    Ok((records, from_offset.saturating_add(complete_len as u64)))
+}
+
+fn load_persisted_live_session_locked(
+    store: &LiveSessionStoreLock,
+) -> R<Option<(LiveCaptionSession, PathBuf)>> {
+    let path = live_session_state_path();
+    let checkpoint_bytes = match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!("{} must not be a symbolic link", path.display()));
+            }
+            meta.len()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
+    };
+    let _read_lease = reserve_budget(checkpoint_bytes, "live caption checkpoint load", false).ok();
     let raw = std::fs::read(&path)
         .map_err(|error| format!("Cannot read live caption session {}: {error}", path.display()))?;
     let snapshot: PersistedLiveSession = serde_json::from_slice(&raw)
         .map_err(|error| format!("Invalid live caption session {}: {error}", path.display()))?;
+    let yolo = snapshot.config.yolo;
+    drop(_read_lease);
+
     let mut session =
         LiveCaptionSession::new(snapshot.config, snapshot.source_path.as_deref())?;
     session.persisted = true;
     session.persisted_path = Some(path.clone());
-    session.replaying = true;
-    for event in &snapshot.ingest_log {
-        match event {
-            PersistedIngestEvent::Cea608 {
-                channel,
-                payload_hex,
-                pts_ms,
-            } => {
-                if let Ok(payload) = parse_hex_bytes(payload_hex, "payload_hex") {
-                    let _ = session.ingest_cea608_packet(*channel, &payload, *pts_ms);
-                }
-            }
-            PersistedIngestEvent::Cea708 {
-                service,
-                payload_hex,
-                pts_ms,
-            } => {
-                if let Ok(payload) = parse_hex_bytes(payload_hex, "payload_hex") {
-                    let _ = session.ingest_cea708_packet(*service, &payload, *pts_ms);
-                }
-            }
-            PersistedIngestEvent::SeiTriplets {
-                triplets_hex,
-                pts_ms,
-            } => {
-                if let Ok(bytes) = parse_hex_bytes(triplets_hex, "triplets_hex") {
-                    let triplets: Vec<[u8; 3]> = bytes
-                        .chunks_exact(3)
-                        .map(|c| [c[0], c[1], c[2]])
-                        .collect();
-                    let _ = session.ingest_sei_triplets(&triplets, *pts_ms);
-                }
-            }
-            PersistedIngestEvent::LiveCue {
-                start_ms,
-                end_ms,
-                text,
-            } => {
-                session.ingest_live_cue(*start_ms, *end_ms, text.clone());
-            }
-        }
+    session.session_id = if snapshot.session_id == 0 {
+        1
+    } else {
+        snapshot.session_id
+    };
+    session.checkpoint_seq = if snapshot.checkpoint_seq == 0 {
+        1
+    } else {
+        snapshot.checkpoint_seq
+    };
+    session.checkpoint_bytes = checkpoint_bytes;
+    if let Some(kind) = snapshot.source_kind {
+        session.source_kind = kind;
     }
-    session.replaying = false;
-    session.ingest_log = snapshot.ingest_log;
+
+    if let Some(decoder_state) = snapshot.decoder_state {
+        // Direct O(1) decoder-state restore with zero historical event replay.
+        session.cea608 = [
+            captions_engine::Cea608::from_snapshot(&decoder_state.cea608[0])?,
+            captions_engine::Cea608::from_snapshot(&decoder_state.cea608[1])?,
+            captions_engine::Cea608::from_snapshot(&decoder_state.cea608[2])?,
+            captions_engine::Cea608::from_snapshot(&decoder_state.cea608[3])?,
+        ];
+        session.cea708.clear();
+        for (service, (snap708, last_ts)) in decoder_state.cea708 {
+            session
+                .cea708
+                .insert(service, (captions_engine::Cea708::from_snapshot(&snap708)?, last_ts));
+        }
+        session.dtvcc_buf = decoder_state.dtvcc_buf;
+        session.dtvcc_expected = decoder_state.dtvcc_expected;
+        session.dtvcc_pts_ms = decoder_state.dtvcc_pts_ms;
+        session.completed_cues = snapshot.completed_cues;
+        session.packets_ingested = snapshot.packets_ingested;
+    } else if !snapshot.ingest_log.is_empty() {
+        // One-time backward-compatible migration for legacy pre-journal snapshots.
+        session.replaying = true;
+        for entry in &snapshot.ingest_log {
+            session.apply_journal_entry_inner(entry);
+        }
+        session.replaying = false;
+    }
+
     session.last_pts_ms = session.last_pts_ms.max(snapshot.last_pts_ms);
     session.frames_processed = snapshot.frames_processed;
     session.frames_burned = snapshot.frames_burned;
     session.glyphs_burned = snapshot.glyphs_burned;
     session.revision = snapshot.revision;
+
+    // Apply only incremental journal records appended after the checkpoint.
+    let (tail_records, tail_offset) = read_journal_tail_locked(store, 0, yolo)?;
+    for record in &tail_records {
+        session.apply_journal_record(record);
+    }
+    session.journal_offset = tail_offset;
+    #[cfg(test)]
+    {
+        session.test_checkpoint_loads = session.test_checkpoint_loads.saturating_add(1);
+        if !tail_records.is_empty() {
+            session.test_journal_tail_reads = session.test_journal_tail_reads.saturating_add(1);
+        }
+    }
     Ok(Some((session, path)))
 }
 
-fn clear_persisted_live_session_unlocked() -> R<()> {
-    let path = live_session_state_path();
-    match std::fs::symlink_metadata(&path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!("{} must not be a symbolic link", path.display()));
+fn clear_persisted_live_session_locked(_store: &LiveSessionStoreLock) -> R<()> {
+    for path in [
+        live_session_state_path(),
+        live_session_journal_path(),
+        live_session_meta_path(),
+    ] {
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(format!("{} must not be a symbolic link", path.display()));
+                }
+                std::fs::remove_file(&path)
+                    .map_err(|error| format!("Cannot remove {}: {error}", path.display()))?;
             }
-            std::fs::remove_file(&path)
-                .map_err(|error| format!("Cannot remove {}: {error}", path.display()))
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Cannot inspect {}: {error}", path.display())),
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("Cannot inspect {}: {error}", path.display())),
     }
+    Ok(())
 }
 
 impl Default for LiveCaptionConfig {
@@ -2522,10 +2796,13 @@ pub struct LiveCaptionSession {
     source_kind: TrackKind,
     preloaded_cues: Vec<LoadedCue>,
     completed_cues: Vec<LoadedCue>,
-    ingest_log: Vec<PersistedIngestEvent>,
     replaying: bool,
     persisted: bool,
     persisted_path: Option<PathBuf>,
+    session_id: u64,
+    checkpoint_seq: u64,
+    checkpoint_bytes: u64,
+    journal_offset: u64,
     revision: u64,
     last_counted_pts_ms: Option<u64>,
     cea608: [captions_engine::Cea608; 4],
@@ -2538,6 +2815,16 @@ pub struct LiveCaptionSession {
     frames_processed: u64,
     frames_burned: u64,
     glyphs_burned: u64,
+    #[cfg(test)]
+    test_journal_appends: u64,
+    #[cfg(test)]
+    test_journal_tail_reads: u64,
+    #[cfg(test)]
+    test_checkpoint_writes: u64,
+    #[cfg(test)]
+    test_checkpoint_loads: u64,
+    #[cfg(test)]
+    test_bytes_written: u64,
 }
 
 impl LiveCaptionSession {
@@ -2561,10 +2848,13 @@ impl LiveCaptionSession {
             source_kind,
             preloaded_cues,
             completed_cues: Vec::new(),
-            ingest_log: Vec::new(),
             replaying: false,
             persisted: false,
             persisted_path: None,
+            session_id: next_live_session_id(),
+            checkpoint_seq: 1,
+            checkpoint_bytes: 0,
+            journal_offset: 0,
             revision: 1,
             last_counted_pts_ms: None,
             cea608: [
@@ -2582,7 +2872,125 @@ impl LiveCaptionSession {
             frames_processed: 0,
             frames_burned: 0,
             glyphs_burned: 0,
+            #[cfg(test)]
+            test_journal_appends: 0,
+            #[cfg(test)]
+            test_journal_tail_reads: 0,
+            #[cfg(test)]
+            test_checkpoint_writes: 0,
+            #[cfg(test)]
+            test_checkpoint_loads: 0,
+            #[cfg(test)]
+            test_bytes_written: 0,
         })
+    }
+
+    fn build_checkpoint_snapshot(&self, next_checkpoint_seq: u64) -> PersistedLiveSession {
+        let cea708 = self
+            .cea708
+            .iter()
+            .map(|(&service, (dec, last_ts))| (service, (dec.snapshot(), *last_ts)))
+            .collect();
+        PersistedLiveSession {
+            session_id: self.session_id,
+            checkpoint_seq: next_checkpoint_seq,
+            config: self.config.clone(),
+            source_path: self.source_path.clone(),
+            source_kind: Some(self.source_kind),
+            decoder_state: Some(PersistedDecoderState {
+                cea608: [
+                    self.cea608[0].snapshot(),
+                    self.cea608[1].snapshot(),
+                    self.cea608[2].snapshot(),
+                    self.cea608[3].snapshot(),
+                ],
+                cea708,
+                dtvcc_buf: self.dtvcc_buf.clone(),
+                dtvcc_expected: self.dtvcc_expected,
+                dtvcc_pts_ms: self.dtvcc_pts_ms,
+            }),
+            completed_cues: self.completed_cues.clone(),
+            ingest_log: Vec::new(),
+            packets_ingested: self.packets_ingested,
+            last_pts_ms: self.last_pts_ms,
+            frames_processed: self.frames_processed,
+            frames_burned: self.frames_burned,
+            glyphs_burned: self.glyphs_burned,
+            revision: self.revision,
+        }
+    }
+
+    /// Geometric (amortized O(1)) compaction policy: compact once the
+    /// append-only journal grows to 4x the current checkpoint size (with a
+    /// 4 KiB minimum so short bursts stay append-only). Amortized write
+    /// amplification stays <= 1.25x with zero artificial caps on packet count,
+    /// cue count, or session length.
+    fn should_compact(&self) -> bool {
+        let trigger = self.checkpoint_bytes.saturating_mul(4).max(4096);
+        self.journal_offset >= trigger
+    }
+
+    fn apply_journal_entry_inner(&mut self, entry: &PersistedJournalEntry) {
+        match entry {
+            PersistedJournalEntry::Cea608 {
+                channel,
+                payload_hex,
+                pts_ms,
+            } => {
+                if let Ok(payload) = parse_hex_bytes(payload_hex, "payload_hex") {
+                    let _ = self.ingest_cea608_packet(*channel, &payload, *pts_ms);
+                }
+            }
+            PersistedJournalEntry::Cea708 {
+                service,
+                payload_hex,
+                pts_ms,
+            } => {
+                if let Ok(payload) = parse_hex_bytes(payload_hex, "payload_hex") {
+                    let _ = self.ingest_cea708_packet(*service, &payload, *pts_ms);
+                }
+            }
+            PersistedJournalEntry::SeiTriplets {
+                triplets_hex,
+                pts_ms,
+            } => {
+                if let Ok(bytes) = parse_hex_bytes(triplets_hex, "triplets_hex") {
+                    let triplets: Vec<[u8; 3]> = bytes
+                        .chunks_exact(3)
+                        .map(|c| [c[0], c[1], c[2]])
+                        .collect();
+                    let _ = self.ingest_sei_triplets(&triplets, *pts_ms);
+                }
+            }
+            PersistedJournalEntry::LiveCue {
+                start_ms,
+                end_ms,
+                text,
+            } => {
+                self.ingest_live_cue(*start_ms, *end_ms, text.clone());
+            }
+            PersistedJournalEntry::Counters {
+                last_pts_ms,
+                frames_processed,
+                frames_burned,
+                glyphs_burned,
+            } => {
+                self.last_pts_ms = self.last_pts_ms.max(*last_pts_ms);
+                self.frames_processed = self.frames_processed.max(*frames_processed);
+                self.frames_burned = self.frames_burned.max(*frames_burned);
+                self.glyphs_burned = self.glyphs_burned.max(*glyphs_burned);
+            }
+        }
+    }
+
+    fn apply_journal_record(&mut self, record: &PersistedJournalRecord) {
+        if record.session_id != self.session_id || record.revision <= self.revision {
+            return;
+        }
+        self.replaying = true;
+        self.apply_journal_entry_inner(&record.entry);
+        self.replaying = false;
+        self.revision = record.revision;
     }
 
     fn selected_cea608_index(&self) -> Option<usize> {
@@ -2604,11 +3012,6 @@ impl LiveCaptionSession {
         pts_ms: u64,
     ) -> Vec<LoadedCue> {
         if !self.replaying {
-            self.ingest_log.push(PersistedIngestEvent::Cea608 {
-                channel,
-                payload_hex: encode_hex_bytes(payload),
-                pts_ms,
-            });
             self.revision = self.revision.saturating_add(1);
         }
         self.ingest_cea608_packet_inner(channel, payload, pts_ms)
@@ -2654,11 +3057,6 @@ impl LiveCaptionSession {
         pts_ms: u64,
     ) -> Vec<LoadedCue> {
         if !self.replaying {
-            self.ingest_log.push(PersistedIngestEvent::Cea708 {
-                service,
-                payload_hex: encode_hex_bytes(payload),
-                pts_ms,
-            });
             self.revision = self.revision.saturating_add(1);
         }
         self.ingest_cea708_packet_inner(service, payload, pts_ms)
@@ -2736,14 +3134,6 @@ impl LiveCaptionSession {
     /// from incoming H.264/HEVC/MPEG-2 capture packets.
     pub fn ingest_sei_triplets(&mut self, triplets: &[[u8; 3]], pts_ms: u64) -> Vec<LoadedCue> {
         if !self.replaying && !triplets.is_empty() {
-            let mut flat = Vec::with_capacity(triplets.len() * 3);
-            for t in triplets {
-                flat.extend_from_slice(t);
-            }
-            self.ingest_log.push(PersistedIngestEvent::SeiTriplets {
-                triplets_hex: encode_hex_bytes(&flat),
-                pts_ms,
-            });
             self.revision = self.revision.saturating_add(1);
         }
         let mut f1 = Vec::new();
@@ -2801,11 +3191,6 @@ impl LiveCaptionSession {
     pub fn ingest_live_cue(&mut self, start_ms: u64, end_ms: u64, text: String) {
         let end = end_ms.max(start_ms.saturating_add(1));
         if !self.replaying {
-            self.ingest_log.push(PersistedIngestEvent::LiveCue {
-                start_ms,
-                end_ms: end,
-                text: text.clone(),
-            });
             self.revision = self.revision.saturating_add(1);
         }
         self.last_pts_ms = self.last_pts_ms.max(end.max(start_ms));
@@ -3221,58 +3606,182 @@ pub fn active_live_session() -> Option<Arc<Mutex<LiveCaptionSession>>> {
         .clone()
 }
 
+/// Synchronize the in-process active session with durable disk state while the
+/// caller ALREADY holds `LiveSessionStoreLock` (Level 1).
+///
+/// Strictly obeys the lock hierarchy (`store_lock` -> `session_mutex` ->
+/// `slot_lock`) and performs O(new journal bytes) incremental tail-reads when
+/// the checkpoint matches instead of reloading or replaying prior history.
+fn sync_live_session_locked(
+    store: &LiveSessionStoreLock,
+) -> R<Option<(Arc<Mutex<LiveCaptionSession>>, Option<PathBuf>)>> {
+    let state_path = live_session_state_path();
+    if let Some(existing) = active_live_session() {
+        let (
+            persisted,
+            prev_path,
+            prev_session_id,
+            prev_checkpoint_seq,
+            prev_journal_offset,
+            prev_rev,
+            yolo,
+            fp,
+            fb,
+            gb,
+            lpts,
+            last_counted,
+        ) = {
+            let guard = existing.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.persisted,
+                guard.persisted_path.clone(),
+                guard.session_id,
+                guard.checkpoint_seq,
+                guard.journal_offset,
+                guard.revision,
+                guard.config.yolo,
+                guard.frames_processed,
+                guard.frames_burned,
+                guard.glyphs_burned,
+                guard.last_pts_ms,
+                guard.last_counted_pts_ms,
+            )
+        };
+        if !persisted {
+            return Ok(Some((existing, None)));
+        }
+        if prev_path.as_deref() == Some(state_path.as_path()) {
+            if !state_path.exists() {
+                set_active_live_session(None);
+                return Ok(None);
+            }
+            if let Some(meta) = read_session_meta_locked(store)? {
+                if meta.session_id == prev_session_id
+                    && meta.checkpoint_seq == prev_checkpoint_seq
+                {
+                    let journal_len = journal_file_len_locked(store)?;
+                    if journal_len == prev_journal_offset {
+                        // Fast path: O(1), zero checkpoint reads, zero journal reads.
+                        return Ok(Some((existing, Some(state_path))));
+                    }
+                    if journal_len > prev_journal_offset {
+                        // Incremental path: read and apply ONLY newly appended bytes.
+                        let (records, new_offset) =
+                            read_journal_tail_locked(store, prev_journal_offset, yolo)?;
+                        if !records.is_empty() || new_offset != prev_journal_offset {
+                            let mut guard = existing.lock().unwrap_or_else(|e| e.into_inner());
+                            for record in &records {
+                                guard.apply_journal_record(record);
+                            }
+                            guard.journal_offset = new_offset;
+                            #[cfg(test)]
+                            if !records.is_empty() {
+                                guard.test_journal_tail_reads =
+                                    guard.test_journal_tail_reads.saturating_add(1);
+                            }
+                        }
+                        return Ok(Some((existing, Some(state_path))));
+                    }
+                }
+            }
+            // Checkpoint changed (external compaction or new session) or meta absent:
+            // reload checkpoint once and apply only its uncompacted journal tail.
+            if let Some((mut disk, path)) = load_persisted_live_session_locked(store)? {
+                if disk.session_id == prev_session_id {
+                    if disk.revision <= prev_rev {
+                        let mut guard = existing.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.checkpoint_seq = disk.checkpoint_seq;
+                        guard.checkpoint_bytes = disk.checkpoint_bytes;
+                        guard.journal_offset = disk.journal_offset;
+                        return Ok(Some((existing, Some(path))));
+                    }
+                    disk.frames_processed = disk.frames_processed.max(fp);
+                    disk.frames_burned = disk.frames_burned.max(fb);
+                    disk.glyphs_burned = disk.glyphs_burned.max(gb);
+                    disk.last_pts_ms = disk.last_pts_ms.max(lpts);
+                    disk.last_counted_pts_ms = match (disk.last_counted_pts_ms, last_counted) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
+                }
+                let arc = Arc::new(Mutex::new(disk));
+                set_active_live_session(Some(arc.clone()));
+                return Ok(Some((arc, Some(path))));
+            }
+            set_active_live_session(None);
+            return Ok(None);
+        }
+    }
+    if let Some((loaded, path)) = load_persisted_live_session_locked(store)? {
+        let arc = Arc::new(Mutex::new(loaded));
+        set_active_live_session(Some(arc.clone()));
+        return Ok(Some((arc, Some(path))));
+    }
+    Ok(None)
+}
+
+/// Compact the append-only journal into a fresh checkpoint when geometric
+/// compaction is due, holding `LiveSessionStoreLock` (Level 1) and never
+/// holding the session mutex across disk I/O.
+fn maybe_compact_session_locked(
+    store: &LiveSessionStoreLock,
+    session: &Arc<Mutex<LiveCaptionSession>>,
+    defer_on_error: bool,
+) -> R<()> {
+    let state_path = live_session_state_path();
+    let (snapshot, yolo) = {
+        let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.persisted
+            || guard.persisted_path.as_deref() != Some(state_path.as_path())
+            || !guard.should_compact()
+        {
+            return Ok(());
+        }
+        let next_seq = guard.checkpoint_seq.saturating_add(1);
+        (guard.build_checkpoint_snapshot(next_seq), guard.config.yolo)
+    };
+    match write_checkpoint_snapshot_locked(store, &snapshot, yolo) {
+        Ok((_, written)) => {
+            let mut guard = session.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.session_id == snapshot.session_id {
+                guard.checkpoint_seq = snapshot.checkpoint_seq;
+                guard.checkpoint_bytes = written;
+                guard.journal_offset = 0;
+                #[cfg(test)]
+                {
+                    guard.test_checkpoint_writes = guard.test_checkpoint_writes.saturating_add(1);
+                    guard.test_bytes_written = guard.test_bytes_written.saturating_add(written);
+                }
+            }
+            Ok(())
+        }
+        Err(_) if defer_on_error => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Hydrate or refresh the in-process live caption session from the durable
-/// persisted session file (`DISC_LIBRARY_DATA/live_caption_session.json`) when
-/// one exists and is newer than the in-process copy (or when no in-process
-/// session is loaded yet). Never overwrites a non-persisted explicit in-memory
-/// session installed directly by library callers or unit tests.
+/// persisted session store (`DISC_LIBRARY_DATA/live_caption_session.json` +
+/// incremental `.journal`) when one exists and has new records. Never
+/// overwrites a non-persisted explicit in-memory session installed directly by
+/// library callers or unit tests, and strictly obeys the lock hierarchy
+/// (`store_lock` -> `session_mutex` -> `slot_lock`).
 pub fn hydrate_live_session_from_disk() -> R<Option<Arc<Mutex<LiveCaptionSession>>>> {
     let current = active_live_session();
-    let current_state = current.as_ref().map(|arc| {
-        let guard = arc.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            guard.persisted,
-            guard.persisted_path.clone(),
-            guard.revision,
-            guard.frames_processed,
-            guard.frames_burned,
-            guard.glyphs_burned,
-            guard.last_pts_ms,
-        )
-    });
-    if let Some((false, _, _, _, _, _, _)) = current_state {
-        return Ok(current);
-    }
-    let state_path = live_session_state_path();
-    if !state_path.exists() {
-        if matches!(current_state, Some((true, Some(ref p), ..)) if p == &state_path) {
-            set_active_live_session(None);
-            return Ok(None);
-        }
-        return Ok(current);
-    }
-    let _lock = lock_live_session_store()?;
-    let Some((mut loaded, path)) = load_persisted_live_session_unlocked()? else {
-        if matches!(current_state, Some((true, Some(ref p), ..)) if p == &state_path) {
-            set_active_live_session(None);
-            return Ok(None);
-        }
-        return Ok(current);
-    };
-    if let Some((true, Some(ref prev_path), prev_rev, fp, fb, gb, lpts)) = current_state {
-        if prev_path == &path && loaded.revision <= prev_rev {
+    if let Some(ref arc) = current {
+        let persisted = {
+            let guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+            guard.persisted
+        };
+        if !persisted {
             return Ok(current);
         }
-        if prev_path == &path {
-            loaded.frames_processed = loaded.frames_processed.max(fp);
-            loaded.frames_burned = loaded.frames_burned.max(fb);
-            loaded.glyphs_burned = loaded.glyphs_burned.max(gb);
-            loaded.last_pts_ms = loaded.last_pts_ms.max(lpts);
-        }
+    } else if !live_session_state_path().exists() {
+        return Ok(None);
     }
-    let arc = Arc::new(Mutex::new(loaded));
-    set_active_live_session(Some(arc.clone()));
-    Ok(Some(arc))
+    let store = lock_live_session_store()?;
+    Ok(sync_live_session_locked(&store)?.map(|(session, _)| session))
 }
 
 /// Resolve the active live caption session, hydrating from disk if needed.
@@ -3283,19 +3792,68 @@ pub fn active_or_persisted_live_session() -> Option<Arc<Mutex<LiveCaptionSession
     active_live_session()
 }
 
+/// Persist capture frame/burn counters incrementally using the strict lock
+/// order (`store_lock` -> `session_mutex`) and an O(1) journal append.
 fn sync_persisted_counters_if_active(session: &Arc<Mutex<LiveCaptionSession>>) {
-    let guard = session.lock().unwrap_or_else(|e| e.into_inner());
-    if !guard.persisted {
+    let state_path = live_session_state_path();
+    let counters = {
+        let guard = session.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.persisted || guard.persisted_path.as_deref() != Some(state_path.as_path()) {
+            return;
+        }
+        (
+            guard.session_id,
+            guard.last_pts_ms,
+            guard.frames_processed,
+            guard.frames_burned,
+            guard.glyphs_burned,
+        )
+    };
+    if !state_path.exists() {
         return;
     }
-    if guard.persisted_path.as_deref() != Some(live_session_state_path().as_path()) {
+    let Ok(store) = lock_live_session_store() else {
+        return;
+    };
+    let Ok(Some((active, active_path))) = sync_live_session_locked(&store) else {
+        return;
+    };
+    if active_path.as_deref() != Some(state_path.as_path()) {
         return;
     }
-    if !live_session_state_path().exists() {
-        return;
-    }
-    if let Ok(_lock) = lock_live_session_store() {
-        let _ = save_persisted_live_session_unlocked(&guard);
+    let (record, yolo) = {
+        let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.persisted || guard.session_id != counters.0 {
+            return;
+        }
+        guard.last_pts_ms = guard.last_pts_ms.max(counters.1);
+        guard.frames_processed = guard.frames_processed.max(counters.2);
+        guard.frames_burned = guard.frames_burned.max(counters.3);
+        guard.glyphs_burned = guard.glyphs_burned.max(counters.4);
+        guard.revision = guard.revision.saturating_add(1);
+        let record = PersistedJournalRecord {
+            session_id: guard.session_id,
+            revision: guard.revision,
+            entry: PersistedJournalEntry::Counters {
+                last_pts_ms: guard.last_pts_ms,
+                frames_processed: guard.frames_processed,
+                frames_burned: guard.frames_burned,
+                glyphs_burned: guard.glyphs_burned,
+            },
+        };
+        (record, guard.config.yolo)
+    };
+    if let Ok(written) = append_journal_records_locked(&store, &[record], yolo) {
+        {
+            let mut guard = active.lock().unwrap_or_else(|e| e.into_inner());
+            guard.journal_offset = guard.journal_offset.saturating_add(written);
+            #[cfg(test)]
+            {
+                guard.test_journal_appends = guard.test_journal_appends.saturating_add(1);
+                guard.test_bytes_written = guard.test_bytes_written.saturating_add(written);
+            }
+        }
+        let _ = maybe_compact_session_locked(&store, &active, true);
     }
 }
 
@@ -3326,20 +3884,75 @@ pub fn burn_active_live_preview_frame(frame: &mut CaptureFrame, pts_ms: u64) -> 
 
 /// Feed live ATSC A/53 / CTA-708 SEI caption triplets extracted from incoming
 /// capture stream packets into the active live caption session.
+///
+/// Strictly obeys the lock hierarchy (`store_lock` -> `session_mutex` ->
+/// `slot_lock`), never holds the session mutex during disk I/O, and appends
+/// incrementally to the journal in O(new triplets) time with geometric
+/// compaction instead of replaying or rewriting historical session state.
 pub fn ingest_active_live_sei_triplets(triplets: &[[u8; 3]], pts_ms: u64) {
     if triplets.is_empty() {
         return;
     }
-    let Some(session) = active_or_persisted_live_session() else {
+    // Fast path for non-persisted in-memory sessions or when no session exists.
+    if let Some(current) = active_live_session() {
+        let mut guard = current.lock().unwrap_or_else(|error| error.into_inner());
+        if !guard.persisted {
+            let _ = guard.ingest_sei_triplets(triplets, pts_ms);
+            return;
+        }
+        // Drop the session mutex BEFORE acquiring the store lock (Level 1).
+    } else if !live_session_state_path().exists() {
+        return;
+    }
+
+    let Ok(store) = lock_live_session_store() else {
         return;
     };
-    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
-    let _ = guard.ingest_sei_triplets(triplets, pts_ms);
-    if guard.persisted
-        && guard.persisted_path.as_deref() == Some(live_session_state_path().as_path())
-    {
-        if let Ok(_lock) = lock_live_session_store() {
-            let _ = save_persisted_live_session_unlocked(&guard);
+    let Ok(Some((session, state_path))) = sync_live_session_locked(&store) else {
+        return;
+    };
+
+    let mut flat = Vec::with_capacity(triplets.len() * 3);
+    for t in triplets {
+        flat.extend_from_slice(t);
+    }
+    let triplets_hex = encode_hex_bytes(&flat);
+
+    let persist_work = {
+        let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        let _ = guard.ingest_sei_triplets(triplets, pts_ms);
+        if guard.persisted
+            && state_path.is_some()
+            && guard.persisted_path.as_deref() == Some(live_session_state_path().as_path())
+        {
+            Some((
+                PersistedJournalRecord {
+                    session_id: guard.session_id,
+                    revision: guard.revision,
+                    entry: PersistedJournalEntry::SeiTriplets {
+                        triplets_hex,
+                        pts_ms,
+                    },
+                },
+                guard.config.yolo,
+            ))
+        } else {
+            None
+        }
+    };
+
+    if let Some((record, yolo)) = persist_work {
+        if let Ok(written) = append_journal_records_locked(&store, &[record], yolo) {
+            {
+                let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+                guard.journal_offset = guard.journal_offset.saturating_add(written);
+                #[cfg(test)]
+                {
+                    guard.test_journal_appends = guard.test_journal_appends.saturating_add(1);
+                    guard.test_bytes_written = guard.test_bytes_written.saturating_add(written);
+                }
+            }
+            let _ = maybe_compact_session_locked(&store, &session, true);
         }
     }
 }
@@ -4666,11 +5279,19 @@ fn live_start_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
         overwrite: bool_field(input, "overwrite")?.unwrap_or(false),
         yolo: bool_field(input, "yolo")?.unwrap_or(false),
     };
-    let _lock = lock_live_session_store()?;
+    let store = lock_live_session_store()?;
     let mut session = LiveCaptionSession::new(config, source.as_deref())?;
     session.persisted = true;
-    let state_path = save_persisted_live_session_unlocked(&session)?;
+    let snapshot = session.build_checkpoint_snapshot(session.checkpoint_seq);
+    let (state_path, written) = write_checkpoint_snapshot_locked(&store, &snapshot, session.config.yolo)?;
     session.persisted_path = Some(state_path.clone());
+    session.checkpoint_bytes = written;
+    session.journal_offset = 0;
+    #[cfg(test)]
+    {
+        session.test_checkpoint_writes = 1;
+        session.test_bytes_written = written;
+    }
     let status = session.status_json_with_runtime(None, runtime, Some(&state_path));
     set_active_live_session(Some(Arc::new(Mutex::new(session))));
     Ok(json!({
@@ -4680,33 +5301,73 @@ fn live_start_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     }))
 }
 
-fn ingest_one_live_item(
-    session: &mut LiveCaptionSession,
+enum ParsedLiveIngestOp {
+    SeiTriplets {
+        triplets: Vec<[u8; 3]>,
+        triplets_hex: String,
+        pts_ms: u64,
+    },
+    Cea708 {
+        service: u8,
+        payload: Vec<u8>,
+        payload_hex: String,
+        pts_ms: u64,
+    },
+    Cea608 {
+        channel: u8,
+        payload: Vec<u8>,
+        payload_hex: String,
+        pts_ms: u64,
+    },
+    LiveCue {
+        start_ms: u64,
+        end_ms: u64,
+        text: String,
+    },
+}
+
+fn parse_one_live_item(
     item: &Value,
     default_channel: &str,
-) -> R<usize> {
-    let timestamp_ms = uint_field(item, "timestamp_ms")?.unwrap_or(session.last_pts_ms);
+    default_pts_ms: u64,
+    ops: &mut Vec<ParsedLiveIngestOp>,
+) -> R<u64> {
+    let timestamp_ms = uint_field(item, "timestamp_ms")?.unwrap_or(default_pts_ms);
     let channel = text_field(item, "cea_channel")?
         .unwrap_or_else(|| default_channel.to_string());
-    let mut ingested = 0usize;
+    let mut next_pts = default_pts_ms.max(timestamp_ms);
     if let Some(sei_hex) = text_field(item, "sei_hex")? {
         let bytes = parse_hex_bytes(&sei_hex, "sei_hex")?;
         let mut triplets = crate::captions_operation::extract_annexb_sei_triplets(&bytes, false);
         if triplets.is_empty() {
-            triplets = crate::captions_operation::extract_length_prefixed_sei_triplets(&bytes, 4, false);
+            triplets =
+                crate::captions_operation::extract_length_prefixed_sei_triplets(&bytes, 4, false);
         }
         if !triplets.is_empty() {
-            let _ = session.ingest_sei_triplets(&triplets, timestamp_ms);
-            ingested += 1;
+            let mut flat = Vec::with_capacity(triplets.len() * 3);
+            for t in &triplets {
+                flat.extend_from_slice(t);
+            }
+            ops.push(ParsedLiveIngestOp::SeiTriplets {
+                triplets,
+                triplets_hex: encode_hex_bytes(&flat),
+                pts_ms: timestamp_ms,
+            });
         }
     }
     if let Some(packet_hex) = text_field(item, "packet_hex")? {
         let payload = parse_hex_bytes(&packet_hex, "packet_hex")?;
+        let payload_hex = encode_hex_bytes(&payload);
         if channel == "708" {
             let service = uint_field(item, "service")?
                 .and_then(|v| u8::try_from(v).ok())
                 .unwrap_or(1);
-            let _ = session.ingest_cea708_packet(service, &payload, timestamp_ms);
+            ops.push(ParsedLiveIngestOp::Cea708 {
+                service,
+                payload,
+                payload_hex,
+                pts_ms: timestamp_ms,
+            });
         } else {
             let ch_num = match channel.as_str() {
                 "cc1" => 1u8,
@@ -4715,90 +5376,150 @@ fn ingest_one_live_item(
                 "cc4" => 4,
                 _ => 1,
             };
-            let _ = session.ingest_cea608_packet(ch_num, &payload, timestamp_ms);
+            ops.push(ParsedLiveIngestOp::Cea608 {
+                channel: ch_num,
+                payload,
+                payload_hex,
+                pts_ms: timestamp_ms,
+            });
         }
-        ingested += 1;
     }
     if let Some(text) = text_field(item, "text")? {
         let duration_ms = uint_field(item, "duration_ms")?.unwrap_or(2_000).max(1);
-        session.ingest_live_cue(timestamp_ms, timestamp_ms.saturating_add(duration_ms), text);
-        ingested += 1;
+        let end_ms = timestamp_ms.saturating_add(duration_ms);
+        next_pts = next_pts.max(end_ms);
+        ops.push(ParsedLiveIngestOp::LiveCue {
+            start_ms: timestamp_ms,
+            end_ms,
+            text,
+        });
     }
-    Ok(ingested)
-}
-
-fn load_or_attach_live_session_unlocked() -> R<Option<(Arc<Mutex<LiveCaptionSession>>, Option<PathBuf>)>> {
-    if let Some(existing) = active_live_session() {
-        let state_path = live_session_state_path();
-        let (persisted, prev_path, prev_rev, fp, fb, gb, lpts) = {
-            let guard = existing.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.persisted,
-                guard.persisted_path.clone(),
-                guard.revision,
-                guard.frames_processed,
-                guard.frames_burned,
-                guard.glyphs_burned,
-                guard.last_pts_ms,
-            )
-        };
-        if !persisted {
-            return Ok(Some((existing, None)));
-        }
-        if prev_path.as_deref() == Some(state_path.as_path()) {
-            if let Some((mut disk, path)) = load_persisted_live_session_unlocked()? {
-                if disk.revision > prev_rev {
-                    disk.frames_processed = disk.frames_processed.max(fp);
-                    disk.frames_burned = disk.frames_burned.max(fb);
-                    disk.glyphs_burned = disk.glyphs_burned.max(gb);
-                    disk.last_pts_ms = disk.last_pts_ms.max(lpts);
-                    let arc = Arc::new(Mutex::new(disk));
-                    set_active_live_session(Some(arc.clone()));
-                    return Ok(Some((arc, Some(path))));
-                }
-                return Ok(Some((existing, Some(path))));
-            }
-            set_active_live_session(None);
-            return Ok(None);
-        }
-    }
-    if let Some((loaded, path)) = load_persisted_live_session_unlocked()? {
-        let arc = Arc::new(Mutex::new(loaded));
-        set_active_live_session(Some(arc.clone()));
-        return Ok(Some((arc, Some(path))));
-    }
-    Ok(None)
+    Ok(next_pts)
 }
 
 /// Ingest live incoming CEA-608/708 packets, SEI NAL bytes, or live text cues
 /// into the active (in-memory or persisted) live caption burn-in session.
 fn live_ingest_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
-    let _lock = lock_live_session_store()?;
-    let (session, state_path) = load_or_attach_live_session_unlocked()?
+    let store = lock_live_session_store()?;
+    let (session, state_path) = sync_live_session_locked(&store)?
         .ok_or("No live caption burn-in session is active; start one with live_start")?;
-    let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
-    let default_channel = guard.config.cea_channel.clone();
-    let mut count = ingest_one_live_item(&mut guard, input, &default_channel)?;
+    let (default_channel, initial_pts) = {
+        let guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        (guard.config.cea_channel.clone(), guard.last_pts_ms)
+    };
+    let mut ops = Vec::new();
+    let mut running_pts = parse_one_live_item(input, &default_channel, initial_pts, &mut ops)?;
     if let Some(Value::Array(items)) = input.get("packets") {
         for item in items {
-            count += ingest_one_live_item(&mut guard, item, &default_channel)?;
+            running_pts = parse_one_live_item(item, &default_channel, running_pts, &mut ops)?;
         }
     }
-    if count == 0 {
+    if ops.is_empty() {
         return Err(
             "The live_ingest action requires packet_hex, sei_hex, text, or packets".into(),
         );
     }
-    let persisted_path = if guard.persisted || state_path.is_some() {
-        let saved = save_persisted_live_session_unlocked(&guard)?;
-        guard.persisted = true;
-        guard.persisted_path = Some(saved.clone());
+    let count = ops.len();
+    let mut records = Vec::with_capacity(count);
+    let (should_persist, yolo) = {
+        let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        for op in ops {
+            match op {
+                ParsedLiveIngestOp::SeiTriplets {
+                    triplets,
+                    triplets_hex,
+                    pts_ms,
+                } => {
+                    let _ = guard.ingest_sei_triplets(&triplets, pts_ms);
+                    records.push(PersistedJournalRecord {
+                        session_id: guard.session_id,
+                        revision: guard.revision,
+                        entry: PersistedJournalEntry::SeiTriplets {
+                            triplets_hex,
+                            pts_ms,
+                        },
+                    });
+                }
+                ParsedLiveIngestOp::Cea708 {
+                    service,
+                    payload,
+                    payload_hex,
+                    pts_ms,
+                } => {
+                    let _ = guard.ingest_cea708_packet(service, &payload, pts_ms);
+                    records.push(PersistedJournalRecord {
+                        session_id: guard.session_id,
+                        revision: guard.revision,
+                        entry: PersistedJournalEntry::Cea708 {
+                            service,
+                            payload_hex,
+                            pts_ms,
+                        },
+                    });
+                }
+                ParsedLiveIngestOp::Cea608 {
+                    channel,
+                    payload,
+                    payload_hex,
+                    pts_ms,
+                } => {
+                    let _ = guard.ingest_cea608_packet(channel, &payload, pts_ms);
+                    records.push(PersistedJournalRecord {
+                        session_id: guard.session_id,
+                        revision: guard.revision,
+                        entry: PersistedJournalEntry::Cea608 {
+                            channel,
+                            payload_hex,
+                            pts_ms,
+                        },
+                    });
+                }
+                ParsedLiveIngestOp::LiveCue {
+                    start_ms,
+                    end_ms,
+                    text,
+                } => {
+                    guard.ingest_live_cue(start_ms, end_ms, text.clone());
+                    records.push(PersistedJournalRecord {
+                        session_id: guard.session_id,
+                        revision: guard.revision,
+                        entry: PersistedJournalEntry::LiveCue {
+                            start_ms,
+                            end_ms,
+                            text,
+                        },
+                    });
+                }
+            }
+        }
+        (guard.persisted || state_path.is_some(), guard.config.yolo)
+    };
+
+    let persisted_path = if should_persist {
+        let written = append_journal_records_locked(&store, &records, yolo)?;
+        let saved = live_session_state_path();
+        {
+            let mut guard = session.lock().unwrap_or_else(|error| error.into_inner());
+            guard.persisted = true;
+            guard.persisted_path = Some(saved.clone());
+            guard.journal_offset = guard.journal_offset.saturating_add(written);
+            #[cfg(test)]
+            {
+                guard.test_journal_appends = guard.test_journal_appends.saturating_add(1);
+                guard.test_bytes_written = guard.test_bytes_written.saturating_add(written);
+            }
+        }
+        maybe_compact_session_locked(&store, &session, false)?;
         Some(saved)
     } else {
         None
     };
+
     let ts = uint_field(input, "timestamp_ms")?;
-    let status = guard.status_json_with_runtime(ts, runtime, persisted_path.as_deref());
+    let status = {
+        let guard = session.lock().unwrap_or_else(|error| error.into_inner());
+        guard.status_json_with_runtime(ts, runtime, persisted_path.as_deref())
+    };
     Ok(json!({
         "operation": "caption_burn_in",
         "action": "live_ingest",
@@ -4813,8 +5534,8 @@ fn live_status_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     let ts = uint_field(input, "timestamp_ms")?;
     let state_path = live_session_state_path();
     let active = if active_live_session().is_some() || state_path.exists() {
-        let _lock = lock_live_session_store()?;
-        load_or_attach_live_session_unlocked()?
+        let store = lock_live_session_store()?;
+        sync_live_session_locked(&store)?
     } else {
         None
     };
@@ -4850,8 +5571,8 @@ fn live_status_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
 /// requested embedded MP4 subtitle track and companion sidecars simultaneously.
 /// State is cleared only after all output preflight checks and writes succeed.
 fn live_stop_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
-    let _lock = lock_live_session_store()?;
-    let Some((session, persisted_path)) = load_or_attach_live_session_unlocked()? else {
+    let store = lock_live_session_store()?;
+    let Some((session, persisted_path)) = sync_live_session_locked(&store)? else {
         return Ok(json!({
             "operation": "caption_burn_in",
             "action": "live_stop",
@@ -4981,7 +5702,7 @@ fn live_stop_action(input: &Value, runtime: LiveRuntimeMode) -> R<Value> {
     }
     set_active_live_session(None);
     if was_persisted {
-        clear_persisted_live_session_unlocked()?;
+        clear_persisted_live_session_locked(&store)?;
     }
     Ok(receipt)
 }
@@ -5563,5 +6284,376 @@ mod tests {
         }
         let auto = burn_mp4_encoder_config(320, 180, 25, None, 250_000, 25);
         assert_eq!(auto.bitrate_kbps, 2_000);
+    }
+
+    struct ScopedDataDir {
+        dir: PathBuf,
+        prev: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedDataDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "caption-burn-in-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let prev = std::env::var_os("DISC_LIBRARY_DATA");
+            std::env::set_var("DISC_LIBRARY_DATA", &dir);
+            set_active_live_session(None);
+            Self { dir, prev }
+        }
+    }
+
+    impl Drop for ScopedDataDir {
+        fn drop(&mut self) {
+            set_active_live_session(None);
+            match &self.prev {
+                Some(val) => std::env::set_var("DISC_LIBRARY_DATA", val),
+                None => std::env::remove_var("DISC_LIBRARY_DATA"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// Encode an ASCII caption string into ATSC A/53 Field-1 CEA-608 pop-on
+    /// `cc_data()` 3-byte triplets (RCL -> text pairs -> EOC).
+    fn cea608_pop_on_triplets(text: &str) -> Vec<[u8; 3]> {
+        let mut triplets = vec![[0xFC, 0x14, 0x20]];
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b1 = bytes[i];
+            let b2 = bytes.get(i + 1).copied().unwrap_or(0x00);
+            triplets.push([0xFC, b1, b2]);
+            i += 2;
+        }
+        triplets.push([0xFC, 0x14, 0x2F]);
+        triplets
+    }
+
+    #[test]
+    fn concurrent_live_sei_ingest_counter_sync_and_rpc_never_deadlock() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data = ScopedDataDir::new("deadlock-regression");
+
+        let started = operation_with_runtime(
+            &json!({
+                "action": "live_start",
+                "cea_channel": "cc1",
+                "burn_in": true,
+                "font_size": 14,
+                "position": "bottom",
+            }),
+            LiveRuntimeMode::Server,
+        )
+        .expect("live_start succeeds");
+        assert_eq!(started["live"]["active"], json!(true));
+
+        let session = active_live_session().expect("active live session registered");
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+
+        // Watchdog ensures a reintroduced lock-order deadlock fails loudly
+        // instead of hanging the test runner forever.
+        let done_watch = done.clone();
+        let watchdog = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !done_watch.load(std::sync::atomic::Ordering::Acquire) {
+                if Instant::now() >= deadline {
+                    panic!(
+                        "DEADLOCK DETECTED: concurrent live SEI ingest, counter sync, and RPC calls did not complete within 20s"
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+
+        // Thread 1: media source path (`ingest_active_live_sei_triplets`).
+        // Before the fix, this acquired `session` mutex first and then the
+        // persisted store lock, deadlocking against RPC threads.
+        let b1 = barrier.clone();
+        let t1 = std::thread::spawn(move || {
+            b1.wait();
+            for i in 0u64..80 {
+                let triplets = cea608_pop_on_triplets(&format!("S{i:02}"));
+                ingest_active_live_sei_triplets(&triplets, 1_000 + i * 20);
+            }
+        });
+
+        // Thread 2: RPC `live_ingest` and `live_status` path (`store_lock` -> `session`).
+        let b2 = barrier.clone();
+        let t2 = std::thread::spawn(move || {
+            b2.wait();
+            for i in 0u64..80 {
+                let ts = 10_000 + i * 20;
+                if i % 2 == 0 {
+                    let res = operation_with_runtime(
+                        &json!({
+                            "action": "live_ingest",
+                            "timestamp_ms": ts,
+                            "text": format!("RPC {i}"),
+                            "duration_ms": 500,
+                        }),
+                        LiveRuntimeMode::Server,
+                    );
+                    assert!(res.is_ok(), "concurrent live_ingest must succeed: {res:?}");
+                } else {
+                    let res = operation_with_runtime(
+                        &json!({
+                            "action": "live_status",
+                            "timestamp_ms": ts,
+                        }),
+                        LiveRuntimeMode::Server,
+                    );
+                    assert!(res.is_ok(), "concurrent live_status must succeed: {res:?}");
+                }
+            }
+        });
+
+        // Thread 3: recording finish / counter sync (`sync_persisted_counters_if_active`)
+        // plus live preview frame burning. Before the fix, `sync_persisted_counters_if_active`
+        // also inverted the lock order (`session` -> `store_lock`).
+        let b3 = barrier.clone();
+        let s3 = session.clone();
+        let t3 = std::thread::spawn(move || {
+            b3.wait();
+            let mut frame = CaptureFrame::from_bgra(160, 96, 0, vec![0u8; 160 * 96 * 4]).unwrap();
+            for i in 0u64..80 {
+                frame.pts_ms = 1_000 + i * 20;
+                let _ = burn_active_live_preview_frame(&mut frame, frame.pts_ms);
+                sync_persisted_counters_if_active(&s3);
+            }
+        });
+
+        t1.join().expect("SEI ingest thread completed");
+        t2.join().expect("RPC thread completed");
+        t3.join().expect("counter sync thread completed");
+        done.store(true, std::sync::atomic::Ordering::Release);
+        watchdog.join().expect("watchdog completed cleanly");
+
+        let stopped = operation_with_runtime(
+            &json!({ "action": "live_stop", "timestamp_ms": 30_000 }),
+            LiveRuntimeMode::Server,
+        )
+        .expect("live_stop succeeds after concurrent traffic");
+        assert_eq!(stopped["was_active"], json!(true));
+        assert!(
+            stopped["cue_count"].as_u64().unwrap_or(0) >= 40,
+            "all concurrent cues must survive without corruption: {stopped}"
+        );
+        assert!(!live_session_state_path().exists());
+        assert!(!live_session_journal_path().exists());
+        assert!(!live_session_meta_path().exists());
+    }
+
+    #[test]
+    fn persisted_sei_ingest_is_incremental_proportional_and_lossless_across_compaction() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data = ScopedDataDir::new("incremental-sei");
+
+        let started = operation_with_runtime(
+            &json!({
+                "action": "live_start",
+                "cea_channel": "cc1",
+                "burn_in": true,
+                "font_size": 14,
+                "position": "bottom",
+            }),
+            LiveRuntimeMode::Server,
+        )
+        .expect("live_start succeeds");
+        assert_eq!(started["live"]["active"], json!(true));
+
+        // Feed 400 real SEI triplet packets: mix of control/null triplets and
+        // periodic pop-on captions so compaction fires multiple times.
+        let mut bytes_after_first_half = 0u64;
+        for i in 0u64..400 {
+            let pts = 1_000 + i * 33;
+            let triplets = if i % 40 == 0 {
+                cea608_pop_on_triplets(&format!("CUE{:03}", i / 40))
+            } else {
+                // Valid Field-1 CEA-608 padding/control triplets.
+                vec![[0xFC, 0x80, 0x80], [0xFC, 0x80, 0x80]]
+            };
+            ingest_active_live_sei_triplets(&triplets, pts);
+            if i == 199 {
+                let s = active_live_session().unwrap();
+                bytes_after_first_half = s.lock().unwrap().test_bytes_written;
+            }
+        }
+
+        let (
+            checkpoint_loads,
+            checkpoint_writes,
+            journal_appends,
+            total_bytes_written,
+            session_id,
+            rev_before_ext,
+        ) = {
+            let s = active_live_session().unwrap();
+            let g = s.lock().unwrap();
+            (
+                g.test_checkpoint_loads,
+                g.test_checkpoint_writes,
+                g.test_journal_appends,
+                g.test_bytes_written,
+                g.session_id,
+                g.revision,
+            )
+        };
+
+        // 1. Zero full checkpoint reloads during all 400 sustained in-process SEI ingests.
+        assert_eq!(
+            checkpoint_loads, 0,
+            "hot persisted SEI ingest must not reload/replay the checkpoint on every packet"
+        );
+        // 2. Every SEI ingest was an incremental journal append, and geometric
+        //    compaction ran multiple times rather than letting the journal grow forever.
+        assert_eq!(journal_appends, 400);
+        assert!(
+            checkpoint_writes >= 2,
+            "geometric compaction should compact the journal (writes={checkpoint_writes})"
+        );
+        // 3. Total bytes written is linear O(N) — second half must be proportional
+        //    to first half (old O(N^2) rewrite wrote >3x more in the second half and
+        //    megabytes total).
+        let bytes_second_half = total_bytes_written.saturating_sub(bytes_after_first_half);
+        assert!(
+            bytes_second_half <= bytes_after_first_half.saturating_mul(2) + 4096,
+            "persisted SEI writes must scale linearly, not quadratically (first={bytes_after_first_half}, second={bytes_second_half})"
+        );
+        let state_len = std::fs::metadata(live_session_state_path()).unwrap().len();
+        let journal_len = std::fs::metadata(live_session_journal_path()).unwrap().len();
+        assert!(
+            state_len + journal_len < 32_768,
+            "compacted on-disk footprint must stay proportional to decoded state (state={state_len}, journal={journal_len})"
+        );
+
+        // 4. External incremental tail-read: append a new journal record as
+        //    another process would, hydrate, and confirm zero checkpoint reload.
+        {
+            let store = lock_live_session_store().unwrap();
+            let ext_record = PersistedJournalRecord {
+                session_id,
+                revision: rev_before_ext + 1,
+                entry: PersistedJournalEntry::LiveCue {
+                    start_ms: 20_000,
+                    end_ms: 22_000,
+                    text: "EXTERNAL TAIL".to_string(),
+                },
+            };
+            append_journal_records_locked(&store, &[ext_record], false).unwrap();
+        }
+        let hydrated = hydrate_live_session_from_disk().unwrap().unwrap();
+        {
+            let g = hydrated.lock().unwrap();
+            assert_eq!(
+                g.test_checkpoint_loads, 0,
+                "external journal append must tail-read without full checkpoint reload"
+            );
+            assert!(
+                g.test_journal_tail_reads >= 1,
+                "external append must be consumed via incremental tail read"
+            );
+            let vis = g.visible_at(20_500);
+            assert!(
+                vis.iter().any(|c| c.text == "EXTERNAL TAIL"),
+                "tail-read cue must be immediately visible: {vis:?}"
+            );
+        }
+
+        // 5. Lossless mid-cue CEA-608 state across automatic geometric compaction
+        //    and cold-process reload: send RCL + "HO" (no EOC yet), feed padding
+        //    triplets until geometric compaction rewrites the checkpoint and
+        //    truncates the journal, drop the in-memory session to simulate a
+        //    fresh process, hydrate purely from the checkpoint, then send "LD" + EOC.
+        let writes_before_mid_cue = hydrated.lock().unwrap().test_checkpoint_writes;
+        ingest_active_live_sei_triplets(&[[0xFC, 0x14, 0x20], [0xFC, 0x48, 0x4F]], 25_000);
+        for pad_i in 0u64..200 {
+            ingest_active_live_sei_triplets(
+                &[[0xFC, 0x80, 0x80], [0xFC, 0x80, 0x80]],
+                25_001 + pad_i,
+            );
+            if hydrated.lock().unwrap().test_checkpoint_writes > writes_before_mid_cue {
+                break;
+            }
+        }
+        assert!(
+            hydrated.lock().unwrap().test_checkpoint_writes > writes_before_mid_cue,
+            "mid-cue padding stream must trigger geometric checkpoint compaction"
+        );
+        assert_eq!(
+            std::fs::metadata(live_session_journal_path()).unwrap().len(),
+            0,
+            "compaction must truncate the journal after writing the checkpoint"
+        );
+        set_active_live_session(None);
+        let reloaded = hydrate_live_session_from_disk().unwrap().unwrap();
+        assert_eq!(reloaded.lock().unwrap().test_checkpoint_loads, 1);
+        ingest_active_live_sei_triplets(&[[0xFC, 0x4C, 0x44], [0xFC, 0x14, 0x2F]], 25_300);
+
+        let mut bgra = vec![0u8; 160 * 96 * 4];
+        {
+            let mut g = reloaded.lock().unwrap();
+            let vis = g.visible_at(25_400);
+            assert!(
+                vis.iter().any(|c| c.text == "HOLD"),
+                "mid-cue CEA-608 state must survive compaction and cold reload: {vis:?}"
+            );
+            let report = g.burn_into_bgra(160, 96, &mut bgra, 25_400).unwrap();
+            assert!(report.glyphs > 0, "reloaded live caption must burn glyphs onto BGRA pixels");
+        }
+
+        let stopped = operation_with_runtime(
+            &json!({ "action": "live_stop", "timestamp_ms": 26_000 }),
+            LiveRuntimeMode::Server,
+        )
+        .unwrap();
+        assert_eq!(stopped["was_active"], json!(true));
+        let cues = stopped["cues"].as_array().unwrap();
+        assert!(cues.iter().any(|c| c["text"] == json!("CUE000")));
+        assert!(cues.iter().any(|c| c["text"] == json!("CUE009")));
+        assert!(cues.iter().any(|c| c["text"] == json!("EXTERNAL TAIL")));
+        assert!(cues.iter().any(|c| c["text"] == json!("HOLD")));
+    }
+
+    #[test]
+    fn persisted_live_session_migrates_legacy_ingest_log_snapshot() {
+        let _guard = LIVE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _data = ScopedDataDir::new("legacy-migration");
+
+        // Write a pre-journal legacy snapshot containing `ingest_log` and no `decoder_state`.
+        let legacy = json!({
+            "config": LiveCaptionConfig::default(),
+            "source_path": null,
+            "ingest_log": [
+                {"kind": "cea608", "channel": 1, "payload_hex": "14204f4b", "pts_ms": 1000},
+                {"kind": "cea608", "channel": 1, "payload_hex": "142f", "pts_ms": 1030}
+            ],
+            "last_pts_ms": 1030,
+            "frames_processed": 5,
+            "frames_burned": 2,
+            "glyphs_burned": 12,
+            "revision": 3
+        });
+        std::fs::write(
+            live_session_state_path(),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let status = operation_with_runtime(
+            &json!({ "action": "live_status", "timestamp_ms": 1100 }),
+            LiveRuntimeMode::Persisted,
+        )
+        .expect("legacy snapshot loads cleanly");
+        assert_eq!(status["live"]["active"], json!(true));
+        assert_eq!(status["live"]["visible"][0]["text"], json!("OK"));
+        assert_eq!(status["live"]["frames_processed"], json!(5));
+        assert_eq!(status["live"]["frames_burned"], json!(2));
     }
 }

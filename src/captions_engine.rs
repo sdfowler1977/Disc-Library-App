@@ -1188,7 +1188,7 @@ fn cea608_extended(family: u8, byte: u8) -> char {
 }
 
 /// The CEA-608 caption mode.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Cea608Mode {
     PopOn,
     PaintOn,
@@ -1196,6 +1196,44 @@ pub enum Cea608Mode {
     RollUp3,
     RollUp4,
     Text,
+}
+
+/// Lossless sparse snapshot of one non-empty CEA-608 screen row.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea608RowSnapshot {
+    pub row: u8,
+    pub used: bool,
+    pub chars: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<u8>,
+}
+
+/// Lossless sparse snapshot of one CEA-608 screen buffer.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea608ScreenSnapshot {
+    pub empty: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rows: Vec<Cea608RowSnapshot>,
+}
+
+/// Lossless snapshot of a stateful [`Cea608`] decoder for incremental
+/// checkpoint persistence without replaying historical packet logs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea608Snapshot {
+    pub mode: Cea608Mode,
+    pub my_channel: u8,
+    pub channel: u8,
+    pub new_channel: u8,
+    pub visible: usize,
+    pub screens: [Cea608ScreenSnapshot; 2],
+    pub cursor_row: i32,
+    pub cursor_column: i32,
+    pub have_position: bool,
+    pub last_c1: i32,
+    pub last_c2: i32,
+    pub color: u8,
+    pub rollup_origin: bool,
+    pub visible_start_ms: u64,
 }
 
 /// One CEA-608 caption screen released when the visible buffer changes.
@@ -1239,6 +1277,53 @@ impl Cea608Screen {
             *r = false;
         }
         self.empty = true;
+    }
+    fn snapshot(&self) -> Cea608ScreenSnapshot {
+        let mut rows = Vec::new();
+        for row in 0..CEA608_ROWS {
+            let start = row * CEA608_COLUMNS;
+            let end = start + CEA608_COLUMNS;
+            let chars_slice = &self.chars[start..end];
+            let colors_slice = &self.colors[start..end];
+            let used = self.row_used[row];
+            let has_text = chars_slice.iter().any(|&c| c != ' ');
+            let has_color = colors_slice.iter().any(|&c| c != 0);
+            if used || has_text || has_color {
+                rows.push(Cea608RowSnapshot {
+                    row: row as u8,
+                    used,
+                    chars: chars_slice.iter().collect(),
+                    colors: if has_color {
+                        colors_slice.to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
+        Cea608ScreenSnapshot {
+            empty: self.empty,
+            rows,
+        }
+    }
+    fn from_snapshot(snap: &Cea608ScreenSnapshot) -> R<Self> {
+        let mut screen = Self::new();
+        screen.empty = snap.empty;
+        for row_snap in &snap.rows {
+            let row = usize::from(row_snap.row);
+            if row >= CEA608_ROWS {
+                return Err(format!("captions_engine: invalid CEA-608 row index {row}"));
+            }
+            screen.row_used[row] = row_snap.used;
+            let start = row * CEA608_COLUMNS;
+            for (col, ch) in row_snap.chars.chars().take(CEA608_COLUMNS).enumerate() {
+                screen.chars[start + col] = ch;
+            }
+            for (col, &color) in row_snap.colors.iter().take(CEA608_COLUMNS).enumerate() {
+                screen.colors[start + col] = color;
+            }
+        }
+        Ok(screen)
     }
 }
 
@@ -1290,6 +1375,55 @@ impl Cea608 {
             rollup_origin: false,
             visible_start_ms: 0,
         }
+    }
+
+    /// Capture the exact decoder state as a compact, lossless snapshot.
+    pub fn snapshot(&self) -> Cea608Snapshot {
+        Cea608Snapshot {
+            mode: self.mode,
+            my_channel: self.my_channel,
+            channel: self.channel,
+            new_channel: self.new_channel,
+            visible: self.visible,
+            screens: [self.screens[0].snapshot(), self.screens[1].snapshot()],
+            cursor_row: self.cursor_row,
+            cursor_column: self.cursor_column,
+            have_position: self.have_position,
+            last_c1: self.last_c1,
+            last_c2: self.last_c2,
+            color: self.color,
+            rollup_origin: self.rollup_origin,
+            visible_start_ms: self.visible_start_ms,
+        }
+    }
+
+    /// Restore a stateful CEA-608 decoder from a snapshot captured by [`Cea608::snapshot`].
+    pub fn from_snapshot(snap: &Cea608Snapshot) -> R<Self> {
+        if snap.visible >= 2 {
+            return Err(format!(
+                "captions_engine: invalid CEA-608 visible screen index {}",
+                snap.visible
+            ));
+        }
+        Ok(Self {
+            mode: snap.mode,
+            my_channel: snap.my_channel,
+            channel: snap.channel,
+            new_channel: snap.new_channel,
+            visible: snap.visible,
+            screens: [
+                Cea608Screen::from_snapshot(&snap.screens[0])?,
+                Cea608Screen::from_snapshot(&snap.screens[1])?,
+            ],
+            cursor_row: snap.cursor_row,
+            cursor_column: snap.cursor_column,
+            have_position: snap.have_position,
+            last_c1: snap.last_c1,
+            last_c2: snap.last_c2,
+            color: snap.color,
+            rollup_origin: snap.rollup_origin,
+            visible_start_ms: snap.visible_start_ms,
+        })
     }
 
     /// Pop-on writes the non-visible buffer; every other mode writes the
@@ -1836,12 +1970,70 @@ fn cea708_g3(code: u8) -> u16 {
     }
 }
 
+/// Lossless sparse snapshot of one non-empty CEA-708 window cell.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea708CellSnapshot {
+    pub index: u16,
+    pub sym: u16,
+    pub init: bool,
+}
+
+/// Lossless sparse snapshot of one defined CEA-708 window.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea708WindowSnapshot {
+    pub id: u8,
+    pub visible: bool,
+    pub priority: u8,
+    pub row_count: usize,
+    pub col_count: usize,
+    pub pen_row: usize,
+    pub pen_column: usize,
+    pub print_dir: u8,
+    pub justify: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cells: Vec<Cea708CellSnapshot>,
+}
+
+/// Lossless snapshot of a stateful [`Cea708`] decoder for incremental
+/// checkpoint persistence without replaying historical packet logs.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Cea708Snapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub windows: Vec<Cea708WindowSnapshot>,
+    pub current_window: i32,
+    pub pen_color: u32,
+    pub prev_text: String,
+    pub prev_start_ms: u64,
+    pub started: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Cea708PrintDir {
     LeftRight,
     RightLeft,
     TopBottom,
     BottomTop,
+}
+
+impl Cea708PrintDir {
+    fn to_code(self) -> u8 {
+        match self {
+            Self::LeftRight => 0,
+            Self::RightLeft => 1,
+            Self::TopBottom => 2,
+            Self::BottomTop => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> R<Self> {
+        match code {
+            0 => Ok(Self::LeftRight),
+            1 => Ok(Self::RightLeft),
+            2 => Ok(Self::TopBottom),
+            3 => Ok(Self::BottomTop),
+            other => Err(format!("captions_engine: invalid CEA-708 print direction {other}")),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1942,6 +2134,94 @@ impl Cea708 {
             prev_start_ms: 0,
             started: false,
         }
+    }
+
+    /// Capture the exact decoder state as a compact, lossless snapshot.
+    pub fn snapshot(&self) -> Cea708Snapshot {
+        let mut windows = Vec::new();
+        for (id, win) in self.windows.iter().enumerate() {
+            if !win.defined {
+                continue;
+            }
+            let mut cells = Vec::new();
+            for (idx, (&sym, &init)) in win.cells.iter().zip(win.init.iter()).enumerate() {
+                if init || sym != 0 {
+                    cells.push(Cea708CellSnapshot {
+                        index: idx as u16,
+                        sym,
+                        init,
+                    });
+                }
+            }
+            windows.push(Cea708WindowSnapshot {
+                id: id as u8,
+                visible: win.visible,
+                priority: win.priority,
+                row_count: win.row_count,
+                col_count: win.col_count,
+                pen_row: win.pen_row,
+                pen_column: win.pen_column,
+                print_dir: win.print_dir.to_code(),
+                justify: win.justify,
+                cells,
+            });
+        }
+        Cea708Snapshot {
+            windows,
+            current_window: self.current_window,
+            pen_color: self.pen_color,
+            prev_text: self.prev_text.clone(),
+            prev_start_ms: self.prev_start_ms,
+            started: self.started,
+        }
+    }
+
+    /// Restore a stateful CEA-708 decoder from a snapshot captured by [`Cea708::snapshot`].
+    pub fn from_snapshot(snap: &Cea708Snapshot) -> R<Self> {
+        if snap.current_window < -1 || snap.current_window >= CEA708_MAX_WINDOWS as i32 {
+            return Err(format!(
+                "captions_engine: invalid CEA-708 current window {}",
+                snap.current_window
+            ));
+        }
+        let mut decoder = Self::new();
+        decoder.current_window = snap.current_window;
+        decoder.pen_color = snap.pen_color;
+        decoder.prev_text = snap.prev_text.clone();
+        decoder.prev_start_ms = snap.prev_start_ms;
+        decoder.started = snap.started;
+        let max_cells = CEA708_WINDOW_ROWS * CEA708_WINDOW_COLUMNS;
+        for win_snap in &snap.windows {
+            let id = usize::from(win_snap.id);
+            if id >= CEA708_MAX_WINDOWS {
+                return Err(format!("captions_engine: invalid CEA-708 window id {id}"));
+            }
+            if win_snap.row_count > CEA708_WINDOW_ROWS || win_snap.col_count > CEA708_WINDOW_COLUMNS {
+                return Err(format!(
+                    "captions_engine: invalid CEA-708 window geometry {}x{}",
+                    win_snap.row_count, win_snap.col_count
+                ));
+            }
+            let win = &mut decoder.windows[id];
+            win.defined = true;
+            win.visible = win_snap.visible;
+            win.priority = win_snap.priority;
+            win.row_count = win_snap.row_count;
+            win.col_count = win_snap.col_count;
+            win.pen_row = win_snap.pen_row;
+            win.pen_column = win_snap.pen_column;
+            win.print_dir = Cea708PrintDir::from_code(win_snap.print_dir)?;
+            win.justify = win_snap.justify;
+            for cell in &win_snap.cells {
+                let idx = usize::from(cell.index);
+                if idx >= max_cells {
+                    return Err(format!("captions_engine: invalid CEA-708 cell index {idx}"));
+                }
+                win.cells[idx] = cell.sym;
+                win.init[idx] = cell.init;
+            }
+        }
+        Ok(decoder)
     }
 
     fn write_symbol(&mut self, sym: u16) {
@@ -2831,6 +3111,60 @@ mod tests {
         assert_eq!(snapped[1].end_ms, 4_000);
         assert_eq!(snapped[0].text, "a");
         assert_eq!(snapped[1].text, "b");
+    }
+
+    #[test]
+    fn cea608_and_cea708_snapshots_preserve_mid_cue_state_losslessly() {
+        // 1. CEA-608 pop-on cue split across a snapshot/restore boundary.
+        let mut orig608 = Cea608::new(1);
+        assert!(orig608.feed(&[(0x14, 0x20), (0x4C, 0x49)], 1_000).is_empty());
+        let snap608 = orig608.snapshot();
+        let json608 = serde_json::to_vec(&snap608).expect("serialize Cea608Snapshot");
+        let parsed608: Cea608Snapshot =
+            serde_json::from_slice(&json608).expect("deserialize Cea608Snapshot");
+        let mut restored608 =
+            Cea608::from_snapshot(&parsed608).expect("restore Cea608 from snapshot");
+
+        let tail608 = [(0x56, 0x45), (0x14, 0x2F)];
+        let _ = orig608.feed(&tail608, 1_030);
+        let _ = restored608.feed(&tail608, 1_030);
+        assert_eq!(orig608.current_visible(1_100), restored608.current_visible(1_100));
+        let orig_flushed = orig608.flush(1_500);
+        let restored_flushed = restored608.flush(1_500);
+        assert_eq!(orig_flushed, restored_flushed);
+        assert_eq!(restored_flushed.len(), 1);
+        assert_eq!(restored_flushed[0].rows, vec!["LIVE".to_string()]);
+
+        // 2. CEA-708 service-block cue split across a snapshot/restore boundary.
+        // First packet defines window 0 (hidden) and writes "O".
+        let part1_body = [0x98u8, 0x00, 0x00, 0x00, 0x01, 0x13, 0x00, 0x80, 0x4F];
+        let mut part1 = vec![(1u8 << 5) | part1_body.len() as u8];
+        part1.extend_from_slice(&part1_body);
+        // Second packet writes "K" and displays window 0 (DSW 0x89 0x01).
+        let part2_body = [0x4Bu8, 0x89, 0x01];
+        let mut part2 = vec![(1u8 << 5) | part2_body.len() as u8];
+        part2.extend_from_slice(&part2_body);
+
+        let mut orig708 = Cea708::new();
+        let _ = orig708.feed(&part1, 2_000, 1);
+        let snap708 = orig708.snapshot();
+        let json708 = serde_json::to_vec(&snap708).expect("serialize Cea708Snapshot");
+        let parsed708: Cea708Snapshot =
+            serde_json::from_slice(&json708).expect("deserialize Cea708Snapshot");
+        let mut restored708 =
+            Cea708::from_snapshot(&parsed708).expect("restore Cea708 from snapshot");
+
+        let _ = orig708.feed(&part2, 2_050, 1);
+        let _ = restored708.feed(&part2, 2_050, 1);
+        assert_eq!(
+            orig708.current_visible(2_100, 1),
+            restored708.current_visible(2_100, 1)
+        );
+        let orig708_flushed = orig708.flush(2_500, 1);
+        let restored708_flushed = restored708.flush(2_500, 1);
+        assert_eq!(orig708_flushed, restored708_flushed);
+        assert_eq!(restored708_flushed.len(), 1);
+        assert_eq!(restored708_flushed[0].text, "OK");
     }
 
 }

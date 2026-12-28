@@ -2141,3 +2141,153 @@ fn analysis_decodes_burned_h264_mp4_and_av1_mp4_through_hardware_decode() {
     assert!((f64::from(decoded_av1.frames[0].y[0]) - 144.0).abs() < 4.0);
     assert!((f64::from(decoded_av1.frames[1].y[0]) - 96.0).abs() < 4.0);
 }
+
+/// Build one real H.264 Annex-B SEI NAL carrying ITU-T T.35 ATSC A/53 GA94
+/// `cc_data()` triplets.
+fn build_annexb_ga94_sei_hex(triplets: &[[u8; 3]]) -> String {
+    let mut payload = Vec::with_capacity(10 + triplets.len() * 3);
+    payload.push(0xB5); // ITU-T T.35 USA country code
+    payload.extend_from_slice(&[0x00, 0x31]); // ATSC provider code
+    payload.extend_from_slice(b"GA94");
+    payload.push(0x03); // cc_data user_data_type_code
+    payload.push(0x40 | (triplets.len() as u8 & 0x1F)); // process_cc_data_flag=1 | cc_count
+    payload.push(0xFF); // em_data
+    for t in triplets {
+        payload.extend_from_slice(t);
+    }
+    payload.push(0xFF); // marker_bits
+
+    let mut rbsp = Vec::with_capacity(payload.len() + 8);
+    rbsp.push(0x04); // SEI user_data_registered_itu_t_t35
+    let mut remaining = payload.len();
+    while remaining >= 0xFF {
+        rbsp.push(0xFF);
+        remaining -= 0xFF;
+    }
+    rbsp.push(remaining as u8);
+    rbsp.extend_from_slice(&payload);
+    rbsp.push(0x80); // rbsp_trailing_bits
+
+    // Insert H.264 emulation prevention bytes (00 00 00..03 -> 00 00 03 xx).
+    let mut nal = vec![0x00, 0x00, 0x00, 0x01, 0x06];
+    let mut zeros = 0u8;
+    for byte in rbsp {
+        if zeros == 2 && byte <= 0x03 {
+            nal.push(0x03);
+            zeros = 0;
+        }
+        nal.push(byte);
+        zeros = if byte == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    let mut hex = String::with_capacity(nal.len() * 2);
+    for b in nal {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02X}");
+    }
+    hex
+}
+
+#[test]
+fn live_persisted_sei_stream_compacts_incrementally_and_survives_concurrent_rpc_burn_in() {
+    let dir = scratch("live-sei-incremental-e2e");
+    let video = write_recording(dir.path());
+    let server = Serve::start_in(dir.path());
+
+    let started = server.structured(
+        "caption_burn_in",
+        json!({
+            "action": "live_start",
+            "cea_channel": "cc1",
+            "burn_in": true,
+            "embed_subtitle": true,
+            "sidecars": ["srt", "vtt"],
+            "font_size": 14,
+            "position": "bottom",
+        }),
+    );
+    assert_eq!(started["live"]["active"], json!(true));
+
+    // Send sustained real H.264 Annex-B ATSC A/53 GA94 SEI NALs over RPC,
+    // including a mid-cue split across separate RPC calls and compaction.
+    let padding_sei = build_annexb_ga94_sei_hex(&[[0xFC, 0x80, 0x80], [0xFC, 0x80, 0x80]]);
+    for i in 0u64..60 {
+        let res = server.structured(
+            "caption_burn_in",
+            json!({
+                "action": "live_ingest",
+                "timestamp_ms": 100 + i * 10,
+                "sei_hex": padding_sei,
+            }),
+        );
+        assert_eq!(res["ingested"], json!(1));
+    }
+
+    // Split a real CEA-608 pop-on cue ("SYNC") across two separate SEI calls.
+    let part1_sei = build_annexb_ga94_sei_hex(&[[0xFC, 0x14, 0x20], [0xFC, 0x53, 0x59]]);
+    let part2_sei = build_annexb_ga94_sei_hex(&[[0xFC, 0x4E, 0x43], [0xFC, 0x14, 0x2F]]);
+    let r1 = server.structured(
+        "caption_burn_in",
+        json!({
+            "action": "live_ingest",
+            "timestamp_ms": 1_000,
+            "sei_hex": part1_sei,
+        }),
+    );
+    assert_eq!(r1["ingested"], json!(1));
+    let r2 = server.structured(
+        "caption_burn_in",
+        json!({
+            "action": "live_ingest",
+            "timestamp_ms": 1_030,
+            "sei_hex": part2_sei,
+        }),
+    );
+    assert_eq!(r2["ingested"], json!(1));
+    assert_eq!(r2["live"]["visible"][0]["text"], json!("SYNC"));
+
+    // Verify on-disk checkpoint + journal stay compact (no raw full-history log).
+    let state_bytes = fs::read(dir.join("live_caption_session.json")).unwrap();
+    let journal_len = fs::metadata(dir.join("live_caption_session.journal"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(
+        state_bytes.len() as u64 + journal_len < 16_384,
+        "persisted SEI state + journal must remain compact (state={}, journal={journal_len})",
+        state_bytes.len()
+    );
+    let state_json: Value = serde_json::from_slice(&state_bytes).unwrap();
+    assert!(
+        state_json["checkpoint_seq"].as_u64().unwrap_or(0) >= 2,
+        "sustained SEI stream must trigger geometric checkpoint compaction: {state_json}"
+    );
+    assert!(
+        state_json.get("decoder_state").is_some(),
+        "checkpoint must persist lossless decoder_state instead of raw ingest_log"
+    );
+    assert!(
+        state_json.get("ingest_log").is_none(),
+        "new checkpoints must not write an unbounded raw ingest_log"
+    );
+
+    let out_mp4 = dir.join("live_sei_embedded.mp4");
+    let stopped = server.structured(
+        "caption_burn_in",
+        json!({
+            "action": "live_stop",
+            "video": video.to_str().unwrap(),
+            "output": out_mp4.to_str().unwrap(),
+            "embed_subtitle": true,
+            "sidecars": ["srt", "vtt"],
+            "timestamp_ms": 1_800,
+        }),
+    );
+    assert_eq!(stopped["was_active"], json!(true));
+    assert_eq!(stopped["cue_count"], json!(1));
+    assert!(fs::read_to_string(dir.join("live_sei_embedded.srt")).unwrap().contains("SYNC"));
+    assert!(fs::read_to_string(dir.join("live_sei_embedded.vtt")).unwrap().contains("SYNC"));
+    let tracks = mp4::read_tracks(&out_mp4).unwrap();
+    assert_eq!(tracks.iter().filter(|t| t.is_subtitle()).count(), 1);
+    assert!(!dir.join("live_caption_session.json").exists());
+    assert!(!dir.join("live_caption_session.journal").exists());
+    assert!(!dir.join("live_caption_session.meta").exists());
+}
