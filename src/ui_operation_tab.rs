@@ -5163,6 +5163,9 @@ fn format_halftone_print_lines(response: &OperationValue) -> Vec<String> {
     let workers = report["workers"].as_u64().unwrap_or(0);
     let elapsed = report["elapsed_ms"].as_u64().unwrap_or(0);
     push_wrapped(&mut lines, format!("Workers  ·  {workers}  ·  {elapsed} ms"));
+    if let Some(output) = response["output"].as_str() {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
     lines
 }
 
@@ -26309,6 +26312,128 @@ mod operation_tests {
         assert!(
             err_lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "{err_lines:?}"
+        );
+    }
+
+    #[test]
+    fn the_halftone_panel_previews_the_screen_and_reads_the_receipt() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("halftone-panel");
+        let source = data.path.join("source.ppm");
+        let output = data.path.join("screened.ppm");
+        let mut ppm = b"P6\n8 8\n255\n".to_vec();
+        for index in 0..64 {
+            let level = if index % 2 == 0 { 40 } else { 210 };
+            ppm.extend_from_slice(&[level, level, level]);
+        }
+        fs::write(&source, ppm).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:halftone_print").unwrap();
+        app.draw(&mut canvas);
+
+        // The panel offers every runtime control of the screen, over the
+        // pages of fields it spreads them across.
+        let mut controls: Vec<String> = Vec::new();
+        for page in 0..app.operation.visible_fields().len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            controls.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        app.action("op:fields:0").unwrap();
+        for action in [
+            "op:field:source",
+            "op:field:output",
+            "op:field:cell_size",
+            "op:field:angle",
+            "op:field:angle_step",
+            "op:field:dither_strength",
+            "op:field:intensity",
+            "op:field:black_generation",
+            "op:choice:shape:circle",
+            "op:choice:mode:cmyk",
+            "op:choice:dither:ordered",
+        ] {
+            assert!(
+                controls.iter().any(|hit| *hit == action),
+                "the panel does not carry {action}"
+            );
+        }
+
+        // A source puts the live preview on show before the operation runs.
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.halftone_frame.is_none() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        let (frame_width, frame_height, frame_rgba) = {
+            let frame = app
+                .operation
+                .halftone_frame
+                .as_ref()
+                .unwrap_or_else(|| panic!("the preview failed: {}", app.operation.halftone_preview_error));
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        assert_eq!((frame_width, frame_height), (8, 8));
+        // The preview carries a screen, not the picture it read: the dark
+        // pixels stay ink and the light ones stay paper.
+        assert!(
+            frame_rgba.chunks_exact(4).all(|pixel| pixel[3] == 255),
+            "the preview must be opaque"
+        );
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[0] < 200),
+            "the preview carries no ink"
+        );
+        assert!(
+            frame_rgba.chunks_exact(4).any(|pixel| pixel[0] > 40),
+            "the preview carries no paper"
+        );
+
+        // The screen view opens over the panel and closes again.
+        app.action("op:halftone-view").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|hit| hit.action == "op:halftone-close"),
+            "the screen view does not close"
+        );
+        app.action("op:halftone-close").unwrap();
+        app.draw(&mut canvas);
+        assert!(!app.operation.halftone_view);
+
+        // The operation writes the screen the preview showed.
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while app.operation.running && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.draw(&mut canvas);
+        }
+        assert!(!app.operation.running, "the screen did not finish");
+        assert!(output.is_file(), "the screen wrote no picture");
+        let written = fs::read(&output).unwrap();
+        let pixels = written.strip_prefix(b"P6\n8 8\n255\n").unwrap();
+        for (preview, written) in frame_rgba.chunks_exact(4).zip(pixels.chunks_exact(3)) {
+            assert_eq!(&preview[..3], written);
+        }
+
+        // The receipt reads as lines a person can read.
+        let (lines, _) = operation_result_lines(
+            "halftone_print",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the halftone receipt formats readable lines");
+        assert!(lines[0].starts_with("Halftone"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with("Output:")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "{lines:?}"
         );
     }
 
