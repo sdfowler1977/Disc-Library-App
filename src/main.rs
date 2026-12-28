@@ -30,6 +30,7 @@ mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
+mod loudness_normalizer;
 mod clip_color_match;
 mod command;
 mod content_match;

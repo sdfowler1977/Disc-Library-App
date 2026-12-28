@@ -2463,6 +2463,17 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "loudness_normalizer" => {
+            let allowed = crate::loudness_normalizer::FIELDS;
+            for (key, _value) in fields {
+                if key == "action" {
+                    return Err("Unknown loudness_normalizer action".into());
+                }
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown loudness_normalizer field {key:?}"));
+                }
+            }
+        }
         "live_voice_chain" => {
             const MEDIA: &[&str] = &["source", "output", "format", "track", "downmix", "bitrate_kbps"];
             for (key, value) in fields {
@@ -6854,6 +6865,9 @@ fn operation_defaults_inner(
         validate_strict_operation_fields(name, &values)?;
         crate::sound::validate_saved_audio_operation_defaults(name, &values)?;
     }
+    if name == "loudness_normalizer" {
+        crate::loudness_normalizer::validate_defaults(&values)?;
+    }
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
@@ -7494,6 +7508,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_mastering"
             | "audio_route"
             | "game_capture"
+            | "loudness_normalizer"
             | "video_stabilizer"
             | "live_voice_chain"
             | "spectral_audio_editor"
@@ -7722,6 +7737,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "loudness_normalizer"
                 | "spectral_audio_editor"
                 | "cd_rip"
         ) {
@@ -7742,6 +7758,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "loudness_normalizer" => crate::loudness_normalizer::SAVED_DEFAULT_FIELDS,
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
@@ -7754,6 +7771,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
+            }
+            if name == "loudness_normalizer" {
+                crate::loudness_normalizer::validate_defaults(&saved_map)?;
             }
             if name == "spectral_audio_editor" {
                 crate::spectral_audio_editor::validate_defaults(&saved_map)?;
@@ -8605,6 +8625,10 @@ pub(crate) fn run_operation(
         "audio_track_splitter" => {
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
+        }
+        "loudness_normalizer" => {
+            sync_memory_budget_settings()?;
+            crate::loudness_normalizer::operation(&x)
         }
         "spectral_audio_editor" => {
             sync_memory_budget_settings()?;
