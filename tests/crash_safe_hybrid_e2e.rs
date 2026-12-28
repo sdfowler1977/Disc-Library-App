@@ -734,8 +734,11 @@ fn crash_safe_recover_rejects_unknown_fields_on_cli_and_rpc() {
         json!({"path": &dir, "bogus_field": 1}),
     );
     assert_eq!(rpc_recover["isError"], json!(true), "{rpc_recover}");
+    let rpc_recover_text = rpc_recover.to_string();
     assert!(
-        rpc_recover.to_string().contains("unknown field"),
+        rpc_recover_text.contains("bogus_field")
+            && (rpc_recover_text.contains("unknown field")
+                || rpc_recover_text.contains("Unknown crash_safe_recover field")),
         "{rpc_recover}"
     );
 
