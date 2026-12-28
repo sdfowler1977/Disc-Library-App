@@ -132,6 +132,7 @@ mod alpha_channel;
 mod dpx_sequence;
 mod tiff_sequence;
 mod cineon_sequence;
+mod contact_sheet;
 mod webp;
 mod webp_sequence;
 mod jpeg_sequence;
