@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:4963e7db0852e396a2bba9308e65d603a5e13f5d2ca6e828f33ce00eac15c5fd",
+  "content_digest": "sha256:826784278861b6d3d332000566bdbbba757ef3c9a9d38274e25dae67833ac216",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2695,6 +2695,11 @@
         "max_episodes_per_refresh:uint"
       ],
       "label": "Radio and podcasts"
+    },
+    "dlna": {
+      "label": "Media server",
+      "actions": ["status", "start", "stop", "discover", "renderers", "browse", "search", "send", "control"],
+      "fields": ["renderer:text", "source:path", "object_id:text", "filter:text", "command:choice:play|pause|stop|next|previous|seek|volume|transport_info|position_info", "position:text", "volume:uint", "timeout_ms:uint", "title:text"]
     },
     "watch_folder_auto_convert": {
       "label": "Watch folder convert",
