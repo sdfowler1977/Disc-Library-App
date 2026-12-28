@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:929ac68f6d15ee226eacf8aa513aa8a8f2d3d4a3d0b451a64544eef2c72e6483",
+  "content_digest": "sha256:68931e40c7ed69ed9a74c0e039ca8932411b57339b75f7008709e9b4fd801132",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -287,6 +287,40 @@
         "text:text",
         "text_file:path",
         "sources:list:reel.text|path.path"
+      ]
+    },
+    "contact_sheet": {
+      "label": "Contact sheet",
+      "actions": [
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "sampling:choice:interval|count|scene|chapter",
+        "interval_seconds:float",
+        "frame_count:uint",
+        "scene_change_percent:uint",
+        "scene_gap:uint",
+        "scene_scan_frames:uint",
+        "rows:uint",
+        "columns:uint",
+        "thumbnail_width:uint",
+        "thumbnail_height:uint",
+        "scale_filter:choice:nearest|bilinear|box",
+        "fit:choice:contain|stretch|crop",
+        "spacing:uint",
+        "margin:uint",
+        "background:text",
+        "label_timestamp:bool",
+        "label_chapter:bool",
+        "label_px:uint",
+        "label_color:text",
+        "format:choice:png|jpeg|bmp|webp|qoi",
+        "name_pattern:text",
+        "start_ms:uint",
+        "end_ms:uint",
+        "workers:uint"
       ]
     },
     "webp_sequence": {

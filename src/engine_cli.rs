@@ -7856,6 +7856,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "cineon_sequence_export" => Some("cineon_sequence_export."),
+        "contact_sheet" => Some("contact_sheet."),
         "webp_sequence" => Some("webp_sequence."),
         "qoi_sequence" => Some("qoi_sequence."),
         "bmp_sequence" => Some("bmp_sequence."),
@@ -8605,6 +8606,7 @@ pub(crate) fn run_operation(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
+        "contact_sheet" => crate::contact_sheet::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),

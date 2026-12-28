@@ -4467,6 +4467,46 @@ fn format_cineon_sequence_export_lines(response: &OperationValue) -> Vec<String>
     lines
 }
 
+fn format_contact_sheet_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let sampling = response["sampling"].as_str().unwrap_or("interval");
+    let frames = response["sampled_frames"].as_u64().unwrap_or(0);
+    let sheets = response["sheets"].as_u64().unwrap_or(0);
+    let width = response["sheet_width"].as_u64().unwrap_or(0);
+    let height = response["sheet_height"].as_u64().unwrap_or(0);
+    let thumb_w = response["thumbnail_width"].as_u64().unwrap_or(0);
+    let thumb_h = response["thumbnail_height"].as_u64().unwrap_or(0);
+    let rows = response["rows"].as_u64().unwrap_or(0);
+    let columns = response["columns"].as_u64().unwrap_or(0);
+    let format = response["format"].as_str().unwrap_or("png").to_uppercase();
+    let sheet_word = if sheets == 1 { "sheet" } else { "sheets" };
+    lines.push(format!(
+        "{frames} frames on {sheets} {sheet_word} · {width} x {height} {format}"
+    ));
+    let mut details = format!(
+        "{rows} x {columns} grid · {thumb_w} x {thumb_h} thumbnails · {sampling} sampling"
+    );
+    if let Some(workers) = response["workers"].as_u64() {
+        details.push_str(&format!(" · workers {workers}"));
+    }
+    lines.push(details);
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    push_wrapped(&mut lines, format!("File: {first}"));
+                } else {
+                    push_wrapped(&mut lines, format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
 fn format_webp_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -7924,6 +7964,12 @@ fn operation_result_lines(
                 return Some((lines, "Cineon"));
             }
         }
+        if kind == "contact_sheet" {
+            let lines = format_contact_sheet_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Contact sheet"));
+            }
+        }
         if kind == "dvd_remote" {
             return Some((format_remote_lines(resp), "Disc"));
         }
@@ -9806,6 +9852,7 @@ impl OperationPanel {
                 | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "contact_sheet"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -11496,7 +11543,7 @@ impl App {
                 "master_iso"
             } else if value == "scene_cut" {
                 "analyze"
-            } else if value == "cineon_sequence_export" {
+            } else if value == "cineon_sequence_export" || value == "contact_sheet" {
                 "export"
             } else if value == "midi_control" {
                 "devices"
