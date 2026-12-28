@@ -836,8 +836,8 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
 
     // The registry is written to a file and read back from it.
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("settings-registry-test");
+        .join("bloat/tmp")
+        .join(format!("settings-registry-test-{}", std::process::id()));
     let path = folder.join("settings.json");
     registry
         .set_user("cap.basic.auto_crop", SettingValue::Bool(false))
@@ -1243,8 +1243,8 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     );
 
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("settings-registry-yolo-test");
+        .join("bloat/tmp")
+        .join(format!("settings-registry-yolo-test-{}", std::process::id()));
     let path = folder.join("studio.json");
     registry.save_file(&path).unwrap();
     let disk_reloaded = SettingsRegistry::load_file(&path).unwrap();

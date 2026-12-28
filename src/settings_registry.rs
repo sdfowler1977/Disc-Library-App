@@ -4913,6 +4913,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"smoothing_window":31,"strength":1.0,"max_shift":24.0,"border":"crop","rolling_shutter":false,"readout_ms":16.0,"estimator":"both","block_size":32,"search_range":16,"estimator_scale":1,"workers":0,"bitrate_kbps":4000,"audio_bitrate_kbps":0}"#,
     ),
     (
+        "library_export",
+        "Offline library metadata and cover art export (scan, read, export, extract_art or embed_art, with root, source, art, target, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
+        r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
+    ),
+    (
         "midi_control",
         "MIDI control-surface mapping for studio and library actions (devices, state, profiles, actions, profile_save, profile_delete, profile_activate, profile_export, profile_import, bind, unbind, learn_start, learn_cancel, feedback, run, listen)",
         "{}",

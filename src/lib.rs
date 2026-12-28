@@ -43,6 +43,7 @@ pub mod live_chapter_markers;
 pub mod midi_control;
 pub mod midi_file;
 pub mod media_organizer;
+pub mod library_export;
 pub mod media_hub;
 pub mod motion_graphics;
 pub mod audio_codecs;

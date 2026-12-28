@@ -2203,6 +2203,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "video_stabilizer" => {
             crate::video_stabilizer::validate_request(&Value::Object(fields.clone()))?;
         }
+        "library_export" => {
+            crate::library_export::validate_request_fields(fields)?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -6111,6 +6114,7 @@ pub fn help() -> String {
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
+         --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
@@ -6230,6 +6234,9 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
         [action, body] => (action, body.as_str()),
         _ => return Err("Expected an operation and a JSON object".into()),
     };
+    if name == "library_export" && args.len() == 1 && serde_json::from_str::<Value>(action).is_ok() {
+        return Err("The library export request must be an object".into());
+    }
     if !matches!(
         name,
         "transport_srt"
@@ -6256,6 +6263,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "color_scopes"
             | "spherical_video"
             | "clip_color_match"
+            | "library_export"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -6844,6 +6852,9 @@ fn operation_defaults_inner(
             crate::restore_presets::validate_persisted_defaults(&Value::Object(values.clone()))?;
         }
     }
+    if name == "library_export" {
+        crate::library_export::validate_defaults(&values)?;
+    }
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -7149,7 +7160,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
-        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" =>
+        "captions" | "streaming_outputs" | "recording_pause" | "ab_compare" | "library_export" =>
             validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
@@ -7301,6 +7312,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "color_scopes"
             | "spherical_video"
             | "clip_color_match"
+            | "library_export"
             | "captions"
             | "timecode_slate"
             | "render_delay"
@@ -7358,6 +7370,17 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     if let Some(allowed) = action_allowed {
         fields.retain(|key, _| allowed.contains(&key.as_str()));
     }
+    let library_export_allowed = if name == "library_export" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("scan");
+        let allowed = crate::library_export::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     // The timecode burn-in reads a different set of fields for each action,
     // so the fields the action does not read are dropped before the defaults
     // and the saved settings are merged in.
@@ -7442,7 +7465,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     if gui
         && !matches!(
             name,
-            "dvd_nav"
+            "library_export" | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "clip_color_match"
@@ -7549,7 +7572,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             crate::premiere_ingest::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = action_allowed {
+        if let Some(allowed) = action_allowed.or(library_export_allowed) {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(ref allowed) = timecode_slate_allowed {
@@ -8387,6 +8410,7 @@ pub(crate) fn run_operation(
             register_scope_codecs();
             crate::clip_color_match::operation(&x)
         }
+        "library_export" => crate::library_export::operation(&x),
         "captions" => crate::captions_operation::operation(&x),
         "render_delay" => {
             sync_memory_budget_settings()?;
