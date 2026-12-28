@@ -5891,7 +5891,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{key} is registered"));
             assert_eq!(
                 descriptor.default,
-                crate::settings_registry::SettingValue::Int(default)
+                crate::settings_registry::SettingValue::Int(i128::from(default))
             );
             // None of the resource settings may impose an arbitrary hard upper cap.
             assert!(
