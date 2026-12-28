@@ -5010,6 +5010,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Animated GIF export (action export or probe, source, output, start_ms, end_ms, frame_rate, width, height, fit, palette, palette_colors, palette_hex, palette_samples, dither, dither_matrix, dither_amount, loop_count, pixel_budget, workers, yolo)",
         "{}",
     ),
+    (
+        "apng_animation",
+        "Native APNG animation import and export (action import or export, source, output, timeline, timeline_text, sources, frames_dir, frame_start, frame_end, frame_rate, num_plays, compression, alpha, blend, disposal, width, height, overwrite, workers, yolo)",
+        "{}",
+    ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -8307,6 +8312,131 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             1,
         ));
     }
+    // The APNG animation operation draws every knob from the settings
+    // registry, so the frame range, the rate, the loop count, the
+    // compression, the alpha, the blend, the disposal, the geometry and the
+    // worker count are set here and not only in the request. The paths
+    // belong to each job and are never carried by a saved setting.
+    for (key, label, value_type, unit, default, rule) in [
+        (
+            "apng_animation.frame_start",
+            "The first frame of the import or export (zero based)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "apng_animation.frame_end",
+            "The last frame of the import or export, inclusive (zero for the last frame the source holds)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "apng_animation.frame_rate",
+            "Pictures per second the APNG plays at (empty keeps the timing the source or timeline carries)",
+            ValueType::Text,
+            Unit::FramesPerSecond,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "apng_animation.num_plays",
+            "Times the APNG loops (zero loops forever)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::BoundedInt {
+                min: 0,
+                max: 4_294_967_295,
+            },
+        ),
+        (
+            "apng_animation.compression",
+            "How the frame data is compressed",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("fixed".into()),
+            Rule::Choice(&["stored", "fixed", "dynamic"]),
+        ),
+        (
+            "apng_animation.alpha",
+            "Whether the alpha of the source is kept or every pixel is made opaque",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("keep".into()),
+            Rule::Choice(&["keep", "opaque"]),
+        ),
+        (
+            "apng_animation.blend",
+            "How each frame blends onto the picture before it",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("over".into()),
+            Rule::Choice(&["source", "over"]),
+        ),
+        (
+            "apng_animation.disposal",
+            "What happens to a frame before the next one is drawn",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("background".into()),
+            Rule::Choice(&["none", "background", "previous"]),
+        ),
+        (
+            "apng_animation.width",
+            "Width of the APNG in pixels (zero keeps the source width; up to 65535)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 65535 },
+        ),
+        (
+            "apng_animation.height",
+            "Height of the APNG in pixels (zero keeps the source height; up to 65535)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::BoundedInt { min: 0, max: 65535 },
+        ),
+        (
+            "apng_animation.overwrite",
+            "Write over an output file that is already there",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
+        (
+            "apng_animation.workers",
+            "Threads the encode runs on (zero for the automatic multicore default)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "apng_animation.yolo",
+            "Lift software memory and worker budget caps for this operation",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            value_type,
+            unit,
+            default,
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     for &(key, label, defaults) in OPERATIONS {
         entries.push(descriptor(
             key,
@@ -9764,6 +9894,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("timecode_slate.")
         || key == "animated_gif"
         || key.starts_with("animated_gif.")
+        || key == "apng_animation"
+        || key.starts_with("apng_animation.")
     {
         "nle_color"
     } else if key == "autopilot"

@@ -2073,6 +2073,119 @@ fn format_bmp_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn an APNG animation result into the lines the operations page shows.
+fn format_apng_animation_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let plural = if frames == 1 { "" } else { "s" };
+    if response["action"].as_str() == Some("import") {
+        let rate = response["frame_rate"].as_str().unwrap_or("0/1");
+        let loops = if let Some(text) = response["loops"].as_str() {
+            text.to_owned()
+        } else if let Some(count) = response["loops"].as_u64() {
+            count.to_string()
+        } else {
+            "infinite".to_owned()
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{frames} frame{plural} imported  ·  {width} × {height}  ·  {rate} fps  ·  loops {loops}"
+            ),
+        );
+        if let Some(delays) = response["delays"].as_array() {
+            if let Some(first) = delays.first().and_then(OperationValue::as_str) {
+                let last = delays.last().and_then(OperationValue::as_str).unwrap_or(first);
+                if first == last {
+                    push_wrapped(&mut lines, format!("Frame delay {first} seconds"));
+                } else {
+                    push_wrapped(&mut lines, format!("Frame delays {first} to {last} seconds"));
+                }
+            }
+        }
+        let mut disposal = Vec::new();
+        for key in ["none", "background", "previous"] {
+            let count = response["disposal_counts"][key].as_u64().unwrap_or(0);
+            if count > 0 {
+                disposal.push(format!("{key} {count}"));
+            }
+        }
+        if !disposal.is_empty() {
+            push_wrapped(&mut lines, format!("Disposal {}", disposal.join("  ·  ")));
+        }
+        let mut blend = Vec::new();
+        for key in ["source", "over"] {
+            let count = response["blend_counts"][key].as_u64().unwrap_or(0);
+            if count > 0 {
+                blend.push(format!("{key} {count}"));
+            }
+        }
+        if !blend.is_empty() {
+            push_wrapped(&mut lines, format!("Blend {}", blend.join("  ·  ")));
+        }
+        if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Edit list {output}"));
+        }
+        if let Some(dir) = response["frames_dir"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Frames {dir}"));
+        }
+        let written = response["frames_written"].as_u64().unwrap_or(frames);
+        if written != frames {
+            let written_plural = if written == 1 { "" } else { "s" };
+            push_wrapped(
+                &mut lines,
+                format!("{written} frame{written_plural} written of {frames}"),
+            );
+        }
+        return lines;
+    }
+    let fps = response["fps"].as_str().unwrap_or("0/1");
+    let num_plays = response["num_plays"].as_u64().unwrap_or(0);
+    let loops = if num_plays == 0 {
+        "infinite".to_owned()
+    } else {
+        num_plays.to_string()
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "{frames} frame{plural} written  ·  {width} × {height}  ·  {fps} fps  ·  loops {loops}"
+        ),
+    );
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Compression {}  ·  alpha {}  ·  blend {}  ·  disposal {}",
+            response["compression"].as_str().unwrap_or(""),
+            response["alpha"].as_str().unwrap_or(""),
+            response["blend"].as_str().unwrap_or(""),
+            response["disposal"].as_str().unwrap_or(""),
+        ),
+    );
+    if let Some(source_fps) = response["source_fps"].as_str() {
+        push_wrapped(&mut lines, format!("Source rate {source_fps}"));
+    }
+    if let Some(first) = response["frame_start"].as_u64() {
+        let last = response["frame_end"].as_u64().unwrap_or(first);
+        push_wrapped(&mut lines, format!("Frames {first} to {last}"));
+    }
+    if let Some(timeline) = response["timeline"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Timeline {timeline}"));
+    }
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source {source}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output {output}"));
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        push_wrapped(&mut lines, format!("Wrote {}", format_byte_count(bytes)));
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -8300,6 +8413,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "apng_animation" {
+            let lines = format_apng_animation_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "jpeg_sequence" {
             let lines = format_jpeg_sequence_lines(resp);
             if !lines.is_empty() {
@@ -8823,6 +8942,7 @@ fn operation_result_lines(
                 | "library_export"
                 | "timecode_slate"
                 | "animated_gif"
+                | "apng_animation"
                 | "render_delay"
                 | "streaming_outputs"
                 | "transport_rist"
@@ -10080,6 +10200,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "apng_animation" {
+            if let Ok(allowed) = crate::apng_animation::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         fields
     }
     fn effective_projector_mode(&self) -> &'static str {
@@ -10225,6 +10353,7 @@ impl OperationPanel {
                 | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
+                | "apng_animation"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -10323,7 +10452,7 @@ impl OperationPanel {
                     }
                 }
                 "list" => {
-                    if self.kind == "bmp_sequence" && key == "sources" {
+                    if matches!(self.kind, "bmp_sequence" | "apng_animation") && key == "sources" {
                         // The reel map is typed as one reel and its file on
                         // each line, so the panel can name the source every
                         // reel of a timeline draws from.
@@ -11908,6 +12037,8 @@ impl App {
                 "set"
             } else if value == "bmp_sequence" {
                 "export"
+            } else if value == "apng_animation" {
+                "import"
             } else if value == "legacy_intake" {
                 "probe"
             } else if matches!(
@@ -14549,6 +14680,8 @@ impl App {
                 ("timecode_slate", "guides") => "Safe areas",
                 ("animated_gif", "export") => "Export",
                 ("animated_gif", "probe") => "Probe",
+                ("apng_animation", "import") => "Import",
+                ("apng_animation", "export") => "Export",
                 ("render_delay", "set") => "Set delay",
                 ("render_delay", "clear") => "Clear delay",
                 ("render_delay", "list") => "List sources",
@@ -15939,6 +16072,7 @@ impl App {
                                     | "library_export"
                                     | "timecode_slate"
                                     | "animated_gif"
+                                    | "apng_animation"
                                     | "render_delay"
                                     | "streaming_outputs"
                                     | "transport_rist"

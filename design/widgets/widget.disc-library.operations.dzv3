@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:b49259ef784c70470d2d9ffc5af62c1ea4164d373efdd0753b162eea0bec3561",
+  "content_digest": "sha256:379f6e8f1e59ea0b2bf521d991d2a0028e0bba30eb7abe6d5dac7ea753c79804",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -2550,6 +2550,34 @@
         "prefix:text",
         "start_number:uint",
         "digits:uint"
+      ]
+    },
+    "apng_animation": {
+      "label": "APNG animation",
+      "actions": [
+        "import",
+        "export"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "timeline:path",
+        "timeline_text:text",
+        "sources:list:reel.text|path.path",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_rate:text",
+        "num_plays:uint",
+        "compression:choice:stored|fixed|dynamic",
+        "alpha:choice:keep|opaque",
+        "blend:choice:source|over",
+        "disposal:choice:none|background|previous",
+        "width:uint",
+        "height:uint",
+        "frames_dir:path",
+        "overwrite:bool",
+        "workers:uint",
+        "yolo:bool"
       ]
     }
   }

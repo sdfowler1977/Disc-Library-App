@@ -340,6 +340,18 @@ impl Timebase {
         }
     }
 
+    /// The counting rate of the grid when the nominal clock does not reach
+    /// it: the exact rate, when the rate counts whole pictures per second.
+    /// A rate like ten pictures per second carries a plain clock even though
+    /// it is not one of the broadcast rates.
+    fn exact_count(&self) -> Option<u32> {
+        if self.fps.den() == 1 {
+            u32::try_from(self.fps.num()).ok().filter(|rate| *rate > 0)
+        } else {
+            None
+        }
+    }
+
     /// The length of one frame.
     pub fn frame_duration(&self) -> Rational {
         Rational::new(self.fps.den(), self.fps.num())
@@ -386,7 +398,7 @@ impl Timebase {
     /// The clock reading of the given frame index, on a clock that skips
     /// numbers or one that does not.
     pub fn timecode_with(&self, index: i64, drop_frame: bool) -> Result<Timecode, TimelineError> {
-        let nominal = self.nominal_rate().ok_or_else(|| {
+        let nominal = self.nominal_rate().or_else(|| self.exact_count()).ok_or_else(|| {
             invalid(format!(
                 "the frame rate {} carries no clock",
                 self.fps
@@ -406,7 +418,7 @@ impl Timebase {
         reading: Timecode,
         drop_frame: bool,
     ) -> Result<i64, TimelineError> {
-        let nominal = self.nominal_rate().ok_or_else(|| {
+        let nominal = self.nominal_rate().or_else(|| self.exact_count()).ok_or_else(|| {
             invalid(format!(
                 "the frame rate {} carries no clock",
                 self.fps

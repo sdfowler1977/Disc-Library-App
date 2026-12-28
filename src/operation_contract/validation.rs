@@ -43,6 +43,19 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                 "dvd_remote.keymap" | "dvd_remote.window" => {
                     return Err(format!("Unknown {field} mode {value}"));
                 }
+                "apng_animation.action" => {
+                    let set: Vec<String> = schema["enum"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(V::as_str)
+                        .map(str::to_owned)
+                        .collect();
+                    return Err(format!(
+                        "The action {value} is not one of {} ({path})",
+                        set.join(", ")
+                    ));
+                }
                 _ => {}
             }
             let shown: String = value.to_string().chars().take(80).collect();
@@ -156,6 +169,9 @@ fn check(schema: &V, value: &V, path: &str, root: &V) -> Result<(), String> {
                         | "vhs_restore"
                         | "vhs_calibration"
                         | "legacy_intake" => format!("Unknown {path} field {key:?}"),
+                        "apng_animation" => {
+                            format!("The request carries {key:?}, which the operation does not read.")
+                        }
                         _ if !path.contains('.') => format!("Unknown {path} field '{key}'"),
                         _ if path.starts_with("restore_presets.preset_data") => {
                             format!("Unknown imported preset field {child}")
