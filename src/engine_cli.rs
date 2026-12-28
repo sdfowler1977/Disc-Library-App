@@ -5822,8 +5822,9 @@ mod tests {
     /// Every field the operations widget declaration publishes is accepted by
     /// the request table, so a GUI or MCP client can never declare a field the
     /// engine then rejects. Declared `*_file` fields travel under their wire
-    /// name, and an operation that declares actions or roles must accept the
-    /// `action` or `role` key.
+    /// name, conversion profile parameters travel under the `overrides` object
+    /// the panel builds, and an operation that declares actions or roles must
+    /// accept the `action` or `role` key.
     #[test]
     fn the_operations_widget_declaration_and_the_request_table_agree() {
         let document: Value = serde_json::from_str(include_str!(
@@ -5855,8 +5856,14 @@ mod tests {
                     "bindings_file" => "bindings",
                     other => other,
                 };
+                let nested = operation == "conversion_profiles"
+                    && fields
+                        .get("overrides")
+                        .and_then(|value| value.get("properties"))
+                        .and_then(Value::as_object)
+                        .is_some_and(|properties| properties.contains_key(wire));
                 assert!(
-                    fields.contains_key(wire),
+                    fields.contains_key(wire) || nested,
                     "{operation} declares {key} but the request table rejects it"
                 );
             }
