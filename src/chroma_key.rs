@@ -2394,21 +2394,21 @@ fn key_plane(
         elapsed_ms: 0,
         error: None,
     };
-    if count == 0 || width == 0 || height == 0 {
-        report.elapsed_ms = started.elapsed().as_millis();
-        return Ok(report);
-    }
     if width.checked_mul(height) != Some(count) {
         return Err(format!(
             "Chroma key pixel buffer length {count} does not match {}x{}",
             width, height
         ));
     }
-    if !settings.enabled || settings.keys.is_empty() {
+    if !settings.enabled {
         report.elapsed_ms = started.elapsed().as_millis();
         return Ok(report);
     }
     settings.validate()?;
+    if count == 0 || width == 0 || height == 0 {
+        report.elapsed_ms = started.elapsed().as_millis();
+        return Ok(report);
+    }
 
     let bands = effective_workers(height, settings.workers, policy);
     report.workers = bands;
@@ -3409,5 +3409,23 @@ mod tests {
         assert!(!failed_settings.is_ok());
         assert!(failed_settings.error().is_some_and(|e| e.contains("similarity")));
         assert!(try_key(&mut valid_px, 1, 1, &bad_settings).is_err());
+
+        // 6. Empty key list while enabled and invalid settings on 0x0 geometry
+        //    also fail truthfully instead of returning an ordinary ok report.
+        let empty_keys = Settings {
+            enabled: true,
+            keys: Vec::new(),
+            ..Settings::default()
+        };
+        let failed_empty = key(&mut valid_px, 1, 1, &empty_keys);
+        assert!(!failed_empty.is_ok());
+        assert!(failed_empty.error().is_some_and(|e| e.contains("key colour")));
+        assert!(try_key(&mut valid_px, 1, 1, &empty_keys).is_err());
+
+        let mut zero_px: Vec<Pixel> = Vec::new();
+        let failed_zero = key(&mut zero_px, 0, 0, &bad_settings);
+        assert!(!failed_zero.is_ok());
+        assert!(failed_zero.error().is_some_and(|e| e.contains("similarity")));
+        assert!(try_key(&mut zero_px, 0, 0, &bad_settings).is_err());
     }
 }

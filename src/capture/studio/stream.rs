@@ -325,7 +325,7 @@ pub fn flv_tag(kind: u8, timestamp_ms: u32, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The FLV video-tag payload for one AVC packet (Adobe FLV v10.1 spec):
+/// The FLV video-tag payload for one AVC packet (FLV v10.1 spec):
 /// byte 0 = `(frame_type << 4) | (codec_id & 0x0F)` (e.g. `0x17` keyframe AVC,
 /// `0x27` interframe AVC), byte 1 = `AVCPacketType` (`0` sequence header, `1`
 /// NALU, `2` end of sequence), bytes 2..5 = 24-bit signed big-endian
@@ -366,12 +366,12 @@ pub fn flv_video_payload(
     out
 }
 
-/// Adobe FLV v10.1 AVC Sequence Header (`0x17 0x00 0x00 0x00 0x00` + raw `avcC`).
+/// FLV v10.1 AVC Sequence Header (`0x17 0x00 0x00 0x00 0x00` + raw `avcC`).
 pub fn flv_avc_sequence_header(avcc_record: &[u8]) -> Vec<u8> {
     flv_video_payload(1, 7, 0, 0, &[avcc_record])
 }
 
-/// Adobe FLV v10.1 AVC NALU payload for an ALREADY 4-byte length-prefixed AVCC
+/// FLV v10.1 AVC NALU payload for an ALREADY 4-byte length-prefixed AVCC
 /// sample (as produced by `RealH264Encoder::encode_yuv420p`), avoiding double
 /// length-prefixing.
 pub fn flv_avc_avcc_sample(keyframe: bool, composition_time: i32, avcc_sample: &[u8]) -> Vec<u8> {
@@ -389,7 +389,7 @@ pub fn flv_avc_avcc_sample(keyframe: bool, composition_time: i32, avcc_sample: &
 
 /// Video codec negotiated on an RTMP/RTMPS connection.
 ///
-/// `H264` uses classic Adobe FLV v10.1 AVC tags (`0x17`/`0x27`), while `Hevc`
+/// `H264` uses classic FLV v10.1 AVC tags (`0x17`/`0x27`), while `Hevc`
 /// (`hvc1`) and `Av1` (`av01`) negotiate Enhanced RTMP v2 (`fourCcList` +
 /// `IsExHeader = 1` extended video headers).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -505,7 +505,7 @@ pub fn flv_video_coded_frame(
 }
 
 /// The FLV audio-tag payload for one block of little-endian 16-bit PCM
-/// (Adobe FLV v10.1 spec):
+/// (FLV v10.1 spec):
 /// bits 7..4 = SoundFormat (3 = linear PCM LE), bits 3..2 = SoundRate
 /// (3 = 44 kHz slot), bit 1 = SoundSize (1 = 16-bit), bit 0 = SoundType
 /// (1 = stereo, 0 = mono), followed directly by raw PCM bytes.
@@ -518,7 +518,7 @@ pub fn flv_audio_payload(samples_le: &[u8], channels: u16) -> Vec<u8> {
     out
 }
 
-/// Adobe FLV v10.1 AAC Sequence Header (`0xAF 0x00` + ISO 14496-3 AudioSpecificConfig).
+/// FLV v10.1 AAC Sequence Header (`0xAF 0x00` + ISO 14496-3 AudioSpecificConfig).
 pub fn flv_aac_sequence_header(audio_specific_config: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + audio_specific_config.len());
     out.push(0xAF); // SoundFormat=10 (AAC), SoundRate=3 (44kHz), SoundSize=1 (16-bit), SoundType=1 (stereo)
@@ -527,7 +527,7 @@ pub fn flv_aac_sequence_header(audio_specific_config: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Adobe FLV v10.1 AAC Raw Frame (`0xAF 0x01` + raw ISO 14496-3 AAC-LC payload).
+/// FLV v10.1 AAC Raw Frame (`0xAF 0x01` + raw ISO 14496-3 AAC-LC payload).
 pub fn flv_aac_frame_payload(aac_raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + aac_raw.len());
     out.push(0xAF);
@@ -630,7 +630,7 @@ pub fn amf0_strict_array(items: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Read one AMF0 value at `offset`: its marker and the offset just past it.
-/// Follows Adobe AMF0 specification byte offsets accurately for Number,
+/// Follows AMF0 specification byte offsets accurately for Number,
 /// Boolean, String, Object, Null, Undefined, and ECMA Array.
 fn amf0_value_at(payload: &[u8], offset: usize) -> Option<(u8, usize)> {
     let marker = *payload.get(offset)?;
@@ -753,7 +753,7 @@ fn parse_stream_id(payload: &[u8]) -> Option<u32> {
 
 // -- RTMP -------------------------------------------------------------------
 
-/// The RTMP message type ids the white-room stream path speaks (Adobe RTMP 1.0 spec).
+/// The RTMP message type ids the white-room stream path speaks (RTMP 1.0 spec).
 pub const RTMP_MSG_SET_CHUNK_SIZE: u8 = 0x01;
 pub const RTMP_MSG_ACK: u8 = 0x03;
 pub const RTMP_MSG_USER_CONTROL: u8 = 0x04;
@@ -973,7 +973,7 @@ fn read_basic_header<S: Read>(stream: &mut S) -> R<(u8, u32)> {
 }
 
 /// Read one RTMP message back, handling every chunk format (0..3) and extended
-/// timestamps per Adobe RTMP spec §5.3.1. Returns `(msg_type, csid, timestamp, payload)`.
+/// timestamps per RTMP spec §5.3.1. Returns `(msg_type, csid, timestamp, payload)`.
 fn read_message<S: Read>(
     stream: &mut S,
     chunk_size: u32,
@@ -1301,20 +1301,20 @@ impl RtmpConnection {
         Err("The RTMP server did not answer the command within 32 control messages".into())
     }
 
-    /// Standard Adobe RTMP / FMLE `connect` -> `createStream` -> `publish`
+    /// Standard RTMP / FMLE `connect` -> `createStream` -> `publish`
     /// sequence with valid AMF0 Transaction IDs and leading `/` on `tcUrl`.
     pub fn publish(&mut self, endpoint: &Endpoint) -> R<()> {
         self.publish_with_codec(endpoint, RtmpVideoCodec::H264)
     }
 
-    /// Standard Adobe RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
+    /// Standard RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
     /// sequence, announcing `fourCcList` (`["hvc1", "av01"]`) in the `connect` command
     /// object whenever streaming HEVC or AV1.
     pub fn publish_with_codec(&mut self, endpoint: &Endpoint, codec: RtmpVideoCodec) -> R<()> {
         self.publish_with_capabilities(endpoint, codec, false)
     }
 
-    /// Standard Adobe RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
+    /// Standard RTMP + Enhanced RTMP v2 `connect` -> `createStream` -> `publish`
     /// sequence, announcing `fourCcList` in the `connect` command object whenever
     /// streaming HEVC, AV1, or Enhanced RTMP v2 multitrack AAC audio (`mp4a`).
     pub fn publish_with_capabilities(
@@ -1422,7 +1422,7 @@ pub enum RtmpAudioMode {
     PcmLe,
 }
 
-/// The RTMP / RTMPS streaming output: standard Adobe FLV video/audio tags
+/// The RTMP / RTMPS streaming output: standard FLV video/audio tags
 /// chunked onto a live plain or OS-TLS connection with real H.264 AVCC framing,
 /// pure-Rust ISO/IEC 14496-3 AAC-LC audio encoding, `@setDataFrame`/`onMetaData`,
 /// and automatic background reconnect via `streaming_outputs::ReconnectController`.
@@ -2694,7 +2694,7 @@ mod tests {
 
     #[test]
     fn flv_payloads_carry_spec_compliant_avc_enhanced_and_aac_framing() {
-        // Adobe FLV v10.1 AVC keyframe NALU: 0x17, packet_type=0x01, 24-bit BE CTS=0, 4-byte NALU len + bytes.
+        // FLV v10.1 AVC keyframe NALU: 0x17, packet_type=0x01, 24-bit BE CTS=0, 4-byte NALU len + bytes.
         let payload = flv_video_payload(1, 7, 1, 0, &[&[0xAA, 0xBB]]);
         assert_eq!(&payload[0..5], &[0x17, 0x01, 0x00, 0x00, 0x00]);
         assert_eq!(&payload[5..9], &[0, 0, 0, 2]);
@@ -2719,14 +2719,14 @@ mod tests {
         let hevc = flv_enhanced_video_payload(1, 0, *b"hvc1", &[0x01, 0x02]);
         assert_eq!(hevc, vec![0x90, b'h', b'v', b'c', b'1', 0x01, 0x02]);
 
-        // Adobe FLV v10.1 PCM LE audio header: SoundFormat=3 (0x30), Rate=3 (0x0C), Size=1 (0x02), Type=1/0.
+        // FLV v10.1 PCM LE audio header: SoundFormat=3 (0x30), Rate=3 (0x0C), Size=1 (0x02), Type=1/0.
         let audio = flv_audio_payload(&[0x34, 0x12], 2);
         assert_eq!(audio[0], 0x3F);
         assert_eq!(&audio[1..], &[0x34, 0x12]);
         let mono = flv_audio_payload(&[1], 1);
         assert_eq!(mono[0], 0x3E);
 
-        // Adobe FLV v10.1 AAC sequence header (0xAF 0x00 + ASC) and raw AAC frame (0xAF 0x01 + data).
+        // FLV v10.1 AAC sequence header (0xAF 0x00 + ASC) and raw AAC frame (0xAF 0x01 + data).
         assert_eq!(flv_aac_sequence_header(&[0x11, 0x90]), vec![0xAF, 0x00, 0x11, 0x90]);
         assert_eq!(flv_aac_frame_payload(&[0xDE, 0xAD]), vec![0xAF, 0x01, 0xDE, 0xAD]);
     }

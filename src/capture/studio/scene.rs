@@ -84,6 +84,8 @@ pub struct Scene {
     pub width: u32,
     pub height: u32,
     pub layers: Vec<Layer>,
+    /// Sparse destination settings. Assets are opened only on a take or preview.
+    pub transition_override: Option<Value>,
 }
 
 impl Scene {
@@ -93,6 +95,7 @@ impl Scene {
             width,
             height,
             layers: Vec::new(),
+            transition_override: None,
         }
     }
 
@@ -240,12 +243,16 @@ impl SceneSet {
 impl Scene {
     pub fn to_json(&self) -> Value {
         let layers: Vec<Value> = self.layers.iter().map(Layer::to_json).collect();
-        json!({
+        let mut scene = json!({
             "name": self.name,
             "width": self.width,
             "height": self.height,
             "layers": layers,
-        })
+        });
+        if let Some(settings) = &self.transition_override {
+            scene["transition_override"] = settings.clone();
+        }
+        scene
     }
 
     pub fn from_json(value: &Value) -> R<Self> {
@@ -278,6 +285,7 @@ impl Scene {
             width,
             height,
             layers,
+            transition_override: value.get("transition_override").filter(|v| !v.is_null()).cloned(),
         };
         scene.validate()?;
         Ok(scene)
@@ -413,11 +421,46 @@ impl Layer {
                         let entries = list.as_array().ok_or(format!(
                             "The layer '{name}' chroma key colours must be a list"
                         ))?;
-                        let mut out = Vec::with_capacity(entries.len());
-                        for entry in entries {
-                            out.push(colour_array(entry)?);
+                        if entries.is_empty() {
+                            Vec::new()
+                        } else {
+                            let bytes = u64::try_from(
+                                entries
+                                    .len()
+                                    .checked_mul(std::mem::size_of::<[u8; 4]>())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "The layer '{name}' chroma key colours list byte size overflows"
+                                        )
+                                    })?,
+                            )
+                            .map_err(|_| {
+                                format!(
+                                    "The layer '{name}' chroma key colours list byte size overflows"
+                                )
+                            })?;
+                            let policy = disc_library::memory_budget::shared_system_policy();
+                            let _lease = disc_library::memory_budget::reserve_dispatch(
+                                &policy, bytes, None,
+                            )
+                            .map_err(|err| {
+                                format!(
+                                    "The layer '{name}' chroma key colours ({} entries, {bytes} bytes) requires {bytes} bytes under the {} memory policy: {err}",
+                                    entries.len(),
+                                    policy.mode.label()
+                                )
+                            })?;
+                            let mut out = Vec::new();
+                            out.try_reserve_exact(entries.len()).map_err(|err| {
+                                format!(
+                                    "The layer '{name}' chroma key could not allocate colours list: {err}"
+                                )
+                            })?;
+                            for entry in entries {
+                                out.push(colour_array(entry)?);
+                            }
+                            out
                         }
-                        out
                     }
                 };
                 let mut key = ChromaKey {
@@ -850,5 +893,57 @@ mod tests {
                 "scoped error for colours=[{bad}] must name layer and 0..255 range, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn chroma_key_scene_colours_honor_memory_policy_and_yolo() {
+        let _lock = crate::overrides::test_env_lock();
+        let saved = disc_library::memory_budget::shared_config();
+        let make_large_scene = || {
+            let colours = vec![json!([0, 255, 0, 255]); 2048];
+            json!({
+                "version": 1,
+                "active": 0,
+                "scenes": [{
+                    "name": "Stage",
+                    "width": 64,
+                    "height": 64,
+                    "layers": [{
+                        "name": "KeyedCamera",
+                        "source": {"kind": "color", "id": "c"},
+                        "chroma_key": {
+                            "color": [0, 255, 0, 255],
+                            "colours": colours
+                        }
+                    }]
+                }]
+            })
+        };
+
+        let mut tight = saved.clone();
+        tight.mode = disc_library::memory_budget::ResourceMode::Standard;
+        tight.ceiling = disc_library::memory_budget::Ceiling::Bytes(1024);
+        disc_library::memory_budget::set_shared_config(tight);
+        let err = SceneSet::from_json(&make_large_scene())
+            .expect_err("Standard 1 KiB ceiling must refuse 8 KiB scene chroma_key.colours");
+        assert!(err.contains("Standard") && err.contains("ceiling"), "{err}");
+
+        let mut yolo = saved.clone();
+        yolo.mode = disc_library::memory_budget::ResourceMode::Yolo;
+        yolo.ceiling = disc_library::memory_budget::Ceiling::Bytes(1024);
+        disc_library::memory_budget::set_shared_config(yolo);
+        let parsed = SceneSet::from_json(&make_large_scene())
+            .expect("YOLO must remain uncapped for scene chroma_key.colours");
+        assert_eq!(
+            parsed.scenes[0].layers[0]
+                .chroma_key
+                .as_ref()
+                .unwrap()
+                .colours
+                .len(),
+            2048
+        );
+
+        disc_library::memory_budget::set_shared_config(saved);
     }
 }

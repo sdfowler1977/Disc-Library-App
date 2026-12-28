@@ -2882,4 +2882,77 @@ fn chroma_key_key_color_list_honors_standard_ceiling_and_yolo_uncapped() {
     assert_eq!(yolo_json["key"]["keyed"], json!(1));
     assert_eq!(yolo_json["key"]["kept"], json!(1));
     assert!(yolo_ppm.exists());
+
+    // 4. Exact settings-set CLI reproduction from audit: `--settings-set
+    //    memory_budget.mode=standard` + `--settings-set memory_budget.ceiling_bytes=4096`
+    //    with 5,000 `#00ff00` entries on a 1x1 PPM must refuse under Standard
+    //    without writing output and succeed under `--yolo`.
+    let home_settings = ScratchDir::new("key-colors-settings-set");
+    let xdg_settings = home_settings.join("xdg");
+    fs::create_dir_all(&xdg_settings).unwrap();
+    let one_px = home_settings.join("one_px.ppm");
+    write_ppm(&one_px, &[KEY]);
+
+    let set_mode = bin_cmd(&home_settings)
+        .env("XDG_DATA_HOME", &xdg_settings)
+        .args(["--settings-set", "memory_budget.mode=standard"])
+        .output()
+        .expect("set memory_budget.mode=standard");
+    assert!(set_mode.status.success(), "{}", String::from_utf8_lossy(&set_mode.stderr));
+    let set_ceil = bin_cmd(&home_settings)
+        .env("XDG_DATA_HOME", &xdg_settings)
+        .args(["--settings-set", "memory_budget.ceiling_bytes=4096"])
+        .output()
+        .expect("set memory_budget.ceiling_bytes=4096");
+    assert!(set_ceil.status.success(), "{}", String::from_utf8_lossy(&set_ceil.stderr));
+
+    let five_k = vec![json!("#00ff00"); 5000];
+    let refused_5k = home_settings.join("refused_5k.ppm");
+    let out_5k_std = bin_cmd(&home_settings)
+        .env("XDG_DATA_HOME", &xdg_settings)
+        .args([
+            "--chroma-key",
+            &json!({
+                "source": one_px,
+                "output": refused_5k,
+                "key_colors": five_k,
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run Standard 5000-entry key_colors");
+    assert!(
+        !out_5k_std.status.success(),
+        "Standard 4 KiB ceiling set via --settings-set must refuse 5,000 key_colors entries"
+    );
+    let err_5k = String::from_utf8_lossy(&out_5k_std.stderr);
+    assert!(
+        err_5k.contains("Standard") && err_5k.contains("ceiling"),
+        "expected Standard ceiling refusal, got: {err_5k}"
+    );
+    assert!(!refused_5k.exists());
+
+    let ok_5k = home_settings.join("yolo_5k.ppm");
+    let out_5k_yolo = bin_cmd(&home_settings)
+        .env("XDG_DATA_HOME", &xdg_settings)
+        .args([
+            "--yolo",
+            "--chroma-key",
+            &json!({
+                "source": one_px,
+                "output": ok_5k,
+                "key_colors": five_k,
+            })
+            .to_string(),
+        ])
+        .output()
+        .expect("run YOLO 5000-entry key_colors");
+    assert!(
+        out_5k_yolo.status.success(),
+        "YOLO must succeed uncapped on 5,000 key_colors entries: {}",
+        String::from_utf8_lossy(&out_5k_yolo.stderr)
+    );
+    let json_5k: Value = serde_json::from_slice(&out_5k_yolo.stdout).unwrap();
+    assert_eq!(json_5k["key"]["keyed"], json!(1));
+    assert!(ok_5k.exists());
 }

@@ -21,7 +21,7 @@
 #[path = "x11_platform.rs"]
 pub(crate) mod x11;
 #[path = "wayland_platform.rs"]
-pub(crate) mod wayland;
+pub mod wayland;
 
 use disc_os_ffi::platform_linux as ffi;
 use disc_os_ffi::platform_linux::P;
@@ -48,9 +48,30 @@ fn resolve_backend() -> Backend {
         .map(|(_, value)| value)
         .or_else(|| std::env::var("DISC_LIBRARY_WINDOW_BACKEND").ok())
         .or_else(|| {
-            crate::engine_cli::runtime_settings()
-                .ok()
-                .and_then(|registry| registry.get_text("ui.window_backend").ok())
+            let mut ex = crate::overrides::ExtraSettings::default();
+            if std::env::var_os("DISC_LIBRARY_DATA").is_none() {
+                if let Ok(s) = std::fs::read_to_string(
+                    crate::overrides::default_data_dir().join("settings"),
+                ) {
+                    ex.load_from_lines(s.lines().skip(16));
+                }
+            }
+            let path = crate::overrides::resolve_data_dir(&ex).value.join("studio.json");
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+            {
+                return None;
+            }
+            let text = std::fs::read_to_string(&path).ok()?;
+            let doc: serde_json::Value = serde_json::from_str(&text).ok()?;
+            doc.get("ui.window_backend")
+                .and_then(|v| v.as_str())
+                .or_else(|| {
+                    doc.get("settings")
+                        .and_then(|s| s.get("ui.window_backend"))
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::to_owned)
         })
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| value == "x11" || value == "wayland");
@@ -103,7 +124,6 @@ fn cs(s: &str) -> std::ffi::CString {
 pub fn init_threads() {
     ffi::init_threads();
 }
-
 // GTK works over either window system, so the dialogs and their event pump
 // live here rather than in a backend. The init flag is thread-local: the
 // message pump only spins GTK once a dialog has been opened on this thread.
@@ -195,7 +215,7 @@ fn create(
         Backend::Wayland => wayland::create(title, hidden, menu, desired),
     }
 }
-#[cfg(test)]
+#[allow(dead_code)]
 pub fn start(hidden: bool) -> H {
     { create("Disc Library", hidden, false, None) }
         .unwrap_or_else(|e| {
@@ -252,6 +272,12 @@ pub fn GetClientRect(w: H, r: &mut Rect) {
         Backend::Wayland => wayland::GetClientRect(w, r),
     }
 }
+pub fn focus_window(w: H) {
+    match backend() {
+        Backend::X11 => x11::focus_window(w),
+        Backend::Wayland => wayland::focus_window(w),
+    }
+}
 pub fn cursor(hand: bool) {
     match backend() {
         Backend::X11 => x11::cursor(hand),
@@ -291,14 +317,14 @@ pub fn DispatchMessageW(_m: &Msg) {
         Backend::Wayland => wayland::DispatchMessageW(_m),
     }
 }
-#[cfg(test)]
+#[doc(hidden)]
 pub fn test_key(hwnd: H, wp: usize) {
     match backend() {
         Backend::X11 => x11::test_key(hwnd, wp),
         Backend::Wayland => wayland::test_key(hwnd, wp),
     }
 }
-#[cfg(test)]
+#[doc(hidden)]
 pub fn test_key_chord(
     hwnd: H,
     wp: usize,
@@ -625,7 +651,7 @@ pub fn sync_global_hotkeys(
     }
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub fn test_set_window_focused(focused: bool) {
     match backend() {
         Backend::X11 => x11::test_set_window_focused(focused),
@@ -633,7 +659,7 @@ pub fn test_set_window_focused(focused: bool) {
     }
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub fn test_global_hotkey(
     hwnd: H,
     wp: usize,

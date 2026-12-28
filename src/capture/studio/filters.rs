@@ -144,8 +144,86 @@ impl ChromaKey {
         }
     }
 
+    /// Build the shared keying engine control set under `policy`, reserving the
+    /// key-colour list before allocating and returning its active memory lease.
+    pub fn try_settings_with_policy_leased(
+        &self,
+        policy: &disc_library::memory_budget::BudgetPolicy,
+    ) -> R<(
+        disc_library::chroma_key::Settings,
+        disc_library::memory_budget::DispatchLease,
+    )> {
+        let count = self
+            .colours
+            .len()
+            .checked_add(1)
+            .ok_or("Chroma key colour list length overflows")?;
+        let key_bytes = u64::try_from(
+            count
+                .checked_mul(std::mem::size_of::<KeyColor>())
+                .ok_or("Chroma key colour list byte size overflows")?,
+        )
+        .map_err(|_| "Chroma key colour list byte size overflows".to_owned())?;
+        let lease = disc_library::memory_budget::reserve_dispatch(policy, key_bytes, None)
+            .map_err(|err| {
+                format!(
+                    "Layer chroma key colour list ({count} entries, {key_bytes} bytes) requires {key_bytes} bytes under the {} memory policy: {err}",
+                    policy.mode.label()
+                )
+            })?;
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(count)
+            .map_err(|err| format!("Layer chroma key could not allocate colour list: {err}"))?;
+        keys.push(key_colour(self.color));
+        for colour in &self.colours {
+            keys.push(key_colour(*colour));
+        }
+        let settings = disc_library::chroma_key::Settings {
+            enabled: true,
+            space: self.space,
+            keys,
+            similarity: self.similarity,
+            smoothness: self.smoothing,
+            invert: self.invert,
+            clip_black: self.clip_black,
+            clip_white: self.clip_white,
+            shadow: self.shadow,
+            highlight: self.highlight,
+            choke: self.choke,
+            feather: self.feather,
+            spill: Spill {
+                mode: self.spill_mode,
+                strength: self.spill_strength,
+            },
+            preview: self.preview,
+            workers: self.workers,
+        };
+        settings.validate()?;
+        Ok((settings, lease))
+    }
+
     pub fn validate(&self) -> R<()> {
-        self.settings().validate()
+        let check_only = disc_library::chroma_key::Settings {
+            enabled: true,
+            space: self.space,
+            keys: vec![key_colour(self.color)],
+            similarity: self.similarity,
+            smoothness: self.smoothing,
+            invert: self.invert,
+            clip_black: self.clip_black,
+            clip_white: self.clip_white,
+            shadow: self.shadow,
+            highlight: self.highlight,
+            choke: self.choke,
+            feather: self.feather,
+            spill: Spill {
+                mode: self.spill_mode,
+                strength: self.spill_strength,
+            },
+            preview: self.preview,
+            workers: self.workers,
+        };
+        check_only.validate()
     }
 }
 
@@ -164,12 +242,15 @@ pub fn try_apply_chroma_key(
     frame: &mut Frame,
     key: &ChromaKey,
 ) -> R<disc_library::chroma_key::KeyReport> {
-    disc_library::chroma_key::try_key_bytes(
+    let policy = disc_library::memory_budget::shared_system_policy();
+    let (settings, _key_list_lease) = key.try_settings_with_policy_leased(&policy)?;
+    disc_library::chroma_key::try_key_bytes_with_policy(
         &mut frame.bgra,
         frame.width as usize,
         frame.height as usize,
         true,
-        &key.settings(),
+        &settings,
+        &policy,
     )
 }
 
@@ -402,6 +483,29 @@ mod tests {
         key.similarity = 0.2;
         key.smoothing = -0.1;
         assert!(key.validate().is_err());
+    }
+
+    #[test]
+    fn chroma_key_layer_colour_list_honors_memory_policy_and_yolo() {
+        use disc_library::memory_budget::{BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode};
+        let key = ChromaKey {
+            colours: vec![[0, 255, 0, 255]; 2048],
+            ..ChromaKey::default()
+        };
+        let cap = MemoryCapacity::new(64 << 20, 64 << 20, 0, 0, false);
+        let tight_std =
+            BudgetPolicy::with_ceiling(ResourceMode::Standard, cap, 0, Ceiling::Bytes(1024));
+        let err = key
+            .try_settings_with_policy_leased(&tight_std)
+            .map(|(s, _)| s)
+            .expect_err("Standard 1 KiB ceiling must refuse 2,049-entry layer colour list");
+        assert!(err.contains("Standard") && err.contains("ceiling"), "{err}");
+
+        let yolo = BudgetPolicy::with_ceiling(ResourceMode::Yolo, cap, 0, Ceiling::Bytes(1024));
+        let (settings, _lease) = key
+            .try_settings_with_policy_leased(&yolo)
+            .expect("YOLO must remain uncapped for layer colour list");
+        assert_eq!(settings.keys.len(), 2049);
     }
 
     #[test]

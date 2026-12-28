@@ -200,7 +200,7 @@ fn picture_span(mut span: MediaSpan, expected: Option<usize>, budget: &ParseBudg
     Ok(span)
 }
 
-fn frame_rgb(
+fn frame_rgb<const CHANNELS: usize>(
     data: &[u8],
     width: usize,
     height: usize,
@@ -216,14 +216,19 @@ fn frame_rgb(
     }
     let len = width
         .checked_mul(height)
-        .and_then(|n| n.checked_mul(3))
+        .and_then(|n| n.checked_mul(CHANNELS))
         .ok_or("AVI frame overflow")?;
-    let mut rgb = vec![0; len];
+    let mut rgb = Vec::new();
+    rgb.try_reserve_exact(len).map_err(|e| format!("AVI picture allocation: {e}"))?;
+    rgb.resize(len, 0);
     for y in 0..height {
         let source_y = if top_down { y } else { height - 1 - y };
         for x in 0..width {
             let input = source_y * stride + x * pixel_bytes;
-            let output = (y * width + x) * 3;
+            let output = (y * width + x) * CHANNELS;
+            if CHANNELS == 4 {
+                rgb[output + 3] = data[input + 3];
+            }
             rgb[output..output + 3].copy_from_slice(&[
                 data[input + 2],
                 data[input + 1],
@@ -319,6 +324,60 @@ fn pcm_span(
         decode(&scratch[..count], pcm)?;
     }
     Ok((limit - budget.remaining()) as u64)
+}
+
+pub(crate) struct AlphaVideo {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) fps: (u32, u32),
+    pub(crate) frames: Vec<Vec<u8>>,
+}
+
+/// Preserve the fourth byte of straight-alpha bitmap video for scene overlays.
+/// Ordinary footage imports continue to read RGB and separate audio.
+pub(crate) fn alpha_video(path: &Path) -> Result<AlphaVideo, String> {
+    let mut file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let mut budget = ParseBudget::system();
+    let (streams, movie) = scan_avi_headers_streaming(&mut file, &mut budget)?;
+    let index = streams
+        .iter()
+        .position(|s| s.kind == *b"vids")
+        .ok_or("AVI has no video stream")?;
+    let movi = movie.ok_or("AVI has no movie data")?;
+    let stream = &streams[index];
+    let format = &stream.format;
+    if format.len() < 40 || u16le(format, 14)? != 32 || u32le(format, 16)? != 0 {
+        return Err("Embedded stingers require uncompressed 32-bit BGRA video".into());
+    }
+    let width = u32le(format, 4)?;
+    let signed_height = u32le(format, 8)? as i32;
+    let height = signed_height.unsigned_abs();
+    if width == 0 || height == 0 || stream.rate == 0 || stream.scale == 0 {
+        return Err("Invalid stinger dimensions or frame rate".into());
+    }
+    let rgba_bytes = picture_bytes(width as usize, height as usize, 4)?;
+    budget.check(rgba_bytes)?;
+    let expected = Some(rgba_bytes);
+    let mut frames = Vec::new();
+    avi_movie(&mut file, movi, |file, tag, span| {
+        if matches!(&tag[2..], b"db" | b"dc")
+            && std::str::from_utf8(&tag[..2]).ok().and_then(|n| n.parse().ok()) == Some(index)
+        {
+            let span = picture_span(span, expected, &budget)?;
+            budget.claim(rgba_bytes)?;
+            budget.reserve(&mut frames, 1)?;
+            let packet = span.read(file, &budget)?;
+            let rgba = frame_rgb::<4>(&packet, width as usize, height as usize, 32, signed_height < 0)?;
+            frames.push(rgba);
+        }
+        Ok(())
+    })?;
+    Ok(AlphaVideo {
+        width,
+        height,
+        fps: (stream.rate, stream.scale),
+        frames,
+    })
 }
 
 fn read_avi(path: &Path) -> Result<Clip, String> {
@@ -427,7 +486,7 @@ fn read_avi(path: &Path) -> Result<Clip, String> {
                     disc_library::time_remap::ColorMetadata::bt709(),
                 )?;
                 frames.push(yuv.to_rgb24());
-            } else { frames.push(frame_rgb(payload, width, height, depth, raw_height < 0)?); }
+            } else { frames.push(frame_rgb::<3>(payload, width, height, depth, raw_height < 0)?); }
         }
         Ok(())
     })?;
@@ -2968,6 +3027,33 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
             false,
             fallback_color,
         ),
+        "V_QUICKTIME" => {
+            // The QuickTime ImageDescription carries the ProRes fourcc behind
+            // the atom size and type.
+            let code = video
+                .private
+                .get(4..8)
+                .and_then(|v| <[u8; 4]>::try_from(v).ok())
+                .unwrap_or(fourcc);
+            match disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code) {
+                Some(profile) => (
+                    profile.bit_depth(),
+                    if profile.is_444() {
+                        disc_library::time_remap::ChromaSubsampling::Yuv444
+                    } else {
+                        disc_library::time_remap::ChromaSubsampling::Yuv422
+                    },
+                    profile.is_444(),
+                    fallback_color,
+                ),
+                None => {
+                    return Err(format!(
+                        "Unsupported Matroska ProRes FourCC {}",
+                        String::from_utf8_lossy(&code)
+                    ));
+                }
+            }
+        }
         "V_UNCOMPRESSED" => match &fourcc {
             b"b64a" => (
                 16u8,
@@ -3881,6 +3967,97 @@ mod tests {
         assert_eq!(clip.audio.first().expect("sound").samples.len(), 2);
         assert_eq!(clip.audio.len(), 2);
         assert_eq!(clip.audio[1].samples.len(), 1);
+    }
+
+    #[test]
+    fn decodes_streaming_avi_bgra_alpha_video_and_rejects_overruns() {
+        let mut vh = vec![0; 56];
+        vh[..4].copy_from_slice(b"vids");
+        vh[4..8].copy_from_slice(b"DIB ");
+        vh[20..24].copy_from_slice(&1u32.to_le_bytes());
+        vh[24..28].copy_from_slice(&30u32.to_le_bytes());
+        let mut bitmap = vec![0; 40];
+        bitmap[..4].copy_from_slice(&40u32.to_le_bytes());
+        bitmap[4..8].copy_from_slice(&2u32.to_le_bytes());
+        bitmap[8..12].copy_from_slice(&2u32.to_le_bytes()); // bottom-up 2x2
+        bitmap[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bitmap[14..16].copy_from_slice(&32u16.to_le_bytes());
+        let headers = list(
+            b"strl",
+            &[chunk(b"strh", &vh), chunk(b"strf", &bitmap)].concat(),
+        );
+        let mut body = list(b"hdrl", &headers);
+        // Bottom row first (y=1): (B=10, G=20, R=30, A=64), (B=40, G=50, R=60, A=128)
+        // Top row second (y=0):   (B=70, G=80, R=90, A=192), (B=100, G=110, R=120, A=255)
+        let frame0: [u8; 16] = [
+            10, 20, 30, 64, 40, 50, 60, 128,
+            70, 80, 90, 192, 100, 110, 120, 255,
+        ];
+        // Second frame includes trailing container padding bytes that must be ignored.
+        let mut frame1 = vec![
+            1, 2, 3, 0, 4, 5, 6, 99,
+            7, 8, 9, 200, 10, 11, 12, 250,
+        ];
+        frame1.extend_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+        let movi_payload = [
+            list(b"rec ", &chunk(b"00db", &frame0)),
+            chunk(b"00dc", &frame1),
+        ]
+        .concat();
+        body.extend(list(b"movi", &movi_payload));
+        let mut file = b"RIFF".to_vec();
+        file.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
+        file.extend_from_slice(b"AVI ");
+        file.extend(body);
+
+        let path = media_path("stinger-alpha.avi");
+        std::fs::write(&path, &file).expect("write bgra fixture");
+
+        let alpha = alpha_video(&path).expect("decode straight-alpha BGRA AVI");
+        assert_eq!((alpha.width, alpha.height, alpha.fps), (2, 2, (30, 1)));
+        assert_eq!(alpha.frames.len(), 2);
+        // Top row (y=0) then bottom row (y=1), converted from BGRA to RGBA.
+        assert_eq!(
+            alpha.frames[0],
+            vec![
+                90, 80, 70, 192, 120, 110, 100, 255,
+                30, 20, 10, 64, 60, 50, 40, 128,
+            ]
+        );
+        assert_eq!(
+            alpha.frames[1],
+            vec![
+                9, 8, 7, 200, 12, 11, 10, 250,
+                3, 2, 1, 0, 6, 5, 4, 99,
+            ]
+        );
+
+        // Ordinary RGB footage import still reads the same 32-bit AVI cleanly.
+        let rgb_clip = read_avi(&path).expect("read_avi on 32-bit BGRA");
+        assert_eq!(rgb_clip.frames.len(), 2);
+        assert_eq!(rgb_clip.frames[0][..6], [90, 80, 70, 120, 110, 100]);
+
+        // Overrunning chunk header is rejected without allocating the claimed size.
+        let mut bad = file.clone();
+        let pos = bad.windows(4).position(|w| w == b"00dc").expect("00dc chunk");
+        bad[pos + 4..pos + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bad_path = media_path("stinger-overrun.avi");
+        std::fs::write(&bad_path, &bad).expect("write overrun fixture");
+        assert!(alpha_video(&bad_path).is_err());
+
+        // 24-bit RGB AVI is rejected by alpha_video.
+        let rgb24_path = media_path("stinger-rgb24.avi");
+        write_avi(
+            &rgb24_path,
+            2,
+            2,
+            (24, 1),
+            AviVideoCodec::Rgb24,
+            &[vec![0; 16]],
+            &[],
+        )
+        .expect("write rgb24 avi");
+        assert!(alpha_video(&rgb24_path).is_err());
     }
     #[test]
     fn parses_all_matroska_lacing_modes_and_blockgroup() {
