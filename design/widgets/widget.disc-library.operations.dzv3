@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8d9f4e17185ef88802b9f82cb662a584c1c7805a2f8f7e81996a90ea3c3e8c25",
+  "content_digest": "sha256:4bc9c87e713f3c9573cde4ce64d467bd1547148f52a7035b8b9c896fe9892387",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -275,6 +275,7 @@
         "row_filter:choice:auto|none|sub|up|avg|paeth",
         "interlace:choice:none|adam7",
         "workers:uint",
+        "read_cache_frames:uint",
         "name_pattern:text",
         "first_frame:uint",
         "last_frame:uint",
@@ -1418,7 +1419,8 @@
         "profiles_delete",
         "profiles_export",
         "profiles_import",
-        "profiles_apply"
+        "profiles_apply",
+        "profiles_switch"
       ],
       "fields": [
         "directory:path",
@@ -2452,6 +2454,122 @@
     "video_stabilizer": {
       "label": "Video stabilisation",
       "fields": ["source:path", "output:path", "smoothing_window:uint", "strength:float", "max_shift:float", "border:choice:crop|zoom|mirror", "rolling_shutter:bool", "readout_ms:float", "estimator:choice:phase|block|both", "block_size:uint", "search_range:uint", "estimator_scale:uint", "workers:uint", "bitrate_kbps:uint", "audio_bitrate_kbps:uint"]
+    },
+    "animated_gif": {
+      "label": "Animated GIF",
+      "actions": [
+        "export",
+        "probe"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "start_ms:uint",
+        "end_ms:uint",
+        "frame_rate:float",
+        "width:uint",
+        "height:uint",
+        "fit:choice:stretch|fit|fill",
+        "palette:choice:adaptive|web|grayscale|fixed",
+        "palette_colors:uint",
+        "palette_hex:text",
+        "palette_samples:uint",
+        "dither:choice:none|bayer|floyd_steinberg|atkinson",
+        "dither_matrix:uint",
+        "dither_amount:float",
+        "loop_count:uint",
+        "pixel_budget:uint",
+        "workers:uint",
+        "yolo:bool"
+      ]
+    },
+    "motion_tracking_masks": {
+      "label": "Motion tracking masks",
+      "actions": [
+        "status",
+        "track",
+        "save_masks",
+        "load_masks",
+        "apply"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "path:path",
+        "points:list:x.float|y.float",
+        "regions:text",
+        "masks:text",
+        "masks_file:path",
+        "track_file:path",
+        "frame:uint",
+        "report:path",
+        "step:uint",
+        "direction:choice:forward|backward|both",
+        "pyramid_levels:uint",
+        "window:uint",
+        "search_radius:uint",
+        "max_iterations:uint",
+        "confidence_floor:float",
+        "feather:float",
+        "expansion:float",
+        "opacity:float",
+        "blur_radius:uint",
+        "sharpen_amount:float",
+        "workers:uint",
+        "bitrate_kbps:uint",
+        "output_depth:choice:source|8|10|12|16",
+        "alpha:choice:preserve|discard|black"
+      ]
+    },
+    "audials_autotag": {
+      "label": "Wishlist and autotag",
+      "actions": [
+        "status",
+        "analyze",
+        "split",
+        "wishlist",
+        "enrich",
+        "embed_cover"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "output:path",
+        "metadata:path",
+        "cover:path",
+        "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff",
+        "silence_threshold_db:float",
+        "min_silence_seconds:float",
+        "detect_fades:bool",
+        "padding_ms:uint",
+        "min_track_seconds:float",
+        "write_tags:bool",
+        "embed_cover:bool",
+        "name_template:text",
+        "album:text",
+        "artist:text",
+        "genre:text",
+        "match_genre:bool",
+        "wishlist_dir:path"
+      ]
+    },
+    "jpeg_sequence": {
+      "label": "JPEG image sequence",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:baseline|progressive",
+        "subsampling:choice:444|422|420",
+        "color_range:choice:full|limited",
+        "quality:uint",
+        "restart_interval:uint",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint"
+      ]
     }
   }
 }

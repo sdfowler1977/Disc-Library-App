@@ -1018,6 +1018,50 @@ fn write_block(raw: &[u8], tokens: &[Token], last: bool, level: u8) -> Vec<u8> {
     best
 }
 
+/// Run `count` independent tasks across at most `workers.max(1).min(count)`
+/// scoped CPU worker threads while preserving deterministic slot order.
+fn run_bounded_workers<T, F>(count: usize, workers: usize, work: F) -> Vec<Option<T>>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    let mut results: Vec<Option<T>> = (0..count).map(|_| None).collect();
+    let active_workers = workers.max(1).min(count);
+    if active_workers <= 1 {
+        for (index, slot) in results.iter_mut().enumerate() {
+            *slot = Some(work(index));
+        }
+        return results;
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let next_ref = &next;
+    let work_ref = &work;
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(active_workers);
+        for _ in 0..active_workers {
+            handles.push(scope.spawn(move || {
+                let mut completed = Vec::new();
+                loop {
+                    let index = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if index >= count {
+                        break;
+                    }
+                    completed.push((index, work_ref(index)));
+                }
+                completed
+            }));
+        }
+        for handle in handles {
+            if let Ok(completed) = handle.join() {
+                for (index, value) in completed {
+                    results[index] = Some(value);
+                }
+            }
+        }
+    });
+    results
+}
+
 /// The DEFLATE stream for `data`, zlib framed.
 ///
 /// `workers` selects how many CPU workers compress independent blocks; zero
@@ -1025,6 +1069,13 @@ fn write_block(raw: &[u8], tokens: &[Token], last: bool, level: u8) -> Vec<u8> {
 /// fixed by the input, so the stream is byte-identical across runs and across
 /// worker counts.
 pub fn deflate(data: &[u8], level: u8, workers: usize) -> Vec<u8> {
+    deflate_with_observer(data, level, workers, |_| {})
+}
+
+fn deflate_with_observer<F>(data: &[u8], level: u8, workers: usize, on_block: F) -> Vec<u8>
+where
+    F: Fn(usize) + Sync,
+{
     let level = level.min(9);
     let tuning = tuning_for(level);
     let mut chunks: Vec<(usize, usize)> = Vec::new();
@@ -1048,43 +1099,29 @@ pub fn deflate(data: &[u8], level: u8, workers: usize) -> Vec<u8> {
     }
 
     let worker_count = if workers == 0 {
-        crate::memory_budget::host_cpu_cores()
+        crate::memory_budget::host_cpu_cores().max(1)
     } else {
         workers.max(1)
     };
     let last = chunks.len() - 1;
-    let mut encoded: Vec<Vec<u8>> = vec![Vec::new(); chunks.len()];
-    if worker_count > 1 && chunks.len() > 1 {
-        // Independent blocks compress on separate workers. Each worker writes
-        // its own slot, so the assembled stream never depends on completion
-        // order and a worker that could not finish leaves its block to be
-        // written here rather than dropping out of the stream.
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(chunks.len());
-            for (index, &(start, end)) in chunks.iter().enumerate() {
-                let data = data;
-                let tokens = &tokenised[index];
-                handles.push(scope.spawn(move || {
-                    write_block(&data[start..end], tokens, index == last, level)
-                }));
-            }
-            for (index, handle) in handles.into_iter().enumerate() {
-                if let Ok(block) = handle.join() {
-                    encoded[index] = block;
-                }
-            }
-        });
-        for (index, slot) in encoded.iter_mut().enumerate() {
-            if slot.is_empty() {
-                let (start, end) = chunks[index];
-                *slot = write_block(&data[start..end], &tokenised[index], index == last, level);
-            }
-        }
-    } else {
-        for (index, &(start, end)) in chunks.iter().enumerate() {
-            encoded[index] = write_block(&data[start..end], &tokenised[index], index == last, level);
-        }
-    }
+    // Independent blocks compress on a bounded worker pool capped at
+    // `worker_count.min(chunks.len())`. Each block lands in its fixed index
+    // slot, so the assembled stream never depends on completion order and any
+    // block whose worker did not finish is written inline below.
+    let mut encoded: Vec<Vec<u8>> = run_bounded_workers(chunks.len(), worker_count, |index| {
+        on_block(index);
+        let (start, end) = chunks[index];
+        write_block(&data[start..end], &tokenised[index], index == last, level)
+    })
+    .into_iter()
+    .enumerate()
+    .map(|(index, slot)| {
+        slot.unwrap_or_else(|| {
+            let (start, end) = chunks[index];
+            write_block(&data[start..end], &tokenised[index], index == last, level)
+        })
+    })
+    .collect();
 
     // zlib framing: the compression method and flags, then the blocks, then the
     // Adler-32 checksum of the uncompressed input.
@@ -1521,6 +1558,61 @@ mod tests {
         let single = deflate(&raw, 6, 1);
         let many = deflate(&raw, 6, 4);
         assert_eq!(single, many);
+    }
+
+    /// The bounded worker pool never spawns more threads or runs more blocks
+    /// concurrently than the configured `worker_count`, even when there are
+    /// many more DEFLATE blocks than workers.
+    #[test]
+    fn deflate_honors_the_configured_worker_count_ceiling() {
+        use std::collections::HashSet;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Mutex;
+
+        // 9 DEFLATE blocks (each block is 65,535 bytes) so chunks.len() > worker_count.
+        let raw: Vec<u8> = (0..(BLOCK_INPUT * 8 + 12_345))
+            .map(|index| ((index.wrapping_mul(31) ^ (index >> 7)) & 0xFF) as u8)
+            .collect();
+        let baseline = deflate(&raw, 6, 1);
+
+        for configured in [1usize, 2, 3] {
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let blocks_seen = AtomicUsize::new(0);
+            let threads: Mutex<HashSet<std::thread::ThreadId>> = Mutex::new(HashSet::new());
+
+            let stream = deflate_with_observer(&raw, 6, configured, |_block| {
+                let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(current, Ordering::SeqCst);
+                threads.lock().unwrap().insert(std::thread::current().id());
+                blocks_seen.fetch_add(1, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                active.fetch_sub(1, Ordering::SeqCst);
+            });
+
+            assert_eq!(
+                blocks_seen.load(Ordering::SeqCst),
+                9,
+                "every DEFLATE block must be observed"
+            );
+            let observed_peak = peak.load(Ordering::SeqCst);
+            let distinct_threads = threads.lock().unwrap().len();
+            assert!(
+                observed_peak <= configured,
+                "configured {configured} workers, but observed {observed_peak} concurrent workers"
+            );
+            assert!(
+                distinct_threads <= configured,
+                "configured {configured} workers, but spawned {distinct_threads} distinct worker threads"
+            );
+            assert_eq!(
+                stream, baseline,
+                "deflate output with {configured} workers must stay byte-identical"
+            );
+        }
+
+        // Automatic (`0`) also produces the exact same stream.
+        assert_eq!(deflate(&raw, 6, 0), baseline);
     }
 
     /// Every compression level writes a picture the product decoder reads back,

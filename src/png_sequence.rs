@@ -40,8 +40,48 @@ pub const INTERLACES: &[&str] = &["none", "adam7"];
 /// The placeholders a file name pattern may carry.
 pub const PLACEHOLDERS: [&str; 3] = ["index", "frame", "time"];
 
-/// The exporter reads this many pictures at a time.
-const READ_CACHE_FRAMES: usize = 4;
+/// The default number of decoded frames cached in Standard resource mode
+/// when `read_cache_frames` is automatic (`0`).
+pub const DEFAULT_STANDARD_READ_CACHE_FRAMES: usize = 4;
+
+/// The default number of decoded frames cached in Performance resource mode
+/// when `read_cache_frames` is automatic (`0`).
+pub const DEFAULT_PERFORMANCE_READ_CACHE_FRAMES: usize = 16;
+
+/// The minimum reader frame cache capacity in YOLO resource mode when
+/// `read_cache_frames` is automatic (`0`); sources with more frames cache
+/// every frame without an artificial cap.
+pub const DEFAULT_YOLO_MIN_READ_CACHE_FRAMES: usize = 32;
+
+/// Resolve the reader cache frame capacity from the requested setting, the
+/// active resource mode, and the source frame count.
+///
+/// A positive configured count is honoured directly (floored at 2 because the
+/// precision video reader keeps two slots for decode lookback). Zero selects
+/// automatically from the active resource mode: Standard uses 4 frames,
+/// Performance uses 16 frames, and YOLO scales to hold the full source without
+/// an artificial software cache cap.
+pub fn resolve_read_cache_frames(
+    requested: u64,
+    mode: disc_library::memory_budget::ResourceMode,
+    frame_count: usize,
+) -> usize {
+    if requested > 0 {
+        usize::try_from(requested).unwrap_or(usize::MAX).max(2)
+    } else {
+        match mode {
+            disc_library::memory_budget::ResourceMode::Standard => {
+                DEFAULT_STANDARD_READ_CACHE_FRAMES
+            }
+            disc_library::memory_budget::ResourceMode::Performance => {
+                DEFAULT_PERFORMANCE_READ_CACHE_FRAMES
+            }
+            disc_library::memory_budget::ResourceMode::Yolo => {
+                frame_count.max(DEFAULT_YOLO_MIN_READ_CACHE_FRAMES)
+            }
+        }
+    }
+}
 
 /// The colour type the PNG files carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -231,12 +271,19 @@ impl Rate {
             match fraction {
                 None => (num, 1u64),
                 Some(fraction) => {
-                    if fraction.is_empty() || fraction.len() > 9 {
+                    if fraction.is_empty()
+                        || fraction.len() > 9
+                        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+                    {
                         return Err(invalid());
                     }
                     let scale = 10u64.pow(fraction.len() as u32);
                     let part = parse_whole(fraction).ok_or_else(invalid)?;
-                    (num.saturating_mul(scale) + part, scale)
+                    let scaled = num
+                        .checked_mul(scale)
+                        .and_then(|value| value.checked_add(part))
+                        .ok_or_else(invalid)?;
+                    (scaled, scale)
                 }
             }
         };
@@ -302,6 +349,8 @@ pub struct ExportOptions {
     pub interlace: InterlaceChoice,
     /// The number of worker threads the encoder may use; zero is automatic.
     pub workers: u64,
+    /// The reader frame cache capacity; zero follows the active resource mode.
+    pub read_cache_frames: u64,
     /// The file name pattern each frame is written under.
     pub name_pattern: String,
     /// The first frame to export, zero based; `None` is the first frame.
@@ -311,6 +360,8 @@ pub struct ExportOptions {
     /// The rate the `{time}` placeholder places frames at; `None` follows
     /// the source.
     pub frame_rate: Option<Rate>,
+    /// The active resource mode governing automatic cache and memory ceilings.
+    pub resource_mode: disc_library::memory_budget::ResourceMode,
     /// Whether the run may hold the full working set in memory.
     pub yolo: bool,
 }
@@ -335,6 +386,8 @@ pub struct ExportReport {
     pub row_filter: &'static str,
     /// The deflate compression level used.
     pub compression_level: u8,
+    /// The effective reader frame cache capacity applied during export.
+    pub read_cache_frames: usize,
     /// The rate the `{time}` placeholder placed frames at.
     pub frame_rate: String,
     /// The first frame exported, zero based.
@@ -360,6 +413,7 @@ impl ExportReport {
             "interlace": self.interlace,
             "row_filter": self.row_filter,
             "compression_level": self.compression_level,
+            "read_cache_frames": self.read_cache_frames,
             "frame_rate": self.frame_rate,
             "first_frame": self.first_frame,
             "last_frame": self.last_frame,
@@ -371,7 +425,7 @@ impl ExportReport {
 
 /// Write every requested frame of the source as a numbered PNG file.
 pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
-    let mut reader = PrecisionVideoReader::open(&options.source, READ_CACHE_FRAMES)
+    let reader = PrecisionVideoReader::open(&options.source, 2)
         .map_err(|e| format!("{OPERATION_NAME}: cannot read the source: {e}"))?;
     let header = reader.header().clone();
     if header.frame_count == 0 {
@@ -380,6 +434,15 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
     if header.width == 0 || header.height == 0 {
         return Err(format!("{OPERATION_NAME}: needs a source with a picture size"));
     }
+    let effective_mode = if options.yolo {
+        disc_library::memory_budget::ResourceMode::Yolo
+    } else {
+        options.resource_mode
+    };
+    let read_cache_frames =
+        resolve_read_cache_frames(options.read_cache_frames, effective_mode, header.frame_count);
+    let mut reader = reader.with_cache_capacity(read_cache_frames);
+    let applied_cache_frames = reader.cache_capacity();
 
     let colour_type = match options.colour_type {
         Some(choice) => choice,
@@ -478,6 +541,7 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         interlace: options.interlace.label(),
         row_filter: options.row_filter.label(),
         compression_level: options.compression_level,
+        read_cache_frames: applied_cache_frames,
         frame_rate: rate.label(),
         first_frame: first,
         last_frame: last,
@@ -741,6 +805,13 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
         None => 0,
     };
 
+    let read_cache_frames = match request.get("read_cache_frames") {
+        Some(value) => field_u64(value).ok_or_else(|| {
+            format!("{OPERATION_NAME}: read_cache_frames must be a whole number")
+        })?,
+        None => 0,
+    };
+
     let name_pattern = match request.get("name_pattern") {
         Some(value) => {
             let pattern = field_text(value)
@@ -776,6 +847,7 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
         None => None,
     };
 
+    let resource_mode = disc_library::memory_budget::shared_config().mode;
     Ok(ExportOptions {
         source: PathBuf::from(source),
         output: PathBuf::from(output),
@@ -785,11 +857,13 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
         row_filter,
         interlace,
         workers,
+        read_cache_frames,
         name_pattern,
         first_frame,
         last_frame,
         frame_rate,
-        yolo: disc_library::memory_budget::shared_config().mode.is_yolo(),
+        resource_mode,
+        yolo: resource_mode.is_yolo(),
     })
 }
 
@@ -805,6 +879,7 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
                 | "row_filter"
                 | "interlace"
                 | "workers"
+                | "read_cache_frames"
                 | "name_pattern"
                 | "first_frame"
                 | "last_frame"
@@ -844,7 +919,7 @@ pub fn validate_defaults(values: &Map<String, Value>) -> Result<(), String> {
         InterlaceChoice::parse(&name)
             .ok_or_else(|| format!("{OPERATION_NAME}: unknown interlace {}", name.trim()))?;
     }
-    for field in ["workers", "first_frame", "last_frame"] {
+    for field in ["workers", "read_cache_frames", "first_frame", "last_frame"] {
         if let Some(value) = values.get(field) {
             field_u64(value)
                 .ok_or_else(|| format!("{OPERATION_NAME}: {field} must be a whole number"))?;
@@ -986,5 +1061,85 @@ mod tests {
         assert!(validate_defaults(&values).is_ok());
         values.insert("frame_rate".into(), json!("slow"));
         assert!(validate_defaults(&values).is_err());
+        values.insert("frame_rate".into(), json!("18446744073709551615.1"));
+        assert!(validate_defaults(&values).is_err());
+        values.remove("frame_rate");
+        values.insert("read_cache_frames".into(), json!(8));
+        assert!(validate_defaults(&values).is_ok());
+        values.insert("read_cache_frames".into(), json!(-1));
+        assert!(validate_defaults(&values).is_err());
+        values.insert("read_cache_frames".into(), json!("many"));
+        assert!(validate_defaults(&values).is_err());
+    }
+
+    #[test]
+    fn extreme_frame_rates_return_a_scoped_error_instead_of_panicking() {
+        for bad in [
+            "18446744073709551615.1",
+            "18446744073709551615.0",
+            "1844674407370955161.9",
+            "99999999999999999999.5",
+            "24. 5",
+        ] {
+            let err = Rate::parse(bad).expect_err(&format!("must reject {bad:?}"));
+            assert!(
+                err.contains("frame_rate"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+        // Largest one-decimal rate that fits in u64 still parses cleanly.
+        let max_one_decimal = Rate::parse("1844674407370955161.5").unwrap();
+        assert_eq!(
+            max_one_decimal,
+            Rate {
+                num: 3_689_348_814_741_910_323,
+                den: 2,
+            }
+        );
+
+        let request: Value = serde_json::from_str(
+            r#"{"source":"/tmp/a.mov","output":"/tmp/out","frame_rate":18446744073709551615.1}"#,
+        )
+        .unwrap();
+        let err = options_from_request(&request).err().expect("overflowing JSON rate must fail");
+        assert!(err.contains("frame_rate"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn read_cache_frames_honors_explicit_values_and_resource_modes() {
+        use disc_library::memory_budget::ResourceMode;
+
+        assert_eq!(
+            resolve_read_cache_frames(0, ResourceMode::Standard, 12),
+            DEFAULT_STANDARD_READ_CACHE_FRAMES
+        );
+        assert_eq!(
+            resolve_read_cache_frames(0, ResourceMode::Performance, 12),
+            DEFAULT_PERFORMANCE_READ_CACHE_FRAMES
+        );
+        assert_eq!(
+            resolve_read_cache_frames(0, ResourceMode::Yolo, 12),
+            DEFAULT_YOLO_MIN_READ_CACHE_FRAMES
+        );
+        assert_eq!(resolve_read_cache_frames(0, ResourceMode::Yolo, 96), 96);
+        assert_eq!(resolve_read_cache_frames(1, ResourceMode::Standard, 12), 2);
+        assert_eq!(resolve_read_cache_frames(9, ResourceMode::Standard, 12), 9);
+        assert_eq!(
+            resolve_read_cache_frames(64, ResourceMode::Performance, 12),
+            64
+        );
+
+        let req = json!({
+            "source": "/tmp/a.mov",
+            "output": "/tmp/out",
+            "read_cache_frames": 12
+        });
+        assert_eq!(options_from_request(&req).unwrap().read_cache_frames, 12);
+        let bad = json!({
+            "source": "/tmp/a.mov",
+            "output": "/tmp/out",
+            "read_cache_frames": -4
+        });
+        assert!(options_from_request(&bad).is_err());
     }
 }

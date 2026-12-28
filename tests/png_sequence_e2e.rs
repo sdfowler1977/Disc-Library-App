@@ -1131,6 +1131,7 @@ fn the_served_surface_exports_a_png_sequence() {
         "row_filter",
         "interlace",
         "workers",
+        "read_cache_frames",
         "name_pattern",
         "first_frame",
         "last_frame",
@@ -1150,6 +1151,7 @@ fn the_served_surface_exports_a_png_sequence() {
     assert_eq!(properties["interlace"]["enum"], json!(["none", "adam7"]));
     assert_eq!(properties["compression_level"]["type"], json!("integer"));
     assert_eq!(properties["workers"]["type"], json!("integer"));
+    assert_eq!(properties["read_cache_frames"]["type"], json!("integer"));
 
     // The served call exports the sequence and the files land on disk.
     let answer = server.call(
@@ -1206,5 +1208,200 @@ fn the_served_surface_exports_a_png_sequence() {
     assert!(
         code >= 400 || refusal.get("error").is_some() || refusal["result"]["isError"] == json!(true),
         "the refused request fails cleanly: {refusal}"
+    );
+}
+
+#[test]
+fn extreme_frame_rate_returns_scoped_error_over_cli_and_rpc_without_blocking_other_tools() {
+    let scratch = Scratch::new("rate-overflow-isolation");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_b64a(&source, &fixture_pictures());
+
+    // 1. CLI: an extreme but valid JSON decimal frame_rate must return a scoped
+    // error, never exit 101 with an overflow panic.
+    let cli_out_dir = root.join("cli-overflow");
+    let raw_payload = format!(
+        r#"{{"source":{},"output":{},"frame_rate":18446744073709551615.1}}"#,
+        serde_json::to_string(&source.to_string_lossy()).unwrap(),
+        serde_json::to_string(&cli_out_dir.to_string_lossy()).unwrap(),
+    );
+    let output = command(&data, &["--png-sequence", &raw_payload])
+        .output()
+        .expect("the CLI runs");
+    assert!(!output.status.success(), "overflowing frame_rate must fail");
+    assert_ne!(
+        output.status.code(),
+        Some(101),
+        "overflowing frame_rate must not panic: {}",
+        combined(&output)
+    );
+    let stderr_text = combined(&output);
+    assert!(
+        stderr_text.contains("frame_rate"),
+        "expected scoped frame_rate refusal: {stderr_text}"
+    );
+    assert!(
+        !stderr_text.contains("attempt to add with overflow")
+            && !stderr_text.contains("panicked at"),
+        "must not panic: {stderr_text}"
+    );
+
+    // 2. Served RPC: 28 consecutive overflowing requests (past the 24-connection
+    // ceiling) must each return a scoped failure without leaking connections or
+    // blocking unrelated tools or valid exports.
+    let server = Server::start(&data);
+    let rpc_refused_dir = root.join("rpc-overflow");
+    let bad_rate_value: Value = serde_json::from_str("18446744073709551615.1").unwrap();
+    for id in 10..38u64 {
+        let (code, reply) = server.post(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "png_sequence",
+                "arguments": {
+                    "source": source.to_string_lossy(),
+                    "output": rpc_refused_dir.to_string_lossy(),
+                    "frame_rate": bad_rate_value,
+                }
+            }
+        }));
+        assert!(
+            code >= 400 || reply.get("error").is_some() || reply["result"]["isError"] == json!(true),
+            "request {id} must fail cleanly with a scoped error: code={code} reply={reply}"
+        );
+    }
+
+    // Unrelated tools/list must still answer completely.
+    let tools = server.tools_list();
+    assert!(
+        tools["tools"]
+            .as_array()
+            .is_some_and(|list| list.iter().any(|t| t["name"] == json!("png_sequence"))),
+        "tools/list must still answer after 28 scoped failures"
+    );
+
+    // A valid export on real material must still succeed cleanly afterward.
+    let valid_dir = root.join("rpc-after-overflow");
+    let answer = server.call(
+        "png_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": valid_dir.to_string_lossy(),
+            "workers": 2,
+            "read_cache_frames": 6,
+        }),
+    );
+    let text = answer["content"]
+        .as_array()
+        .expect("the answer carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(result["frames"], json!(FRAMES));
+    assert_eq!(result["read_cache_frames"], json!(6));
+    let image = decode(&valid_dir.join("frame_00000.png"));
+    assert_eq!(component(&image, 0).samples[0], i64::from(FRAME_REDS[0]));
+}
+
+#[test]
+fn read_cache_frames_is_configurable_via_cli_settings_and_resource_modes() {
+    let scratch = Scratch::new("read-cache-frames");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_b64a(&source, &fixture_pictures());
+
+    // Explicit CLI request value overrides automatic mode sizing.
+    let explicit_dir = root.join("explicit");
+    let report = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": explicit_dir.to_string_lossy(),
+            "read_cache_frames": 7,
+            "workers": 2,
+        }),
+    );
+    assert_eq!(report["read_cache_frames"], json!(7));
+    assert_eq!(report["frames"], json!(FRAMES));
+    let image = decode(&explicit_dir.join("frame_00001.png"));
+    assert_eq!(component(&image, 0).samples[0], i64::from(FRAME_REDS[1]));
+
+    // Automatic sizing follows the active resource mode: Standard (4) < Performance (16) < YOLO (>=32).
+    let std_dir = root.join("mode-standard");
+    let std_payload = json!({
+        "source": source.to_string_lossy(),
+        "output": std_dir.to_string_lossy(),
+    })
+    .to_string();
+    let std_report = cli_ok(
+        &data,
+        &["--memory-budget-mode", "standard", "--png-sequence", &std_payload],
+    );
+    assert_eq!(std_report["read_cache_frames"], json!(4));
+
+    let perf_dir = root.join("mode-performance");
+    let perf_payload = json!({
+        "source": source.to_string_lossy(),
+        "output": perf_dir.to_string_lossy(),
+    })
+    .to_string();
+    let perf_report = cli_ok(
+        &data,
+        &["--memory-budget-mode", "performance", "--png-sequence", &perf_payload],
+    );
+    assert_eq!(perf_report["read_cache_frames"], json!(16));
+
+    let yolo_dir = root.join("mode-yolo");
+    let yolo_payload = json!({
+        "source": source.to_string_lossy(),
+        "output": yolo_dir.to_string_lossy(),
+    })
+    .to_string();
+    let yolo_report = cli_ok(&data, &["--yolo", "--png-sequence", &yolo_payload]);
+    assert!(
+        yolo_report["read_cache_frames"].as_u64().unwrap_or(0) >= 32,
+        "YOLO mode lifts the reader cache cap: {yolo_report}"
+    );
+
+    // Persisted settings registry value applies to subsequent runs.
+    let answer = cli_ok(
+        &data,
+        &["--settings-set", "png_sequence.read_cache_frames=10"],
+    );
+    assert_eq!(answer["key"], json!("png_sequence.read_cache_frames"));
+    assert_eq!(answer["value"], json!(10));
+
+    let saved_dir = root.join("saved-cache");
+    let saved_report = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": saved_dir.to_string_lossy(),
+        }),
+    );
+    assert_eq!(saved_report["read_cache_frames"], json!(10));
+
+    // Invalid read_cache_frames values are refused on both settings and CLI.
+    let settings_err = cli_fails(
+        &data,
+        &["--settings-set", "png_sequence.read_cache_frames=-3"],
+    );
+    assert!(!settings_err.is_empty());
+
+    let bad_payload = json!({
+        "source": source.to_string_lossy(),
+        "output": root.join("bad-cache").to_string_lossy(),
+        "read_cache_frames": "many",
+    })
+    .to_string();
+    let cli_err = cli_fails(&data, &["--png-sequence", &bad_payload]);
+    assert!(
+        cli_err.contains("read_cache_frames"),
+        "expected read_cache_frames refusal: {cli_err}"
     );
 }

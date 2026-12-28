@@ -3543,11 +3543,10 @@ mod capture;
 mod capture_select;
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
-#[cfg(windows)]
-use disc_library::replay_buffer;
-#[cfg(windows)]
 #[path = "../src/streaming_backend/camera.rs"]
 mod streaming_backend;
+#[cfg(windows)]
+use disc_library::replay_buffer;
 
 #[cfg(windows)]
 #[test]
@@ -3899,7 +3898,7 @@ impl ScratchDir {
             .unwrap()
             .subsec_nanos();
         let path = root()
-            .join("target")
+            .join("bloat").join("tmp")
             .join("sota-e2e-scratch")
             .join(format!("{label}-{}-{seq}-{nanos}", std::process::id()));
         fs::create_dir_all(&path).unwrap_or_else(|e| panic!("create scratch {}: {e}", path.display()));
