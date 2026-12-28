@@ -737,7 +737,7 @@ impl Vc3Settings {
         if self.frame_rate.1 == 0 {
             return Err("the frame rate denominator cannot be zero".into());
         }
-        if self.intra_quantisation_bias.abs() > 64 {
+        if !(-64..=64).contains(&self.intra_quantisation_bias) {
             return Err("the intra quantisation bias must stay within +/-64".into());
         }
         if self.slice_count == 0 {
@@ -3651,6 +3651,10 @@ mod tests {
             json!({"bit_depth": "266"}),
             json!({"intra_quantisation_bias": 4294967296i64}),
             json!({"intra_quantisation_bias": -4294967296i64}),
+            json!({"intra_quantisation_bias": i32::MIN}),
+            json!({"intra_quantisation_bias": i32::MAX}),
+            json!({"intra_quantisation_bias": -65}),
+            json!({"intra_quantisation_bias": 65}),
             json!({"quantisation_scale": 65540u64}),
             json!({"quantisation_scale": 3000u64}),
             json!({"max_slice_bytes": 4294967360u64}),
@@ -3662,6 +3666,34 @@ mod tests {
                 Vc3Settings::from_json(&bad).is_err(),
                 "expected Vc3Settings::from_json to refuse {bad}"
             );
+        }
+    }
+
+    #[test]
+    fn intra_quantisation_bias_extremes_return_validation_error_without_panicking() {
+        for bad in [i32::MIN, i32::MIN + 1, -65, 65, i32::MAX] {
+            let settings = Vc3Settings {
+                intra_quantisation_bias: bad,
+                ..Vc3Settings::default()
+            };
+            let err = settings
+                .validate()
+                .expect_err("out-of-range intra_quantisation_bias must fail validation");
+            assert!(
+                err.contains("+/-64"),
+                "unexpected error for bias {bad}: {err}"
+            );
+            let json_err = Vc3Settings::from_json(&json!({"intra_quantisation_bias": bad}))
+                .expect_err("from_json must reject out-of-range intra_quantisation_bias");
+            assert!(
+                json_err.contains("+/-64"),
+                "unexpected from_json error for bias {bad}: {json_err}"
+            );
+        }
+        for good in [-64, 0, 64] {
+            let parsed = Vc3Settings::from_json(&json!({"intra_quantisation_bias": good}))
+                .unwrap_or_else(|e| panic!("bias {good} must be accepted: {e}"));
+            assert_eq!(parsed.intra_quantisation_bias, good);
         }
     }
 

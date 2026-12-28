@@ -1311,6 +1311,10 @@ fn out_of_range_json_integer_settings_are_refused_without_wrapping() {
         json!({"action": "settings", "bitrate_mbps": 4294967481u64}),
         json!({"action": "settings", "intra_quantisation_bias": 4294967296i64}),
         json!({"action": "settings", "intra_quantisation_bias": -4294967296i64}),
+        json!({"action": "settings", "intra_quantisation_bias": i32::MIN}),
+        json!({"action": "settings", "intra_quantisation_bias": i32::MAX}),
+        json!({"action": "settings", "intra_quantisation_bias": -65}),
+        json!({"action": "settings", "intra_quantisation_bias": 65}),
         json!({"action": "settings", "quantisation_scale": 65540u64}),
         json!({"action": "settings", "max_slice_bytes": 4294967360u64}),
         json!({"action": "settings", "frame_rate": 4294967321u64}),
@@ -1323,6 +1327,43 @@ fn out_of_range_json_integer_settings_are_refused_without_wrapping() {
             "expected refusal for out-of-range request {req}"
         );
     }
+}
+
+/// Regression: i32::MIN passed as intra_quantisation_bias must return a scoped
+/// validation error (exit code 1, no panic) and leave subsequent requests healthy.
+#[test]
+fn extreme_i32_min_quantisation_bias_returns_scoped_error_without_panic() {
+    let scratch = ScratchDir::new("i32_min_bias");
+    let output = bin_cmd(scratch.path())
+        .args([
+            "--vc3-codec",
+            &json!({"action": "settings", "intra_quantisation_bias": i32::MIN}).to_string(),
+        ])
+        .output()
+        .expect("run disc-library --vc3-codec with i32::MIN");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected clean scoped exit code 1 (not panic 101), got {:?}; stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("panicked at") && !stderr.contains("attempt to negate with overflow"),
+        "i32::MIN must not panic: {stderr}"
+    );
+    assert!(
+        stderr.contains("+/-64"),
+        "expected +/-64 validation message, got: {stderr}"
+    );
+
+    // Subsequent ordinary request remains healthy.
+    let profiles = cli_ok(scratch.path(), &json!({"action": "profiles"}));
+    assert!(
+        profiles["profiles"].as_array().is_some_and(|a| !a.is_empty()),
+        "profiles must remain available after scoped error: {profiles}"
+    );
 }
 
 /// Regression (Finding 1): 1080i 4:2:2 with alpha selects compatible HD CIDs

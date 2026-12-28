@@ -274,7 +274,6 @@ impl RecordingVideoCodec {
             }
             "prores_4444" | "ap4h" => Ok(Self::ProRes4444),
             "prores_4444_xq" | "ap4x" => Ok(Self::ProRes4444Xq),
-            "avdh" | "vc3" => Ok(Self::DnxHrHq),
             "dnxhr_lb" => Ok(Self::Dnx(DnxProfile::DnxhrLb)),
             "dnxhr_sq" => Ok(Self::Dnx(DnxProfile::DnxhrSq)),
             "dnxhr" | "dnxhr_hq" | "avdn" => Ok(Self::Dnx(DnxProfile::DnxhrHq)),
@@ -16220,6 +16219,71 @@ mod tests {
             .map(|t| t.name.as_str())
             .collect();
         assert_eq!(audio_names, vec!["Sound", "Mic", "Speech Boost"]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vc3_and_avdh_aliases_select_vc3_hr_and_record_valid_vc3_container() {
+        for alias in ["vc3", "VC3", "avdh", "AVdh", "vc3_hr", "dnx_hr"] {
+            assert_eq!(
+                RecordingVideoCodec::parse(alias).unwrap(),
+                RecordingVideoCodec::Vc3Hr,
+                "alias {alias:?} must route to RecordingVideoCodec::Vc3Hr"
+            );
+        }
+        for alias in ["vc3_hd", "dnx_hd"] {
+            assert_eq!(
+                RecordingVideoCodec::parse(alias).unwrap(),
+                RecordingVideoCodec::Vc3Hd,
+                "alias {alias:?} must route to RecordingVideoCodec::Vc3Hd"
+            );
+        }
+
+        // Vc3Hr selected via vc3/avdh must validate for raw .vc3, .mov, .mkv, and .mp4.
+        for alias in ["vc3", "avdh"] {
+            let codec = RecordingVideoCodec::parse(alias).unwrap();
+            for container in [
+                RecordingContainer::Vc3,
+                RecordingContainer::QuickTime,
+                RecordingContainer::Matroska,
+                RecordingContainer::Mp4,
+            ] {
+                codec.validate_for_container(container).unwrap_or_else(|e| {
+                    panic!("{alias} ({codec:?}) must be accepted by {container:?}: {e}")
+                });
+            }
+        }
+
+        // Record a real frame using parsed "vc3" and "avdh" aliases into a raw .vc3 stream.
+        let dir = std::env::temp_dir().join(format!(
+            "disc-vc3-alias-routing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for alias in ["vc3", "avdh"] {
+            let out_path = dir.join(format!("{alias}.vc3"));
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Vc3,
+                64,
+                48,
+                (30, 1),
+                10_000,
+                None,
+            );
+            opts.video_codec = RecordingVideoCodec::parse(alias).unwrap();
+            let mut sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+            sink.push_bgra(&test_frame_bgra(64, 48, 2)).unwrap();
+            sink.finish().unwrap();
+
+            let bytes = std::fs::read(&out_path).unwrap();
+            let decoded = crate::media_pipeline::vc3_mezzanine::decode_vc3_frame(&bytes)
+                .unwrap_or_else(|e| panic!("failed to decode .vc3 recorded via {alias}: {e}"));
+            assert_eq!(decoded.width, 64);
+            assert_eq!(decoded.height, 48);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

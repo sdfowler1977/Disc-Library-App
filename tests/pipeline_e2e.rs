@@ -3790,10 +3790,17 @@ mod queue {
 mod queue_device;
 
 pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry, web_page};
+// The browser source resolves a redirect with the product's own URL rules,
+// and a camera layer registers the capture device behind it. The capture
+// studio sources are shared with the product, so the test build carries the
+// same two modules the product carries.
+pub use disc_library::stream_ingest;
+#[path = "../src/video_capture_device.rs"]
+mod video_capture_device;
 #[cfg(windows)]
 pub use disc_library::{
-    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
-    transport_srt,
+    audio_track_splitter, captions_engine, media_organizer, monitor_picker, motion_graphics,
+    streaming_outputs, transport_rist, transport_srt,
 };
 
 #[cfg(windows)]
@@ -3877,11 +3884,6 @@ mod per_app_audio {
 #[cfg(windows)]
 #[path = "../src/game_capture.rs"]
 mod game_capture;
-
-pub use disc_library::stream_ingest;
-
-#[path = "../src/video_capture_device.rs"]
-mod video_capture_device;
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {

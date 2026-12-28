@@ -60,6 +60,7 @@ pub mod audio_waveform_editor;
 pub mod spectral_editor_defaults;
 pub mod tape_audio;
 pub mod audio_track_splitter;
+pub mod audio_ducking;
 pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod desktop_audio_loopback;
@@ -81,6 +82,7 @@ pub mod render_delay_filter;
 pub mod pgs_subtitles;
 pub mod ui_font;
 pub mod premiere_ingest;
+pub mod radiance_hdr;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;

@@ -546,6 +546,16 @@ impl MkvWriter {
         Ok(())
     }
 
+    /// Flush buffered cluster and output writer bytes to disk during streaming capture.
+    pub fn flush(&mut self) -> R<()> {
+        if !self.direct_blocks {
+            self.flush_cluster()?;
+        }
+        self.writer
+            .flush()
+            .map_err(|e| format!("Flush Matroska stream: {e}"))
+    }
+
     pub fn finish(self, total_duration_ms: Option<u64>) -> R<()> {
         self.finish_with_chapters(total_duration_ms, &[])
     }
