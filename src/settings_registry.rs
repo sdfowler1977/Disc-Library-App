@@ -5197,6 +5197,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "desktop_audio_loopback",
+        "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
+        r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
+    ),
+    (
         "scene_cut",
         "Scene cut, black frame and freeze frame detector and scene cutter (analyze, export, cut; source, output, cut_mode, bitrate_kbps, stream_copy, adaptive_window, black_min_frames, black_spread, black_threshold, block_change_percent, block_delta, block_size, cut_gap_frames, cut_margin_percent, freeze_min_frames, freeze_threshold, histogram_bins, max_frames, overwrite, workers)",
         SCENE_CUT_DEFAULTS_JSON,

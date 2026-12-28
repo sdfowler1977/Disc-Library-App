@@ -561,6 +561,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         crate::output_projector::close_all_native_windows_on_exit();
     }
     crate::dvd_remote_window::close_active_window();
+    crate::desktop_audio_loopback::shutdown();
     let audio_result = crate::per_app_audio::shutdown();
     studio_result.and(audio_result)
 }

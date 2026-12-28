@@ -1997,7 +1997,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
         .args([
             "--transport-srt",
             "live-receive",
-            &json!({"role": "listener", "bind": udp.to_string(), "count": 2, "timeout_ms": 20000})
+            &json!({"role": "listener", "bind": udp.to_string(), "count": 4, "timeout_ms": 20000})
                 .to_string(),
         ])
         .stdout(std::process::Stdio::piped())

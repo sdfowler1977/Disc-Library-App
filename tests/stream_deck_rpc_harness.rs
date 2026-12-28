@@ -849,10 +849,11 @@ fn capture_start_and_studio_status_stay_consistent_on_real_and_failed_starts() {
     });
     fs::write(&clip_path, clip).expect("write real media clip");
     server.ok("encode_profile", json!({"codec":"hevc","preference":"software"}));
-    server.ok("source_switch", json!({"kind":"media","id":clip_path}));
+    server.ok("scene_new", json!({"name":"Consistent","width":128,"height":96}));
+    server.ok("source_switch", json!({"kind":"media","id":clip_path,"scene":"Consistent"}));
     server.ok(
         "source_switch",
-        json!({"kind":"color","id":"c1","layer":"backdrop"}),
+        json!({"kind":"color","id":"c1","layer":"backdrop","scene":"Consistent"}),
     );
 
     // 1. Successful start must immediately be visible as running=true on studio_status

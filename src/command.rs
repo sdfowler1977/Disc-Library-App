@@ -171,6 +171,16 @@ pub fn cli(a: &[String]) -> R<String> {
             // A one-shot process must retain the endpoint and writer until interruption.
             return crate::per_app_audio::wait_for_console(result["label"].as_str().ok_or("Missing track label")?).map(|r| r.to_string());
         }
+        if name == "desktop_audio_loopback" && result["running"] == true {
+            // A one-shot CLI process cannot leave a process-local worker alive after exit:
+            // complete the requested duration or stay alive until SIGINT/SIGTERM/Ctrl-C,
+            // finalize the WAV on disk, and return the truthful final capture report.
+            let label = result["label"]
+                .as_str()
+                .ok_or("Missing desktop audio session label")?;
+            return disc_library::desktop_audio_loopback::wait_for_console(label)
+                .map(|r| r.to_string());
+        }
         if watch_start {
             println!("{result}");
             std::io::Write::flush(&mut std::io::stdout()).map_err(|e| e.to_string())?;
