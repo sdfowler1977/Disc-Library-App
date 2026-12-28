@@ -29232,6 +29232,42 @@ mod operation_tests {
     }
 
     #[test]
+    fn halftone_preview_charges_samples_and_retains_the_display_buffer() {
+        use crate::memory_budget::{enter_local_config, reserve_dispatch, BudgetConfig, Ceiling};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("halftone-preview-budget");
+        let source = data.path.join("source.ppm");
+        let mut ppm = b"P6\n128 128\n255\n".to_vec();
+        const PIXELS: u64 = 128 * 128;
+        ppm.extend(vec![128; PIXELS as usize * 3]);
+        fs::write(&source, ppm).unwrap();
+        let request = serde_json::json!({"source": source, "workers": 1});
+        let preview = crate::engine_cli::halftone_preview(&request).unwrap();
+        let mut policy = crate::memory_budget::shared_system_policy();
+        policy.ceiling = Ceiling::Bytes(4 * PIXELS);
+        let held_on_return = reserve_dispatch(&policy, 1, None).is_err();
+        let frame = halftone_frame_for_canvas(preview).unwrap();
+        assert_eq!(frame.rgba.len() as u64, 4 * PIXELS);
+        let held_on_canvas = reserve_dispatch(&policy, 1, None).is_err();
+        drop(frame);
+        {
+            // Decoding fits, but the RGB planes and four 16-bit samples per
+            // pixel cannot coexist under this ceiling.
+            let _limited = enter_local_config(BudgetConfig {
+                ceiling: Ceiling::Bytes(13 * PIXELS),
+                ..BudgetConfig::default()
+            });
+            let err = crate::engine_cli::halftone_preview(&request).err();
+            assert!(
+                held_on_return && held_on_canvas && err.is_some(),
+                "RGBA reserved on return={held_on_return}, on canvas={held_on_canvas}, sample refusal={err:?}"
+            );
+            let err = err.unwrap();
+            assert!(err.contains("preview") && err.contains("sample"), "{err}");
+        }
+    }
+
+    #[test]
     fn the_halftone_panel_previews_the_screen_and_reads_the_receipt() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("halftone-panel");
@@ -29329,6 +29365,9 @@ mod operation_tests {
         // The screen view opens over the panel and closes again.
         app.action("op:halftone-view").unwrap();
         app.draw(&mut canvas);
+        if let Ok(path) = std::env::var("DISC_HALFTONE_PREVIEW_SNAPSHOT") {
+            canvas.save_snapshot(&path, "Halftone screen");
+        }
         assert!(
             app.hits.iter().any(|hit| hit.action == "op:halftone-close"),
             "the screen view does not close"

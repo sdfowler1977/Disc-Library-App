@@ -1467,18 +1467,68 @@ mod tests {
     }
 
     #[test]
+    fn diffusion_respects_the_supplied_policy_before_changing_pixels() {
+        let mut limited = policy();
+        limited.mode = crate::memory_budget::ResourceMode::Standard;
+        // Just short of two rows of four f64 separations.
+        limited.ceiling = crate::memory_budget::Ceiling::Bytes(64 * 4 * 2 * 8 - 1);
+        let mut settings = Settings {
+            mode: ColorMode::Cmyk,
+            dither: DitherMode::ErrorDiffusion,
+            workers: 1,
+            ..Settings::default()
+        };
+        let original = flat_picture(64, 2, 128);
+        let mut rgba = original.clone();
+        let err = screen_bytes(&mut rgba, 64, 2, &settings, 0, &limited)
+            .expect_err("diffusion rows must fit the caller's policy");
+        assert!(err.contains("diffusion") && err.contains("4096"), "{err}");
+        assert_eq!(rgba, original);
+
+        let pixel = crate::video_filters::Sample16::default();
+        let mut samples = vec![pixel; 128];
+        let err = screen_samples(&mut samples, 64, 2, &settings, 0, &limited)
+            .expect_err("the same budget applies at 16 bits");
+        assert!(err.contains("diffusion"), "{err}");
+        assert_eq!(samples, vec![pixel; 128]);
+
+        for mode in [DitherMode::None, DitherMode::Ordered] {
+            settings.dither = mode;
+            let report = screen_bytes(&mut rgba, 64, 2, &settings, 0, &limited).unwrap();
+            assert_eq!(report.pixels, 128);
+        }
+    }
+
+    #[test]
+    fn explicit_workers_override_automatic_policy_in_every_mode() {
+        use crate::memory_budget::ResourceMode;
+        let mut active = policy();
+        let cores = active.runtime_limits().cpu_cores;
+        for mode in [ResourceMode::Standard, ResourceMode::Performance, ResourceMode::Yolo] {
+            active.mode = mode;
+            assert_eq!(effective_workers(cores + 10, cores + 1, &active), cores + 1);
+        }
+        assert_eq!(effective_workers(cores + 10, 0, &active), cores);
+    }
+
+    #[test]
     fn the_colour_mode_separates_the_picture() {
         let settings = Settings::from_json(&json!({"mode": "monochrome"})).expect("settings");
         let mut picture = flat_picture(16, 16, 128);
         let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy()).expect("screen");
         assert_eq!(report.inks, 1);
         assert_eq!(settings.mode.inks(), &["ink"]);
+        assert_eq!(report.to_json(&settings)["inks"][0]["name"], "ink");
 
         let settings = Settings::from_json(&json!({"mode": "cmyk"})).expect("settings");
         let mut picture = flat_picture(16, 16, 128);
         let report = screen_bytes(&mut picture, 16, 16, &settings, 0, &policy()).expect("screen");
         assert_eq!(report.inks, 4);
         assert_eq!(settings.mode.inks(), &["cyan", "magenta", "yellow", "black"]);
+        let receipt = report.to_json(&settings);
+        for (index, name) in ["cyan", "magenta", "yellow", "black"].iter().enumerate() {
+            assert_eq!(receipt["inks"][index]["name"], *name);
+        }
     }
 
     #[test]

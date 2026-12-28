@@ -1377,6 +1377,48 @@ fn a_sixteen_bit_png_preserves_sixteen_bit_sample_precision_end_to_end() {
     );
 }
 
+#[test]
+fn diffusion_budget_refusal_is_scoped_on_cli_and_served_rpc() {
+    let home = ScratchDir::new("diffusion-budget");
+    let source = home.join("wide.ppm");
+    write_ppm_rows(&source, &vec![vec![[64, 128, 192]; 8192]; 2]);
+    // The CMYK diffusion rows alone fit, but not alongside the decoded PPM.
+    let ceiling = 8192 * 4 * 2 * 8;
+    let saved = bin_cmd(&home)
+        .args(["--settings-set", &format!("memory_budget.ceiling_bytes={ceiling}")])
+        .output()
+        .unwrap();
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+    let output = home.join("screen.ppm");
+    let mut request = json!({
+        "source": source, "output": output, "mode": "cmyk", "dither": "error_diffusion"
+    });
+    let err = cli_err(&home, &request);
+    assert!(err.contains("diffusion") && err.contains("ceiling"), "{err}");
+    assert!(!output.exists());
+
+    let server = ServeHarness::start(&home);
+    let err = server.call_err(request.clone());
+    assert!(err.contains("diffusion") && err.contains("ceiling"), "{err}");
+    assert!(!output.exists());
+    assert!(server.tool_names().iter().any(|name| name == "color_scopes"));
+    request["dither"] = json!("ordered");
+    let result = server.call_ok(request.clone());
+    assert_eq!(result["halftone"]["pixels"], 8192 * 2);
+    assert_eq!(read_ppm(&output).2.len(), 8192 * 2);
+
+    request["dither"] = json!("error_diffusion");
+    request["output"] = json!(home.join("uncapped.ppm"));
+    let uncapped = bin_cmd(&home)
+        .args(["--yolo", "--halftone-print", &request.to_string()])
+        .output()
+        .unwrap();
+    assert!(uncapped.status.success(), "{}", String::from_utf8_lossy(&uncapped.stderr));
+    let result: Value = serde_json::from_slice(&uncapped.stdout).unwrap();
+    assert_eq!(result["halftone"]["pixels"], 8192 * 2);
+    assert_eq!(result["halftone"]["dither"], "error_diffusion");
+}
+
 /// Requests with `cell_size` and `workers` above 64 succeed end-to-end over
 /// both CLI and served MCP RPC with no artificial cap in the published schema,
 /// and a scoped error leaves no partial output and does not impair later calls.
@@ -1504,6 +1546,13 @@ fn cell_size_and_workers_above_64_work_over_cli_and_rpc() {
     let yolo_res: Value = serde_json::from_slice(&yolo_out.stdout).expect("YOLO JSON");
     assert_eq!(yolo_res["halftone"]["cell_size"], json!(96));
     assert_eq!(yolo_res["halftone"]["workers"], json!(96));
+    let mut standard_req = yolo_req.clone();
+    standard_req["output"] = json!(home.join("standard.ppm"));
+    let standard = cli_ok(&home, &standard_req);
+    assert_eq!(standard["halftone"]["workers"], 96);
+    standard_req["output"] = json!(home.join("standard-rpc.ppm"));
+    let served = server.call_ok(standard_req);
+    assert_eq!(served["halftone"]["workers"], 96);
     let mut tall_expected = Vec::new();
     for (y, row) in tall_rows.iter().enumerate() {
         tall_expected.extend(reference_row(
