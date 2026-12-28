@@ -7733,6 +7733,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "webp_sequence" => Some("webp_sequence."),
+        "qoi_sequence" => Some("qoi_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
@@ -8419,6 +8420,7 @@ pub(crate) fn run_operation(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
+        "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))

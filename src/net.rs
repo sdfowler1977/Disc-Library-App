@@ -509,6 +509,12 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
             }
+            "qoi_sequence" => {
+                props["sources"] = json!({"type":["object","array"]});
+                // An edit decision list spans lines, so the timeline text is
+                // a multiline string rather than a single one.
+                props["text"] = json!({"type":"string","format":"multiline"});
+            }
             "video_filters" => {
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});

@@ -4902,6 +4902,9 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "webp_sequence",
         "WebP image sequence export (source, output, mode, quality, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
+        "qoi_sequence",
+        "QOI image sequence export (source, output, text, fps, denominator, sources, name, number_start, number_width, channels, colorspace, alpha, source_alpha, frame_start, frame_count, frame_rate)",
+        r#"{"channels":"rgb","colorspace":"srgb","alpha":"keep","source_alpha":"auto","frame_rate":"source","name":"frame","number_start":1,"number_width":4,"frame_start":0,"frame_count":0,"fps":0,"denominator":1}"#,
     ),
     (
         "keyframe_motion",
@@ -5722,6 +5725,50 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "webp_sequence.digits", "Digits the written WebP file names carry", ValueType::Int, Unit::None,
         SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
     ));
+        "qoi_sequence.channels", "QOI sequence channel layout", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb".into()),
+        Rule::Choice(&["rgb", "rgba"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.colorspace", "QOI sequence colour space", ValueType::Text, Unit::Choice,
+        SettingValue::Text("srgb".into()),
+        Rule::Choice(&["srgb", "linear"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.alpha", "QOI sequence colour against the alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "premultiplied", "straight", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.source_alpha", "How the QOI sequence source stores colour against its alpha channel", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "straight", "premultiplied"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.frame_rate", "QOI sequence frame rate", ValueType::Text, Unit::None,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "qoi_sequence.name", "QOI sequence file name", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    for (key, label, value) in [
+        ("qoi_sequence.number_start", "Number of the first QOI sequence file", 1),
+        ("qoi_sequence.number_width", "Digits the QOI sequence file numbers carry", 4),
+        ("qoi_sequence.frame_start", "First source frame the QOI sequence writes", 0),
+        ("qoi_sequence.frame_count", "Source frames the QOI sequence writes, zero for every frame", 0),
+        ("qoi_sequence.fps", "Rate the QOI sequence timeline is measured on, zero for the source's own rate", 0),
+        ("qoi_sequence.denominator", "Denominator of the QOI sequence timeline rate", 1),
+    ] {
+        entries.push(descriptor(
+            key, label, ValueType::Int, Unit::None,
+            SettingValue::Int(value), Rule::NonNegativeU32, BOTH_MODES, 2,
+        ));
+    }
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
         ("time_remap.window_radius", "Motion window radius (automatic by default)"),
@@ -8872,6 +8919,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("alpha_channel_export.")
         || key == "webp_sequence"
         || key.starts_with("webp_sequence.")
+        || key == "qoi_sequence"
+        || key.starts_with("qoi_sequence.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"
