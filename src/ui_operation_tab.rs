@@ -9841,6 +9841,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "dlna" {
+            let lines = format_dlna_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if matches!(
             kind,
             "audio_loudness" | "audio_mastering" | "audio_route" | "speech_boost" | "live_voice_chain"
@@ -10039,6 +10045,7 @@ fn operation_result_lines(
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
+                | "dlna"
                 | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
@@ -10068,6 +10075,172 @@ fn operation_result_lines(
         return Some((lines, "Readout"));
     }
     None
+}
+
+fn format_dlna_lines(resp: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(status) = resp["status"].as_str() {
+        let degraded = resp["degraded"].as_bool().unwrap_or(false)
+            || matches!(resp["ssdp_status"].as_str(), Some("failed" | "degraded"))
+            || matches!(status, "degraded" | "degraded_elsewhere");
+        let headline = match status {
+            "running" => "Media server: running",
+            "running_elsewhere" => "Media server: running (another process)",
+            "degraded" => "Media server: degraded (HTTP running · SSDP discovery degraded)",
+            "degraded_elsewhere" => {
+                "Media server: degraded in another process (HTTP running · SSDP discovery degraded)"
+            }
+            "already_running" if degraded => {
+                "Media server: already running (degraded · SSDP discovery degraded)"
+            }
+            "already_running" => "Media server: already running",
+            "stopped" => "Media server: stopped",
+            "not_running" => "Media server: not running",
+            "playing" => "Playback: playing",
+            "ok" => "Control: ok",
+            other => other,
+        };
+        push_wrapped(&mut lines, headline.to_owned());
+        if let Some(name) = resp["server_name"].as_str().filter(|s| !s.is_empty()) {
+            if let Some(url) = resp["base_url"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Server: {name}  ·  {url}"));
+            } else {
+                push_wrapped(&mut lines, format!("Server: {name}"));
+            }
+        } else if let Some(url) = resp["base_url"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("URL: {url}"));
+        }
+        if let Some(http_port) = resp["http_port"].as_u64() {
+            let http_state = resp["http_status"].as_str().unwrap_or("running");
+            push_wrapped(&mut lines, format!("HTTP media port: {http_port} ({http_state})"));
+        }
+        if let Some(ssdp_status) = resp["ssdp_status"].as_str() {
+            let port_note = resp["ssdp_port"]
+                .as_u64()
+                .map(|port| format!(" (UDP port {port})"))
+                .unwrap_or_default();
+            match ssdp_status {
+                "failed" => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: failed{port_note}"));
+                    if let Some(error) = resp["ssdp_error"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("SSDP error: {error}"));
+                    }
+                    push_wrapped(
+                        &mut lines,
+                        "Scope: HTTP media serving and library browsing remain active".to_owned(),
+                    );
+                }
+                "degraded" => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: degraded{port_note}"));
+                    if let Some(failures) = resp["ssdp_send_failures"].as_u64().filter(|&n| n > 0) {
+                        push_wrapped(&mut lines, format!("SSDP send failures: {failures}"));
+                    }
+                    if let Some(error) = resp["ssdp_error"].as_str().filter(|s| !s.is_empty()) {
+                        push_wrapped(&mut lines, format!("SSDP error: {error}"));
+                    }
+                    push_wrapped(
+                        &mut lines,
+                        "Scope: HTTP media serving and library browsing remain active".to_owned(),
+                    );
+                }
+                "running" => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: active{port_note}"));
+                }
+                other => {
+                    push_wrapped(&mut lines, format!("SSDP discovery: {other}{port_note}"));
+                }
+            }
+        } else if let Some(error) = resp["ssdp_error"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("SSDP error: {error}"));
+        }
+        if let Some(count) = resp["object_count"].as_u64() {
+            let root = resp["library_root"].as_str().unwrap_or("");
+            if root.is_empty() {
+                push_wrapped(&mut lines, format!("Library: {count} object(s)"));
+            } else {
+                push_wrapped(&mut lines, format!("Library: {count} object(s)  ·  {root}"));
+            }
+        }
+        if let Some(mode) = resp["resource_mode"].as_str() {
+            let max_conn = resp["max_connections"]
+                .as_u64()
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "uncapped".to_owned());
+            let active = resp["active_connections"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Budget: {mode}  ·  Connections: {active}/{max_conn}"),
+            );
+            if let (Some(stack), Some(io_buf), Some(hdr), Some(req_buf), Some(req_chunk)) = (
+                resp["connection_stack_bytes"].as_u64(),
+                resp["connection_io_buffer_bytes"].as_u64(),
+                resp["header_working_set_bytes"].as_u64(),
+                resp["request_buffer_bytes"].as_u64(),
+                resp["request_chunk_bytes"].as_u64(),
+            ) {
+                let r_ms = resp["read_timeout_ms"].as_u64().unwrap_or(0);
+                let w_ms = resp["write_timeout_ms"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Buffers: stack {stack} B · io {io_buf} B · header {hdr} B · req {req_buf}/{req_chunk} B · timeout {r_ms}/{w_ms} ms"
+                    ),
+                );
+            }
+        }
+        if status == "playing" {
+            if let Some(renderer) = resp["renderer"].as_str() {
+                push_wrapped(&mut lines, format!("Renderer: {renderer}"));
+            }
+            if let Some(title) = resp["title"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Title: {title}"));
+            }
+            if let Some(url) = resp["url"].as_str() {
+                push_wrapped(&mut lines, format!("Stream: {url}"));
+            }
+        } else if status == "ok" {
+            if let (Some(renderer), Some(command)) =
+                (resp["renderer"].as_str(), resp["command"].as_str())
+            {
+                push_wrapped(&mut lines, format!("Renderer: {renderer}  ·  Command: {command}"));
+            }
+        }
+        return lines;
+    }
+    if let Some(objects) = resp["objects"].as_array() {
+        let count = resp["count"].as_u64().unwrap_or(objects.len() as u64);
+        if let Some(filter) = resp["filter"].as_str() {
+            push_wrapped(&mut lines, format!("Search \"{filter}\": {count} match(es)"));
+        } else {
+            let oid = resp["object_id"].as_str().unwrap_or("0");
+            push_wrapped(&mut lines, format!("Browse {oid}: {count} item(s)"));
+        }
+        for object in objects {
+            let id = object["id"].as_str().unwrap_or("");
+            let title = object["title"].as_str().unwrap_or("");
+            let kind = if object["container"].as_bool() == Some(true) {
+                "folder"
+            } else {
+                object["mime"].as_str().unwrap_or("media")
+            };
+            push_wrapped(&mut lines, format!("[{id}] {title}  ·  {kind}"));
+        }
+        return lines;
+    }
+    if let Some(renderers) = resp["renderers"].as_array() {
+        let count = resp["count"].as_u64().unwrap_or(renderers.len() as u64);
+        push_wrapped(&mut lines, format!("Renderers: {count}"));
+        for renderer in renderers {
+            let name = renderer["friendly_name"].as_str().unwrap_or("Renderer");
+            let url = renderer["description_url"].as_str().unwrap_or("");
+            if url.is_empty() {
+                push_wrapped(&mut lines, name.to_owned());
+            } else {
+                push_wrapped(&mut lines, format!("{name}  ·  {url}"));
+            }
+        }
+    }
+    lines
 }
 
 fn format_video_capture_device_lines(resp: &OperationValue) -> Vec<String> {
@@ -11715,6 +11888,7 @@ impl OperationPanel {
                 | "dvd_nav"
                 | "dvd_remote"
                 | "network_delivery"
+                | "dlna"
                 | "memory_budget"
                 | "autopilot"
                 | "library_catalog"
@@ -13529,6 +13703,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "dlna"
                 || value == "watch_folder_auto_convert"
                 || value == "premiere_ingest"
                 || value == "radio_podcast"
@@ -15729,6 +15904,8 @@ impl App {
                             format_jpeg2000_lines(&v).join("\n")
                         } else if self.operation.kind == "bmp_sequence" {
                             format_bmp_sequence_lines(&v).join("\n")
+                        } else if self.operation.kind == "dlna" {
+                            format_dlna_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -19638,6 +19815,300 @@ mod operation_tests {
             let path = PathBuf::from(root).join(format!("{name}.png"));
             canvas.save_snapshot(path.to_str().unwrap(), name);
         }
+    }
+    #[test]
+    fn merged_operations_keep_dlna_and_premiere_ingest_controls_defaults_and_errors() {
+        use sha2::{Digest, Sha256};
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dlna-premiere-merge");
+        // The real declaration parses as JSON, carries both entries, and its
+        // content digest matches the canonical sorted-key body.
+        let widget: OperationValue = serde_json::from_str(OPERATION_WIDGET).expect("widget JSON");
+        let controls = widget["controls"].as_object().expect("controls");
+        assert_eq!(controls["dlna"]["label"], "Media server");
+        assert_eq!(controls["premiere_ingest"]["label"], "Premiere ingest");
+        for kind in [
+            "dlna",
+            "premiere_ingest",
+            "cd_rip",
+            "jpeg2000",
+            "radio_podcast",
+            "audio_track_splitter",
+        ] {
+            assert!(controls.contains_key(kind), "operations widget lost {kind}");
+            assert!(operation_names().contains(&kind), "operation list lost {kind}");
+        }
+        let mut body = widget.clone();
+        let declared = body
+            .as_object_mut()
+            .unwrap()
+            .remove("content_digest")
+            .expect("content digest");
+        let computed = format!(
+            "sha256:{:x}",
+            Sha256::digest(serde_json::to_string(&body).unwrap().as_bytes())
+        );
+        assert_eq!(declared, computed, "operations widget digest is stale");
+
+        // Both operations keep their error rendering.
+        for kind in ["dlna", "premiere_ingest"] {
+            let (lines, heading) = operation_result_lines(kind, None, "Error: refused here")
+                .unwrap_or_else(|| panic!("{kind} error rendering"));
+            assert_eq!(heading, "Details");
+            assert!(lines.iter().any(|l| l.contains("Error: refused here")), "{kind}: {lines:?}");
+        }
+
+        // Both default to their status action, and the DLNA status runs
+        // through the real dispatch from the UI.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        fs::write(
+            data.path.join("studio.json"),
+            format!(r#"{{"overrides":{{"dlna.http_port":{port}}}}}"#),
+        )
+        .unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        assert_eq!(app.operation.action, "status");
+        app.action("op:kind:dlna").unwrap();
+        assert_eq!(app.operation.action, "status");
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect("dlna status")["status"],
+            "stopped",
+            "{}",
+            app.operation.result
+        );
+    }
+    #[test]
+    fn dlna_gui_surfaces_ssdp_bind_failure_and_keeps_http_and_browse_working() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dlna-ssdp-gui-failure");
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = crate::dlna::stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let library = data.path.join("library");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("sample.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        let occupied = std::net::UdpSocket::bind("0.0.0.0:0").expect("occupy UDP port");
+        let ssdp_port = occupied.local_addr().unwrap().port();
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = free.local_addr().unwrap().port();
+        drop(free);
+
+        fs::write(
+            data.path.join("studio.json"),
+            serde_json::json!({
+                "overrides": {
+                    "dlna.http_port": http_port,
+                    "dlna.ssdp_port": ssdp_port,
+                    "dlna.library_root": library.display().to_string(),
+                    "dlna.advertise_interval_seconds": 3600,
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dlna").unwrap();
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna start response");
+        assert_eq!(resp["status"], "degraded", "{resp}");
+        assert_eq!(resp["degraded"], true, "{resp}");
+        assert_eq!(resp["http_status"], "running", "{resp}");
+        assert_eq!(resp["ssdp_status"], "failed", "{resp}");
+        assert_eq!(resp["ssdp_bound"], false, "{resp}");
+        assert_eq!(resp["discovery_available"], false, "{resp}");
+        let ssdp_error = resp["ssdp_error"].as_str().expect("ssdp_error").to_owned();
+        assert!(ssdp_error.contains(&ssdp_port.to_string()), "{ssdp_error}");
+
+        let (lines, heading) =
+            operation_result_lines("dlna", Some(resp), &app.operation.result)
+                .expect("dlna GUI details format");
+        assert_eq!(heading, "Details");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "GUI readout must format human-readable lines, not raw JSON: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("degraded")),
+            "GUI must show degraded status: {lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("SSDP discovery: failed") && l.contains(&ssdp_port.to_string())),
+            "GUI must show SSDP discovery failure and port: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("SSDP error:")),
+            "GUI must surface the SSDP error detail: {lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("HTTP media serving")),
+            "GUI must report that HTTP serving stays active: {lines:?}"
+        );
+        app.draw(&mut canvas);
+
+        // Status action in GUI reports the same SSDP failure.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let status_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna status response");
+        assert_eq!(status_resp["status"], "degraded", "{status_resp}");
+        assert_eq!(status_resp["ssdp_status"], "failed", "{status_resp}");
+        assert_eq!(status_resp["ssdp_error"], ssdp_error, "{status_resp}");
+
+        // Browse still succeeds through GUI while SSDP is failed.
+        app.action("op:action:browse").unwrap();
+        execute(&mut app, &mut canvas);
+        let browse_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna browse response");
+        assert_eq!(browse_resp["count"], 1, "{browse_resp}");
+
+        // Stop cleanly through GUI.
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect("dlna stop")["status"],
+            "stopped"
+        );
+        drop(occupied);
+    }
+    #[test]
+    fn dlna_resource_settings_are_configurable_in_ui_and_reflected_by_running_server() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dlna-resource-ui");
+        struct StopGuard;
+        impl Drop for StopGuard {
+            fn drop(&mut self) {
+                let _ = crate::dlna::stop_server();
+            }
+        }
+        let _stop_guard = StopGuard;
+
+        let library = data.path.join("library");
+        fs::create_dir_all(&library).unwrap();
+        fs::write(library.join("sample.wav"), b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+
+        let free_http = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let http_port = free_http.local_addr().unwrap().port();
+        drop(free_http);
+        let free_udp = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let ssdp_port = free_udp.local_addr().unwrap().port();
+        drop(free_udp);
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+
+        // Confirm every DLNA resource parameter is listed in the Broadcast & Output UI settings tab.
+        let broadcast_keys: Vec<&'static str> = app
+            .settings_category_keys(1)
+            .into_iter()
+            .map(|view| view.key)
+            .collect();
+        for key in [
+            "dlna.connection_stack_bytes",
+            "dlna.connection_io_buffer_bytes",
+            "dlna.header_working_set_bytes",
+            "dlna.read_timeout_ms",
+            "dlna.write_timeout_ms",
+            "dlna.ssdp_read_timeout_ms",
+            "dlna.request_buffer_bytes",
+            "dlna.request_chunk_bytes",
+        ] {
+            assert!(
+                broadcast_keys.contains(&key),
+                "UI Settings tab missing {key}"
+            );
+        }
+
+        // Configure the resource parameters through the UI settings path.
+        app.apply_studio_json_setting("dlna.http_port", &http_port.to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.ssdp_port", &ssdp_port.to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.library_root", &library.display().to_string())
+            .unwrap();
+        app.apply_studio_json_setting("dlna.advertise_interval_seconds", "3600")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.connection_stack_bytes", "3145728")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.connection_io_buffer_bytes", "131072")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.header_working_set_bytes", "32768")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.read_timeout_ms", "15000")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.write_timeout_ms", "20000")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.request_buffer_bytes", "16384")
+            .unwrap();
+        app.apply_studio_json_setting("dlna.request_chunk_bytes", "2048")
+            .unwrap();
+
+        // Start the server through the Operations tab and confirm the UI readout
+        // reports the configured resource parameters.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dlna").unwrap();
+        app.action("op:action:start").unwrap();
+        app.draw(&mut canvas);
+        execute(&mut app, &mut canvas);
+
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("dlna start response");
+        assert_eq!(resp["connection_stack_bytes"], 3_145_728, "{resp}");
+        assert_eq!(resp["connection_io_buffer_bytes"], 131_072, "{resp}");
+        assert_eq!(resp["header_working_set_bytes"], 32_768, "{resp}");
+        assert_eq!(resp["read_timeout_ms"], 15_000, "{resp}");
+        assert_eq!(resp["write_timeout_ms"], 20_000, "{resp}");
+        assert_eq!(resp["request_buffer_bytes"], 16_384, "{resp}");
+        assert_eq!(resp["request_chunk_bytes"], 2_048, "{resp}");
+
+        let (lines, heading) =
+            operation_result_lines("dlna", Some(resp), &app.operation.result)
+                .expect("dlna GUI details");
+        assert_eq!(heading, "Details");
+        assert!(
+            lines.iter().any(|l| l.contains("Buffers:") && l.contains("3145728")),
+            "GUI readout should display configured resource parameters: {lines:?}"
+        );
+
+        app.action("op:action:stop").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            app.operation.last_response.as_ref().expect("dlna stop")["status"],
+            "stopped"
+        );
     }
     #[test]
     fn per_app_audio_form_scopes_targets_codec_options_and_overwrite() {
