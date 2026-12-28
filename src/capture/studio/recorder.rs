@@ -445,16 +445,10 @@ impl AdSkipDebounceConfig {
             resume = n;
         }
 
-        if (settings.ad_skip_enter_frames_explicit
-            || settings.ad_skip_enter_frames != DEFAULT_AD_SKIP_ENTER_FRAMES)
-            && settings.ad_skip_enter_frames >= 1
-        {
+        if settings.ad_skip_enter_frames_explicit && settings.ad_skip_enter_frames >= 1 {
             enter = settings.ad_skip_enter_frames;
         }
-        if (settings.ad_skip_resume_frames_explicit
-            || settings.ad_skip_resume_frames != DEFAULT_AD_SKIP_RESUME_FRAMES)
-            && settings.ad_skip_resume_frames >= 1
-        {
+        if settings.ad_skip_resume_frames_explicit && settings.ad_skip_resume_frames >= 1 {
             resume = settings.ad_skip_resume_frames;
         }
         Self::new(enter, resume)
@@ -519,52 +513,59 @@ impl LiveAdSkipTracker {
         chapter_markers: &mut Vec<CaptureChapterMarker>,
     ) -> Option<bool> {
         let mut gate_change = None;
-        if visual == VisualKind::CommercialAd {
-            self.ad_streak = self.ad_streak.saturating_add(1);
-            self.content_streak = 0;
-            if !self.in_ad_break && self.ad_streak >= self.config.enter_frames {
-                self.in_ad_break = true;
-                if self.auto_skip_ads {
-                    gate_change = Some(true);
+        match visual {
+            VisualKind::CommercialAd => {
+                self.ad_streak = self.ad_streak.saturating_add(1);
+                self.content_streak = 0;
+                if !self.in_ad_break && self.ad_streak >= self.config.enter_frames {
+                    self.in_ad_break = true;
+                    if self.auto_skip_ads {
+                        gate_change = Some(true);
+                    }
+                    if self.auto_chapter_markers {
+                        chapter_markers.push(CaptureChapterMarker {
+                            pts_ms,
+                            label: if self.auto_skip_ads {
+                                "Commercial Break (Auto-Skipped)".into()
+                            } else {
+                                "Commercial Break Detected".into()
+                            },
+                            kind: "commercial_start".into(),
+                        });
+                    }
                 }
-                if self.auto_chapter_markers {
+            }
+            VisualKind::ActiveVideo => {
+                self.content_streak = self.content_streak.saturating_add(1);
+                self.ad_streak = 0;
+                if self.in_ad_break && self.content_streak >= self.config.resume_frames {
+                    self.in_ad_break = false;
+                    gate_change = Some(false);
+                    if self.auto_chapter_markers {
+                        chapter_markers.push(CaptureChapterMarker {
+                            pts_ms,
+                            label: "Program Resumed".into(),
+                            kind: "program_resume".into(),
+                        });
+                    }
+                } else if self.auto_chapter_markers
+                    && self.last_visual_kind == Some(VisualKind::Black)
+                    && pts_ms > 3_000
+                    && chapter_markers
+                        .last()
+                        .is_none_or(|m| pts_ms.saturating_sub(m.pts_ms) >= 15_000)
+                {
+                    let idx = chapter_markers.len() + 1;
                     chapter_markers.push(CaptureChapterMarker {
                         pts_ms,
-                        label: if self.auto_skip_ads {
-                            "Commercial Break (Auto-Skipped)".into()
-                        } else {
-                            "Commercial Break Detected".into()
-                        },
-                        kind: "commercial_start".into(),
+                        label: format!("Chapter {idx}"),
+                        kind: "black_transition".into(),
                     });
                 }
             }
-        } else if visual == VisualKind::ActiveVideo {
-            self.content_streak = self.content_streak.saturating_add(1);
-            self.ad_streak = 0;
-            if self.in_ad_break && self.content_streak >= self.config.resume_frames {
-                self.in_ad_break = false;
-                gate_change = Some(false);
-                if self.auto_chapter_markers {
-                    chapter_markers.push(CaptureChapterMarker {
-                        pts_ms,
-                        label: "Program Resumed".into(),
-                        kind: "program_resume".into(),
-                    });
-                }
-            } else if self.auto_chapter_markers
-                && self.last_visual_kind == Some(VisualKind::Black)
-                && pts_ms > 3_000
-                && chapter_markers
-                    .last()
-                    .is_none_or(|m| pts_ms.saturating_sub(m.pts_ms) >= 15_000)
-            {
-                let idx = chapter_markers.len() + 1;
-                chapter_markers.push(CaptureChapterMarker {
-                    pts_ms,
-                    label: format!("Chapter {idx}"),
-                    kind: "black_transition".into(),
-                });
+            VisualKind::Black | VisualKind::Static | VisualKind::ScrollingCredits => {
+                self.ad_streak = 0;
+                self.content_streak = 0;
             }
         }
         if self.in_ad_break && self.auto_skip_ads {
@@ -598,6 +599,187 @@ pub struct LiveCaptureControl {
     pub window_process: String,
     pub virtual_camera_frames: u64,
     pub virtual_camera_status: String,
+    pub replay_error: Option<String>,
+    pub replay_dropped_packets: u64,
+    pub replay_taps: Vec<disc_library::capture_tray_replay::ReplayTapChannel>,
+}
+
+pub(crate) fn forward_replay_packet(
+    control: Option<&Arc<Mutex<LiveCaptureControl>>>,
+    packet: &ReplayPacket,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    if let Ok(mut guard) = control.lock() {
+        if guard.replay_taps.is_empty() {
+            return;
+        }
+        guard
+            .replay_taps
+            .retain(|tap| tap.push_packet(packet.clone()));
+    }
+}
+
+pub(crate) fn forward_frame_observation(
+    control: Option<&Arc<Mutex<LiveCaptureControl>>>,
+    obs: disc_library::capture_tray_replay::FrameObservation,
+) {
+    let Some(control) = control else {
+        return;
+    };
+    if let Ok(mut guard) = control.lock() {
+        if guard.replay_taps.is_empty() {
+            return;
+        }
+        guard.replay_taps.retain(|tap| tap.push_observation(obs));
+    }
+}
+
+/// Map a 1-based Studio secondary audio track ID (`2..=N`) to its 0-based
+/// `ReplayKind::AudioAux(idx)` identifier without capping above 6 tracks:
+/// - Studio Track 2 (Mic / Aux 1) -> `AudioAux(1)`
+/// - Studio Track 3 (Desktop / Loopback) -> `AudioAux(3)`
+/// - Studio Track `tid >= 4` (Scene Sources 1..=N) -> `AudioAux(tid as u32)`
+///
+/// (`AudioAux(2)` is reserved for the dedicated VOD Clean / stream-override bus.)
+fn replay_aux_kind_for_studio_track(track_id: u64) -> Option<ReplayKind> {
+    match track_id {
+        2 => Some(ReplayKind::AudioAux(1)),
+        3 => Some(ReplayKind::AudioAux(3)),
+        tid if tid >= 4 => u32::try_from(tid).ok().map(ReplayKind::AudioAux),
+        _ => None,
+    }
+}
+
+/// Collect all auxiliary replay audio packets for one live capture tick so
+/// every enabled isolated track (Mic, VOD Clean, Desktop, and all active or
+/// configured scene source tracks `4..=N`, uncapped) flows into both the
+/// shared `ReplayBuffer` and every live `ReplayTapChannel`.
+fn collect_live_replay_aux_packets(
+    isolated_mic: Option<&AudioChunk>,
+    isolated_desktop: Option<&AudioChunk>,
+    isolated_sources: &[(u64, AudioChunk)],
+    aligned_extra_tracks: &std::collections::BTreeMap<u64, AudioChunk>,
+    aligned_track_ids: &std::collections::BTreeSet<u64>,
+    vod_replay_bytes: Option<&[u8]>,
+    audio_dsp: &AudioMixDspConfig,
+    replay_audio_pts: u64,
+) -> Vec<ReplayPacket> {
+    let track_enabled = |id: u64| -> bool {
+        audio_dsp
+            .enabled_tracks
+            .as_ref()
+            .map_or(true, |set| set.contains(&id))
+    };
+    let is_vod_slot = |id: u64| -> bool {
+        audio_dsp.vod_track_enabled && audio_dsp.vod_track_index == id
+    };
+    let mut packets = Vec::new();
+
+    // Replay Track 1 (Studio Track 2): Microphone / Aux 1
+    if track_enabled(2) {
+        let mic_chunk = if aligned_track_ids.contains(&2) && !is_vod_slot(2) {
+            aligned_extra_tracks.get(&2)
+        } else {
+            isolated_mic
+        };
+        if let Some(chunk) = mic_chunk {
+            packets.push(ReplayPacket {
+                kind: ReplayKind::AudioAux(1),
+                pts_ms: replay_audio_pts,
+                bytes: super::encoder::audio_packet_bytes(chunk),
+            });
+        }
+    }
+
+    // Replay Track 2: VOD Clean / stream-override bus
+    if let Some(vod_bytes) = vod_replay_bytes {
+        packets.push(ReplayPacket {
+            kind: ReplayKind::AudioAux(2),
+            pts_ms: replay_audio_pts,
+            bytes: vod_bytes.to_vec(),
+        });
+    }
+
+    // Replay Track 3 (Studio Track 3): Desktop / Loopback
+    if track_enabled(3) {
+        let desk_chunk = if aligned_track_ids.contains(&3) && !is_vod_slot(3) {
+            aligned_extra_tracks.get(&3)
+        } else {
+            isolated_desktop
+        };
+        if let Some(chunk) = desk_chunk {
+            packets.push(ReplayPacket {
+                kind: ReplayKind::AudioAux(3),
+                pts_ms: replay_audio_pts,
+                bytes: super::encoder::audio_packet_bytes(chunk),
+            });
+        }
+    }
+
+    // Replay Tracks 4+: Every enabled or configured scene source track (uncapped).
+    let mut source_track_ids = std::collections::BTreeSet::<u64>::new();
+    for &tid in aligned_extra_tracks.keys() {
+        if tid >= 4 && !is_vod_slot(tid) && track_enabled(tid) {
+            source_track_ids.insert(tid);
+        }
+    }
+    for (tid, _) in isolated_sources {
+        if *tid >= 4 && track_enabled(*tid) {
+            source_track_ids.insert(*tid);
+        }
+    }
+    for tid in source_track_ids {
+        let Some(kind) = replay_aux_kind_for_studio_track(tid) else {
+            continue;
+        };
+        let chunk = if aligned_track_ids.contains(&tid) && !is_vod_slot(tid) {
+            aligned_extra_tracks.get(&tid)
+        } else {
+            isolated_sources
+                .iter()
+                .find(|(src_tid, _)| *src_tid == tid)
+                .map(|(_, chunk)| chunk)
+        };
+        if let Some(chunk) = chunk {
+            packets.push(ReplayPacket {
+                kind,
+                pts_ms: replay_audio_pts,
+                bytes: super::encoder::audio_packet_bytes(chunk),
+            });
+        }
+    }
+
+    packets
+}
+
+fn push_live_replay_packets(
+    replay_ring: &Arc<Mutex<ReplayBuffer>>,
+    replay_errors: &Arc<Mutex<ReplayErrorState>>,
+    control: Option<&Arc<Mutex<LiveCaptureControl>>>,
+    packets: Vec<ReplayPacket>,
+) {
+    if packets.is_empty() {
+        return;
+    }
+    match replay_ring.lock() {
+        Ok(mut ring) => {
+            for pkt in packets {
+                forward_replay_packet(control, &pkt);
+                if let Err(err) = ring.push(pkt) {
+                    record_replay_error(replay_errors, control, err.to_string());
+                }
+            }
+        }
+        Err(_) => {
+            record_replay_error(
+                replay_errors,
+                control,
+                "Replay ring lock failed".to_string(),
+            );
+        }
+    }
 }
 
 // A recorder and a stream can be active together. Each consumes its own
@@ -1055,7 +1237,7 @@ pub fn start_studio_capture_with_pause(
     })
 }
 
-/// One lockstep audio block for isolated secondary recording tracks (Tracks 2..=6),
+/// One lockstep audio block for isolated secondary recording tracks (Tracks 2..=N),
 /// paired 1-to-1 with a primary program audio packet on the Studio timeline.
 #[derive(Clone, Debug)]
 struct ExtraTrackBlock {
@@ -1063,13 +1245,13 @@ struct ExtraTrackBlock {
     frame_count: usize,
     /// Output channel count (`1..=8`) carried on every track in this block.
     channels: usize,
-    /// Active isolated tracks (`2..=6`) for this tick; any configured secondary
+    /// Active isolated tracks (`2..=N`) for this tick; any configured secondary
     /// track missing here was muted or inactive and must emit `frame_count`
     /// frames of silence so subsequent audio stays sample-accurate.
     tracks: std::collections::BTreeMap<u64, AudioChunk>,
 }
 
-/// Shared queue passing isolated auxiliary audio tracks (Tracks 2..=6) from
+/// Shared queue passing isolated auxiliary audio tracks (Tracks 2..=N) from
 /// the Studio mixer to multi-track container sinks in lockstep with Track 1.
 type ExtraTrackBus = Arc<Mutex<std::collections::VecDeque<ExtraTrackBlock>>>;
 
@@ -1082,7 +1264,7 @@ struct Recording {
     /// RAII guard for the live chapter marker session of a recording whose
     /// writer does not own its own `Drop` cleanup (Windows Media Foundation).
     markers: Option<live_chapter_markers::LiveSessionGuard>,
-    /// Multi-track isolated audio bus (Tracks 2..=6) when the container writer
+    /// Multi-track isolated audio bus (Tracks 2..=N) when the container writer
     /// carries secondary audio tracks alongside the primary program track.
     extra_track_bus: Option<ExtraTrackBus>,
 }
@@ -1322,11 +1504,29 @@ fn run(
     let mut program = ProgramOutputs(Vec::new());
     let has_replay = replay.is_some();
     let replay_aux = replay.clone();
+    let replay_errors = Arc::new(Mutex::new(ReplayErrorState::default()));
+    if let Some(ctrl) = &control {
+        if let Ok(mut guard) = ctrl.lock() {
+            guard.replay_error = None;
+            guard.replay_dropped_packets = 0;
+        }
+    }
     if let Some(replay) = replay {
-        let recording_labels = labels.as_ref().map(|extra| {
-            std::iter::once("Program Mix".to_string()).chain(extra.iter().cloned()).collect()
-        }).unwrap_or_default();
-        program.0.push(Box::new(ReplaySink { ring: replay, first: true, recording_labels }));
+        let recording_labels = labels
+            .as_ref()
+            .map(|extra| {
+                std::iter::once("Program Mix".to_string())
+                    .chain(extra.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        program.0.push(Box::new(ReplaySink {
+            ring: replay,
+            first: true,
+            recording_labels,
+            errors: replay_errors.clone(),
+            control: control.clone(),
+        }));
     }
 
     let auto_skip_ads = settings.guided.is_none() && runtime_reg
@@ -1854,9 +2054,33 @@ fn run(
         if let Some(vod) = &mixed.vod {
             stems.push(vod);
         }
-        let (frame, replay_audio_pts) = if applications.is_some() {
-            let frame = session.step_with_stems(pts, chunk.as_ref(), &stems)?;
-            (frame, pts)
+        let replay_audio_pts = if applications.is_some() {
+            pts
+        } else {
+            aligned_program
+                .as_ref()
+                .map(|(apts, _)| *apts)
+                .unwrap_or(pts)
+        };
+        let replay_aux_packets = if replay_aux.is_some() && applications.is_none() {
+            let aligned_track_ids: std::collections::BTreeSet<u64> =
+                extra_track_aligners.keys().copied().collect();
+            collect_live_replay_aux_packets(
+                mixed.isolated_mic.as_ref(),
+                mixed.isolated_desktop.as_ref(),
+                &mixed.isolated_sources,
+                &aligned_extra_tracks,
+                &aligned_track_ids,
+                vod_replay_bytes.as_deref(),
+                &audio_dsp,
+                replay_audio_pts,
+            )
+        } else {
+            Vec::new()
+        };
+        let step_started = Instant::now();
+        let frame = if applications.is_some() {
+            session.step_with_stems(pts, chunk.as_ref(), &stems)?
         } else {
             // Queue the paired isolated-track block BEFORE stepping sinks so that
             // active packets consume it in lockstep and paused / ad-gated packets
@@ -1875,68 +2099,56 @@ fn run(
                     }
                 }
             }
-            let frame = session.step_with_audio_pts(
+            session.step_with_audio_pts(
                 pts,
                 aligned_program.as_ref().map(|(apts, c)| (*apts, c)),
-            )?;
-            let replay_audio_pts = aligned_program
-                .as_ref()
-                .map(|(apts, _)| *apts)
-                .unwrap_or(pts);
-            (frame, replay_audio_pts)
+            )?
         };
-        // Feed isolated auxiliary audio tracks into the shared ReplayBuffer after
-        // session.step so Track 0 (Program Mix) and all isolated tracks stay
-        // frame-accurate in one MP4. Replay follows the local recording layout.
+        let encode_ms = step_started.elapsed().as_millis() as u64;
+        let budget_ms = (1000 / u64::from(settings.studio.fps.max(1))).max(1);
+        forward_frame_observation(
+            control.as_ref(),
+            disc_library::capture_tray_replay::FrameObservation::new(pts, encode_ms, budget_ms, false),
+        );
+        // Feed all enabled isolated auxiliary audio tracks into the shared
+        // ReplayBuffer after session.step so Track 0 (Program Mix) and every
+        // isolated track stay frame-accurate in one replay clip. Replay follows
+        // the local recording layout when application inputs are active.
         if let Some(ref replay_ring) = replay_aux {
-            let has_aux = mixed.isolated_mic.is_some()
-                || vod_replay_bytes.is_some()
-                || mixed.isolated_desktop.is_some();
             if applications.is_some() {
                 if let Some(program) = &chunk {
-                    let mut ring = replay_ring.lock().map_err(|_| "Replay ring lock failed")?;
-                    ring.push(ReplayPacket {
+                    let mut app_packets = Vec::with_capacity(1 + stems.len());
+                    app_packets.push(ReplayPacket {
                         kind: ReplayKind::Audio,
                         pts_ms: pts,
                         bytes: super::encoder::audio_packet_bytes(program),
-                    })
-                    .map_err(|e| e.to_string())?;
+                    });
                     for (index, samples) in stems.iter().enumerate() {
-                        ring.push(ReplayPacket {
-                            kind: ReplayKind::AudioAux(index + 1),
-                            pts_ms: pts,
-                            bytes: samples
-                                .iter()
-                                .flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes())
-                                .collect(),
-                        })
-                        .map_err(|e| e.to_string())?;
+                        if let Ok(track_idx) = u32::try_from(index + 1) {
+                            app_packets.push(ReplayPacket {
+                                kind: ReplayKind::AudioAux(track_idx),
+                                pts_ms: pts,
+                                bytes: samples
+                                    .iter()
+                                    .flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes())
+                                    .collect(),
+                            });
+                        }
                     }
+                    push_live_replay_packets(
+                        replay_ring,
+                        &replay_errors,
+                        control.as_ref(),
+                        app_packets,
+                    );
                 }
-            } else if has_aux {
-                if let Ok(mut ring) = replay_ring.lock() {
-                    if let Some(ref mic_iso) = mixed.isolated_mic {
-                        let _ = ring.push(ReplayPacket {
-                            kind: ReplayKind::AudioAux(1),
-                            pts_ms: replay_audio_pts,
-                            bytes: super::encoder::audio_packet_bytes(mic_iso),
-                        });
-                    }
-                    if let Some(ref vod_bytes) = vod_replay_bytes {
-                        let _ = ring.push(ReplayPacket {
-                            kind: ReplayKind::AudioAux(2),
-                            pts_ms: replay_audio_pts,
-                            bytes: vod_bytes.clone(),
-                        });
-                    }
-                    if let Some(ref desk_iso) = mixed.isolated_desktop {
-                        let _ = ring.push(ReplayPacket {
-                            kind: ReplayKind::AudioAux(3),
-                            pts_ms: replay_audio_pts,
-                            bytes: super::encoder::audio_packet_bytes(desk_iso),
-                        });
-                    }
-                }
+            } else {
+                push_live_replay_packets(
+                    replay_ring,
+                    &replay_errors,
+                    control.as_ref(),
+                    replay_aux_packets,
+                );
             }
         }
         if vcam_enabled {
@@ -2051,8 +2263,16 @@ fn run(
                         while live_audio_tracks.len() < 4 {
                             live_audio_tracks.push(Vec::new());
                         }
-                        for src_iso in &mixed.isolated_sources {
-                            live_audio_tracks.push(src_iso.samples.clone());
+                        for (tid, src_iso) in &mixed.isolated_sources {
+                            let slot = usize::try_from(*tid).unwrap_or(live_audio_tracks.len());
+                            while live_audio_tracks.len() < slot {
+                                live_audio_tracks.push(Vec::new());
+                            }
+                            if slot == live_audio_tracks.len() {
+                                live_audio_tracks.push(src_iso.samples.clone());
+                            } else {
+                                live_audio_tracks[slot] = src_iso.samples.clone();
+                            }
                         }
                     }
                 }
@@ -2182,10 +2402,9 @@ fn run(
             if let Ok(mut guard) = stream_audio_override.lock() {
                 *guard = vod_tail_bytes.clone();
             }
-            if let Some(ref extra_bus) = extra_track_bus {
+            let mut tail_tracks = std::collections::BTreeMap::new();
+            if extra_track_bus.is_some() || replay_aux.is_some() {
                 let ch = audio_dsp.channel_count.clamp(1, 8);
-                let tail_frames = tail_chunk.samples.len() / ch;
-                let mut tail_tracks = std::collections::BTreeMap::new();
                 for (&tid, aligner) in extra_track_aligners.iter_mut() {
                     let is_vod_archive =
                         audio_dsp.vod_track_enabled && tid == audio_dsp.vod_track_index;
@@ -2203,27 +2422,47 @@ fn run(
                         tail_tracks.insert(tid, c);
                     }
                 }
-                if tail_frames > 0 {
-                    if let Ok(mut guard) = extra_bus.lock() {
-                        guard.push_back(ExtraTrackBlock {
-                            frame_count: tail_frames,
-                            channels: ch,
-                            tracks: tail_tracks,
-                        });
+                if let Some(ref extra_bus) = extra_track_bus {
+                    let tail_frames = tail_chunk.samples.len() / ch;
+                    if tail_frames > 0 {
+                        if let Ok(mut guard) = extra_bus.lock() {
+                            guard.push_back(ExtraTrackBlock {
+                                frame_count: tail_frames,
+                                channels: ch,
+                                tracks: tail_tracks.clone(),
+                            });
+                        }
                     }
                 }
             }
             session.flush_audio(tail_pts_ms, &tail_chunk)?;
             if let Some(ref replay_ring) = replay_aux {
+                let mut tail_replay_packets = Vec::new();
                 if let Some(ref vod_bytes) = vod_tail_bytes {
-                    if let Ok(mut ring) = replay_ring.lock() {
-                        let _ = ring.push(ReplayPacket {
-                            kind: ReplayKind::AudioAux(2),
+                    tail_replay_packets.push(ReplayPacket {
+                        kind: ReplayKind::AudioAux(2),
+                        pts_ms: tail_pts_ms,
+                        bytes: vod_bytes.clone(),
+                    });
+                }
+                for (tid, chunk) in tail_tracks {
+                    if audio_dsp.vod_track_enabled && tid == audio_dsp.vod_track_index {
+                        continue;
+                    }
+                    if let Some(kind) = replay_aux_kind_for_studio_track(tid) {
+                        tail_replay_packets.push(ReplayPacket {
+                            kind,
                             pts_ms: tail_pts_ms,
-                            bytes: vod_bytes.clone(),
+                            bytes: super::encoder::audio_packet_bytes(&chunk),
                         });
                     }
                 }
+                push_live_replay_packets(
+                    replay_ring,
+                    &replay_errors,
+                    control.as_ref(),
+                    tail_replay_packets,
+                );
             }
         }
     }
@@ -2286,6 +2525,10 @@ fn run(
     let stream_failure = (!failed_notes.is_empty()).then(|| failed_notes.join(" | "));
     if let Some(reason) = &stream_failure {
         backend.push_str(&format!("; the stream stopped: {reason}"));
+    }
+    if let Some(reason) = replay_errors.lock().ok().and_then(|state| state.summary()) {
+        backend.push_str(&format!("; {reason}"));
+        warnings.push(reason);
     }
     let elapsed_ms = pause
         .lock()
@@ -3067,7 +3310,7 @@ impl AudioMixDspConfig {
             let set: std::collections::BTreeSet<u64> = text
                 .split(',')
                 .filter_map(|t| t.trim().parse::<u64>().ok())
-                .filter(|&t| (1..=6).contains(&t))
+                .filter(|&t| t >= 1)
                 .collect();
             (!set.is_empty()).then_some(set)
         });
@@ -3354,7 +3597,7 @@ impl LiveAudioTimelineAligner {
     }
 }
 
-/// Lockstep delay + timeline aligner for isolated secondary tracks (`2..=6`) so
+/// Lockstep delay + timeline aligner for isolated secondary tracks (`2..=N`) so
 /// every secondary track matches Track 1 sample-for-sample across lookahead
 /// latency, `audio.sync_offset_ms`, mute/inactivity silence padding, and stop tail drain.
 struct ExtraTrackTimelineAligner {
@@ -3746,9 +3989,9 @@ struct MixedSceneAudio {
     vod: Option<Vec<f32>>,
     isolated_mic: Option<AudioChunk>,
     isolated_desktop: Option<AudioChunk>,
-    isolated_sources: Vec<AudioChunk>,
-    /// Multi-track isolated buses (Tracks 1..=6) routed according to
-    /// `output.record_audio_tracks` for multi-track containers.
+    isolated_sources: Vec<(u64, AudioChunk)>,
+    /// Multi-track isolated buses (Tracks 1..=N, uncapped) routed according to
+    /// `output.record_audio_tracks` for multi-track containers and live replay.
     recorded_tracks: std::collections::BTreeMap<u64, AudioChunk>,
     measured: std::collections::BTreeMap<u64, (f32, f32)>,
 }
@@ -3914,7 +4157,7 @@ fn mix_scene_audio(
             }
         }
     }
-    let mut isolated_sources: Vec<AudioChunk> = Vec::new();
+    let mut isolated_sources: Vec<(u64, AudioChunk)> = Vec::new();
     let mut track_chunks: std::collections::BTreeMap<u64, AudioChunk> = Default::default();
     let add_to = |buf: &mut Vec<f64>,
                   audio: &AudioChunk,
@@ -4102,10 +4345,8 @@ fn mix_scene_audio(
         }
         if tr_gain > 0.0 {
             let scaled = remap_pcm_chunk_channels(&audio, out_channels, tr_gain);
-            if track_id <= 6 {
-                track_chunks.insert(track_id, scaled.clone());
-            }
-            isolated_sources.push(scaled);
+            track_chunks.insert(track_id, scaled.clone());
+            isolated_sources.push((track_id, scaled));
         }
         if need_separate_stream {
             let include_in_stream = if dsp.stream_audio_track > 1 {
@@ -4356,7 +4597,7 @@ fn mix_scene_audio(
         samples: out_samples,
     };
 
-    // Assemble 6-track isolated output buses (Tracks 1..=6).
+    // Assemble isolated output buses (Tracks 1..=N; uncapped).
     let mut recorded_tracks = std::collections::BTreeMap::new();
     let track_enabled = |id: u64| -> bool {
         dsp.enabled_tracks
@@ -4367,7 +4608,7 @@ fn mix_scene_audio(
         recorded_tracks.insert(1, program_chunk.clone());
     }
     for (tid, ch_chunk) in track_chunks {
-        if (2..=6).contains(&tid) && track_enabled(tid) {
+        if tid >= 2 && track_enabled(tid) {
             recorded_tracks.insert(tid, ch_chunk);
         }
     }
@@ -4376,7 +4617,7 @@ fn mix_scene_audio(
     // `stream.audio_track` override or a flip-flopping source fallback).
     if dsp.vod_track_enabled {
         if let Some(vod) = vod_archive_out {
-            if (2..=6).contains(&dsp.vod_track_index) {
+            if dsp.vod_track_index >= 2 {
                 recorded_tracks.insert(dsp.vod_track_index, vod);
             }
         }
@@ -4925,12 +5166,32 @@ impl FrameSource for MediaFileSource {
 struct ProgramOutputs(Vec<Box<dyn PacketSink>>);
 impl PacketSink for ProgramOutputs {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
-        for sink in &mut self.0 { sink.write_packet(packet)?; }
-        Ok(())
+        let mut first_err: Option<String> = None;
+        for sink in &mut self.0 {
+            if let Err(err) = sink.write_packet(packet) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
     fn finish(&mut self) -> R<()> {
-        for sink in &mut self.0 { sink.finish()?; }
-        Ok(())
+        let mut first_err: Option<String> = None;
+        for sink in &mut self.0 {
+            if let Err(err) = sink.finish() {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 }
 
@@ -6244,10 +6505,56 @@ impl PacketSink for EncodedStreamSink {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct ReplayErrorState {
+    first_error: Option<String>,
+    last_error: Option<String>,
+    dropped_packets: u64,
+}
+
+impl ReplayErrorState {
+    fn record(&mut self, message: String) {
+        if self.first_error.is_none() {
+            self.first_error = Some(message.clone());
+        }
+        self.last_error = Some(message);
+        self.dropped_packets = self.dropped_packets.saturating_add(1);
+    }
+
+    fn summary(&self) -> Option<String> {
+        let reason = self.last_error.as_deref().or(self.first_error.as_deref())?;
+        let count = self.dropped_packets.max(1);
+        Some(format!("replay buffer dropped {count} packet(s): {reason}"))
+    }
+}
+
+fn record_replay_error(
+    errors: &Arc<Mutex<ReplayErrorState>>,
+    control: Option<&Arc<Mutex<LiveCaptureControl>>>,
+    message: String,
+) {
+    let mut dropped = 1u64;
+    if let Ok(mut state) = errors.lock() {
+        state.record(message.clone());
+        dropped = state.dropped_packets;
+    }
+    if let Some(ctrl) = control {
+        if let Ok(mut guard) = ctrl.lock() {
+            guard.replay_error = Some(message);
+            guard.replay_dropped_packets = dropped;
+        }
+    }
+}
+
+/// A sink that feeds encoded program packets into the rolling replay ring
+/// while isolating replay-only errors so recording and sibling stream outputs
+/// continue uninterrupted.
 struct ReplaySink {
     ring: Arc<Mutex<ReplayBuffer>>,
     first: bool,
     recording_labels: Vec<String>,
+    errors: Arc<Mutex<ReplayErrorState>>,
+    control: Option<Arc<Mutex<LiveCaptureControl>>>,
 }
 
 impl PacketSink for ReplaySink {
@@ -6258,7 +6565,17 @@ impl PacketSink for ReplaySink {
             super::encoder::PacketKind::DeltaFrame => ReplayKind::DeltaFrame,
             super::encoder::PacketKind::Audio => ReplayKind::Audio,
         };
-        let mut ring = self.ring.lock().map_err(|_| "Replay ring lock failed".to_string())?;
+        let mut ring = match self.ring.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                record_replay_error(
+                    &self.errors,
+                    self.control.as_ref(),
+                    "Replay ring lock failed".to_string(),
+                );
+                return Ok(());
+            }
+        };
         if self.first {
             *ring = ReplayBuffer::new(*ring.config());
             ring.recording_labels = self.recording_labels.clone();
@@ -6269,9 +6586,16 @@ impl PacketSink for ReplaySink {
             // audio and all isolated stems together on the capture clock.
             return Ok(());
         }
-        ring
-            .push(ReplayPacket { kind, pts_ms: packet.pts_ms, bytes: packet.bytes.clone() })
-            .map_err(|error| error.to_string())
+        let replay_packet = ReplayPacket {
+            kind,
+            pts_ms: packet.pts_ms,
+            bytes: packet.bytes.clone(),
+        };
+        forward_replay_packet(self.control.as_ref(), &replay_packet);
+        if let Err(error) = ring.push(replay_packet) {
+            record_replay_error(&self.errors, self.control.as_ref(), error.to_string());
+        }
+        Ok(())
     }
     fn finish(&mut self) -> R<()> { Ok(()) }
 }
@@ -6730,7 +7054,7 @@ fn studio_extra_audio_track_ids(
         let parsed: Vec<u64> = text
             .split(',')
             .filter_map(|t| t.trim().parse::<u64>().ok())
-            .filter(|&id| (2..=6).contains(&id))
+            .filter(|&id| id >= 2)
             .collect();
         (!parsed.is_empty()).then_some(parsed)
     });
@@ -6742,7 +7066,7 @@ fn studio_extra_audio_track_ids(
         }
     }
     if r.get_bool("stream.vod_track_enabled").unwrap_or(false) {
-        let vod = r.get_int("stream.vod_track_index").unwrap_or(2).clamp(2, 6) as u64;
+        let vod = r.get_int("stream.vod_track_index").unwrap_or(2).max(2) as u64;
         if !ids.contains(&vod) {
             ids.push(vod);
         }
@@ -6764,7 +7088,7 @@ fn configure_studio_extra_tracks(
     let vod_index = reg
         .and_then(|r| r.get_int("stream.vod_track_index").ok())
         .unwrap_or(2)
-        .clamp(2, 6) as u64;
+        .max(2) as u64;
     for &tid in extra_track_ids {
         let label = if vod_enabled && tid == vod_index {
             format!("Track {tid} (Archive / VOD)")
@@ -6772,10 +7096,8 @@ fn configure_studio_extra_tracks(
             match tid {
                 2 => "Track 2 (Mic / Aux 1)".to_owned(),
                 3 => "Track 3 (Desktop / Loopback)".to_owned(),
-                4 => "Track 4 (Source 1)".to_owned(),
-                5 => "Track 5 (Source 2)".to_owned(),
-                6 => "Track 6 (Source 3)".to_owned(),
-                _ => "Auxiliary Track".to_owned(),
+                n if n >= 4 => format!("Track {n} (Source {})", n - 3),
+                _ => format!("Track {tid} (Auxiliary)"),
             }
         };
         let language = disc_library::settings_registry::resolve_audio_track_language(
@@ -8097,6 +8419,177 @@ mod tests {
     }
 
     #[test]
+    fn replay_sink_error_is_isolated_so_recording_and_stream_outputs_continue() {
+        struct CountSink {
+            packets: Arc<Mutex<Vec<super::super::encoder::PacketKind>>>,
+            finished: Arc<AtomicBool>,
+        }
+        impl PacketSink for CountSink {
+            fn write_packet(&mut self, packet: &Packet) -> R<()> {
+                self.packets.lock().unwrap().push(packet.kind);
+                Ok(())
+            }
+            fn finish(&mut self) -> R<()> {
+                self.finished.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+
+        // Tiny 1-byte replay budget guarantees every encoded packet fails
+        // ReplayBuffer::push with PacketOverBudget.
+        let tiny_cfg = crate::replay_buffer::ReplayConfig::new(
+            crate::replay_buffer::CaptureMode::Professional,
+            10_000,
+            1,
+        )
+        .unwrap();
+        let ring = Arc::new(Mutex::new(ReplayBuffer::new(tiny_cfg)));
+        let replay_errors = Arc::new(Mutex::new(ReplayErrorState::default()));
+        let control = Arc::new(Mutex::new(LiveCaptureControl::default()));
+
+        let recording_packets = Arc::new(Mutex::new(Vec::new()));
+        let recording_finished = Arc::new(AtomicBool::new(false));
+        let stream_packets = Arc::new(Mutex::new(Vec::new()));
+        let stream_finished = Arc::new(AtomicBool::new(false));
+
+        let program = ProgramOutputs(vec![
+            Box::new(ReplaySink {
+                ring: ring.clone(),
+                first: true,
+                recording_labels: Vec::new(),
+                errors: replay_errors.clone(),
+                control: Some(control.clone()),
+            }),
+            Box::new(CountSink {
+                packets: stream_packets.clone(),
+                finished: stream_finished.clone(),
+            }),
+        ]);
+        let encoded = EncodedStreamSink::new(
+            Box::new(program),
+            32,
+            32,
+            30,
+            800,
+            super::super::super::config::EncoderPreference::Software,
+            false,
+            Arc::new(Mutex::new(None)),
+        );
+
+        let mut settings = EngineSettings::default();
+        settings.studio.fps = 30;
+        let scene = super::super::scene::Scene::new("Isolation", 32, 32);
+        let scenes = super::super::scene::SceneSet {
+            scenes: vec![scene],
+            active: 0,
+        };
+        let mut session = StudioSession::new(&settings, scenes).unwrap();
+        session.add_sink(Box::new(CountSink {
+            packets: recording_packets.clone(),
+            finished: recording_finished.clone(),
+        }));
+        session.add_sink(Box::new(encoded));
+
+        let audio = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: vec![1_000i16; 1024 * 2],
+        };
+        for i in 0..4u64 {
+            session
+                .step(i * 33, Some(&audio))
+                .expect("replay-only error must not abort StudioSession::step");
+        }
+        session
+            .finish()
+            .expect("replay-only error must not abort StudioSession::finish");
+
+        // Recording sink received every video and audio packet and finished.
+        let rec = recording_packets.lock().unwrap();
+        assert!(
+            rec.iter().filter(|k| matches!(k, PacketKind::KeyFrame | PacketKind::DeltaFrame)).count() >= 3,
+            "recording sink must continue receiving frames: {rec:?}"
+        );
+        assert!(
+            rec.iter().filter(|k| matches!(k, PacketKind::Audio)).count() == 4,
+            "recording sink must continue receiving audio: {rec:?}"
+        );
+        assert!(recording_finished.load(Ordering::SeqCst));
+
+        // Sibling stream sink inside ProgramOutputs also received all encoded packets.
+        let stream = stream_packets.lock().unwrap();
+        assert!(
+            stream.iter().any(|k| matches!(k, PacketKind::Config)),
+            "sibling stream sink must receive H.264 Config: {stream:?}"
+        );
+        assert!(
+            stream.iter().any(|k| matches!(k, PacketKind::KeyFrame)),
+            "sibling stream sink must receive H.264 KeyFrame: {stream:?}"
+        );
+        assert!(
+            stream.iter().filter(|k| matches!(k, PacketKind::Audio)).count() == 4,
+            "sibling stream sink must receive all audio blocks: {stream:?}"
+        );
+        assert!(stream_finished.load(Ordering::SeqCst));
+
+        // Replay-only error was isolated and truthfully reported.
+        let err_state = replay_errors.lock().unwrap();
+        assert!(err_state.dropped_packets > 0);
+        assert!(err_state
+            .summary()
+            .as_deref()
+            .is_some_and(|s| s.contains("budget")));
+        let ctrl = control.lock().unwrap();
+        assert!(ctrl.replay_dropped_packets > 0);
+        assert!(ctrl.replay_error.is_some());
+    }
+
+    #[test]
+    fn program_outputs_continues_to_remaining_sinks_when_one_sink_fails() {
+        struct FailSink;
+        impl PacketSink for FailSink {
+            fn write_packet(&mut self, _: &Packet) -> R<()> {
+                Err("first sink failed".into())
+            }
+            fn finish(&mut self) -> R<()> {
+                Err("first sink finish failed".into())
+            }
+        }
+        struct OkSink {
+            writes: Arc<AtomicU64>,
+            finished: Arc<AtomicBool>,
+        }
+        impl PacketSink for OkSink {
+            fn write_packet(&mut self, _: &Packet) -> R<()> {
+                self.writes.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            fn finish(&mut self) -> R<()> {
+                self.finished.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+        let writes = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut program = ProgramOutputs(vec![
+            Box::new(FailSink),
+            Box::new(OkSink {
+                writes: writes.clone(),
+                finished: finished.clone(),
+            }),
+        ]);
+        let pkt = Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: vec![1, 2, 3],
+        };
+        assert!(program.write_packet(&pkt).is_err());
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        assert!(program.finish().is_err());
+        assert!(finished.load(Ordering::SeqCst));
+    }
+
+    #[test]
     fn live_mic_mixing_restoration_and_k_weighted_lufs_work_end_to_end() {
         let mut session = session();
         let mut dsp = AudioMixDspConfig::from_registry(None);
@@ -8459,39 +8952,57 @@ mod tests {
     #[test]
     fn ad_gate_sink_skips_commercial_packets_while_preserving_config_and_resume() {
         struct CountSink {
-            configs: u32,
-            media: u32,
-            finished: bool,
+            configs: Arc<AtomicU64>,
+            media: Arc<AtomicU64>,
+            dropped: Arc<AtomicU64>,
+            finished: Arc<AtomicBool>,
         }
         impl PacketSink for CountSink {
             fn write_packet(&mut self, packet: &Packet) -> R<()> {
                 if packet.kind == PacketKind::Config {
-                    self.configs += 1;
+                    self.configs.fetch_add(1, Ordering::Relaxed);
                 } else {
-                    self.media += 1;
+                    self.media.fetch_add(1, Ordering::Relaxed);
                 }
                 Ok(())
             }
             fn finish(&mut self) -> R<()> {
-                self.finished = true;
+                self.finished.store(true, Ordering::Relaxed);
                 Ok(())
             }
+            fn discard_dropped_packet(&mut self, _kind: PacketKind) {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+            }
         }
+        let configs = Arc::new(AtomicU64::new(0));
+        let media = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
         let paused = Arc::new(AtomicBool::new(false));
         let mut gate = AdGateSink {
-            inner: Box::new(CountSink { configs: 0, media: 0, finished: false }),
+            inner: Box::new(CountSink {
+                configs: configs.clone(),
+                media: media.clone(),
+                dropped: dropped.clone(),
+                finished: finished.clone(),
+            }),
             paused: paused.clone(),
         };
         let cfg = Packet { kind: PacketKind::Config, pts_ms: 0, bytes: vec![1] };
         let key = Packet { kind: PacketKind::KeyFrame, pts_ms: 33, bytes: vec![2] };
         gate.write_packet(&cfg).unwrap();
         gate.write_packet(&key).unwrap();
-        paused.store(true, Ordering::Relaxed);
+        paused.store(true, Ordering::Release);
         gate.write_packet(&cfg).unwrap(); // Config always passes
         gate.write_packet(&key).unwrap(); // Dropped during commercial ad break
-        paused.store(false, Ordering::Relaxed);
+        paused.store(false, Ordering::Release);
         gate.write_packet(&key).unwrap(); // Resumes after commercial ad break
         gate.finish().unwrap();
+
+        assert_eq!(configs.load(Ordering::Acquire), 2, "Config packets must always pass through AdGateSink");
+        assert_eq!(media.load(Ordering::Acquire), 2, "Only pre-ad and resumed media packets should pass");
+        assert_eq!(dropped.load(Ordering::Acquire), 1, "Commercial media packet must be discarded");
+        assert!(finished.load(Ordering::Acquire), "finish() must propagate to inner sink");
     }
 
     #[test]
@@ -10259,6 +10770,219 @@ mod tests {
     }
 
     #[test]
+    fn uncapped_recording_and_live_replay_tracks_exceed_six_while_default_stays_six() {
+        use disc_library::settings_registry::{SettingValue, SettingsRegistry};
+
+        struct TaggedToneSource(i16);
+        impl FrameSource for TaggedToneSource {
+            fn read_frame(&mut self) -> R<Option<Frame>> {
+                Ok(None)
+            }
+            fn take_audio(&mut self, _pts_ms: u64) -> R<Option<AudioChunk>> {
+                Ok(Some(AudioChunk {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    samples: [self.0, -self.0].repeat(128),
+                }))
+            }
+        }
+
+        // 1. Default setting stays six tracks ("1,2,3,4,5,6") without forcing extra recording tracks.
+        let default_reg = SettingsRegistry::new();
+        assert_eq!(
+            default_reg.get_text("output.record_audio_tracks").unwrap(),
+            "1,2,3,4,5,6"
+        );
+        assert!(studio_extra_audio_track_ids(Some(&default_reg)).is_empty());
+
+        // 2. Explicit configuration beyond six tracks is preserved uncapped across
+        //    AudioMixDspConfig, studio_extra_audio_track_ids, and ContainerEncodeOptions.
+        let mut reg = SettingsRegistry::new();
+        reg.set_user("audio.limiter_enabled", SettingValue::Bool(false))
+            .unwrap();
+        reg.set_user(
+            "output.record_audio_tracks",
+            SettingValue::Text("1,2,3,4,5,6,7,8,9,10".into()),
+        )
+        .unwrap();
+        let dsp = AudioMixDspConfig::try_from_registry(Some(&reg)).unwrap();
+        assert_eq!(
+            dsp.enabled_tracks,
+            Some((1u64..=10).collect()),
+            "enabled_tracks must not truncate tracks above 6"
+        );
+        let extra_ids = studio_extra_audio_track_ids(Some(&reg));
+        assert_eq!(extra_ids, vec![2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+        let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+            crate::container_recording::RecordingContainer::Mp4,
+            64,
+            64,
+            (25, 1),
+            512,
+            Some((48_000, 2)),
+        );
+        let bus = configure_studio_extra_tracks(&mut opts, &extra_ids, 2, Some(&reg));
+        assert!(bus.is_some());
+        assert_eq!(opts.extra_audio_tracks.len(), 9);
+        assert_eq!(opts.extra_audio_tracks[5].name, "Track 7 (Source 4)");
+        assert_eq!(opts.extra_audio_tracks[8].name, "Track 10 (Source 7)");
+
+        // 3. Build a scene with 7 distinct visible media audio sources (Studio Tracks 4..=10)
+        //    plus live Desktop (Track 3) and Mic (Track 2) and verify mix_scene_audio +
+        //    collect_live_replay_aux_packets feed all 10 tracks without a 6-track cap.
+        let make_seven_source_session = || {
+            let mut scenes = super::super::scene::SceneSet::default_set();
+            for i in 1..=7u64 {
+                scenes.scenes[0].layers.push(Layer::full_canvas(
+                    &format!("Src{i}"),
+                    SourceSpec {
+                        kind: SourceKind::MediaFile,
+                        id: format!("media-{i}.mp4"),
+                    },
+                    64,
+                    64,
+                ));
+            }
+            let mut studio = StudioSession::new(&EngineSettings::default(), scenes).unwrap();
+            for i in 1..=7i16 {
+                studio.registry_mut().register(
+                    &format!("media-{i}.mp4"),
+                    Box::new(TaggedToneSource(i * 500)),
+                );
+            }
+            studio
+        };
+
+        let desk = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: [100i16, -100].repeat(128),
+        };
+        let mic = AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: [200i16, -200].repeat(128),
+        };
+
+        let mut s = make_seven_source_session();
+        let mut dsp_state = AudioMixDspState::default();
+        let mixed = mix_scene_audio(
+            &mut s,
+            40,
+            Some(desk.clone()),
+            Some(mic.clone()),
+            &Default::default(),
+            &Default::default(),
+            &dsp,
+            &mut dsp_state,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(mixed.recorded_tracks.len(), 10);
+        for tid in 1u64..=10 {
+            assert!(
+                mixed.recorded_tracks.contains_key(&tid),
+                "recorded_tracks missing Track {tid}"
+            );
+        }
+        for i in 1..=7u64 {
+            let tid = 3 + i;
+            let expected = (i as i16) * 500;
+            assert_eq!(
+                mixed.recorded_tracks.get(&tid).unwrap().samples[0..2],
+                [expected, -expected],
+                "Track {tid} isolated sample mismatch"
+            );
+        }
+
+        let aux_packets = collect_live_replay_aux_packets(
+            mixed.isolated_mic.as_ref(),
+            mixed.isolated_desktop.as_ref(),
+            &mixed.isolated_sources,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            None,
+            &dsp,
+            40,
+        );
+        let aux_ids: Vec<u32> = aux_packets
+            .iter()
+            .filter_map(|p| p.kind.audio_track_index())
+            .collect();
+        assert_eq!(
+            aux_ids,
+            vec![1, 3, 4, 5, 6, 7, 8, 9, 10],
+            "replay producer must emit Mic(1), Desktop(3), and all 7 scene source aux tracks(4..=10)"
+        );
+        for i in 1..=7u32 {
+            let aux_id = 3 + i;
+            let pkt = aux_packets
+                .iter()
+                .find(|p| p.kind == ReplayKind::AudioAux(aux_id))
+                .unwrap();
+            let first_sample = i16::from_le_bytes([pkt.bytes[0], pkt.bytes[1]]);
+            assert_eq!(first_sample, (i as i16) * 500);
+        }
+
+        // 4. Selective configuration including tracks > 6 (`1,4,7,9`) restricts both
+        //    recorded_tracks and replay aux packets to the chosen subset.
+        let mut sel_reg = SettingsRegistry::new();
+        sel_reg
+            .set_user("audio.limiter_enabled", SettingValue::Bool(false))
+            .unwrap();
+        sel_reg
+            .set_user("output.record_audio_tracks", SettingValue::Text("1,4,7,9".into()))
+            .unwrap();
+        let sel_dsp = AudioMixDspConfig::try_from_registry(Some(&sel_reg)).unwrap();
+        assert_eq!(studio_extra_audio_track_ids(Some(&sel_reg)), vec![4, 7, 9]);
+        let mut sel_session = make_seven_source_session();
+        let mut sel_state = AudioMixDspState::default();
+        let sel_mixed = mix_scene_audio(
+            &mut sel_session,
+            40,
+            Some(desk),
+            Some(mic),
+            &Default::default(),
+            &Default::default(),
+            &sel_dsp,
+            &mut sel_state,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sel_mixed.recorded_tracks.keys().copied().collect::<Vec<_>>(),
+            vec![1, 4, 7, 9]
+        );
+        let sel_aux = collect_live_replay_aux_packets(
+            sel_mixed.isolated_mic.as_ref(),
+            sel_mixed.isolated_desktop.as_ref(),
+            &sel_mixed.isolated_sources,
+            &std::collections::BTreeMap::new(),
+            &std::collections::BTreeSet::new(),
+            None,
+            &sel_dsp,
+            40,
+        );
+        let sel_aux_ids: Vec<u32> = sel_aux
+            .iter()
+            .filter_map(|p| p.kind.audio_track_index())
+            .collect();
+        assert_eq!(sel_aux_ids, vec![4, 7, 9]);
+
+        // 5. VOD track index > 6 is honored without clamping to 6.
+        let mut vod_reg = SettingsRegistry::new();
+        vod_reg
+            .set_user("stream.vod_track_enabled", SettingValue::Bool(true))
+            .unwrap();
+        vod_reg
+            .set_user("stream.vod_track_index", SettingValue::Int(8))
+            .unwrap();
+        assert_eq!(studio_extra_audio_track_ids(Some(&vod_reg)), vec![8]);
+    }
+
+    #[test]
     fn the_capture_regions_are_even_and_usable() {
         // The platform may or may not have a display here; either way the
         // region the host picks is one the encoder can take.
@@ -10494,6 +11218,394 @@ mod tests {
             AdSkipDebounceConfig::new(6, 4)
         );
 
+        // Non-explicit StudioSettings values must NOT override CLI even if non-default.
+        let mut non_explicit_studio = super::super::super::config::StudioSettings::default();
+        non_explicit_studio.ad_skip_enter_frames = 11;
+        non_explicit_studio.ad_skip_enter_frames_explicit = false;
+        non_explicit_studio.ad_skip_resume_frames = 7;
+        non_explicit_studio.ad_skip_resume_frames_explicit = false;
+        assert_eq!(
+            AdSkipDebounceConfig::resolve(&non_explicit_studio, Some(&reg)),
+            AdSkipDebounceConfig::new(25_000, 15_000)
+        );
+
         crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn live_ad_skip_debounce_breaks_enter_and_resume_streaks_on_neutral_visual_classes() {
+        fn active_frame(seed: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let v = 60 + (((state >> 24) % 160) as u8) / 2;
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            frame
+        }
+        fn ad_frame(toggle: bool, pts_ms: u64) -> Frame {
+            let px = if toggle {
+                [60, 200, 255, 255]
+            } else {
+                [255, 190, 50, 255]
+            };
+            Frame::solid(px, 64, 64, pts_ms)
+        }
+        fn black_frame(pts_ms: u64) -> Frame {
+            Frame::solid([0, 0, 0, 255], 64, 64, pts_ms)
+        }
+        fn credits_frame(band_y: u32, pts_ms: u64) -> Frame {
+            let mut frame = Frame::solid([4, 4, 4, 255], 64, 64, pts_ms);
+            for y in band_y..(band_y + 8).min(64) {
+                for x in 0..64 {
+                    frame.set_pixel(x, y, [240, 240, 240, 255]);
+                }
+            }
+            frame
+        }
+
+        // Verify each neutral class (Black, Static, ScrollingCredits) breaks BOTH
+        // the CommercialAd enter streak and the ActiveVideo resume streak on real frames.
+        for neutral_kind in [
+            VisualKind::Black,
+            VisualKind::Static,
+            VisualKind::ScrollingCredits,
+        ] {
+            let mut tracker = LiveAdSkipTracker::new(AdSkipDebounceConfig::new(2, 2), true, true);
+            let mut markers = Vec::new();
+            let mut pts = 0u64;
+            let mut prev = active_frame(1, pts);
+
+            // 1) Ad #1 -> streak = 1 (not entered).
+            pts += 33;
+            let ad1 = ad_frame(false, pts);
+            let a1 = analyze_frame(&ad1, Some(&prev), None);
+            assert_eq!(a1.visual, VisualKind::CommercialAd);
+            assert_eq!(tracker.observe(a1.visual, pts, &mut markers), None);
+            assert!(!tracker.in_ad_break());
+            prev = ad1;
+
+            // 2) Neutral frame MUST reset ad_streak back to 0.
+            pts += 33;
+            let neutral = match neutral_kind {
+                VisualKind::Black => black_frame(pts),
+                VisualKind::Static => {
+                    let mut dup = prev.clone();
+                    dup.pts_ms = pts;
+                    dup
+                }
+                VisualKind::ScrollingCredits => credits_frame(20, pts),
+                _ => unreachable!(),
+            };
+            let an = analyze_frame(&neutral, Some(&prev), None);
+            assert_eq!(an.visual, neutral_kind, "fixture must classify as {neutral_kind:?}");
+            assert_eq!(tracker.observe(an.visual, pts, &mut markers), None);
+            assert!(!tracker.in_ad_break());
+            prev = neutral;
+
+            // 3) Single Ad frame after neutral MUST NOT enter (requires 2 consecutive).
+            pts += 33;
+            let ad2 = ad_frame(true, pts);
+            let a2 = analyze_frame(&ad2, Some(&prev), None);
+            assert_eq!(a2.visual, VisualKind::CommercialAd);
+            assert_eq!(
+                tracker.observe(a2.visual, pts, &mut markers),
+                None,
+                "{neutral_kind:?} must break the CommercialAd enter streak"
+            );
+            assert!(!tracker.in_ad_break());
+            prev = ad2;
+
+            // 4) Second consecutive Ad frame enters the ad break.
+            pts += 33;
+            let ad3 = ad_frame(false, pts);
+            let a3 = analyze_frame(&ad3, Some(&prev), None);
+            assert_eq!(a3.visual, VisualKind::CommercialAd);
+            assert_eq!(tracker.observe(a3.visual, pts, &mut markers), Some(true));
+            assert!(tracker.in_ad_break());
+            prev = ad3;
+
+            // 5) ActiveVideo #1 -> content_streak = 1 (still in ad break).
+            pts += 33;
+            let p1 = active_frame(10, pts);
+            let pa1 = analyze_frame(&p1, Some(&prev), None);
+            assert_eq!(pa1.visual, VisualKind::ActiveVideo);
+            assert_eq!(tracker.observe(pa1.visual, pts, &mut markers), None);
+            assert!(tracker.in_ad_break());
+            prev = p1;
+
+            // 6) Neutral frame MUST reset content_streak back to 0 while remaining in ad break.
+            pts += 33;
+            let neutral2 = match neutral_kind {
+                VisualKind::Black => black_frame(pts),
+                VisualKind::Static => {
+                    let mut dup = prev.clone();
+                    dup.pts_ms = pts;
+                    dup
+                }
+                VisualKind::ScrollingCredits => credits_frame(28, pts),
+                _ => unreachable!(),
+            };
+            let an2 = analyze_frame(&neutral2, Some(&prev), None);
+            assert_eq!(an2.visual, neutral_kind, "resume fixture must classify as {neutral_kind:?}");
+            assert_eq!(tracker.observe(an2.visual, pts, &mut markers), None);
+            assert!(tracker.in_ad_break());
+            prev = neutral2;
+
+            // 7) Single ActiveVideo after neutral MUST NOT resume (requires 2 consecutive).
+            pts += 33;
+            let p2 = active_frame(11, pts);
+            let pa2 = analyze_frame(&p2, Some(&prev), None);
+            assert_eq!(pa2.visual, VisualKind::ActiveVideo);
+            assert_eq!(
+                tracker.observe(pa2.visual, pts, &mut markers),
+                None,
+                "{neutral_kind:?} must break the ActiveVideo resume streak"
+            );
+            assert!(tracker.in_ad_break());
+            prev = p2;
+
+            // 8) Second consecutive ActiveVideo resumes program recording.
+            pts += 33;
+            let p3 = active_frame(12, pts);
+            let pa3 = analyze_frame(&p3, Some(&prev), None);
+            assert_eq!(pa3.visual, VisualKind::ActiveVideo);
+            assert_eq!(tracker.observe(pa3.visual, pts, &mut markers), Some(false));
+            assert!(!tracker.in_ad_break());
+        }
+    }
+
+    #[test]
+    fn live_ad_skip_auto_skip_omits_detected_ad_and_retains_program_in_real_mp4_container() {
+        use crate::container_recording::{
+            ContainerEncodeOptions, ContainerMediaSink, RecordingAudioCodec, RecordingContainer,
+        };
+        use crate::media_pipeline::h264::BaselineH264Decoder;
+        use crate::media_pipeline::mp4::{read_sample, read_tracks};
+
+        fn program_frame(seed: u32, base_luma: u8, pts_ms: u64) -> Frame {
+            let mut frame = Frame::new(64, 64, pts_ms);
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            for y in 0..64 {
+                for x in 0..64 {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let jitter = ((state >> 24) % 32) as u8;
+                    let v = base_luma.saturating_add(jitter);
+                    frame.set_pixel(x, y, [v, v, v, 255]);
+                }
+            }
+            frame
+        }
+        fn commercial_frame(toggle: bool, pts_ms: u64) -> Frame {
+            let px = if toggle {
+                [60, 200, 255, 255]
+            } else {
+                [255, 190, 50, 255]
+            };
+            Frame::solid(px, 64, 64, pts_ms)
+        }
+        fn decode_mp4_video_stats(path: &Path) -> (Vec<(f64, f64)>, u64) {
+            let tracks = read_tracks(path).expect("read finalized MP4 tracks");
+            let video = tracks
+                .iter()
+                .find(|t| t.is_video())
+                .expect("MP4 contains video track");
+            let audio = tracks
+                .iter()
+                .find(|t| t.is_audio())
+                .expect("MP4 contains audio track");
+            assert!(!video.avcc_record.is_empty(), "MP4 video track carries avcC config");
+            let mut file = std::fs::File::open(path).expect("open MP4 for sample reads");
+            let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record)
+                .expect("create H.264 decoder from MP4 avcC");
+            let mut stats = Vec::with_capacity(video.sizes.len());
+            for i in 0..video.sizes.len() {
+                let sample = read_sample(&mut file, video, i).expect("read MP4 video sample");
+                let decoded = decoder
+                    .decode_avcc_sample(&sample)
+                    .expect("decode H.264 sample from finalized MP4");
+                assert_eq!((decoded.width, decoded.height), (64, 64));
+                let mean_y = decoded.y.iter().map(|&v| f64::from(v)).sum::<f64>()
+                    / (decoded.y.len().max(1) as f64);
+                let chroma_dev = decoded
+                    .u
+                    .iter()
+                    .zip(decoded.v.iter())
+                    .map(|(&u, &v)| (f64::from(u) - 128.0).abs() + (f64::from(v) - 128.0).abs())
+                    .sum::<f64>()
+                    / (decoded.u.len().max(1) as f64);
+                stats.push((mean_y, chroma_dev));
+            }
+            (stats, audio.duration_ticks)
+        }
+
+        // Build a deterministic 26-frame timeline:
+        //   0..8:   Pre-ad program frames (dark neutral gray, ActiveVideo)
+        //   8..18:  Commercial break (10 bright highly saturated alternating frames, CommercialAd)
+        //   18..26: Post-ad program frames (bright neutral gray, ActiveVideo)
+        let mut timeline: Vec<(Frame, VisualKind, i16)> = Vec::with_capacity(26);
+        for i in 0..8u64 {
+            timeline.push((program_frame(10 + i as u32, 54, i * 33), VisualKind::ActiveVideo, 3_000));
+        }
+        for i in 0..10u64 {
+            timeline.push((
+                commercial_frame(i % 2 == 1, (8 + i) * 33),
+                VisualKind::CommercialAd,
+                22_000,
+            ));
+        }
+        for i in 0..8u64 {
+            timeline.push((
+                program_frame(100 + i as u32, 150, (18 + i) * 33),
+                VisualKind::ActiveVideo,
+                4_000,
+            ));
+        }
+
+        let scratch_root = std::env::temp_dir().join(format!(
+            "dl-adskip-mp4-proof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&scratch_root).unwrap();
+
+        let record_run = |file_name: &str, auto_skip_ads: bool| -> (PathBuf, Vec<CaptureChapterMarker>, u64) {
+            let out_path = scratch_root.join(file_name);
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Mp4,
+                64,
+                64,
+                (30, 1),
+                1_200,
+                Some((48_000, 2)),
+            );
+            opts.profile = "baseline".into();
+            opts.audio_codec = RecordingAudioCodec::Aac;
+            opts.audio_bitrate_kbps = 128;
+            let container_sink = ContainerMediaSink::create(&out_path, opts).unwrap();
+            let ad_gate = Arc::new(AtomicBool::new(false));
+            let mut sink = AdGateSink {
+                inner: Box::new(OwnedContainerSink {
+                    sink: Some(container_sink),
+                    audio_channels: 2,
+                    extra_track_ids: Vec::new(),
+                    extra_track_bus: None,
+                }),
+                paused: ad_gate.clone(),
+            };
+            let mut tracker = LiveAdSkipTracker::new(
+                AdSkipDebounceConfig::new(2, 2),
+                auto_skip_ads,
+                true,
+            );
+            let mut markers = Vec::new();
+            let mut prev: Option<Frame> = None;
+
+            for (idx, (frame, expected_visual, amp)) in timeline.iter().enumerate() {
+                let audio_chunk = stereo_block([*amp, -*amp], 1_600);
+                // Match production recorder loop: write current frame through AdGateSink,
+                // then analyze and update gate state for subsequent frames.
+                sink.write_packet(&Packet {
+                    kind: if idx == 0 {
+                        PacketKind::KeyFrame
+                    } else {
+                        PacketKind::DeltaFrame
+                    },
+                    pts_ms: frame.pts_ms,
+                    bytes: frame.bgra.clone(),
+                })
+                .unwrap();
+                sink.write_packet(&Packet {
+                    kind: PacketKind::Audio,
+                    pts_ms: frame.pts_ms,
+                    bytes: super::super::encoder::audio_packet_bytes(&audio_chunk),
+                })
+                .unwrap();
+
+                let analysis = analyze_frame(frame, prev.as_ref(), Some(&audio_chunk));
+                assert_eq!(
+                    analysis.visual, *expected_visual,
+                    "frame {idx} must classify as {expected_visual:?}"
+                );
+                if let Some(gate) = tracker.observe(analysis.visual, frame.pts_ms, &mut markers) {
+                    ad_gate.store(gate, Ordering::Release);
+                }
+                prev = Some(frame.clone());
+            }
+            sink.finish().unwrap();
+            (out_path, markers, tracker.ads_skipped_frames())
+        };
+
+        let (control_path, control_markers, control_skipped) =
+            record_run("control_no_skip.mp4", false);
+        let (skipped_path, skipped_markers, auto_skipped) =
+            record_run("auto_skip_enabled.mp4", true);
+
+        assert_eq!(control_skipped, 0);
+        assert!(auto_skipped >= 8, "tracker must account for skipped ad frames, got {auto_skipped}");
+        assert!(control_markers.iter().any(|m| m.kind == "commercial_start"));
+        assert!(skipped_markers
+            .iter()
+            .any(|m| m.kind == "commercial_start" && m.label.contains("Auto-Skipped")));
+        assert!(skipped_markers.iter().any(|m| m.kind == "program_resume"));
+
+        let (control_frames, control_audio_ticks) = decode_mp4_video_stats(&control_path);
+        let (skipped_frames, skipped_audio_ticks) = decode_mp4_video_stats(&skipped_path);
+
+        // Control MP4 contains all 26 frames (8 pre-ad + 10 ad + 8 post-ad).
+        assert_eq!(control_frames.len(), 26);
+        let control_ad_frames = control_frames
+            .iter()
+            .filter(|&&(_, chroma_dev)| chroma_dev > 50.0)
+            .count();
+        assert_eq!(
+            control_ad_frames, 10,
+            "control MP4 must preserve all 10 commercial ad frames"
+        );
+
+        // Auto-skipped MP4 omits the 8 post-debounce ad frames + 2 resume-debounce frames
+        // (26 - 10 = 16 frames total: 8 pre-ad + 2 enter-debounce lead-in + 6 post-ad).
+        assert_eq!(
+            skipped_frames.len(),
+            16,
+            "auto-skipped MP4 must omit the detected ad while keeping surrounding program frames"
+        );
+        assert!(
+            skipped_audio_ticks < control_audio_ticks,
+            "auto-skipped MP4 audio track ({skipped_audio_ticks}) must be shorter than control ({control_audio_ticks})"
+        );
+
+        // Verify decoded content of auto-skipped MP4:
+        // - Pre-ad program frames (0..8) retained: low chroma, darker neutral luma (~55..90).
+        for (i, &(mean_y, chroma_dev)) in skipped_frames[..8].iter().enumerate() {
+            assert!(
+                chroma_dev < 15.0 && (45.0..=95.0).contains(&mean_y),
+                "pre-ad frame {i} must retain dark-neutral program content, got y={mean_y:.1} chroma_dev={chroma_dev:.1}"
+            );
+        }
+        // - Detected ad body is omitted (only the 2 enter-debounce confirmation frames appear before gate activates).
+        let skipped_ad_frames = skipped_frames
+            .iter()
+            .filter(|&&(_, chroma_dev)| chroma_dev > 50.0)
+            .count();
+        assert_eq!(
+            skipped_ad_frames, 2,
+            "auto-skipped MP4 must omit the 8 gated commercial ad frames"
+        );
+        // - Post-ad resumed program frames (10..16) retained: low chroma, brighter neutral luma (~145..185).
+        for (i, &(mean_y, chroma_dev)) in skipped_frames[10..16].iter().enumerate() {
+            assert!(
+                chroma_dev < 15.0 && (140.0..=190.0).contains(&mean_y),
+                "post-ad frame {i} must retain bright-neutral resumed program content, got y={mean_y:.1} chroma_dev={chroma_dev:.1}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&scratch_root);
     }
 }

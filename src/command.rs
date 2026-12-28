@@ -204,7 +204,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
-            | "replay_save" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
+            | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
             | "network_delivery" | "memory_budget" | "output_projector" | "library_catalog" | "layout_scaling"
@@ -972,6 +972,30 @@ mod ad_skip_cli_tests {
                 "invalid CLI debounce args must be refused: {vec_s:?}"
             );
         }
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn normal_cli_help_lists_ad_skip_debounce_flags() {
+        let _guard = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let help_text = crate::engine_cli::help();
+        assert!(
+            help_text.contains("--capture-ad-skip-enter-frames"),
+            "normal --help must list --capture-ad-skip-enter-frames"
+        );
+        assert!(
+            help_text.contains("--capture-ad-skip-resume-frames"),
+            "normal --help must list --capture-ad-skip-resume-frames"
+        );
+
+        let args: Vec<String> = ["disc-library", "--help"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let cli_out = cli(&args).expect("--help succeeds");
+        assert!(cli_out.contains("--capture-ad-skip-enter-frames"));
+        assert!(cli_out.contains("--capture-ad-skip-resume-frames"));
         crate::overrides::clear_cli_overrides();
     }
 }

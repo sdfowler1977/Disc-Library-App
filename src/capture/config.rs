@@ -679,13 +679,11 @@ impl EngineSettings {
                 "cap.adv.ad_skip_enter_frames" => {
                     if let Ok(n) = v.parse::<u64>() {
                         self.studio.ad_skip_enter_frames = n;
-                        self.studio.ad_skip_enter_frames_explicit = true;
                     }
                 }
                 "cap.adv.ad_skip_resume_frames" => {
                     if let Ok(n) = v.parse::<u64>() {
                         self.studio.ad_skip_resume_frames = n;
-                        self.studio.ad_skip_resume_frames_explicit = true;
                     }
                 }
                 "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),

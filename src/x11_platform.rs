@@ -257,6 +257,17 @@ pub(crate) fn GetClientRect(w: H, r: &mut Rect) {
         }
     })
 }
+pub(crate) fn focus_window(w: H) {
+    if w == 0 {
+        return;
+    }
+    state(|s| {
+        if !s.d.is_null() {
+            ffi::safe_XMapWindow(s.d, w);
+            ffi::safe_XFlush(s.d);
+        }
+    });
+}
 pub(crate) fn cursor(hand: bool) {
     state(|s| {
         let c = if hand { s.hand } else { s.arrow };

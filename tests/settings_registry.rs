@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_track_splitter;
+pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
 pub use disc_library::premiere_ingest;
 
