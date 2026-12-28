@@ -56,6 +56,7 @@ pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod radio_recorder;
 pub mod broadcast_capture;
+pub mod desktop_audio_loopback;
 pub mod captions_engine;
 pub mod chroma_key;
 pub mod cd_rip;

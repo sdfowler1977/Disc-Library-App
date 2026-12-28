@@ -443,6 +443,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "loudness_normalizer"
                 | "library_export"
                 | "live_voice_chain"
                 | "iso_archive"
@@ -562,6 +563,11 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                     json!({"type":"object","additionalProperties":{"type":"string"}});
                 props["output"] = json!({"type":"string"});
                 props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
+            "cineon_sequence_export" => {
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+                props["text_file"] = json!({"type":"string"});
             }
             "video_filters" => {
                 props["source_path"] = json!({"type":"string"});

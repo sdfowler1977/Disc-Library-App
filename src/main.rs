@@ -30,6 +30,7 @@ mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
+mod loudness_normalizer;
 mod clip_color_match;
 mod command;
 mod content_match;
@@ -117,6 +118,7 @@ mod grain_dither;
 mod footage;
 mod legacy_footage;
 mod alpha_channel;
+mod cineon_sequence;
 mod webp;
 mod webp_sequence;
 mod qoi_sequence;
@@ -145,7 +147,7 @@ mod watch_folder_convert_live;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::{simulcast_failover, streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert};
+use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, desktop_audio_loopback, cd_rip, chroma_key, disc_mastering, iso_archive, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
@@ -157,6 +159,7 @@ fn main() {
     #[cfg(target_os="linux")] disc_os_ffi::umask::set_umask(0o077);
     #[cfg(windows)] disc_os_ffi::capture_devices::set_dpi_awareness();
     overrides::apply_env_aliases();
+    desktop_audio_loopback::hydrate_studio_source_from_dir(&queue::home());
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
         Ok(clean) => clean,
@@ -188,6 +191,7 @@ fn main() {
         }
         let port = cli_port.or_else(|| overrides::resolve_serve_port(&queue::Config::load().extra).value);
         let served = bridge::headless(port.map(u64::from));
+        desktop_audio_loopback::shutdown();
         let recordings = per_app_audio::shutdown();
         if let Err(e) = served.and(recordings) {
             eprintln!("{e}");
