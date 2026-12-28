@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:929ac68f6d15ee226eacf8aa513aa8a8f2d3d4a3d0b451a64544eef2c72e6483",
+  "content_digest": "sha256:340ba0280d3304f87d4e4b6b20ec1cd5de0b5c16c2b9fae3ea02a011497b21e4",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1288,6 +1288,26 @@
         "container:choice:auto|mp4|mov",
         "fade_in_ms:uint",
         "fade_out_ms:uint"
+      ]
+    },
+    "audio_visualization": {
+      "label": "Audio visualization",
+      "fields": [
+        "source:path",
+        "output:path",
+        "background:path",
+        "title:text",
+        "show_title:bool",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "denominator:uint",
+        "fft_size:uint",
+        "smoothing:float",
+        "frequency_scale:choice:linear|log",
+        "colors:choice:default|ember|ocean|mono",
+        "codec:choice:auto|h264|prores",
+        "container:choice:auto|mp4|mov"
       ]
     },
     "render_queue": {

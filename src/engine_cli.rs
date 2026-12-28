@@ -6353,6 +6353,15 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
         };
     }
+    if name == "audio_visualization" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [source, output] => Ok(json!({"source":source, "output":output}).to_string()),
+            [source, output, flag, background] if flag == "--background" =>
+                Ok(json!({"source":source, "output":output, "background":background}).to_string()),
+            _ => Err("Use --audio-visualization SOURCE OUTPUT [--background IMAGE] or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -6978,6 +6987,9 @@ fn operation_defaults_inner(
     }
     if name == "photo_slideshow" {
         crate::photo_slideshow::validate_options(&values)?;
+    }
+    if name == "audio_visualization" {
+        crate::audio_visualization::validate_options(&values)?;
     }
     if name == "layout_scaling" {
         crate::scaling_widgets::validate_layout_scaling_input(
@@ -7675,6 +7687,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "legacy_intake"
                 | "preview_viewport"
                 | "photo_slideshow"
+                | "audio_visualization"
                 | "recording_recovery_prompt"
                 | "desktop_audio_loopback"
                 | "video_stabilizer"
@@ -7851,6 +7864,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
+        "audio_visualization" => Some("audio_visualization."),
         "transport_srt" => Some("srt."),
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
@@ -8595,6 +8609,7 @@ pub(crate) fn run_operation(
         }
         "render_queue" => render::operation(&x),
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
+        "audio_visualization" => audio_visualization::operation(&x),
         "disc_mastering" => disc_mastering::operation(&x),
         "iso_archive" => iso_archive::operation(&x),
         "transport_srt" => stream::operation(&x),

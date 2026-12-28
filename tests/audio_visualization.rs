@@ -1,0 +1,388 @@
+//! Run the shipping CLI and authenticated server with no previous project,
+//! history or reports, then decode their actual visualization output files.
+#[path = "support/movie_rpc.rs"]
+mod movie_rpc;
+use disc_library::media_pipeline::{h264::BaselineH264Decoder, mp4};
+use movie_rpc::*;
+use serde_json::{json, Value};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+struct Stage(PathBuf);
+impl Stage {
+    fn new(name: &str) -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "audio-visualization-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+    fn cli(&self, args: &[&str]) -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", &self.0)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Write one second of a stereo sixteen bit tone and return its interleaved
+/// samples, so the test can verify the movie keeps the sound exactly.
+fn stereo_tone(path: &Path, rate: u32, frames: usize) -> Vec<i16> {
+    let samples: Vec<i16> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / rate as f64;
+            let envelope = (t * 10.0).min(1.0);
+            let left = ((t * 440.0 * std::f64::consts::TAU).sin() * 0.40
+                + (t * 880.0 * std::f64::consts::TAU).sin() * 0.20)
+                * envelope;
+            let right = ((t * 660.0 * std::f64::consts::TAU).sin() * 0.40
+                + (t * 1320.0 * std::f64::consts::TAU).sin() * 0.20)
+                * envelope;
+            [(left * 20000.0) as i16, (right * 20000.0) as i16]
+        })
+        .collect();
+    let size = (samples.len() * 2) as u32;
+    let mut wave = b"RIFF".to_vec();
+    wave.extend((size + 36).to_le_bytes());
+    wave.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+    wave.extend(rate.to_le_bytes());
+    wave.extend((rate * 4).to_le_bytes());
+    wave.extend(b"\x04\0\x10\0data");
+    wave.extend(size.to_le_bytes());
+    for sample in &samples {
+        wave.extend(sample.to_le_bytes());
+    }
+    fs::write(path, wave).unwrap();
+    samples
+}
+
+/// Decode the big endian twenty four bit PCM samples the way the movie
+/// stores them, back into the unit range the source carried.
+fn decode_in24(raw: &[u8]) -> Vec<f32> {
+    raw.chunks_exact(3)
+        .map(|b| {
+            let v = (i32::from(b[0]) << 16) | (i32::from(b[1]) << 8) | i32::from(b[2]);
+            let signed = if v & 0x80_0000 != 0 { v - 0x100_0000 } else { v };
+            signed as f32 / 8388608.0
+        })
+        .collect()
+}
+
+#[test]
+fn cli_settings_drive_the_render_and_the_sound_survives_exactly() {
+    let stage = Stage::new("settings");
+    let dir = &stage.0;
+    let rate = 44_100u32;
+    let frames = rate as usize;
+    let tone = dir.join("tone.wav");
+    let samples = stereo_tone(&tone, rate, frames);
+
+    let desc = stage.cli(&["--settings-describe"]);
+    for key in [
+        "audio_visualization",
+        "audio_visualization.width",
+        "audio_visualization.fft_size",
+        "audio_visualization.colors",
+        "audio_visualization.show_title",
+    ] {
+        assert!(
+            desc.as_array().unwrap().iter().any(|row| row["key"] == key),
+            "{key}"
+        );
+    }
+    let got = stage.cli(&["--settings-get", "audio_visualization"]);
+    let defaults: Value = serde_json::from_str(got["value"].as_str().unwrap()).unwrap();
+    assert_eq!(defaults["colors"], json!("default"));
+    assert_eq!(defaults["fps"], json!(30));
+    assert_eq!(defaults["show_title"], json!(true));
+
+    for setting in [
+        "audio_visualization.width=64",
+        "audio_visualization.height=48",
+        "audio_visualization.fps=8",
+        "audio_visualization.fft_size=1024",
+        "audio_visualization.colors=ocean",
+        "audio_visualization.frequency_scale=linear",
+        "audio_visualization.title=Lane Test",
+    ] {
+        stage.cli(&["--settings-set", setting]);
+    }
+
+    let output = dir.join("settings.mp4");
+    let receipt = stage.cli(&[
+        "--audio-visualization",
+        tone.to_str().unwrap(),
+        output.to_str().unwrap(),
+    ]);
+    assert_eq!(receipt["width"], 64, "{receipt}");
+    assert_eq!(receipt["height"], 48);
+    assert_eq!(receipt["fps"], 8);
+    assert_eq!(receipt["frames"], 8);
+    assert_eq!(receipt["colors"], "ocean");
+    assert_eq!(receipt["frequency_scale"], "linear");
+    assert_eq!(receipt["fft_size"], 1024);
+    assert_eq!(receipt["codec"], "h264");
+    assert_eq!(receipt["container"], "mp4");
+    assert_eq!(receipt["audio_track"], "in24");
+    assert_eq!(receipt["audio_samples"], frames as u64);
+    assert_eq!(receipt["sample_rate"], 44100);
+    assert_eq!(receipt["channels"], 2);
+    assert_eq!(receipt["background"], false);
+    assert_eq!(receipt["bytes"], fs::metadata(&output).unwrap().len());
+
+    // An explicit request outranks the saved settings it names, and the
+    // fields it leaves unnamed keep the saved values.
+    let override_output = dir.join("override.mp4");
+    let request = json!({
+        "source": tone, "output": override_output,
+        "width": 128, "height": 96, "colors": "ember", "show_title": false,
+    });
+    let receipt = stage.cli(&["--audio-visualization", &request.to_string()]);
+    assert_eq!(receipt["width"], 128, "{receipt}");
+    assert_eq!(receipt["height"], 96);
+    assert_eq!(receipt["colors"], "ember");
+    assert_eq!(receipt["fps"], 8);
+    assert_eq!(receipt["frames"], 8);
+
+    // The title band only exists while the switch is on, so the two renders
+    // of the same picture clock must differ in their bytes.
+    let titled = dir.join("titled.mp4");
+    let plain = dir.join("plain.mp4");
+    let base = json!({"source": tone, "width": 64, "height": 48});
+    let mut named = base.clone();
+    named["output"] = json!(titled);
+    let mut unnamed = base;
+    unnamed["output"] = json!(plain);
+    unnamed["show_title"] = json!(false);
+    stage.cli(&["--audio-visualization", &named.to_string()]);
+    stage.cli(&["--audio-visualization", &unnamed.to_string()]);
+    assert_ne!(fs::read(&titled).unwrap(), fs::read(&plain).unwrap());
+
+    let tracks = mp4::read_tracks(&output).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.codec, "avc1");
+    assert_eq!((video.width, video.height, video.timescale), (64, 48, 8));
+    assert_eq!(video.sizes.len(), 8);
+    assert!(!video.sizes.contains(&0));
+    let mut file = fs::File::open(&output).unwrap();
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+    for i in 0..8 {
+        let sample = mp4::read_sample(&mut file, video, i).unwrap();
+        let frame = decoder.decode_avcc_sample(&sample).unwrap();
+        let peak = frame.y.iter().copied().max().unwrap();
+        let floor = frame.y.iter().copied().min().unwrap();
+        assert!(peak > 80, "frame {i} shows nothing: {peak}");
+        assert!(floor < 40, "frame {i} lost its background: {floor}");
+    }
+    // The saved title is drawn in the top band of the settings render.
+    let mut file = fs::File::open(&titled).unwrap();
+    let titled_video = mp4::read_tracks(&titled)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.is_video())
+        .unwrap();
+    let mut titled_decoder =
+        BaselineH264Decoder::from_avcc(&titled_video.avcc_record).unwrap();
+    let first = mp4::read_sample(&mut file, &titled_video, 0).unwrap();
+    let frame = titled_decoder.decode_avcc_sample(&first).unwrap();
+    let title_band = frame.y[..20 * 64].iter().copied().max().unwrap();
+    assert!(title_band > 150, "the title band is empty: {title_band}");
+
+    let sound = tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(sound.codec, "in24");
+    assert_eq!((sound.sample_rate, sound.channels), (44100, 2));
+    assert_eq!(sound.duration_ticks - sound.media_start, frames as u64);
+    assert_eq!(sound.timescale, 44100);
+    let mut raw = Vec::new();
+    for i in 0..sound.sizes.len() {
+        raw.extend(mp4::read_sample(&mut file, sound, i).unwrap());
+    }
+    let decoded = decode_in24(&raw);
+    assert_eq!(decoded.len(), frames * 2);
+    for (got, expected) in decoded.iter().zip(&samples) {
+        let want = f32::from(*expected) / 32768.0;
+        assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    }
+}
+
+#[test]
+fn rpc_publishes_the_tool_and_refusals_leave_no_partials() {
+    let stage = Stage::new("rpc");
+    let dir = &stage.0;
+    let tone = dir.join("tone.wav");
+    stereo_tone(&tone, 44_100, 44_100);
+    enable_mcp_settings(dir);
+    let (_server, port, key) = start_serve(dir);
+
+    let catalog = rpc_call(port, &key, "tools/list", json!({}));
+    let tool = catalog["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "audio_visualization")
+        .expect("the visualization tool is published");
+    let schema = &tool["inputSchema"];
+    assert_eq!(
+        schema["properties"]["colors"]["enum"],
+        json!(["default", "ember", "ocean", "mono"])
+    );
+    assert_eq!(
+        schema["properties"]["frequency_scale"]["enum"],
+        json!(["linear", "log"])
+    );
+    assert_eq!(
+        schema["properties"]["codec"]["enum"],
+        json!(["auto", "h264", "prores"])
+    );
+    assert_eq!(
+        schema["properties"]["container"]["enum"],
+        json!(["auto", "mp4", "mov"])
+    );
+    assert_eq!(schema["properties"]["fft_size"]["type"], "integer");
+    assert_eq!(schema["properties"]["smoothing"]["type"], "number");
+    assert_eq!(schema["properties"]["show_title"]["type"], "boolean");
+    // The empty title default must round-trip through the published table.
+    assert_eq!(schema["properties"]["title"]["minLength"], 0);
+
+    let described = rpc_call(port, &key, "settings.describe", json!({}));
+    assert!(described
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["key"] == "audio_visualization.colors"));
+
+    // A request without a sound file is refused before anything is written.
+    let fail = rpc_reply(
+        port,
+        &key,
+        "audio_visualization",
+        json!({"output": dir.join("nothing.mp4")}),
+    );
+    assert!(
+        fail["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("sound file"),
+        "{fail}"
+    );
+    assert!(!dir.join("nothing.mp4").exists());
+
+    let movie = dir.join("rpc.mp4");
+    let request = json!({
+        "source": tone, "output": movie, "width": 64, "height": 48,
+        "fps": 5, "title": "RPC Tone", "colors": "ember",
+    });
+    let reply = rpc_reply(port, &key, "audio_visualization", request.clone());
+    let receipt = &reply["result"];
+    assert!(receipt.is_object(), "{reply}");
+    assert_eq!(receipt["frames"], 5, "{receipt}");
+    assert_eq!(receipt["width"], 64);
+    assert_eq!(receipt["colors"], "ember");
+    let tracks = mp4::read_tracks(&movie).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!((video.width, video.height), (64, 48));
+    assert_eq!(video.sizes.len(), 5);
+
+    // The wrapped tools/call form produces the same movie bytes.
+    let again = dir.join("again.mp4");
+    let mut wrapped = request.clone();
+    wrapped["output"] = json!(again);
+    let wrapped_receipt = tool_call(port, &key, "audio_visualization", json!({"input": wrapped}));
+    assert_eq!(wrapped_receipt["frames"], 5);
+    assert_eq!(fs::read(&movie).unwrap(), fs::read(&again).unwrap());
+
+    // Re-running over a finished movie is a scoped refusal, not a rewrite.
+    let saved = fs::read(&movie).unwrap();
+    let repeat = rpc_reply(port, &key, "audio_visualization", request);
+    assert!(repeat["error"].is_object(), "{repeat}");
+    assert_eq!(fs::read(&movie).unwrap(), saved);
+    assert!(fs::read_dir(dir)
+        .unwrap()
+        .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
+}
+
+#[test]
+fn resource_profiles_and_a_background_image_produce_identical_movies_and_refusals_leave_no_partials() {
+    let stage = Stage::new("profiles");
+    let dir = &stage.0;
+    let tone = dir.join("tone.wav");
+    stereo_tone(&tone, 44_100, 44_100);
+    let background = dir.join("wall.ppm");
+    fs::write(
+        &background,
+        [b"P6\n4 4\n255\n".as_slice(), &[90u8; 48]].concat(),
+    )
+    .unwrap();
+
+    let mut reference = None;
+    for mode in ["standard", "performance", "yolo"] {
+        let output = dir.join(format!("{mode}.mp4"));
+        let request = json!({
+            "source": tone, "output": output, "width": 64, "height": 48,
+            "fps": 5, "background": background, "colors": "mono",
+        });
+        let receipt = stage.cli(&[
+            "--audio-visualization",
+            &request.to_string(),
+            "--memory-budget-mode",
+            mode,
+        ]);
+        assert_eq!(receipt["frames"], 5, "{receipt}");
+        assert_eq!(receipt["background"], true);
+        assert_eq!(receipt["colors"], "mono");
+        assert!(receipt["workers"].as_u64().unwrap() >= 1, "{receipt}");
+        let bytes = fs::read(&output).unwrap();
+        match &reference {
+            Some(original) => assert_eq!(&bytes, original, "{mode}"),
+            None => reference = Some(bytes),
+        }
+    }
+
+    let target = dir.join("bad.mp4");
+    for error in [
+        json!({"width": 17}),
+        json!({"colors": "plaid"}),
+        json!({"fps": 0}),
+        json!({"source": dir.join("missing.wav")}),
+        json!({"plaid": true}),
+    ] {
+        let mut request = json!({"source": tone, "output": target, "width": 64, "height": 48});
+        request
+            .as_object_mut()
+            .unwrap()
+            .extend(error.as_object().unwrap().clone());
+        let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .env("DISC_LIBRARY_DATA", dir)
+            .args(["--audio-visualization", &request.to_string()])
+            .output()
+            .unwrap();
+        assert!(
+            !result.status.success() && !result.stderr.is_empty(),
+            "{request}"
+        );
+        assert!(!target.exists());
+        assert!(fs::read_dir(dir)
+            .unwrap()
+            .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
+    }
+}

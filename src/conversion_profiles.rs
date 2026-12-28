@@ -350,7 +350,7 @@ pub fn properties() -> Value {
         "multipass":{"type":["string","null"],"enum":["full_res","quarter_res","two_pass",null]},
         "scene_threshold":{"type":["integer","null"],"minimum":1,"maximum":255}
     });
-    json!({
+    let mut top = json!({
         "input":{"type":["object","string"]},
         "action":{"type":"string","enum":["list","save","load","validate","apply","export"]},
         "profile":{"type":"string"},"name":{"type":"string"},
@@ -358,8 +358,16 @@ pub fn properties() -> Value {
         "markers":{"type":"array","items":marker},
         "start_frame":{"type":"integer","minimum":0},
         "workers":{"type":["integer","null"],"minimum":0},
-        "overrides":{"type":"object","additionalProperties":false,"properties":fields}
-    })
+        "overrides":{"type":"object","additionalProperties":false,"properties":fields.clone()}
+    });
+    // The Operations panel publishes the override fields at the top level of
+    // its form and nests them before sending; the request table accepts the
+    // same fields in either shape, so a flat client cannot declare a field
+    // the engine would then reject.
+    top.as_object_mut()
+        .unwrap()
+        .extend(fields.as_object().unwrap().clone());
+    top
 }
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     if values.is_empty() {
@@ -434,9 +442,63 @@ pub(crate) fn resolve_batch_workers(requested: Option<usize>, item_count: usize)
         .min(item_count)
 }
 
+/// The fields the Operations panel publishes beside the action and nests
+/// inside `overrides` before sending. A flat request carries them at the top
+/// level; the engine nests them here so both shapes reach the same profile.
+const OVERRIDE_FIELDS: &[&str] = &[
+    "codec",
+    "container",
+    "rate_control",
+    "target_kbps",
+    "max_kbps",
+    "quantizer",
+    "keyframe_interval",
+    "cfr",
+    "drop_frame",
+    "detect_scenes",
+    "sidecars",
+    "audio_offset_ms",
+    "drift_ppm",
+    "stems",
+    "audio_codec",
+    "audio_bit_depth",
+    "audio_bitrate_kbps",
+    "audio_sample_rate",
+    "buffer_size_kbps",
+    "multipass",
+    "scene_threshold",
+];
+
 pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
+    let mut flat = value
+        .as_object()
+        .cloned()
+        .ok_or("Expected a conversion profiles request")?;
+    let mut overrides = flat
+        .remove("overrides")
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    for key in OVERRIDE_FIELDS {
+        let Some(val) = flat.remove(*key) else {
+            continue;
+        };
+        // "auto" keeps the profile's own value; the panel skips it the same way.
+        if matches!(
+            *key,
+            "codec" | "container" | "rate_control" | "multipass" | "audio_codec"
+        ) && val
+            .as_str()
+            .is_some_and(|s| s.trim().is_empty() || s.eq_ignore_ascii_case("auto"))
+        {
+            continue;
+        }
+        overrides.insert((*key).into(), val);
+    }
+    if !overrides.is_empty() {
+        flat.insert("overrides".into(), Value::Object(overrides));
+    }
     let req: Request =
-        serde_json::from_value(value.clone()).map_err(|e| format!("Conversion profiles: {e}"))?;
+        serde_json::from_value(Value::Object(flat)).map_err(|e| format!("Conversion profiles: {e}"))?;
     let action = req.action.as_str();
     if [&req.source, &req.output, &req.reference]
         .into_iter()

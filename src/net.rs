@@ -694,6 +694,11 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["undo"] = json!({"type":"boolean"});
                 props["directory"] = json!({"type":"string"});
             }
+            "audio_visualization" => {
+                // The title is optional: an empty title falls back to the
+                // source file name, so the saved default may carry none.
+                props["title"]["minLength"] = json!(0);
+            }
             "capture_studio_widgets" => {
                 props["state"] = json!({"type":"object"});
                 props["live"] = json!({"type":"object"});
@@ -880,8 +885,10 @@ fn matches_schema_type(d: &V, v: &V) -> bool {
             };
             let max_ok = match d.get("maximum").and_then(V::as_u64) {
                 Some(max) => {
+                    // A maximum is unsigned, so a negative value is always
+                    // within it; a non-negative one must fit under the bound.
                     v.as_u64().is_some_and(|n| n <= max)
-                        || v.as_i64().is_some_and(|n| n >= 0 && (n as u64) <= max)
+                        || v.as_i64().is_some_and(|n| n < 0 || (n as u64) <= max)
                 }
                 None => true,
             };

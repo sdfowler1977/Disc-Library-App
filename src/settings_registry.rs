@@ -4976,6 +4976,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "Photo slideshow movie from folder or ordered images (path and optional duration_ms), output and optional soundtrack",
         "{}",
     ),
+    (
+        "audio_visualization",
+        "Audio visualization movie from a sound file: waveform, spectrum bars, circular spectrum and scrolling spectrogram (source, output, optional background, title, colors, width, height, fps, denominator, fft_size, smoothing, frequency_scale, codec, container)",
+        r#"{"width":0,"height":0,"fps":30,"denominator":1,"fft_size":2048,"smoothing":0.6,"frequency_scale":"log","colors":"default","show_title":true,"title":"","codec":"auto","container":"auto"}"#,
+    ),
     ("dvd_nav", "Disc navigation and Play (source, output, title, chapter, angle, audio, optional subtitle). Menu picture (action menu_picture, source, PNG output, menu_title, menu_number, millis, zero-based button, state selected, activated or plain)", "{}"),
     (
         "timeline_edl",
@@ -9075,6 +9080,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         3,
     ));
     entries.extend(slideshow_settings());
+    entries.extend(audio_visualization_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
     entries.push(descriptor(
@@ -9462,6 +9468,54 @@ pub fn slideshow_settings() -> Vec<SettingDescriptor> {
         choice("slideshow.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
         number("slideshow.fade_in_ms", "Soundtrack fade in", Unit::Milliseconds, 250, 0, u32::MAX as i64),
         number("slideshow.fade_out_ms", "Soundtrack fade out", Unit::Milliseconds, 1000, 0, u32::MAX as i64),
+    ]
+}
+
+/// Shared defaults, units and ranges for audio visualization movies.
+pub fn audio_visualization_settings() -> Vec<SettingDescriptor> {
+    let number = |key, label, unit, default, min, max| descriptor(
+        key, label, ValueType::Int, unit, SettingValue::Int(default),
+        Rule::BoundedInt { min, max }, BOTH_MODES, 1,
+    );
+    let choice = |key, label, default: &str, choices| descriptor(
+        key, label, ValueType::Text, Unit::Choice, SettingValue::Text(default.into()),
+        Rule::Choice(choices), BOTH_MODES, 1,
+    );
+    let boolean = |key, label, default| descriptor(
+        key, label, ValueType::Bool, Unit::None, SettingValue::Bool(default),
+        Rule::Boolean, BOTH_MODES, 1,
+    );
+    vec![
+        number("audio_visualization.width", "Movie width (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("audio_visualization.height", "Movie height (0 for Auto)", Unit::Pixels, 0, 0, 65534),
+        number("audio_visualization.fps", "Frame rate numerator", Unit::FramesPerSecond, 30, 1, 1000000),
+        number("audio_visualization.denominator", "Frame rate denominator", Unit::None, 1, 1, 1000000),
+        number("audio_visualization.fft_size", "FFT size", Unit::None, 2048, 64, 65536),
+        descriptor(
+            "audio_visualization.smoothing",
+            "Spectrum smoothing",
+            ValueType::Float,
+            Unit::None,
+            SettingValue::Float(0.6),
+            Rule::Fraction,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.frequency_scale", "Frequency scale", "log", &["linear", "log"]),
+        choice("audio_visualization.colors", "Color scheme", "default", &["default", "ember", "ocean", "mono"]),
+        boolean("audio_visualization.show_title", "Show title", true),
+        descriptor(
+            "audio_visualization.title",
+            "Title text",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        choice("audio_visualization.codec", "Movie encoding", "auto", &["auto", "h264", "prores"]),
+        choice("audio_visualization.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
     ]
 }
 
