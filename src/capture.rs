@@ -287,6 +287,22 @@ impl CaptureHandle {
             None => Err("Capture already stopped".into()),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_worker_for_test(
+        output: PathBuf,
+        frames: u64,
+        worker: JoinHandle<R<CaptureSummary>>,
+    ) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            frames: Arc::new(AtomicU64::new(frames)),
+            pause: Arc::new(Mutex::new(PauseController::new())),
+            _output: output,
+            worker: Some(worker),
+        }
+    }
 }
 
 /// The capture modes the product offers on the capture page.

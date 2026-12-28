@@ -294,6 +294,10 @@ struct App {
     tray_reported_error: Option<String>,
     tray_quit_requested: bool,
     tray_open_window_count: u64,
+    #[cfg(test)]
+    test_before_poll_reconcile_stop: Option<Box<dyn FnOnce()>>,
+    #[cfg(test)]
+    test_before_guided_reconcile_stop: Option<Box<dyn FnOnce()>>,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -589,6 +593,10 @@ impl App {
             tray_reported_error: None,
             tray_quit_requested: false,
             tray_open_window_count: 0,
+            #[cfg(test)]
+            test_before_poll_reconcile_stop: None,
+            #[cfg(test)]
+            test_before_guided_reconcile_stop: None,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -1363,6 +1371,10 @@ impl App {
         // Reconcile a capture worker that exited mid-flight so the GUI never
         // stays stuck showing a recording in progress after a worker stops.
         if self.mcp.studio_capture_finished() {
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_poll_reconcile_stop.take() {
+                hook();
+            }
             self.stop_real_capture();
             change = true;
         }
@@ -7880,6 +7892,410 @@ audio_mute track=3 mute=true
             stop_err,
             "RPC capture_stop must refuse after GUI already stopped the capture"
         );
+    }
+
+    fn setup_rpc_capture_test_app(
+        label: &str,
+    ) -> (
+        crate::overrides::TestDataDir,
+        App,
+        crate::net::Client,
+        PathBuf,
+    ) {
+        let data = crate::overrides::TestDataDir::new(label);
+        let dest_root = data.path.join("library");
+        let captures_dir = data.path.join("captures");
+        fs::create_dir_all(&dest_root).unwrap();
+        fs::create_dir_all(&captures_dir).unwrap();
+
+        let mut studio_reg = crate::settings_registry::SettingsRegistry::new();
+        studio_reg
+            .set(
+                "capture.mode",
+                crate::settings_registry::SettingValue::Text("professional".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.directory",
+                crate::settings_registry::SettingValue::Text(captures_dir.display().to_string()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "output.container",
+                crate::settings_registry::SettingValue::Text("mp4".into()),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg
+            .set(
+                "capture.auto_start",
+                crate::settings_registry::SettingValue::Bool(false),
+                crate::settings_registry::Origin::UserOverride,
+            )
+            .unwrap();
+        studio_reg.save_file(&data.path.join("studio.json")).unwrap();
+
+        // Back the active Studio scene with a real playable MP4 clip so every
+        // replacement RPC recording captures real frames.
+        let real_media = crate::guided::tests::playback(&data.path, true);
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 192;
+        scenes.scenes[0].height = 128;
+        scenes.scenes[0].layers.push(
+            crate::screen_capture::studio::scene::Layer::full_canvas(
+                "clip",
+                crate::screen_capture::studio::scene::SourceSpec {
+                    kind: crate::screen_capture::studio::sources::SourceKind::MediaFile,
+                    id: real_media.to_string_lossy().into_owned(),
+                },
+                192,
+                128,
+            ),
+        );
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("App::try_new failed");
+        app.cfg.dest = dest_root.display().to_string();
+        app.edit.dest = app.cfg.dest.clone();
+        app.serve_controls
+            .toggle(crate::serve_controls::Endpoint::Mcp);
+        app.serve_commit();
+        let port = app
+            .mcp
+            .bound_port()
+            .expect("App must bind live MCP server when MCP is toggled on");
+        let key_file = data.path.join("rpc-reconcile.peer");
+        fs::write(&key_file, format!("127.0.0.1:{port}\n{}", app.mcp.key)).unwrap();
+        let peer = crate::net::Client::load(&key_file).unwrap();
+        (data, app, peer, real_media)
+    }
+
+    fn call_mcp_tool(
+        peer: &crate::net::Client,
+        name: &str,
+        args: serde_json::Value,
+    ) -> (bool, serde_json::Value) {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": args}
+        });
+        let raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                body.to_string().as_bytes(),
+            )
+            .expect("MCP HTTP round-trip failed");
+        let envelope: serde_json::Value =
+            serde_json::from_slice(&raw).expect("valid JSON-RPC response");
+        let result = envelope
+            .get("result")
+            .unwrap_or_else(|| panic!("expected result envelope for {name}: {envelope}"));
+        let is_err = result["isError"].as_bool().unwrap_or(false);
+        let text = result["content"][0]["text"].as_str().unwrap_or("");
+        let parsed = serde_json::from_str::<serde_json::Value>(text)
+            .unwrap_or_else(|_| serde_json::json!({"text": text}));
+        (is_err, parsed)
+    }
+
+    #[test]
+    fn gui_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, real_media) =
+            setup_rpc_capture_test_app("gui-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a direct window capture (is_engine == false so poll_guided skips it
+        // and App::poll's own completion-reconciliation branch handles it) whose
+        // worker writes a real MP4 and finishes cleanly.
+        let first_out = data.path.join("captures").join("window-finished-1.mp4");
+        let first_out_worker = first_out.clone();
+        let real_media_worker = real_media.clone();
+        let (worker_done_tx, worker_done_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-1", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_worker, &first_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = worker_done_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: first_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    first_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start finished window capture");
+        worker_done_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between App::poll's completion
+        // check and its stop call: an RPC client thread reaps the completed
+        // capture and starts a fresh replacement capture backed by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (stop_err, reaped) = call_mcp_tool(&rpc_peer, "capture_stop", serde_json::json!({}));
+            assert!(!stop_err, "RPC capture_stop must reap finished capture: {reaped}");
+            assert_eq!(reaped["name"], serde_json::json!("window-finished-1"));
+
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-poll"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must launch replacement capture: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_poll_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        app.poll();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_poll_reconcile_stop.is_none(),
+            "App::poll must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "App::poll completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-poll")
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+        assert!(
+            app.capture_studio.recording(),
+            "GUI capture widget must stay in recording state for replacement capture"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-poll"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced completion: when no replacement arrives, App::poll still
+        // reconciles a finished capture cleanly.
+        let solo_out = data.path.join("captures").join("window-finished-solo.mp4");
+        let solo_out_worker = solo_out.clone();
+        let real_media_solo = real_media.clone();
+        let (solo_tx, solo_rx) = mpsc::sync_channel::<()>(0);
+        app.mcp
+            .studio_start_window_capture("window-finished-solo", || {
+                let worker = thread::spawn(move || {
+                    fs::copy(&real_media_solo, &solo_out_worker)
+                        .map_err(|e| e.to_string())?;
+                    let _ = solo_tx.send(());
+                    Ok(crate::capture::CaptureSummary {
+                        output: solo_out_worker,
+                        frames: 12,
+                        duration_ms: 1000,
+                        backend: "Window Capture".into(),
+                    })
+                });
+                Ok(crate::capture::CaptureHandle::from_worker_for_test(
+                    solo_out.clone(),
+                    12,
+                    worker,
+                ))
+            })
+            .expect("start solo finished window capture");
+        solo_rx.recv().unwrap();
+        while !app.mcp.studio_capture_finished() {
+            thread::yield_now();
+        }
+        app.poll();
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
+        assert!(
+            app.status.starts_with("Saved capture "),
+            "non-raced App::poll reconciliation must report saved capture: {}",
+            app.status
+        );
+    }
+
+    #[test]
+    fn guided_poll_completion_reconciliation_does_not_stop_rpc_replacement_capture() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let (data, mut app, peer, _real_media) =
+            setup_rpc_capture_test_app("guided-poll-reconcile-race");
+        let peer_path = data.path.join("rpc-reconcile.peer");
+
+        // Start a real guided live capture (is_engine == true) whose media source
+        // exits immediately, leaving a finished engine capture waiting for
+        // poll_guided() reconciliation.
+        let corrupt_media = data.path.join("corrupt-guided.mp4");
+        fs::write(&corrupt_media, b"not a valid mp4 container").unwrap();
+        let reg = crate::engine_cli::runtime_settings().unwrap();
+        let plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media.clone()),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg.clone())
+        .unwrap();
+        assert!(plan.live());
+        app.mcp
+            .studio_start_guided_plan(&plan)
+            .expect("start guided capture");
+        let finish_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < finish_deadline,
+                "guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+
+        // Synchronize deterministically right between poll_guided()'s finished
+        // snapshot check and its stop call: an RPC client thread starts a new
+        // capture (which atomically reaps the finished guided capture) backed
+        // by real media.
+        let (enter_tx, enter_rx) = mpsc::sync_channel::<()>(0);
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(0);
+        let rpc_peer = crate::net::Client::load(&peer_path).unwrap();
+        let rpc_thread = thread::spawn(move || {
+            enter_rx.recv().unwrap();
+            let (start_err, started) = call_mcp_tool(
+                &rpc_peer,
+                "capture_start",
+                serde_json::json!({"name": "rpc-replacement-guided"}),
+            );
+            assert!(
+                !start_err,
+                "RPC capture_start must reap finished guided capture and start replacement: {started}"
+            );
+            assert_eq!(started["running"], serde_json::json!(true));
+            done_tx.send(()).unwrap();
+        });
+
+        app.test_before_guided_reconcile_stop = Some(Box::new(move || {
+            enter_tx.send(()).unwrap();
+            done_rx.recv().unwrap();
+        }));
+
+        let reconciled = app.poll_guided();
+        rpc_thread.join().unwrap();
+        assert!(
+            app.test_before_guided_reconcile_stop.is_none(),
+            "poll_guided() must reach its completion-reconciliation hook"
+        );
+
+        // The replacement RPC capture must still be running untouched.
+        let (status_err, status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err, "studio_status failed: {status}");
+        assert_eq!(
+            status["capture"]["running"],
+            serde_json::json!(true),
+            "poll_guided() completion reconciliation must not stop replacement RPC capture: {status}"
+        );
+        assert_eq!(
+            status["capture"]["name"],
+            serde_json::json!("rpc-replacement-guided")
+        );
+        assert!(
+            !reconciled,
+            "poll_guided() must not report reconciling a replacement capture it did not stop"
+        );
+        assert!(
+            app.has_active_capture(),
+            "GUI must still report the replacement capture as active"
+        );
+
+        // Let the replacement capture record real frames and stop cleanly via RPC.
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while app.active_capture().is_some_and(|c| c.frames < 2) && Instant::now() < deadline {
+            thread::yield_now();
+        }
+        let (stop_err, stopped) = call_mcp_tool(&peer, "capture_stop", serde_json::json!({}));
+        assert!(!stop_err, "replacement RPC capture must stop cleanly: {stopped}");
+        assert_eq!(stopped["name"], serde_json::json!("rpc-replacement-guided"));
+        let out_mp4 = PathBuf::from(stopped["output"].as_str().unwrap());
+        let decoded = crate::footage::read(&out_mp4).expect("replacement MP4 must decode");
+        assert!(
+            !decoded.frames.is_empty(),
+            "replacement capture must write real decoded frames"
+        );
+
+        // Non-raced guided completion: when no replacement arrives, poll_guided()
+        // still reconciles a finished guided capture cleanly.
+        let solo_plan = crate::guided::Request {
+            workflow: crate::guided::Workflow::Record,
+            source: Some(corrupt_media),
+            directory: Some(data.path.join("captures")),
+        }
+        .resolve(reg)
+        .unwrap();
+        app.mcp
+            .studio_start_guided_plan(&solo_plan)
+            .expect("start solo guided capture");
+        let solo_deadline = Instant::now() + Duration::from_secs(10);
+        while !app
+            .capture_snapshot()
+            .is_some_and(|cap| cap.is_engine && cap.finished)
+        {
+            assert!(
+                Instant::now() < solo_deadline,
+                "solo guided capture worker did not finish in time"
+            );
+            thread::yield_now();
+        }
+        assert!(
+            app.poll_guided(),
+            "non-raced poll_guided() must reconcile a finished guided capture"
+        );
+        let (status_err, solo_status) = call_mcp_tool(&peer, "studio_status", serde_json::json!({}));
+        assert!(!status_err);
+        assert_eq!(solo_status["capture"]["running"], serde_json::json!(false));
+        assert!(!app.capture_studio.recording());
     }
 
     #[test]

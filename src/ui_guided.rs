@@ -267,6 +267,10 @@ impl App {
             .capture_snapshot()
             .is_some_and(|cap| cap.is_engine && cap.finished)
         {
+            #[cfg(test)]
+            if let Some(hook) = self.test_before_guided_reconcile_stop.take() {
+                hook();
+            }
             self.stop_real_capture();
             return true;
         }
