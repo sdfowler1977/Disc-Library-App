@@ -732,7 +732,7 @@ impl Document {
             ColorMode::Bitmap => {
                 let plane = &self.composite[0];
                 for i in 0..pixels {
-                    // Adobe PSD Bitmap: 0 = white, 1 = black.
+                    // In PSD bitmap mode, 0 means white and 1 means black.
                     let val = if plane.samples[i] == 0 { 65_535u16 } else { 0u16 };
                     rgb.push(val);
                     rgb.push(val);
@@ -755,7 +755,7 @@ impl Document {
                 let plane = &self.composite[0];
                 for i in 0..pixels {
                     let idx = (plane.samples[i] & 0xFF) as usize;
-                    // Adobe PSD Indexed palette is non-interleaved: 256 R, 256 G, 256 B.
+                    // The indexed palette stores 256 red values, then 256 green and 256 blue.
                     rgb.push(u16::from(self.color_mode_data[idx]) * 257);
                     rgb.push(u16::from(self.color_mode_data[256 + idx]) * 257);
                     rgb.push(u16::from(self.color_mode_data[512 + idx]) * 257);
@@ -777,7 +777,7 @@ impl Document {
                 let y_plane = &self.composite[2];
                 let k_plane = &self.composite[3];
                 for i in 0..pixels {
-                    // Adobe PSD CMYK channels are stored inverted (0 = 100% ink, max = 0% ink).
+                    // PSD stores inverted CMYK channels (0 = 100% ink, max = 0% ink).
                     let c_inv = f64::from(c_plane.sample_norm_f32(i, self.depth)).clamp(0.0, 1.0);
                     let m_inv = f64::from(m_plane.sample_norm_f32(i, self.depth)).clamp(0.0, 1.0);
                     let y_inv = f64::from(y_plane.sample_norm_f32(i, self.depth)).clamp(0.0, 1.0);
@@ -881,7 +881,7 @@ pub fn convert_rgb16_to_planes(
             let mut bits = Vec::with_capacity(pixels);
             for i in 0..pixels {
                 let y = luma_norm(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
-                // Adobe PSD Bitmap: 0 = white, 1 = black.
+                // In PSD bitmap mode, 0 means white and 1 means black.
                 bits.push(if y < 0.5 { 1u16 } else { 0u16 });
             }
             vec![Plane::new(bits)]
@@ -963,7 +963,7 @@ pub fn convert_rgb16_to_planes(
                 let r = f64::from(rgb[i * 3]) / 65_535.0;
                 let g = f64::from(rgb[i * 3 + 1]) / 65_535.0;
                 let b = f64::from(rgb[i * 3 + 2]) / 65_535.0;
-                // Inverted CMYK per Adobe PSD specification (1.0 = 0% ink, 0.0 = 100% ink).
+                // Inverted PSD CMYK samples range from 0.0 at full ink to 1.0 at zero ink.
                 let k_inv = r.max(g).max(b);
                 let (c_inv, m_inv, y_inv) = if k_inv > 0.0 {
                     (r / k_inv, g / k_inv, b / k_inv)
@@ -1063,8 +1063,8 @@ pub fn convert_rgb16_to_planes(
         }
     };
 
-    // Bitmap mode is strictly 1-channel monochrome per Adobe PSD spec; all other
-    // colour modes carry the alpha plane when supplied.
+    // PSD bitmap mode has a single monochrome channel. All other colour
+    // modes carry the alpha plane when supplied.
     if mode != ColorMode::Bitmap {
         if let Some(a) = alpha {
             planes.push(make_alpha_plane(a));
@@ -1102,9 +1102,8 @@ pub fn convert_rgb16_to_layer_channels(
     Ok(channels)
 }
 
-/// Builds a minimal well-formed Photoshop Duotone colour-mode data block
-/// (1 black ink with an identity transfer curve) so Duotone PSDs carry a
-/// non-empty spec-compliant colour-mode section.
+/// Builds the required duotone colour-mode data block with one black ink
+/// and an identity transfer curve.
 fn default_duotone_color_mode_data() -> Vec<u8> {
     let mut out = Vec::with_capacity(524);
     // Version = 1, number of inks = 1.
@@ -1711,8 +1710,8 @@ fn unpack_rows(
 ///
 /// - 1-bit and 8-bit: wrapping byte horizontal differencing per row.
 /// - 16-bit: wrapping big-endian 16-bit sample horizontal differencing per row.
-/// - 32-bit float: Adobe PSD / TIFF Predictor 3 (deinterleave the 4 byte planes
-///   of each scanline, then apply horizontal byte differencing across the row).
+/// - 32-bit float uses TIFF Predictor 3. Separate each scanline into four
+///   byte planes, then apply horizontal byte differencing across the row.
 fn predict_bytes(raw: &[u8], width: u32, rows: usize, depth: Depth) -> Result<Vec<u8>, String> {
     let row_len = depth.row_bytes(width)?;
     let expected = row_len.checked_mul(rows).ok_or("prediction buffer overflows")?;
