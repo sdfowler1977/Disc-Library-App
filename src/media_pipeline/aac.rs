@@ -258,6 +258,15 @@ impl AacPcmStream {
         self.encoder.bitrate_kbps
     }
 
+    /// Preserve the overlap state and sample clock across decoded chunks.
+    /// Only finish the stream once, after the final chunk of the clip.
+    pub fn push_f32(&mut self, samples: &[f32]) -> Vec<EncodedAudioFrame> {
+        self.pending.extend(samples.iter().map(|&s| {
+            (f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16
+        }));
+        self.push(&[])
+    }
+
     pub fn push(&mut self, samples: &[i16]) -> Vec<EncodedAudioFrame> {
         self.pending.extend_from_slice(samples);
         let stride = 1024 * usize::from(self.encoder.channels);

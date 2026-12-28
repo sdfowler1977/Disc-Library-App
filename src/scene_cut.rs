@@ -2817,6 +2817,7 @@ fn chapters_edl(chapters: &[Chapter], fps: Rational, source_name: &str) -> Strin
             record_in,
             record_out,
             comment: Some(format!("FROM CLIP NAME: {source_name}")),
+            sequence: None,
         });
         record_frame += duration;
     }
