@@ -826,8 +826,30 @@ pub fn encode_flac_with_comments(
     track: &PcmTrack,
     comments: &[(String, String)],
 ) -> Result<Vec<u8>, String> {
+    encode_flac_with_comments_and_picture(track, comments, None)
+}
+
+/// Encode a `PcmTrack` into a complete native RFC 9639 `.flac` file whose
+/// VORBIS_COMMENT block carries the given playback tags and whose PICTURE
+/// block carries the given picture.
+///
+/// The picture is the body of a FLAC `PICTURE` metadata block. A file with
+/// no picture carries no PICTURE block at all.
+pub fn encode_flac_with_comments_and_picture(
+    track: &PcmTrack,
+    comments: &[(String, String)],
+    picture: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     let (streaminfo_header, packets) = encode_flac_packets(track)?;
     let comment = build_vorbis_comment(track.language, &track.name, comments);
+    if comment.len() > 0xFF_FFFF {
+        return Err("FLAC VORBIS_COMMENT block exceeds 24-bit metadata length limit".into());
+    }
+    if let Some(picture) = picture {
+        if picture.len() > 0xFF_FFFF {
+            return Err("FLAC PICTURE block exceeds 24-bit metadata length limit".into());
+        }
+    }
     let payload_size: usize = packets.iter().map(|(p, _)| p.len()).sum();
     let mut out = Vec::with_capacity(streaminfo_header.len() + 4 + comment.len() + payload_size);
     // fLaC + STREAMINFO (not last because VORBIS_COMMENT follows)
@@ -835,6 +857,15 @@ pub fn encode_flac_with_comments(
     out.push(0x00); // last = false, type = 0 (STREAMINFO)
     out.extend_from_slice(&[0x00, 0x00, 34]);
     out.extend_from_slice(&streaminfo_header[8..42]);
+    // PICTURE (not last because VORBIS_COMMENT follows)
+    if let Some(picture) = picture {
+        let len = picture.len() as u32;
+        out.push(0x06);
+        out.push(((len >> 16) & 0xFF) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+        out.extend_from_slice(picture);
+    }
     // VORBIS_COMMENT (last = true, type = 4)
     let clen = comment.len() as u32;
     out.push(0x84);
@@ -857,6 +888,20 @@ pub fn encode_flac_with_comments(
 pub fn patch_flac_comments(
     bytes: &[u8],
     comments: &[(String, String)],
+) -> Result<Vec<u8>, String> {
+    patch_flac_comments_and_picture(bytes, comments, None)
+}
+
+/// Losslessly replace the `VORBIS_COMMENT` metadata block of a native RFC 9639
+/// `.flac` file, and set its `PICTURE` block, without decoding or re-encoding
+/// audio frames.
+///
+/// A picture replaces the picture the file already carries. A file with no
+/// picture keeps the picture it already has.
+pub fn patch_flac_comments_and_picture(
+    bytes: &[u8],
+    comments: &[(String, String)],
+    picture: Option<&[u8]>,
 ) -> Result<Vec<u8>, String> {
     if bytes.len() < 42 || &bytes[..4] != b"fLaC" {
         return Err("File is not a native FLAC stream".into());
@@ -888,7 +933,7 @@ pub fn patch_flac_comments(
                 parse_streaminfo(body)?;
                 streaminfo = Some(body);
             }
-        } else if block_type != 4 {
+        } else if block_type != 4 && !(block_type == 6 && picture.is_some()) {
             other_blocks.push((block_type, body));
         }
         pos = end;
@@ -924,10 +969,18 @@ pub fn patch_flac_comments(
     if comment_body.len() > 0xFF_FFFF {
         return Err("FLAC VORBIS_COMMENT block exceeds 24-bit metadata length limit".into());
     }
+    if let Some(picture) = picture {
+        if picture.len() > 0xFF_FFFF {
+            return Err("FLAC PICTURE block exceeds 24-bit metadata length limit".into());
+        }
+    }
 
-    let mut blocks: Vec<(u8, &[u8])> = Vec::with_capacity(2 + other_blocks.len());
+    let mut blocks: Vec<(u8, &[u8])> = Vec::with_capacity(3 + other_blocks.len());
     blocks.push((0, streaminfo));
     blocks.push((4, &comment_body));
+    if let Some(picture) = picture {
+        blocks.push((6, picture));
+    }
     blocks.extend(other_blocks);
 
     let meta_bytes: usize = blocks.iter().map(|(_, b)| 4 + b.len()).sum();
@@ -1374,6 +1427,10 @@ pub struct FlacStreamDecoder {
 }
 
 impl FlacStreamDecoder {
+    pub fn from_header(header: &[u8]) -> Result<Self, String> {
+        Self::from_codec_private(header)
+    }
+
     pub fn from_codec_private(header: &[u8]) -> Result<Self, String> {
         let (info, max_block_size) = if header.len() >= 42 && &header[..4] == b"fLaC" {
             let mut pos = 4usize;
@@ -1430,6 +1487,14 @@ impl FlacStreamDecoder {
     /// returning the number of decoded PCM sample frames and releasing the
     /// decoded channel buffers immediately.
     pub fn decode_packet_frame_count(&self, packet: &[u8]) -> Result<u64, String> {
+        self.decode_frame(packet, None)
+    }
+
+    pub fn decode_packet(&self, packet: &[u8], out: &mut Vec<f32>) -> Result<(), String> {
+        self.decode_frame(packet, Some(out)).map(|_| ())
+    }
+
+    fn decode_frame(&self, packet: &[u8], out: Option<&mut Vec<f32>>) -> Result<u64, String> {
         if packet.is_empty() {
             return Ok(0);
         }
@@ -1443,10 +1508,114 @@ impl FlacStreamDecoder {
             scratch_bytes,
             false,
         )?;
-        let (_, ch_data, _) = decode_one_frame(packet, 0, self.info)?;
+        let (_, ch_data, bps) = decode_one_frame(packet, 0, self.info)?;
+        if let Some(out) = out {
+            push_decoded_block(out, &ch_data, bps);
+        }
         let frames = ch_data.first().map_or(0, Vec::len);
         Ok(frames as u64)
     }
+}
+
+pub type FlacPacketDecoder = FlacStreamDecoder;
+
+/// Stream a native `.flac` file frame-by-frame in bounded buffer reads without
+/// materializing the full file or full PCM track in memory.
+pub fn stream_flac_file(
+    path: &std::path::Path,
+    mut on_pcm: impl FnMut(u32, usize, &[f32]) -> Result<(), String>,
+) -> Result<(), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic)
+        .map_err(|e| format!("Read FLAC magic: {e}"))?;
+    if &magic != b"fLaC" {
+        return Err("File is not a native FLAC stream".into());
+    }
+    let mut info: Option<StreamInfo> = None;
+    loop {
+        let mut hdr = [0u8; 4];
+        file.read_exact(&mut hdr)
+            .map_err(|e| format!("Read FLAC metadata header: {e}"))?;
+        let is_last = (hdr[0] & 0x80) != 0;
+        let block_type = hdr[0] & 0x7F;
+        let length =
+            (usize::from(hdr[1]) << 16) | (usize::from(hdr[2]) << 8) | usize::from(hdr[3]);
+        if block_type == 0 {
+            let mut body = vec![0u8; length];
+            file.read_exact(&mut body)
+                .map_err(|e| format!("Read FLAC STREAMINFO: {e}"))?;
+            info = Some(parse_streaminfo(&body)?);
+        } else {
+            file.seek(SeekFrom::Current(length as i64))
+                .map_err(|e| format!("Seek FLAC metadata block: {e}"))?;
+        }
+        if is_last {
+            break;
+        }
+    }
+    let info = info.ok_or("FLAC stream has no STREAMINFO block")?;
+    let max_frame = 65_536usize;
+    let read_chunk = 128 * 1024usize;
+    let mut buf = Vec::with_capacity(read_chunk * 2);
+    let mut tmp = vec![0u8; read_chunk];
+    let mut pcm = Vec::new();
+    let mut eof = false;
+    let mut emitted_frames = 0u64;
+
+    loop {
+        if !eof && buf.len() < max_frame {
+            let n = file
+                .read(&mut tmp)
+                .map_err(|e| format!("Read FLAC stream: {e}"))?;
+            if n == 0 {
+                eof = true;
+            } else {
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        }
+        if buf.is_empty() {
+            break;
+        }
+        match decode_one_frame(&buf, 0, info) {
+            Ok((next, ch_data, bps)) => {
+                pcm.clear();
+                push_decoded_block(&mut pcm, &ch_data, bps);
+                let frame_count = (pcm.len() / info.channels.max(1)) as u64;
+                if info.total_samples > 0 && emitted_frames < info.total_samples {
+                    let allowed = (info.total_samples - emitted_frames).min(frame_count) as usize;
+                    pcm.truncate(allowed * info.channels);
+                } else if info.total_samples > 0 && emitted_frames >= info.total_samples {
+                    pcm.clear();
+                }
+                emitted_frames = emitted_frames.saturating_add(frame_count);
+                if !pcm.is_empty() {
+                    on_pcm(info.sample_rate, info.channels, &pcm)?;
+                }
+                buf.drain(..next);
+            }
+            Err(_) if !eof => {
+                let n = file
+                    .read(&mut tmp)
+                    .map_err(|e| format!("Read FLAC stream: {e}"))?;
+                if n == 0 {
+                    eof = true;
+                } else {
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+            }
+            Err(e) => {
+                if emitted_frames > 0 {
+                    break;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Decode standalone FLAC frames given a `fLaC` + `STREAMINFO` (or raw 34-byte

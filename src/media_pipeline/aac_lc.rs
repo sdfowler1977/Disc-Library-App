@@ -1915,9 +1915,9 @@ pub fn validate_aac_lc_config(config: &[u8]) -> Result<(u32, u16), String> {
     Ok((rate, channels))
 }
 
-/// Stateful streaming AAC-LC packet decoder that decodes one raw access unit at
-/// a time directly into a caller-supplied PCM buffer without holding the entire
-/// compressed track in memory simultaneously.
+/// Streaming ISO/IEC 14496-3 AAC-LC packet decoder that decodes one raw
+/// access unit at a time directly into a caller-supplied PCM buffer with O(1)
+/// state memory without holding the entire compressed track in memory.
 pub struct AacLcStreamDecoder {
     channels: usize,
     layout: &'static [usize],

@@ -47,18 +47,30 @@ mod win_exports {
 
     #[no_mangle]
     pub extern "system" fn DllRegisterServer() -> i32 {
-        let mut buf = vec![0u16; 1024];
-        let len = unsafe {
-            GetModuleFileNameW(
-                MODULE_HANDLE.load(Ordering::Acquire),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-            ) as usize
-        };
-        if len == 0 {
+        use std::os::windows::ffi::OsStringExt;
+        let module = MODULE_HANDLE.load(Ordering::Acquire);
+        if module == 0 {
             return -2147467259i32; // E_FAIL
         }
-        let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+        let mut buf = vec![0u16; 260];
+        let path = loop {
+            // A full buffer means the path was truncated. Never register
+            // that prefix or a lossy replacement for a UTF-16 filename.
+            let len = unsafe {
+                GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize
+            };
+            if len == 0 {
+                return -2147467259i32; // E_FAIL
+            }
+            if len < buf.len() {
+                break PathBuf::from(std::ffi::OsString::from_wide(&buf[..len]));
+            }
+            let size = buf.len();
+            if size > (u32::MAX as usize) / 2 || buf.try_reserve_exact(size).is_err() {
+                return 0x8007000Eu32 as i32; // E_OUTOFMEMORY
+            }
+            buf.resize(size * 2, 0);
+        };
         if register_vcam_com_server(&path).is_ok() {
             0 // S_OK
         } else {

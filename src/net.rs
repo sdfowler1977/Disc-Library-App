@@ -43,6 +43,8 @@ pub const ENDPOINT_MCP: u8 = 1 << 0;
 pub const ENDPOINT_ACP: u8 = 1 << 1;
 /// Bit for the A2A route in the live endpoint mask.
 pub const ENDPOINT_A2A: u8 = 1 << 2;
+/// A dedicated listener. Never combined with file or interoperability routes.
+pub const ENDPOINT_STUDIO: u8 = 1 << 3;
 /// The live endpoint mask for the three endpoints, in MCP, ACP and A2A order.
 pub fn endpoint_mask(on: [bool; 3]) -> u8 {
     let mut mask = 0u8;
@@ -163,6 +165,15 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
     json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":req,"additionalProperties":false}})
 }
 pub trait App: Send + Sync + 'static {
+    fn studio_socket(&self, _socket: TcpStream, _nonce: &str, _pending: &[u8], _live: &AtomicBool) -> R<()> {
+        Err("Studio control is unavailable".into())
+    }
+    fn remote_max_command_bytes(&self) -> u64 {
+        64 * 1024
+    }
+    fn studio_connection_limit(&self) -> Option<usize> {
+        Some(24)
+    }
     fn name(&self) -> &str;
     fn root(&self) -> PathBuf;
     fn queue(&self) -> V;
@@ -423,6 +434,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "restore_presets"
                 | "recording_pause"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "clip_color_match"
                 | "streaming_outputs"
                 | "transport_rist"
@@ -433,16 +445,23 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "scene_collections"
                 | "scene_cut"
                 | "audio_track_splitter"
+                | "music_video_rip"
                 | "spectral_audio_editor"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
+                | "audials_autotag"
                 | "disc_mastering"
                 | "whep_studio"
+                | "sdi_input"
                 | "broadcast_capture"
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "audio_ducking"
+                | "auto_reframe"
+                | "speech_boost"
+                | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "library_export"
                 | "live_voice_chain"
@@ -460,7 +479,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             }
         }
         for field in fields["fields"].as_array().into_iter().flatten().filter_map(V::as_str) {
-            let mut parts = field.split(':');
+            let mut parts = field.splitn(3, ':');
             let key = parts.next().unwrap_or_default();
             let kind = parts.next().unwrap_or_default();
             match key {
@@ -1058,6 +1077,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
         "library_catalog" | "whep_studio" => &["action"],
+        "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
     };
@@ -1104,8 +1124,12 @@ fn operation_payload(name: &str, args: &V) -> R<V> {
         }
     }
     let Some(input) = object.get("input") else { return Ok(args.clone()) };
-    if matches!(name, "audio_track_splitter" | "audiobook_hub" | "premiere_ingest")
-        && input.as_str().is_some_and(|s| !s.trim_start().starts_with('{'))
+    if matches!(
+        name,
+        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest"
+    ) && input
+        .as_str()
+        .is_some_and(|s| !s.trim_start().starts_with('{'))
     {
         return Ok(args.clone());
     }
@@ -1131,7 +1155,7 @@ fn command_with_cancel(a: &dyn App, k: &str, x: &V, cancel: Option<&AtomicBool>)
     command_checked_with_cancel(a, k, x, cancel).map_err(|(_, message)| message)
 }
 
-fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
+pub(crate) fn command_checked(a: &dyn App, k: &str, x: &V) -> Result<V, (i64, String)> {
     command_checked_with_cancel(a, k, x, None)
 }
 
@@ -2746,6 +2770,27 @@ fn serve(
     {
         return reply(&mut s, "403 Forbidden", "", b"Access denied");
     }
+    if endpoints.load(Relaxed) == ENDPOINT_STUDIO {
+        if !addr.ip().is_loopback() || !s.peer_addr().s()?.ip().is_loopback()
+            || req.path != Some("/studio")
+        {
+            return reply(&mut s, "403 Forbidden", "", b"Local Studio control only");
+        }
+        let nonce = get("Sec-WebSocket-Key");
+        if req.method != Some("GET") || req.version != Some(1)
+            || !get("Upgrade").eq_ignore_ascii_case("websocket")
+            || !get("Connection").split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+            || get("Sec-WebSocket-Version") != "13"
+            || !B64.decode(nonce).is_ok_and(|bytes| bytes.len() == 16)
+            || !matches!(get("Content-Length"), "" | "0") || !get("Transfer-Encoding").is_empty()
+            || ["Host", "Authorization", "Sec-WebSocket-Key", "Sec-WebSocket-Version", "Upgrade"]
+                .iter().any(|k| req.headers.iter().filter(|h| h.name.eq_ignore_ascii_case(k)).count() != 1)
+            || req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("Origin"))
+        {
+            return reply(&mut s, "400 Bad Request", "Sec-WebSocket-Version: 13\r\n", b"Invalid WebSocket upgrade");
+        }
+        return a.studio_socket(s, nonce, &data[start..], live);
+    }
     let len = get("Content-Length").parse::<usize>().unwrap_or(0);
     let rpc_body = matches!(req.path, Some("/mcp" | "/acp" | "/a2a")) && req.method == Some("POST");
     if (!rpc_body && len > 6 * 1024 * 1024) || !get("Transfer-Encoding").is_empty() {
@@ -3284,7 +3329,13 @@ pub fn listen_with_endpoints(
 ) -> R<Server> {
     let live = Arc::new(AtomicBool::new(true));
     let server_state = Arc::new(ServerState::default());
-    let _ = ENGINE.set(a.clone());
+    if endpoints.load(Relaxed) == ENDPOINT_STUDIO {
+        if ip.is_some() || announce || key.is_empty() {
+            return Err("Studio control requires a private key and a loopback listener".into());
+        }
+    } else {
+        let _ = ENGINE.set(a.clone());
+    }
     let mut server = Server {
         live: live.clone(),
         state: server_state.clone(),
@@ -3323,21 +3374,41 @@ pub fn listen_with_endpoints(
         server.threads.push(thread::spawn(move || {
             while running.load(Relaxed) {
                 match sock.accept() {
-                    Ok((s, _)) if count.load(Relaxed) < 24 => {
+                    Ok((mut s, _)) => {
+                        let limit = if endpoints.load(Relaxed) == ENDPOINT_STUDIO {
+                            a.studio_connection_limit()
+                        } else {
+                            Some(24)
+                        };
+                        if limit.is_some_and(|max| count.load(Relaxed) >= max) {
+                            // A busy peer must not occupy the accept loop while
+                            // draining its request or waiting for a response.
+                            let _ = s.set_nonblocking(true);
+                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                            continue;
+                        }
                         let subscribed = subs.clone();
                         let st = state.clone();
-                        let c = count.clone();
-                        c.fetch_add(1, Relaxed);
+                        struct Connection(Arc<AtomicUsize>);
+                        impl Drop for Connection {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Relaxed);
+                            }
+                        }
+                        count.fetch_add(1, Relaxed);
+                        let connection = Connection(count.clone());
                         let a = a.clone();
                         let k = token.clone();
                         let l = running.clone();
                         let e = endpoints.clone();
-                        thread::spawn(move || {
+                        if let Err(error) = thread::Builder::new().spawn(move || {
+                            let _connection = connection;
                             if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed, &st, &e) {
                                 eprintln!("Serve connection closed: {e}")
                             }
-                            c.fetch_sub(1, Relaxed);
-                        });
+                        }) {
+                            eprintln!("Could not start connection: {error}");
+                        }
                     }
                     _ => thread::sleep(Duration::from_millis(12)),
                 }
@@ -4771,6 +4842,132 @@ mod checks {
     }
 
     #[test]
+    fn music_video_rip_mcp_accepts_flat_and_wrapped_requests() {
+        struct RipApp(PathBuf);
+        impl App for RipApp {
+            fn name(&self) -> &str {
+                "rip-test"
+            }
+            fn root(&self) -> PathBuf {
+                self.0.clone()
+            }
+            fn queue(&self) -> V {
+                json!([])
+            }
+            fn tools(&self) -> Vec<V> {
+                vec![json!({
+                    "name": "music_video_rip",
+                    "description": "Music video rip",
+                    "inputSchema": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "action": {"type": "string", "enum": ["status", "detect", "rip", "identify", "lyrics"]},
+                            "input": {"type": ["string", "object"], "minLength": 1},
+                            "output_dir": {"type": "string", "minLength": 1},
+                            "container": {"type": "string", "enum": ["source", "mp4", "mkv"]},
+                            "min_clip_ms": {"type": "integer", "minimum": 0}
+                        },
+                        "required": []
+                    }
+                })]
+            }
+            fn dispatch(&self, k: &str, x: &V) -> R<V> {
+                Ok(json!({"dispatched": k, "args": x}))
+            }
+            fn output(&self, id: &str) -> R<PathBuf> {
+                input(&self.0, id)
+            }
+        }
+
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir_all(&root).unwrap();
+        let app = RipApp(root.clone());
+
+        // Catalog must preserve the strict input schema (string or object).
+        let listed = catalog(&app);
+        let rip_tool = listed
+            .iter()
+            .find(|t| t["name"] == "music_video_rip")
+            .expect("music_video_rip tool listed");
+        assert_eq!(
+            rip_tool["inputSchema"]["properties"]["input"]["type"],
+            json!(["string", "object"])
+        );
+
+        // Flat direct rip request advertised by bridge.rs must be accepted.
+        let flat = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({
+                "action": "rip",
+                "input": "/media/capture.mkv",
+                "output_dir": "/media/out",
+                "container": "mkv",
+                "min_clip_ms": 3000
+            }),
+        )
+        .expect("flat music_video_rip request must succeed");
+        assert_eq!(flat["dispatched"], "music_video_rip");
+        assert_eq!(flat["args"]["input"], "/media/capture.mkv");
+        assert_eq!(flat["args"]["container"], "mkv");
+
+        // Flat request with only `input` string path must also succeed.
+        let flat_only_input = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": "/media/capture.mp4"}),
+        )
+        .expect("flat input-only request must succeed");
+        assert_eq!(flat_only_input["args"]["input"], "/media/capture.mp4");
+
+        // Wrapped JSON object envelope must remain accepted and normalize cleanly.
+        let wrapped_obj = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": {"action": "status"}}),
+        )
+        .expect("wrapped object request must succeed");
+        assert_eq!(wrapped_obj["args"]["action"], "status");
+
+        // Wrapped JSON string envelope must remain accepted and normalize cleanly.
+        let wrapped_str = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": "{\"action\":\"status\"}"}),
+        )
+        .expect("wrapped string request must succeed");
+        assert_eq!(wrapped_str["args"]["action"], "status");
+
+        // Mixing an envelope with direct fields must be rejected.
+        let mixed_obj = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": {"action": "status"}, "container": "mkv"}),
+        )
+        .expect_err("mixed object envelope and direct args must be rejected");
+        assert_eq!(mixed_obj.0, -32602);
+        let mixed_str = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"input": "{\"action\":\"status\"}", "container": "mkv"}),
+        )
+        .expect_err("mixed string envelope and direct args must be rejected");
+        assert_eq!(mixed_str.0, -32602);
+
+        // Unknown fields on flat request must still be rejected.
+        let bogus = command_checked(
+            &app,
+            "music_video_rip",
+            &json!({"action": "rip", "input": "/media/capture.mp4", "bogus": 1}),
+        )
+        .expect_err("unknown field must be rejected");
+        assert_eq!(bogus.0, -32602);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn mcp_cancel_notification_aborts_inflight_tool_call() {
         let root = std::env::temp_dir().join(random());
         fs::create_dir(&root).unwrap();
@@ -4845,6 +5042,126 @@ mod checks {
             json!(true),
             "{response}"
         );
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct PanickingToolAgent {
+        root: PathBuf,
+    }
+    impl App for PanickingToolAgent {
+        fn name(&self) -> &str {
+            "panic-test"
+        }
+        fn root(&self) -> PathBuf {
+            self.root.clone()
+        }
+        fn queue(&self) -> V {
+            json!([])
+        }
+        fn tools(&self) -> Vec<V> {
+            vec![
+                tool("boom", "Tool that panics on purpose.", ""),
+                tool("healthy", "Healthy unrelated tool.", ""),
+            ]
+        }
+        fn dispatch(&self, method: &str, _: &V) -> R<V> {
+            match method {
+                "boom" => panic!("deliberate scoped handler panic"),
+                "healthy" => Ok(json!({"status": "ok"})),
+                _ => Err("Rejected".into()),
+            }
+        }
+        fn output(&self, id: &str) -> R<PathBuf> {
+            input(&self.root, id)
+        }
+    }
+
+    #[test]
+    fn panicking_rpc_handler_releases_connection_count() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let server = listen(
+            Arc::new(PanickingToolAgent { root: root.clone() }),
+            &key,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let port = server.port();
+        let peer_path = root.join("panic.peer");
+        fs::write(&peer_path, format!("127.0.0.1:{port}\n{key}")).unwrap();
+        let peer = Client::load(&peer_path).unwrap();
+
+        // Trigger more panics than the 24-connection ceiling. Each panicking
+        // connection thread must release its slot on unwind.
+        let panic_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "boom", "arguments": {}}
+        })
+        .to_string();
+        for _ in 0..28 {
+            let _ = peer.http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                panic_body.as_bytes(),
+            );
+        }
+
+        // Wait briefly for the last unwinding thread to drop its Connection guard.
+        thread::sleep(Duration::from_millis(50));
+
+        // Unrelated RPC methods and healthy tools must still respond cleanly.
+        let list_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let list_raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                list_body.as_bytes(),
+            )
+            .expect("tools/list must still answer after 28 handler panics");
+        let list_json: V = serde_json::from_slice(&list_raw).unwrap();
+        assert!(
+            list_json["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == "healthy")),
+            "expected healthy tool in tools/list: {list_json}"
+        );
+
+        let healthy_body = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "healthy", "arguments": {}}
+        })
+        .to_string();
+        let healthy_raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                healthy_body.as_bytes(),
+            )
+            .expect("healthy tool must still execute after 28 handler panics");
+        let healthy_json: V = serde_json::from_slice(&healthy_raw).unwrap();
+        assert_eq!(
+            healthy_json["result"]["structuredContent"]["status"],
+            json!("ok"),
+            "{healthy_json}"
+        );
+
         drop(server);
         fs::remove_dir_all(root).unwrap();
     }
