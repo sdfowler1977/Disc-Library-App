@@ -1341,13 +1341,13 @@ fn output_projector_settings_bounds_match_projector_limits() {
     assert!(reg
         .set_user(
             "output_projector.default_window_width",
-            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE)
+            SettingValue::Int(i128::from(projector_limits::MAX_PICTURE_EDGE))
         )
         .is_ok());
     assert!(reg
         .set_user(
             "output_projector.default_window_width",
-            SettingValue::Int(projector_limits::MAX_PICTURE_EDGE + 1)
+            SettingValue::Int(i128::from(projector_limits::MAX_PICTURE_EDGE) + 1)
         )
         .is_err());
     assert!(reg
@@ -1382,7 +1382,12 @@ fn music_video_rip_settings_match_effective_defaults() {
         assert!(registry.set_user(&key, SettingValue::Int(number)).is_err(), "{name}");
     }
     for duration in [0, i64::from(u32::MAX) + 1] {
-        registry.set_user("music_video_rip.max_clip_ms", SettingValue::Int(duration)).unwrap();
+        registry
+            .set_user(
+                "music_video_rip.max_clip_ms",
+                SettingValue::Int(i128::from(duration)),
+            )
+            .unwrap();
         assert_eq!(registry.get_int("music_video_rip.max_clip_ms").unwrap(), duration);
     }
 }
@@ -1949,12 +1954,12 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
         assert!(reg.set_user(key, SettingValue::Int(0)).is_err(), "{key} must refuse 0");
         assert!(reg.set_user(key, SettingValue::Int(-1)).is_err(), "{key} must refuse -1");
         assert!(
-            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX) + 1)).is_err(),
+            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX) + 1)).is_err(),
             "{key} must refuse u32::MAX + 1"
         );
         assert!(reg.set_user(key, SettingValue::Int(1)).is_ok(), "{key} must accept 1");
         assert!(
-            reg.set_user(key, SettingValue::Int(i64::from(u32::MAX))).is_ok(),
+            reg.set_user(key, SettingValue::Int(i128::from(u32::MAX))).is_ok(),
             "{key} must accept u32::MAX"
         );
     }
@@ -2030,7 +2035,7 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
         assert!(
             reg.set_user(
                 "premiere_ingest.mkv_metadata_limit_bytes",
-                SettingValue::Int(valid_bytes)
+                SettingValue::Int(i128::from(valid_bytes))
             )
             .is_ok(),
             "premiere_ingest.mkv_metadata_limit_bytes must accept {valid_bytes}"
@@ -2150,7 +2155,7 @@ fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
         registry
             .set_user(
                 "radiance_hdr_export.number_start",
-                SettingValue::Int(valid_start),
+                SettingValue::Int(i128::from(valid_start)),
             )
             .unwrap_or_else(|e| {
                 panic!("registry must accept radiance_hdr_export.number_start={valid_start}: {e}")
@@ -2187,7 +2192,7 @@ fn radiance_hdr_export_settings_validate_persist_and_audit_clean() {
     registry
         .set_user(
             "radiance_hdr_export.number_start",
-            SettingValue::Int(above_u32_max),
+            SettingValue::Int(i128::from(above_u32_max)),
         )
         .unwrap();
     registry
@@ -2358,5 +2363,130 @@ fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compres
     assert_eq!(
         disc_library::tiff::Compression::labels(),
         vec!["none", "lzw", "deflate", "deflate_legacy", "packbits"]
+    );
+}
+
+/// The PNG sequence reader cache is a count, and a count the user chose
+/// reaches past the signed 32-bit range without being rounded.
+#[test]
+fn the_png_sequence_read_cache_carries_a_count_past_the_32_bit_range() {
+    let mut registry = SettingsRegistry::new();
+
+    // The count just past the signed 32-bit range is taken as it was written.
+    let past_the_signed_range = 4_294_967_296i128;
+    registry
+        .set_user(
+            "png_sequence.read_cache_frames",
+            SettingValue::Int(past_the_signed_range),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_int("png_sequence.read_cache_frames").unwrap(),
+        4_294_967_296
+    );
+
+    // The widest count the setting carries is taken whole as well.
+    registry
+        .set_user(
+            "png_sequence.read_cache_frames",
+            SettingValue::Int(i128::from(u64::MAX)),
+        )
+        .unwrap();
+    assert_eq!(
+        registry.get_u64("png_sequence.read_cache_frames").unwrap(),
+        u64::MAX
+    );
+
+    // A count below zero, a count past the widest one and a value that is
+    // not a count at all are each refused, and the refusal says why.
+    for refused in [
+        SettingValue::Int(-1),
+        SettingValue::Int(i128::from(u64::MAX) + 1),
+        SettingValue::Text("not a count".into()),
+        SettingValue::Float(1.5),
+    ] {
+        let answer = registry.set_user("png_sequence.read_cache_frames", refused.clone());
+        assert!(
+            answer.is_err(),
+            "png_sequence.read_cache_frames must refuse {refused:?}"
+        );
+    }
+
+    // The value the user chose is still the one that is held.
+    assert_eq!(
+        registry.get_u64("png_sequence.read_cache_frames").unwrap(),
+        u64::MAX
+    );
+}
+
+/// The count the user chose travels the command line, the request surface
+/// and the saved document without losing a digit.
+#[test]
+fn the_png_sequence_read_cache_count_survives_the_command_line_the_rpc_and_the_document() {
+    // The command line writes the count as it was typed.
+    let mut from_the_command_line = SettingsRegistry::new();
+    let set = cli_dispatch(
+        &[
+            "--settings-set".to_owned(),
+            format!("png_sequence.read_cache_frames={}", u64::MAX),
+        ],
+        &mut from_the_command_line,
+    );
+    match set {
+        CliOutcome::Set(view) => {
+            assert_eq!(view.value, SettingValue::Int(i128::from(u64::MAX)))
+        }
+        other => panic!("the command line must write the setting: {other:?}"),
+    }
+    assert_eq!(
+        from_the_command_line
+            .get_u64("png_sequence.read_cache_frames")
+            .unwrap(),
+        u64::MAX
+    );
+
+    // The request surface writes the count as it was sent.
+    let mut from_the_request = SettingsRegistry::new();
+    let request = json!({
+        "method": "settings.set",
+        "key": "png_sequence.read_cache_frames",
+        "value": 4_294_967_296u64
+    });
+    let answered = rpc_dispatch(&mut from_the_request, &request.to_string());
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(
+        from_the_request
+            .get_int("png_sequence.read_cache_frames")
+            .unwrap(),
+        4_294_967_296
+    );
+
+    // The request surface reads the count back whole.
+    let answered = rpc_dispatch(
+        &mut from_the_request,
+        r#"{"method": "settings.get", "key": "png_sequence.read_cache_frames"}"#,
+    );
+    let parsed: Value = serde_json::from_str(&answered).unwrap();
+    assert_eq!(parsed["ok"], json!(true));
+    assert_eq!(parsed["result"]["value"], json!(4_294_967_296u64));
+
+    // The saved document carries the count and gives it back unchanged.
+    let mut saved = SettingsRegistry::new();
+    saved
+        .set_user(
+            "png_sequence.read_cache_frames",
+            SettingValue::Int(i128::from(u64::MAX)),
+        )
+        .unwrap();
+    let document = saved.to_json_string();
+    assert!(
+        document.contains(&u64::MAX.to_string()),
+        "the document must carry the count whole: {document}"
+    );
+    let loaded = SettingsRegistry::from_json(&document).unwrap();
+    assert_eq!(
+        loaded.get_u64("png_sequence.read_cache_frames").unwrap(),
+        u64::MAX
     );
 }
