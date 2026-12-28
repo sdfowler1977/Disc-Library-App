@@ -6051,6 +6051,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "radiance_hdr_export",
+        "Radiance HDR image-sequence export (source, output_dir, compression, exposure, row_order, start_frame, end_frame, frame_rate, name_prefix, number_digits, number_start, background, overwrite)",
+        r#"{"compression":"rle","exposure":1.0,"row_order":"top_down","frame_rate":"source","name_prefix":"frame","number_digits":4,"number_start":0,"background":"black","overwrite":false}"#,
+    ),
+    (
         "tiff_sequence_export",
         "TIFF image-sequence export (source, output, start, end, count, step, start_time_ms, end_time_ms, bits_per_sample, sample_format, channel_bits, channel_sample_formats, compression, compression_level, predictor, planar, big_tiff, big_endian, rows_per_strip, pixel_format, resolution_x, resolution_y, resolution_unit, workers, overwrite)",
         "{}",
@@ -7139,6 +7144,24 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
+        "radiance_hdr_export.compression", "Radiance HDR pixel run-length encoding", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["rle", "none"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.exposure", "Radiance HDR exposure factor applied to the light values", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.row_order", "Radiance HDR row order written into the files", ValueType::Text, Unit::Choice,
+        SettingValue::Text("top_down".into()),
+        Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
         "cineon_sequence_export.bit_depth", "Cineon sequence export bit depth", ValueType::Text, Unit::Choice,
         SettingValue::Text("10".into()), Rule::Choice(&["8", "10", "12", "16"]), BOTH_MODES, 2,
     ));
@@ -7381,6 +7404,36 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         "bmp_sequence.row_order", "Order the rows of a written picture are stored in", ValueType::Text, Unit::Choice,
         SettingValue::Text("bottom_up".into()),
         Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.frame_rate", "Radiance HDR export frame rate; \"source\" keeps the source rate", ValueType::Text, Unit::None,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.name_prefix", "Radiance HDR file name prefix", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_digits", "Radiance HDR frame number zero-padding width", ValueType::Int, Unit::None,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 12 },
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_start", "Radiance HDR first frame number", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.background", "Radiance HDR background composited under translucent source pixels", ValueType::Text, Unit::Choice,
+        SettingValue::Text("black".into()),
+        Rule::Choice(&["black", "white"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.overwrite", "Whether existing Radiance HDR output files may be replaced", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
         BOTH_MODES, 2,
     ));
     entries.push(descriptor(
@@ -11974,6 +12027,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("alpha_channel_export.")
         || key == "dpx_sequence_export"
         || key.starts_with("dpx_sequence_export.")
+        || key == "radiance_hdr_export"
+        || key.starts_with("radiance_hdr_export.")
         || key == "png_sequence"
         || key.starts_with("png_sequence.")
         || key == "tiff_sequence_export"
