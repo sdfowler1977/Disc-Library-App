@@ -4730,6 +4730,53 @@ fn format_webp_sequence_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_jpeg_sequence_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let mode = response["mode"].as_str().unwrap_or("unknown");
+    let subsampling = response["subsampling"].as_str().unwrap_or("unknown");
+    let color_range = response["color_range"].as_str().unwrap_or("unknown");
+    let quality = response["quality"].as_u64().unwrap_or(0);
+    let restart_interval = response["restart_interval"].as_u64().unwrap_or(0);
+    let fps = response["fps"].as_u64().unwrap_or(0);
+    let denominator = response["fps_denominator"].as_u64().unwrap_or(1).max(1);
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {mode} JPEG · {subsampling}"
+    ));
+    let mut details = format!("Rate {fps}/{denominator} · quality {quality} · {color_range}");
+    if restart_interval > 0 {
+        details.push_str(&format!(" · restart every {restart_interval} units"));
+    }
+    if let Some(threads) = response["encode_threads"].as_u64() {
+        details.push_str(&format!(" · encoding threads {threads}"));
+    }
+    lines.push(details);
+    // The format carries no alpha plane, so a source that held one lost it.
+    if response["source_has_alpha"].as_bool().unwrap_or(false) {
+        lines.push("Alpha channel discarded".to_owned());
+    }
+    if let Some(files) = response["files"].as_array() {
+        match (files.first(), files.last()) {
+            (Some(first), Some(last)) => {
+                let first = first.as_str().unwrap_or_default();
+                let last = last.as_str().unwrap_or_default();
+                if first == last {
+                    lines.push(format!("File: {first}"));
+                } else {
+                    lines.push(format!("Files: {first} to {last}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines
+}
+
 fn format_qoi_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -8251,6 +8298,12 @@ fn operation_result_lines(
             let lines = format_bmp_sequence_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
+            }
+        }
+        if kind == "jpeg_sequence" {
+            let lines = format_jpeg_sequence_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Pictures"));
             }
         }
         if kind == "cineon_sequence_export" {
@@ -28391,5 +28444,129 @@ mod operation_tests {
             crate::engine_cli::operation_input("game_capture", &payload, true)
                 .expect("switching back from capture must remain valid");
         }
+    }
+
+    #[test]
+    fn jpeg_sequence_gui_writes_the_sequence_and_formats_pictures() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpeg-sequence-gui");
+        let source = data.path.join("jpeg-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for pixel in 0..32usize {
+                    rgba.extend_from_slice(&[
+                        24_000u16,
+                        12_000,
+                        4_000,
+                        if pixel % 2 == 0 { 65_535 } else { 32_768 },
+                    ]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg_sequence").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the JPEG sequence panel exposes the source field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:output"),
+            "the JPEG sequence panel exposes the output field"
+        );
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:mode:baseline"),
+            "the JPEG sequence panel exposes the stream kind"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action == "op:choice:subsampling:420"),
+            "the JPEG sequence panel exposes the chroma sampling"
+        );
+
+        let output = data.path.join("gui-jpeg-sequence");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:mode:progressive").unwrap();
+        app.action("op:choice:subsampling:444").unwrap();
+        execute(&mut app, &mut canvas);
+        assert!(
+            output.join("frame0001.jpg").is_file(),
+            "the GUI JPEG sequence export must write the pictures"
+        );
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the JPEG sequence response");
+        assert_eq!(response["mode"], "progressive");
+        assert_eq!(response["subsampling"], "444");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["width"], 8);
+        assert_eq!(response["height"], 4);
+        assert_eq!(response["source_has_alpha"], true);
+
+        let (lines, label) =
+            operation_result_lines("jpeg_sequence", Some(response), "")
+                .expect("the JPEG sequence pictures format");
+        assert_eq!(label, "Pictures");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(lines[0].contains("3 pictures"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("Alpha channel discarded")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the pictures must never render raw JSON: {lines:?}"
+        );
+
+        let bytes = std::fs::read(output.join("frame0001.jpg")).unwrap();
+        let picture = disc_library::preview_stills::decode_jpeg_bytes(&bytes, 0).unwrap();
+        assert_eq!((picture.width, picture.height), (8, 4));
+        assert!(
+            picture.rgba16.chunks_exact(4).all(|px| px[3] == u16::MAX),
+            "the JPEG carries no alpha plane"
+        );
+        // The written picture carries the colour of the source picture.
+        let first = &picture.rgb[..3];
+        assert!(
+            (i32::from(first[0]) - 93).abs() < 24
+                && (i32::from(first[1]) - 47).abs() < 24
+                && (i32::from(first[2]) - 16).abs() < 24,
+            "the written picture carries the source colour: {first:?}"
+        );
     }
 }
