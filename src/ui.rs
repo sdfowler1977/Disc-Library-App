@@ -61,6 +61,12 @@ struct App {
     di: usize,
     seen: HashSet<String>,
     jobs: Vec<Job>,
+    moved_media: Vec<crate::moved_media::RecoveryRecord>,
+    moved_media_open: bool,
+    moved_media_message: String,
+    moved_media_busy: Arc<AtomicBool>,
+    moved_media_result: Arc<std::sync::Mutex<Option<R<serde_json::Value>>>>,
+    moved_media_scroll: usize,
     last_sync: Instant,
     menu_next: bool,
     rx: Receiver<Job>,
@@ -412,6 +418,12 @@ impl App {
             di: 0,
             seen: Default::default(),
             jobs,
+            moved_media: Vec::new(),
+            moved_media_open: false,
+            moved_media_message: String::new(),
+            moved_media_busy: Arc::new(AtomicBool::new(false)),
+            moved_media_result: Arc::new(std::sync::Mutex::new(None)),
+            moved_media_scroll: 0,
             last_sync: Instant::now(),
             menu_next: false,
             rx,
@@ -617,6 +629,7 @@ impl App {
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.refresh_midi_state();
+        a.reload_moved_media();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -1498,6 +1511,7 @@ impl App {
                 }
                 change=true;
             }
+            self.moved_media_poll();
         }
         if self.lib.waiting.is_none() && self.cfg.auto && self.edit == self.cfg && self.cfg.validate().is_ok() {
             for d in self.drives.clone() {
@@ -3140,6 +3154,26 @@ impl App {
         c.fill_rect(left + 1, yy + 47, wide - 2, 1, LINE);
         c.icon(ax + 8, yy + 24, "queue", CYAN);
         c.txt(ax + 28, yy + 11, 180, "Import queue", 16, true, WHITE);
+        let mm_missing = self
+            .moved_media
+            .iter()
+            .filter(|r| r.state == crate::moved_media::RecoveryState::Missing)
+            .count();
+        let mm_label = if mm_missing > 0 {
+            format!("Recover  {mm_missing}")
+        } else {
+            "Recover".to_string()
+        };
+        self.btn(
+            c,
+            left + wide - 580,
+            yy + 9,
+            130,
+            30,
+            "mm:open",
+            &mm_label,
+            if mm_missing > 0 { 2 } else { 0 },
+        );
         let review = self
             .jobs
             .iter()
@@ -3365,7 +3399,9 @@ impl App {
         if !is_full_page && self.page != Page::Main {
             self.overlay(c, w, h)
         }
-        if self.pb_open {
+        if self.moved_media_open {
+            self.draw_moved_media_panel(c, w, h)
+        } else if self.pb_open {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)

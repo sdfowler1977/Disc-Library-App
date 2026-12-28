@@ -1833,6 +1833,297 @@ impl App {
         #[cfg(windows)]
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
+    /// Reload the moved-media ledger into the App state for display. A ledger
+    /// that cannot be read shows as empty; the scan reports the real error.
+    fn reload_moved_media(&mut self) {
+        self.moved_media = match crate::moved_media::RecoveryStore::open(
+            &crate::moved_media::RecoveryStore::default_path(),
+        ) {
+            Ok(store) => store.affected().into_iter().cloned().collect(),
+            Err(_) => Vec::new(),
+        };
+    }
+    /// Pick up a finished background scan and keep the ledger fresh while the
+    /// recovery panel is open.
+    fn moved_media_poll(&mut self) {
+        let done = {
+            let mut guard = self
+                .moved_media_result
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.take()
+        };
+        if let Some(outcome) = done {
+            self.moved_media_message = match outcome {
+                Ok(report) => format!(
+                    "Recovery scan finished. {} item(s) checked, {} missing, {} relinked, {} skipped.",
+                    report["scanned"].as_u64().unwrap_or(0),
+                    report["missing"].as_u64().unwrap_or(0),
+                    report["linked"].as_u64().unwrap_or(0),
+                    report["skipped"].as_u64().unwrap_or(0)
+                ),
+                Err(error) => format!("Recovery scan failed: {error}"),
+            };
+            self.reload_moved_media();
+        } else if self.moved_media_open {
+            self.reload_moved_media();
+        }
+    }
+    /// Run a recovery scan on a background thread so the UI stays responsive.
+    /// A scan never blocks the poll loop and one bad item never stops it.
+    fn moved_media_start_scan(&mut self) {
+        if self.moved_media_busy.load(Ordering::Relaxed) {
+            return;
+        }
+        self.moved_media_busy.store(true, Ordering::Relaxed);
+        self.moved_media_message = "Scanning library folders for moved media…".into();
+        let busy = self.moved_media_busy.clone();
+        let result = self.moved_media_result.clone();
+        let cfg = self.cfg.clone();
+        thread::spawn(move || {
+            let outcome = (|| -> R<serde_json::Value> {
+                let mut store = crate::moved_media::RecoveryStore::open(
+                    &crate::moved_media::RecoveryStore::default_path(),
+                )?;
+                let policy = crate::moved_media::RecoveryPolicy::from_config(&cfg);
+                let report = crate::moved_media::scan(&mut store, &policy)?;
+                Ok(report.to_json())
+            })();
+            if let Ok(mut guard) = result.lock() {
+                *guard = Some(outcome);
+            }
+            busy.store(false, Ordering::Relaxed);
+        });
+    }
+    /// Run one moved-media action through the engine and report the outcome.
+    /// The ledger is reloaded so the panel always shows the stored truth.
+    fn moved_media_run(&mut self, key: &str, args: serde_json::Value) -> R<()> {
+        let outcome = crate::moved_media::dispatch(&self.cfg, key, &args);
+        self.moved_media_message = match &outcome {
+            Ok(record) => format!(
+                "{} is now {}.",
+                record["title"].as_str().unwrap_or("The item"),
+                record["state"].as_str().unwrap_or("updated")
+            ),
+            Err(error) => error.clone(),
+        };
+        self.reload_moved_media();
+        outcome.map(|_| ())
+    }
+    /// Dispatch one moved-media control from the recovery panel.
+    fn moved_media_action(&mut self, rest: &str) -> R<()> {
+        match rest {
+            "open" => {
+                self.reload_moved_media();
+                self.moved_media_scroll = 0;
+                self.moved_media_open = true;
+                Ok(())
+            }
+            "close" => {
+                self.moved_media_open = false;
+                Ok(())
+            }
+            "scan" => {
+                self.moved_media_start_scan();
+                Ok(())
+            }
+            "scroll_prev" => {
+                self.moved_media_scroll = self.moved_media_scroll.saturating_sub(1);
+                Ok(())
+            }
+            "scroll_next" => {
+                self.moved_media_scroll = self.moved_media_scroll.saturating_add(1);
+                Ok(())
+            }
+            other => {
+                if let Some(id) = other.strip_prefix("relink:") {
+                    return match pick(self.win, false, "Choose the replacement source") {
+                        Some(path) => self.moved_media_run(
+                            "moved_media_relink",
+                            serde_json::json!({
+                                "id": id,
+                                "path": path.display().to_string(),
+                                "force": true
+                            }),
+                        ),
+                        None => Ok(()),
+                    };
+                }
+                if let Some(id) = other.strip_prefix("retry:") {
+                    return self
+                        .moved_media_run("moved_media_retry", serde_json::json!({"id": id}));
+                }
+                if let Some(id) = other.strip_prefix("skip:") {
+                    return self
+                        .moved_media_run("moved_media_skip", serde_json::json!({"id": id}));
+                }
+                if let Some(id) = other.strip_prefix("remove:") {
+                    return self.moved_media_run(
+                        "moved_media_remove",
+                        serde_json::json!({"id": id, "delete_file": false}),
+                    );
+                }
+                Err(format!("Unknown moved-media control {other:?}"))
+            }
+        }
+    }
+    /// The moved-media recovery panel: an overlay listing every affected item
+    /// with its relink, retry, skip and remove controls. The scan runs on a
+    /// background thread; the ledger reload keeps the list honest.
+    fn draw_moved_media_panel(&mut self, c: &mut Canvas, w: i32, h: i32) {
+        self.hits.clear();
+        for p in c.data() {
+            *p = mix(*p, 0x050a12, 0.72);
+        }
+        let sw = (w - 48).clamp(360, 920);
+        let sh = (h - 48).clamp(320, 660);
+        let l = (w - sw) / 2;
+        let t = (h - sh) / 2;
+        let x = l + 24;
+        let span = sw - 48;
+        let right = x + span;
+        let bottom = t + sh;
+        c.panel(l, t, sw, sh, 18, PANEL, 0x3c536a);
+        c.txt(x, t + 18, span - 220, "Moved media recovery", 22, true, WHITE);
+        self.btn(c, right - 92, t + 16, 92, 32, "mm:close", "Close", 0);
+        let busy = self.moved_media_busy.load(Ordering::Relaxed);
+        self.btn(
+            c,
+            right - 200,
+            t + 16,
+            100,
+            32,
+            if busy { "" } else { "mm:scan" },
+            if busy { "Scanning…" } else { "Scan now" },
+            if busy { 3 } else { 1 },
+        );
+        c.txt(
+            x,
+            t + 56,
+            span,
+            "Queued items whose saved source moved, was renamed, or was deleted. Relink a moved copy, retry the search, skip the item, or remove it from the queue.",
+            13,
+            false,
+            SOFT,
+        );
+        if !self.moved_media_message.is_empty() {
+            c.txt(x, t + 86, span, &self.moved_media_message, 13, true, CYAN);
+        }
+        let list_top = t + 116;
+        let list_bottom = bottom - 22;
+        let row_h = 62;
+        let visible = ((list_bottom - list_top) / row_h).max(1) as usize;
+        let count = self.moved_media.len();
+        c.txt(x, list_top - 30, 260, &format!("Affected items ({count})"), 14, true, CYAN);
+        if count > visible {
+            self.btn(
+                c,
+                right - 64,
+                list_top - 32,
+                28,
+                26,
+                if self.moved_media_scroll > 0 {
+                    "mm:scroll_prev"
+                } else {
+                    ""
+                },
+                "<",
+                0,
+            );
+            self.btn(
+                c,
+                right - 32,
+                list_top - 32,
+                28,
+                26,
+                if self.moved_media_scroll + visible < count {
+                    "mm:scroll_next"
+                } else {
+                    ""
+                },
+                ">",
+                0,
+            );
+        }
+        if self.moved_media.is_empty() {
+            c.txt(
+                x,
+                list_top + 8,
+                span,
+                "No moved media needs recovery. Press Scan now to check the queue against the library folders.",
+                14,
+                false,
+                MUTED,
+            );
+            return;
+        }
+        let text_w = (span - 250).max(120);
+        let rows: Vec<crate::moved_media::RecoveryRecord> = self
+            .moved_media
+            .iter()
+            .skip(self.moved_media_scroll)
+            .take(visible)
+            .cloned()
+            .collect();
+        for (slot, record) in rows.into_iter().enumerate() {
+            let y = list_top + slot as i32 * row_h;
+            let (state_label, state_color) = match record.state {
+                crate::moved_media::RecoveryState::Missing => ("Missing", RED),
+                crate::moved_media::RecoveryState::Skipped => ("Skipped", AMBER),
+                crate::moved_media::RecoveryState::Linked => ("Relinked", GREEN),
+                _ => ("Tracked", SOFT),
+            };
+            c.panel(x - 8, y, span + 16, row_h - 6, 6, FIELD, LINE);
+            c.dot(x + 8, y + (row_h - 6) / 2, 5, state_color);
+            c.txt(x + 24, y + 6, text_w, &record.title, 15, true, WHITE);
+            let mut detail = format!("{state_label} · {}", record.source.display());
+            if !record.matches.is_empty() {
+                detail.push_str(&format!(" · {} candidate copy(ies)", record.matches.len()));
+            }
+            c.txt(x + 24, y + 28, text_w, &detail, 12, false, state_color);
+            let bx = right - 168;
+            self.btn(
+                c,
+                bx,
+                y + 8,
+                80,
+                22,
+                &format!("mm:relink:{}", record.id),
+                "Relink",
+                2,
+            );
+            self.btn(
+                c,
+                bx + 84,
+                y + 8,
+                64,
+                22,
+                &format!("mm:retry:{}", record.id),
+                "Retry",
+                0,
+            );
+            self.btn(
+                c,
+                bx,
+                y + 32,
+                80,
+                22,
+                &format!("mm:skip:{}", record.id),
+                "Skip",
+                0,
+            );
+            self.btn(
+                c,
+                bx + 84,
+                y + 32,
+                64,
+                22,
+                &format!("mm:remove:{}", record.id),
+                "Remove",
+                4,
+            );
+        }
+    }
     fn action(&mut self, key: &str) -> R<()> {
         if key == "reset" {
             self.accelerator_editing = None;
@@ -1874,6 +2165,9 @@ impl App {
         }
         if let Some(action) = key.strip_prefix("midi:") {
             return self.midi_action(action);
+        }
+        if let Some(action) = key.strip_prefix("mm:") {
+            return self.moved_media_action(action);
         }
         let ii = self.index().unwrap_or(0);
         match key {

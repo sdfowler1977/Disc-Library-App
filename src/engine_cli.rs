@@ -6992,7 +6992,10 @@ pub fn help() -> String {
          --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
          --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
          Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
-         --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\
+         --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\
+         --moved-media-status | --moved-media-scan\n\
+         --moved-media-relink ID PATH [--force]    Point a moved, renamed or deleted job source at a replacement\n\
+         --moved-media-retry ID | --moved-media-skip ID | --moved-media-remove ID [--delete-file]\n\n\
          Studio operations accept a JSON object with source and output file paths.\n",
     );
     for (name, description, _) in crate::settings_registry::OPERATIONS {
@@ -7210,8 +7213,10 @@ pub fn operation_name(flag: &str) -> Option<&'static str> {
         .map(|op| op.0)
 }
 
-const UNIFIED_KEYS: [&str; 5] = [
+const UNIFIED_KEYS: [&str; 10] = [
     "accelerator", "accelerator_tile", "accelerator_halo", "accelerator_budget_ms", "denoise_grain.mode",
+    "media_recovery.folders", "media_recovery.search_depth", "media_recovery.verify_digest",
+    "media_recovery.max_matches", "media_recovery.workers",
 ];
 
 fn remove_unified_overrides(document: &mut Value) {
@@ -7556,6 +7561,11 @@ fn picture_settings(settings: &mut crate::settings_registry::SettingsRegistry, r
             "accelerator_halo" => SettingValue::Int(policy.accelerator_halo.try_into().map_err(|_| "Invalid saved adv.accelerator_halo")?),
             "accelerator_budget_ms" => SettingValue::Float(policy.accelerator_budget_ms),
             "denoise_grain.mode" => SettingValue::Text(crate::overrides::denoise_grain_mode()?),
+            "media_recovery.folders" => SettingValue::Text(policy.recovery_folders.clone()),
+            "media_recovery.search_depth" => SettingValue::Int(policy.recovery_search_depth as i64),
+            "media_recovery.verify_digest" => SettingValue::Bool(policy.recovery_verify_digest),
+            "media_recovery.max_matches" => SettingValue::Int(policy.recovery_max_matches as i64),
+            "media_recovery.workers" => SettingValue::Int(policy.recovery_workers as i64),
             _ => return Err(format!("Unknown picture setting {key}")),
         };
         if cli {
@@ -12437,7 +12447,10 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 return Ok(view_to_json(&row).to_string());
             }
             if let Some((key, text)) = replacement {
-                crate::overrides::save_accelerator_setting(&format!("adv.{key}"), text)?;
+                crate::overrides::save_accelerator_setting(
+                    &format!("adv.{}", key.replace('.', "_")),
+                    text,
+                )?;
                 return Ok(view_to_json(&row).to_string());
             }
             if OPERATIONS.iter().any(|op| op.0 == row.key) {

@@ -66,6 +66,7 @@ mod per_app_audio;
 mod game_capture;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
+mod moved_media;
 mod scene_chapters;
 mod scene_cut;
 mod scene_qc;

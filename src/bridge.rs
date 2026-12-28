@@ -8038,6 +8038,12 @@ impl Desktop {
         let fallback_cpu = || vec![json!("cpu")];
         let transition_fields = "scene transition?:cut|fade|cross_fade|fade_to_color|swipe|slide|luma_wipe|stinger duration_ms?:n direction?:right|left|down|up color? softness_px?:n luma_path? invert?:b stinger_path? matte?:embedded|side_by_side|top_bottom point_ms?:n media_fade_in_ms?:n media_fade_out_ms?:n audio?:none|fade_out_in|crossfade audio_shape?:linear|equal_power|smooth audio_fade_out_ms?:n audio_fade_in_ms?:n";
         let mut tools = vec![tool("movie_queue","Read totals and IDs of pending exchange jobs.",""),
+ tool("moved_media_status","Read the moved-media recovery ledger: the search policy in force, the state counts, and every tracked item with its content identity, candidate matches, duplicate groups, and resolution.",""),
+ tool("moved_media_scan","Scan every repair job and queued job, refresh the recovery ledger, and report which saved sources are present, missing, or relinked. A missing source is searched for in the configured recovery folders.",""),
+ tool("moved_media_relink","Point one tracked item at a replacement file, preserving its queue position, priority, and every setting. Force relinks even when the replacement does not match the recorded identity.","id path force?:b"),
+ tool("moved_media_retry","Retry one tracked item: refresh its identity when the source is back and return it to the queue, or search again for a moved copy while it is still missing.","id"),
+ tool("moved_media_skip","Park one tracked item out of the way without touching its media.","id"),
+ tool("moved_media_remove","Remove one tracked item from its queue. The ledger keeps the record as an audit trail and no user media is deleted unless delete_file is set.","id delete_file?:b"),
  tool("list_drives","List optical drives and recognized movie labels.",""),
  tool("scan_disc","Read DVD program chains or Blu-ray playlists. Features are numbered from one.","drive_id"),
  tool("start_conversion","Give exactly one upload_id or drive_id. Optional 1-based feature for known disc layouts. Height 0, 1080 or 2160. Saves only inside the user's chosen movie folder.","upload_id? drive_id? title? feature?:n height?:n engine? bitrate?:normal|high|maximum cleanup?:off|balanced|grain device? hardware?:b"),
@@ -12151,6 +12157,12 @@ impl App for Desktop {
                     "detection": outcome.detection.as_ref().map(|d| d.to_json()),
                 }))
             }
+            "moved_media_status"
+            | "moved_media_scan"
+            | "moved_media_relink"
+            | "moved_media_retry"
+            | "moved_media_skip"
+            | "moved_media_remove" => crate::moved_media::dispatch(&Config::load(), k, x),
             _ => Err("Unknown action".into()),
         }
     }
