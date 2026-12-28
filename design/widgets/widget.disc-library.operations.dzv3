@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5179d4ba177fbeaf2a434303a22ab9de1e552dbdd88142e5ecf38cd78040e54e",
+  "content_digest": "sha256:0776d1231c9ef9eb5d88d5774433a27ea9180a5305e324e17124918a0a960683",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1584,6 +1584,8 @@
         "hop_size:uint",
         "fade_ms:float",
         "history_limit:uint",
+        "spectrogram_columns:uint",
+        "spectrogram_rows:uint",
         "hardware:bool",
         "output:path",
         "format:text",

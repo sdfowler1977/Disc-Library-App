@@ -4508,7 +4508,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "spectral_audio_editor",
-        "Spectral audio editor (analyze, select, attenuate, remove, heal, undo, redo, preview, export, status, reset; source, track, start_ms, end_ms, low_hz, high_hz, channel, gain_db, fft_size, hop_size, fade_ms, history_limit, hardware, output, format, bitrate_kbps)",
+        "Spectral audio editor (analyze, select, attenuate, remove, heal, undo, redo, preview, export, status, reset; source, track, start_ms, end_ms, low_hz, high_hz, channel, gain_db, fft_size, hop_size, fade_ms, history_limit, spectrogram_columns, spectrogram_rows, hardware, output, format, bitrate_kbps)",
         r#"{"fft_size":2048,"hop_size":512,"fade_ms":10.0,"history_limit":32}"#,
     ),
     (

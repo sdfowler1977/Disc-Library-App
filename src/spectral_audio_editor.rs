@@ -12,18 +12,23 @@
 //! script to the decoded source, so the source file is never modified.
 //!
 //! The render is a streaming short-time Fourier pass: each channel is
-//! processed frame by frame with a square-root Hann analysis and synthesis
-//! window and overlap-add synthesis, so no full spectrogram matrix is ever
-//! held for a long file and memory follows the frame, not the file. The
-//! overlap-add divides by the measured window sum, so an unedited region is
-//! reconstructed exactly for any hop size the operator configures.
+//! partitioned into bounded time strips processed in parallel across the
+//! multicore CPU pool with runtime-dispatched SIMD/scalar FFT kernels, a
+//! square-root Hann (or Tukey) analysis/synthesis window, and overlap-add
+//! synthesis. Working STFT memory follows the bounded strip and frame size
+//! rather than the full file duration, and every resident allocation is
+//! accounted through the shared R16 memory budget ledger (honoring Standard,
+//! Performance, and uncapped YOLO modes). The overlap-add divides by the
+//! measured window sum, so an unedited region is reconstructed exactly for
+//! any hop size the operator configures.
 //!
 //! Preview playback submits the rendered sound to the product's native audio
-//! output sink, which falls back to an honest headless monitor when no audio
-//! hardware is open. Export writes the rendered sound to a new file: WAV is
-//! written incrementally through a streaming writer, and every other format
-//! goes through the product's media writer with the source video and any
-//! other audio tracks preserved.
+//! output sink in bounded chunks, falling back to an honest headless monitor
+//! when no audio hardware is open. Export writes the rendered sound to a new
+//! file: WAV streams strip-by-strip directly to disk and automatically
+//! promotes payloads past the 32-bit RIFF limit to EBU Tech 3306 RF64
+//! (`RF64` + `ds64`), and every other format goes through the product's media
+//! writer with the source video and any other audio tracks preserved.
 //!
 //! Every operational setting — the Fourier transform size, the hop, the
 //! boundary fade, and the undo depth — is a runtime-configurable field with
@@ -42,6 +47,7 @@ use sha2::{Digest, Sha256};
 use crate::audio_io::{read_media, write_media, MediaProgram};
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::{active_topology, compute::parallel_map};
+use crate::memory_budget::{AccountedVec, BudgetLease};
 use crate::native::Canvas;
 use crate::paint::{mix, CYAN, FIELD, LINE, MUTED, WHITE};
 use disc_library::audio_codecs::AudioFormat;
@@ -474,63 +480,241 @@ fn now_ms() -> i64 {
 }
 
 // ---------------------------------------------------------------------------
-// The transform
+// The transform & runtime-dispatched ISA kernels
 // ---------------------------------------------------------------------------
 
-/// The twiddle factors of one transform size, computed once and shared by
-/// every frame and every channel.
+/// Runtime-selected CPU vector/scalar ISA kernel used by the FFT engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FftIsa {
+    Scalar,
+    Sse2,
+    Avx2Fma,
+    Avx512F,
+    Neon,
+}
+
+impl FftIsa {
+    /// Detect the widest CPU vector ISA supported by the current processor
+    /// and operating system at runtime, with portable scalar fallback.
+    pub fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                return Self::Avx512F;
+            }
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                return Self::Avx2Fma;
+            }
+            if std::arch::is_x86_feature_detected!("sse2") {
+                return Self::Sse2;
+            }
+            Self::Scalar
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                return Self::Neon;
+            }
+            Self::Scalar
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            Self::Scalar
+        }
+    }
+
+    /// Plain diagnostic label reported in execution telemetry.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scalar => "scalar",
+            Self::Sse2 => "sse2",
+            Self::Avx2Fma => "avx2+fma",
+            Self::Avx512F => "avx512f",
+            Self::Neon => "neon",
+        }
+    }
+}
+
+/// Truthful execution telemetry for a multicore spectral compute pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ComputeSummary {
+    pub engine: &'static str,
+    pub threads: usize,
+    pub tasks: usize,
+    pub isa: &'static str,
+}
+
+/// Allocate a zero-initialized vector fallibly so out-of-memory returns a
+/// truthful error instead of aborting the process.
+fn try_zeroed_vec<T: Clone>(len: usize, zero: T, what: &str) -> R<Vec<T>> {
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(len)
+        .map_err(|error| format!("Could not allocate {what}: {error}"))?;
+    vec.resize(len, zero);
+    Ok(vec)
+}
+
+/// Reserve a fallible `BudgetLease` for `bytes` of resident memory under
+/// `spectral_audio_editor:<scope>`, honoring the active R16 policy
+/// (Standard 50%, Performance, and uncapped YOLO).
+fn reserve_budget(scope: &str, bytes: u64) -> R<BudgetLease> {
+    BudgetLease::reserve(scope, bytes, false)
+}
+
+/// The twiddle factors and bit-reversal permutation of one transform size,
+/// computed once and shared by every frame, strip, and channel.
+///
+/// Stage twiddles are stored contiguously per radix-2 butterfly stage so the
+/// runtime-dispatched AVX-512F / AVX2+FMA / SSE2 / NEON kernels load full
+/// vector lanes without gather overhead.
 struct Twiddles {
     n: usize,
-    cos: Vec<f64>,
-    sin: Vec<f64>,
+    isa: FftIsa,
+    bitrev: Vec<usize>,
+    stage_cos: Vec<f64>,
+    stage_sin_fwd: Vec<f64>,
+    stage_sin_inv: Vec<f64>,
 }
 
 impl Twiddles {
     fn new(n: usize) -> Self {
-        let half = n / 2;
-        let step = std::f64::consts::TAU / n as f64;
-        let cos = (0..half).map(|k| (step * k as f64).cos()).collect();
-        let sin = (0..half).map(|k| (step * k as f64).sin()).collect();
-        Self { n, cos, sin }
-    }
-
-    fn fft(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
-        let n = self.n;
+        let mut bitrev = vec![0usize; n];
         let mut j = 0usize;
-        for i in 1..n {
+        for slot in bitrev.iter_mut().skip(1) {
             let mut bit = n >> 1;
             while j & bit != 0 {
                 j ^= bit;
                 bit >>= 1;
             }
             j |= bit;
+            *slot = j;
+        }
+        let total = n.saturating_sub(1);
+        let mut stage_cos = Vec::with_capacity(total);
+        let mut stage_sin_fwd = Vec::with_capacity(total);
+        let mut stage_sin_inv = Vec::with_capacity(total);
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let step = std::f64::consts::TAU / len as f64;
+            for k in 0..half {
+                let angle = step * k as f64;
+                let s = angle.sin();
+                stage_cos.push(angle.cos());
+                stage_sin_fwd.push(-s);
+                stage_sin_inv.push(s);
+            }
+            len <<= 1;
+        }
+        Self {
+            n,
+            isa: FftIsa::detect(),
+            bitrev,
+            stage_cos,
+            stage_sin_fwd,
+            stage_sin_inv,
+        }
+    }
+
+    fn isa(&self) -> FftIsa {
+        self.isa
+    }
+
+    fn fft(&self, re: &mut [f64], im: &mut [f64], inverse: bool) {
+        self.fft_with_isa(re, im, inverse, self.isa);
+    }
+
+    fn fft_with_isa(&self, re: &mut [f64], im: &mut [f64], inverse: bool, isa: FftIsa) {
+        let n = self.n;
+        debug_assert_eq!(re.len(), n);
+        debug_assert_eq!(im.len(), n);
+        if re.len() != n || im.len() != n || n < 2 {
+            return;
+        }
+        for (i, &j) in self.bitrev.iter().enumerate() {
             if i < j {
                 re.swap(i, j);
                 im.swap(i, j);
             }
         }
-        let sign = if inverse { 1.0 } else { -1.0 };
-        let mut len = 2;
+        let sin = if inverse {
+            &self.stage_sin_inv
+        } else {
+            &self.stage_sin_fwd
+        };
+        match isa {
+            #[cfg(target_arch = "x86_64")]
+            FftIsa::Avx512F if std::arch::is_x86_feature_detected!("avx512f") => {
+                // SAFETY: `avx512f` availability was verified at runtime above,
+                // and `re`/`im` lengths equal `self.n` (a power of two >= 2).
+                unsafe { self.fft_avx512f(re, im, sin, inverse) }
+            }
+            #[cfg(target_arch = "x86_64")]
+            FftIsa::Avx2Fma
+                if std::arch::is_x86_feature_detected!("avx2")
+                    && std::arch::is_x86_feature_detected!("fma") =>
+            {
+                // SAFETY: `avx2` + `fma` availability was verified at runtime
+                // above, and `re`/`im` lengths equal `self.n`.
+                unsafe { self.fft_avx2_fma(re, im, sin, inverse) }
+            }
+            #[cfg(target_arch = "x86_64")]
+            FftIsa::Sse2 if std::arch::is_x86_feature_detected!("sse2") => {
+                // SAFETY: `sse2` availability was verified at runtime above,
+                // and `re`/`im` lengths equal `self.n`.
+                unsafe { self.fft_sse2(re, im, sin, inverse) }
+            }
+            #[cfg(target_arch = "aarch64")]
+            FftIsa::Neon if std::arch::is_aarch64_feature_detected!("neon") => {
+                // SAFETY: `neon` availability was verified at runtime above,
+                // and `re`/`im` lengths equal `self.n`.
+                unsafe { self.fft_neon(re, im, sin, inverse) }
+            }
+            _ => self.fft_scalar(re, im, sin, inverse),
+        }
+    }
+
+    #[inline]
+    fn scalar_stage(
+        re: &mut [f64],
+        im: &mut [f64],
+        wr: &[f64],
+        wi: &[f64],
+        n: usize,
+        len: usize,
+    ) {
+        let half = len / 2;
+        for start in (0..n).step_by(len) {
+            for k in 0..half {
+                let a = start + k;
+                let b = a + half;
+                let tr = wr[k] * re[b] - wi[k] * im[b];
+                let ti = wr[k] * im[b] + wi[k] * re[b];
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
+            }
+        }
+    }
+
+    fn fft_scalar(&self, re: &mut [f64], im: &mut [f64], sin: &[f64], inverse: bool) {
+        let n = self.n;
+        let mut len = 2usize;
         while len <= n {
             let half = len / 2;
-            let stride = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let a = start + k;
-                    let b = a + half;
-                    // The twiddle for this butterfly is W_len^k, read straight
-                    // from the table; a running product across the block drifts
-                    // onto W^(k(k-1)/2) and smears every bin but the first.
-                    let wr = self.cos[k * stride];
-                    let wi = sign * self.sin[k * stride];
-                    let tr = wr * re[b] - wi * im[b];
-                    let ti = wr * im[b] + wi * re[b];
-                    re[b] = re[a] - tr;
-                    im[b] = im[a] - ti;
-                    re[a] += tr;
-                    im[a] += ti;
-                }
-            }
+            let off = half - 1;
+            Self::scalar_stage(
+                re,
+                im,
+                &self.stage_cos[off..off + half],
+                &sin[off..off + half],
+                n,
+                len,
+            );
             len <<= 1;
         }
         if inverse {
@@ -540,6 +724,274 @@ impl Twiddles {
             }
             for value in im.iter_mut() {
                 *value *= scale;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sse2_stage(
+        re: &mut [f64],
+        im: &mut [f64],
+        wr: &[f64],
+        wi: &[f64],
+        n: usize,
+        len: usize,
+    ) {
+        use std::arch::x86_64::*;
+        let half = len / 2;
+        let re_ptr = re.as_mut_ptr();
+        let im_ptr = im.as_mut_ptr();
+        let wr_ptr = wr.as_ptr();
+        let wi_ptr = wi.as_ptr();
+        for start in (0..n).step_by(len) {
+            let mut k = 0usize;
+            while k + 2 <= half {
+                let a = start + k;
+                let b = a + half;
+                let ra = _mm_loadu_pd(re_ptr.add(a));
+                let ia = _mm_loadu_pd(im_ptr.add(a));
+                let rb = _mm_loadu_pd(re_ptr.add(b));
+                let ib = _mm_loadu_pd(im_ptr.add(b));
+                let w_r = _mm_loadu_pd(wr_ptr.add(k));
+                let w_i = _mm_loadu_pd(wi_ptr.add(k));
+                let tr = _mm_sub_pd(_mm_mul_pd(w_r, rb), _mm_mul_pd(w_i, ib));
+                let ti = _mm_add_pd(_mm_mul_pd(w_r, ib), _mm_mul_pd(w_i, rb));
+                _mm_storeu_pd(re_ptr.add(a), _mm_add_pd(ra, tr));
+                _mm_storeu_pd(im_ptr.add(a), _mm_add_pd(ia, ti));
+                _mm_storeu_pd(re_ptr.add(b), _mm_sub_pd(ra, tr));
+                _mm_storeu_pd(im_ptr.add(b), _mm_sub_pd(ia, ti));
+                k += 2;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    unsafe fn fft_sse2(&self, re: &mut [f64], im: &mut [f64], sin: &[f64], inverse: bool) {
+        use std::arch::x86_64::*;
+        let n = self.n;
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let off = half - 1;
+            let wr = &self.stage_cos[off..off + half];
+            let wi = &sin[off..off + half];
+            if half >= 2 {
+                Self::sse2_stage(re, im, wr, wi, n, len);
+            } else {
+                Self::scalar_stage(re, im, wr, wi, n, len);
+            }
+            len <<= 1;
+        }
+        if inverse {
+            let scale = _mm_set1_pd(1.0 / n as f64);
+            let re_ptr = re.as_mut_ptr();
+            let im_ptr = im.as_mut_ptr();
+            let mut i = 0usize;
+            while i + 2 <= n {
+                _mm_storeu_pd(re_ptr.add(i), _mm_mul_pd(_mm_loadu_pd(re_ptr.add(i)), scale));
+                _mm_storeu_pd(im_ptr.add(i), _mm_mul_pd(_mm_loadu_pd(im_ptr.add(i)), scale));
+                i += 2;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn avx2_fma_stage(
+        re: &mut [f64],
+        im: &mut [f64],
+        wr: &[f64],
+        wi: &[f64],
+        n: usize,
+        len: usize,
+    ) {
+        use std::arch::x86_64::*;
+        let half = len / 2;
+        let re_ptr = re.as_mut_ptr();
+        let im_ptr = im.as_mut_ptr();
+        let wr_ptr = wr.as_ptr();
+        let wi_ptr = wi.as_ptr();
+        for start in (0..n).step_by(len) {
+            let mut k = 0usize;
+            while k + 4 <= half {
+                let a = start + k;
+                let b = a + half;
+                let ra = _mm256_loadu_pd(re_ptr.add(a));
+                let ia = _mm256_loadu_pd(im_ptr.add(a));
+                let rb = _mm256_loadu_pd(re_ptr.add(b));
+                let ib = _mm256_loadu_pd(im_ptr.add(b));
+                let w_r = _mm256_loadu_pd(wr_ptr.add(k));
+                let w_i = _mm256_loadu_pd(wi_ptr.add(k));
+                let tr = _mm256_fmsub_pd(w_r, rb, _mm256_mul_pd(w_i, ib));
+                let ti = _mm256_fmadd_pd(w_r, ib, _mm256_mul_pd(w_i, rb));
+                _mm256_storeu_pd(re_ptr.add(a), _mm256_add_pd(ra, tr));
+                _mm256_storeu_pd(im_ptr.add(a), _mm256_add_pd(ia, ti));
+                _mm256_storeu_pd(re_ptr.add(b), _mm256_sub_pd(ra, tr));
+                _mm256_storeu_pd(im_ptr.add(b), _mm256_sub_pd(ia, ti));
+                k += 4;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn fft_avx2_fma(&self, re: &mut [f64], im: &mut [f64], sin: &[f64], inverse: bool) {
+        use std::arch::x86_64::*;
+        let n = self.n;
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let off = half - 1;
+            let wr = &self.stage_cos[off..off + half];
+            let wi = &sin[off..off + half];
+            if half >= 4 {
+                Self::avx2_fma_stage(re, im, wr, wi, n, len);
+            } else if half >= 2 {
+                Self::sse2_stage(re, im, wr, wi, n, len);
+            } else {
+                Self::scalar_stage(re, im, wr, wi, n, len);
+            }
+            len <<= 1;
+        }
+        if inverse {
+            let scale = _mm256_set1_pd(1.0 / n as f64);
+            let re_ptr = re.as_mut_ptr();
+            let im_ptr = im.as_mut_ptr();
+            let mut i = 0usize;
+            while i + 4 <= n {
+                _mm256_storeu_pd(
+                    re_ptr.add(i),
+                    _mm256_mul_pd(_mm256_loadu_pd(re_ptr.add(i)), scale),
+                );
+                _mm256_storeu_pd(
+                    im_ptr.add(i),
+                    _mm256_mul_pd(_mm256_loadu_pd(im_ptr.add(i)), scale),
+                );
+                i += 4;
+            }
+            while i < n {
+                re[i] *= 1.0 / n as f64;
+                im[i] *= 1.0 / n as f64;
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn fft_avx512f(&self, re: &mut [f64], im: &mut [f64], sin: &[f64], inverse: bool) {
+        use std::arch::x86_64::*;
+        let n = self.n;
+        let re_ptr = re.as_mut_ptr();
+        let im_ptr = im.as_mut_ptr();
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let off = half - 1;
+            let wr = &self.stage_cos[off..off + half];
+            let wi = &sin[off..off + half];
+            if half >= 8 {
+                let wr_ptr = wr.as_ptr();
+                let wi_ptr = wi.as_ptr();
+                for start in (0..n).step_by(len) {
+                    let mut k = 0usize;
+                    while k + 8 <= half {
+                        let a = start + k;
+                        let b = a + half;
+                        let ra = _mm512_loadu_pd(re_ptr.add(a));
+                        let ia = _mm512_loadu_pd(im_ptr.add(a));
+                        let rb = _mm512_loadu_pd(re_ptr.add(b));
+                        let ib = _mm512_loadu_pd(im_ptr.add(b));
+                        let w_r = _mm512_loadu_pd(wr_ptr.add(k));
+                        let w_i = _mm512_loadu_pd(wi_ptr.add(k));
+                        let tr = _mm512_fmsub_pd(w_r, rb, _mm512_mul_pd(w_i, ib));
+                        let ti = _mm512_fmadd_pd(w_r, ib, _mm512_mul_pd(w_i, rb));
+                        _mm512_storeu_pd(re_ptr.add(a), _mm512_add_pd(ra, tr));
+                        _mm512_storeu_pd(im_ptr.add(a), _mm512_add_pd(ia, ti));
+                        _mm512_storeu_pd(re_ptr.add(b), _mm512_sub_pd(ra, tr));
+                        _mm512_storeu_pd(im_ptr.add(b), _mm512_sub_pd(ia, ti));
+                        k += 8;
+                    }
+                }
+            } else if half >= 2 {
+                Self::sse2_stage(re, im, wr, wi, n, len);
+            } else {
+                Self::scalar_stage(re, im, wr, wi, n, len);
+            }
+            len <<= 1;
+        }
+        if inverse {
+            let scale = _mm512_set1_pd(1.0 / n as f64);
+            let mut i = 0usize;
+            while i + 8 <= n {
+                _mm512_storeu_pd(
+                    re_ptr.add(i),
+                    _mm512_mul_pd(_mm512_loadu_pd(re_ptr.add(i)), scale),
+                );
+                _mm512_storeu_pd(
+                    im_ptr.add(i),
+                    _mm512_mul_pd(_mm512_loadu_pd(im_ptr.add(i)), scale),
+                );
+                i += 8;
+            }
+            while i < n {
+                re[i] *= 1.0 / n as f64;
+                im[i] *= 1.0 / n as f64;
+                i += 1;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[target_feature(enable = "neon")]
+    unsafe fn fft_neon(&self, re: &mut [f64], im: &mut [f64], sin: &[f64], inverse: bool) {
+        use std::arch::aarch64::*;
+        let n = self.n;
+        let re_ptr = re.as_mut_ptr();
+        let im_ptr = im.as_mut_ptr();
+        let mut len = 2usize;
+        while len <= n {
+            let half = len / 2;
+            let off = half - 1;
+            let wr = &self.stage_cos[off..off + half];
+            let wi = &sin[off..off + half];
+            if half >= 2 {
+                let wr_ptr = wr.as_ptr();
+                let wi_ptr = wi.as_ptr();
+                for start in (0..n).step_by(len) {
+                    let mut k = 0usize;
+                    while k + 2 <= half {
+                        let a = start + k;
+                        let b = a + half;
+                        let ra = vld1q_f64(re_ptr.add(a));
+                        let ia = vld1q_f64(im_ptr.add(a));
+                        let rb = vld1q_f64(re_ptr.add(b));
+                        let ib = vld1q_f64(im_ptr.add(b));
+                        let w_r = vld1q_f64(wr_ptr.add(k));
+                        let w_i = vld1q_f64(wi_ptr.add(k));
+                        let tr = vsubq_f64(vmulq_f64(w_r, rb), vmulq_f64(w_i, ib));
+                        let ti = vfmaq_f64(vmulq_f64(w_i, rb), w_r, ib);
+                        vst1q_f64(re_ptr.add(a), vaddq_f64(ra, tr));
+                        vst1q_f64(im_ptr.add(a), vaddq_f64(ia, ti));
+                        vst1q_f64(re_ptr.add(b), vsubq_f64(ra, tr));
+                        vst1q_f64(im_ptr.add(b), vsubq_f64(ia, ti));
+                        k += 2;
+                    }
+                }
+            } else {
+                Self::scalar_stage(re, im, wr, wi, n, len);
+            }
+            len <<= 1;
+        }
+        if inverse {
+            let scale = vdupq_n_f64(1.0 / n as f64);
+            let mut i = 0usize;
+            while i + 2 <= n {
+                vst1q_f64(re_ptr.add(i), vmulq_f64(vld1q_f64(re_ptr.add(i)), scale));
+                vst1q_f64(im_ptr.add(i), vmulq_f64(vld1q_f64(im_ptr.add(i)), scale));
+                i += 2;
             }
         }
     }
@@ -607,6 +1059,10 @@ fn time_weight(center_ms: f64, start_ms: f64, end_ms: f64, fade_ms: f64) -> f64 
 // ---------------------------------------------------------------------------
 
 /// The rendered sound of one session state.
+///
+/// The output channels hold active R16 [`BudgetLease`] reservations in the
+/// shared memory ledger for the lifetime of the value and release them
+/// automatically on drop.
 pub struct RenderedAudio {
     /// One sample vector per channel.
     pub channels: Vec<Vec<f32>>,
@@ -614,6 +1070,9 @@ pub struct RenderedAudio {
     pub frames: usize,
     /// The largest absolute sample across every channel.
     pub peak: f32,
+    /// Truthful multicore / ISA compute telemetry for the render pass.
+    pub compute: ComputeSummary,
+    _leases: Vec<BudgetLease>,
 }
 
 impl RenderedAudio {
@@ -626,232 +1085,317 @@ impl RenderedAudio {
     }
 }
 
-/// The shared state of one channel's streaming render.
-struct RenderPass<'a> {
-    padded: Vec<f64>,
-    pad: usize,
-    fft_size: usize,
-    hop_size: usize,
-    fade_ms: f64,
-    window: &'a [f64],
-    twiddles: &'a Twiddles,
-    edits: &'a [SpectralEdit],
+/// Populate `re[0..n]` and `im[0..n]` with one windowed STFT frame read
+/// directly from interleaved `samples` with virtual zero-padding of `pad`
+/// samples before frame 0 and after `frames - 1`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn load_windowed_frame(
+    samples: &[f32],
+    channels: usize,
     channel: usize,
-    sample_rate: u32,
     frames: usize,
-    ola: Vec<f64>,
-    window_sum: Vec<f64>,
-    heal_cache: HashMap<usize, (Vec<f64>, Vec<f64>)>,
+    pad: usize,
+    offset: usize,
+    window: &[f64],
+    re: &mut [f64],
+    im: &mut [f64],
+) {
+    let n = window.len();
+    let lead = pad.saturating_sub(offset).min(n);
+    re[..lead].fill(0.0);
+    let src_start = offset.saturating_sub(pad);
+    let avail = frames.saturating_sub(src_start).min(n - lead);
+    for j in 0..avail {
+        let k = lead + j;
+        re[k] = f64::from(samples[(src_start + j) * channels + channel]) * window[k];
+    }
+    if lead + avail < n {
+        re[lead + avail..n].fill(0.0);
+    }
+    im[..n].fill(0.0);
 }
 
-impl<'a> RenderPass<'a> {
-    fn frame_magnitudes(&self, offset: usize, re: &mut [f64], im: &mut [f64]) -> Vec<f64> {
-        let n = self.fft_size;
-        for k in 0..n {
-            re[k] = self.padded[offset + k] * self.window[k];
-            im[k] = 0.0;
-        }
-        self.twiddles.fft(re, im, false);
-        let bins = n / 2 + 1;
-        let mut mag = vec![0.0f64; bins];
-        for b in 0..bins {
-            mag[b] = (re[b] * re[b] + im[b] * im[b]).sqrt();
-        }
-        mag
-    }
+#[inline]
+fn frame_center_ms(offset: usize, fft_size: usize, pad: usize, sample_rate: u32) -> f64 {
+    let center_sample = offset as i64 + (fft_size / 2) as i64 - pad as i64;
+    center_sample as f64 * 1000.0 / f64::from(sample_rate)
+}
 
-    fn frame_center_ms(&self, offset: usize) -> f64 {
-        // The centre of the frame at `offset` in source-sample coordinates;
-        // the leading pad frames centre before sample zero, so the subtraction
-        // is signed and the negative centre is a real value, not an overflow.
-        let center_sample =
-            offset as i64 + (self.fft_size / 2) as i64 - self.pad as i64;
-        center_sample as f64 * 1000.0 / f64::from(self.sample_rate)
-    }
-
-    /// Apply every edit that reaches this frame's centre time to its
-    /// magnitudes, keeping the phase the transform measured.
-    ///
-    /// `heal` is false while computing the boundary anchors of a full-band
-    /// heal: a heal edit met inside an anchor would recurse into the very
-    /// cache that is being filled.
-    fn apply_edits(&mut self, mag: &mut [f64], center_ms: f64, heal: bool) {
-        let bins = self.fft_size / 2 + 1;
-        for index in 0..self.edits.len() {
-            let edit = self.edits[index];
-            if !edit.selection.applies_to_channel(self.channel) {
-                continue;
-            }
-            let start_ms = edit.selection.start_ms;
-            let end_ms = edit.selection.end_ms;
-            if center_ms <= start_ms || center_ms >= end_ms {
-                continue;
-            }
-            let weight = time_weight(center_ms, start_ms, end_ms, self.fade_ms);
-            if weight <= 0.0 {
-                continue;
-            }
-            let (low, high) = edit.selection.bin_range(self.sample_rate, self.fft_size);
-            match edit.kind {
-                SpectralEditKind::Attenuate { gain_db } => {
-                    let gain = 10f64.powf(gain_db / 20.0);
-                    let factor = 1.0 - weight + weight * gain;
-                    for b in low..=high {
-                        mag[b] *= factor;
-                    }
+/// Apply every edit that reaches `center_ms` on `channel` to `mag`, using
+/// precomputed `heal_anchors` for any full-band heal edits so worker threads
+/// share read-only state without mutation or locking.
+#[allow(clippy::too_many_arguments)]
+fn apply_edits_to_mag(
+    mag: &mut [f64],
+    center_ms: f64,
+    edits: &[SpectralEdit],
+    channel: usize,
+    sample_rate: u32,
+    fft_size: usize,
+    fade_ms: f64,
+    heal_anchors: Option<&HashMap<usize, (Vec<f64>, Vec<f64>)>>,
+) {
+    let bins = fft_size / 2 + 1;
+    for (index, &edit) in edits.iter().enumerate() {
+        if !edit.selection.applies_to_channel(channel) {
+            continue;
+        }
+        let start_ms = edit.selection.start_ms;
+        let end_ms = edit.selection.end_ms;
+        if center_ms <= start_ms || center_ms >= end_ms {
+            continue;
+        }
+        let weight = time_weight(center_ms, start_ms, end_ms, fade_ms);
+        if weight <= 0.0 {
+            continue;
+        }
+        let (low, high) = edit.selection.bin_range(sample_rate, fft_size);
+        match edit.kind {
+            SpectralEditKind::Attenuate { gain_db } => {
+                let gain = 10f64.powf(gain_db / 20.0);
+                let factor = 1.0 - weight + weight * gain;
+                for value in &mut mag[low..=high] {
+                    *value *= factor;
                 }
-                SpectralEditKind::Remove => {
-                    let keep = 1.0 - weight;
-                    for b in low..=high {
-                        mag[b] *= keep;
-                    }
+            }
+            SpectralEditKind::Remove => {
+                let keep = 1.0 - weight;
+                for value in &mut mag[low..=high] {
+                    *value *= keep;
                 }
-                SpectralEditKind::Heal => {
-                    if !heal {
-                        continue;
-                    }
-                    let full_band = low == 0 && high >= bins - 1;
-                    if full_band {
-                        if !self.heal_cache.contains_key(&index) {
-                            let bounds = self.boundary_magnitudes(&edit);
-                            self.heal_cache.insert(index, bounds);
-                        }
-                        let (start_mag, end_mag) = &self.heal_cache[&index];
+            }
+            SpectralEditKind::Heal => {
+                let Some(anchors) = heal_anchors else {
+                    continue;
+                };
+                let full_band = low == 0 && high >= bins - 1;
+                if full_band {
+                    if let Some((start_mag, end_mag)) = anchors.get(&index) {
                         let span = (end_ms - start_ms).max(f64::EPSILON);
                         let t = ((center_ms - start_ms) / span).clamp(0.0, 1.0);
                         for b in low..=high {
                             let target = start_mag[b] * (1.0 - t) + end_mag[b] * t;
                             mag[b] = mag[b] * (1.0 - weight) + weight * target;
                         }
+                    }
+                } else {
+                    let low_mag = if low > 0 { Some(mag[low - 1]) } else { None };
+                    let high_mag = if high < bins - 1 {
+                        Some(mag[high + 1])
                     } else {
-                        let low_mag = if low > 0 { Some(mag[low - 1]) } else { None };
-                        let high_mag = if high < bins - 1 {
-                            Some(mag[high + 1])
-                        } else {
-                            None
+                        None
+                    };
+                    for b in low..=high {
+                        let target = match (low_mag, high_mag) {
+                            (Some(low_value), Some(high_value)) => {
+                                let span = (high + 1 - (low - 1)) as f64;
+                                let t = (b - (low - 1)) as f64 / span;
+                                low_value * (1.0 - t) + high_value * t
+                            }
+                            (Some(low_value), None) => low_value,
+                            (None, Some(high_value)) => high_value,
+                            (None, None) => mag[b],
                         };
-                        for b in low..=high {
-                            let target = match (low_mag, high_mag) {
-                                (Some(low_value), Some(high_value)) => {
-                                    let span = (high + 1 - (low - 1)) as f64;
-                                    let t = (b - (low - 1)) as f64 / span;
-                                    low_value * (1.0 - t) + high_value * t
-                                }
-                                (Some(low_value), None) => low_value,
-                                (None, Some(high_value)) => high_value,
-                                (None, None) => mag[b],
-                            };
-                            mag[b] = mag[b] * (1.0 - weight) + weight * target;
-                        }
+                        mag[b] = mag[b] * (1.0 - weight) + weight * target;
                     }
                 }
             }
         }
     }
-
-    /// The magnitudes of the frames at the two boundaries of one selection,
-    /// with every non-heal edit applied, which is the neighbourhood a
-    /// full-band heal interpolates between.
-    fn boundary_magnitudes(&mut self, edit: &SpectralEdit) -> (Vec<f64>, Vec<f64>) {
-        let n = self.fft_size;
-        let start = edit.selection.start_sample(self.sample_rate);
-        let end = edit.selection.end_sample(self.sample_rate, self.frames);
-        let mut re = vec![0.0f64; n];
-        let mut im = vec![0.0f64; n];
-        let mut out = Vec::with_capacity(2);
-        for boundary in [start, end] {
-            let offset = (boundary as isize + self.pad as isize - (n / 2) as isize)
-                .clamp(0, self.padded.len() as isize - n as isize) as usize;
-            let mut mag = self.frame_magnitudes(offset, &mut re, &mut im);
-            let center_ms = self.frame_center_ms(offset);
-            self.apply_edits(&mut mag, center_ms, false);
-            out.push(mag);
-        }
-        (out[0].clone(), out[1].clone())
-    }
-
-    fn render(&mut self) -> Vec<f32> {
-        let n = self.fft_size;
-        let padded_len = self.padded.len();
-        let mut re = vec![0.0f64; n];
-        let mut im = vec![0.0f64; n];
-        let last_offset = (padded_len - n).min(self.pad + self.frames);
-        let mut offset = 0usize;
-        while offset <= last_offset {
-            let mut mag = self.frame_magnitudes(offset, &mut re, &mut im);
-            let center_ms = self.frame_center_ms(offset);
-            self.apply_edits(&mut mag, center_ms, true);
-            // Resynthesise: rebuild the spectrum from the edited magnitude
-            // and the phase the transform measured, mirror it for a real
-            // signal, and invert.
-            let bins = n / 2 + 1;
-            for b in 0..bins {
-                let phase = im[b].atan2(re[b]);
-                re[b] = mag[b] * phase.cos();
-                im[b] = mag[b] * phase.sin();
-            }
-            for b in 1..n / 2 {
-                re[n - b] = re[b];
-                im[n - b] = -im[b];
-            }
-            self.twiddles.fft(&mut re, &mut im, true);
-            for k in 0..n {
-                let y = re[k] * self.window[k];
-                self.ola[offset + k] += y;
-                self.window_sum[offset + k] += self.window[k] * self.window[k];
-            }
-            offset += self.hop_size;
-        }
-        let mut out = Vec::with_capacity(self.frames);
-        for i in 0..self.frames {
-            let denominator = self.window_sum[self.pad + i].max(1e-9);
-            out.push((self.ola[self.pad + i] / denominator) as f32);
-        }
-        out
-    }
 }
 
-/// Render one channel of a session state through the streaming transform.
-fn render_channel(
-    channel_samples: &[f32],
+/// Precompute boundary anchor magnitudes for any full-band heal edits on
+/// `channel` directly from the interleaved source track (no full-track copy).
+#[allow(clippy::too_many_arguments)]
+fn compute_heal_anchors(
+    samples: &[f32],
+    channels: usize,
+    channel: usize,
+    frames: usize,
+    sample_rate: u32,
+    settings: &SpectralEditorSettings,
+    window: &[f64],
+    twiddles: &Twiddles,
+    edits: &[SpectralEdit],
+) -> R<HashMap<usize, (Vec<f64>, Vec<f64>)>> {
+    let n = settings.fft_size;
+    let bins = n / 2 + 1;
+    let pad = n;
+    let padded_len = 2 * pad + frames;
+    let mut anchors = HashMap::new();
+    let mut re = Vec::new();
+    let mut im = Vec::new();
+    for (index, &edit) in edits.iter().enumerate() {
+        if !matches!(edit.kind, SpectralEditKind::Heal)
+            || !edit.selection.applies_to_channel(channel)
+        {
+            continue;
+        }
+        let (low, high) = edit.selection.bin_range(sample_rate, n);
+        if !(low == 0 && high >= bins - 1) {
+            continue;
+        }
+        if re.is_empty() {
+            re = try_zeroed_vec(n, 0.0f64, "spectral heal anchor FFT real buffer")?;
+            im = try_zeroed_vec(n, 0.0f64, "spectral heal anchor FFT imag buffer")?;
+        }
+        let start = edit.selection.start_sample(sample_rate);
+        let end = edit.selection.end_sample(sample_rate, frames);
+        let mut pair = Vec::with_capacity(2);
+        for boundary in [start, end] {
+            let offset = (boundary as isize + pad as isize - (n / 2) as isize)
+                .clamp(0, padded_len as isize - n as isize) as usize;
+            load_windowed_frame(samples, channels, channel, frames, pad, offset, window, &mut re, &mut im);
+            twiddles.fft(&mut re, &mut im, false);
+            let mut mag = try_zeroed_vec(bins, 0.0f64, "spectral heal anchor magnitudes")?;
+            for b in 0..bins {
+                mag[b] = (re[b] * re[b] + im[b] * im[b]).sqrt();
+            }
+            let center_ms = frame_center_ms(offset, n, pad, sample_rate);
+            apply_edits_to_mag(
+                &mut mag,
+                center_ms,
+                edits,
+                channel,
+                sample_rate,
+                n,
+                settings.fade_ms,
+                None,
+            );
+            pair.push(mag);
+        }
+        let end_mag = pair.pop().expect("end boundary");
+        let start_mag = pair.pop().expect("start boundary");
+        anchors.insert(index, (start_mag, end_mag));
+    }
+    Ok(anchors)
+}
+
+/// Render one bounded output strip `[strip_start, strip_end)` of one channel
+/// directly from the interleaved source track. Working buffers hold only the
+/// strip (`ola`, `window_sum`) and one FFT frame (`re`, `im`, `mag`), so
+/// STFT memory scales with the strip, never the full track duration.
+#[allow(clippy::too_many_arguments)]
+fn render_channel_strip(
+    samples: &[f32],
+    channels: usize,
+    channel: usize,
+    frames: usize,
+    strip_start: usize,
+    strip_end: usize,
     sample_rate: u32,
     edits: &[SpectralEdit],
-    channel: usize,
+    heal_anchors: &HashMap<usize, (Vec<f64>, Vec<f64>)>,
     settings: &SpectralEditorSettings,
     twiddles: &Twiddles,
     window: &[f64],
 ) -> R<Vec<f32>> {
-    let n = settings.fft_size;
-    let pad = n;
-    let padded_len = 2 * pad + channel_samples.len();
-    let mut padded = vec![0.0f64; padded_len];
-    for (i, &value) in channel_samples.iter().enumerate() {
-        padded[pad + i] = f64::from(value);
+    let strip_len = strip_end.saturating_sub(strip_start);
+    if strip_len == 0 {
+        return Ok(Vec::new());
     }
-    let mut pass = RenderPass {
-        padded,
-        pad,
-        fft_size: n,
-        hop_size: settings.hop_size,
-        window,
-        twiddles,
-        edits,
-        channel,
-        sample_rate,
-        frames: channel_samples.len(),
-        fade_ms: settings.fade_ms,
-        ola: vec![0.0f64; padded_len],
-        window_sum: vec![0.0f64; padded_len],
-        heal_cache: HashMap::new(),
-    };
-    Ok(pass.render())
+    let n = settings.fft_size;
+    let bins = n / 2 + 1;
+    let pad = n;
+    let global_last_offset = pad + frames;
+    let mut re = try_zeroed_vec(n, 0.0f64, "STFT strip real buffer")?;
+    let mut im = try_zeroed_vec(n, 0.0f64, "STFT strip imag buffer")?;
+    let mut mag = try_zeroed_vec(bins, 0.0f64, "STFT strip magnitude buffer")?;
+    let mut ola = try_zeroed_vec(strip_len, 0.0f64, "STFT strip overlap-add buffer")?;
+    let mut window_sum = try_zeroed_vec(strip_len, 0.0f64, "STFT strip window-sum buffer")?;
+
+    let min_off = (pad + strip_start + 1).saturating_sub(n);
+    let first_frame = min_off.div_ceil(settings.hop_size);
+    let max_off = (pad + strip_end - 1).min(global_last_offset);
+    let last_frame = max_off / settings.hop_size;
+
+    for frame_idx in first_frame..=last_frame {
+        let offset = frame_idx * settings.hop_size;
+        load_windowed_frame(
+            samples, channels, channel, frames, pad, offset, window, &mut re, &mut im,
+        );
+        twiddles.fft(&mut re, &mut im, false);
+        for b in 0..bins {
+            mag[b] = (re[b] * re[b] + im[b] * im[b]).sqrt();
+        }
+        let center_ms = frame_center_ms(offset, n, pad, sample_rate);
+        apply_edits_to_mag(
+            &mut mag,
+            center_ms,
+            edits,
+            channel,
+            sample_rate,
+            n,
+            settings.fade_ms,
+            Some(heal_anchors),
+        );
+        for b in 0..bins {
+            let phase = im[b].atan2(re[b]);
+            re[b] = mag[b] * phase.cos();
+            im[b] = mag[b] * phase.sin();
+        }
+        for b in 1..n / 2 {
+            re[n - b] = re[b];
+            im[n - b] = -im[b];
+        }
+        twiddles.fft(&mut re, &mut im, true);
+        let k_start = (pad + strip_start).saturating_sub(offset);
+        let k_end = (pad + strip_end).saturating_sub(offset).min(n);
+        for k in k_start..k_end {
+            let dst = (offset + k) - (pad + strip_start);
+            let w = window[k];
+            ola[dst] += re[k] * w;
+            window_sum[dst] += w * w;
+        }
+    }
+
+    let mut out = Vec::new();
+    out.try_reserve_exact(strip_len)
+        .map_err(|e| format!("Could not allocate STFT strip output: {e}"))?;
+    for s in 0..strip_len {
+        let denominator = window_sum[s].max(1e-9);
+        out.push((ola[s] / denominator) as f32);
+    }
+    Ok(out)
+}
+
+/// Choose a bounded output strip length that exposes parallel work across
+/// all usable CPU cores (including for mono sources) while capping per-worker
+/// STFT overlap-add memory independently of track duration.
+fn choose_render_strip_len(
+    frames: usize,
+    channels: usize,
+    settings: &SpectralEditorSettings,
+    workers: usize,
+) -> usize {
+    if frames == 0 {
+        return 0;
+    }
+    let max_strip = (settings.fft_size * 8).max(16_384);
+    let strips_per_channel = workers.div_ceil(channels.max(1)).max(1);
+    frames
+        .div_ceil(strips_per_channel)
+        .max(settings.hop_size)
+        .min(max_strip)
+        .min(frames)
+}
+
+/// Estimated per-worker STFT working memory for one strip of `strip_len`
+/// samples and transform size `fft_size`.
+fn stft_strip_work_bytes(strip_len: usize, fft_size: usize) -> u64 {
+    let strip_bytes = (strip_len as u64).saturating_mul(20); // ola(8) + window_sum(8) + out(4)
+    let frame_bytes = (fft_size as u64).saturating_mul(24).saturating_add(8); // re(8) + im(8) + mag(8)
+    strip_bytes.saturating_add(frame_bytes)
 }
 
 /// Render the current session state of one track.
 ///
-/// Every channel is transformed independently and the channels run across
-/// the bounded multicore worker pool; the result is deterministic because
-/// each channel's render depends only on the source channel and the script.
+/// Independent `(channel, time-strip)` work units run across the bounded
+/// multicore CPU worker pool with runtime-dispatched SIMD/scalar FFT kernels
+/// so mono and multichannel sources alike saturate available CPU cores.
+/// Output channels and wave working buffers are explicitly accounted through
+/// the shared R16 memory budget ledger.
 pub fn render_edited(
     session: &SpectralSession,
     track: &Soundtrack,
@@ -870,48 +1414,128 @@ pub fn render_edited(
         ));
     }
     let channels = track.channels;
+    let frames = track.frames();
     let twiddles = Twiddles::new(settings.fft_size);
     let (window, _) = stft_window(settings.fft_size, settings.hop_size);
-    let indices: Vec<usize> = (0..channels).collect();
     let topology = active_topology(false);
-    let (rendered, _receipt) = parallel_map(
-        &topology,
-        OPERATION,
-        &indices,
-        |&channel| -> R<Vec<f32>> {
-            let samples: Vec<f32> = track
-                .samples
-                .iter()
-                .skip(channel)
-                .step_by(channels)
-                .copied()
-                .collect();
-            render_channel(
-                &samples,
-                track.sample_rate,
-                &session.edits,
-                channel,
-                settings,
-                &twiddles,
-                &window,
-            )
-        },
-    );
-    let mut channels_out = Vec::with_capacity(channels);
-    let mut peak = 0.0f32;
-    for result in rendered {
-        let channel = result?;
-        for &value in &channel {
-            peak = peak.max(value.abs());
-        }
-        channels_out.push(channel);
+
+    if channels == 0 || frames == 0 {
+        return Ok(RenderedAudio {
+            channels: vec![Vec::new(); channels],
+            sample_rate: track.sample_rate,
+            frames: 0,
+            peak: 0.0,
+            compute: ComputeSummary {
+                engine: "cpu-single",
+                threads: 1,
+                tasks: 0,
+                isa: twiddles.isa().label(),
+            },
+            _leases: Vec::new(),
+        });
     }
-    let frames = channels_out.first().map(Vec::len).unwrap_or(0);
+
+    // Pre-allocate accounted output channels under the active R16 budget.
+    let mut channels_out: Vec<Vec<f32>> = Vec::with_capacity(channels);
+    let mut leases: Vec<BudgetLease> = Vec::with_capacity(channels);
+    for ch in 0..channels {
+        let accounted = AccountedVec::<f32>::try_with_exact_capacity(
+            frames,
+            "spectral_audio_editor:rendered_channel",
+            &format!("rendered audio channel {ch}"),
+            false,
+        )?;
+        let (mut vec, lease) = accounted.into_parts();
+        vec.resize(frames, 0.0);
+        channels_out.push(vec);
+        leases.push(lease);
+    }
+
+    // Precompute any full-band heal anchors once per channel (tiny, read-only).
+    let mut all_anchors = Vec::with_capacity(channels);
+    for ch in 0..channels {
+        all_anchors.push(compute_heal_anchors(
+            &track.samples,
+            channels,
+            ch,
+            frames,
+            track.sample_rate,
+            settings,
+            &window,
+            &twiddles,
+            &session.edits,
+        )?);
+    }
+
+    let max_workers = topology.active_workers(frames.saturating_mul(channels)).max(1);
+    let strip_len = choose_render_strip_len(frames, channels, settings, max_workers);
+    let mut tasks: Vec<(usize, usize, usize)> = Vec::new();
+    for ch in 0..channels {
+        let mut start = 0usize;
+        while start < frames {
+            let end = (start + strip_len).min(frames);
+            tasks.push((ch, start, end));
+            start = end;
+        }
+    }
+
+    let total_tasks = tasks.len();
+    let wave_size = (max_workers * 2).max(1);
+    let mut max_threads = 1usize;
+    let mut peak = 0.0f32;
+
+    for wave in tasks.chunks(wave_size) {
+        let wave_work_bytes = stft_strip_work_bytes(strip_len, settings.fft_size)
+            .saturating_mul(wave.len() as u64);
+        let _work_lease = reserve_budget("spectral_audio_editor:stft_work", wave_work_bytes)?;
+        let (rendered_wave, receipt) = parallel_map(
+            &topology,
+            OPERATION,
+            wave,
+            |&(ch, start, end)| -> R<(usize, usize, Vec<f32>)> {
+                let strip = render_channel_strip(
+                    &track.samples,
+                    channels,
+                    ch,
+                    frames,
+                    start,
+                    end,
+                    track.sample_rate,
+                    &session.edits,
+                    &all_anchors[ch],
+                    settings,
+                    &twiddles,
+                    &window,
+                )?;
+                Ok((ch, start, strip))
+            },
+        );
+        max_threads = max_threads.max(receipt.threads);
+        for item in rendered_wave {
+            let (ch, start, strip) = item?;
+            for &value in &strip {
+                peak = peak.max(value.abs());
+            }
+            channels_out[ch][start..start + strip.len()].copy_from_slice(&strip);
+        }
+    }
+
     Ok(RenderedAudio {
         channels: channels_out,
         sample_rate: track.sample_rate,
         frames,
         peak,
+        compute: ComputeSummary {
+            engine: if max_threads > 1 {
+                "cpu-multicore"
+            } else {
+                "cpu-single"
+            },
+            threads: max_threads,
+            tasks: total_tasks,
+            isa: twiddles.isa().label(),
+        },
+        _leases: leases,
     })
 }
 
@@ -970,15 +1594,17 @@ pub struct SpectralAnalysis {
     pub silence_regions: Vec<Value>,
     pub integrated_lufs: f64,
     pub true_peak_dbfs: f64,
+    pub compute: ComputeSummary,
 }
 
-/// Default spectrogram grid dimensions for serialized analysis responses.
-/// Callers needing higher resolution may invoke `analyze_with_resolution`
-/// without any hard cap.
+/// Default spectrogram grid dimensions for serialized analysis responses when
+/// the caller does not specify `spectrogram_columns` or `spectrogram_rows`.
+/// Passing `0` (or `None` in Rust) returns every STFT frame and every FFT bin
+/// with no cap.
 pub const DEFAULT_SPECTROGRAM_COLUMNS: usize = 128;
 pub const DEFAULT_SPECTROGRAM_ROWS: usize = 128;
 
-/// Analyse one track's spectrogram without editing it.
+/// Analyse one track's spectrogram with the default serialized resolution.
 pub fn analyze(
     track: &Soundtrack,
     settings: &SpectralEditorSettings,
@@ -991,8 +1617,31 @@ pub fn analyze(
     )
 }
 
+#[derive(Clone, Copy)]
+struct AnalysisChunkTask {
+    channel: usize,
+    frame_start: usize,
+    frame_end: usize,
+    sample_start: usize,
+    sample_end: usize,
+}
+
+struct AnalysisChunkResult {
+    channel: usize,
+    peak_bin: usize,
+    peak_energy: f64,
+    sample_peak: f32,
+    square_sum: f64,
+    col_start: usize,
+    partial_cols: Vec<Vec<f32>>,
+    grid_max_db: f64,
+}
+
 /// Analyse one track's spectrogram with optional display pooling limits.
-/// Passing `None` preserves every STFT frame and every FFT bin without caps.
+/// Passing `None` or `Some(0)` preserves every STFT frame and every FFT bin
+/// without caps. Independent `(channel, frame-chunk)` tasks run across the
+/// bounded multicore CPU pool with runtime-dispatched SIMD/scalar FFT kernels,
+/// zero full-track padded arrays, and explicit R16 memory budget accounting.
 pub fn analyze_with_resolution(
     track: &Soundtrack,
     settings: &SpectralEditorSettings,
@@ -1002,43 +1651,272 @@ pub fn analyze_with_resolution(
     settings.validate(track.sample_rate)?;
     let channels = track.channels;
     let frames = track.frames();
-    let twiddles = Twiddles::new(settings.fft_size);
-    let (window, window_name) = stft_window(settings.fft_size, settings.hop_size);
-    let indices: Vec<usize> = (0..channels).collect();
+    let n = settings.fft_size;
+    let bins = n / 2 + 1;
+    let twiddles = Twiddles::new(n);
+    let (window, window_name) = stft_window(n, settings.hop_size);
+    let window_l1 = window.iter().sum::<f64>().max(1e-12);
+    let grid_frames = if frames == 0 {
+        0
+    } else {
+        (frames - 1) / settings.hop_size + 1
+    };
+    let cols = match (grid_frames, max_columns) {
+        (0, _) => 0,
+        (f, Some(limit)) if limit > 0 => f.min(limit),
+        (f, _) => f,
+    };
+    let rows = match (bins, max_rows) {
+        (0, _) => 0,
+        (b, Some(limit)) if limit > 0 => b.min(limit),
+        (b, _) => b,
+    };
+
+    // Account for the final spectrogram grids under the active R16 budget.
+    let grid_bytes = (channels as u64)
+        .checked_mul(cols as u64)
+        .and_then(|v| v.checked_mul(rows as u64))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or("Spectrogram grid size overflows memory accounting")?;
+    let _grid_lease = reserve_budget("spectral_audio_editor:spectrogram_grid", grid_bytes)?;
+
     let topology = active_topology(false);
-    let (reports, _receipt) = parallel_map(
+    let workers = topology
+        .active_workers(grid_frames.saturating_mul(channels.max(1)).max(1))
+        .max(1);
+    let chunks_per_channel = if grid_frames == 0 {
+        1
+    } else {
+        workers.div_ceil(channels.max(1)).max(1).min(grid_frames)
+    };
+
+    let mut tasks = Vec::with_capacity(channels.saturating_mul(chunks_per_channel));
+    for ch in 0..channels {
+        for c in 0..chunks_per_channel {
+            let f_start = (c * grid_frames) / chunks_per_channel;
+            let f_end = ((c + 1) * grid_frames) / chunks_per_channel;
+            let s_start = (c * frames) / chunks_per_channel;
+            let s_end = ((c + 1) * frames) / chunks_per_channel;
+            if f_start < f_end || s_start < s_end || (c == 0 && grid_frames == 0) {
+                tasks.push(AnalysisChunkTask {
+                    channel: ch,
+                    frame_start: f_start,
+                    frame_end: f_end,
+                    sample_start: s_start,
+                    sample_end: s_end,
+                });
+            }
+        }
+    }
+
+    let work_bytes = (tasks.len().min(workers) as u64)
+        .saturating_mul((n as u64).saturating_mul(16))
+        .saturating_add(grid_bytes);
+    let _work_lease = reserve_budget("spectral_audio_editor:analysis_work", work_bytes)?;
+
+    let pad = n;
+    let first_offset = pad - n / 2;
+    let floor_db = -120.0f32;
+    let total_tasks = tasks.len();
+
+    let (chunk_results, receipt) = parallel_map(
         &topology,
         OPERATION,
-        &indices,
-        |&channel| -> R<(ChannelAnalysis, ChannelSpectrogram)> {
-            let samples: Vec<f32> = track
-                .samples
-                .iter()
-                .skip(channel)
-                .step_by(channels)
-                .copied()
-                .collect();
-            analyse_channel(
-                &samples,
-                track.sample_rate,
-                channel,
-                settings,
-                &twiddles,
-                &window,
-                max_columns,
-                max_rows,
-            )
+        &tasks,
+        |task| -> R<AnalysisChunkResult> {
+            let mut re = try_zeroed_vec(n, 0.0f64, "analysis FFT real buffer")?;
+            let mut im = try_zeroed_vec(n, 0.0f64, "analysis FFT imag buffer")?;
+            let mut sample_peak = 0.0f32;
+            let mut square_sum = 0.0f64;
+            for i in task.sample_start..task.sample_end {
+                let value = track.samples[i * channels + task.channel];
+                sample_peak = sample_peak.max(value.abs());
+                square_sum += f64::from(value) * f64::from(value);
+            }
+            let (col_start, mut partial_cols) =
+                if cols > 0 && rows > 0 && task.frame_start < task.frame_end {
+                    let c0 = (task.frame_start * cols) / grid_frames;
+                    let c1 = ((task.frame_end - 1) * cols) / grid_frames;
+                    let span = c1 - c0 + 1;
+                    let mut grid = Vec::new();
+                    grid.try_reserve_exact(span)
+                        .map_err(|e| format!("Could not allocate spectrogram columns: {e}"))?;
+                    for _ in 0..span {
+                        grid.push(try_zeroed_vec(rows, floor_db, "spectrogram column")?);
+                    }
+                    (c0, grid)
+                } else {
+                    (0, Vec::new())
+                };
+            let mut peak_bin = 0usize;
+            let mut peak_energy = 0.0f64;
+            let mut grid_max_db = f64::NEG_INFINITY;
+            for frame_idx in task.frame_start..task.frame_end {
+                let offset = first_offset + frame_idx * settings.hop_size;
+                load_windowed_frame(
+                    &track.samples,
+                    channels,
+                    task.channel,
+                    frames,
+                    pad,
+                    offset,
+                    &window,
+                    &mut re,
+                    &mut im,
+                );
+                twiddles.fft(&mut re, &mut im, false);
+                let col = if cols > 0 {
+                    (frame_idx * cols) / grid_frames
+                } else {
+                    0
+                };
+                for b in 0..bins {
+                    let energy = re[b] * re[b] + im[b] * im[b];
+                    if energy > peak_energy {
+                        peak_energy = energy;
+                        peak_bin = b;
+                    }
+                    if !partial_cols.is_empty() {
+                        let row = (b * rows) / bins;
+                        let scale = if b == 0 || b == n / 2 {
+                            1.0 / window_l1
+                        } else {
+                            2.0 / window_l1
+                        };
+                        let amp = energy.sqrt() * scale;
+                        let db = if amp <= 1e-6 {
+                            -120.0
+                        } else {
+                            (20.0 * amp.log10()).clamp(-120.0, 24.0)
+                        };
+                        let rounded = ((db * 10.0).round() / 10.0) as f32;
+                        let local_col = col - col_start;
+                        if rounded > partial_cols[local_col][row] {
+                            partial_cols[local_col][row] = rounded;
+                        }
+                        if f64::from(rounded) > grid_max_db {
+                            grid_max_db = f64::from(rounded);
+                        }
+                    }
+                }
+            }
+            Ok(AnalysisChunkResult {
+                channel: task.channel,
+                peak_bin,
+                peak_energy,
+                sample_peak,
+                square_sum,
+                col_start,
+                partial_cols,
+                grid_max_db,
+            })
         },
     );
+
+    let mut per_ch_peak_bin = vec![0usize; channels];
+    let mut per_ch_peak_energy = vec![0.0f64; channels];
+    let mut per_ch_sample_peak = vec![0.0f32; channels];
+    let mut per_ch_square_sum = vec![0.0f64; channels];
+    let mut per_ch_max_db = vec![f64::NEG_INFINITY; channels];
+    let mut per_ch_grids: Vec<Vec<Vec<f32>>> = Vec::with_capacity(channels);
+    for _ in 0..channels {
+        if cols > 0 && rows > 0 {
+            let mut grid = Vec::new();
+            grid.try_reserve_exact(cols)
+                .map_err(|e| format!("Could not allocate spectrogram grid: {e}"))?;
+            for _ in 0..cols {
+                grid.push(try_zeroed_vec(rows, floor_db, "spectrogram column")?);
+            }
+            per_ch_grids.push(grid);
+        } else {
+            per_ch_grids.push(Vec::new());
+        }
+    }
+
+    for item in chunk_results {
+        let part = item?;
+        let ch = part.channel;
+        if part.peak_energy > per_ch_peak_energy[ch] {
+            per_ch_peak_energy[ch] = part.peak_energy;
+            per_ch_peak_bin[ch] = part.peak_bin;
+        }
+        per_ch_sample_peak[ch] = per_ch_sample_peak[ch].max(part.sample_peak);
+        per_ch_square_sum[ch] += part.square_sum;
+        per_ch_max_db[ch] = per_ch_max_db[ch].max(part.grid_max_db);
+        if !part.partial_cols.is_empty() {
+            let dest = &mut per_ch_grids[ch];
+            for (offset, col_vals) in part.partial_cols.into_iter().enumerate() {
+                let target = &mut dest[part.col_start + offset];
+                for (dst, src) in target.iter_mut().zip(col_vals) {
+                    if src > *dst {
+                        *dst = src;
+                    }
+                }
+            }
+        }
+    }
+    drop(_work_lease);
+
+    let nyquist = f64::from(track.sample_rate) / 2.0;
     let mut channel_reports = Vec::with_capacity(channels);
     let mut spectrogram_channels = Vec::with_capacity(channels);
     let mut max_db = -120.0f64;
-    for result in reports {
-        let (report, grid) = result?;
-        max_db = max_db.max(grid.max_db);
-        channel_reports.push(report);
-        spectrogram_channels.push(grid);
+
+    // Measure per-channel loudness one channel at a time with explicit budget
+    // leases so at most one single-channel loudness buffer is resident at once.
+    let single_ch_f32_bytes = (frames as u64).saturating_mul(4);
+    let single_ch_buf_bytes = (frames as u64).saturating_mul(8);
+    for ch in 0..channels {
+        let _ch_lease = reserve_budget(
+            "spectral_audio_editor:channel_loudness",
+            single_ch_f32_bytes.saturating_add(single_ch_buf_bytes),
+        )?;
+        let mut ch_samples = Vec::new();
+        ch_samples
+            .try_reserve_exact(frames)
+            .map_err(|e| format!("Could not allocate channel loudness scratch: {e}"))?;
+        for i in 0..frames {
+            ch_samples.push(track.samples[i * channels + ch]);
+        }
+        let ch_buffer =
+            AudioBuffer::from_f32(&ch_samples, 1, track.sample_rate).map_err(|e| e.to_string())?;
+        let ch_loudness = measure(&ch_buffer).map_err(|e| e.to_string())?;
+        drop(ch_buffer);
+        drop(ch_samples);
+
+        let peak_frequency_hz = per_ch_peak_bin[ch] as f64 * nyquist / (n / 2) as f64;
+        let rms = if frames == 0 {
+            0.0
+        } else {
+            (per_ch_square_sum[ch] / frames as f64).sqrt()
+        };
+        let grid_max = if per_ch_max_db[ch].is_finite() {
+            per_ch_max_db[ch]
+        } else {
+            -120.0
+        };
+        max_db = max_db.max(grid_max);
+        channel_reports.push(ChannelAnalysis {
+            channel: ch,
+            peak_frequency_hz,
+            peak_dbfs: dbfs(per_ch_sample_peak[ch]),
+            rms_dbfs: dbfs(rms as f32),
+            integrated_lufs: ch_loudness.integrated_lufs.unwrap_or(f64::NAN),
+            true_peak_dbfs: ch_loudness.true_peak_dbfs,
+        });
+        let magnitudes_db = std::mem::take(&mut per_ch_grids[ch]);
+        spectrogram_channels.push(ChannelSpectrogram {
+            channel: ch,
+            columns: cols,
+            rows,
+            min_db: -120.0,
+            max_db: grid_max,
+            magnitudes_db,
+        });
     }
+
+    let global_buf_bytes = (track.samples.len() as u64).saturating_mul(8);
+    let _global_lease = reserve_budget("spectral_audio_editor:global_loudness", global_buf_bytes)?;
     let buffer = AudioBuffer::from_f32(&track.samples, channels, track.sample_rate)
         .map_err(|e| e.to_string())?;
     let loudness = measure(&buffer).map_err(|e| e.to_string())?;
@@ -1052,6 +1930,9 @@ pub fn analyze_with_resolution(
         )
         .map_err(|e| e.to_string())?
     };
+    drop(buffer);
+    drop(_global_lease);
+
     let silence_regions = silence
         .iter()
         .map(|region| {
@@ -1061,13 +1942,6 @@ pub fn analyze_with_resolution(
             })
         })
         .collect::<Vec<Value>>();
-    let nyquist = f64::from(track.sample_rate) / 2.0;
-    let bin_count = settings.fft_size / 2 + 1;
-    let frame_count = if frames == 0 {
-        0
-    } else {
-        (frames - 1) / settings.hop_size + 1
-    };
     let spectrogram_columns = spectrogram_channels.first().map_or(0, |c| c.columns);
     let spectrogram_rows = spectrogram_channels.first().map_or(0, |c| c.rows);
     Ok(SpectralAnalysis {
@@ -1078,8 +1952,8 @@ pub fn analyze_with_resolution(
         fft_size: settings.fft_size,
         hop_size: settings.hop_size,
         window: window_name,
-        bin_count,
-        frame_count,
+        bin_count: bins,
+        frame_count: grid_frames,
         bin_resolution_hz: nyquist / (settings.fft_size / 2) as f64,
         spectrogram_columns,
         spectrogram_rows,
@@ -1090,133 +1964,17 @@ pub fn analyze_with_resolution(
         silence_regions,
         integrated_lufs: loudness.integrated_lufs.unwrap_or(f64::NAN),
         true_peak_dbfs: loudness.true_peak_dbfs,
+        compute: ComputeSummary {
+            engine: if receipt.threads > 1 {
+                "cpu-multicore"
+            } else {
+                "cpu-single"
+            },
+            threads: receipt.threads,
+            tasks: total_tasks,
+            isa: twiddles.isa().label(),
+        },
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn analyse_channel(
-    samples: &[f32],
-    sample_rate: u32,
-    channel: usize,
-    settings: &SpectralEditorSettings,
-    twiddles: &Twiddles,
-    window: &[f64],
-    max_columns: Option<usize>,
-    max_rows: Option<usize>,
-) -> R<(ChannelAnalysis, ChannelSpectrogram)> {
-    let n = settings.fft_size;
-    let pad = n;
-    let padded_len = 2 * pad + samples.len();
-    let mut padded = vec![0.0f64; padded_len];
-    for (i, &value) in samples.iter().enumerate() {
-        padded[pad + i] = f64::from(value);
-    }
-    let mut re = vec![0.0f64; n];
-    let mut im = vec![0.0f64; n];
-    let bins = n / 2 + 1;
-    let window_l1 = window.iter().sum::<f64>().max(1e-12);
-    let mut peak_bin = 0usize;
-    let mut peak_energy = 0.0f64;
-    let mut sample_peak = 0.0f32;
-    let mut square_sum = 0.0f64;
-    for &value in samples {
-        sample_peak = sample_peak.max(value.abs());
-        square_sum += f64::from(value) * f64::from(value);
-    }
-    let grid_frames = if samples.is_empty() {
-        0
-    } else {
-        (samples.len() - 1) / settings.hop_size + 1
-    };
-    let cols = match (grid_frames, max_columns) {
-        (0, _) => 0,
-        (f, Some(limit)) if limit > 0 => f.min(limit),
-        (f, _) => f,
-    };
-    let rows = match (bins, max_rows) {
-        (0, _) => 0,
-        (b, Some(limit)) if limit > 0 => b.min(limit),
-        (b, _) => b,
-    };
-    let floor_db = -120.0f32;
-    let mut magnitudes_db = if cols > 0 && rows > 0 {
-        vec![vec![floor_db; rows]; cols]
-    } else {
-        Vec::new()
-    };
-    let mut grid_max_db = f64::NEG_INFINITY;
-    let first_offset = pad - n / 2;
-    for frame_idx in 0..grid_frames {
-        let offset = first_offset + frame_idx * settings.hop_size;
-        for k in 0..n {
-            re[k] = padded[offset + k] * window[k];
-            im[k] = 0.0;
-        }
-        twiddles.fft(&mut re, &mut im, false);
-        let col = if cols > 0 {
-            (frame_idx * cols) / grid_frames
-        } else {
-            0
-        };
-        for b in 0..bins {
-            let energy = re[b] * re[b] + im[b] * im[b];
-            if energy > peak_energy {
-                peak_energy = energy;
-                peak_bin = b;
-            }
-            if cols > 0 && rows > 0 {
-                let row = (b * rows) / bins;
-                let scale = if b == 0 || b == n / 2 {
-                    1.0 / window_l1
-                } else {
-                    2.0 / window_l1
-                };
-                let amp = energy.sqrt() * scale;
-                let db = if amp <= 1e-6 {
-                    -120.0
-                } else {
-                    (20.0 * amp.log10()).clamp(-120.0, 24.0)
-                };
-                let rounded = ((db * 10.0).round() / 10.0) as f32;
-                if rounded > magnitudes_db[col][row] {
-                    magnitudes_db[col][row] = rounded;
-                }
-                if f64::from(rounded) > grid_max_db {
-                    grid_max_db = f64::from(rounded);
-                }
-            }
-        }
-    }
-    if !grid_max_db.is_finite() {
-        grid_max_db = -120.0;
-    }
-    let nyquist = f64::from(sample_rate) / 2.0;
-    let peak_frequency_hz = peak_bin as f64 * nyquist / (n / 2) as f64;
-    let rms = if samples.is_empty() {
-        0.0
-    } else {
-        (square_sum / samples.len() as f64).sqrt()
-    };
-    let buffer = AudioBuffer::from_f32(samples, 1, sample_rate).map_err(|e| e.to_string())?;
-    let loudness = measure(&buffer).map_err(|e| e.to_string())?;
-    Ok((
-        ChannelAnalysis {
-            channel,
-            peak_frequency_hz,
-            peak_dbfs: dbfs(sample_peak),
-            rms_dbfs: dbfs(rms as f32),
-            integrated_lufs: loudness.integrated_lufs.unwrap_or(f64::NAN),
-            true_peak_dbfs: loudness.true_peak_dbfs,
-        },
-        ChannelSpectrogram {
-            channel,
-            columns: cols,
-            rows,
-            min_db: -120.0,
-            max_db: grid_max_db,
-            magnitudes_db,
-        },
-    ))
 }
 
 fn dbfs(value: f32) -> f64 {
@@ -1244,7 +2002,8 @@ pub struct PreviewReceipt {
     pub peak_dbfs: f64,
 }
 
-/// Play rendered sound through the product's native output sink.
+/// Play rendered sound through the product's native output sink in bounded
+/// chunks so preview never allocates a full-track PCM copy.
 ///
 /// The sink opens the native device when hardware is available and falls
 /// back to an honest headless monitor when it is not, so a preview never
@@ -1254,18 +2013,30 @@ pub fn preview(rendered: &RenderedAudio, allow_hardware: bool) -> R<PreviewRecei
     let mut sink = AudioOutputSink::open(rendered.sample_rate, allow_hardware);
     let frames = rendered.frames;
     let channels = rendered.channels.len();
-    let mut pcm: Vec<i16> = Vec::with_capacity(frames * channels);
-    for frame in 0..frames {
-        for channel in 0..channels {
-            let value = rendered.channels[channel]
-                .get(frame)
-                .copied()
-                .unwrap_or(0.0)
-                .clamp(-1.0, 1.0);
-            pcm.push((value * 32767.0).round() as i16);
+    const CHUNK_FRAMES: usize = 16_384;
+    let chunk_cap = CHUNK_FRAMES.min(frames.max(1)).saturating_mul(channels.max(1));
+    let chunk_bytes = (chunk_cap as u64).saturating_mul(2);
+    let _chunk_lease = reserve_budget("spectral_audio_editor:preview_pcm_chunk", chunk_bytes)?;
+    let mut pcm: Vec<i16> = Vec::new();
+    pcm.try_reserve_exact(chunk_cap)
+        .map_err(|e| format!("Could not allocate preview PCM chunk: {e}"))?;
+    let mut start = 0usize;
+    while start < frames {
+        let end = (start + CHUNK_FRAMES).min(frames);
+        pcm.clear();
+        for frame in start..end {
+            for channel in 0..channels {
+                let value = rendered.channels[channel]
+                    .get(frame)
+                    .copied()
+                    .unwrap_or(0.0)
+                    .clamp(-1.0, 1.0);
+                pcm.push((value * 32767.0).round() as i16);
+            }
         }
+        sink.write_pcm_i16(&pcm, rendered.sample_rate, channels as u16);
+        start = end;
     }
-    sink.write_pcm_i16(&pcm, rendered.sample_rate, channels as u16);
     let stats = sink.stats();
     Ok(PreviewReceipt {
         backend: stats.backend,
@@ -1283,6 +2054,111 @@ pub fn preview(rendered: &RenderedAudio, allow_hardware: bool) -> R<PreviewRecei
 // The export
 // ---------------------------------------------------------------------------
 
+/// Maximum 32-bit float WAV payload bytes that fit inside a classic 32-bit
+/// RIFF WAVE container (`36 + data_bytes <= u32::MAX`). Payloads above this
+/// boundary automatically promote to EBU Tech 3306 RF64 (`RF64` + `ds64`).
+pub const MAX_RIFF_DATA_BYTES: u64 = u32::MAX as u64 - 36;
+
+/// Build an IEEE 32-bit float WAV header, automatically promoting to EBU Tech
+/// 3306 RF64 (`RF64` + `ds64`) when the sample payload exceeds the 32-bit RIFF
+/// size range. Returns `(header_bytes, data_bytes, is_rf64)`.
+pub fn build_wav_header(
+    sample_rate: u32,
+    channels: usize,
+    frames: u64,
+) -> R<(Vec<u8>, u64, bool)> {
+    build_wav_header_with_riff_limit(sample_rate, channels, frames, MAX_RIFF_DATA_BYTES)
+}
+
+/// Build an IEEE 32-bit float WAV header with an explicit RIFF payload limit
+/// so RF64 promotion can be exercised directly on real files without writing
+/// >4 GiB in tests. Returns `(header_bytes, data_bytes, is_rf64)`.
+pub fn build_wav_header_with_riff_limit(
+    sample_rate: u32,
+    channels: usize,
+    frames: u64,
+    riff_limit: u64,
+) -> R<(Vec<u8>, u64, bool)> {
+    if channels == 0 {
+        return Err("WAV export requires at least one audio channel".to_string());
+    }
+    if sample_rate == 0 {
+        return Err("WAV export requires a sample rate above 0 Hz".to_string());
+    }
+    let channels_u16 = u16::try_from(channels)
+        .map_err(|_| format!("WAV channel count {channels} exceeds 16-bit header range"))?;
+    let block_align = u16::try_from(u32::from(channels_u16) * 4)
+        .map_err(|_| format!("WAV block align for {channels} channels exceeds 16-bit header range"))?;
+    let byte_rate_u64 = u64::from(sample_rate)
+        .checked_mul(u64::from(block_align))
+        .ok_or("WAV byte rate overflows 64-bit arithmetic")?;
+    let byte_rate = u32::try_from(byte_rate_u64).map_err(|_| {
+        format!(
+            "WAV byte rate {byte_rate_u64} ({sample_rate} Hz * {block_align} B/frame) exceeds 32-bit fmt header range"
+        )
+    })?;
+    let data_bytes = frames
+        .checked_mul(u64::from(channels_u16))
+        .and_then(|v| v.checked_mul(4))
+        .ok_or("WAV sample payload size overflows 64-bit addressing")?;
+    let effective_limit = riff_limit.min(MAX_RIFF_DATA_BYTES);
+
+    if data_bytes <= effective_limit {
+        let riff_size = u32::try_from(36u64 + data_bytes)
+            .map_err(|_| "RIFF chunk size exceeds 32-bit range")?;
+        let data_size_u32 = u32::try_from(data_bytes)
+            .map_err(|_| "RIFF data chunk size exceeds 32-bit range")?;
+        let mut header = Vec::with_capacity(44);
+        header.extend_from_slice(b"RIFF");
+        header.extend_from_slice(&riff_size.to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+        header.extend_from_slice(b"fmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        header.extend_from_slice(&channels_u16.to_le_bytes());
+        header.extend_from_slice(&sample_rate.to_le_bytes());
+        header.extend_from_slice(&byte_rate.to_le_bytes());
+        header.extend_from_slice(&block_align.to_le_bytes());
+        header.extend_from_slice(&32u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&data_size_u32.to_le_bytes());
+        Ok((header, data_bytes, false))
+    } else {
+        // EBU Tech 3306 RF64:
+        //   0..12:  "RF64" | 0xFFFFFFFF | "WAVE"
+        //  12..48:  "ds64" | 28 | riffSize(u64) | dataSize(u64) | sampleCount(u64) | tableLen(0u32)
+        //  48..72:  "fmt " | 16 | IEEE_FLOAT(3) | ch | sr | byteRate | blockAlign | 32
+        //  72..80:  "data" | 0xFFFFFFFF
+        let riff_size_64 = 72u64
+            .checked_add(data_bytes)
+            .ok_or("RF64 RIFF size overflows 64-bit addressing")?;
+        let _total_file_bytes = 8u64
+            .checked_add(riff_size_64)
+            .ok_or("RF64 file size overflows 64-bit addressing")?;
+        let mut header = Vec::with_capacity(80);
+        header.extend_from_slice(b"RF64");
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        header.extend_from_slice(b"WAVE");
+        header.extend_from_slice(b"ds64");
+        header.extend_from_slice(&28u32.to_le_bytes());
+        header.extend_from_slice(&riff_size_64.to_le_bytes());
+        header.extend_from_slice(&data_bytes.to_le_bytes());
+        header.extend_from_slice(&frames.to_le_bytes());
+        header.extend_from_slice(&0u32.to_le_bytes());
+        header.extend_from_slice(b"fmt ");
+        header.extend_from_slice(&16u32.to_le_bytes());
+        header.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
+        header.extend_from_slice(&channels_u16.to_le_bytes());
+        header.extend_from_slice(&sample_rate.to_le_bytes());
+        header.extend_from_slice(&byte_rate.to_le_bytes());
+        header.extend_from_slice(&block_align.to_le_bytes());
+        header.extend_from_slice(&32u16.to_le_bytes());
+        header.extend_from_slice(b"data");
+        header.extend_from_slice(&u32::MAX.to_le_bytes());
+        Ok((header, data_bytes, true))
+    }
+}
+
 /// What an export wrote.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ExportReceipt {
@@ -1296,15 +2172,18 @@ pub struct ExportReceipt {
     /// buffered whole.
     pub streaming: bool,
     pub writer: &'static str,
+    /// For WAV exports, `"riff"` for classic 32-bit RIFF WAVE or `"rf64"` for
+    /// EBU Tech 3306 RF64.
+    pub wav_format: Option<&'static str>,
 }
 
 /// Write rendered sound to a new file.
 ///
 /// WAV is written incrementally by the streaming writer below, one chunk of
-/// frames at a time, so the peak memory of the write follows the chunk and
-/// not the file. Every other format goes through the product's media writer,
-/// which carries the source video and any other audio tracks through
-/// unchanged.
+/// frames at a time, automatically promoting to EBU Tech 3306 RF64 above the
+/// 32-bit RIFF size range. Every other format goes through the product's
+/// media writer, which carries the source video and any other audio tracks
+/// through unchanged.
 pub fn export(
     rendered: &RenderedAudio,
     path: &Path,
@@ -1321,18 +2200,23 @@ pub fn export(
         ));
     }
     let format = AudioFormat::resolve_output(path, format_opt)?;
-    let edited = rendered.to_soundtrack(
-        program
-            .audio
-            .get(track_index)
-            .unwrap_or_else(|| program.audio.first().expect("a decoded track")),
-    );
-    let (bytes_written, streaming, writer) = match format {
+    let (bytes_written, streaming, writer, wav_format) = match format {
         AudioFormat::Wav => {
-            let bytes = write_wav_streaming(path, rendered)?;
-            (bytes, true, "streaming-wav")
+            let (bytes, is_rf64) = write_wav_streaming(path, rendered)?;
+            (
+                bytes,
+                true,
+                "streaming-wav",
+                Some(if is_rf64 { "rf64" } else { "riff" }),
+            )
         }
         _ => {
+            let edited = rendered.to_soundtrack(
+                program
+                    .audio
+                    .get(track_index)
+                    .unwrap_or_else(|| program.audio.first().expect("a decoded track")),
+            );
             let mut audio = program.audio.clone();
             if track_index < audio.len() {
                 audio[track_index] = edited;
@@ -1349,7 +2233,7 @@ pub fn export(
             let bytes = fs::metadata(path)
                 .map_err(|e| format!("{}: {e}", path.display()))?
                 .len();
-            (bytes, false, "media-program")
+            (bytes, false, "media-program", None)
         }
     };
     Ok(ExportReceipt {
@@ -1361,65 +2245,265 @@ pub fn export(
         bytes_written,
         streaming,
         writer,
+        wav_format,
     })
 }
 
-/// Write rendered sound to a WAV file incrementally.
-///
-/// The header carries the exact sizes because the frame count is known after
-/// the render; the samples then stream through a buffered writer one chunk
-/// of frames at a time, so the write never holds the whole file.
-fn write_wav_streaming(path: &Path, rendered: &RenderedAudio) -> R<u64> {
+/// Write rendered sound to a WAV/RF64 file incrementally.
+fn write_wav_streaming(path: &Path, rendered: &RenderedAudio) -> R<(u64, bool)> {
+    write_wav_streaming_with_riff_limit(path, rendered, MAX_RIFF_DATA_BYTES)
+}
+
+/// Write rendered sound to a WAV/RF64 file incrementally using an explicit
+/// RIFF payload threshold so RF64 streaming can be verified on real files.
+fn write_wav_streaming_with_riff_limit(
+    path: &Path,
+    rendered: &RenderedAudio,
+    riff_limit: u64,
+) -> R<(u64, bool)> {
     let channels = rendered.channels.len();
     let frames = rendered.frames;
-    let block_align = (channels * 4) as u16;
-    let data_bytes = (frames as u64) * (channels as u64) * 4;
-    let byte_rate = rendered.sample_rate * channels as u32 * 4;
-    let mut writer = BufWriter::new(
-        File::create(path).map_err(|e| format!("{}: {e}", path.display()))?,
-    );
-    writer
-        .write_all(b"RIFF")
-        // The RIFF and data chunk sizes are 4-byte fields; data_bytes is a
-        // u64, so each must narrow to u32 or the header grows by eight bytes
-        // and the WAVE tag lands past the offset every reader checks.
-        .and_then(|_| writer.write_all(&((36 + data_bytes) as u32).to_le_bytes()))
-        .and_then(|_| writer.write_all(b"WAVE"))
-        .and_then(|_| writer.write_all(b"fmt "))
-        .and_then(|_| writer.write_all(&16u32.to_le_bytes()))
-        .and_then(|_| writer.write_all(&3u16.to_le_bytes()))
-        .and_then(|_| writer.write_all(&(channels as u16).to_le_bytes()))
-        .and_then(|_| writer.write_all(&rendered.sample_rate.to_le_bytes()))
-        .and_then(|_| writer.write_all(&byte_rate.to_le_bytes()))
-        .and_then(|_| writer.write_all(&block_align.to_le_bytes()))
-        .and_then(|_| writer.write_all(&32u16.to_le_bytes()))
-        .and_then(|_| writer.write_all(b"data"))
-        .and_then(|_| writer.write_all(&(data_bytes as u32).to_le_bytes()))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let (header, expected_data_bytes, is_rf64) =
+        build_wav_header_with_riff_limit(rendered.sample_rate, channels, frames as u64, riff_limit)?;
     const CHUNK_FRAMES: usize = 1 << 16;
-    let mut chunk = Vec::with_capacity(CHUNK_FRAMES * channels * 4);
-    let mut written = 0u64;
-    let mut start = 0usize;
-    while start < frames {
-        let end = (start + CHUNK_FRAMES).min(frames);
-        chunk.clear();
-        for frame in start..end {
-            for channel in 0..channels {
-                let value = rendered.channels[channel]
-                    .get(frame)
-                    .copied()
-                    .unwrap_or(0.0);
-                chunk.extend_from_slice(&value.to_le_bytes());
+    let chunk_bytes = CHUNK_FRAMES
+        .min(frames.max(1))
+        .saturating_mul(channels)
+        .saturating_mul(4);
+    let _chunk_lease = reserve_budget("spectral_audio_editor:wav_chunk", chunk_bytes as u64)?;
+    let mut chunk = Vec::new();
+    chunk
+        .try_reserve_exact(chunk_bytes)
+        .map_err(|e| format!("Could not allocate WAV streaming chunk: {e}"))?;
+
+    let write_res = (|| -> R<u64> {
+        let mut writer = BufWriter::new(
+            File::create(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        );
+        writer
+            .write_all(&header)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut written = 0u64;
+        let mut start = 0usize;
+        while start < frames {
+            let end = (start + CHUNK_FRAMES).min(frames);
+            chunk.clear();
+            for frame in start..end {
+                for channel in 0..channels {
+                    let value = rendered.channels[channel]
+                        .get(frame)
+                        .copied()
+                        .unwrap_or(0.0);
+                    chunk.extend_from_slice(&value.to_le_bytes());
+                }
+            }
+            writer
+                .write_all(&chunk)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            written += ((end - start) * channels * 4) as u64;
+            start = end;
+        }
+        writer.flush().map_err(|e| format!("{}: {e}", path.display()))?;
+        if written != expected_data_bytes {
+            return Err(format!(
+                "{}: WAV payload integrity mismatch (wrote {written} bytes, expected {expected_data_bytes})",
+                path.display()
+            ));
+        }
+        Ok(written)
+    })();
+
+    match write_res {
+        Ok(written) => Ok((written, is_rf64)),
+        Err(err) => {
+            let _ = fs::remove_file(path);
+            Err(err)
+        }
+    }
+}
+
+/// Render and stream directly to a WAV/RF64 file strip-by-strip across the
+/// multicore CPU pool without holding a second full-track rendered audio copy
+/// in memory.
+fn export_wav_streaming_direct(
+    session: &SpectralSession,
+    track: &Soundtrack,
+    settings: &SpectralEditorSettings,
+    path: &Path,
+    riff_limit: u64,
+) -> R<(ExportReceipt, ComputeSummary)> {
+    refuse_parent_dir_segments(path, "output")?;
+    if path.exists() || path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "Output must be a new path: {} already exists or is a dangling symlink",
+            path.display()
+        ));
+    }
+    settings.validate(track.sample_rate)?;
+    if !session.matches_track(track) {
+        return Err(format!(
+            "The session was opened at {} Hz, {} channels, {} frames, but the source holds {} Hz, {} channels, {} frames. Run the reset action to reopen the session.",
+            session.sample_rate,
+            session.channels,
+            session.frames,
+            track.sample_rate,
+            track.channels,
+            track.frames(),
+        ));
+    }
+    let channels = track.channels;
+    let frames = track.frames();
+    let (header, expected_data_bytes, is_rf64) =
+        build_wav_header_with_riff_limit(track.sample_rate, channels, frames as u64, riff_limit)?;
+    let twiddles = Twiddles::new(settings.fft_size);
+    let (window, _) = stft_window(settings.fft_size, settings.hop_size);
+    let topology = active_topology(false);
+    let max_workers = topology.active_workers(frames.saturating_mul(channels.max(1)).max(1)).max(1);
+    let strip_len = choose_render_strip_len(frames, channels, settings, max_workers);
+
+    let mut all_anchors = Vec::with_capacity(channels);
+    for ch in 0..channels {
+        all_anchors.push(compute_heal_anchors(
+            &track.samples,
+            channels,
+            ch,
+            frames,
+            track.sample_rate,
+            settings,
+            &window,
+            &twiddles,
+            &session.edits,
+        )?);
+    }
+
+    // Build time-strip windows; each wave renders `strips_per_wave` time
+    // strips across all channels in parallel, then streams them in order.
+    let mut time_strips: Vec<(usize, usize)> = Vec::new();
+    let mut pos = 0usize;
+    while pos < frames {
+        let end = (pos + strip_len).min(frames);
+        time_strips.push((pos, end));
+        pos = end;
+    }
+
+    let strips_per_wave = max_workers.div_ceil(channels.max(1)).max(1);
+    let max_chunk_bytes = strip_len
+        .saturating_mul(channels)
+        .saturating_mul(4);
+    let _chunk_lease = reserve_budget("spectral_audio_editor:wav_chunk", max_chunk_bytes as u64)?;
+    let mut interleave = Vec::new();
+    interleave
+        .try_reserve_exact(max_chunk_bytes)
+        .map_err(|e| format!("Could not allocate WAV interleave buffer: {e}"))?;
+
+    let mut max_threads = 1usize;
+    let mut total_tasks = 0usize;
+
+    let write_res = (|| -> R<u64> {
+        let mut writer = BufWriter::new(
+            File::create(path).map_err(|e| format!("{}: {e}", path.display()))?,
+        );
+        writer
+            .write_all(&header)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut written = 0u64;
+
+        for strip_wave in time_strips.chunks(strips_per_wave) {
+            let mut wave_tasks = Vec::with_capacity(strip_wave.len() * channels);
+            for (local_idx, &(start, end)) in strip_wave.iter().enumerate() {
+                for ch in 0..channels {
+                    wave_tasks.push((local_idx, ch, start, end));
+                }
+            }
+            total_tasks += wave_tasks.len();
+            let wave_work_bytes = stft_strip_work_bytes(strip_len, settings.fft_size)
+                .saturating_mul(wave_tasks.len() as u64);
+            let _work_lease = reserve_budget("spectral_audio_editor:stft_work", wave_work_bytes)?;
+            let (results, receipt) = parallel_map(
+                &topology,
+                OPERATION,
+                &wave_tasks,
+                |&(local_idx, ch, start, end)| -> R<(usize, usize, Vec<f32>)> {
+                    let data = render_channel_strip(
+                        &track.samples,
+                        channels,
+                        ch,
+                        frames,
+                        start,
+                        end,
+                        track.sample_rate,
+                        &session.edits,
+                        &all_anchors[ch],
+                        settings,
+                        &twiddles,
+                        &window,
+                    )?;
+                    Ok((local_idx, ch, data))
+                },
+            );
+            max_threads = max_threads.max(receipt.threads);
+            let mut ordered: Vec<Vec<Vec<f32>>> =
+                (0..strip_wave.len()).map(|_| vec![Vec::new(); channels]).collect();
+            for item in results {
+                let (local_idx, ch, data) = item?;
+                ordered[local_idx][ch] = data;
+            }
+            for (local_idx, &(start, end)) in strip_wave.iter().enumerate() {
+                let len = end - start;
+                interleave.clear();
+                for frame in 0..len {
+                    for ch in 0..channels {
+                        let value = ordered[local_idx][ch].get(frame).copied().unwrap_or(0.0);
+                        interleave.extend_from_slice(&value.to_le_bytes());
+                    }
+                }
+                writer
+                    .write_all(&interleave)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
+                written += (len * channels * 4) as u64;
             }
         }
-        writer
-            .write_all(&chunk)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        written += ((end - start) * channels * 4) as u64;
-        start = end;
-    }
-    writer.flush().map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(written)
+
+        writer.flush().map_err(|e| format!("{}: {e}", path.display()))?;
+        if written != expected_data_bytes {
+            return Err(format!(
+                "{}: WAV payload integrity mismatch (wrote {written} bytes, expected {expected_data_bytes})",
+                path.display()
+            ));
+        }
+        Ok(written)
+    })();
+
+    let bytes_written = match write_res {
+        Ok(written) => written,
+        Err(err) => {
+            let _ = fs::remove_file(path);
+            return Err(err);
+        }
+    };
+
+    let receipt = ExportReceipt {
+        output: path.to_string_lossy().into_owned(),
+        format: "wav".to_string(),
+        frames,
+        channels,
+        sample_rate: track.sample_rate,
+        bytes_written,
+        streaming: true,
+        writer: "streaming-wav",
+        wav_format: Some(if is_rf64 { "rf64" } else { "riff" }),
+    };
+    let compute = ComputeSummary {
+        engine: if max_threads > 1 {
+            "cpu-multicore"
+        } else {
+            "cpu-single"
+        },
+        threads: max_threads,
+        tasks: total_tasks,
+        isa: twiddles.isa().label(),
+    };
+    Ok((receipt, compute))
 }
 
 fn refuse_parent_dir_segments(path: &Path, context: &str) -> R<()> {
@@ -1531,17 +2615,39 @@ fn selection_from_request(x: &Value) -> R<SpectralSelection> {
     })
 }
 
-/// Decode the source and hold the track the operation edits.
-fn decode_track(
+/// Decode the source and move out only the requested track, accounting for
+/// its resident PCM buffer in the shared R16 memory budget ledger.
+fn decode_track_only(
     source: &Path,
     track_index: Option<usize>,
-) -> R<(MediaProgram, usize, Soundtrack)> {
+) -> R<(usize, Soundtrack, BudgetLease)> {
+    refuse_parent_dir_segments(source, "source")?;
+    let mut program = read_media(source)?;
+    let index = track_index.unwrap_or(0);
+    if index >= program.audio.len() {
+        return Err(format!(
+            "{}: audio track {index} is past the last of the {} tracks",
+            source.display(),
+            program.audio.len()
+        ));
+    }
+    let track = program.audio.swap_remove(index);
+    drop(program);
+    let bytes = (track.samples.len() as u64).saturating_mul(4);
+    let lease = reserve_budget("spectral_audio_editor:decoded_audio", bytes)?;
+    Ok((index, track, lease))
+}
+
+/// Decode the full source program (preserving video and sibling audio tracks
+/// for non-WAV container export) and account for all resident audio tracks in
+/// the shared R16 memory budget ledger.
+fn decode_program_and_track(
+    source: &Path,
+    track_index: Option<usize>,
+) -> R<(MediaProgram, usize, Soundtrack, BudgetLease)> {
     refuse_parent_dir_segments(source, "source")?;
     let program = read_media(source)?;
-    let index = match track_index {
-        Some(index) => index,
-        None => 0,
-    };
+    let index = track_index.unwrap_or(0);
     let track = program
         .audio
         .get(index)
@@ -1553,7 +2659,28 @@ fn decode_track(
                 program.audio.len()
             )
         })?;
-    Ok((program, index, track))
+    let total_samples: u64 = program
+        .audio
+        .iter()
+        .map(|a| a.samples.len() as u64)
+        .sum::<u64>()
+        .saturating_add(track.samples.len() as u64);
+    let lease = reserve_budget(
+        "spectral_audio_editor:decoded_program",
+        total_samples.saturating_mul(4),
+    )?;
+    Ok((program, index, track, lease))
+}
+
+/// Resolve an optional spectrogram resolution request field:
+/// omitted/null => default (`128`), `0` => `None` (uncapped full resolution),
+/// positive `n` => `Some(n)` with no artificial upper ceiling.
+fn resolve_spectrogram_limit(x: &Value, key: &str, default: usize) -> R<Option<usize>> {
+    match optional_usize(x, key)? {
+        None => Ok(Some(default)),
+        Some(0) => Ok(None),
+        Some(limit) => Ok(Some(limit)),
+    }
 }
 
 /// The operation entry every surface dispatches through.
@@ -1576,8 +2703,12 @@ pub fn operation(x: &Value) -> R<Value> {
 
     match action {
         "analyze" => {
-            let (_program, _index, track) = decode_track(&source, track_index)?;
-            let analysis = analyze(&track, &settings)?;
+            let max_columns =
+                resolve_spectrogram_limit(x, "spectrogram_columns", DEFAULT_SPECTROGRAM_COLUMNS)?;
+            let max_rows =
+                resolve_spectrogram_limit(x, "spectrogram_rows", DEFAULT_SPECTROGRAM_ROWS)?;
+            let (_index, track, _decoded_lease) = decode_track_only(&source, track_index)?;
+            let analysis = analyze_with_resolution(&track, &settings, max_columns, max_rows)?;
             let session = SpectralSession::load(&source, track_index.unwrap_or(0))?;
             let nyquist = f64::from(analysis.sample_rate) / 2.0;
             let time_step_ms = if analysis.spectrogram_columns > 0 {
@@ -1621,6 +2752,7 @@ pub fn operation(x: &Value) -> R<Value> {
                 "true_peak_dbfs": analysis.true_peak_dbfs,
                 "selection": session.as_ref().and_then(|s| s.selection.as_ref()).map(|s| s.to_json()),
                 "edits": session.as_ref().map_or(0, |s| s.edits.len()),
+                "compute": analysis.compute,
             }))
         }
         "select" => {
@@ -1691,7 +2823,7 @@ pub fn operation(x: &Value) -> R<Value> {
             }))
         }
         "preview" => {
-            let (_program, index, track) = decode_track(&source, track_index)?;
+            let (index, track, _decoded_lease) = decode_track_only(&source, track_index)?;
             let session = session_for(&source, index, &track)?;
             let rendered = render_edited(&session, &track, &settings)?;
             let allow_hardware = optional_bool(x, "hardware")?.unwrap_or(true);
@@ -1708,21 +2840,50 @@ pub fn operation(x: &Value) -> R<Value> {
                 "duration_seconds": receipt.duration_seconds,
                 "peak_dbfs": receipt.peak_dbfs,
                 "edits": session.edits.len(),
+                "compute": rendered.compute,
             }))
         }
         "export" => {
             let output_text = field(x, "output")?.to_owned();
             let output = PathBuf::from(&output_text);
+            refuse_parent_dir_segments(&output, "output")?;
+            if output.exists() || output.symlink_metadata().is_ok() {
+                return Err(format!(
+                    "Output must be a new path: {} already exists or is a dangling symlink",
+                    output.display()
+                ));
+            }
             let format_opt = optional_str(x, "format")?;
+            let format = AudioFormat::resolve_output(&output, format_opt)?;
             let bitrate_kbps = match x.get("bitrate_kbps") {
                 None => 0,
                 Some(value) => parse_usize(value, "bitrate_kbps")? as u32,
             };
-            let (program, index, track) = decode_track(&source, track_index)?;
-            let session = session_for(&source, index, &track)?;
-            let rendered = render_edited(&session, &track, &settings)?;
-            let receipt = export(&rendered, &output, format_opt, bitrate_kbps, &program, index)?;
-            Ok(json!({
+            let (receipt, compute, edits_len) = match format {
+                AudioFormat::Wav => {
+                    let (index, track, _decoded_lease) = decode_track_only(&source, track_index)?;
+                    let session = session_for(&source, index, &track)?;
+                    let (receipt, compute) = export_wav_streaming_direct(
+                        &session,
+                        &track,
+                        &settings,
+                        &output,
+                        MAX_RIFF_DATA_BYTES,
+                    )?;
+                    (receipt, compute, session.edits.len())
+                }
+                _ => {
+                    let (program, index, track, _decoded_lease) =
+                        decode_program_and_track(&source, track_index)?;
+                    let session = session_for(&source, index, &track)?;
+                    let rendered = render_edited(&session, &track, &settings)?;
+                    let compute = rendered.compute;
+                    let receipt =
+                        export(&rendered, &output, format_opt, bitrate_kbps, &program, index)?;
+                    (receipt, compute, session.edits.len())
+                }
+            };
+            let mut response = json!({
                 "action": "export",
                 "source": source_text,
                 "output": receipt.output,
@@ -1733,14 +2894,19 @@ pub fn operation(x: &Value) -> R<Value> {
                 "bytes_written": receipt.bytes_written,
                 "streaming": receipt.streaming,
                 "writer": receipt.writer,
-                "edits": session.edits.len(),
-            }))
+                "edits": edits_len,
+                "compute": compute,
+            });
+            if let Some(wav_format) = receipt.wav_format {
+                response["wav_format"] = json!(wav_format);
+            }
+            Ok(response)
         }
         "status" => {
             let session = match SpectralSession::load(&source, track_index.unwrap_or(0))? {
                 Some(session) => session,
                 None => {
-                    let (_program, _index, track) = decode_track(&source, track_index)?;
+                    let (_index, track, _decoded_lease) = decode_track_only(&source, track_index)?;
                     return Ok(json!({
                         "action": "status",
                         "source": source_text,
@@ -1795,7 +2961,7 @@ fn ensure_session(source: &Path, track: usize) -> R<SpectralSession> {
     match SpectralSession::load(source, track)? {
         Some(session) => Ok(session),
         None => {
-            let (_program, index, track) = decode_track(source, Some(track))?;
+            let (index, track, _decoded_lease) = decode_track_only(source, Some(track))?;
             let session = SpectralSession::open(source, index, &track);
             session.save()?;
             Ok(session)
@@ -1844,15 +3010,15 @@ pub fn operation_with_spectrogram(x: &Value) -> R<(Value, Option<SpectrogramSurf
     let source = PathBuf::from(&source_text);
     let track_index = optional_usize(x, "track")?;
     let settings = SpectralEditorSettings::from_request(x)?;
-    let (_program, index, track) = decode_track(&source, track_index)?;
+    let (index, track, _decoded_lease) = decode_track_only(&source, track_index)?;
     let session = SpectralSession::load(&source, index)?;
     let (display_track, edits, selection) = match session.as_ref() {
         Some(s) if s.matches_track(&track) && !s.edits.is_empty() => {
             let rendered = render_edited(s, &track, &settings)?;
             (rendered.to_soundtrack(&track), s.edits.len(), s.selection)
         }
-        Some(s) => (track.clone(), s.edits.len(), s.selection),
-        None => (track.clone(), 0, None),
+        Some(s) => (track, s.edits.len(), s.selection),
+        None => (track, 0, None),
     };
     let analysis = analyze_with_resolution(&display_track, &settings, Some(512), None)?;
     let surface = SpectrogramSurface::from_analysis(
@@ -2367,6 +3533,10 @@ pub fn validate_policy(input: &Value) -> R<()> {
         ));
     }
     SpectralEditorSettings::from_request(input)?.validate(48_000)?;
+    if action == "analyze" {
+        let _ = optional_usize(input, "spectrogram_columns")?;
+        let _ = optional_usize(input, "spectrogram_rows")?;
+    }
     if matches!(action, "select" | "attenuate" | "remove" | "heal") {
         selection_from_request(input)?.validate(48_000, 48_000 * 3600, 8)?;
     }
@@ -3010,5 +4180,350 @@ mod tests {
             before_pixels.as_slice(),
             "active selection overlay must render visually on the spectrogram"
         );
+    }
+
+    #[test]
+    fn fft_runtime_isa_matches_scalar_reference_across_sizes() {
+        let detected = FftIsa::detect();
+        #[cfg(target_arch = "x86_64")]
+        assert_ne!(
+            detected,
+            FftIsa::Scalar,
+            "x86_64 host must dispatch to a SIMD FFT kernel (at least SSE2)"
+        );
+        #[cfg(target_arch = "aarch64")]
+        assert_ne!(
+            detected,
+            FftIsa::Scalar,
+            "aarch64 host must dispatch to NEON FFT kernel"
+        );
+
+        let mut tiers = vec![FftIsa::Scalar, detected];
+        #[cfg(target_arch = "x86_64")]
+        {
+            tiers.push(FftIsa::Sse2);
+            if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                tiers.push(FftIsa::Avx2Fma);
+            }
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                tiers.push(FftIsa::Avx512F);
+            }
+        }
+
+        for n in [64usize, 256, 1024, 2048] {
+            let twiddles = Twiddles::new(n);
+            assert_eq!(twiddles.isa(), detected);
+            let input_re: Vec<f64> = (0..n)
+                .map(|i| (i as f64 * 0.27).sin() * 0.7 + (i as f64 * 0.83).cos() * 0.3)
+                .collect();
+            let input_im: Vec<f64> = (0..n).map(|i| (i as f64 * 0.19).cos() * 0.2).collect();
+
+            let mut ref_re = input_re.clone();
+            let mut ref_im = input_im.clone();
+            twiddles.fft_with_isa(&mut ref_re, &mut ref_im, false, FftIsa::Scalar);
+
+            for &isa in &tiers {
+                let mut re = input_re.clone();
+                let mut im = input_im.clone();
+                twiddles.fft_with_isa(&mut re, &mut im, false, isa);
+                for (k, ((a, b), (ra, rb))) in re
+                    .iter()
+                    .zip(&im)
+                    .zip(ref_re.iter().zip(&ref_im))
+                    .enumerate()
+                {
+                    assert!(
+                        (a - ra).abs() < 1e-10 && (b - rb).abs() < 1e-10,
+                        "forward FFT mismatch for n={n} isa={isa:?} bin={k}: ({a},{b}) vs ({ra},{rb})"
+                    );
+                }
+                twiddles.fft_with_isa(&mut re, &mut im, true, isa);
+                for (k, ((a, b), (oa, ob))) in re
+                    .iter()
+                    .zip(&im)
+                    .zip(input_re.iter().zip(&input_im))
+                    .enumerate()
+                {
+                    assert!(
+                        (a - oa).abs() < 1e-10 && (b - ob).abs() < 1e-10,
+                        "inverse FFT round-trip mismatch for n={n} isa={isa:?} idx={k}: ({a},{b}) vs ({oa},{ob})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mono_analysis_and_render_schedule_across_multiple_cpu_cores() {
+        let rate = 44_100u32;
+        let frames = 88_200usize; // 2 seconds mono
+        let mut mono = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(rate);
+            let s = (std::f64::consts::TAU * 440.0 * t).sin() * 0.4
+                + (std::f64::consts::TAU * 1500.0 * t).sin() * 0.35;
+            mono.push(s as f32);
+        }
+        let track = Soundtrack::new(rate, 1, mono);
+        let cfg = settings();
+        let analysis = analyze_with_resolution(&track, &cfg, None, None).unwrap();
+        assert_eq!(analysis.channels, 1);
+        assert_eq!(analysis.spectrogram_columns, analysis.frame_count);
+        assert_eq!(analysis.spectrogram_rows, analysis.bin_count);
+        assert_eq!(analysis.compute.isa, FftIsa::detect().label());
+
+        let mut session = SpectralSession::open(Path::new("mono.wav"), 0, &track);
+        session.source = "mono.wav".to_string();
+        session.push_edit(
+            SpectralEdit {
+                kind: SpectralEditKind::Attenuate { gain_db: -24.0 },
+                selection: SpectralSelection {
+                    start_ms: 400.0,
+                    end_ms: 1400.0,
+                    low_hz: 1200.0,
+                    high_hz: Some(1800.0),
+                    channel: Some(0),
+                },
+            },
+            32,
+        );
+        let rendered = render_edited(&session, &track, &cfg).unwrap();
+        assert_eq!(rendered.channels.len(), 1);
+        assert_eq!(rendered.frames, frames);
+        assert_eq!(rendered.compute.isa, FftIsa::detect().label());
+
+        let host_workers = active_topology(false).active_workers(16);
+        if host_workers > 1 {
+            assert!(
+                analysis.compute.tasks > 1,
+                "mono analysis must fan out across frame chunks: {:?}",
+                analysis.compute
+            );
+            assert!(
+                analysis.compute.threads > 1,
+                "mono analysis must execute on multiple CPU cores: {:?}",
+                analysis.compute
+            );
+            assert_eq!(analysis.compute.engine, "cpu-multicore");
+            assert!(
+                rendered.compute.tasks > 1,
+                "mono render must fan out across time strips: {:?}",
+                rendered.compute
+            );
+            assert!(
+                rendered.compute.threads > 1,
+                "mono render must execute on multiple CPU cores: {:?}",
+                rendered.compute
+            );
+            assert_eq!(rendered.compute.engine, "cpu-multicore");
+        }
+
+        // Verify the mono spectral attenuation actually lowered 1500 Hz while
+        // keeping the unedited 440 Hz tone intact.
+        let before_1500 = band_energy(&track.samples, rate, 1200.0, 1800.0, 500.0, 1300.0);
+        let after_1500 = band_energy(&rendered.channels[0], rate, 1200.0, 1800.0, 500.0, 1300.0);
+        assert!(
+            after_1500 < before_1500 * 0.05,
+            "mono 1500 Hz attenuation too weak: {after_1500} vs {before_1500}"
+        );
+        let before_440 = band_energy(&track.samples, rate, 300.0, 600.0, 500.0, 1300.0);
+        let after_440 = band_energy(&rendered.channels[0], rate, 300.0, 600.0, 500.0, 1300.0);
+        assert!(
+            (after_440 / before_440 - 1.0).abs() < 0.1,
+            "unedited 440 Hz drifted: {after_440} vs {before_440}"
+        );
+    }
+
+    #[test]
+    fn memory_budget_enforces_standard_ceiling_and_yolo_lifts_caps() {
+        use crate::memory_budget::{
+            apply_shared_config, shared_config, BudgetConfig, Ceiling, ResourceMode,
+        };
+        let saved = shared_config();
+        let rate = 44_100u32;
+        let frames = 44_100usize;
+        let track = Soundtrack::new(rate, 2, tone(frames * 2, rate, 440.0, 0.4));
+        let mut session = SpectralSession::open(Path::new("budget.wav"), 0, &track);
+        session.source = "budget.wav".to_string();
+
+        // Standard mode with a tight ceiling below the track's resident buffers
+        // must refuse cleanly instead of bypassing the R16 memory budget.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(64 * 1024),
+            reserve: Some(0),
+        });
+        let render_err = render_edited(&session, &track, &settings())
+            .err()
+            .expect("Standard mode with 64 KiB ceiling must refuse a >350 KiB render");
+        assert!(
+            render_err.contains("memory budget") || render_err.contains("resident memory"),
+            "truthful budget refusal expected, got: {render_err}"
+        );
+        let analyze_err = analyze_with_resolution(&track, &settings(), None, None)
+            .err()
+            .expect("Standard mode with 64 KiB ceiling must refuse uncapped spectrogram");
+        assert!(
+            analyze_err.contains("memory budget") || analyze_err.contains("resident memory"),
+            "truthful budget refusal expected, got: {analyze_err}"
+        );
+
+        // YOLO mode lifts all software budget caps and completes both passes.
+        apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(64 * 1024),
+            reserve: Some(0),
+        });
+        let rendered = render_edited(&session, &track, &settings())
+            .expect("YOLO mode must allow uncapped render");
+        assert_eq!(rendered.frames, frames);
+        let analysis = analyze_with_resolution(&track, &settings(), None, None)
+            .expect("YOLO mode must allow uncapped spectrogram analysis");
+        assert_eq!(analysis.spectrogram_columns, analysis.frame_count);
+        assert_eq!(analysis.spectrogram_rows, analysis.bin_count);
+
+        apply_shared_config(saved);
+    }
+
+    #[test]
+    fn wav_header_promotes_to_rf64_above_32bit_riff_boundary_and_round_trips() {
+        // 1. Exact 32-bit RIFF boundary: 36 + data_bytes <= u32::MAX stays RIFF.
+        let max_stereo_frames = MAX_RIFF_DATA_BYTES / 8;
+        let (riff_hdr, riff_data, is_rf64) = build_wav_header(48_000, 2, max_stereo_frames).unwrap();
+        assert!(!is_rf64);
+        assert_eq!(riff_hdr.len(), 44);
+        assert_eq!(&riff_hdr[0..4], b"RIFF");
+        assert_eq!(&riff_hdr[8..12], b"WAVE");
+        let riff_size = u32::from_le_bytes(riff_hdr[4..8].try_into().unwrap());
+        let data_size = u32::from_le_bytes(riff_hdr[40..44].try_into().unwrap());
+        assert_eq!(u64::from(data_size), riff_data);
+        assert_eq!(u64::from(riff_size), 36 + riff_data);
+
+        // 2. One frame past the 32-bit RIFF boundary promotes to EBU Tech 3306 RF64.
+        let rf64_frames = max_stereo_frames + 1;
+        let (rf64_hdr, rf64_data, is_rf64) = build_wav_header(48_000, 2, rf64_frames).unwrap();
+        assert!(is_rf64);
+        assert_eq!(rf64_hdr.len(), 80);
+        assert_eq!(&rf64_hdr[0..4], b"RF64");
+        assert_eq!(u32::from_le_bytes(rf64_hdr[4..8].try_into().unwrap()), u32::MAX);
+        assert_eq!(&rf64_hdr[8..12], b"WAVE");
+        assert_eq!(&rf64_hdr[12..16], b"ds64");
+        assert_eq!(u32::from_le_bytes(rf64_hdr[16..20].try_into().unwrap()), 28);
+        assert_eq!(u64::from_le_bytes(rf64_hdr[20..28].try_into().unwrap()), 72 + rf64_data);
+        assert_eq!(u64::from_le_bytes(rf64_hdr[28..36].try_into().unwrap()), rf64_data);
+        assert_eq!(u64::from_le_bytes(rf64_hdr[36..44].try_into().unwrap()), rf64_frames);
+        assert_eq!(u32::from_le_bytes(rf64_hdr[44..48].try_into().unwrap()), 0);
+        assert_eq!(&rf64_hdr[48..52], b"fmt ");
+        assert_eq!(u16::from_le_bytes(rf64_hdr[56..58].try_into().unwrap()), 3);
+        assert_eq!(&rf64_hdr[72..76], b"data");
+        assert_eq!(u32::from_le_bytes(rf64_hdr[76..80].try_into().unwrap()), u32::MAX);
+
+        // 3. Overflowing fmt byte_rate is refused cleanly instead of wrapping.
+        assert!(build_wav_header(u32::MAX, 4, 1024).is_err());
+
+        // 4. Real RF64 file written by the direct streaming exporter round-trips
+        // cleanly through the product's own WAV/RF64 decoder.
+        let dir = std::env::temp_dir().join(format!(
+            "disc-spectral-rf64-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let out_path = dir.join("promoted.wav");
+        let rate = 8000u32;
+        let frames = 2048usize;
+        let left = tone(frames, rate, 440.0, 0.5);
+        let right = tone(frames, rate, 880.0, 0.3);
+        let mut interleaved = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            interleaved.push(left[i]);
+            interleaved.push(right[i]);
+        }
+        let track = Soundtrack::new(rate, 2, interleaved.clone());
+        let mut session = SpectralSession::open(&out_path, 0, &track);
+        session.source = out_path.to_string_lossy().into_owned();
+        let (receipt, _compute) =
+            export_wav_streaming_direct(&session, &track, &settings(), &out_path, 1024).unwrap();
+        assert_eq!(receipt.wav_format, Some("rf64"));
+        assert_eq!(receipt.bytes_written, (frames * 2 * 4) as u64);
+        let raw = fs::read(&out_path).unwrap();
+        assert_eq!(raw.len() as u64, 80 + receipt.bytes_written);
+        assert_eq!(&raw[0..8], b"RF64\xff\xff\xff\xff");
+        assert_eq!(&raw[12..16], b"ds64");
+
+        // Product reader decodes the RF64 file back with full float32 fidelity.
+        let program = read_media(&out_path).unwrap();
+        assert_eq!(program.audio.len(), 1);
+        let decoded = &program.audio[0];
+        assert_eq!(decoded.sample_rate, rate);
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.frames(), frames);
+        let max_err = decoded
+            .samples
+            .iter()
+            .zip(&interleaved)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 1e-3, "RF64 round-trip error too large: {max_err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn operation_analyze_supports_custom_and_uncapped_spectrogram_resolution() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-spectral-res-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("long_tone.wav");
+        let rate = 44_100u32;
+        let frames = 88_200usize; // 2 s -> 173 STFT frames at hop 512, 1025 FFT bins
+        crate::audio_mastering::write_wave(
+            &source,
+            &Soundtrack::new(rate, 1, tone(frames, rate, 1000.0, 0.6)),
+            crate::audio_mastering::WaveFormat::Float32,
+        )
+        .unwrap();
+
+        let default_res = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+        }))
+        .unwrap();
+        assert_eq!(default_res["spectrogram"]["columns"], 128);
+        assert_eq!(default_res["spectrogram"]["rows"], 128);
+
+        let high_res = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "spectrogram_columns": 200,
+            "spectrogram_rows": 512,
+        }))
+        .unwrap();
+        let frame_count = high_res["spectrogram"]["frame_count"].as_u64().unwrap();
+        let bin_count = high_res["spectrogram"]["bin_count"].as_u64().unwrap();
+        assert!(frame_count > 128 && bin_count == 1025);
+        assert_eq!(high_res["spectrogram"]["columns"], frame_count);
+        assert_eq!(high_res["spectrogram"]["rows"], 512);
+
+        let full_res = operation(&json!({
+            "action": "analyze",
+            "source": source.to_string_lossy(),
+            "spectrogram_columns": 0,
+            "spectrogram_rows": 0,
+        }))
+        .unwrap();
+        assert_eq!(full_res["spectrogram"]["columns"], frame_count);
+        assert_eq!(full_res["spectrogram"]["rows"], bin_count);
+        let grid = full_res["spectrogram"]["channels"][0]["magnitudes_db"]
+            .as_array()
+            .unwrap();
+        assert_eq!(grid.len() as u64, frame_count);
+        assert_eq!(grid[0].as_array().unwrap().len() as u64, bin_count);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

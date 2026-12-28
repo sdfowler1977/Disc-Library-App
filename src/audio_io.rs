@@ -381,8 +381,11 @@ pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
         return Err(format!("{}: file is empty or truncated", path.display()));
     }
 
-    // 1. WAV (RIFF....WAVE)
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE)
+    if bytes.len() >= 12
+        && (&bytes[..4] == b"RIFF" || &bytes[..4] == b"RF64")
+        && &bytes[8..12] == b"WAVE"
+    {
         let mut audio = vec![read_wave(path)?];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));

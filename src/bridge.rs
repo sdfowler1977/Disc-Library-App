@@ -7858,13 +7858,15 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "hop_size": {"type": "integer", "minimum": 1},
                     "fade_ms": {"type": "number", "minimum": 0},
                     "history_limit": {"type": "integer", "minimum": 1},
+                    "spectrogram_columns": {"type": "integer", "minimum": 0},
+                    "spectrogram_rows": {"type": "integer", "minimum": 0},
                     "hardware": {"type": "boolean"},
                     "output": {"type": "string", "minLength": 1},
                     "format": {"type": "string"},
                     "bitrate_kbps": {"type": "integer", "minimum": 0},
                     "input": {"type": ["object", "string"]},
                 });
-                entry["inputSchema"]["required"] = json!([]);
+                entry["inputSchema"]["required"] = json!(["source"]);
                 entry["inputSchema"]["additionalProperties"] = json!(false);
             } else if name == "cd_rip" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

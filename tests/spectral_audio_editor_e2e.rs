@@ -1230,6 +1230,7 @@ fn served_mcp_carries_the_operation() {
         .unwrap_or_else(|| panic!("the spectral audio editor is served: {}", tools.len()));
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
+    assert_eq!(schema["required"], json!(["source"]));
     assert_eq!(
         schema["properties"]["action"]["enum"],
         json!([
@@ -1244,8 +1245,21 @@ fn served_mcp_carries_the_operation() {
     assert_eq!(schema["properties"]["fft_size"]["minimum"], json!(64));
     assert_eq!(schema["properties"]["hop_size"]["minimum"], json!(1));
     assert_eq!(schema["properties"]["high_hz"]["exclusiveMinimum"], json!(0));
+    assert_eq!(schema["properties"]["spectrogram_columns"]["minimum"], json!(0));
+    assert!(schema["properties"]["spectrogram_columns"].get("maximum").is_none());
+    assert_eq!(schema["properties"]["spectrogram_rows"]["minimum"], json!(0));
+    assert!(schema["properties"]["spectrogram_rows"].get("maximum").is_none());
 
-    // A tools/call analyzes the real fixture.
+    // Omitting the required `source` field is refused cleanly without breaking the server.
+    let missing_source = server.call(
+        "spectral_audio_editor",
+        json!({ "action": "analyze" }),
+    );
+    assert_eq!(missing_source["isError"], json!(true), "{missing_source}");
+    assert!(missing_source.get("structuredContent").is_none());
+
+    // A tools/call analyzes the real fixture with default resolution and with
+    // uncapped full per-frame / per-bin resolution (0 = no pooling ceiling).
     let analyzed = server.call(
         "spectral_audio_editor",
         json!({ "action": "analyze", "source": source }),
@@ -1254,6 +1268,28 @@ fn served_mcp_carries_the_operation() {
     assert_eq!(analyzed["structuredContent"]["channels"], json!(2));
     assert_eq!(analyzed["structuredContent"]["frames"], json!(FRAMES));
     assert_eq!(analyzed["structuredContent"]["spectrogram"]["fft_size"], json!(2048));
+
+    let full_res = server.call(
+        "spectral_audio_editor",
+        json!({
+            "action": "analyze",
+            "source": source,
+            "hop_size": 256,
+            "spectrogram_columns": 0,
+            "spectrogram_rows": 0,
+        }),
+    );
+    assert_eq!(full_res["isError"], json!(false), "{full_res}");
+    let full_spec = &full_res["structuredContent"]["spectrogram"];
+    let frame_count = full_spec["frame_count"].as_u64().unwrap();
+    let bin_count = full_spec["bin_count"].as_u64().unwrap();
+    assert!(frame_count > 128, "expected >128 frames at hop 256, got {frame_count}");
+    assert_eq!(bin_count, 1025);
+    assert_eq!(full_spec["columns"], json!(frame_count));
+    assert_eq!(full_spec["rows"], json!(bin_count));
+    let ch0_grid = full_spec["channels"][0]["magnitudes_db"].as_array().unwrap();
+    assert_eq!(ch0_grid.len() as u64, frame_count);
+    assert_eq!(ch0_grid[0].as_array().unwrap().len() as u64, bin_count);
 
     // The direct RPC method works alongside tools/call.
     let direct = server.rpc(
@@ -1471,4 +1507,171 @@ fn analyze_reports_true_silence_regions_and_spectrogram_magnitudes() {
     let end_ms = regions[0]["end_ms"].as_f64().unwrap();
     assert!((start_ms - 300.0).abs() < 5.0, "start_ms={start_ms}");
     assert!((end_ms - 700.0).abs() < 5.0, "end_ms={end_ms}");
+}
+
+#[test]
+fn mono_cli_multicore_resolution_and_memory_budget_end_to_end() {
+    let scratch = Scratch::new("mono-multicore-budget");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Synthesize a real 2-second mono WAV with 440 Hz + 1500 Hz tones.
+    let mono_frames = RATE as usize * 2;
+    let mono_path = root.join("mono_2s.wav");
+    let data_bytes = (mono_frames * 2) as u32;
+    let mut wav = Vec::with_capacity(mono_frames * 2 + 44);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(data_bytes + 36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&RATE.to_le_bytes());
+    wav.extend_from_slice(&(RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_bytes.to_le_bytes());
+    for frame in 0..mono_frames {
+        let t = frame as f64 / f64::from(RATE);
+        let s = (std::f64::consts::TAU * 440.0 * t).sin() * 0.4
+            + (std::f64::consts::TAU * 1500.0 * t).sin() * 0.35;
+        wav.extend_from_slice(&((s * 32_767.0).round() as i16).to_le_bytes());
+    }
+    fs::write(&mono_path, wav).expect("mono fixture written");
+    let source = mono_path.display().to_string();
+
+    // 1. CLI analyze with uncapped resolution (0x0) on mono audio runs across
+    // multiple CPU cores and returns every STFT frame and every FFT bin.
+    let analyzed = cli_ok(
+        &data,
+        &[
+            "--spectral-audio-editor",
+            &json!({
+                "action": "analyze",
+                "source": source,
+                "spectrogram_columns": 0,
+                "spectrogram_rows": 0,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(analyzed["channels"], json!(1));
+    let spec = &analyzed["spectrogram"];
+    let frame_count = spec["frame_count"].as_u64().unwrap();
+    let bin_count = spec["bin_count"].as_u64().unwrap();
+    assert!(frame_count > 128);
+    assert_eq!(bin_count, 1025);
+    assert_eq!(spec["columns"], json!(frame_count));
+    assert_eq!(spec["rows"], json!(bin_count));
+    let compute = &analyzed["compute"];
+    assert!(!compute["isa"].as_str().unwrap_or("").is_empty());
+    let host_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    if host_cpus > 1 {
+        assert!(compute["tasks"].as_u64().unwrap() > 1, "{compute}");
+        assert!(compute["threads"].as_u64().unwrap() > 1, "{compute}");
+        assert_eq!(compute["engine"], json!("cpu-multicore"));
+    }
+
+    // 2. Apply mono edit and stream-export WAV; verify multicore render,
+    // RIFF format tag, and measured attenuation on the read-back WAV.
+    let _ = cli_ok(
+        &data,
+        &[
+            "--spectral-audio-editor",
+            &json!({
+                "action": "attenuate",
+                "source": source,
+                "start_ms": 400.0,
+                "end_ms": 1400.0,
+                "low_hz": 1200.0,
+                "high_hz": 1800.0,
+                "gain_db": -24.0,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    let out_wav = root.join("mono_edited.wav");
+    let exported = cli_ok(
+        &data,
+        &[
+            "--spectral-audio-editor",
+            &json!({
+                "action": "export",
+                "source": source,
+                "output": out_wav.display().to_string(),
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(exported["streaming"], json!(true));
+    assert_eq!(exported["wav_format"], json!("riff"));
+    if host_cpus > 1 {
+        assert!(exported["compute"]["tasks"].as_u64().unwrap() > 1, "{exported}");
+        assert!(exported["compute"]["threads"].as_u64().unwrap() > 1, "{exported}");
+    }
+    let (_, orig_ch, orig_samples) = read_wav(&mono_path);
+    let (_, out_ch, out_samples) = read_wav(&out_wav);
+    assert_eq!(orig_ch, 1);
+    assert_eq!(out_ch, 1);
+    let before = goertzel_power(&segment(&orig_samples[0], 500.0, 1300.0), RATE, 1500.0);
+    let after = goertzel_power(&segment(&out_samples[0], 500.0, 1300.0), RATE, 1500.0);
+    assert!(after < before * 0.05, "mono CLI attenuation failed: {after} vs {before}");
+
+    // 3. R16 memory budget enforcement through the real CLI: a tight Standard
+    // ceiling refuses the uncapped analysis cleanly, and switching to YOLO lifts
+    // software budget caps so the exact same command succeeds.
+    let _ = cli_ok(
+        &data,
+        &[
+            "--settings-set",
+            r#"memory_budget={"mode":"standard","ceiling_bytes":65536}"#,
+        ],
+        &[],
+    );
+    let refused = cli_fails(
+        &data,
+        &[
+            "--spectral-audio-editor",
+            &json!({
+                "action": "analyze",
+                "source": source,
+                "spectrogram_columns": 0,
+                "spectrogram_rows": 0,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert!(
+        refused.contains("memory budget") || refused.contains("resident memory"),
+        "expected truthful R16 memory budget refusal, got: {refused}"
+    );
+
+    let _ = cli_ok(
+        &data,
+        &["--settings-set", r#"memory_budget={"mode":"yolo"}"#],
+        &[],
+    );
+    let yolo_ok = cli_ok(
+        &data,
+        &[
+            "--spectral-audio-editor",
+            &json!({
+                "action": "analyze",
+                "source": source,
+                "spectrogram_columns": 0,
+                "spectrogram_rows": 0,
+            })
+            .to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(yolo_ok["spectrogram"]["columns"], json!(frame_count));
+    assert_eq!(yolo_ok["spectrogram"]["rows"], json!(bin_count));
 }

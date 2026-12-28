@@ -2066,7 +2066,8 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "history_limit",
             ];
             match action {
-                "analyze" | "undo" | "redo" | "status" | "reset" | "preview" | "export" => {}
+                "analyze" => allowed.extend_from_slice(&["spectrogram_columns", "spectrogram_rows"]),
+                "undo" | "redo" | "status" | "reset" | "preview" | "export" => {}
                 "select" | "attenuate" | "remove" | "heal" => allowed
                     .extend_from_slice(&["start_ms", "end_ms", "low_hz", "high_hz", "channel"]),
                 other => return Err(format!("Unknown spectral audio editor action {other}")),
