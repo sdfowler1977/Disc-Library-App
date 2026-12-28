@@ -1775,6 +1775,8 @@ impl App {
                 self.settings_editing = None;
                 self.studio_settings.reset_user_overrides();
                 crate::overrides::remove_cli_override("memory_budget_mode");
+                crate::overrides::remove_cli_override("stream_max_buffer_frames");
+                crate::overrides::remove_cli_override("stream_max_fanout_frames");
                 crate::overrides::remove_cli_override("hardware_decode_enabled");
                 crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
                 crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
@@ -1790,7 +1792,9 @@ impl App {
                     self.studio_settings
                         .clear_layer(crate::settings_registry::Origin::CliOrServeSession, cap_key);
                 }
-                return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
+                return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).and_then(|()| {
+                    self.mcp.sync_remote(&self.studio_settings)?;
+                    self.mcp.sync_camera()?;
                     self.load_cap_selection();
                     let _ = crate::engine_cli::sync_memory_budget_settings();
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
@@ -1798,6 +1802,7 @@ impl App {
                     self.sync_window_scale();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
+                    Ok(())
                 }));
             }
             _ => {}
@@ -2017,6 +2022,26 @@ impl App {
                 if let Some(obj) = updated.as_object_mut() { obj.remove(field); }
                 return Some(self.save_scene_options(updated));
             }
+            if setting_key.starts_with("output.virtual_camera_") || setting_key.starts_with("studio.remote_") {
+                let mut candidate = self.studio_settings.clone();
+                candidate.clear_user_override(setting_key);
+                return Some((|| {
+                    let camera = setting_key.starts_with("output.virtual_camera_");
+                    if camera {
+                        self.mcp.validate_camera_settings(&candidate)?;
+                    }
+                    crate::engine_cli::save_runtime_settings(&candidate)?;
+                    self.studio_settings = candidate;
+                    self.refresh_settings_validation();
+                    if camera {
+                        self.mcp.sync_camera()?;
+                    } else {
+                        self.mcp.sync_remote(&self.studio_settings)?;
+                    }
+                    self.status = format!("Restored {setting_key} to its default.");
+                    Ok(())
+                })());
+            }
             self.studio_settings.clear_user_override(setting_key);
             if setting_key == "video.transition_kind" { self.sync_transition_selection(); }
             if crate::capture_select::is_capture_setting_key(setting_key) {
@@ -2029,6 +2054,12 @@ impl App {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
             match setting_key {
+                "stream.max_buffer_frames" => {
+                    crate::overrides::remove_cli_override("stream_max_buffer_frames");
+                }
+                "stream.max_fanout_frames" => {
+                    crate::overrides::remove_cli_override("stream_max_fanout_frames");
+                }
                 "hardware_decode.enabled" => {
                     crate::overrides::remove_cli_override("hardware_decode_enabled");
                 }

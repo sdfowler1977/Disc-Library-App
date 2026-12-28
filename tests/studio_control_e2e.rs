@@ -773,6 +773,48 @@ fn remote_command_limit_is_configurable_via_cli_settings_and_uncapped_in_yolo() 
 }
 
 #[test]
+fn fragmented_commands_share_one_budget_and_control_frames_stay_independent() {
+    let dir = data("fragmented");
+    let server = Server::with_args(&dir, &["--max-command-bytes", "64"]);
+    let mut client = server.client();
+    client.send(1, br#"{"jsonrpc":"2.0","#);
+    client.send(137, &[51; 125]);
+    assert_eq!(client.read(138), [51; 125]);
+    client.send(128, br#""id":7,"method":"studio_status"}"#);
+    let reply: Value = serde_json::from_slice(&client.read(129)).unwrap();
+    assert_eq!(reply["result"]["scene"]["name"], "Front");
+    client.send(1, &[b' '; 40]);
+    client.send(128, &[b' '; 25]);
+    assert_eq!(client.read(136), 1009u16.to_be_bytes());
+    let mut next = server.client();
+    next.send(129, br#"{"jsonrpc":"2.0","id":8,"method":"studio_status"}"#);
+    let reply: Value = serde_json::from_slice(&next.read(129)).unwrap();
+    assert_eq!(reply["result"]["remote"]["listening"], true);
+}
+
+#[test]
+fn failed_recorder_start_reports_the_source_error_and_allows_retry() {
+    let dir = data("start-failure");
+    let file = dir.join("capture-scenes");
+    let original = fs::read(&file).unwrap();
+    let mut scenes: Value = serde_json::from_slice(&original).unwrap();
+    scenes["scenes"][0]["layers"][0]["source"] =
+        json!({"kind":"image","id":dir.join("missing.ppm")});
+    fs::write(&file, scenes.to_string()).unwrap();
+    let server = Server::new(&dir);
+    let mut client = server.client();
+    let failed = client.request("capture_start", json!({"name":"missing"}));
+    assert!(failed["error"].is_object(), "{failed}");
+    let status = client.call("studio_status", json!({}));
+    assert_eq!(status["capture"]["running"], false);
+    assert_eq!(status["remote"]["listening"], true);
+    fs::write(&file, original).unwrap();
+    assert_eq!(client.call("capture_start", json!({"name":"retry"}))["running"], true);
+    let result = client.call("capture_stop", json!({}));
+    assert!(result["frames"].as_u64().unwrap() > 0);
+}
+
+#[test]
 fn failed_camera_configuration_preserves_previous_working_settings() {
     let _vcam_guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = data("camera-atomic");

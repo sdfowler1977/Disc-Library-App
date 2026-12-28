@@ -2253,6 +2253,9 @@ impl VirtualCamera {
                 });
             }
         }
+        if self.ring.len() < self.config.buffer_frames {
+            self.ring.try_reserve(1).map_err(|_| "Camera ring allocation failed")?;
+        }
         self.last_at_ms = Some(at_ms);
 
         let mut overwrote = false;
@@ -2354,6 +2357,9 @@ pub fn publish_live_vcam_frame_with_config(
     if needs_reinit {
         let mut cam = VirtualCamera::new(config.clone())?;
         cam.start()?;
+        // Release our old named device before opening the replacement.
+        // Otherwise a resize competes with this very producer.
+        drop(guard.take());
         *guard = Some(SharedLiveVcamState {
             camera: cam,
             config: config.clone(),
@@ -2377,6 +2383,10 @@ pub fn publish_live_vcam_frame_with_config(
 
     #[cfg(windows)]
     let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
+        Some(wvc) if !outcome.accepted => (
+            "studio_ring".to_string(), None, false,
+            format!("Picture dropped before device delivery. {}", wvc.status_label()),
+        ),
         Some(wvc) => match wvc.publish_bgra(
             config.width,
             config.height,
@@ -3232,12 +3242,15 @@ pub fn validate_request(action: &str, fields: &Map<String, Value>) -> R<()> {
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const MAX_DIMENSION: u32 = 16_384;
-pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
+// The encoder's picture dimensions are 16-bit and 4:2:0 uses even extents.
+// The driver takes an unsigned 32-bit bit rate in bits per second.
+pub const MAX_DIMENSION: u32 = u16::MAX as u32 - 1;
+pub const MAX_BITRATE_KBPS: u32 = u32::MAX / 1_000;
+// The streaming clock represents distinct presentation times in milliseconds.
 pub const MAX_FRAME_RATE: u32 = 1_000;
 pub const DEFAULT_MAX_BUFFER_FRAMES: u32 = 1_024;
 pub const DEFAULT_MAX_FANOUT_FRAMES: u32 = 10_000;
-pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 60;
+pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = u32::MAX;
 
 /// Runtime-configurable safety ceilings for connected streaming operations.
 ///
@@ -3497,10 +3510,8 @@ fn validate_codec(value: &str) -> R<String> {
 }
 
 fn validate_keyframe_interval(value: u32) -> R<u32> {
-    if value == 0 || value > MAX_KEYFRAME_INTERVAL_SECONDS {
-        return Err(format!(
-            "the streaming_outputs field 'keyframe_interval_seconds' must be between 1 and {MAX_KEYFRAME_INTERVAL_SECONDS}"
-        ));
+    if value == 0 {
+        return Err("the streaming_outputs field 'keyframe_interval_seconds' must be positive".into());
     }
     Ok(value)
 }
@@ -6611,6 +6622,11 @@ fn action_vcam(
     }
     let config = state.vcam.to_camera_config()?;
     if publish {
+        if let Some(limit) = limits.effective_max_buffer_frames() {
+            if config.buffer_frames > limit as usize {
+                return Err(format!("Camera buffer_frames exceeds the configured maximum of {limit}"));
+            }
+        }
         let report = runtime.publish_vcam(&config)?;
         state.vcam.published = report.accepted;
         Ok(json!({

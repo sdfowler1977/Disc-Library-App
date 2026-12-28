@@ -8783,7 +8783,9 @@ fn prune_streaming_outputs_secrets(state: &crate::streaming_outputs::OperationSt
 /// `streaming_outputs` settings write from MCP `settings_set` or GUI settings.
 pub(crate) fn prune_streaming_outputs_secrets_for_text(raw: &str) -> R<()> {
     let _lock = lock_studio_settings()?;
-    let parsed = crate::streaming_outputs::OperationState::from_text(raw)?;
+    let parsed = crate::streaming_outputs::OperationState::from_text_with_limits(
+        raw, crate::streaming_outputs::StreamingLimits::uncapped(),
+    )?;
     prune_streaming_outputs_secrets(&parsed)
 }
 
@@ -9967,6 +9969,12 @@ pub fn settings_command(args: &[String]) -> R<String> {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
             match row.key {
+                "stream.max_fanout_frames" => {
+                    crate::overrides::remove_cli_override("stream_max_fanout_frames");
+                }
+                "stream.max_buffer_frames" => {
+                    crate::overrides::remove_cli_override("stream_max_buffer_frames");
+                }
                 "hardware_decode.enabled" => {
                     crate::overrides::remove_cli_override("hardware_decode_enabled");
                 }
@@ -10015,7 +10023,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
             save_settings_store(&settings, &dir)?;
             if final_row.key == "streaming_outputs" {
                 if let Some(raw) = final_row.value.as_text() {
-                    if let Ok(parsed) = crate::streaming_outputs::OperationState::from_text(raw) {
+                    if let Ok(parsed) = crate::streaming_outputs::OperationState::from_text_with_limits(
+                        raw, crate::streaming_outputs::StreamingLimits::uncapped(),
+                    ) {
                         let _ = prune_streaming_outputs_secrets(&parsed);
                     }
                 }

@@ -66,6 +66,7 @@ const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
 struct LiveVcamState {
     camera: disc_library::streaming_outputs::VirtualCamera,
     config: CameraConfig,
+    memory: disc_library::memory_budget::BudgetLease,
 }
 
 static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
@@ -142,6 +143,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
     }
 
     fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame> {
+        let _scratch = picture_memory(width, height)?;
         if let Some(studio) = self.live_studio {
             if let Some(bgra_frame) = studio.latest_program_frame() {
                 if bgra_frame.width >= 2 && bgra_frame.height >= 2 {
@@ -165,6 +167,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
     }
 
     fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport> {
+        let _scratch = picture_memory(config.width, config.height)?;
         let live_bgra = self.live_studio.and_then(|s| s.latest_program_frame());
         let source = if live_bgra.is_some() {
             "live_studio_program"
@@ -179,6 +182,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             *guard = Some(LiveVcamState {
                 camera: cam,
                 config: config.clone(),
+                memory: disc_library::memory_budget::BudgetLease::empty(),
             });
         }
         let st = guard
@@ -186,6 +190,10 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             .ok_or("virtual camera ring failed to initialize")?;
         let seq = st.camera.published_frames();
         let format = config.preferred_format;
+        let retained = format.frame_size(config.width, config.height)
+            .and_then(|bytes| bytes.checked_mul((st.camera.queued_frames() + 1).min(config.buffer_frames)))
+            .ok_or("Camera ring size overflow")?;
+        st.memory.resize("studio.camera_ring", retained as u64, false)?;
         let bgra_bytes = match live_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
                 frame.bgra
@@ -229,7 +237,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         // A diagnostic ring write is distinct from device delivery. Only the
         // live camera owner may report an active OS device.
         let camera = self.live_studio.map(|studio| studio.camera_status()).unwrap_or_default();
-        let os_sink_active = camera.active && source == "live_studio_program";
+        let os_sink_active = camera.active && source == "live_studio_program" && outcome.accepted;
         let (sink_kind, os_device, sink_status) = if os_sink_active {
             ("program_camera".to_owned(), Some("Program camera".to_owned()), camera.detail)
         } else {
@@ -270,7 +278,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         // every hotkey dispatch produces an observable, durable state change.
         let (summary, details) = match dispatch.action {
             HotkeyAction::ToggleRecord => {
-                state.hotkey_state.recording_active = !state.hotkey_state.recording_active;
+                state.hotkey_state.recording_active = live_result.as_ref()
+                    .map_or(!state.hotkey_state.recording_active, |(_, v)| v["running"] == true);
                 let active = state.hotkey_state.recording_active;
                 (
                     if active {
@@ -286,7 +295,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleStream => {
-                state.hotkey_state.streaming_active = !state.hotkey_state.streaming_active;
+                state.hotkey_state.streaming_active = live_result.as_ref()
+                    .map_or(!state.hotkey_state.streaming_active, |(_, v)| v["running"] == true);
                 let active = state.hotkey_state.streaming_active;
                 (
                     if active {
@@ -303,7 +313,9 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleReplay => {
-                state.hotkey_state.replay_active = !state.hotkey_state.replay_active;
+                if !live_studio {
+                    state.hotkey_state.replay_active = !state.hotkey_state.replay_active;
+                }
                 let active = state.hotkey_state.replay_active;
                 (
                     if active {
@@ -321,21 +333,20 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
             HotkeyAction::ToggleScene => {
                 let mut switched_scene = None;
                 if !live_studio {
-                    if let Ok(mut scenes) = crate::screen_capture::studio::scene::SceneSet::load() {
-                        if !scenes.scenes.is_empty() {
-                            scenes.active = (scenes.active + 1) % scenes.scenes.len();
-                            let name = scenes.scenes[scenes.active].name.clone();
-                            let _ = scenes.save();
-                            switched_scene = Some(name);
-                        }
+                    let mut scenes = crate::screen_capture::studio::scene::SceneSet::load()?;
+                    if scenes.scenes.is_empty() {
+                        return Err("No scene is available to switch to".into());
                     }
+                    scenes.active = (scenes.active + 1) % scenes.scenes.len();
+                    scenes.save()?;
+                    switched_scene = Some(scenes.scenes[scenes.active].name.clone());
                 }
                 let summary = if let Some((ref live_msg, _)) = live_result {
                     live_msg.clone()
                 } else if let Some(ref name) = switched_scene {
                     format!("Switched active scene to {name}")
                 } else {
-                    "Scene toggle dispatched".to_string()
+                    return Err("No scene was selected".into());
                 };
                 (
                     summary,
@@ -347,7 +358,8 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 )
             }
             HotkeyAction::ToggleSource => {
-                state.hotkey_state.source_muted = !state.hotkey_state.source_muted;
+                state.hotkey_state.source_muted = live_result.as_ref()
+                    .map_or(!state.hotkey_state.source_muted, |(_, v)| v["muted"] == true);
                 let muted = state.hotkey_state.source_muted;
                 (
                     if muted {
@@ -403,7 +415,7 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         Ok(HotkeyDispatchReport {
             executed: true,
             live_studio,
-            summary,
+            summary: live_result.map_or(summary, |(message, _)| message),
             details,
         })
     }
@@ -847,6 +859,7 @@ impl Drop for SendLiveEncoder {
 }
 
 struct ProductDestinationSink {
+    _picture_memory: disc_library::memory_budget::BudgetLease,
     transport: ProductTransport,
     encoder: SendLiveEncoder,
     requested_codec: LiveVideoCodec,
@@ -918,6 +931,14 @@ fn encoder_preference_from_settings() -> EncoderPreference {
     }
 }
 
+fn picture_memory(width: u32, height: u32) -> R<disc_library::memory_budget::BudgetLease> {
+    // Working BGRA picture and conversion/output buffers. Reserve only for
+    // live work, never for the configured maximum number of queued frames.
+    let bytes = u64::from(width).checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(8)).ok_or("Picture size overflow")?;
+    disc_library::memory_budget::BudgetLease::reserve("studio.stream_picture", bytes, false)
+}
+
 impl ProductDestinationSink {
     fn connect(
         target: &TargetRecord,
@@ -930,6 +951,7 @@ impl ProductDestinationSink {
         let stream_cfg = StreamEncoderSettings::from_runtime_settings();
         let target_width = target.effective_width();
         let target_height = target.effective_height();
+        let picture_memory = picture_memory(target_width, target_height)?;
         let fps = fps.max(1);
         // Apply independent `stream.*` encoder settings as the authoritative
         // streaming defaults while preserving explicit per-target overrides.
@@ -941,7 +963,6 @@ impl ProductDestinationSink {
             bitrate_kbps.max(1)
         };
         let max_bitrate_kbps = stream_cfg.effective_max_bitrate_kbps(safe_bitrate);
-        let audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps.clamp(32, 512);
         let keyframe_interval_seconds = if stream_cfg.keyframe_interval_explicit
             && stream_cfg.keyframe_interval_sec > 0
             && target.keyframe_interval_seconds == 2
@@ -950,7 +971,8 @@ impl ProductDestinationSink {
         } else {
             target.keyframe_interval_seconds.max(1)
         };
-        let gop = fps.saturating_mul(keyframe_interval_seconds);
+        let gop = fps.checked_mul(keyframe_interval_seconds)
+            .ok_or("The keyframe interval exceeds the encoder frame counter")?;
         let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         let cpu_mv_threads = (cores / parallel_targets.max(1)).max(1);
         let effective_codec_str = if target.codec.trim().is_empty()
@@ -1006,8 +1028,12 @@ impl ProductDestinationSink {
                     value.as_int()
                 } else { None }
             });
-            let raw = explicit.unwrap_or(128);
-            if applications && raw > 576 {
+            let raw = if stream_cfg.audio_bitrate_explicit {
+                i64::from(stream_cfg.audio_bitrate_kbps)
+            } else {
+                explicit.unwrap_or(128)
+            };
+            if raw > 576 {
                 return Err("48 kHz stereo AAC-LC supports at most 576 kbps".into());
             }
             u32::try_from(if applications { raw.max(192) } else { raw })
@@ -1103,6 +1129,7 @@ impl ProductDestinationSink {
         };
 
         Ok(Self {
+            _picture_memory: picture_memory,
             transport,
             encoder,
             requested_codec,

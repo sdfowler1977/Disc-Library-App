@@ -3642,8 +3642,9 @@ impl Studio {
         };
         self.evaluate_event_playbooks(&event);
         if auto_record {
-            if let Ok(cap) = self.capture_start(None, None) {
-                result["recording"] = cap;
+            match self.capture_start(None, None) {
+                Ok(cap) => result["recording"] = cap,
+                Err(err) => result["recording_error"] = json!(err),
             }
         }
         Ok(result)
@@ -3673,15 +3674,19 @@ impl Studio {
         };
         self.evaluate_event_playbooks(&event);
         if stop_rec {
-            if let Ok(stopped_cap) = self.capture_stop() {
-                result["recording_stopped"] = stopped_cap;
+            match self.capture_stop() {
+                Ok(stopped_cap) => result["recording_stopped"] = stopped_cap,
+                Err(err) => result["recording_error"] = json!(err),
             }
         }
         Ok(result)
     }
 
     fn stream_toggle(&self, endpoint: Option<&str>) -> R<V> {
-        let running = self.lock().stream.is_some();
+        let running = {
+            let st = self.lock();
+            st.pending_stream.is_some() || st.stream.as_ref().is_some_and(|s| !s.handle.finished())
+        };
         if running {
             self.stream_stop()
         } else {
@@ -6186,30 +6191,15 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                 }
             }
             HotkeyAction::ToggleStream => {
-                let (streaming, has_endpoint) = {
-                    let st = self.lock();
-                    let ep = st
-                        .limits
-                        .get_text("stream.endpoint")
-                        .ok()
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| {
-                            st.limits
-                                .get_text("stream.server_url")
-                                .ok()
-                                .filter(|s| !s.trim().is_empty())
-                        });
-                    (st.stream.is_some(), ep.is_some())
-                };
-                if streaming {
-                    let res = self.stream_stop()?;
-                    Ok(Some(("Live studio stream stopped".into(), res)))
-                } else if has_endpoint {
-                    let res = self.stream_start(None)?;
-                    Ok(Some(("Live studio stream started".into(), res)))
+                let res = self.stream_toggle(None)?;
+                let message = if res["cancelling"] == true {
+                    "Cancelling stream startup"
+                } else if res["running"] == true {
+                    "Live studio stream started"
                 } else {
-                    Ok(None)
-                }
+                    "Live studio stream stopped"
+                };
+                Ok(Some((message.into(), res)))
             }
             HotkeyAction::ToggleScene => {
                 let next_scene = {
@@ -6227,7 +6217,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                         let res = self.scene_switch(&name)?;
                         Ok(Some((format!("Live studio switched scene to {name}"), res)))
                     }
-                    None => Ok(None),
+                    None => Err("No scene is available to switch to".into()),
                 }
             }
             HotkeyAction::ToggleSource => {
@@ -6259,7 +6249,7 @@ impl crate::streaming_backend::LiveStudioBridge for Studio {
                     )?;
                     Ok(Some(("Live studio replay clip saved".into(), res)))
                 } else {
-                    Ok(None)
+                    Err("No replay packets are available to save".into())
                 }
             }
             HotkeyAction::PushToTalk => {
@@ -9181,6 +9171,11 @@ impl App for Desktop {
                     None
                 };
                 let result = crate::engine_cli::settings_rpc(k, x)?;
+                if key == Some("studio.remote_max_command_bytes") {
+                    let limit = crate::engine_cli::runtime_settings()?
+                        .get_int("studio.remote_max_command_bytes").map_err(|e| e.to_string())?;
+                    self.remote_max_command_bytes.store(limit as u64, Ordering::Release);
+                }
                 if key == Some("memory_budget.mode") {
                     self.studio.clear_replay_mode_override();
                 }

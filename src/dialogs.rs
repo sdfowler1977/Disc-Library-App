@@ -3743,12 +3743,7 @@ impl App {
             })
         } else {
             crate::screen_capture::engine::start_capture_with_replay(
-            engine_mode,
-            &settings,
-            &out_dir,
-            &base_name,
-            Some(replay),
-            Some(control),
+                engine_mode, &settings, &out_dir, &base_name, Some(replay), Some(control),
             ).map(crate::capture::ActiveCapture::Engine)
         };
         let handle = match started {

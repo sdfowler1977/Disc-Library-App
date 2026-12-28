@@ -171,23 +171,31 @@ pub fn serve(
         let Ok(size_usize) = usize::try_from(size) else {
             break 1009;
         };
-        if let Some(max_bytes) = limit {
-            if size_usize > max_bytes
-                || (op < 8 && message.len().saturating_add(size_usize) > max_bytes)
-            {
-                break 1009;
-            }
+        if !matches!(op, 0 | 1 | 2 | 8 | 9 | 10) || (op < 8 && (op == 0) != fragmented) {
+            break 1002;
+        }
+        if op == 2 {
+            break 1003;
+        }
+        // Control frames are independent of the JSON command budget.
+        if op < 8 && limit.is_some_and(|max| message.len().saturating_add(size_usize) > max) {
+            break 1009;
         }
         let mut mask = [0u8; 4];
         input.read_exact(&mut mask).s()?;
-        let mut body = Vec::new();
-        if body.try_reserve_exact(size_usize).is_err() {
-            break 1009;
-        }
-        body.resize(size_usize, 0);
-        input.read_exact(&mut body).s()?;
-        for (i, b) in body.iter_mut().enumerate() {
-            *b ^= mask[i % 4];
+        // Grow only for bytes actually received, even in uncapped mode.
+        let mut control = Vec::new();
+        let body = if op < 8 { &mut message } else { &mut control };
+        let mut chunk = [0u8; 8192];
+        let mut offset = 0;
+        while offset < size_usize {
+            let len = chunk.len().min(size_usize - offset);
+            input.read_exact(&mut chunk[..len]).s()?;
+            if body.try_reserve(len).is_err() {
+                return send(&mut input.socket, 8, &1009u16.to_be_bytes());
+            }
+            body.extend(chunk[..len].iter().enumerate().map(|(i, b)| b ^ mask[(i + offset) % 4]));
+            offset += len;
         }
         if !live.load(Ordering::Acquire) {
             break 1001;
@@ -206,16 +214,11 @@ pub fn serve(
                         break 1007;
                     }
                 }
-                return send(&mut input.socket, 8, &body);
+                return send(&mut input.socket, 8, body);
             }
-            9 => send(&mut input.socket, 10, &body)?,
+            9 => send(&mut input.socket, 10, body)?,
             10 => {}
-            2 => break 1003,
-            0 | 1 if (op == 0) == fragmented => {
-                if message.try_reserve(body.len()).is_err() {
-                    break 1009;
-                }
-                message.extend_from_slice(&body);
+            0 | 1 => {
                 fragmented = !fin;
                 if fin {
                     if std::str::from_utf8(&message).is_err() {
@@ -223,7 +226,7 @@ pub fn serve(
                     }
                     let reply = response(app, &message);
                     send(&mut input.socket, 1, reply.to_string().as_bytes())?;
-                    message.clear();
+                    message = Vec::new();
                 }
             }
             _ => break 1002,
