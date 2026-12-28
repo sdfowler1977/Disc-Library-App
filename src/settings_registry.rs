@@ -4325,6 +4325,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "radiance_hdr_export",
+        "Radiance HDR image-sequence export (source, output_dir, compression, exposure, row_order, start_frame, end_frame, frame_rate, name_prefix, number_digits, number_start, background)",
+        r#"{"compression":"rle","exposure":1.0,"row_order":"top_down","frame_rate":"source","name_prefix":"frame","number_digits":4,"number_start":0,"background":"black"}"#,
+    ),
+    (
         "keyframe_motion",
         "Keyframe position, scale, rotation, opacity and crop",
         r#"{"degrees":0}"#,
@@ -4788,6 +4793,48 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "alpha_channel_export.background", "Background colour used when the alpha channel is discarded", ValueType::Text, Unit::None,
         SettingValue::Text("#000000".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.compression", "Radiance HDR pixel run-length encoding", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["rle", "none"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.exposure", "Radiance HDR exposure factor applied to the light values", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0),
+        Rule::NonNegative,
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.row_order", "Radiance HDR row order written into the files", ValueType::Text, Unit::Choice,
+        SettingValue::Text("top_down".into()),
+        Rule::Choice(&["top_down", "bottom_up"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.frame_rate", "Radiance HDR export frame rate; \"source\" keeps the source rate", ValueType::Text, Unit::None,
+        SettingValue::Text("source".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.name_prefix", "Radiance HDR file name prefix", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_digits", "Radiance HDR frame number zero-padding width", ValueType::Int, Unit::None,
+        SettingValue::Int(4),
+        Rule::BoundedInt { min: 1, max: 12 },
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.number_start", "Radiance HDR first frame number", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "radiance_hdr_export.background", "Radiance HDR background composited under translucent source pixels", ValueType::Text, Unit::Choice,
+        SettingValue::Text("black".into()),
+        Rule::Choice(&["black", "white"]),
+        BOTH_MODES, 2,
     ));
     for (key, label) in [
         ("time_remap.search_radius", "Motion search radius (automatic by default)"),
@@ -7227,6 +7274,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("time_remap.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "radiance_hdr_export"
+        || key.starts_with("radiance_hdr_export.")
         || key == "keyframe_motion"
         || key == "motion_graphics"
         || key == "preview_viewport"

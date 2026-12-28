@@ -56,6 +56,7 @@ pub mod color_scopes;
 pub mod overrides;
 pub mod pgs_subtitles;
 pub mod premiere_ingest;
+pub mod radiance_hdr;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;

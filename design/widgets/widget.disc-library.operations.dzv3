@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:75046380d2469ed63595a10ed3ef4457071fa7761d5f7fc4245716e482be36d6",
+  "content_digest": "sha256:84ac833a4ebdd27f445dd769fb740637bba1cd6a18bf8876210c0b513a859888",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -191,6 +191,23 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "radiance_hdr_export": {
+      "label": "Radiance HDR sequence",
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "compression:choice:rle|none",
+        "exposure:float",
+        "row_order:choice:top_down|bottom_up",
+        "start_frame:uint",
+        "end_frame:uint",
+        "frame_rate:text",
+        "name_prefix:text",
+        "number_digits:uint",
+        "number_start:uint",
+        "background:choice:black|white"
       ]
     },
     "keyframe_motion": {

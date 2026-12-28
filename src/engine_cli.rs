@@ -6079,6 +6079,9 @@ fn operation_defaults_inner(
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
     }
+    if name == "radiance_hdr_export" {
+        crate::radiance_hdr::validate_defaults(&values)?;
+    }
     if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
         | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
         | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
@@ -6118,6 +6121,11 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("radiance_hdr_export.") {
+        let mut map = serde_json::Map::new();
+        map.insert(field.to_owned(), value.to_json());
+        crate::radiance_hdr::validate_defaults(&map)?;
     }
     Ok(())
 }
@@ -6645,6 +6653,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "transport_srt" => Some("srt."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "radiance_hdr_export" => Some("radiance_hdr_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
@@ -7242,6 +7251,7 @@ pub(crate) fn run_operation(
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "radiance_hdr_export" => crate::radiance_hdr::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))

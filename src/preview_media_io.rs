@@ -1602,6 +1602,10 @@ pub fn read_source_frame_with_chunk(
         return Ok(frame);
     }
 
+    if head_len >= 10 && &magic[..10] == b"#?RADIANCE" {
+        return read_hdr(path, resident_bytes);
+    }
+
     // Specialized video / broadcast / VHS container magic signatures.
     if head_len >= 9 && &magic[0..9] == b"DISCTAPE1" {
         return crate::preview_av_codecs::read_disctape_frame(path, selector, resident_bytes);
@@ -3847,6 +3851,72 @@ fn read_pam(path: &Path, resident: usize) -> Result<FrameData, String> {
         resident,
     )?;
     frame.decode.workers = frame.decode.workers.max(conv_workers);
+    frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
+    Ok(frame)
+}
+
+/// Read a Radiance HDR picture as a still source. The decoded light values
+/// ride a 16-bit carrier: pictures that reach past 1.0 travel on the PQ curve
+/// against the 10000 nit reference, and pictures that stay at or below 1.0
+/// travel as linear light.
+fn read_hdr(path: &Path, resident: usize) -> Result<FrameData, String> {
+    let bytes = reserve_file_within_budget(path, resident)?;
+    let decoded = crate::radiance_hdr::decode(&bytes)?;
+    let peak = decoded
+        .pixels
+        .iter()
+        .flat_map(|pixel| pixel.iter().copied())
+        .fold(0.0f64, f64::max);
+    let hdr = peak > 1.0;
+    let pixels = decoded.pixels.len();
+    let mut rgba16 = reserve_u16_buffer(pixels * 4, resident)?;
+    for (pixel, channels) in rgba16.chunks_exact_mut(4).zip(decoded.pixels.iter()) {
+        for (channel, light) in pixel.iter_mut().zip(channels) {
+            let light = light.max(0.0);
+            let signal = if hdr {
+                TransferFunction::PerceptualQuantiser
+                    .from_linear(light / crate::hdr_color::QUANTISER_PEAK)
+            } else {
+                light.min(1.0)
+            };
+            *channel = (signal * 65_535.0).round().clamp(0.0, 65_535.0) as u16;
+        }
+        pixel[3] = 65_535;
+    }
+    let peak_with_file = bytes
+        .len()
+        .saturating_add(rgba16.len().saturating_mul(std::mem::size_of::<u16>()));
+    drop(bytes);
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "radiance_hdr".to_owned(),
+        codec: "rgbe".to_owned(),
+        bit_depth: 16,
+        channels: 3,
+        has_alpha: false,
+        ..Default::default()
+    };
+    let color = ColorMetadata {
+        primaries: if hdr { "bt2020" } else { "bt709" }.to_owned(),
+        transfer: if hdr { "pq" } else { "linear" }.to_owned(),
+        matrix: "rgb".to_owned(),
+        range: "full".to_owned(),
+        space: if hdr { "bt2020" } else { "srgb" }.to_owned(),
+        hdr,
+        content_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        display_peak_nits: if hdr { 1000.0 } else { 100.0 },
+        ..Default::default()
+    };
+    let mut frame = FrameData::from_leased_rgba16(
+        decoded.width,
+        decoded.height,
+        rgba16,
+        16,
+        false,
+        color,
+        media,
+        resident,
+    )?;
     frame.decode.peak_bytes = frame.decode.peak_bytes.max(peak_with_file);
     Ok(frame)
 }
