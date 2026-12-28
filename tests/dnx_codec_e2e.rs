@@ -658,3 +658,231 @@ fn the_coded_stream_survives_a_container_round_trip() {
     assert_eq!(probe["frames"], json!(3));
     assert!(bare.len() > 0);
 }
+
+/// Regression: bare VC-3 streams must carry real SMPTE ST 2019-1 headers
+/// (`00 00 02 80 ...` and `60 0D C0 DE` EOF), never the private `VC3\x01`
+/// header or 4-byte length prefix, and MOV must use `AVdh`/`AVdn`.
+#[test]
+fn bare_stream_uses_smpte_vc3_bitstream_not_private_header() {
+    let scratch = ScratchDir::new("smpte_header");
+    let source = scratch.path().join("source.yuv");
+    write_real_picture(&source, 320, 240, 2);
+    let stream = scratch.path().join("out.vc3");
+    let _ = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "frames": 2,
+            "width": 320,
+            "height": 240,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+        }),
+    );
+    let bytes = fs::read(&stream).unwrap();
+    assert!(bytes.len() >= 644, "bare stream too short: {}", bytes.len());
+    assert_ne!(&bytes[0..4], b"VC3\x01", "bare stream wrote private VC3\\x01 magic");
+    assert_ne!(&bytes[4..8], b"VC3\x01", "bare stream wrote length-prefixed private VC3\\x01 magic");
+    assert_eq!(&bytes[0..4], &[0x00, 0x00, 0x02, 0x80], "bare stream missing SMPTE VC-3 header prefix");
+    assert_eq!(&bytes[bytes.len() - 4..], &[0x60, 0x0D, 0xC0, 0xDE], "bare stream missing SMPTE VC-3 EOF marker");
+}
+
+/// Regression: missing source on encode must return an explicit error and
+/// write no output file (R5), never synthesize gradient frames.
+#[test]
+fn missing_source_on_encode_is_refused_without_creating_output() {
+    let scratch = ScratchDir::new("missing_source");
+    let output = scratch.path().join("should_not_exist.vc3");
+    let error = cli_err(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "output": output.to_string_lossy(),
+            "frames": 1,
+            "width": 64,
+            "height": 64,
+            "chroma": "422",
+            "bitrate_mbps": 36,
+        }),
+    );
+    assert!(
+        error.to_ascii_lowercase().contains("source"),
+        "expected missing-source refusal, got: {error}"
+    );
+    assert!(!output.exists(), "refused encode must not create output file");
+}
+
+/// Regression: alpha must accept independent alpha input (not clone luma) and
+/// decode must write all 4 planes (Y, Cb, Cr, Alpha).
+#[test]
+fn alpha_preserves_independent_alpha_plane_and_writes_four_planes_on_decode() {
+    let scratch = ScratchDir::new("alpha_four_planes");
+    let width = 320usize;
+    let height = 240usize;
+    let source = scratch.path().join("source.yuv");
+    write_real_picture(&source, width, height, 1);
+    let alpha_path = scratch.path().join("alpha.raw");
+    let mut alpha_in = vec![0u8; width * height];
+    for row in 0..height {
+        for col in 0..width {
+            // Deliberately uncorrelated with luma: horizontal stripe bands.
+            alpha_in[row * width + col] = if (row / 30) % 2 == 0 { 220 } else { 35 };
+        }
+    }
+    fs::write(&alpha_path, &alpha_in).unwrap();
+
+    let stream = scratch.path().join("alpha.vc3");
+    let _ = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "alpha_source": alpha_path.to_string_lossy(),
+            "output": stream.to_string_lossy(),
+            "frames": 1,
+            "width": width,
+            "height": height,
+            "chroma": "444",
+            "alpha": true,
+            "bitrate_mbps": 365,
+        }),
+    );
+    let decoded_path = scratch.path().join("alpha_decoded.raw");
+    let decode = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "decode",
+            "source": stream.to_string_lossy(),
+            "output": decoded_path.to_string_lossy(),
+        }),
+    );
+    assert_eq!(decode["alpha"], json!(true));
+    let raw = fs::read(&decoded_path).unwrap();
+    let expected = 4 * width * height;
+    assert_eq!(
+        raw.len(),
+        expected,
+        "4:4:4+alpha decode must write all 4 planes ({expected} bytes), got {}",
+        raw.len()
+    );
+    let dec_alpha = &raw[3 * width * height..4 * width * height];
+    let dec_y = &raw[0..width * height];
+    let diff_from_input: f64 = dec_alpha
+        .iter()
+        .zip(alpha_in.iter())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+        .sum::<f64>()
+        / (width * height) as f64;
+    let diff_from_luma: f64 = dec_alpha
+        .iter()
+        .zip(dec_y.iter())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+        .sum::<f64>()
+        / (width * height) as f64;
+    assert!(
+        diff_from_input < 8.0,
+        "decoded alpha diverged from input alpha (MAE={diff_from_input:.2})"
+    );
+    assert!(
+        diff_from_luma > 30.0,
+        "decoded alpha looks cloned from luma (MAE vs luma={diff_from_luma:.2})"
+    );
+}
+
+/// Regression: container=vc3, max_slice_bytes, 16-bit depth, 4:2:0 chroma,
+/// and 4,097+ frames in MOV container must all work truthfully.
+#[test]
+fn container_vc3_max_slice_bytes_extended_formats_and_over_4096_frames() {
+    let scratch = ScratchDir::new("wiring_and_4097");
+    let source = scratch.path().join("source.yuv");
+    write_real_picture(&source, 320, 240, 1);
+
+    // container=vc3 must succeed
+    let vc3_out = scratch.path().join("explicit_vc3.vc3");
+    let rep = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": vc3_out.to_string_lossy(),
+            "container": "vc3",
+            "frames": 1,
+            "width": 320,
+            "height": 240,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+        }),
+    );
+    assert!(rep["bytes"].as_u64().unwrap_or(0) >= 644);
+
+    // max_slice_bytes must measurably affect coded output
+    let tight = scratch.path().join("tight.vc3");
+    let loose = scratch.path().join("loose.vc3");
+    let _ = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": tight.to_string_lossy(),
+            "frames": 1,
+            "width": 320,
+            "height": 240,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+            "max_slice_bytes": 64,
+        }),
+    );
+    let _ = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": source.to_string_lossy(),
+            "output": loose.to_string_lossy(),
+            "frames": 1,
+            "width": 320,
+            "height": 240,
+            "chroma": "422",
+            "bitrate_mbps": 145,
+            "max_slice_bytes": 1000000,
+        }),
+    );
+    assert_ne!(
+        fs::read(&tight).unwrap(),
+        fs::read(&loose).unwrap(),
+        "max_slice_bytes had no effect on encoded output"
+    );
+
+    // 16-bit and 4:2:0 settings must be accepted
+    let s16 = cli_ok(scratch.path(), &json!({"action": "settings", "bit_depth": 16}));
+    assert_eq!(s16["settings"]["bit_depth"], json!(16));
+    let s420 = cli_ok(scratch.path(), &json!({"action": "settings", "chroma": "420"}));
+    assert_eq!(s420["settings"]["chroma"], json!("420"));
+
+    // 4,097-frame MOV must preserve and report all 4,097 frames (no 4,096 cap)
+    let src_4097 = scratch.path().join("many.yuv");
+    write_real_picture(&src_4097, 32, 16, 4097);
+    let mov_4097 = scratch.path().join("many.mov");
+    let enc_4097 = cli_ok(
+        scratch.path(),
+        &json!({
+            "action": "encode",
+            "source": src_4097.to_string_lossy(),
+            "output": mov_4097.to_string_lossy(),
+            "frames": 4097,
+            "width": 32,
+            "height": 16,
+            "chroma": "422",
+            "bitrate_mbps": 36,
+            "rate_control": false,
+            "quantisation_scale": 8,
+        }),
+    );
+    assert_eq!(enc_4097["report"]["frames"], json!(4097));
+    let probe_4097 = cli_ok(
+        scratch.path(),
+        &json!({"action": "probe", "source": mov_4097.to_string_lossy()}),
+    );
+    assert_eq!(probe_4097["frames"], json!(4097));
+}
