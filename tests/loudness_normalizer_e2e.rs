@@ -1484,3 +1484,299 @@ fn lossy_output_after_metrics_are_measured_from_encoded_delivery() {
         "after.seconds ({reported_after_seconds}) must match decoded MP3 duration ({master_seconds})"
     );
 }
+
+#[test]
+fn overwrite_rejection_preserves_existing_destination_intact() {
+    let scratch = Scratch::new("overwrite-preserve");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+
+    // Valid existing WAV destination.
+    let preserve_wav = root.join("preserve.wav");
+    write_wav(
+        &preserve_wav,
+        &stereo_programme(0.18, 440.0, 0.05, 880.0),
+        2,
+        RATE,
+    );
+    let original_wav_bytes = fs::read(&preserve_wav).expect("existing WAV reads");
+
+    // Exact audit reproduction: format=mp3 against .wav output with overwrite=true
+    // must report the per-file error and preserve the existing file byte-for-byte.
+    let mismatch = normalize(
+        &scratch.data(),
+        &json!({
+            "source": &source,
+            "output": &preserve_wav,
+            "format": "mp3",
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(
+        mismatch["summary"],
+        json!({"sources": 1, "written": 0, "failed": 1})
+    );
+    let err = mismatch["files"][0]["error"]
+        .as_str()
+        .expect("format mismatch error");
+    assert!(
+        err.contains("does not match output extension"),
+        "unexpected mismatch error: {err}"
+    );
+    assert!(
+        preserve_wav.is_file(),
+        "rejected overwrite must not delete existing {}",
+        preserve_wav.display()
+    );
+    assert_eq!(
+        fs::read(&preserve_wav).unwrap(),
+        original_wav_bytes,
+        "rejected overwrite must leave existing destination bytes intact"
+    );
+
+    // A later-stage write_media failure (invalid MP3 bitrate) with overwrite=true
+    // must also preserve an existing MP3 destination intact.
+    let preserve_mp3 = root.join("preserve.mp3");
+    let seed = normalize(
+        &scratch.data(),
+        &json!({
+            "source": &source,
+            "output": &preserve_mp3,
+            "format": "mp3",
+            "bitrate_kbps": 128,
+        }),
+    );
+    assert_eq!(seed["summary"]["written"], json!(1));
+    let original_mp3_bytes = fs::read(&preserve_mp3).expect("existing MP3 reads");
+
+    let bad_bitrate = normalize(
+        &scratch.data(),
+        &json!({
+            "source": &source,
+            "output": &preserve_mp3,
+            "format": "mp3",
+            "bitrate_kbps": 5,
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(
+        bad_bitrate["summary"],
+        json!({"sources": 1, "written": 0, "failed": 1})
+    );
+    let br_err = bad_bitrate["files"][0]["error"]
+        .as_str()
+        .expect("bitrate error");
+    assert!(br_err.contains("bitrate_kbps"), "unexpected error: {br_err}");
+    assert_eq!(
+        fs::read(&preserve_mp3).unwrap(),
+        original_mp3_bytes,
+        "rejected bitrate overwrite must preserve existing MP3 bytes"
+    );
+
+    // Valid overwrite replaces the destination atomically with normalized audio.
+    let valid_overwrite = normalize(
+        &scratch.data(),
+        &json!({
+            "source": &source,
+            "output": &preserve_wav,
+            "format": "wav",
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(
+        valid_overwrite["summary"],
+        json!({"sources": 1, "written": 1, "failed": 0})
+    );
+    let (samples, ch, rate) = read_wav(&preserve_wav);
+    let lufs = gated_integrated_lufs(&samples, ch, rate);
+    assert!(
+        (lufs - -23.0).abs() <= 0.5,
+        "valid overwrite must write normalized audio: got {lufs}"
+    );
+
+    // No stray staging files left behind.
+    let stray: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".loudness-stage-"))
+        .collect();
+    assert!(stray.is_empty(), "stray staging files found: {stray:?}");
+}
+
+#[test]
+fn oversized_bitrate_kbps_is_rejected_without_wrapping() {
+    let scratch = Scratch::new("bitrate-overflow");
+    let root = scratch.path();
+    let source = quiet_programme_wav(root);
+    let out_mp3 = root.join("overflow.mp3");
+
+    // Exact audit reproduction: 2^32 + 128 must be refused instead of wrapping to 128.
+    let req = json!({
+        "source": &source,
+        "output": &out_mp3,
+        "format": "mp3",
+        "bitrate_kbps": 4_294_967_424u64,
+    })
+    .to_string();
+    let failure = cli_fails(&scratch.data(), &["--loudness-normalizer", &req], &[]);
+    assert!(
+        failure.contains("bitrate_kbps"),
+        "overflow bitrate_kbps must fail explicitly: {failure}"
+    );
+    assert!(
+        !out_mp3.exists(),
+        "rejected overflow bitrate_kbps must not write {}",
+        out_mp3.display()
+    );
+
+    // Saved settings must also reject overflowing bitrate_kbps.
+    let settings_failure = cli_fails(
+        &scratch.data(),
+        &[
+            "--settings-set",
+            r#"loudness_normalizer={"bitrate_kbps":4294967424}"#,
+        ],
+        &[],
+    );
+    assert!(
+        settings_failure.contains("bitrate_kbps"),
+        "saved overflow bitrate_kbps must fail: {settings_failure}"
+    );
+
+    // Served MCP surface schema must bound bitrate_kbps to u32::MAX and refuse overflow.
+    let server = Server::start(&scratch.data());
+    let tools = server.tools_list()["tools"]
+        .as_array()
+        .expect("tools list")
+        .clone();
+    let tool = tools
+        .iter()
+        .find(|t| t["name"] == json!("loudness_normalizer"))
+        .expect("loudness_normalizer tool");
+    assert_eq!(
+        tool["inputSchema"]["properties"]["bitrate_kbps"]["maximum"],
+        json!(u32::MAX)
+    );
+    let bad_call = server.call(
+        "loudness_normalizer",
+        json!({
+            "source": &source,
+            "output": &out_mp3,
+            "format": "mp3",
+            "bitrate_kbps": 4_294_967_424u64,
+        }),
+    );
+    assert_eq!(bad_call["isError"], json!(true), "{bad_call}");
+    assert!(!out_mp3.exists());
+}
+
+#[test]
+fn standard_memory_budget_enforces_pre_read_and_aggregate_batch_while_yolo_lifts_caps() {
+    let scratch = Scratch::new("memory-budget-r16");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let mut sources = Vec::new();
+    for idx in 0..4 {
+        let p = root.join(format!("prog_{idx}.wav"));
+        write_wav(
+            &p,
+            &stereo_programme(0.03 + 0.005 * idx as f64, 1_000.0, 0.015, 250.0),
+            2,
+            RATE,
+        );
+        sources.push(p);
+    }
+
+    // 6s stereo 48 kHz WAV = 576,000 samples -> ~23.0 MB working set per file.
+    // 1. Set Standard ceiling to 8 MB: single file must be refused BEFORE reading.
+    let set_tight = cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=8000000"],
+        &[],
+    );
+    assert_eq!(set_tight["value"], json!(8_000_000));
+
+    let refused_out = root.join("refused-tight.wav");
+    let tight = normalize(
+        &data,
+        &json!({
+            "source": &sources[0],
+            "output": &refused_out,
+        }),
+    );
+    assert_eq!(
+        tight["summary"],
+        json!({"sources": 1, "written": 0, "failed": 1})
+    );
+    let err = tight["files"][0]["error"]
+        .as_str()
+        .expect("memory budget error");
+    assert!(
+        err.contains("memory budget"),
+        "tight ceiling must return truthful memory budget error: {err}"
+    );
+    assert!(!refused_out.exists());
+
+    // 2. Same 8 MB Standard ceiling with yolo:true must lift software budget caps and succeed.
+    let yolo_out = root.join("yolo-uncapped-tight.wav");
+    let yolo = normalize(
+        &data,
+        &json!({
+            "source": &sources[0],
+            "output": &yolo_out,
+            "yolo": true,
+        }),
+    );
+    assert_eq!(
+        yolo["summary"],
+        json!({"sources": 1, "written": 1, "failed": 0})
+    );
+    assert_eq!(yolo["software_caps_lifted"], json!(true));
+    assert!(yolo["memory_ceiling_bytes"].is_null());
+    assert!(yolo_out.is_file());
+    let (ys, ych, yrate) = read_wav(&yolo_out);
+    assert!((gated_integrated_lufs(&ys, ych, yrate) - -23.0).abs() <= 0.5);
+
+    // 3. Set Standard ceiling to 28 MB (fits 1 file ~23 MB, NOT 4 concurrent ~92 MB).
+    // Running all 4 files with workers:4 must coordinate aggregate memory cleanly
+    // and write all 4 valid normalized files without exceeding the ceiling.
+    let set_batch = cli_ok(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=28000000"],
+        &[],
+    );
+    assert_eq!(set_batch["value"], json!(28_000_000));
+
+    let batch_dir = root.join("batch-bounded");
+    fs::create_dir_all(&batch_dir).unwrap();
+    let batch = normalize(
+        &data,
+        &json!({
+            "sources": &sources,
+            "output_directory": &batch_dir,
+            "workers": 4,
+        }),
+    );
+    assert_eq!(
+        batch["summary"],
+        json!({"sources": 4, "written": 4, "failed": 0}),
+        "aggregate-bounded batch must succeed cleanly: {batch}"
+    );
+    assert_eq!(batch["resource_mode"], json!("standard"));
+    assert_eq!(batch["memory_ceiling_bytes"], json!(28_000_000));
+    for idx in 0..4 {
+        let out = batch_dir.join(format!("prog_{idx}.wav"));
+        assert!(out.is_file(), "{} must be written", out.display());
+        let (s, ch, rate) = read_wav(&out);
+        let lufs = gated_integrated_lufs(&s, ch, rate);
+        assert!(
+            (lufs - -23.0).abs() <= 0.5,
+            "prog_{idx} must land on -23 LUFS: {lufs}"
+        );
+    }
+
+    // 4. Verify budget status remains healthy in Standard mode after failures and batch.
+    let status = cli_ok(&data, &["--memory-budget-status"], &[]);
+    assert_eq!(status["mode"], json!("Standard"));
+}

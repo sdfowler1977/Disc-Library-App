@@ -29,8 +29,10 @@
 
 use disc_library::audio_codecs::AudioFormat;
 use serde_json::{json, Map, Value};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 pub type R<T> = Result<T, String>;
 
@@ -496,19 +498,13 @@ impl ResourcePlan {
         topology
     }
 
-    fn check_working_memory(&self, sample_count: usize, channels: usize) -> R<()> {
+    fn check_working_memory(&self, bytes: u64, scope: &str) -> R<()> {
         let Some(ceiling) = self.memory_ceiling_bytes else {
             return Ok(());
         };
-        // Estimate transient working buffers: input/boosted/limited f32 plus
-        // K-weighted f64 planes, frame power, and true-peak envelope.
-        let frames = sample_count / channels.max(1);
-        let bytes = (sample_count as u128)
-            .saturating_mul(24)
-            .saturating_add((frames as u128).saturating_mul(24));
-        if bytes > u128::from(ceiling) {
+        if bytes > ceiling {
             return Err(format!(
-                "working buffers need ~{bytes} bytes, exceeding the {} memory budget of {ceiling} bytes (select Performance or YOLO mode to lift software budget caps)",
+                "{scope} needs ~{bytes} bytes, exceeding the {} memory budget of {ceiling} bytes (select Performance or YOLO mode to lift software budget caps)",
                 self.mode.label()
             ));
         }
@@ -516,13 +512,509 @@ impl ResourcePlan {
     }
 }
 
-/// The computation topology one measurement spreads its work across.
-#[allow(dead_code)]
-fn measurement_topology(
-    workers: usize,
+/// Estimated peak transient working-set bytes for normalizing a single
+/// soundtrack of `sample_count` samples across `channels`, plus carried video
+/// buffers (`video_bytes`).
+fn working_memory_bytes(sample_count: u64, channels: usize, video_bytes: u64) -> u64 {
+    let frames = sample_count / (channels.max(1) as u64);
+    // Transient buffers live at peak inside `normalize_programme` /
+    // `normalize_once` / `limit_to_ceiling`: input `f32` (4B) + active pass
+    // `working` `f32` (4B) + `boosted`/`pre_limit` `f32` (4B) + channel `f64`
+    // planes (8B) + limited `f32` (4B) = 24 bytes/sample, plus per-frame
+    // power/envelope/gain arrays (32 bytes/frame) and any carried video payload.
+    sample_count
+        .saturating_mul(24)
+        .saturating_add(frames.saturating_mul(32))
+        .saturating_add(video_bytes)
+}
+
+/// Estimated peak transient bytes to read and measure a delivered file on disk
+/// (without running the multi-pass normalizer).
+fn delivered_measure_memory_bytes(path: &Path) -> R<u64> {
+    let probe = probe_source_memory(path, false)?;
+    let measure_peak = probe
+        .sample_count
+        .saturating_mul(16)
+        .saturating_add(probe.frames.saturating_mul(24));
+    Ok(probe.read_peak_bytes.max(measure_peak))
+}
+
+/// Exact resident byte footprint of video payloads carried on a `MediaProgram`.
+fn video_program_bytes(program: &crate::audio_io::MediaProgram) -> u64 {
+    let compressed = program.video_compressed.as_ref().map_or(0u64, |v| {
+        let samples: u64 = v
+            .samples
+            .iter()
+            .fold(0u64, |acc, s| acc.saturating_add(s.len() as u64));
+        samples
+            .saturating_add(v.config_record.len() as u64)
+            .saturating_add((v.durations.len() as u64).saturating_mul(4))
+            .saturating_add((v.composition_offsets.len() as u64).saturating_mul(4))
+            .saturating_add(v.keyframes.len() as u64)
+            .saturating_add(
+                v.pts_ms
+                    .as_ref()
+                    .map_or(0u64, |pts| (pts.len() as u64).saturating_mul(8)),
+            )
+    });
+    let decoded = program.video_decoded.as_ref().map_or(0u64, |v| {
+        v.frames
+            .iter()
+            .fold(0u64, |acc, f| acc.saturating_add(f.len() as u64))
+    });
+    compressed.saturating_add(decoded)
+}
+
+/// Lightweight header-only memory estimate computed before reading any audio
+/// payload into RAM.
+#[derive(Debug, Clone, Copy)]
+struct SourceMemoryProbe {
+    read_peak_bytes: u64,
+    work_peak_bytes: u64,
+    sample_count: u64,
+    frames: u64,
+}
+
+impl SourceMemoryProbe {
+    fn peak_bytes(self) -> u64 {
+        self.read_peak_bytes.max(self.work_peak_bytes)
+    }
+}
+
+fn read_prefix(file: &mut std::fs::File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        let n = file.read(&mut buf[read..])?;
+        if n == 0 {
+            break;
+        }
+        read += n;
+    }
+    Ok(read)
+}
+
+fn probe_wav_header(
+    file: &mut std::fs::File,
+    file_bytes: u64,
+    source: &Path,
+) -> R<Option<(u64, usize)>> {
+    file.seek(SeekFrom::Start(12))
+        .map_err(|e| format!("{}: {e}", source.display()))?;
+    let mut channels: Option<usize> = None;
+    let mut bits_per_sample: Option<u16> = None;
+    let mut data_bytes: Option<u64> = None;
+    let mut pos = 12u64;
+    let mut chunks_scanned = 0usize;
+    while pos + 8 <= file_bytes && chunks_scanned < 256 {
+        chunks_scanned += 1;
+        let mut hdr = [0u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        pos += 8;
+        let size = u64::from(u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        if size > file_bytes.saturating_sub(pos) {
+            return Err(format!(
+                "{}: WAV chunk size ({size} bytes) exceeds file size ({file_bytes} bytes)",
+                source.display()
+            ));
+        }
+        match &hdr[0..4] {
+            b"fmt " if size >= 16 => {
+                let mut fmt = [0u8; 16];
+                file.read_exact(&mut fmt)
+                    .map_err(|e| format!("{}: {e}", source.display()))?;
+                channels = Some(usize::from(u16::from_le_bytes([fmt[2], fmt[3]])));
+                bits_per_sample = Some(u16::from_le_bytes([fmt[14], fmt[15]]));
+                let rem = size - 16 + (size & 1);
+                if rem > 0 {
+                    file.seek(SeekFrom::Current(rem as i64))
+                        .map_err(|e| format!("{}: {e}", source.display()))?;
+                }
+            }
+            b"data" => {
+                data_bytes = Some(size);
+                let skip = size + (size & 1);
+                if skip > 0 {
+                    file.seek(SeekFrom::Current(skip as i64))
+                        .map_err(|e| format!("{}: {e}", source.display()))?;
+                }
+            }
+            _ => {
+                let skip = size + (size & 1);
+                if skip > 0 {
+                    file.seek(SeekFrom::Current(skip as i64))
+                        .map_err(|e| format!("{}: {e}", source.display()))?;
+                }
+            }
+        }
+        pos = pos.saturating_add(size).saturating_add(size & 1);
+        if channels.is_some() && bits_per_sample.is_some() && data_bytes.is_some() {
+            break;
+        }
+    }
+    if let (Some(ch), Some(bits), Some(data_len)) = (channels, bits_per_sample, data_bytes) {
+        if ch > 0 && bits >= 8 {
+            let bytes_per_sample = u64::from(bits / 8).max(1);
+            return Ok(Some((data_len / bytes_per_sample, ch)));
+        }
+    }
+    Ok(None)
+}
+
+fn probe_aiff_header(
+    file: &mut std::fs::File,
+    file_bytes: u64,
+    source: &Path,
+) -> R<Option<(u64, usize)>> {
+    file.seek(SeekFrom::Start(12))
+        .map_err(|e| format!("{}: {e}", source.display()))?;
+    let mut pos = 12u64;
+    let mut chunks_scanned = 0usize;
+    while pos + 8 <= file_bytes && chunks_scanned < 256 {
+        chunks_scanned += 1;
+        let mut hdr = [0u8; 8];
+        if file.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        pos += 8;
+        let size = u64::from(u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]));
+        if size > file_bytes.saturating_sub(pos) {
+            break;
+        }
+        if &hdr[0..4] == b"COMM" && size >= 6 {
+            let mut comm = [0u8; 6];
+            file.read_exact(&mut comm)
+                .map_err(|e| format!("{}: {e}", source.display()))?;
+            let ch = usize::from(u16::from_be_bytes([comm[0], comm[1]]));
+            let frames = u64::from(u32::from_be_bytes([comm[2], comm[3], comm[4], comm[5]]));
+            if ch > 0 {
+                return Ok(Some((frames.saturating_mul(ch as u64), ch)));
+            }
+            break;
+        }
+        let skip = size + (size & 1);
+        if skip > 0 {
+            file.seek(SeekFrom::Current(skip as i64))
+                .map_err(|e| format!("{}: {e}", source.display()))?;
+        }
+        pos = pos.saturating_add(skip);
+    }
+    Ok(None)
+}
+
+fn probe_flac_header(file: &mut std::fs::File) -> Option<(u64, usize)> {
+    file.seek(SeekFrom::Start(4)).ok()?;
+    let mut block = [0u8; 38];
+    file.read_exact(&mut block).ok()?;
+    let block_type = block[0] & 0x7F;
+    let len = ((block[1] as usize) << 16) | ((block[2] as usize) << 8) | (block[3] as usize);
+    if block_type != 0 || len < 34 {
+        return None;
+    }
+    let info = &block[4..38];
+    let channels = usize::from(((info[12] >> 1) & 0x07) + 1);
+    let total_samples = ((u64::from(info[13] & 0x0F)) << 32)
+        | (u64::from(info[14]) << 24)
+        | (u64::from(info[15]) << 16)
+        | (u64::from(info[16]) << 8)
+        | u64::from(info[17]);
+    if total_samples > 0 {
+        Some((total_samples.saturating_mul(channels as u64), channels))
+    } else {
+        None
+    }
+}
+
+/// Probe `source` using only file metadata and small container/stream headers
+/// so oversized inputs are refused before reading full payloads into RAM.
+fn probe_source_memory(source: &Path, downmix_requested: bool) -> R<SourceMemoryProbe> {
+    let meta = std::fs::metadata(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{}: source is not a regular file", source.display()));
+    }
+    let file_bytes = meta.len();
+    let mut file = std::fs::File::open(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let mut head = [0u8; 16];
+    let head_len = read_prefix(&mut file, &mut head)
+        .map_err(|e| format!("{}: {e}", source.display()))?;
+    let prefix = &head[..head_len];
+
+    let apply_dims = |sample_count: u64, channels: usize, read_multiplier: u64| -> SourceMemoryProbe {
+        let frames = sample_count / (channels.max(1) as u64);
+        let decoded_pcm_bytes = sample_count.saturating_mul(4);
+        let read_peak_bytes = file_bytes
+            .saturating_mul(read_multiplier)
+            .saturating_add(decoded_pcm_bytes);
+        let (eff_samples, eff_channels) = if downmix_requested && channels > 2 {
+            (frames.saturating_mul(2), 2)
+        } else {
+            (sample_count, channels)
+        };
+        let work_peak_bytes = working_memory_bytes(eff_samples, eff_channels, 0)
+            .max(decoded_pcm_bytes.saturating_add(eff_samples.saturating_mul(4)));
+        SourceMemoryProbe {
+            read_peak_bytes,
+            work_peak_bytes,
+            sample_count: eff_samples,
+            frames,
+        }
+    };
+
+    if prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WAVE" {
+        if let Some((samples, ch)) = probe_wav_header(&mut file, file_bytes, source)? {
+            // `audio_mastering::read_wave` reads file bytes and extracts the
+            // data chunk before decoding to f32 samples.
+            return Ok(apply_dims(samples, ch, 2));
+        }
+    } else if prefix.len() >= 12
+        && &prefix[..4] == b"FORM"
+        && (&prefix[8..12] == b"AIFF" || &prefix[8..12] == b"AIFC")
+    {
+        if let Some((samples, ch)) = probe_aiff_header(&mut file, file_bytes, source)? {
+            return Ok(apply_dims(samples, ch, 1));
+        }
+    } else if prefix.len() >= 4 && &prefix[..4] == b"fLaC" {
+        if let Some((samples, ch)) = probe_flac_header(&mut file) {
+            return Ok(apply_dims(samples, ch, 1));
+        }
+    }
+
+    // Compressed elementary streams and video containers whose full decoded PCM
+    // length is discovered on decode: reserve a conservative pre-read footprint
+    // upfront (so oversized files never start reading), then sync to the exact
+    // decoded footprint immediately after `read_media`.
+    let compressed_audio = (prefix.len() >= 4 && &prefix[..4] == b"OggS")
+        || prefix.starts_with(b"ID3")
+        || (prefix.len() >= 7 && prefix[0] == 0x0B && prefix[1] == 0x77)
+        || (prefix.len() >= 2 && prefix[0] == 0xFF && (prefix[1] & 0xE0) == 0xE0);
+    let read_peak_bytes = if compressed_audio {
+        file_bytes.saturating_mul(4)
+    } else {
+        file_bytes.saturating_mul(2)
+    };
+    Ok(SourceMemoryProbe {
+        read_peak_bytes,
+        work_peak_bytes: read_peak_bytes,
+        sample_count: 0,
+        frames: 0,
+    })
+}
+
+/// Outcome of growing an active reservation after decoding a compressed file.
+enum ResizeFailure {
+    /// The file alone cannot fit under the active ceiling (fail immediately).
+    OverCeiling(String),
+    /// Another concurrent worker in this batch currently holds the needed
+    /// headroom; caller should drop decoded buffers, release, and re-acquire.
+    Contention,
+}
+
+#[derive(Debug, Default)]
+struct BatchMemoryState {
+    reserved_bytes: u64,
+    active_leases: usize,
+    peak_reserved_bytes: u64,
+}
+
+/// Aggregate R16 memory coordinator shared across all concurrent workers of one
+/// normalization run, backed by the process-wide `memory_budget::BudgetLease`
+/// residency ledger.
+///
+/// In Standard and Performance modes:
+/// - Any single file whose required memory exceeds the ceiling (or available
+///   process headroom when no other batch worker is active) is refused before
+///   reading or allocating.
+/// - Concurrent batch workers wait on a condition variable when aggregate
+///   in-flight reservations would exceed the ceiling, so combined transient
+///   memory never crosses the active policy bound.
+///
+/// In YOLO mode, software budget caps are lifted per R16.
+struct BatchMemoryCoordinator {
+    mode_label: &'static str,
+    ceiling_bytes: Option<u64>,
     yolo: bool,
-) -> crate::media_pipeline::compute::ComputeTopology {
-    ResourcePlan::resolve(workers, yolo).topology(None)
+    state: Mutex<BatchMemoryState>,
+    released: Condvar,
+}
+
+impl BatchMemoryCoordinator {
+    fn new(plan: &ResourcePlan) -> Self {
+        Self {
+            mode_label: plan.mode.label(),
+            ceiling_bytes: plan.memory_ceiling_bytes,
+            yolo: plan.effective_yolo,
+            state: Mutex::new(BatchMemoryState::default()),
+            released: Condvar::new(),
+        }
+    }
+
+    fn acquire<'a>(&'a self, scope: &str, bytes: u64) -> R<BatchMemoryReservation<'a>> {
+        if self.yolo || bytes == 0 {
+            return Ok(BatchMemoryReservation::uncapped(self));
+        }
+        let Some(ceiling) = self.ceiling_bytes else {
+            return Ok(BatchMemoryReservation::uncapped(self));
+        };
+        if bytes > ceiling {
+            return Err(format!(
+                "{scope} needs ~{bytes} bytes, exceeding the {} memory budget of {ceiling} bytes (select Performance or YOLO mode to lift software budget caps)",
+                self.mode_label
+            ));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let next_total = state.reserved_bytes.saturating_add(bytes);
+            if next_total > ceiling {
+                if state.active_leases > 0 {
+                    state = self.released.wait(state).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                return Err(format!(
+                    "{scope} needs ~{bytes} bytes, exceeding the {} memory budget of {ceiling} bytes (select Performance or YOLO mode to lift software budget caps)",
+                    self.mode_label
+                ));
+            }
+            match crate::memory_budget::BudgetLease::reserve(scope, bytes, false) {
+                Ok(lease) => {
+                    state.reserved_bytes = next_total;
+                    state.active_leases += 1;
+                    if state.reserved_bytes > state.peak_reserved_bytes {
+                        state.peak_reserved_bytes = state.reserved_bytes;
+                    }
+                    return Ok(BatchMemoryReservation {
+                        coordinator: self,
+                        lease,
+                        reserved_bytes: bytes,
+                        active: true,
+                    });
+                }
+                Err(err) => {
+                    if state.active_leases > 0 {
+                        state = self.released.wait(state).unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    return Err(format!(
+                        "{err} (select Performance or YOLO mode to lift software budget caps)"
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn peak_reserved_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peak_reserved_bytes
+    }
+
+    #[cfg(test)]
+    fn current_reserved_bytes(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reserved_bytes
+    }
+}
+
+/// RAII reservation held by one in-flight file inside a [`BatchMemoryCoordinator`].
+struct BatchMemoryReservation<'a> {
+    coordinator: &'a BatchMemoryCoordinator,
+    lease: crate::memory_budget::BudgetLease,
+    reserved_bytes: u64,
+    active: bool,
+}
+
+impl<'a> BatchMemoryReservation<'a> {
+    fn uncapped(coordinator: &'a BatchMemoryCoordinator) -> Self {
+        Self {
+            coordinator,
+            lease: crate::memory_budget::BudgetLease::empty(),
+            reserved_bytes: 0,
+            active: false,
+        }
+    }
+
+    fn resize(&mut self, scope: &str, new_bytes: u64) -> Result<(), ResizeFailure> {
+        if self.coordinator.yolo {
+            return Ok(());
+        }
+        let Some(ceiling) = self.coordinator.ceiling_bytes else {
+            return Ok(());
+        };
+        if new_bytes == self.reserved_bytes {
+            return Ok(());
+        }
+        if new_bytes > ceiling {
+            return Err(ResizeFailure::OverCeiling(format!(
+                "{scope} needs ~{new_bytes} bytes, exceeding the {} memory budget of {ceiling} bytes (select Performance or YOLO mode to lift software budget caps)",
+                self.coordinator.mode_label
+            )));
+        }
+        let mut state = self
+            .coordinator
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if new_bytes < self.reserved_bytes {
+            let freed = self.reserved_bytes - new_bytes;
+            let _ = self.lease.resize(scope, new_bytes, false);
+            state.reserved_bytes = state.reserved_bytes.saturating_sub(freed);
+            self.reserved_bytes = new_bytes;
+            self.coordinator.released.notify_all();
+            return Ok(());
+        }
+        let delta = new_bytes - self.reserved_bytes;
+        let next_total = state.reserved_bytes.saturating_add(delta);
+        if next_total > ceiling {
+            if state.active_leases > 1 {
+                return Err(ResizeFailure::Contention);
+            }
+            return Err(ResizeFailure::OverCeiling(format!(
+                "{scope} needs ~{new_bytes} bytes, exceeding the {} memory budget of {ceiling} bytes (select Performance or YOLO mode to lift software budget caps)",
+                self.coordinator.mode_label
+            )));
+        }
+        match self.lease.resize(scope, new_bytes, false) {
+            Ok(()) => {
+                state.reserved_bytes = next_total;
+                if state.reserved_bytes > state.peak_reserved_bytes {
+                    state.peak_reserved_bytes = state.reserved_bytes;
+                }
+                self.reserved_bytes = new_bytes;
+                Ok(())
+            }
+            Err(err) => {
+                if state.active_leases > 1 {
+                    Err(ResizeFailure::Contention)
+                } else {
+                    Err(ResizeFailure::OverCeiling(format!(
+                        "{err} (select Performance or YOLO mode to lift software budget caps)"
+                    )))
+                }
+            }
+        }
+    }
+}
+
+impl Drop for BatchMemoryReservation<'_> {
+    fn drop(&mut self) {
+        self.lease.release();
+        if self.active {
+            let mut state = self
+                .coordinator
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            state.reserved_bytes = state.reserved_bytes.saturating_sub(self.reserved_bytes);
+            state.active_leases = state.active_leases.saturating_sub(1);
+            self.active = false;
+            self.reserved_bytes = 0;
+            self.coordinator.released.notify_all();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -919,19 +1411,6 @@ fn measure_with_topology(
     measure_planes(&planes, channels, sample_rate, settings, peaks)
 }
 
-/// Measure one programme from its interleaved samples.
-#[allow(dead_code)]
-pub fn measure(
-    samples: &[f32],
-    channels: usize,
-    sample_rate: u32,
-    settings: &MeasureSettings,
-    workers: usize,
-) -> R<Measurement> {
-    let topology = measurement_topology(workers, false);
-    measure_with_topology(samples, channels, sample_rate, settings, &topology)
-}
-
 // ---------------------------------------------------------------------------
 // The limiter and the range shaping
 // ---------------------------------------------------------------------------
@@ -1140,6 +1619,7 @@ fn limit_to_ceiling(
         measurement.peak_kernel_window,
     )?;
     let envelope = true_peak_envelope(&planes, channels, &kernel, topology);
+    drop(planes);
     let lookahead = ((sample_rate as f64 * settings.lookahead_ms) / 1000.0).round() as usize;
     let attack = follower_coefficient(sample_rate, settings.attack_ms.max(0.01));
     let release = follower_coefficient(sample_rate, settings.release_ms.max(0.01));
@@ -1179,6 +1659,7 @@ fn limit_to_ceiling(
     // Re-check oversampled true peak of the limited waveform so inter-sample
     // peaks cannot slip past the ceiling, applying a static trim backstop if
     // needed.
+    drop(envelope);
     let limited_planes = split_planes(&limited, channels);
     let post_true_peak = true_peak_amplitude(&limited_planes, channels, &kernel, topology);
     let trim = if post_true_peak > ceiling && post_true_peak > 0.0 {
@@ -1396,6 +1877,7 @@ fn normalize_once(
     let peaks = peaks_of(&boosted, channels, &request.measure, topology)?;
     let boosted_reading =
         measure_planes(&planes, channels, sample_rate, &request.measure, peaks)?;
+    drop(planes);
 
     let (shaped, ratio) = shape_range(
         &power,
@@ -1404,6 +1886,7 @@ fn normalize_once(
         &request.measure,
         boosted_reading.range_lu,
     )?;
+    drop(power);
     let pre_limit = if !shaped.is_empty() {
         let mut mixed = boosted;
         for (frame, frame_gain) in shaped.iter().enumerate() {
@@ -1465,7 +1948,7 @@ fn normalize_programme(
     })?;
     let mut gain_db = request.target_lufs - integrated;
     let mut passes: Vec<PassRecord> = Vec::new();
-    let mut working = samples.to_vec();
+    let mut working = Vec::new();
     let mut measured = before.clone();
     let mut receipt = CeilingReceipt {
         reduction_db: 0.0,
@@ -1676,8 +2159,12 @@ fn count_of(input: &Value, key: &str) -> R<Option<u64>> {
                     Err(format!("{key} carries a number that is not finite"))
                 } else if f < 0.0 {
                     Err(format!("{key} carries {f}, which is negative"))
+                } else if f.fract() != 0.0 {
+                    Err(format!("{key} carries {f}, which is not a whole number"))
+                } else if f >= 18_446_744_073_709_551_616.0 {
+                    Err(format!("{key} carries {f}, which exceeds whole-number range"))
                 } else {
-                    Ok(Some(f.round() as u64))
+                    Ok(Some(f as u64))
                 }
             } else {
                 Err(format!("{key} carries a number that is not finite"))
@@ -1876,6 +2363,15 @@ fn request_of(input: &Value) -> R<Request> {
                 .map_err(|_| "the track index exceeds host address range".to_string())
         })
         .transpose()?;
+    let bitrate_kbps = match count_of(input, "bitrate_kbps")? {
+        Some(value) => u32::try_from(value).map_err(|_| {
+            format!(
+                "bitrate_kbps {value} exceeds the maximum supported value ({})",
+                u32::MAX
+            )
+        })?,
+        None => 0,
+    };
     Ok(Request {
         sources,
         output,
@@ -1887,7 +2383,7 @@ fn request_of(input: &Value) -> R<Request> {
         downmix: flag_of(input, "downmix", false)?,
         format,
         resolved_format,
-        bitrate_kbps: count_of(input, "bitrate_kbps")?.unwrap_or(0) as u32,
+        bitrate_kbps,
         overwrite: flag_of(input, "overwrite", false)?,
         strip_metadata: flag_of(input, "strip_metadata", true)?,
         workers,
@@ -1997,6 +2493,7 @@ pub fn operation(input: &Value) -> R<Value> {
     } else {
         plan.effective_workers
     };
+    let memory = BatchMemoryCoordinator::new(&plan);
 
     let outcomes: Vec<R<Value>> = if batch_workers <= 1 || source_count <= 1 {
         let topology = plan.topology(Some(per_file_workers));
@@ -2004,7 +2501,9 @@ pub fn operation(input: &Value) -> R<Value> {
             .sources
             .iter()
             .zip(outputs.iter())
-            .map(|(source, output)| normalize_source(source, output, &request, &plan, &topology))
+            .map(|(source, output)| {
+                normalize_source(source, output, &request, &plan, &memory, &topology)
+            })
             .collect()
     } else {
         let slots: Vec<std::sync::Mutex<Option<R<Value>>>> = (0..source_count)
@@ -2017,6 +2516,7 @@ pub fn operation(input: &Value) -> R<Value> {
                 let slots = &slots;
                 let request = &request;
                 let plan = &plan;
+                let memory = &memory;
                 let outputs = &outputs;
                 scope.spawn(move || {
                     let topology = plan.topology(Some(per_file_workers));
@@ -2030,6 +2530,7 @@ pub fn operation(input: &Value) -> R<Value> {
                             &outputs[index],
                             request,
                             plan,
+                            memory,
                             &topology,
                         );
                         *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
@@ -2099,70 +2600,257 @@ pub fn operation(input: &Value) -> R<Value> {
     Ok(document)
 }
 
+static STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Build a unique sibling staging path in `output`'s parent directory carrying
+/// the exact same file extension so `audio_io::write_media` validates, encodes,
+/// and verifies the staged delivery before any existing destination is replaced.
+fn stage_output_path(output: &Path) -> PathBuf {
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let parent = output.parent().unwrap_or_else(|| Path::new(""));
+    let name = match output.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if !ext.is_empty() => format!(".loudness-stage-{pid}-{seq}.{ext}"),
+        _ => format!(".loudness-stage-{pid}-{seq}"),
+    };
+    parent.join(name)
+}
+
+/// RAII cleanup guard removing a temporary staging file unless explicitly disarmed.
+struct StagedFileGuard(Option<PathBuf>);
+
+impl StagedFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagedFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Atomically replace `destination` with `staged`, preserving any existing
+/// destination intact if replacement fails.
+fn replace_file_atomically(staged: &Path, destination: &Path) -> R<()> {
+    #[cfg(unix)]
+    {
+        std::fs::rename(staged, destination)
+            .map_err(|e| format!("Cannot replace {}: {e}", destination.display()))
+    }
+    #[cfg(not(unix))]
+    {
+        if destination.exists() || std::fs::symlink_metadata(destination).is_ok() {
+            let backup = stage_output_path(destination);
+            std::fs::rename(destination, &backup)
+                .map_err(|e| format!("Cannot stage existing {}: {e}", destination.display()))?;
+            if let Err(err) = std::fs::rename(staged, destination) {
+                let _ = std::fs::rename(&backup, destination);
+                return Err(format!("Cannot replace {}: {err}", destination.display()));
+            }
+            let _ = std::fs::remove_file(&backup);
+            Ok(())
+        } else {
+            std::fs::rename(staged, destination)
+                .map_err(|e| format!("Cannot write {}: {e}", destination.display()))
+        }
+    }
+}
+
+/// Decode `source`, select and extract the requested track without extra clones,
+/// and sync the active [`BatchMemoryReservation`] to the exact decoded working
+/// footprint. If a compressed file expands past the pre-read estimate while
+/// another concurrent batch worker holds headroom, drops buffers, releases the
+/// reservation, acquires the exact footprint cleanly, and retries once.
+fn decode_and_reserve_source<'a>(
+    source: &Path,
+    request: &Request,
+    plan: &ResourcePlan,
+    memory: &'a BatchMemoryCoordinator,
+) -> R<(
+    crate::audio_mastering::Soundtrack,
+    usize,
+    Option<crate::audio_io::CompressedVideo>,
+    Option<crate::audio_io::DecodedVideo>,
+    BatchMemoryReservation<'a>,
+)> {
+    let initial_bytes = probe_source_memory(source, request.downmix)?.peak_bytes();
+    plan.check_working_memory(initial_bytes, "loudness_normalizer:source")?;
+    let mut required_bytes = initial_bytes;
+    let mut attempt = 0u8;
+
+    loop {
+        let mut reservation = memory.acquire("loudness_normalizer:source", required_bytes)?;
+        let program = crate::audio_io::read_media(source)?;
+        let video_bytes = video_program_bytes(&program);
+        let crate::audio_io::MediaProgram {
+            video_compressed,
+            video_decoded,
+            mut audio,
+        } = program;
+        if audio.is_empty() {
+            return Err(format!("{} carries no audio track", source.display()));
+        }
+        let index = request.track.unwrap_or(0);
+        if index >= audio.len() {
+            return Err(format!(
+                "{} carries {} audio tracks, so track {index} does not exist",
+                source.display(),
+                audio.len()
+            ));
+        }
+        let track = audio.remove(index);
+        // Drop unselected tracks immediately so they do not stay resident.
+        drop(audio);
+
+        let frames = (track.samples.len() / track.channels.max(1)) as u64;
+        let (eff_samples, eff_channels) = if request.downmix && track.channels > 2 {
+            (frames.saturating_mul(2), 2)
+        } else {
+            (track.samples.len() as u64, track.channels)
+        };
+        let exact_working_bytes = working_memory_bytes(eff_samples, eff_channels, video_bytes)
+            .max(
+                ((track.samples.len() as u64).saturating_mul(4))
+                    .saturating_add(eff_samples.saturating_mul(4))
+                    .saturating_add(video_bytes),
+            );
+        plan.check_working_memory(exact_working_bytes, "loudness_normalizer:working")?;
+
+        match reservation.resize("loudness_normalizer:working", exact_working_bytes) {
+            Ok(()) => {
+                return Ok((track, index, video_compressed, video_decoded, reservation));
+            }
+            Err(ResizeFailure::OverCeiling(err)) => return Err(err),
+            Err(ResizeFailure::Contention) if attempt == 0 => {
+                // Free decoded buffers and current lease before waiting for
+                // the full exact working budget, preventing deadlocks across
+                // concurrent workers decoding compressed streams.
+                drop(track);
+                drop(video_compressed);
+                drop(video_decoded);
+                drop(reservation);
+                required_bytes = exact_working_bytes;
+                attempt += 1;
+            }
+            Err(ResizeFailure::Contention) => {
+                return Err(format!(
+                    "loudness_normalizer:working needs ~{exact_working_bytes} bytes, exceeding available {} memory headroom",
+                    plan.mode.label()
+                ));
+            }
+        }
+    }
+}
+
 /// Read, normalize, write, and re-measure the delivered file for one source.
 fn normalize_source(
     source: &Path,
     output: &Path,
     request: &Request,
     plan: &ResourcePlan,
+    memory: &BatchMemoryCoordinator,
     topology: &crate::media_pipeline::compute::ComputeTopology,
 ) -> R<Value> {
-    let program = crate::audio_io::read_media(source)?;
-    let mut tracks = program.audio.clone();
-    if tracks.is_empty() {
-        return Err(format!("{} carries no audio track", source.display()));
-    }
-    let index = request.track.unwrap_or(0);
-    if index >= tracks.len() {
+    // Validate destination format/extension and destination path safety before
+    // reading media or touching any existing file on disk.
+    let _output_format = AudioFormat::resolve_output(output, request.format.as_deref())?;
+    if output.is_dir() || std::fs::symlink_metadata(output).is_ok_and(|m| m.is_dir()) {
         return Err(format!(
-            "{} carries {} audio tracks, so track {index} does not exist",
-            source.display(),
-            tracks.len()
+            "Output path {} is a directory and cannot be overwritten",
+            output.display()
         ));
     }
-    let track = tracks.remove(index);
+    if !request.overwrite && (output.exists() || std::fs::symlink_metadata(output).is_ok()) {
+        return Err(format!(
+            "Output must be a new path: {} already exists or is a dangling symlink",
+            output.display()
+        ));
+    }
+
+    let (track, index, video_compressed, video_decoded, mut reservation) =
+        decode_and_reserve_source(source, request, plan, memory)?;
+    let sample_rate = track.sample_rate;
+    let language = track.language;
+    let track_name = track.name;
     let (samples, channels) = if request.downmix && track.channels > 2 {
-        (downmix(&track.samples, track.channels), 2)
+        let mixed = downmix(&track.samples, track.channels);
+        drop(track.samples);
+        (mixed, 2)
     } else {
-        (track.samples.clone(), track.channels)
+        (track.samples, track.channels)
     };
-    plan.check_working_memory(samples.len(), channels)?;
     let (mut result, working) =
-        normalize_programme(&samples, channels, track.sample_rate, request, topology)?;
+        normalize_programme(&samples, channels, sample_rate, request, topology)?;
+    drop(samples);
     result.source = source.to_path_buf();
     result.output = Some(output.to_path_buf());
     result.track = index;
 
-    let mut normalized =
-        crate::audio_mastering::Soundtrack::new(track.sample_rate, channels, working);
-    normalized.language = track.language;
+    let mut normalized = crate::audio_mastering::Soundtrack::new(sample_rate, channels, working);
+    normalized.language = language;
     // A request that strips metadata leaves the track with no descriptive text
     // at all, so an encoder string cannot travel into the delivery.
     normalized.name = if request.strip_metadata {
         String::new()
     } else {
-        track.name.clone()
+        track_name
     };
     let mut replacement = crate::audio_io::MediaProgram::audio_only(vec![normalized]);
     // Carry the picture through unchanged so a video source stays a video
     // source and only its sound is normalized.
-    replacement.video_compressed = program.video_compressed.clone();
-    replacement.video_decoded = program.video_decoded.clone();
+    replacement.video_compressed = video_compressed;
+    replacement.video_decoded = video_decoded;
 
-    if request.overwrite && output.exists() {
-        std::fs::remove_file(output).map_err(|e| format!("Cannot replace the output: {e}"))?;
-    }
+    // When `overwrite` is true, stage and verify the delivery in a sibling
+    // temporary file with the same extension before replacing `output`, so any
+    // format, bitrate, codec, verification, or post-encode measurement failure
+    // leaves an existing destination completely untouched.
+    let (staged_path, mut staged_guard) = if request.overwrite {
+        if let Some(parent) = output.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Cannot create output directory: {e}"))?;
+            }
+        }
+        let staged = stage_output_path(output);
+        (Some(staged.clone()), Some(StagedFileGuard::new(staged)))
+    } else {
+        (None, None)
+    };
+    let write_target = staged_path.as_deref().unwrap_or(output);
     let receipt = crate::audio_io::write_media(
-        output,
+        write_target,
         &replacement,
         request.format.as_deref(),
         request.bitrate_kbps,
     )?;
+    // Release the working/encoded program buffers before re-reading the written
+    // file for post-encode verification.
+    drop(replacement);
+
+    let post_bytes = delivered_measure_memory_bytes(write_target)?;
+    plan.check_working_memory(post_bytes, "loudness_normalizer:verify")?;
+    match reservation.resize("loudness_normalizer:verify", post_bytes) {
+        Ok(()) => {}
+        Err(ResizeFailure::OverCeiling(err)) => return Err(err),
+        Err(ResizeFailure::Contention) => {
+            drop(reservation);
+            reservation = memory.acquire("loudness_normalizer:verify", post_bytes)?;
+        }
+    }
 
     // Decode the encoded delivered file and measure its actual loudness, range,
     // and true peak so the audit metrics reflect the written delivery (including
     // quantization or lossy codec changes) rather than pre-encode working PCM.
-    let delivered_program = crate::audio_io::read_media(output)?;
+    let delivered_program = crate::audio_io::read_media(write_target)?;
     let delivered_track = delivered_program.audio.first().ok_or_else(|| {
         format!(
             "{} carries no decodable audio track after writing",
@@ -2176,6 +2864,16 @@ fn normalize_source(
         &request.measure,
         topology,
     )?;
+    let delivered_channels = delivered_track.channels;
+    let delivered_sample_rate = delivered_track.sample_rate;
+    drop(delivered_program);
+    drop(reservation);
+
+    if let (Some(staged), Some(mut guard)) = (staged_path, staged_guard.take()) {
+        replace_file_atomically(&staged, output)?;
+        guard.disarm();
+    }
+
     if request.process.limit && delivered_after.true_peak_dbtp > request.process.ceiling_db + 0.05 {
         result.warnings.push(format!(
             "encoded {} delivery measured {:.2} dBTP after codec quantization (ceiling {:.2} dBTP)",
@@ -2184,8 +2882,8 @@ fn normalize_source(
             request.process.ceiling_db
         ));
     }
-    result.channels = delivered_track.channels;
-    result.sample_rate = delivered_track.sample_rate;
+    result.channels = delivered_channels;
+    result.sample_rate = delivered_sample_rate;
     result.after = delivered_after;
 
     result.warnings.push(format!(
@@ -2222,6 +2920,27 @@ pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Test-only helper building a measurement topology without shipping dead
+    /// wrapper code in the production binary.
+    fn measurement_topology(
+        workers: usize,
+        yolo: bool,
+    ) -> crate::media_pipeline::compute::ComputeTopology {
+        ResourcePlan::resolve(workers, yolo).topology(None)
+    }
+
+    /// Test-only convenience wrapper around `measure_with_topology`.
+    fn measure(
+        samples: &[f32],
+        channels: usize,
+        sample_rate: u32,
+        settings: &MeasureSettings,
+        workers: usize,
+    ) -> R<Measurement> {
+        let topology = measurement_topology(workers, false);
+        measure_with_topology(samples, channels, sample_rate, settings, &topology)
+    }
 
     /// A tone long enough for the filter and the gate to settle and for the
     /// measurement to be meaningful.
@@ -2499,5 +3218,190 @@ mod tests {
         let input = json!({"source": "/tmp/x.wav", "profile": "custom"});
         let error = request_of(&input).unwrap_err();
         assert!(error.contains("target_lufs"), "{error}");
+    }
+
+    #[test]
+    fn bitrate_kbps_rejects_u32_overflow_instead_of_wrapping() {
+        // 2^32 + 128 previously wrapped silently to 128 via `as u32`.
+        let wrapped = json!({
+            "source": "in.wav",
+            "output": "out.mp3",
+            "format": "mp3",
+            "bitrate_kbps": 4_294_967_424u64,
+        });
+        let err = request_of(&wrapped).expect_err("2^32 + 128 must be rejected");
+        assert!(err.contains("bitrate_kbps"), "{err}");
+
+        let max_u64 = json!({
+            "source": "in.wav",
+            "output": "out.mp3",
+            "bitrate_kbps": u64::MAX,
+        });
+        assert!(request_of(&max_u64).is_err());
+
+        let fractional = json!({
+            "source": "in.wav",
+            "output": "out.mp3",
+            "bitrate_kbps": 128.5,
+        });
+        assert!(request_of(&fractional).is_err());
+
+        let mut saved = Map::new();
+        saved.insert("bitrate_kbps".into(), json!(4_294_967_424u64));
+        let saved_err = validate_defaults(&saved).expect_err("saved overflow must be rejected");
+        assert!(saved_err.contains("bitrate_kbps"), "{saved_err}");
+
+        let valid = request_of(&json!({
+            "source": "in.wav",
+            "output": "out.mp3",
+            "format": "mp3",
+            "bitrate_kbps": 128,
+        }))
+        .unwrap();
+        assert_eq!(valid.bitrate_kbps, 128);
+    }
+
+    #[test]
+    fn batch_memory_coordinator_enforces_aggregate_ceiling_and_refuses_oversized_before_read() {
+        let dir = crate::overrides::TestDataDir::new("loudness-normalizer-batch-memory");
+        let samples = tone(2.0, 48_000, 2, 1000.0, 0.1);
+        let mut sources = Vec::new();
+        for idx in 0..4 {
+            let path = dir.path.join(format!("src_{idx}.wav"));
+            let track = crate::audio_mastering::Soundtrack::new(48_000, 2, samples.clone());
+            let prog = crate::audio_io::MediaProgram::audio_only(vec![track]);
+            crate::audio_io::write_media(&path, &prog, Some("wav"), 0).unwrap();
+            sources.push(path);
+        }
+
+        let probe = probe_source_memory(&sources[0], false).unwrap();
+        let per_file = probe.peak_bytes();
+        assert!(per_file > 0);
+
+        // Tight ceiling below one file: refused upfront before reading payload.
+        let mut tight_plan = ResourcePlan::resolve(2, false);
+        tight_plan.mode = crate::memory_budget::ResourceMode::Standard;
+        tight_plan.effective_yolo = false;
+        tight_plan.memory_ceiling_bytes = Some(per_file / 2);
+        let tight_coord = BatchMemoryCoordinator::new(&tight_plan);
+        let req_single = request_of(&json!({
+            "source": sources[0].display().to_string(),
+            "output": dir.path.join("refused.wav").display().to_string(),
+        }))
+        .unwrap();
+        let topo = tight_plan.topology(Some(1));
+        let err = normalize_source(
+            &sources[0],
+            &dir.path.join("refused.wav"),
+            &req_single,
+            &tight_plan,
+            &tight_coord,
+            &topo,
+        )
+        .expect_err("oversized source must be refused under tight Standard ceiling");
+        assert!(err.contains("memory budget"), "{err}");
+        assert!(!dir.path.join("refused.wav").exists());
+        assert_eq!(tight_coord.current_reserved_bytes(), 0);
+
+        // Aggregate batch ceiling allowing 1 file at a time (1.5x one file)
+        // across 4 concurrent threads: all 4 succeed and aggregate peak
+        // reservation never exceeds the ceiling.
+        let batch_ceiling = per_file + per_file / 2;
+        let mut batch_plan = ResourcePlan::resolve(4, false);
+        batch_plan.mode = crate::memory_budget::ResourceMode::Standard;
+        batch_plan.effective_yolo = false;
+        batch_plan.memory_ceiling_bytes = Some(batch_ceiling);
+        let batch_coord = BatchMemoryCoordinator::new(&batch_plan);
+        let out_dir = dir.path.join("batch-out");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let req_batch = request_of(&json!({
+            "sources": sources.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+            "output_directory": out_dir.display().to_string(),
+        }))
+        .unwrap();
+        std::thread::scope(|scope| {
+            for (idx, src) in sources.iter().enumerate() {
+                let out = out_dir.join(format!("out_{idx}.wav"));
+                let req = &req_batch;
+                let plan = &batch_plan;
+                let coord = &batch_coord;
+                scope.spawn(move || {
+                    let topo = plan.topology(Some(1));
+                    let res = normalize_source(src, &out, req, plan, coord, &topo)
+                        .expect("batch file must succeed under aggregate budget");
+                    assert!(out.is_file());
+                    let lufs = res["output_lufs"].as_f64().unwrap();
+                    assert!((lufs - -23.0).abs() <= 0.6, "lufs={lufs}");
+                });
+            }
+        });
+        assert!(
+            batch_coord.peak_reserved_bytes() <= batch_ceiling,
+            "aggregate peak {} exceeded ceiling {}",
+            batch_coord.peak_reserved_bytes(),
+            batch_ceiling
+        );
+        assert!(batch_coord.peak_reserved_bytes() >= per_file);
+        assert_eq!(batch_coord.current_reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn overwrite_failure_preserves_existing_destination_intact() {
+        let dir = crate::overrides::TestDataDir::new("loudness-normalizer-overwrite-preserve");
+        let src = dir.path.join("src.wav");
+        let preserve_wav = dir.path.join("preserve.wav");
+        let preserve_mp3 = dir.path.join("preserve.mp3");
+        let samples = tone(2.0, 48_000, 2, 1000.0, 0.08);
+        let prog = crate::audio_io::MediaProgram::audio_only(vec![
+            crate::audio_mastering::Soundtrack::new(48_000, 2, samples),
+        ]);
+        crate::audio_io::write_media(&src, &prog, Some("wav"), 0).unwrap();
+        std::fs::write(&preserve_wav, b"EXISTING-WAV-SENTINEL").unwrap();
+        std::fs::write(&preserve_mp3, b"EXISTING-MP3-SENTINEL").unwrap();
+
+        let plan = ResourcePlan::resolve(1, false);
+        let coord = BatchMemoryCoordinator::new(&plan);
+        let topo = plan.topology(Some(1));
+
+        // 1. Format/extension mismatch with overwrite=true must keep preserve.wav intact.
+        let mismatch_req = request_of(&json!({
+            "source": src.display().to_string(),
+            "output": preserve_wav.display().to_string(),
+            "format": "mp3",
+            "overwrite": true,
+        }))
+        .unwrap();
+        let err = normalize_source(&src, &preserve_wav, &mismatch_req, &plan, &coord, &topo)
+            .expect_err("format mismatch must fail");
+        assert!(err.contains("does not match output extension"), "{err}");
+        assert_eq!(
+            std::fs::read(&preserve_wav).unwrap(),
+            b"EXISTING-WAV-SENTINEL"
+        );
+
+        // 2. Codec bitrate rejection inside write_media with overwrite=true must keep preserve.mp3 intact.
+        let bad_br_req = request_of(&json!({
+            "source": src.display().to_string(),
+            "output": preserve_mp3.display().to_string(),
+            "format": "mp3",
+            "bitrate_kbps": 5,
+            "overwrite": true,
+        }))
+        .unwrap();
+        let err = normalize_source(&src, &preserve_mp3, &bad_br_req, &plan, &coord, &topo)
+            .expect_err("invalid mp3 bitrate must fail");
+        assert!(err.contains("bitrate_kbps"), "{err}");
+        assert_eq!(
+            std::fs::read(&preserve_mp3).unwrap(),
+            b"EXISTING-MP3-SENTINEL"
+        );
+
+        // No stray staging files remain in the directory.
+        let stray: Vec<_> = std::fs::read_dir(&dir.path)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".loudness-stage-"))
+            .collect();
+        assert!(stray.is_empty(), "stray staging files left behind: {stray:?}");
     }
 }

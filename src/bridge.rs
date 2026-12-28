@@ -7890,7 +7890,10 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "format".into(),
                     json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
                 );
-                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
                 props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
                 props.insert("target_lufs".into(), json!({"type": "number"}));
                 props.insert("ceiling_db".into(), json!({"type": "number"}));
