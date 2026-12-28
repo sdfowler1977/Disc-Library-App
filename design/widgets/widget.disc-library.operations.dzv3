@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:929ac68f6d15ee226eacf8aa513aa8a8f2d3d4a3d0b451a64544eef2c72e6483",
+  "content_digest": "sha256:92da2a45000fdbed32cb220bf9353e9eca877b54d2dd2b0c4731b89a47cce28b",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -287,6 +287,29 @@
         "text:text",
         "text_file:path",
         "sources:list:reel.text|path.path"
+      ]
+    },
+    "adaptive_stream_export": {
+      "label": "Adaptive streaming export",
+      "actions": ["export", "inspect", "validate"],
+      "fields": [
+        "source:path",
+        "output:path",
+        "formats:text",
+        "segment_ms:uint",
+        "segment_format:choice:fmp4|ts",
+        "renditions:text",
+        "video_codec:choice:h264",
+        "audio_codec:choice:aac",
+        "audio_tracks:text",
+        "audio_bitrate_kbps:uint",
+        "audio_sample_rate:choice:96000|88200|64000|48000|44100|32000|24000|22050|16000|12000|11025|8000|7350",
+        "audio_channels:uint",
+        "subtitles:text",
+        "subtitle_languages:text",
+        "fps:text",
+        "naming:text",
+        "verify:bool"
       ]
     },
     "webp_sequence": {

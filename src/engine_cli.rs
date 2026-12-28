@@ -6353,6 +6353,14 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             _ => Err("Use --photo-slideshow FOLDER OUTPUT [--soundtrack FILE] or a JSON object".into()),
         };
     }
+    if name == "adaptive_stream_export" {
+        return match args {
+            [body] if body.trim_start().starts_with('{') => Ok(body.clone()),
+            [source, output] =>
+                Ok(json!({"source":source, "output":output}).to_string()),
+            _ => Err("Use --adaptive-stream-export SOURCE OUTPUT or a JSON object".into()),
+        };
+    }
     // The drive, disc and crash recovery operations work on one path, so a
     // single path argument is taken as the path the operation works on.
     if matches!(name, "drive_health" | "disc_identify" | "crash_safe_recover") {
@@ -8605,6 +8613,7 @@ pub(crate) fn run_operation(
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "cineon_sequence_export" => crate::cineon_sequence::operation(&x),
+        "adaptive_stream_export" => crate::adaptive_stream_export::operation(&x),
         "webp_sequence" => crate::webp_sequence::operation(&x),
         "qoi_sequence" => crate::qoi_sequence::operation(&x),
         "bmp_sequence" => crate::bmp_sequence::operation(&x),
