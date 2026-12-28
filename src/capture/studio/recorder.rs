@@ -1000,6 +1000,7 @@ pub fn start_studio_capture_with_pause(
     let stop_c = stop.clone();
     let frames_c = frames.clone();
     let pause_c = pause.clone();
+    let is_guided = settings.guided.is_some();
     let settings = settings.clone();
     let name = name.to_string();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -1026,10 +1027,33 @@ pub fn start_studio_capture_with_pause(
             .err()
             .unwrap_or_else(|| "Studio stopped before opening application audio".to_owned()));
     }
-    // Wait until one-time platform encoder/audio initialization completes (or
-    // exits early on error / blocking SRT listener wait) so callers immediately
-    // receive live frames and replay packets once `start_capture` returns.
-    let _ = ready_rx.recv_timeout(Duration::from_secs(10));
+    // Guided live launches start asynchronously ("state": "starting") so
+    // playback-waiting or an unreadable source transitions to "finished" in
+    // studio_status and can be reaped by the next start.
+    // Standard Studio captures wait until one-time source/encoder/audio
+    // initialization completes (or fails early) so a successful start means
+    // the worker is genuinely running and `studio_status` immediately reports
+    // `capture.running == true`.
+    if !is_guided {
+        match ready_rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return match worker.join() {
+                    Ok(Err(err)) => Err(err),
+                    Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
+                    Err(_) => Err("The studio capture worker panicked".into()),
+                };
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        if worker.is_finished() {
+            return match worker.join() {
+                Ok(Err(err)) => Err(err),
+                Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
+                Err(_) => Err("The studio capture worker panicked".into()),
+            };
+        }
+    }
     Ok(StudioHandle {
         stop,
         started: Instant::now(),
@@ -1180,7 +1204,14 @@ fn run(
     if let Some((id, source)) = media {
         session.registry_mut().register(&id, source);
     }
-    register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+    let mut scene_notes = register_scene_sources(
+        &mut session,
+        settings,
+        &clock,
+        pre_resolved_display,
+        &stop,
+        Some(&registry),
+    )?;
     let runtime_reg = Some(registry);
     let _ = crate::engine_cli::sync_memory_budget_settings();
     // The delay each source carries. The control is published so a command
@@ -1258,6 +1289,11 @@ fn run(
     let mut input_offset = 0;
     let mut crop = None;
     if settings.automation.start || settings.automation.crop {
+        // Sources and display bounds have already been validated; release
+        // callers before entering the unbounded playback/audio probe wait.
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.try_send(());
+        }
         let mut probe = guidance::Probe::default();
         let armed = Instant::now();
         let source_ids = audio_sources(session.scenes());
@@ -1882,7 +1918,14 @@ fn run(
             }
             *session.scenes_mut() = scenes;
             resize_active_scene_canvas(session.scenes_mut(), pinned_canvas.0, pinned_canvas.1);
-            register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+            scene_notes.extend(register_scene_sources(
+                &mut session,
+                settings,
+                &clock,
+                pre_resolved_display,
+                &stop,
+                runtime_reg.as_ref(),
+            )?);
             delay_applied = None;
             if auto_chapter_markers {
                 chapter_markers.push(CaptureChapterMarker {
@@ -2553,6 +2596,7 @@ fn run(
             }
         })
         .collect();
+    warnings.extend(scene_notes);
     let stream_failure = (!failed_notes.is_empty()).then(|| failed_notes.join(" | "));
     if let Some(reason) = &stream_failure {
         backend.push_str(&format!("; the stream stopped: {reason}"));
@@ -5138,6 +5182,7 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
             }
         }
     }
+    let runtime_reg = crate::engine_cli::runtime_settings().ok();
     for (kind, id) in target_layers {
         match kind {
             SourceKind::Color => {
@@ -5169,7 +5214,12 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     .register_browser(&id, &id, w, h, stop_preview);
             }
             SourceKind::GameCapture => {
-                session.registry_mut().register_game_capture(&id, &id);
+                let _ = session.registry_mut().register_game_capture_with_settings(
+                    &id,
+                    &id,
+                    clock.clone(),
+                    runtime_reg.as_ref(),
+                );
             }
             _ => {}
         }
@@ -5220,7 +5270,9 @@ fn register_scene_sources(
     clock: &Clock,
     pre_resolved: Option<CaptureRect>,
     stop: &Arc<AtomicBool>,
-) -> R<()> {
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+) -> R<Vec<String>> {
+    let mut game_capture_notes = Vec::new();
     let active_idx = session.scenes().active;
     let all_visible: Vec<_> = session
         .scenes()
@@ -5286,10 +5338,28 @@ fn register_scene_sources(
             }
             SourceKind::MediaFile => {
                 if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register(
-                        &id,
-                        Box::new(MediaFileSource::open(Path::new(&id), clock.clone())?),
-                    );
+                    // `source_switch` without an explicit `id` creates an unbound
+                    // placeholder slot whose id equals `SourceKind::MediaFile.name()`
+                    // (`"media"`). Only open a file when an actual path is bound
+                    // (or a file literally exists at that path); bound paths on
+                    // the active scene still fail honestly if unreadable.
+                    let is_unbound_placeholder =
+                        id == SourceKind::MediaFile.name() && !Path::new(&id).is_file();
+                    if !is_unbound_placeholder {
+                        match MediaFileSource::open(Path::new(&id), clock.clone()) {
+                            Ok(src) => {
+                                session.registry_mut().register(&id, Box::new(src));
+                            }
+                            Err(err) if is_active => return Err(err),
+                            Err(_) => {
+                                // Only an inactive scene references a missing or
+                                // unreadable media file; do not fail the active
+                                // scene. Switching to that scene re-runs
+                                // `register_scene_sources` with `is_active = true`
+                                // and reports the error honestly.
+                            }
+                        }
+                    }
                 }
             }
             SourceKind::Image => {
@@ -5309,9 +5379,18 @@ fn register_scene_sources(
                         .register_browser(&id, &id, width, height, stop.clone())?;
                 }
             }
-            SourceKind::GameCapture => {
-                if !session.registry_mut().contains(&id) {
-                    session.registry_mut().register_game_capture(&id, &id);
+            SourceKind::GameCapture if !session.registry_mut().contains(&id) => {
+                // The layer's identity names the window to follow, layered over
+                // the saved game-capture settings. A desktop that reports no
+                // window falls back only when `fallback` is enabled, and the
+                // studio summary carries the reason instead of hiding it.
+                if let Some(note) = session.registry_mut().register_game_capture_with_settings(
+                    &id,
+                    &id,
+                    clock.clone(),
+                    registry,
+                )? {
+                    game_capture_notes.push(format!("game capture '{id}': {note}"));
                 }
             }
             SourceKind::Srt if is_active => {
@@ -5383,7 +5462,7 @@ fn register_scene_sources(
         }
     }
 
-    Ok(())
+    Ok(game_capture_notes)
 }
 
 struct MediaFileSource { clip: crate::footage::Clip, clock: Clock, audio_at: u64 }

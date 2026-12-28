@@ -1057,6 +1057,213 @@ impl Curve {
         };
         Some(value)
     }
+
+    /// Returns the curve restricted to `[window_in, window_out]` and shifted by
+    /// `offset`, inserting interpolated boundary keys so any curve with a valid
+    /// value across the window is preserved with exact Linear and Bezier
+    /// segment fidelity.
+    pub fn slice_shifted(
+        &self,
+        window_in: Rational,
+        window_out: Rational,
+        offset: Rational,
+    ) -> Option<Curve> {
+        if self.keys.is_empty() || window_out <= window_in {
+            return None;
+        }
+        let mut mapped = Curve::new(&self.name);
+        let has_in = self.keys.iter().any(|key| key.time == window_in);
+        let has_out = self.keys.iter().any(|key| key.time == window_out);
+
+        if !has_in {
+            let value = self.value_at(window_in)?;
+            let interpolation = match segment_strictly_containing(&self.keys, window_in) {
+                Some((start, end)) => {
+                    let next_time = if end.time < window_out {
+                        end.time
+                    } else {
+                        window_out
+                    };
+                    sub_interpolation(start, end, window_in, next_time)
+                }
+                None => Interpolation::Linear,
+            };
+            mapped.add_key(Keyframe::new(
+                window_in.checked_add(&offset)?,
+                value,
+                interpolation,
+            ));
+        }
+
+        for (index, key) in self.keys.iter().enumerate() {
+            if key.time < window_in || key.time > window_out {
+                continue;
+            }
+            let interpolation = if key.time < window_out {
+                match self.keys.get(index + 1) {
+                    Some(next) if next.time > window_out => {
+                        sub_interpolation(*key, *next, key.time, window_out)
+                    }
+                    Some(_) => key.interpolation,
+                    None if !has_out => Interpolation::Linear,
+                    None => key.interpolation,
+                }
+            } else {
+                key.interpolation
+            };
+            mapped.add_key(Keyframe::new(
+                key.time.checked_add(&offset)?,
+                key.value,
+                interpolation,
+            ));
+        }
+
+        if !has_out {
+            let value = self.value_at(window_out)?;
+            mapped.add_key(Keyframe::new(
+                window_out.checked_add(&offset)?,
+                value,
+                Interpolation::Linear,
+            ));
+        }
+
+        if mapped.keys.is_empty() {
+            return None;
+        }
+        Some(mapped)
+    }
+}
+
+/// Returns the segment `(start, end)` strictly containing `time`
+/// (`start.time < time < end.time`), if one exists.
+fn segment_strictly_containing(keys: &[Keyframe], time: Rational) -> Option<(Keyframe, Keyframe)> {
+    let first = keys.first()?;
+    let last = keys.last()?;
+    if keys.len() < 2 || time <= first.time || time >= last.time {
+        return None;
+    }
+    let mut index = 0usize;
+    while index + 1 < keys.len() && keys[index + 1].time <= time {
+        index += 1;
+    }
+    let start = keys[index];
+    let end = keys[index + 1];
+    if start.time < time && time < end.time {
+        Some((start, end))
+    } else {
+        None
+    }
+}
+
+/// Computes the exact interpolation for the subsegment `[from_time, to_time]`
+/// inside `[start.time, end.time]`.
+fn sub_interpolation(
+    start: Keyframe,
+    end: Keyframe,
+    from_time: Rational,
+    to_time: Rational,
+) -> Interpolation {
+    let Interpolation::Bezier { from, to } = start.interpolation else {
+        return Interpolation::Linear;
+    };
+    if to_time <= from_time || end.time <= start.time {
+        return Interpolation::Linear;
+    }
+    let ratio = |time: Rational| -> f64 {
+        if time <= start.time {
+            return 0.0;
+        }
+        if time >= end.time {
+            return 1.0;
+        }
+        if let (Some(span), Some(delta)) = (
+            end.time.checked_sub(&start.time),
+            time.checked_sub(&start.time),
+        ) {
+            if let Some(pos) = delta.checked_div(&span) {
+                return pos.to_f64().clamp(0.0, 1.0);
+            }
+        }
+        let span_f = end.time.to_f64() - start.time.to_f64();
+        if span_f <= 0.0 {
+            0.0
+        } else {
+            ((time.to_f64() - start.time.to_f64()) / span_f).clamp(0.0, 1.0)
+        }
+    };
+    let u0 = if from_time <= start.time {
+        0.0
+    } else {
+        solve_curve_parameter(ratio(from_time), from.x, to.x)
+    };
+    let u1 = if to_time >= end.time {
+        1.0
+    } else {
+        solve_curve_parameter(ratio(to_time), from.x, to.x)
+    };
+    if u1 <= u0 {
+        return Interpolation::Linear;
+    }
+    let (rx0, rx1, rx2, rx3) = subdivide_cubic_1d(0.0, from.x, to.x, 1.0, u0, u1);
+    let (ry0, ry1, ry2, ry3) = subdivide_cubic_1d(0.0, from.y, to.y, 1.0, u0, u1);
+    let dx = rx3 - rx0;
+    let dy = ry3 - ry0;
+    if dx.abs() <= 1e-12 || dy.abs() <= 1e-12 {
+        return Interpolation::Linear;
+    }
+    let new_from = Handle::new(((rx1 - rx0) / dx).clamp(0.0, 1.0), (ry1 - ry0) / dy);
+    let new_to = Handle::new(((rx2 - rx0) / dx).clamp(0.0, 1.0), (ry2 - ry0) / dy);
+    if new_from.x.is_finite()
+        && new_from.y.is_finite()
+        && new_to.x.is_finite()
+        && new_to.y.is_finite()
+    {
+        Interpolation::Bezier {
+            from: new_from,
+            to: new_to,
+        }
+    } else {
+        Interpolation::Linear
+    }
+}
+
+/// De Casteljau subdivision of a 1D cubic Bezier `(p0, p1, p2, p3)` onto
+/// parameter interval `[u0, u1]`.
+fn subdivide_cubic_1d(
+    p0: f64,
+    p1: f64,
+    p2: f64,
+    p3: f64,
+    u0: f64,
+    u1: f64,
+) -> (f64, f64, f64, f64) {
+    let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+    // First take left subsegment [0, u1].
+    let q0 = p0;
+    let m01 = lerp(p0, p1, u1);
+    let m12 = lerp(p1, p2, u1);
+    let m23 = lerp(p2, p3, u1);
+    let q1 = m01;
+    let m012 = lerp(m01, m12, u1);
+    let m123 = lerp(m12, m23, u1);
+    let q2 = m012;
+    let q3 = lerp(m012, m123, u1);
+    // Then take right subsegment [u0 / u1, 1] of [0, u1].
+    let s = if u1 > 0.0 {
+        (u0 / u1).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let n01 = lerp(q0, q1, s);
+    let n12 = lerp(q1, q2, s);
+    let n23 = lerp(q2, q3, s);
+    let n012 = lerp(n01, n12, s);
+    let n123 = lerp(n12, n23, s);
+    let r0 = lerp(n012, n123, s);
+    let r1 = n123;
+    let r2 = n23;
+    let r3 = q3;
+    (r0, r1, r2, r3)
 }
 
 /// The value of a curve at a place along its segment.

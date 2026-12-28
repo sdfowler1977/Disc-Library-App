@@ -669,3 +669,337 @@ fn multi_video_track_nested_sequence_preserves_z_order_below_upper_parent_track(
         "Inner overlay track must sit above inner base track and strictly below root upper track"
     );
 }
+
+#[test]
+fn cropped_nested_windows_preserve_linear_bezier_and_constant_curves_with_boundary_keys() {
+    let mut library = SequenceLibrary::new();
+    let base = Timebase::new(rate());
+    let mut source = Timeline::new("Source", rate());
+    let pic = source.add_track(TrackKind::Video, "Picture", base);
+    source
+        .add_clip(
+            pic,
+            Clip::new("Clip", "REEL02", seconds(0), seconds(4), seconds(0)),
+        )
+        .expect("clip fits");
+
+    let mut linear = Curve::new("LinearGain");
+    linear.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::Linear));
+    linear.add_key(Keyframe::new(seconds(4), 1.0, Interpolation::Linear));
+    source.add_curve(linear.clone());
+
+    let mut bezier = Curve::new("EaseGain");
+    bezier.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::ease_in_out()));
+    bezier.add_key(Keyframe::new(seconds(4), 1.0, Interpolation::Linear));
+    source.add_curve(bezier.clone());
+
+    let mut multi_bezier = Curve::new("MultiBezier");
+    multi_bezier.add_key(Keyframe::new(seconds(0), 0.0, Interpolation::ease_in()));
+    multi_bezier.add_key(Keyframe::new(seconds(2), 0.6, Interpolation::ease_out()));
+    multi_bezier.add_key(Keyframe::new(seconds(4), 1.0, Interpolation::Linear));
+    source.add_curve(multi_bezier.clone());
+
+    let mut held_after = Curve::new("HeldAfter");
+    held_after.add_key(Keyframe::new(seconds(0), 0.2, Interpolation::Linear));
+    held_after.add_key(Keyframe::new(Rational::new(1, 2), 0.8, Interpolation::Linear));
+    source.add_curve(held_after.clone());
+
+    let mut held_before = Curve::new("HeldBefore");
+    held_before.add_key(Keyframe::new(Rational::new(7, 2), 0.35, Interpolation::Linear));
+    held_before.add_key(Keyframe::new(seconds(4), 0.9, Interpolation::Linear));
+    source.add_curve(held_before.clone());
+
+    source.add_curve(Curve::new("EmptyCurve"));
+
+    library.insert("Source", source).expect("source inserts");
+    library.sequences.insert("Root".to_owned(), stage());
+    // Crop strictly between outer keys: [1s, 3s] placed at 10s (offset = +9s).
+    library
+        .place("Root", 0, "Source", seconds(10), seconds(1), Some(seconds(3)))
+        .expect("cropped source placed");
+
+    let options = FlattenOptions {
+        follow_source_length: false,
+        ..FlattenOptions::default()
+    };
+    let flat = library.flatten("Root", &options).expect("flattens");
+
+    // Empty curve is omitted; all 5 curves with valid values across [1s, 3s] survive.
+    assert_eq!(flat.curves.len(), 5);
+    assert!(flat.timeline.curve("EmptyCurve").is_none());
+
+    let flat_linear = flat.timeline.curve("LinearGain").expect("linear curve kept");
+    assert_eq!(flat_linear.keys.len(), 2);
+    assert_eq!(flat_linear.keys[0].time, seconds(10));
+    assert!((flat_linear.keys[0].value - 0.25).abs() < 1e-9);
+    assert_eq!(flat_linear.keys[1].time, seconds(12));
+    assert!((flat_linear.keys[1].value - 0.75).abs() < 1e-9);
+
+    for &(name, original) in &[
+        ("LinearGain", &linear),
+        ("EaseGain", &bezier),
+        ("MultiBezier", &multi_bezier),
+        ("HeldAfter", &held_after),
+        ("HeldBefore", &held_before),
+    ] {
+        let carried = flat
+            .timeline
+            .curve(name)
+            .unwrap_or_else(|| panic!("missing carried curve {name}"));
+        assert_eq!(carried.keys.first().unwrap().time, seconds(10), "{name}");
+        assert_eq!(carried.keys.last().unwrap().time, seconds(12), "{name}");
+        for step in 0..=8 {
+            let src_t = Rational::new(4 + step, 4); // 1.0 .. 3.0 in 0.25s steps
+            let flat_t = Rational::new(40 + step, 4); // 10.0 .. 12.0
+            let expected = original.value_at(src_t).unwrap();
+            let actual = carried.value_at(flat_t).unwrap();
+            assert!(
+                (actual - expected).abs() < 1e-6,
+                "{name} mismatch at src={src_t:?} flat={flat_t:?}: expected={expected} actual={actual}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_instances_guarantee_unique_curve_names() {
+    let mut library = SequenceLibrary::new();
+    let mut source = cut(SOURCE_CUT);
+    let mut grade = Curve::new("Grade");
+    grade.add_key(Keyframe::new(seconds(0), 0.1, Interpolation::Linear));
+    grade.add_key(Keyframe::new(seconds(2), 0.9, Interpolation::Linear));
+    source.add_curve(grade);
+    library.insert("Source", source).expect("source inserts");
+
+    let mut root = stage();
+    let mut root_grade = Curve::new("Grade");
+    root_grade.add_key(Keyframe::new(seconds(0), 0.5, Interpolation::Linear));
+    root.add_curve(root_grade);
+    // Pre-occupy the first qualified name as well.
+    let mut pre_qualified = Curve::new("Source.Grade");
+    pre_qualified.add_key(Keyframe::new(seconds(0), 0.7, Interpolation::Linear));
+    root.add_curve(pre_qualified);
+    library.sequences.insert("Root".to_owned(), root);
+
+    // Place three repeated instances of Source.
+    library
+        .place("Root", 0, "Source", seconds(4), seconds(0), None)
+        .expect("first placement");
+    library
+        .place("Root", 0, "Source", seconds(6), seconds(0), None)
+        .expect("second placement");
+    library
+        .place("Root", 0, "Source", seconds(8), seconds(0), None)
+        .expect("third placement");
+
+    let flat = library
+        .flatten("Root", &FlattenOptions::default())
+        .expect("flattens");
+    assert_eq!(flat.curves.len(), 3);
+    assert_eq!(flat.timeline.curves.len(), 5);
+
+    let names: std::collections::BTreeSet<&str> = flat
+        .timeline
+        .curves
+        .iter()
+        .map(|curve| curve.name.as_str())
+        .collect();
+    assert_eq!(
+        names.len(),
+        flat.timeline.curves.len(),
+        "every flattened curve must have a unique name: {:?}",
+        flat.timeline
+            .curves
+            .iter()
+            .map(|c| &c.name)
+            .collect::<Vec<_>>()
+    );
+
+    // Each carried curve name resolves uniquely via Timeline::curve to its own shifted keys.
+    let expected_starts = [seconds(4), seconds(6), seconds(8)];
+    for (carried, expected_start) in flat.curves.iter().zip(expected_starts) {
+        let looked_up = flat
+            .timeline
+            .curve(&carried.curve.name)
+            .expect("carried curve name resolves in flattened timeline");
+        assert_eq!(looked_up, &carried.curve);
+        assert_eq!(looked_up.keys[0].time, expected_start);
+    }
+}
+
+#[test]
+fn nested_subtitle_tracks_and_clips_are_carried_and_clipped_during_flattening() {
+    let mut library = SequenceLibrary::new();
+    let base = Timebase::new(rate());
+
+    let mut leaf = Timeline::new("Leaf", rate());
+    let leaf_v = leaf.add_track(TrackKind::Video, "Picture", base);
+    let leaf_en = leaf.add_track(TrackKind::Subtitle, "English", base);
+    let leaf_es = leaf.add_track(TrackKind::Subtitle, "Spanish", base);
+    leaf.add_clip(
+        leaf_v,
+        Clip::new("LeafPic", "REEL02", seconds(0), seconds(4), seconds(0)),
+    )
+    .expect("video fits");
+    // English clips: one spanning 0..2s (partially clipped), one at 2..3s (inside), one at 3..4s (outside).
+    leaf.add_clip(
+        leaf_en,
+        Clip::new("Hello", "SUB_EN", seconds(0), seconds(2), seconds(0)),
+    )
+    .expect("en1 fits");
+    leaf.add_clip(
+        leaf_en,
+        Clip::new("World", "SUB_EN", seconds(2), seconds(3), seconds(2)),
+    )
+    .expect("en2 fits");
+    leaf.add_clip(
+        leaf_en,
+        Clip::new("Dropped", "SUB_EN", seconds(3), seconds(4), seconds(3)),
+    )
+    .expect("en3 fits");
+    leaf.add_clip(
+        leaf_es,
+        Clip::new("Hola", "SUB_ES", seconds(0), seconds(4), seconds(0)),
+    )
+    .expect("es fits");
+    library.insert("Leaf", leaf).expect("leaf inserts");
+
+    let mut root = stage();
+    let root_en = root.add_track(TrackKind::Subtitle, "English", base);
+    root.add_clip(
+        root_en,
+        Clip::new("IntroSub", "SUB_EN", seconds(0), seconds(2), seconds(0)),
+    )
+    .expect("root sub fits");
+    library.sequences.insert("Root".to_owned(), root);
+
+    // Place Leaf cropped to [1s, 3s] at 4s on Root.
+    library
+        .place("Root", 0, "Leaf", seconds(4), seconds(1), Some(seconds(3)))
+        .expect("leaf placed");
+
+    let options = FlattenOptions {
+        follow_source_length: false,
+        ..FlattenOptions::default()
+    };
+    let flat = library.flatten("Root", &options).expect("flattens");
+
+    let sub_tracks: Vec<_> = flat
+        .timeline
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Subtitle)
+        .collect();
+    assert_eq!(sub_tracks.len(), 2, "English merged and Spanish carried");
+
+    let en = sub_tracks
+        .iter()
+        .find(|track| track.name == "English")
+        .expect("English subtitle track");
+    assert_eq!(en.clips.len(), 3);
+    assert_eq!(en.clips[0].name, "IntroSub");
+    assert_eq!(en.clips[0].timeline_in, seconds(0));
+    assert_eq!(en.clips[1].name, "Hello");
+    assert_eq!(en.clips[1].source_in, seconds(1));
+    assert_eq!(en.clips[1].source_out, seconds(2));
+    assert_eq!(en.clips[1].timeline_in, seconds(4));
+    assert_eq!(en.clips[2].name, "World");
+    assert_eq!(en.clips[2].timeline_in, seconds(5));
+    assert_eq!(en.clips[2].duration(), seconds(1));
+
+    let es = sub_tracks
+        .iter()
+        .find(|track| track.name == "Spanish")
+        .expect("Spanish subtitle track");
+    assert_eq!(es.clips.len(), 1);
+    assert_eq!(es.clips[0].name, "Hola");
+    assert_eq!(es.clips[0].source_in, seconds(1));
+    assert_eq!(es.clips[0].source_out, seconds(3));
+    assert_eq!(es.clips[0].timeline_in, seconds(4));
+    assert_eq!(es.clips[0].duration(), seconds(2));
+
+    // A nested sequence clip placed on a subtitle track must be refused during flatten.
+    let mut bad_sub = Timeline::new("BadSub", rate());
+    let sub_idx = bad_sub.add_track(TrackKind::Subtitle, "Bad", base);
+    bad_sub
+        .add_clip(
+            sub_idx,
+            Clip::nested("Illegal", "Leaf", seconds(0), seconds(1), seconds(0)),
+        )
+        .expect("clip inserts");
+    library.insert("BadSub", bad_sub).expect("bad_sub inserts");
+    library
+        .place("Root", 0, "BadSub", seconds(8), seconds(0), None)
+        .expect("bad_sub placed");
+    let err = library
+        .flatten("Root", &FlattenOptions::default())
+        .expect_err("nested sequence on subtitle track must be refused");
+    assert!(err.to_string().contains("picture track"), "{err}");
+}
+
+#[test]
+fn update_reports_current_instance_windows_and_durations_after_source_shrinks_or_grows() {
+    let mut library = SequenceLibrary::new();
+    let long_source = "TITLE: Source\nFCM: NON-DROP FRAME\n\n\
+001  REEL02   V     C      01:00:00:00 01:00:04:00 00:00:00:00 00:00:04:00\n";
+    library
+        .insert("Source", cut(long_source))
+        .expect("source inserts");
+    library.sequences.insert("Root".to_owned(), stage());
+
+    // Instance 0: full 0..4s
+    library
+        .place("Root", 0, "Source", seconds(4), seconds(0), None)
+        .expect("full placement");
+    // Instance 1: cropped 1..3s
+    library
+        .place("Root", 0, "Source", seconds(8), seconds(1), Some(seconds(3)))
+        .expect("mid placement");
+    // Instance 2: late tail 3..4s (will collapse to 0 duration when source shrinks to 2s)
+    library
+        .place("Root", 0, "Source", seconds(12), seconds(3), Some(seconds(4)))
+        .expect("tail placement");
+
+    // Shrink Source from 4s down to 2s.
+    let shrunk = "TITLE: Source\nFCM: NON-DROP FRAME\n\n\
+001  REEL02   V     C      01:00:00:00 01:00:02:00 00:00:00:00 00:00:02:00\n";
+    let touched = library
+        .update("Source", cut(shrunk))
+        .expect("source shrinks");
+    assert_eq!(touched.len(), 3);
+    assert_eq!(touched[0].source_in, seconds(0));
+    assert_eq!(touched[0].source_out, seconds(2));
+    assert_eq!(touched[0].duration, seconds(2));
+
+    assert_eq!(touched[1].source_in, seconds(1));
+    assert_eq!(touched[1].source_out, seconds(2));
+    assert_eq!(touched[1].duration, seconds(1));
+
+    assert_eq!(touched[2].source_in, seconds(2));
+    assert_eq!(touched[2].source_out, seconds(2));
+    assert_eq!(touched[2].duration, seconds(0));
+
+    // Grow Source from 2s up to 5s: follow_source_length=false keeps fixed windows while
+    // follow_source_length=true expands to 5s.
+    let grown = "TITLE: Source\nFCM: NON-DROP FRAME\n\n\
+001  REEL02   V     C      01:00:00:00 01:00:05:00 00:00:00:00 00:00:05:00\n";
+    let fixed_options = FlattenOptions {
+        follow_source_length: false,
+        ..FlattenOptions::default()
+    };
+    let fixed_touched = library
+        .update_with_options("Source", cut(grown), &fixed_options)
+        .expect("source grows");
+    assert_eq!(fixed_touched[0].source_out, seconds(4));
+    assert_eq!(fixed_touched[0].duration, seconds(4));
+    assert_eq!(fixed_touched[1].source_in, seconds(1));
+    assert_eq!(fixed_touched[1].source_out, seconds(3));
+    assert_eq!(fixed_touched[1].duration, seconds(2));
+
+    let following = library.instances_of("Source");
+    assert_eq!(following[0].source_out, seconds(5));
+    assert_eq!(following[0].duration, seconds(5));
+    assert_eq!(following[1].source_in, seconds(1));
+    assert_eq!(following[1].source_out, seconds(5));
+    assert_eq!(following[1].duration, seconds(4));
+}

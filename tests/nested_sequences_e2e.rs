@@ -415,6 +415,12 @@ fn every_instance_of_a_nested_sequence_follows_the_change_of_its_source() {
     let touched = updated[0]["instances"].as_array().expect("the touched instances");
     assert_eq!(touched.len(), 2, "both instances follow the change: {receipt}");
     assert_eq!(touched[0]["parent"], json!("Root"));
+    assert_eq!(touched[0]["source_in"], json!(0.0), "{receipt}");
+    assert_eq!(touched[0]["source_out"], json!(1.0), "{receipt}");
+    assert_eq!(touched[0]["duration"], json!(1.0), "{receipt}");
+    assert_eq!(touched[1]["source_in"], json!(0.0), "{receipt}");
+    assert_eq!(touched[1]["source_out"], json!(1.0), "{receipt}");
+    assert_eq!(touched[1]["duration"], json!(1.0), "{receipt}");
 
     // The changed source is one second long now: both instances follow.
     assert_eq!(receipt["frames"], json!(100), "two seconds and two one-second instances: {receipt}");
@@ -1016,4 +1022,172 @@ fn root_clip_on_track_0_and_nested_clip_on_track_1_composite_in_order_on_real_me
         "cross-track dissolve midpoint should blend dark and bright: {mid_dissolve}"
     );
     assert!(mean(&dissolve_rendered.frames[65]) > 160.0);
+}
+
+#[test]
+fn cropped_curves_unique_curve_names_subtitles_and_shrunk_receipt_work_on_real_media() {
+    use disc_library::timeline_edl::{Rational, Timeline, TrackKind};
+
+    let work = Work::new("curves-subtitles-shrunk-receipt");
+    let dark = flat_movie(&work, "dark.mp4", 40);
+    let bright = flat_movie(&work, "bright.mp4", 200);
+    let output = work.file("cropped_curves_subs.mp4");
+
+    let root_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<timeline format=\"timeline.interchange\" title=\"Root\" frame-rate=\"25/1\">\n\
+  <track kind=\"video\" name=\"Picture\" timebase=\"25/1\">\n\
+    <clip name=\"RootClip\" reel=\"REEL01\" source-in=\"0/1\" source-out=\"1/1\" timeline-in=\"0/1\"/>\n\
+  </track>\n\
+  <track kind=\"subtitle\" name=\"English\" timebase=\"25/1\">\n\
+    <clip name=\"OpeningSub\" reel=\"SUBEN\" source-in=\"0/1\" source-out=\"1/1\" timeline-in=\"0/1\"/>\n\
+  </track>\n\
+  <curves>\n\
+    <curve name=\"Grade\">\n\
+      <key time=\"0/1\" value=\"0.5\" interpolation=\"linear\"/>\n\
+    </curve>\n\
+  </curves>\n\
+</timeline>\n";
+
+    let inner_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+<timeline format=\"timeline.interchange\" title=\"Inner\" frame-rate=\"25/1\">\n\
+  <track kind=\"video\" name=\"Picture\" timebase=\"25/1\">\n\
+    <clip name=\"InnerClip\" reel=\"REEL03\" source-in=\"0/1\" source-out=\"2/1\" timeline-in=\"0/1\"/>\n\
+  </track>\n\
+  <track kind=\"subtitle\" name=\"English\" timebase=\"25/1\">\n\
+    <clip name=\"NestedLine\" reel=\"SUBEN\" source-in=\"0/1\" source-out=\"2/1\" timeline-in=\"0/1\"/>\n\
+  </track>\n\
+  <track kind=\"subtitle\" name=\"French\" timebase=\"25/1\">\n\
+    <clip name=\"Ligne\" reel=\"SUBFR\" source-in=\"0/1\" source-out=\"2/1\" timeline-in=\"0/1\"/>\n\
+  </track>\n\
+  <curves>\n\
+    <curve name=\"Grade\">\n\
+      <key time=\"0/1\" value=\"0\" interpolation=\"bezier\" from-x=\"0.42\" from-y=\"0\" to-x=\"0.58\" to-y=\"1\"/>\n\
+      <key time=\"2/1\" value=\"1\" interpolation=\"linear\"/>\n\
+    </curve>\n\
+  </curves>\n\
+</timeline>\n";
+
+    let inner_original = Timeline::from_xml(inner_xml).expect("source xml parses");
+    let source_curve = inner_original.curve("Grade").expect("source curve exists");
+
+    // Place Inner TWICE with cropped windows strictly between the curve keys (0s and 2s):
+    // [0.4s, 1.2s] at 1.0s, and [0.6s, 1.4s] at 1.8s.
+    let receipt = work.cli(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": output,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "follow_source_length": false,
+            "sequences": {"Root": root_xml, "Inner": inner_xml},
+            "placements": [
+                {"parent": "Root", "track": 0, "sequence": "Inner", "at": 1.0, "source_in": 0.4, "source_out": 1.2},
+                {"parent": "Root", "track": 0, "sequence": "Inner", "at": 1.8, "source_in": 0.6, "source_out": 1.4},
+            ],
+            "sources": {
+                "REEL01": dark,
+                "REEL03": bright,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+
+    // 1.0s root + 0.8s + 0.8s = 2.6s = 65 frames.
+    assert_eq!(receipt["frames"], json!(65), "{receipt}");
+    assert_eq!(receipt["curves"], json!(2), "{receipt}");
+    let rendered = footage::read(&output).unwrap();
+    assert_eq!(rendered.frames.len(), 65);
+
+    let flat_xml = receipt["xml"].as_str().expect("xml receipt");
+    let flat = Timeline::from_xml(flat_xml).expect("flattened xml parses");
+
+    // All three curves ("Grade" from Root + two repeated instances of Inner) have unique names.
+    assert_eq!(flat.curves.len(), 3, "{flat_xml}");
+    let unique_names: std::collections::BTreeSet<&str> =
+        flat.curves.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(unique_names.len(), 3, "curve names must be unique: {unique_names:?}");
+
+    let c1 = flat.curve("Inner.Grade").expect("first instance curve");
+    let c2 = flat.curve("Inner.Grade.2").expect("second instance curve");
+    // Check Bezier boundary & midpoint fidelity for first instance ([0.4..1.2] -> [1.0..1.8]).
+    for &(src_num, flat_num) in &[(2, 5), (3, 6), (4, 7), (5, 8), (6, 9)] {
+        let expected = source_curve.value_at(Rational::new(src_num, 5)).unwrap();
+        let actual = c1.value_at(Rational::new(flat_num, 5)).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "first cropped bezier curve mismatch: expected={expected} actual={actual}"
+        );
+    }
+    // Check second instance ([0.6..1.4] -> [1.8..2.6]).
+    for &(src_num, flat_num) in &[(3, 9), (5, 11), (7, 13)] {
+        let expected = source_curve.value_at(Rational::new(src_num, 5)).unwrap();
+        let actual = c2.value_at(Rational::new(flat_num, 5)).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-5,
+            "second cropped bezier curve mismatch: expected={expected} actual={actual}"
+        );
+    }
+
+    // Subtitles from both English (merged with Root) and French (carried) are present and clipped.
+    let sub_tracks: Vec<_> = flat
+        .tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Subtitle)
+        .collect();
+    assert_eq!(sub_tracks.len(), 2, "{flat_xml}");
+    let en = sub_tracks.iter().find(|t| t.name == "English").unwrap();
+    assert_eq!(en.clips.len(), 3, "root + two nested English clips: {flat_xml}");
+    assert_eq!(en.clips[1].timeline_in, Rational::new(1, 1));
+    assert_eq!(en.clips[1].duration(), Rational::new(4, 5));
+    assert_eq!(en.clips[2].timeline_in, Rational::new(9, 5));
+    assert_eq!(en.clips[2].duration(), Rational::new(4, 5));
+    let fr = sub_tracks.iter().find(|t| t.name == "French").unwrap();
+    assert_eq!(fr.clips.len(), 2, "two nested French clips: {flat_xml}");
+
+    // Now verify shrunk update receipts over the served MCP bridge with follow_source_length=false.
+    let shrunk_inner = "TITLE: Inner\nFCM: NON-DROP FRAME\n\n\
+        001  REEL03   V     C      01:00:00:00 01:00:00:20 00:00:00:00 00:00:00:20\n";
+    let shrunk_out = work.file("shrunk_mcp.mp4");
+    let server = Server::start(&work);
+    let mcp_receipt = server.tool_direct(
+        "nested_sequences",
+        json!({
+            "source_path": dark,
+            "output": shrunk_out,
+            "fps": 25,
+            "denominator": 1,
+            "root": "Root",
+            "follow_source_length": false,
+            "sequences": {"Root": root_xml, "Inner": inner_xml},
+            "placements": [
+                {"parent": "Root", "track": 0, "sequence": "Inner", "at": 1.0, "source_in": 0.4, "source_out": 1.6},
+            ],
+            "changes": {"Inner": shrunk_inner},
+            "sources": {
+                "REEL01": dark,
+                "REEL03": bright,
+            },
+            "bitrate_kbps": 600,
+        }),
+    );
+    // Inner shrunk from 2.0s to 0.8s (20 frames at 25fps), so [0.4, 1.6] clamps to [0.4, 0.8] (duration 0.4s = 10 frames).
+    // Total frames: 25 (Root 1.0s) + 10 (Inner 0.4s) = 35 frames.
+    assert_eq!(mcp_receipt["frames"], json!(35), "{mcp_receipt}");
+    let inst = &mcp_receipt["updated"][0]["instances"][0];
+    assert!(
+        (inst["source_in"].as_f64().unwrap() - 0.4).abs() < 1e-6,
+        "{mcp_receipt}"
+    );
+    assert!(
+        (inst["source_out"].as_f64().unwrap() - 0.8).abs() < 1e-6,
+        "{mcp_receipt}"
+    );
+    assert!(
+        (inst["duration"].as_f64().unwrap() - 0.4).abs() < 1e-6,
+        "{mcp_receipt}"
+    );
+    let shrunk_rendered = footage::read(&shrunk_out).unwrap();
+    assert_eq!(shrunk_rendered.frames.len(), 35);
 }

@@ -1,6 +1,6 @@
 //! Offline photo movies. The picture clock is the authority for every cut,
 //! transition and audio edit. Only adjacent source pictures are resident.
-mod jpeg;
+pub(crate) mod jpeg;
 mod render;
 #[cfg(test)]
 mod tests;

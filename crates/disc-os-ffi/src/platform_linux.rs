@@ -260,6 +260,7 @@ pub struct XWindowAttributesInfo {
     pub depth: i32,
     pub class: i32,
     pub map_state: i32,
+    pub override_redirect: bool,
 }
 
 /// Re-exported RandR monitor record for pure-Rust monitor enumeration.
@@ -320,6 +321,21 @@ fn load_xauthority_cookie(display_num: &str) -> Option<(Vec<u8>, Vec<u8>)> {
 fn connect_unix_socket(addr: &DisplayAddress) -> Option<UnixStream> {
     if let Ok(stream) = UnixStream::connect(&addr.socket_path) {
         return Some(stream);
+    }
+    // Support Unix socket paths longer than Linux's 107-byte sun_path limit
+    // (for example redirected X11 sockets under nested worktree TMPDIRs) via
+    // `/proc/self/fd/<dirfd>/<name>`.
+    if addr.socket_path.len() >= 100 {
+        use std::os::unix::io::AsRawFd;
+        let path = std::path::Path::new(&addr.socket_path);
+        if let (Some(parent), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let proc_path = format!("/proc/self/fd/{}/{name}", dir.as_raw_fd());
+                if let Ok(stream) = UnixStream::connect(&proc_path) {
+                    return Some(stream);
+                }
+            }
+        }
     }
     if let Some(ref abs) = addr.abstract_name {
         if let Ok(sock_addr) = SocketAddr::from_abstract_name(abs.as_bytes()) {
@@ -1641,6 +1657,7 @@ pub fn safe_XGetWindowAttributes(d: P, w: H) -> Option<XWindowAttributesInfo> {
         let (geom, _) = c.round_trip(&geom_req).ok()?;
         let class = i32::from(u16::from_le_bytes([attr[12], attr[13]]));
         let map_state = i32::from(attr[26]);
+        let override_redirect = attr[27] != 0;
         let depth = i32::from(geom[1]);
         let x = i32::from(i16::from_le_bytes([geom[12], geom[13]]));
         let y = i32::from(i16::from_le_bytes([geom[14], geom[15]]));
@@ -1654,6 +1671,7 @@ pub fn safe_XGetWindowAttributes(d: P, w: H) -> Option<XWindowAttributesInfo> {
             depth,
             class,
             map_state,
+            override_redirect,
         })
     })
     .flatten()
@@ -1747,6 +1765,46 @@ pub fn safe_XGetInputFocus(d: P, focus: *mut H, revert: *mut i32) -> i32 {
         if !revert.is_null() { *revert = r; }
     }
     1
+}
+
+/// Query the root-relative pointer position via X11 `QueryPointer` (opcode 38).
+pub fn safe_XQueryPointer(d: P, w: H) -> Option<(i32, i32)> {
+    let req = x11_wire::encode_simple_u32_req(38, 0, w as u32);
+    with_conn(d, |c| {
+        let (rep, _) = c.round_trip(&req).ok()?;
+        let root_x = i32::from(i16::from_le_bytes([rep[16], rep[17]]));
+        let root_y = i32::from(i16::from_le_bytes([rep[18], rep[19]]));
+        Some((root_x, root_y))
+    })
+    .flatten()
+}
+
+/// Drain queued structure/property notification events for `window` without blocking.
+pub fn safe_XDrainWindowNotify(d: P, window: u64) -> bool {
+    let target = window as u32;
+    if target == 0 {
+        return false;
+    }
+    with_conn(d, |c| {
+        c.drain_nonblocking();
+        let mut matched = false;
+        let mut kept = VecDeque::with_capacity(c.events.len());
+        while let Some(pkt) = c.events.pop_front() {
+            let code = pkt[0] & 0x7f;
+            let ev_win = u32::from_le_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+            let sub_win = u32::from_le_bytes([pkt[8], pkt[9], pkt[10], pkt[11]]);
+            let is_notify = matches!(code, 17 | 18 | 19 | 21 | 22 | 24 | 26 | 28)
+                && (ev_win == target || (code != 28 && sub_win == target));
+            if is_notify {
+                matched = true;
+            } else {
+                kept.push_back(pkt);
+            }
+        }
+        c.events = kept;
+        matched
+    })
+    .unwrap_or(false)
 }
 
 pub fn safe_grab_key(d: P, keycode: i32, modifiers: u32, grab_window: H) -> bool {

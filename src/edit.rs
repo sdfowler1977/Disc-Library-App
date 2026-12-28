@@ -1143,23 +1143,35 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                     )
                     .map_err(|e| e.to_string())?;
             }
-            let mut updated = Vec::new();
+            let options = nested_options(x)?;
+            let mut changed_names = Vec::new();
             if let Some(changes_val) = x.get("changes") {
                 let changes = changes_val.as_object().ok_or("Invalid changes")?;
                 for (name, text) in changes {
                     let timeline = sequence_timeline(name, text, rate)?;
-                    let touched = library.update(name, timeline).map_err(|e| e.to_string())?;
-                    updated.push(json!({
+                    library
+                        .update_with_options(name, timeline, &options)
+                        .map_err(|e| e.to_string())?;
+                    changed_names.push(name.clone());
+                }
+            }
+            let updated: Vec<Value> = changed_names
+                .iter()
+                .map(|name| {
+                    let touched = library.instances_of_with_options(name, &options);
+                    json!({
                         "sequence": name,
                         "instances": touched.iter().map(|instance| json!({
                             "parent": instance.parent,
                             "track": instance.track,
+                            "source_in": instance.source_in.to_f64(),
+                            "source_out": instance.source_out.to_f64(),
                             "timeline_in": instance.timeline_in.to_f64(),
                             "duration": instance.duration.to_f64(),
                         })).collect::<Vec<Value>>(),
-                    }));
-                }
-            }
+                    })
+                })
+                .collect();
             let root = field(x, "root")?;
             let preview_path = match x.get("preview") {
                 Some(v) => {
@@ -1174,7 +1186,6 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
                 }
                 None => None,
             };
-            let options = nested_options(x)?;
             let flat = library.flatten(root, &options).map_err(|e| e.to_string())?;
             let mut sources = read_reel_sources(x)?;
             let primary = primary_cut_media(x, &sources)?;

@@ -18608,10 +18608,27 @@ impl BaselineH264Decoder {
         DecodedYuvFrame::from_8bit_420(w, h, out_y, out_u, out_v, H264FieldOrder::Unknown)
     }
 
+    fn crop_luma(&self, sps: &SpsData, y: &[u8]) -> (Vec<u8>, usize, usize) {
+        let coded_w = sps.mb_w * 16;
+        let coded_h = sps.frame_mb_h * 16;
+        if sps.crop_x == 0 && sps.crop_y == 0 && sps.width == coded_w && sps.height == coded_h {
+            return (y.to_vec(), sps.width, sps.height);
+        }
+        let w = sps.width;
+        let h = sps.height;
+        let mut out_y = Vec::with_capacity(w * h);
+        for r in 0..h {
+            let src = (sps.crop_y + r) * coded_w + sps.crop_x;
+            out_y.extend_from_slice(&y[src..src + w]);
+        }
+        (out_y, w, h)
+    }
+
     fn decode_nal_list_impl(
         &mut self,
         nals: &[&[u8]],
         materialize: bool,
+        luma_only: bool,
     ) -> Result<(Option<DecodedYuvFrame>, i32, bool), String> {
         let mut slice_nals = Vec::new();
         let mut sei_nals = Vec::new();
@@ -18852,7 +18869,17 @@ impl BaselineH264Decoder {
         } else {
             H264FieldOrder::Progressive
         };
-        let cropped = if materialize {
+        let cropped = if materialize && luma_only {
+            let (y, width, height) = self.crop_luma(&sps, &buf.y);
+            Some(DecodedYuvFrame::from_8bit_420(
+                width,
+                height,
+                y,
+                Vec::new(),
+                Vec::new(),
+                frame_field_order,
+            ))
+        } else if materialize {
             let mut cropped = self.crop_frame(&sps, &buf.y, &buf.u, &buf.v);
             cropped.field_order = frame_field_order;
             Some(cropped)
@@ -18875,7 +18902,7 @@ impl BaselineH264Decoder {
     }
 
     fn decode_nal_list(&mut self, nals: &[&[u8]]) -> Result<(DecodedYuvFrame, i32, bool), String> {
-        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true)?;
+        let (frame, poc, idr) = self.decode_nal_list_impl(nals, true, false)?;
         let frame = frame.ok_or("H.264 decode produced no picture")?;
         Ok((frame, poc, idr))
     }
@@ -18913,6 +18940,15 @@ impl BaselineH264Decoder {
     pub fn decode_avcc_sample(&mut self, sample: &[u8]) -> Result<DecodedYuvFrame, String> {
         let nals = self.sample_nals(sample)?;
         self.decode_nal_list(&nals).map(|(f, _, _)| f)
+    }
+
+    /// Decode an AVCC sample and materialize only its cropped 8-bit luma plane,
+    /// avoiding chroma plane allocation and copy work for luma-only analysis.
+    pub fn decode_avcc_sample_luma(&mut self, sample: &[u8]) -> Result<(Vec<u8>, usize, usize), String> {
+        let nals = self.sample_nals(sample)?;
+        let (frame, _, _) = self.decode_nal_list_impl(&nals, true, true)?;
+        let frame = frame.ok_or("H.264 decode produced no picture")?;
+        Ok((frame.y, frame.width, frame.height))
     }
 
     /// Decode one AVCC sample and return `(frame, poc, is_idr)` so container
@@ -18998,7 +19034,7 @@ impl BaselineH264Decoder {
     /// moving megabytes per frame without changing decode work or errors.
     pub fn decode_avcc_sample_checked(&mut self, sample: &[u8]) -> Result<(), String> {
         let nals = self.sample_nals(sample)?;
-        self.decode_nal_list_impl(&nals, false).map(|_| ())
+        self.decode_nal_list_impl(&nals, false, false).map(|_| ())
     }
 
     /// Decode an entire Annex-B elementary stream (such as H.264 in MPEG-TS) and return frames in display order.

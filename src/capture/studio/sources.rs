@@ -887,10 +887,62 @@ impl SourceRegistry {
         Ok(())
     }
 
-    /// Register a dedicated Game Capture scene source.
-    pub fn register_game_capture(&mut self, id: &str, spec: &str) {
-        let source = super::scene_sources::GameCaptureFrameSource::from_spec(spec);
-        self.register(id, Box::new(source));
+    /// Register a dedicated Game Capture scene source, honoring the saved
+    /// game-capture settings from `registry` (or runtime settings when `None`)
+    /// with any explicit switches in `spec` overriding only the fields they name.
+    pub fn register_game_capture_with_settings(
+        &mut self,
+        id: &str,
+        spec: &str,
+        clock: crate::game_capture::source::Clock,
+        registry: Option<&crate::settings_registry::SettingsRegistry>,
+    ) -> R<Option<String>> {
+        let loaded;
+        let active_registry = match registry {
+            Some(reg) => Some(reg),
+            None => {
+                loaded = crate::engine_cli::runtime_settings().ok();
+                loaded.as_ref()
+            }
+        };
+        let preferences =
+            crate::game_capture::Preferences::from_spec_with_settings(spec, active_registry);
+        match crate::game_capture::source::GameCaptureSource::open(preferences.clone(), clock) {
+            Ok(source) => {
+                let note = match source.note() {
+                    Some(reason) => {
+                        let described = source.describe();
+                        Some(format!(
+                            "follows {:?} through {}: {reason}",
+                            described["title"], described["method"]
+                        ))
+                    }
+                    None => None,
+                };
+                self.register(id, Box::new(source));
+                Ok(note)
+            }
+            Err(reason) => {
+                if !preferences.fallback {
+                    return Err(reason);
+                }
+                let fallback_cfg = preferences.to_fallback_config(spec);
+                let source = super::scene_sources::GameCaptureFrameSource::new(fallback_cfg);
+                self.register(id, Box::new(source));
+                Ok(Some(format!("no window to follow: {reason}")))
+            }
+        }
+    }
+
+    /// Register a dedicated Game Capture scene source using the active runtime
+    /// settings registry.
+    pub fn register_game_capture(
+        &mut self,
+        id: &str,
+        spec: &str,
+        clock: crate::game_capture::source::Clock,
+    ) -> R<Option<String>> {
+        self.register_game_capture_with_settings(id, spec, clock, None)
     }
 
     pub fn get_mut(&mut self, id: &str) -> Option<&mut (dyn FrameSource + '_)> {
@@ -1351,5 +1403,73 @@ mod tests {
             .expect("RistFrameSource must yield stereo PCM audio");
         assert_eq!(audio.channels, 2);
         assert_eq!(audio.samples.len(), 960);
+    }
+
+    #[test]
+    fn register_game_capture_with_settings_honors_saved_overrides_and_fallback() {
+        use crate::settings_registry::{SettingValue, SettingsRegistry};
+        use std::sync::atomic::AtomicU64;
+
+        let mut reg = SettingsRegistry::new();
+        reg.set_user(
+            crate::game_capture::METHOD_SETTING,
+            SettingValue::Text("window".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::game_capture::TARGET_SETTING,
+            SettingValue::Text("no-window-matches-saved-studio-target".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::game_capture::CURSOR_SETTING,
+            SettingValue::Bool(true),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::game_capture::FALLBACK_SETTING,
+            SettingValue::Bool(false),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::game_capture::FOLLOW_SETTING,
+            SettingValue::Bool(false),
+        )
+        .unwrap();
+        reg.set_user(crate::game_capture::POLL_SETTING, SettingValue::Int(50))
+            .unwrap();
+
+        let clock = Arc::new(AtomicU64::new(0));
+        let mut sources = SourceRegistry::new();
+        let err = sources
+            .register_game_capture_with_settings(
+                "game_capture:any_fullscreen",
+                "game_capture:any_fullscreen",
+                clock.clone(),
+                Some(&reg),
+            )
+            .expect_err("fallback=false must refuse when the saved target is absent");
+        assert!(
+            err.contains("no-window-matches-saved-studio-target")
+                || err.contains("No game or application window"),
+            "unexpected error: {err}"
+        );
+
+        reg.set_user(
+            crate::game_capture::FALLBACK_SETTING,
+            SettingValue::Bool(true),
+        )
+        .unwrap();
+        let note = sources
+            .register_game_capture_with_settings(
+                "game_capture:any_fullscreen",
+                "game_capture:any_fullscreen",
+                clock,
+                Some(&reg),
+            )
+            .expect("fallback=true registers fallback source with note")
+            .expect("missing window carries an honest note");
+        assert!(note.contains("no window to follow"), "{note}");
+        assert!(sources.contains("game_capture:any_fullscreen"));
     }
 }

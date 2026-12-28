@@ -289,6 +289,45 @@ pub(crate) fn interchange_atoms_constraints() -> V {
     ])
 }
 
+pub(crate) fn scene_cut_constraints() -> V {
+    let any_of = |keys: &[&str]| -> Vec<V> {
+        keys.iter()
+            .map(|key| json!({"type":"object","required":[key]}))
+            .collect()
+    };
+    let non_analyze = &["output", "overwrite", "cut_mode", "bitrate_kbps", "stream_copy"];
+    let cut_only = &["cut_mode", "bitrate_kbps", "stream_copy"];
+    json!([
+        {
+            "description": "The scene_cut action analyze does not accept output, overwrite, cut_mode, bitrate_kbps, or stream_copy",
+            "not": {
+                "type": "object",
+                "required": ["action"],
+                "properties": { "action": { "const": "analyze" } },
+                "anyOf": any_of(non_analyze)
+            }
+        },
+        {
+            "description": "The scene_cut action export does not accept cut_mode, bitrate_kbps, or stream_copy",
+            "not": {
+                "type": "object",
+                "required": ["action"],
+                "properties": { "action": { "const": "export" } },
+                "anyOf": any_of(cut_only)
+            }
+        },
+        {
+            "description": "The default scene_cut action analyze does not accept output, overwrite, cut_mode, bitrate_kbps, or stream_copy",
+            "not": {
+                "type": "object",
+                "required": ["source"],
+                "not": { "type": "object", "required": ["action"] },
+                "anyOf": any_of(non_analyze)
+            }
+        }
+    ])
+}
+
 pub(crate) fn enrich_time_remap_properties(props: &mut V) {
     props["speed"] = json!({"type":"number","exclusiveMinimum":0,
         "description":"Output duration divided by source duration. A speed curve or segment list takes precedence."});
@@ -392,6 +431,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "scene_cut"
                 | "audio_track_splitter"
                 | "spectral_audio_editor"
                 | "radio_recorder"
@@ -403,11 +443,13 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "loudness_normalizer"
                 | "library_export"
                 | "live_voice_chain"
                 | "iso_archive"
                 | "premiere_ingest"
                 | "per_app_audio"
+                | "game_capture"
         ) {
             return;
         }
@@ -527,6 +569,18 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 // An edit decision list spans lines, so the timeline text is
                 // a multiline string rather than a single one.
                 props["text"] = json!({"type":"string","format":"multiline"});
+            }
+            "bmp_sequence" => {
+                props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
+                props["sources"] =
+                    json!({"type":"object","additionalProperties":{"type":"string"}});
+                props["output"] = json!({"type":"string"});
+                props["timeline_text"] = json!({"type":"string","format":"multiline"});
+            }
+            "cineon_sequence_export" => {
+                props["sources"] = json!({"type":["object","array"]});
+                props["text"] = json!({"type":"string","format":"multiline"});
+                props["text_file"] = json!({"type":"string"});
             }
             "video_filters" => {
                 props["source_path"] = json!({"type":"string"});

@@ -1982,3 +1982,49 @@ fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
         );
     }
 }
+
+#[test]
+fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() {
+    let mut reg = SettingsRegistry::new();
+    assert_eq!(reg.get_text("cineon_sequence_export.text_file").unwrap(), "");
+    assert_eq!(reg.get_text("cineon_sequence_export.sources").unwrap(), "");
+
+    reg.set_user(
+        "cineon_sequence_export.text_file",
+        SettingValue::Text("/media/edit.edl".into()),
+    )
+    .expect("text_file accepts path text");
+    reg.set_user(
+        "cineon_sequence_export.sources",
+        SettingValue::Text(r#"{"REELA":"/media/a.mov","REELB":"/media/b.mov"}"#.into()),
+    )
+    .expect("sources accepts JSON object");
+    reg.set_user(
+        "cineon_sequence_export.sources",
+        SettingValue::Text(r#"[{"reel":"REELA","path":"/media/a.mov"}]"#.into()),
+    )
+    .expect("sources accepts JSON array of reel rows");
+    reg.set_user(
+        "cineon_sequence_export.sources",
+        SettingValue::Text(String::new()),
+    )
+    .expect("sources accepts empty string");
+
+    for bad in [
+        "not json",
+        "123",
+        r#"{"REELA":42}"#,
+        r#"{"":"/media/a.mov"}"#,
+        r#"[{"reel":"REELA"}]"#,
+        r#"[{"path":"/media/a.mov"}]"#,
+    ] {
+        assert!(
+            reg.set_user(
+                "cineon_sequence_export.sources",
+                SettingValue::Text(bad.into()),
+            )
+            .is_err(),
+            "cineon_sequence_export.sources must reject {bad}"
+        );
+    }
+}

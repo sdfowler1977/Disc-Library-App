@@ -20,7 +20,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::timeline_edl::{
-    AudioChannel, Clip, Curve, Marker, Rational, Timeline, TimelineError, TrackKind,
+    AudioChannel, Clip, Curve, Marker, Rational, Timebase, Timeline, TimelineError, TrackKind,
 };
 
 /// Why a sequence operation was refused.
@@ -212,12 +212,24 @@ impl SequenceLibrary {
         Ok(())
     }
 
-    /// Replaces a sequence and returns the instances that hold it.
+    /// Replaces a sequence and returns the instances that hold it with their
+    /// current resolved windows and durations.
     ///
     /// Every instance of the sequence shows the sequence as it stands after
     /// the change, so the instances returned are the ones the change
     /// reaches.
     pub fn update(&mut self, name: &str, timeline: Timeline) -> Result<Vec<Instance>, SequenceError> {
+        self.update_with_options(name, timeline, &FlattenOptions::default())
+    }
+
+    /// Replaces a sequence and returns the instances that hold it with their
+    /// current windows and durations resolved under `options`.
+    pub fn update_with_options(
+        &mut self,
+        name: &str,
+        timeline: Timeline,
+        options: &FlattenOptions,
+    ) -> Result<Vec<Instance>, SequenceError> {
         if !self.sequences.contains_key(name) {
             return Err(SequenceError::UnknownSequence(name.to_owned()));
         }
@@ -227,7 +239,7 @@ impl SequenceLibrary {
             return Err(SequenceError::CircularNesting { path });
         }
         self.sequences.insert(name.to_owned(), timeline);
-        Ok(self.instances_of(name))
+        Ok(self.instances_of_with_options(name, options))
     }
 
     /// Puts a sequence inside another as one clip.
@@ -325,8 +337,15 @@ impl SequenceLibrary {
         })
     }
 
-    /// The instances the library holds.
+    /// The instances the library holds, with their current resolved windows
+    /// and durations under default flattening options.
     pub fn instances(&self) -> Vec<Instance> {
+        self.instances_with_options(&FlattenOptions::default())
+    }
+
+    /// The instances the library holds, with their current windows and
+    /// durations resolved under `options`.
+    pub fn instances_with_options(&self, options: &FlattenOptions) -> Vec<Instance> {
         let mut held = Vec::new();
         for (parent, timeline) in &self.sequences {
             for (track, lane) in timeline.tracks.iter().enumerate() {
@@ -334,28 +353,69 @@ impl SequenceLibrary {
                     let Some(sequence) = &piece.sequence else {
                         continue;
                     };
-                    held.push(Instance {
-                        parent: parent.clone(),
+                    held.push(self.resolve_instance(
+                        parent,
                         track,
                         clip,
-                        sequence: sequence.clone(),
-                        source_in: piece.source_in,
-                        source_out: piece.source_out,
-                        timeline_in: piece.timeline_in,
-                        duration: piece.duration(),
-                    });
+                        piece,
+                        sequence,
+                        options.follow_source_length,
+                    ));
                 }
             }
         }
         held
     }
 
-    /// The instances that hold the sequence of that name.
+    /// The instances that hold the sequence of that name, with their current
+    /// resolved windows and durations.
     pub fn instances_of(&self, name: &str) -> Vec<Instance> {
-        self.instances()
+        self.instances_of_with_options(name, &FlattenOptions::default())
+    }
+
+    /// The instances that hold the sequence of that name, with their current
+    /// windows and durations resolved under `options`.
+    pub fn instances_of_with_options(&self, name: &str, options: &FlattenOptions) -> Vec<Instance> {
+        self.instances_with_options(options)
             .into_iter()
             .filter(|instance| instance.sequence == name)
             .collect()
+    }
+
+    fn resolve_instance(
+        &self,
+        parent: &str,
+        track: usize,
+        clip: usize,
+        piece: &Clip,
+        sequence: &str,
+        follow_source_length: bool,
+    ) -> Instance {
+        let (source_in, source_out) = match self.resolved_length(sequence, follow_source_length) {
+            Ok(length) => {
+                let window_in = piece.source_in.min(length);
+                let window_out = if follow_source_length {
+                    length
+                } else {
+                    piece.source_out.min(length)
+                };
+                (window_in, window_out.max(window_in))
+            }
+            Err(_) => (piece.source_in, piece.source_out),
+        };
+        let duration = source_out
+            .checked_sub(&source_in)
+            .unwrap_or_else(|| Rational::from_int(0));
+        Instance {
+            parent: parent.to_owned(),
+            track,
+            clip,
+            sequence: sequence.to_owned(),
+            source_in,
+            source_out,
+            timeline_in: piece.timeline_in,
+            duration,
+        }
     }
 
     /// The circle the library closes, when it closes one.
@@ -619,7 +679,22 @@ impl SequenceLibrary {
                             }
                         }
                     }
-                    TrackKind::Subtitle => {}
+                    TrackKind::Subtitle => {
+                        for piece in &lane.clips {
+                            if piece.sequence.is_some() {
+                                return Err(SequenceError::NotAPictureTrack(index));
+                            }
+                        }
+                        let mut destination: Option<usize> = None;
+                        for piece in &lane.clips {
+                            if let Some(mapped) = map_piece(piece, &job) {
+                                let track = *destination.get_or_insert_with(|| {
+                                    subtitle_track(&mut flat, &lane.name, lane.timebase)
+                                });
+                                flat.add_clip(track, mapped)?;
+                            }
+                        }
+                    }
                 }
             }
             if options.carry_markers {
@@ -649,12 +724,31 @@ impl SequenceLibrary {
             all_markers.push(carried.marker.clone());
         }
         let mut all_curves: Vec<Curve> = timeline.curves.clone();
-        for carried in &curves {
-            let mut curve = carried.curve.clone();
-            if all_curves.iter().any(|held| held.name == curve.name) {
-                curve.name = format!("{}.{}", carried.sequence, curve.name);
+        let mut used_curve_names: BTreeSet<String> = all_curves
+            .iter()
+            .map(|held| held.name.clone())
+            .collect();
+        for carried in &mut curves {
+            let mut name = carried.curve.name.clone();
+            if used_curve_names.contains(&name) {
+                let qualified = Curve::new(&format!("{}.{}", carried.sequence, name)).name;
+                if !used_curve_names.contains(&qualified) {
+                    name = qualified;
+                } else {
+                    let mut suffix = 2usize;
+                    loop {
+                        let candidate = format!("{qualified}.{suffix}");
+                        if !used_curve_names.contains(&candidate) {
+                            name = candidate;
+                            break;
+                        }
+                        suffix += 1;
+                    }
+                }
             }
-            all_curves.push(curve);
+            used_curve_names.insert(name.clone());
+            carried.curve.name = name;
+            all_curves.push(carried.curve.clone());
         }
         flat.markers = all_markers;
         flat.curves = all_curves;
@@ -929,22 +1023,7 @@ fn map_marker(marker: &Marker, job: &Job) -> Option<Marker> {
 
 /// The curve as it stands in the flat cut.
 fn map_curve(curve: &Curve, job: &Job) -> Option<Curve> {
-    let mut mapped = Curve::new(&curve.name);
-    for key in &curve.keys {
-        if key.time < job.window_in || key.time > job.window_out {
-            continue;
-        }
-        let time = key.time.checked_add(&job.offset)?;
-        mapped.add_key(crate::timeline_edl::Keyframe {
-            time,
-            value: key.value,
-            interpolation: key.interpolation,
-        });
-    }
-    if mapped.keys.is_empty() {
-        return None;
-    }
-    Some(mapped)
+    curve.slice_shifted(job.window_in, job.window_out, job.offset)
 }
 
 /// The track of the flat cut that carries the sound of that channel.
@@ -956,6 +1035,16 @@ fn sound_track(flat: &mut Timeline, channel: AudioChannel) -> usize {
     }
     let timebase = flat.timebase();
     flat.add_track(TrackKind::Audio(channel), &channel.designation(), timebase)
+}
+
+/// The track of the flat cut that carries the subtitle lane of that name.
+fn subtitle_track(flat: &mut Timeline, name: &str, timebase: Timebase) -> usize {
+    for (index, lane) in flat.tracks.iter().enumerate() {
+        if lane.kind == TrackKind::Subtitle && lane.name == name {
+            return index;
+        }
+    }
+    flat.add_track(TrackKind::Subtitle, name, timebase)
 }
 
 /// The names the library holds that no sequence holds.

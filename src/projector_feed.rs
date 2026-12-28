@@ -557,9 +557,32 @@ impl ProjectorFeed {
                 })
             }
             SourceKind::GameCapture => {
-                let src = crate::screen_capture::studio::scene_sources::GameCaptureFrameSource::from_spec(&spec.id);
+                let runtime_reg = crate::engine_cli::runtime_settings().ok();
+                let preferences = crate::game_capture::Preferences::from_spec_with_settings(
+                    &spec.id,
+                    runtime_reg.as_ref(),
+                );
+                let clock: Arc<AtomicU64> = Arc::new(AtomicU64::new(0));
+                let source: Box<dyn FrameSource> =
+                    match crate::game_capture::source::GameCaptureSource::open(
+                        preferences.clone(),
+                        clock,
+                    ) {
+                        Ok(src) => Box::new(src),
+                        Err(reason) => {
+                            if !preferences.fallback {
+                                return Err(reason);
+                            }
+                            let fallback_cfg = preferences.to_fallback_config(&spec.id);
+                            Box::new(
+                                crate::screen_capture::studio::scene_sources::GameCaptureFrameSource::new(
+                                    fallback_cfg,
+                                ),
+                            )
+                        }
+                    };
                 Ok(LiveHandle {
-                    source: Box::new(src),
+                    source,
                     stop: None,
                     capture_rect: None,
                 })
