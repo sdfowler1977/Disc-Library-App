@@ -5196,6 +5196,103 @@ fn format_alpha_channel_export_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_dpx_sequence_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let bit_depth = response["bit_depth"].as_u64().unwrap_or(0);
+    let endianness = response["endianness"].as_str().unwrap_or("unknown");
+    let descriptor = response["descriptor"].as_str().unwrap_or("unknown");
+    let transfer = response["transfer"].as_str().unwrap_or("unknown");
+    lines.push(format!(
+        "{width} x {height} · {frames} pictures · {bit_depth}-bit {endianness}-endian {descriptor}"
+    ));
+    lines.push(format!("Transfer: {transfer}"));
+    let first = response["first"].as_u64().unwrap_or(0);
+    let last = response["last"].as_u64().unwrap_or(0);
+    let name_start = response["name_start"].as_i64().unwrap_or(0);
+    lines.push(format!(
+        "Frames {first} to {last} · numbering from {name_start}"
+    ));
+    let bytes = response["bytes_written"].as_u64().unwrap_or(0);
+    lines.push(format!("Bytes written: {bytes}"));
+    if let Some(mode) = response["resource_mode"].as_str() {
+        let workers = response["workers"].as_u64().unwrap_or(1);
+        let frame_workers = response["frame_workers"].as_u64().unwrap_or(1);
+        let row_workers = response["row_workers"].as_u64().unwrap_or(1);
+        let read_cache = response["read_cache_frames"].as_u64().unwrap_or(0);
+        let probe_cache = response["probe_cache_frames"].as_u64().unwrap_or(0);
+        lines.push(format!(
+            "Resources: {mode} · {workers} workers ({frame_workers} frame x {row_workers} row) · cache {read_cache}/{probe_cache}"
+        ));
+    }
+    if let Some(directory) = response["directory"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Directory: {directory}"));
+    }
+    lines
+}
+
+fn format_radiance_hdr_export_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let unit = if frames == 1 { "frame" } else { "frames" };
+    let compression = if response["compression"].as_str() == Some("rle") {
+        "RLE"
+    } else {
+        "uncompressed"
+    };
+    lines.push(format!(
+        "Radiance HDR sequence   ·   {frames} {unit}   ·   {} × {}   ·   {}",
+        response["width"], response["height"], compression
+    ));
+    let output_dir = response["output_dir"].as_str().unwrap_or("?");
+    let names: Vec<&str> = response["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str())
+        .collect();
+    let name_list = match names.len() {
+        0 => String::new(),
+        1 => names[0].to_owned(),
+        _ => format!("{} … {}", names[0], names[names.len() - 1]),
+    };
+    let mut output = format!("Output: {output_dir}");
+    if !name_list.is_empty() {
+        output.push_str(&format!(" ({name_list})"));
+    }
+    push_wrapped(&mut lines, output);
+    let mut light = format!(
+        "Light   ·   exposure {}   ·   {} rows   ·   {} background",
+        response["exposure"],
+        if response["row_order"].as_str() == Some("bottom_up") {
+            "bottom-up"
+        } else {
+            "top-down"
+        },
+        response["background"].as_str().unwrap_or("?"),
+    );
+    if response["alpha_composited"] == true {
+        light.push_str("   ·   alpha composited");
+    }
+    lines.push(light);
+    let primaries = response["primaries"].as_str().unwrap_or("?");
+    lines.push(format!(
+        "Source   ·   {primaries}   ·   transfer {}   ·   {}   ·   peak {:.0} cd/m²",
+        response["transfer"].as_str().unwrap_or("?"),
+        if response["hdr"] == true { "HDR" } else { "SDR" },
+        response["content_peak_nits"].as_f64().unwrap_or(0.0),
+    ));
+    if response["verified"] == true {
+        lines.push(format!(
+            "Verified   ·   worst round-trip error {:.3}",
+            response["max_round_trip_error"].as_f64().unwrap_or(0.0),
+        ));
+    }
+    lines
+}
+
 fn format_png_sequence_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let width = response["width"].as_u64().unwrap_or(0);
@@ -9299,6 +9396,18 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "dpx_sequence_export" {
+            let lines = format_dpx_sequence_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "radiance_hdr_export" {
+            let lines = format_radiance_hdr_export_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "png_sequence" {
             let lines = format_png_sequence_lines(resp);
             if !lines.is_empty() {
@@ -11664,6 +11773,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "universal_auto_capture"
                 | "sdi_input"
                 | "web_page"
                 | "radio_podcast"
@@ -13488,6 +13598,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "universal_auto_capture" {
+                "plan"
             } else if value == "music_video_rip" {
                 // The one-click action: find the music videos in the
                 // recording, cut each one out and write what is known of
@@ -14366,6 +14478,54 @@ impl App {
                 self.operation
                     .bool_defaults
                     .insert("aspect_locked".into(), aspect_locked);
+            }
+            if value == "universal_auto_capture" {
+                // Seed the automation toggles and saved choice/numeric defaults
+                // from the settings registry so the panel reflects persisted
+                // operator configuration on open.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                for (key, dotted) in [
+                    ("auto_start", crate::universal_auto_capture::AUTO_START_KEY),
+                    ("auto_stop", crate::universal_auto_capture::AUTO_STOP_KEY),
+                    ("auto_crop", crate::universal_auto_capture::AUTO_CROP_KEY),
+                    ("auto_upscale", crate::universal_auto_capture::AUTO_UPSCALE_KEY),
+                ] {
+                    let saved = settings.get_bool(dotted).unwrap_or(true);
+                    self.operation.bool_defaults.insert(key.into(), saved);
+                }
+                for (key, dotted) in [
+                    ("resource_profile", crate::universal_auto_capture::RESOURCE_PROFILE_KEY),
+                    ("accelerators", crate::universal_auto_capture::ACCELERATORS_KEY),
+                    ("codec", crate::universal_auto_capture::CODEC_KEY),
+                    ("container", crate::universal_auto_capture::CONTAINER_KEY),
+                    ("rate_control", crate::universal_auto_capture::RATE_CONTROL_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_text(dotted) {
+                        if !saved.trim().is_empty() {
+                            self.operation.fields.insert(key.into(), saved);
+                        }
+                    }
+                }
+                for (key, dotted) in [
+                    ("content_start_streak", crate::universal_auto_capture::CONTENT_START_STREAK_KEY),
+                    ("content_end_streak", crate::universal_auto_capture::CONTENT_END_STREAK_KEY),
+                    ("stop_after_seconds", crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY),
+                    ("duration_seconds", crate::universal_auto_capture::DURATION_SECONDS_KEY),
+                    ("keyframe_interval_seconds", crate::universal_auto_capture::KEYFRAME_INTERVAL_SECONDS_KEY),
+                    ("audio_bitrate_kbps", crate::universal_auto_capture::AUDIO_BITRATE_KBPS_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_int(dotted) {
+                        self.operation.fields.insert(key.into(), saved.to_string());
+                    }
+                }
+                for (key, dotted) in [
+                    ("motion_threshold", crate::universal_auto_capture::MOTION_THRESHOLD_KEY),
+                    ("silence_threshold_db", crate::universal_auto_capture::SILENCE_THRESHOLD_DB_KEY),
+                ] {
+                    if let Ok(saved) = settings.get_float(dotted) {
+                        self.operation.fields.insert(key.into(), saved.to_string());
+                    }
+                }
             }
             if value == "layout_scaling" { self.operation.fields.insert("action".into(), "profile".into()); }
             if value == "pcx_sequence" { self.operation.fields.insert("action".into(), "export".into()); }
@@ -16449,6 +16609,8 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("universal_auto_capture", "plan") => "Plan",
+                ("universal_auto_capture", "capture") => "Capture",
                 ("web_page", "negotiate") => "Negotiate",
                 ("web_page", "migrate") => "Migrate",
                 ("web_page", "inspect") => "Inspect",
@@ -30316,6 +30478,158 @@ mod operation_tests {
     }
 
     #[test]
+    fn radiance_hdr_export_gui_writes_an_hdr_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("radiance-hdr-gui");
+        let source = data.path.join("radiance-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for _pixel in 0..32usize {
+                    rgba.extend_from_slice(&[60_000u16, 30_000, 8_000, 65_535]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    false,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    9,
+                    16,
+                    9,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let output_dir = data.path.join("hdr");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:radiance_hdr_export").unwrap();
+        app.draw(&mut canvas);
+        for hit in [
+            "op:field:source",
+            "op:field:output_dir",
+            "op:choice:compression:rle",
+            "op:choice:compression:none",
+            "op:field:exposure",
+            "op:field:frame_rate",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == hit),
+                "the radiance HDR panel exposes {hit}"
+            );
+        }
+
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output_dir").unwrap();
+        app.input(output_dir.to_str().unwrap());
+        app.action("op:choice:compression:none").unwrap();
+        execute(&mut app, &mut canvas);
+
+        for index in 0..3u32 {
+            assert!(
+                output_dir.join(format!("frame{index:04}.hdr")).is_file(),
+                "the GUI radiance export writes frame {index}"
+            );
+        }
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the radiance HDR export response");
+        assert_eq!(response["frames"].as_u64(), Some(3));
+        assert_eq!(response["transfer"], "pq");
+        assert_eq!(response["primaries"], "bt2020");
+        assert_eq!(response["hdr"], true);
+        assert_eq!(response["compression"], "none");
+        assert_eq!(response["verified"], true);
+        let written_hdr = std::fs::read(output_dir.join("frame0000.hdr")).unwrap();
+        let decoded_hdr = disc_library::radiance_hdr::decode(&written_hdr).unwrap();
+        assert_eq!(
+            decoded_hdr
+                .primaries
+                .as_ref()
+                .and_then(disc_library::radiance_hdr::primaries_name),
+            Some("bt2020")
+        );
+
+        let (lines, label) =
+            operation_result_lines("radiance_hdr_export", Some(response), "")
+                .expect("the radiance HDR export details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("Radiance HDR sequence"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("bt2020")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Output:")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("Verified")), "{lines:?}");
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+
+        // Re-running into the same output directory with overwrite at its
+        // default (false) refuses cleanly and preserves the existing files.
+        app.operation.last_response = None;
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none(),
+            "refused overwrite must not record a success response"
+        );
+        assert!(
+            app.operation.result.contains("already exists")
+                && app.operation.result.contains("overwrite"),
+            "GUI refusal must explain the collision and overwrite option: {}",
+            app.operation.result
+        );
+        assert_eq!(
+            std::fs::read(output_dir.join("frame0000.hdr")).unwrap(),
+            written_hdr,
+            "refused GUI export must keep existing files intact"
+        );
+
+        // Enabling the Operations GUI overwrite toggle on page 2 allows
+        // replacing the sequence cleanly with new settings.
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:toggle:overwrite"),
+            "the radiance HDR panel must expose op:toggle:overwrite on page 2"
+        );
+        app.action("op:toggle:overwrite").unwrap();
+        assert!(app.operation.effective_bool("overwrite"));
+        app.action("op:fields:0").unwrap();
+        app.action("op:choice:compression:rle").unwrap();
+        execute(&mut app, &mut canvas);
+
+        let overwritten = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("explicit overwrite in GUI records a success response");
+        assert_eq!(overwritten["overwrite"], true);
+        assert_eq!(overwritten["compression"], "rle");
+        assert_eq!(overwritten["verified"], true);
+        let replaced_hdr = std::fs::read(output_dir.join("frame0000.hdr")).unwrap();
+        let decoded_replaced = disc_library::radiance_hdr::decode(&replaced_hdr).unwrap();
+        assert!(decoded_replaced.rle, "overwritten file reflects the new RLE setting");
+    }
+
+    #[test]
     fn png_sequence_gui_writes_a_numbered_png_sequence_and_formats_details() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("png-sequence-gui");
@@ -31389,6 +31703,116 @@ mod operation_tests {
     }
 
     #[test]
+    fn dpx_sequence_export_gui_writes_the_sequence_and_formats_details() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("dpx-sequence-export-gui");
+        let source = data.path.join("dpx-source.mov");
+        {
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source,
+                8,
+                4,
+                24,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_brand(crate::media_pipeline::mp4::Mp4Brand::QuickTime);
+            writer.set_video_codec(*b"ap4h", [0; 4], Vec::new());
+            writer.set_video_sample_depth(0x0028);
+            for _ in 0..3u32 {
+                let mut rgba = Vec::with_capacity(8 * 4 * 4);
+                for _ in 0..32usize {
+                    rgba.extend_from_slice(&[60_000u16, 30_000, 10_000, 65_535]);
+                }
+                let sample = disc_library::mezzanine_codecs::encode_prores_rgba16(
+                    &rgba,
+                    8,
+                    4,
+                    true,
+                    disc_library::mezzanine_codecs::ProResProfile::Yuv4444,
+                    1,
+                    1,
+                    1,
+                )
+                .unwrap();
+                writer.write_video_sample(&sample, true).unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:dpx_sequence_export").unwrap();
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:field:source"),
+            "the dpx sequence export panel exposes the source field"
+        );
+        assert!(
+            app.hits
+                .iter()
+                .any(|h| h.action.starts_with("op:choice:bit_depth:")),
+            "the dpx sequence export panel exposes the bit depth choice"
+        );
+
+        let output = data.path.join("gui-dpx");
+        app.action("op:field:source").unwrap();
+        app.input(source.to_str().unwrap());
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        app.action("op:choice:bit_depth:16").unwrap();
+        app.action("op:choice:endianness:big").unwrap();
+        app.action("op:choice:descriptor:rgb").unwrap();
+        execute(&mut app, &mut canvas);
+        let first = output.with_file_name("gui-dpx_0000.dpx");
+        assert!(
+            first.is_file(),
+            "the GUI dpx sequence export must write the first frame"
+        );
+        let bytes = std::fs::read(&first).unwrap();
+        let decoded = disc_library::preview_stills::decode_dpx_bytes(&bytes, 0)
+            .expect("the GUI DPX export must decode cleanly");
+        assert_eq!((decoded.width, decoded.height), (8, 4));
+        let response = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("the GUI records the dpx sequence export response");
+        assert_eq!(response["frames"], 3);
+        assert_eq!(response["bit_depth"], 16);
+        assert_eq!(response["endianness"], "big");
+        assert_eq!(response["descriptor"], "rgb");
+        assert!(
+            response["workers"].as_u64().unwrap_or(0) >= 1,
+            "the GUI response reports resolved CPU workers: {response}"
+        );
+        assert!(
+            response["resource_mode"].as_str().is_some(),
+            "the GUI response reports active resource_mode: {response}"
+        );
+
+        let (lines, label) =
+            operation_result_lines("dpx_sequence_export", Some(response), "")
+                .expect("the dpx sequence export details format");
+        assert_eq!(label, "Details");
+        assert!(lines[0].contains("8 x 4"), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("16-bit big-endian rgb")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Resources:")),
+            "the details report active resource mode and workers: {lines:?}"
+        );
+        assert!(
+            lines.iter().all(|l| !l.trim_start().starts_with('{')),
+            "the details must never render raw JSON: {lines:?}"
+        );
+    }
+
+    #[test]
     fn pcx_sequence_gui_writes_the_sequence_and_names_the_pictures() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("pcx-sequence-gui");
@@ -31694,5 +32118,176 @@ mod operation_tests {
         }));
         assert!(lines.iter().any(|l| l.contains("5/6/5-bit")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("deflate_legacy")), "{lines:?}");
+    }
+
+    #[test]
+    fn universal_auto_capture_gui_controls_seed_settings_run_and_isolate_scoped_failure() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("universal-auto-capture-gui");
+
+        // Persist operator settings before opening the native UI.
+        let mut reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+        reg.set_user(
+            crate::universal_auto_capture::MOTION_THRESHOLD_KEY,
+            crate::settings_registry::SettingValue::Float(0.06),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CONTENT_START_STREAK_KEY,
+            crate::settings_registry::SettingValue::Int(2),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CODEC_KEY,
+            crate::settings_registry::SettingValue::Text("hevc".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::CONTAINER_KEY,
+            crate::settings_registry::SettingValue::Text("mkv".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::RATE_CONTROL_KEY,
+            crate::settings_registry::SettingValue::Text("vbr".into()),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::DURATION_SECONDS_KEY,
+            crate::settings_registry::SettingValue::Int(120),
+        )
+        .unwrap();
+        reg.set_user(
+            crate::universal_auto_capture::STOP_AFTER_SECONDS_KEY,
+            crate::settings_registry::SettingValue::Int(7200),
+        )
+        .unwrap();
+        crate::engine_cli::save_runtime_settings(&reg).unwrap();
+
+        // Build a real 8-frame letterboxed MP4 fixture on disk.
+        let source_path = data.path.join("gui-source.mp4");
+        let output_path = data.path.join("gui-output.mkv");
+        {
+            let (w, h, bars, fps) = (320usize, 240usize, 24usize, 30u32);
+            let topo = crate::media_pipeline::compute::ComputeTopology::discover(
+                crate::media_pipeline::types::MemoryPolicy::Standard,
+                false,
+            );
+            let mut cfg = crate::media_pipeline::h264::H264EncoderConfig::new(w, h, fps, 2_000);
+            cfg.rate_control = crate::media_pipeline::h264::RateControlMode::Cqp { qp: 20 };
+            cfg.use_cabac = false;
+            let mut enc = crate::media_pipeline::h264::RealH264Encoder::with_config(cfg);
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &source_path,
+                w as u32,
+                h as u32,
+                fps,
+                &crate::media_pipeline::types::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_video_config(enc.avcc_record());
+            for i in 0..8usize {
+                let mut y = vec![0u8; w * h];
+                let u = vec![128u8; w * h / 4];
+                let v = vec![128u8; w * h / 4];
+                for r in bars..h - bars {
+                    for c in bars..w - bars {
+                        y[r * w + c] = (140 + ((c + i * 7) % 80)) as u8;
+                    }
+                }
+                let (coded, _) =
+                    enc.encode_yuv420p(&topo, &y, &u, &v, i as u64 * 33_333, i == 0);
+                writer
+                    .write_video_sample(&coded.avcc_sample, coded.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:universal_auto_capture").unwrap();
+        app.draw(&mut canvas);
+
+        // Verify persisted settings seeded directly into the native UI controls.
+        assert_eq!(app.operation.field("codec"), "hevc");
+        assert_eq!(app.operation.field("container"), "mkv");
+        assert_eq!(app.operation.field("rate_control"), "vbr");
+        assert_eq!(app.operation.field("content_start_streak"), "2");
+        assert_eq!(app.operation.field("motion_threshold"), "0.06");
+        assert_eq!(app.operation.field("accelerators"), "auto");
+        assert_eq!(app.operation.field("duration_seconds"), "120");
+        assert_eq!(app.operation.field("stop_after_seconds"), "7200");
+
+        // Exercise interactive GUI choices across controls and verify rendering.
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:choice:accelerators:cpu").unwrap();
+        app.action("op:choice:resource_profile:standard").unwrap();
+        assert_eq!(app.operation.field("codec"), "h264");
+        assert_eq!(app.operation.field("accelerators"), "cpu");
+        app.draw(&mut canvas);
+
+        // 1. Trigger a scoped failure through the GUI `op:execute` action
+        //    (overflowing fps=4294967326).
+        *app.operation.field_mut("source").unwrap() = source_path.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("fps".into(), "4294967326".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("fps"),
+            "GUI overflow fps must fail cleanly via op:execute, got {:?}",
+            app.operation.result
+        );
+
+        // 2. Recover immediately: clear bad fps, run a real plan via GUI `op:execute`,
+        //    including YOLO + duration_seconds=0 unbounded duration.
+        app.operation.fields.remove("fps");
+        app.action("op:choice:resource_profile:yolo").unwrap();
+        app.operation
+            .fields
+            .insert("duration_seconds".into(), "0".into());
+        app.operation
+            .fields
+            .insert("stop_after_seconds".into(), "0".into());
+        execute(&mut app, &mut canvas);
+        let plan_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute plan must populate last_response");
+        assert_eq!(plan_out["action"], serde_json::json!("plan"));
+        assert_eq!(plan_out["output"]["container"], serde_json::json!("mkv"));
+        assert_eq!(plan_out["output"]["rate_control"], serde_json::json!("vbr"));
+        assert_eq!(plan_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert_eq!(
+            plan_out["duration_limit"]["source"],
+            serde_json::json!("yolo_unbounded")
+        );
+
+        // 3. Switch to capture and execute real MKV write through GUI `op:execute`.
+        app.action("op:action:capture").unwrap();
+        *app.operation.field_mut("output").unwrap() = output_path.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("auto_start".into(), "false".into());
+        app.operation
+            .fields
+            .insert("auto_stop".into(), "false".into());
+        app.operation
+            .fields
+            .insert("auto_upscale".into(), "false".into());
+        execute(&mut app, &mut canvas);
+        let cap_out = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI op:execute capture must write real MKV output");
+        assert_eq!(cap_out["frames"], serde_json::json!(8));
+        assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
+        assert!(output_path.is_file());
     }
 }
