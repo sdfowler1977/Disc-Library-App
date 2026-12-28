@@ -8445,8 +8445,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "type": "string",
                         "enum": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"]
                     },
-                    "device": {"type": "string"},
-                    "key_device": {"type": "string"},
+                    "device": {"type": "string", "minLength": 0},
+                    "key_device": {"type": "string", "minLength": 0},
                     "input_format": {"type": "string"},
                     "key_fill_mode": {
                         "type": "string",
@@ -8462,8 +8462,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "enum": ["auto", "drop_frame", "non_drop_frame"]
                     },
                     "start_timecode": {"type": "string"},
-                    "fixture_path": {"type": "string"},
-                    "key_fixture_path": {"type": "string"},
+                    "fixture_path": {"type": "string", "minLength": 0},
+                    "key_fixture_path": {"type": "string", "minLength": 0},
                     "loop_fixture": {"type": "boolean"},
                     "backdrop_color": {"type": "string"},
                     "output": {"type": "string"},

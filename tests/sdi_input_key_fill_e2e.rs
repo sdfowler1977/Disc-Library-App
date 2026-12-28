@@ -595,3 +595,164 @@ fn sdi_gui_widget_binding_and_operations_declaration_e2e() {
     assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "2160p59.94");
     assert_eq!(reg.get_text("cap.pro.sdi_audio_channels").unwrap(), "5+6");
 }
+
+#[test]
+fn sdi_regression_mixed_formats_eof_clear_config_and_strict_validation_e2e() {
+    let dir = scratch("regression");
+    let fill_v210 = dir.join("reg_fill_v210.sdifix");
+    let key_dummy = dir.join("reg_dummy_uyvy.sdifix");
+    let key_uyvy = dir.join("reg_key_uyvy.sdifix");
+
+    // Create v210 fill (5 frames, 8ch audio) + uyvy8 paired key (5 frames).
+    cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "create_fixture",
+                "output": fill_v210.display().to_string(),
+                "width": 32,
+                "height": 16,
+                "frames": 5,
+                "pixel_format": "v210",
+                "include_key": false,
+                "embedded_audio_channels": 8,
+                "start_timecode": "01:00:00.00"
+            })
+            .to_string(),
+        ],
+    );
+    cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "create_fixture",
+                "output": key_dummy.display().to_string(),
+                "key_output": key_uyvy.display().to_string(),
+                "width": 32,
+                "height": 16,
+                "frames": 5,
+                "pixel_format": "uyvy8",
+                "include_key": false,
+                "embedded_audio_channels": 2,
+                "start_timecode": "01:00:00.00"
+            })
+            .to_string(),
+        ],
+    );
+
+    // 1. Mixed-format dual-link capture & non-looping record stops at EOF (5 frames, not 25)
+    //    and reports truthful MP4 folded audio channels (2 out of 8 input channels).
+    let mp4_out = dir.join("reg_mixed.mp4");
+    let rec_mp4 = cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "record",
+                "output": mp4_out.display().to_string(),
+                "frames": 25,
+                "bitrate_kbps": 1000,
+                "key_fill_mode": "external_key_fill",
+                "audio_channels": "1-8",
+                "fixture_path": fill_v210.display().to_string(),
+                "key_fixture_path": key_uyvy.display().to_string(),
+                "loop_fixture": false,
+                "backdrop_color": "#00FF00"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(rec_mp4["frames_recorded"], 5);
+    assert_eq!(rec_mp4["audio_channels"], 2);
+    assert_eq!(rec_mp4["input_audio_channels"], 8);
+    assert_eq!(rec_mp4["top_right_bgra"], json!([0, 255, 0, 255]));
+    assert_no_forbidden_metadata(&mp4_out);
+
+    // 2. Configure fixture_path then explicitly clear it ("") and verify status reflects cleared state.
+    cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "configure",
+                "fixture_path": fill_v210.display().to_string(),
+                "input_format": "1080p59.94",
+                "timecode_drop_frame": "drop_frame"
+            })
+            .to_string(),
+        ],
+    );
+    let st_set = cli_json(&dir, &["--sdi-input", r#"{"action":"status"}"#]);
+    assert_eq!(st_set["fixture_configured"], true);
+
+    cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "configure",
+                "fixture_path": ""
+            })
+            .to_string(),
+        ],
+    );
+    let st_cleared = cli_json(&dir, &["--sdi-input", r#"{"action":"status"}"#]);
+    assert_eq!(st_cleared["fixture_configured"], false);
+    assert_eq!(st_cleared["config"]["fixture_path"], "");
+
+    // 3. register_scene encodes input_format and timecode_drop_frame into source_id.
+    let reg = cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "register_scene",
+                "layer": "SDI Keyed Graphic",
+                "input_format": "1080p59.94",
+                "timecode_drop_frame": "drop_frame",
+                "fixture_path": fill_v210.display().to_string(),
+                "key_fixture_path": key_uyvy.display().to_string()
+            })
+            .to_string(),
+        ],
+    );
+    let sid = reg["source_id"].as_str().unwrap();
+    assert!(sid.contains("|format=1080p59.94"), "{sid}");
+    assert!(sid.contains("|drop_frame=drop_frame"), "{sid}");
+
+    // 4. Strict validation rejects invalid backdrop_color and odd width cleanly.
+    let (bad_bg_ok, _, bad_bg_err) = run_cli(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "capture_frame",
+                "fixture_path": fill_v210.display().to_string(),
+                "backdrop_color": "not-a-hex-color"
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!bad_bg_ok, "invalid backdrop_color must be rejected");
+    assert!(bad_bg_err.contains("backdrop_color"), "{bad_bg_err}");
+
+    let (bad_w_ok, _, bad_w_err) = run_cli(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "create_fixture",
+                "output": dir.join("odd.sdifix").display().to_string(),
+                "width": 15,
+                "height": 8
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!bad_w_ok, "odd width must be rejected");
+    assert!(bad_w_err.contains("width"), "{bad_w_err}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -12,7 +12,10 @@ use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 
 use disc_os_ffi::capture_devices::{
     probe_sdi_devices, probe_sdi_endpoints, SdiDevice, SdiEndpoint,
@@ -1173,56 +1176,88 @@ impl SdiSourceConfig {
             loop_fixture: false,
         };
         if let Some(reg) = reg {
-            if let Ok(v) = reg.get_text("cap.pro.sdi_device") {
-                if !v.trim().is_empty() {
+            use disc_library::settings_registry::{Origin, SettingValue};
+            let is_explicit = |origin: Origin| {
+                matches!(origin, Origin::UserOverride | Origin::CliOrServeSession)
+            };
+            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_device") {
+                if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.device = v.trim().to_owned();
                 }
             }
-            if let Ok(v) = reg.get_text("cap.pro.sdi_key_device") {
-                if !v.trim().is_empty() {
+            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_key_device") {
+                if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.key_device = v.trim().to_owned();
                 }
             }
-            if let Ok(v) = reg.get_text("cap.pro.sdi_input_format") {
-                if !v.trim().is_empty() {
+            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_input_format") {
+                if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.input_format = SdiInputFormat::parse(&v)?;
                 }
             }
-            if let Ok(kf_bool) = reg.get_bool("cap.pro.sdi_key_fill") {
-                if !kf_bool {
-                    cfg.key_fill_mode = SdiKeyFillMode::Off;
-                } else if let Ok(v) = reg.get_text("cap.pro.sdi_key_fill_mode") {
-                    if !v.trim().is_empty() {
-                        cfg.key_fill_mode = SdiKeyFillMode::parse(&v)?;
+            let kf_bool = reg.get_with_origin("cap.pro.sdi_key_fill").ok();
+            let kf_mode = reg.get_with_origin("cap.pro.sdi_key_fill_mode").ok();
+            match (kf_bool, kf_mode) {
+                (Some((SettingValue::Bool(enabled), b_orig)), Some((SettingValue::Text(m), m_orig))) => {
+                    if is_explicit(m_orig) && !is_explicit(b_orig) {
+                        cfg.key_fill_mode = SdiKeyFillMode::parse(&m)?;
+                    } else if !enabled && (is_explicit(b_orig) || !is_explicit(m_orig)) {
+                        cfg.key_fill_mode = SdiKeyFillMode::Off;
+                    } else if is_explicit(m_orig) || !m.trim().is_empty() {
+                        cfg.key_fill_mode = SdiKeyFillMode::parse(&m)?;
                     }
                 }
+                (Some((SettingValue::Bool(false), b_orig)), None) if is_explicit(b_orig) => {
+                    cfg.key_fill_mode = SdiKeyFillMode::Off;
+                }
+                (_, Some((SettingValue::Text(m), m_orig))) if is_explicit(m_orig) || !m.trim().is_empty() => {
+                    cfg.key_fill_mode = SdiKeyFillMode::parse(&m)?;
+                }
+                _ => {}
             }
-            if let Ok(v) = reg.get_text("cap.pro.sdi_audio_channels") {
-                if !v.trim().is_empty() {
+            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_audio_channels") {
+                if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.audio_channels = SdiAudioChannelSelection::parse(&v)?;
                 }
             }
-            if let Ok(tc_bool) = reg.get_bool("cap.pro.sdi_timecode") {
-                if !tc_bool {
-                    cfg.timecode_source = SdiTimecodeSource::Off;
-                } else if let Ok(v) = reg.get_text("cap.pro.sdi_timecode_source") {
-                    if !v.trim().is_empty() {
-                        cfg.timecode_source = SdiTimecodeSource::parse(&v)?;
+            let tc_bool = reg.get_with_origin("cap.pro.sdi_timecode").ok();
+            let tc_src = reg.get_with_origin("cap.pro.sdi_timecode_source").ok();
+            match (tc_bool, tc_src) {
+                (Some((SettingValue::Bool(enabled), b_orig)), Some((SettingValue::Text(s), s_orig))) => {
+                    if is_explicit(s_orig) && !is_explicit(b_orig) {
+                        cfg.timecode_source = SdiTimecodeSource::parse(&s)?;
+                    } else if !enabled && (is_explicit(b_orig) || !is_explicit(s_orig)) {
+                        cfg.timecode_source = SdiTimecodeSource::Off;
+                    } else if is_explicit(s_orig) || !s.trim().is_empty() {
+                        cfg.timecode_source = SdiTimecodeSource::parse(&s)?;
                     }
                 }
+                (Some((SettingValue::Bool(false), b_orig)), None) if is_explicit(b_orig) => {
+                    cfg.timecode_source = SdiTimecodeSource::Off;
+                }
+                (_, Some((SettingValue::Text(s), s_orig))) if is_explicit(s_orig) || !s.trim().is_empty() => {
+                    cfg.timecode_source = SdiTimecodeSource::parse(&s)?;
+                }
+                _ => {}
             }
-            if let Ok(v) = reg.get_text("cap.pro.sdi_timecode_drop_frame") {
-                if !v.trim().is_empty() {
+            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_timecode_drop_frame") {
+                if is_explicit(origin) || !v.trim().is_empty() {
                     cfg.timecode_drop_frame = SdiDropFrameMode::parse(&v)?;
                 }
             }
-            if let Ok(v) = reg.get_text("cap.pro.sdi_fixture_path") {
-                if !v.trim().is_empty() {
+            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_fixture_path") {
+                if is_explicit(origin) {
+                    let trimmed = v.trim();
+                    cfg.fixture_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+                } else if !v.trim().is_empty() {
                     cfg.fixture_path = Some(PathBuf::from(v.trim()));
                 }
             }
-            if let Ok(v) = reg.get_text("cap.pro.sdi_key_fixture_path") {
-                if !v.trim().is_empty() {
+            if let Ok((SettingValue::Text(v), origin)) = reg.get_with_origin("cap.pro.sdi_key_fixture_path") {
+                if is_explicit(origin) {
+                    let trimmed = v.trim();
+                    cfg.key_fixture_path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+                } else if !v.trim().is_empty() {
                     cfg.key_fixture_path = Some(PathBuf::from(v.trim()));
                 }
             }
@@ -1230,9 +1265,10 @@ impl SdiSourceConfig {
         Ok(cfg)
     }
 
-    /// Resolve a Studio layer `SourceSpec::id` (`"sdi"`, `"sdi:0"`, `"sdi:DeckLink"`,
-    /// or `"sdi:fixture:/path/to/fill.sdifix|key=/path/to/key.sdifix"`) onto a base
-    /// runtime configuration.
+    /// Resolve a Studio layer `SourceSpec::id` (`"sdi"`, `"sdi:0"`,
+    /// `"sdi:DeckLink|key_device=DeckLink (2)|mode=external_key_fill"`, or
+    /// `"sdi:fixture:/path/to/fill.sdifix|key=/path/to/key.sdifix"`) onto a
+    /// base runtime configuration.
     pub fn apply_source_id(&mut self, id: &str) -> R<()> {
         let trimmed = id.trim();
         let rest = trimmed
@@ -1242,19 +1278,30 @@ impl SdiSourceConfig {
         if rest.is_empty() || rest.eq_ignore_ascii_case("sdi") {
             return Ok(());
         }
-        if let Some(fixture_spec) = rest.strip_prefix("fixture:") {
-            let mut parts = fixture_spec.split('|');
-            if let Some(main_path) = parts.next().map(str::trim).filter(|s| !s.is_empty()) {
+        let (head, params) = match rest.split_once('|') {
+            Some((h, p)) => (h.trim(), Some(p)),
+            None => (rest.trim(), None),
+        };
+        if let Some(main_path) = head.strip_prefix("fixture:") {
+            let main_path = main_path.trim();
+            if !main_path.is_empty() {
                 self.fixture_path = Some(PathBuf::from(main_path));
             }
-            for param in parts {
+        } else if !head.is_empty() && !head.eq_ignore_ascii_case("sdi") {
+            self.device = head.to_owned();
+        }
+        if let Some(param_str) = params {
+            for param in param_str.split('|') {
                 if let Some((k, v)) = param.split_once('=') {
                     let v = v.trim();
                     match k.trim().to_ascii_lowercase().as_str() {
-                        "key" => {
+                        "key" | "key_fixture" => {
                             if !v.is_empty() {
                                 self.key_fixture_path = Some(PathBuf::from(v));
                             }
+                        }
+                        "key_device" => {
+                            self.key_device = v.to_owned();
                         }
                         "mode" | "key_fill_mode" => {
                             self.key_fill_mode = SdiKeyFillMode::parse(v)?;
@@ -1268,19 +1315,17 @@ impl SdiSourceConfig {
                         "tc" | "timecode" | "timecode_source" => {
                             self.timecode_source = SdiTimecodeSource::parse(v)?;
                         }
-                        "drop_frame" => {
+                        "drop_frame" | "timecode_drop_frame" => {
                             self.timecode_drop_frame = SdiDropFrameMode::parse(v)?;
                         }
-                        "loop" => {
+                        "loop" | "loop_fixture" => {
                             self.loop_fixture = matches!(v, "1" | "true" | "yes" | "on");
                         }
                         _ => {}
                     }
                 }
             }
-            return Ok(());
         }
-        self.device = rest.to_owned();
         Ok(())
     }
 }
@@ -1316,6 +1361,7 @@ pub struct SdiCapturedSample {
     pub fps_num: u32,
     pub fps_den: u32,
     pub pixel_format: SdiPixelFormat,
+    pub key_pixel_format: Option<SdiPixelFormat>,
     pub fill_bytes: Vec<u8>,
     pub key_bytes: Option<Vec<u8>>,
     pub audio_pcm16: Vec<i16>,
@@ -1419,13 +1465,14 @@ impl SdiTransport for FixtureSdiTransport {
             }
             None => return Ok(None),
         };
-        let key_bytes = if let Some(kr) = self.key_reader.as_mut() {
+        let (key_bytes, key_pixel_format) = if let Some(kr) = self.key_reader.as_mut() {
+            let kfmt = kr.header().pixel_format;
             match kr.next_frame()? {
-                Some(kf) => Some(kf.fill_bytes),
-                None => None,
+                Some(kf) => (Some(kf.fill_bytes), Some(kfmt)),
+                None => (None, Some(kfmt)),
             }
         } else {
-            next.key_bytes
+            (next.key_bytes, None)
         };
         let hdr = self.fill_reader.header().clone();
         let pts_ms = self.loop_pts_offset_ms.saturating_add(next.pts_ms);
@@ -1437,6 +1484,7 @@ impl SdiTransport for FixtureSdiTransport {
             fps_num: hdr.fps_num,
             fps_den: hdr.fps_den,
             pixel_format: hdr.pixel_format,
+            key_pixel_format,
             fill_bytes: next.fill_bytes,
             key_bytes,
             audio_pcm16: next.audio_pcm16,
@@ -1495,6 +1543,8 @@ pub struct OsSdiHardwareTransport {
     size: (u32, u32),
     #[cfg(windows)]
     stride: i32,
+    #[cfg(windows)]
+    key_stride: i32,
     #[cfg(windows)]
     fps: (u32, u32),
     #[cfg(windows)]
@@ -1590,6 +1640,7 @@ impl OsSdiHardwareTransport {
 
             let mut key_video = None;
             let mut key_label = None;
+            let mut key_stride = stride;
             if config.key_fill_mode.uses_external_key() {
                 let key_ep = if !config.key_device.trim().is_empty() {
                     select_endpoint(&endpoints, &config.key_device).ok_or_else(|| {
@@ -1622,6 +1673,9 @@ impl OsSdiHardwareTransport {
                 let kty = C::ty(VID, kind(22))?;
                 let _ = kty.pair(SIZE, size);
                 kv.set(V, &kty)?;
+                if let Ok(kcur) = kv.current(V) {
+                    key_stride = kcur.get(g(0x644b4e48_1e02_4516_b0eb_c01ca9d49ac6)) as i32;
+                }
                 key_label = Some(key_ep.device.model.clone());
                 key_video = Some(kv);
             }
@@ -1672,6 +1726,7 @@ impl OsSdiHardwareTransport {
                 audio,
                 size,
                 stride,
+                key_stride,
                 fps,
                 audio_channels,
                 frame_index: 0,
@@ -1722,7 +1777,7 @@ impl SdiTransport for OsSdiHardwareTransport {
                 if ks.is_null() {
                     None
                 } else {
-                    Some(ks.pixels(|p| unpack_mf_rgb32(p, self.size, self.stride))?)
+                    Some(ks.pixels(|p| unpack_mf_rgb32(p, self.size, self.key_stride))?)
                 }
             } else {
                 None
@@ -1751,6 +1806,7 @@ impl SdiTransport for OsSdiHardwareTransport {
                 fps_num: self.fps.0,
                 fps_den: self.fps.1,
                 pixel_format: SdiPixelFormat::Bgra8,
+                key_pixel_format: None,
                 fill_bytes,
                 key_bytes,
                 audio_pcm16,
@@ -1939,7 +1995,7 @@ impl FrameSource for SdiFrameSource {
         )?;
         let key_frame = match &sample.key_bytes {
             Some(kb) => Some(decode_sdi_plane(
-                sample.pixel_format,
+                sample.key_pixel_format.unwrap_or(sample.pixel_format),
                 kb,
                 sample.width,
                 sample.height,
@@ -2119,9 +2175,9 @@ fn save_bgra_png(path: &Path, frame: &Frame) -> R<()> {
     fs::write(path, bytes).map_err(|e| format!("Write PNG snapshot: {e}"))
 }
 
-fn parse_backdrop_bgra(raw: Option<&str>) -> [u8; 4] {
+pub(crate) fn parse_backdrop_bgra(raw: Option<&str>) -> R<[u8; 4]> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return [0, 0, 0, 255];
+        return Ok([0, 0, 0, 255]);
     };
     let hex = s.trim_start_matches('#');
     if hex.len() == 6 {
@@ -2130,10 +2186,12 @@ fn parse_backdrop_bgra(raw: Option<&str>) -> [u8; 4] {
             u8::from_str_radix(&hex[2..4], 16),
             u8::from_str_radix(&hex[4..6], 16),
         ) {
-            return [b, g, r, 255];
+            return Ok([b, g, r, 255]);
         }
     }
-    [0, 0, 0, 255]
+    Err(format!(
+        "Invalid SDI backdrop_color '{s}'; expected 6-digit hex RGB such as #FF00FF"
+    ))
 }
 
 fn write_wav_audio(path: &Path, sample_rate: u32, channels: u16, samples: &[i16]) -> R<()> {
@@ -2275,7 +2333,9 @@ pub fn operation(request: &Value) -> R<Value> {
             }
             reg.save_file(&crate::queue::home().join("studio.json"))
                 .map_err(|e| e.to_string())?;
-            let settings = EngineSettings::load();
+            let mut settings = EngineSettings::load();
+            crate::screen_capture::settings::apply_studio(&mut settings, &reg)?;
+            settings.save()?;
             let cfg = SdiSourceConfig::from_settings_and_registry(&settings.studio, Some(&reg))?;
             Ok(json!({
                 "action": "configure",
@@ -2418,7 +2478,7 @@ pub fn operation(request: &Value) -> R<Value> {
                 // (1+2 vs 3+4 vs 5+6 vs 7+8) produces measurably distinct frequencies!
                 let mut audio_pcm16 = Vec::with_capacity(samples_per_frame * usize::from(audio_channels));
                 for s in 0..samples_per_frame {
-                    let t = (usize::from(i as u16) * samples_per_frame + s) as f64 / 48_000.0;
+                    let t = ((i as usize) * samples_per_frame + s) as f64 / 48_000.0;
                     for ch in 0..audio_channels {
                         let pair_idx = ch / 2;
                         let freq_hz = 440.0 + f64::from(pair_idx) * 220.0;
@@ -2470,13 +2530,18 @@ pub fn operation(request: &Value) -> R<Value> {
             let cfg = sdi_config_from_request(request)?;
             let mut source = SdiFrameSource::open(&cfg)?;
             let backdrop_hex = parse_optional_str(request, "backdrop_color");
+            let backdrop_bgra = if backdrop_hex.is_some() {
+                Some(parse_backdrop_bgra(backdrop_hex)?)
+            } else {
+                None
+            };
             let frame = source
                 .read_frame()?
                 .ok_or("SDI source returned no video frame")?;
             let audio = source.take_audio(frame.pts_ms)?;
-            let composited = if backdrop_hex.is_some() {
+            let composited = if let Some(bg) = backdrop_bgra {
                 let mut canvas = Frame::solid(
-                    parse_backdrop_bgra(backdrop_hex),
+                    bg,
                     frame.width,
                     frame.height,
                     frame.pts_ms,
@@ -2565,7 +2630,12 @@ pub fn operation(request: &Value) -> R<Value> {
             scenes.scenes[0].width = width;
             scenes.scenes[0].height = height;
             let backdrop_hex = parse_optional_str(request, "backdrop_color");
-            if backdrop_hex.is_some() {
+            let backdrop_bgra = if backdrop_hex.is_some() {
+                Some(parse_backdrop_bgra(backdrop_hex)?)
+            } else {
+                None
+            };
+            if backdrop_bgra.is_some() {
                 scenes.scenes[0].layers.push(Layer::full_canvas(
                     "Backdrop",
                     SourceSpec {
@@ -2588,17 +2658,23 @@ pub fn operation(request: &Value) -> R<Value> {
 
             // Re-inject the already-read first frame in front of the live SdiFrameSource
             // so frame 0 is never dropped while keeping a single SdiFrameSource instance.
+            let eof = Arc::new(AtomicBool::new(false));
             struct PrefetchedSdi {
                 first_frame: Option<Frame>,
                 first_audio: Option<AudioChunk>,
                 inner: SdiFrameSource,
+                eof: Arc<AtomicBool>,
             }
             impl FrameSource for PrefetchedSdi {
                 fn read_frame(&mut self) -> R<Option<Frame>> {
                     if let Some(f) = self.first_frame.take() {
                         return Ok(Some(f));
                     }
-                    self.inner.read_frame()
+                    let next = self.inner.read_frame()?;
+                    if next.is_none() {
+                        self.eof.store(true, Ordering::SeqCst);
+                    }
+                    Ok(next)
                 }
                 fn take_audio(&mut self, pts_ms: u64) -> R<Option<AudioChunk>> {
                     if let Some(a) = self.first_audio.take() {
@@ -2609,11 +2685,12 @@ pub fn operation(request: &Value) -> R<Value> {
             }
 
             let mut session = StudioSession::new(&engine_settings, scenes)?;
-            if backdrop_hex.is_some() {
+            session.track_sdi_telemetry(tel_handle.clone());
+            if let Some(bg) = backdrop_bgra {
                 session.registry_mut().register(
                     "backdrop",
                     Box::new(ColorSource {
-                        color: parse_backdrop_bgra(backdrop_hex),
+                        color: bg,
                         width,
                         height,
                         pts_ms: 0,
@@ -2626,6 +2703,7 @@ pub fn operation(request: &Value) -> R<Value> {
                     first_frame: Some(first_frame),
                     first_audio,
                     inner: sdi_source,
+                    eof: eof.clone(),
                 }),
             );
 
@@ -2640,6 +2718,9 @@ pub fn operation(request: &Value) -> R<Value> {
             for idx in 0..max_frames {
                 let pts_ms = (idx as u64 * 1_000 * u64::from(fps_den)) / u64::from(fps_num);
                 let step_result = session.step(pts_ms, None)?;
+                if eof.load(Ordering::SeqCst) {
+                    break;
+                }
                 let canvas = step_result.canvas;
                 let mut rgb = Vec::with_capacity((width * height * 3) as usize);
                 for px in canvas.bgra.chunks_exact(4) {
@@ -2706,6 +2787,7 @@ pub fn operation(request: &Value) -> R<Value> {
                 let _ = fs::remove_file(&output);
             }
             let frames_recorded = rgb_frames.len();
+            let recorded_audio_ch = audio_tracks.first().map(|t| t.channels).unwrap_or(0);
             if is_mkv {
                 use crate::media_pipeline::{
                     color, h264::RealH264Encoder, mkv::{self, MkvAudioTrack, MkvPacket, MkvVideoTrack},
@@ -2800,7 +2882,8 @@ pub fn operation(request: &Value) -> R<Value> {
                 "fps_den": fps_den,
                 "frames_recorded": frames_recorded,
                 "key_fill_mode": cfg.key_fill_mode.key(),
-                "audio_channels": audio_ch,
+                "audio_channels": recorded_audio_ch,
+                "input_audio_channels": audio_ch,
                 "start_timecode": start_tc,
                 "end_timecode": end_tc,
                 "timecode_carrier": tel.latest_timecode_carrier,
@@ -2815,10 +2898,20 @@ pub fn operation(request: &Value) -> R<Value> {
             let layer_name = parse_optional_str(request, "layer").unwrap_or("SDI Input");
             let source_id = if let Some(explicit) = parse_optional_str(request, "source_id") {
                 explicit.to_owned()
-            } else if let Some(ref fp) = cfg.fixture_path {
-                let mut id = format!("sdi:fixture:{}", fp.display());
-                if let Some(ref kp) = cfg.key_fixture_path {
-                    id.push_str(&format!("|key={}", kp.display()));
+            } else {
+                let mut id = if let Some(ref fp) = cfg.fixture_path {
+                    let mut base = format!("sdi:fixture:{}", fp.display());
+                    if let Some(ref kp) = cfg.key_fixture_path {
+                        base.push_str(&format!("|key={}", kp.display()));
+                    }
+                    base
+                } else if !cfg.device.is_empty() {
+                    format!("sdi:{}", cfg.device)
+                } else {
+                    "sdi:0".to_owned()
+                };
+                if !cfg.key_device.is_empty() {
+                    id.push_str(&format!("|key_device={}", cfg.key_device));
                 }
                 id.push_str(&format!(
                     "|mode={}|audio={}|tc={}",
@@ -2826,11 +2919,16 @@ pub fn operation(request: &Value) -> R<Value> {
                     cfg.audio_channels.key(),
                     cfg.timecode_source.key()
                 ));
+                if cfg.input_format != SdiInputFormat::Auto {
+                    id.push_str(&format!("|format={}", cfg.input_format.key()));
+                }
+                if cfg.timecode_drop_frame != SdiDropFrameMode::Auto {
+                    id.push_str(&format!("|drop_frame={}", cfg.timecode_drop_frame.key()));
+                }
+                if cfg.loop_fixture {
+                    id.push_str("|loop=1");
+                }
                 id
-            } else if !cfg.device.is_empty() {
-                format!("sdi:{}", cfg.device)
-            } else {
-                "sdi:0".to_owned()
             };
             let mut set = SceneSet::load_or_default()?;
             let target_idx = if let Some(name) = scene_name {
@@ -3341,6 +3439,120 @@ mod tests {
             .expect("must fail truthfully when no SDI hardware exists");
             assert!(err.contains("SDI source") && err.contains("unavailable"), "{err}");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_pixel_format_dual_link_key_fill_and_eof_stop_work_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "dl-sdi-mixed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let fill_v210 = dir.join("fill_v210.sdifix");
+        let key_uyvy_dummy_fill = dir.join("dummy_fill_uyvy.sdifix");
+        let key_uyvy = dir.join("key_uyvy.sdifix");
+
+        operation(&json!({
+            "action": "create_fixture",
+            "output": fill_v210.display().to_string(),
+            "width": 32,
+            "height": 16,
+            "frames": 4,
+            "pixel_format": "v210",
+            "include_key": false,
+            "embedded_audio_channels": 8,
+            "start_timecode": "01:00:00.00"
+        }))
+        .unwrap();
+        operation(&json!({
+            "action": "create_fixture",
+            "output": key_uyvy_dummy_fill.display().to_string(),
+            "key_output": key_uyvy.display().to_string(),
+            "width": 32,
+            "height": 16,
+            "frames": 4,
+            "pixel_format": "uyvy8",
+            "include_key": false,
+            "embedded_audio_channels": 2,
+            "start_timecode": "01:00:00.00"
+        }))
+        .unwrap();
+
+        // v210 fill paired with uyvy8 key fixture must decode each plane with its own pixel format.
+        let cap = operation(&json!({
+            "action": "capture_frame",
+            "key_fill_mode": "external_key_fill",
+            "audio_channels": "1+2",
+            "fixture_path": fill_v210.display().to_string(),
+            "key_fixture_path": key_uyvy.display().to_string(),
+            "backdrop_color": "#00FF00"
+        }))
+        .unwrap();
+        assert_eq!(cap["top_right_bgra"], json!([0, 255, 0, 255]));
+
+        // Non-looping record stops cleanly at stream EOF instead of appending blank frames,
+        // and reports truthful folded MP4 audio channels alongside input_audio_channels.
+        let mp4_out = dir.join("eof_folded.mp4");
+        let rec = operation(&json!({
+            "action": "record",
+            "output": mp4_out.display().to_string(),
+            "frames": 20,
+            "bitrate_kbps": 800,
+            "key_fill_mode": "external_key_fill",
+            "audio_channels": "1-8",
+            "fixture_path": fill_v210.display().to_string(),
+            "key_fixture_path": key_uyvy.display().to_string(),
+            "loop_fixture": false
+        }))
+        .unwrap();
+        assert_eq!(rec["frames_recorded"], 4, "must stop at non-looping fixture EOF");
+        assert_eq!(rec["audio_channels"], 2, "MP4 folds 8ch to 2ch truthfully");
+        assert_eq!(rec["input_audio_channels"], 8);
+
+        // Invalid backdrop_color is refused cleanly.
+        assert!(parse_backdrop_bgra(Some("not-hex")).is_err());
+
+        // Hardware + fixture source_id round-trip preserves format, key_device, drop_frame, loop.
+        let mut cfg = SdiSourceConfig::default();
+        cfg.apply_source_id(
+            "sdi:DeckLink Duo 2|key_device=DeckLink Duo 2 (2)|mode=premultiplied_key_fill|audio=3+4|format=1080p59.94|tc=rp188_vitc|drop_frame=drop_frame|loop=1",
+        )
+        .unwrap();
+        assert_eq!(cfg.device, "DeckLink Duo 2");
+        assert_eq!(cfg.key_device, "DeckLink Duo 2 (2)");
+        assert_eq!(cfg.key_fill_mode, SdiKeyFillMode::PremultipliedKeyFill);
+        assert_eq!(cfg.audio_channels.key(), "3+4");
+        assert_eq!(cfg.input_format, SdiInputFormat::Hd1080p5994);
+        assert_eq!(cfg.timecode_source, SdiTimecodeSource::Rp188Vitc);
+        assert_eq!(cfg.timecode_drop_frame, SdiDropFrameMode::DropFrame);
+        assert!(cfg.loop_fixture);
+
+        // Explicit UserOverride empty string in SettingsRegistry clears stale EngineSettings values.
+        let mut studio = StudioSettings::default();
+        studio.sdi_device = "OldCard".into();
+        studio.sdi_fixture_path = "/old/fixture.sdifix".into();
+        studio.sdi_key_fill = false;
+        let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+        reg.set_mode(disc_library::settings_registry::Mode::Professional);
+        reg.set_user(
+            "cap.pro.sdi_fixture_path",
+            disc_library::settings_registry::SettingValue::Text(String::new()),
+        )
+        .unwrap();
+        reg.set_user(
+            "cap.pro.sdi_key_fill_mode",
+            disc_library::settings_registry::SettingValue::Text("external_key_inverted".into()),
+        )
+        .unwrap();
+        let resolved = SdiSourceConfig::from_settings_and_registry(&studio, Some(&reg)).unwrap();
+        assert_eq!(resolved.fixture_path, None, "explicit user clear must override EngineSettings");
+        assert_eq!(resolved.key_fill_mode, SdiKeyFillMode::ExternalKeyInverted);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

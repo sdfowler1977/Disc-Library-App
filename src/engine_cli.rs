@@ -2141,6 +2141,41 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     crate::screen_capture::studio::sdi::Timecode::parse(v)?;
                 }
             }
+            if let Some(v) = fields.get("backdrop_color").and_then(Value::as_str) {
+                if !v.trim().is_empty() {
+                    crate::screen_capture::studio::sdi::parse_backdrop_bgra(Some(v))?;
+                }
+            }
+            for dim_key in ["width", "height"] {
+                if let Some(v) = fields.get(dim_key) {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("SDI {dim_key} must be an even integer >= 2"))?;
+                    if n < 2 || n % 2 != 0 {
+                        return Err(format!("SDI {dim_key} must be an even integer >= 2, got {n}"));
+                    }
+                }
+            }
+            for pos_key in ["fps_num", "fps_den", "frames", "bitrate_kbps"] {
+                if let Some(v) = fields.get(pos_key) {
+                    let n = v
+                        .as_u64()
+                        .ok_or_else(|| format!("SDI {pos_key} must be a positive integer"))?;
+                    if n == 0 {
+                        return Err(format!("SDI {pos_key} must be at least 1"));
+                    }
+                }
+            }
+            if let Some(v) = fields.get("embedded_audio_channels") {
+                let n = v
+                    .as_u64()
+                    .ok_or("SDI embedded_audio_channels must be an integer between 1 and 16")?;
+                if !(1..=16).contains(&n) {
+                    return Err(format!(
+                        "SDI embedded_audio_channels must be between 1 and 16, got {n}"
+                    ));
+                }
+            }
         }
         "audio_loudness" => {
             const ALLOWED: &[&str] = &[

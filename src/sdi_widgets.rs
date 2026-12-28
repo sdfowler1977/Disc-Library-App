@@ -51,6 +51,23 @@ pub const SDI_INPUT_CONTRACTS: [&str; 13] = [
     "sdi.input.timecode_source",
 ];
 
+/// Human-readable control label for each declared command in
+/// `widget.disc-library.sdi-input.dzv3`.
+pub fn command_label(command: &str) -> Option<&'static str> {
+    match command {
+        "select_sdi_device" => Some("SDI Fill Device"),
+        "select_sdi_key_device" => Some("SDI Key Device"),
+        "select_sdi_input_format" => Some("Input Format"),
+        "select_sdi_key_fill_mode" => Some("Key/Fill Mode"),
+        "select_sdi_audio_channels" => Some("Audio Channels"),
+        "select_sdi_timecode_source" => Some("Timecode Source"),
+        "select_sdi_timecode_drop_frame" => Some("Timecode Drop-Frame"),
+        "probe_sdi_devices" => Some("Probe SDI"),
+        "apply_sdi_settings" => Some("Apply SDI settings"),
+        _ => None,
+    }
+}
+
 /// Compute the canonical SHA-256 `content_digest` of a `.dzv3` declaration
 /// (compact JSON with sorted keys and `content_digest` removed).
 pub fn canonical_digest(document: &Value) -> String {
@@ -384,6 +401,119 @@ impl SdiInputWidgetSurface {
             }
         }
         Ok(self.state())
+    }
+
+    /// Update this live widget surface from an `sdi_input` operation JSON response.
+    pub fn apply_operation_json(&mut self, response: &Value) {
+        if let Some(cfg) = response.get("config").and_then(Value::as_object) {
+            if let Some(v) = cfg.get("device").and_then(Value::as_str) {
+                self.device = v.trim().to_owned();
+            }
+            if let Some(v) = cfg.get("key_device").and_then(Value::as_str) {
+                self.key_device = v.trim().to_owned();
+            }
+            if let Some(v) = cfg.get("input_format").and_then(Value::as_str) {
+                if let Ok(parsed) = SdiInputFormat::parse(v) {
+                    self.input_format = parsed;
+                }
+            }
+            if let Some(v) = cfg.get("key_fill_mode").and_then(Value::as_str) {
+                if let Ok(parsed) = SdiKeyFillMode::parse(v) {
+                    self.key_fill_mode = parsed;
+                }
+            }
+            if let Some(v) = cfg.get("audio_channels").and_then(Value::as_str) {
+                if let Ok(parsed) = SdiAudioChannelSelection::parse(v) {
+                    self.audio_channels = parsed;
+                }
+            }
+            if let Some(v) = cfg.get("timecode_source").and_then(Value::as_str) {
+                if let Ok(parsed) = SdiTimecodeSource::parse(v) {
+                    self.timecode_source = parsed;
+                }
+            }
+            if let Some(v) = cfg.get("timecode_drop_frame").and_then(Value::as_str) {
+                if let Ok(parsed) = SdiDropFrameMode::parse(v) {
+                    self.timecode_drop_frame = parsed;
+                }
+            }
+        }
+        if let Some(v) = response.get("device").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            self.device = v.to_owned();
+        }
+        if let Some(v) = response
+            .get("key_device")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.key_device = v.to_owned();
+        }
+        if let Some(v) = response.get("key_fill_mode").and_then(Value::as_str) {
+            if let Ok(parsed) = SdiKeyFillMode::parse(v) {
+                self.key_fill_mode = parsed;
+            }
+        }
+        if let Some(tc) = response.get("timecode").and_then(Value::as_str) {
+            let carrier = response
+                .get("timecode_carrier")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            self.latest_timecode = Some(format!("{tc} ({carrier})"));
+        } else if let (Some(stc), Some(etc)) = (
+            response.get("start_timecode").and_then(Value::as_str),
+            response.get("end_timecode").and_then(Value::as_str),
+        ) {
+            self.latest_timecode = Some(format!("{stc} -> {etc}"));
+        }
+        if let Some(hw) = response.get("hardware_available").and_then(Value::as_bool) {
+            let count = response.get("device_count").and_then(Value::as_u64).unwrap_or(0);
+            self.signal_summary = if hw {
+                format!("{count} SDI device(s) detected")
+            } else {
+                "No SDI capture device detected on this host".into()
+            };
+        } else if let (Some(w), Some(h)) = (
+            response.get("width").and_then(Value::as_u64),
+            response.get("height").and_then(Value::as_u64),
+        ) {
+            let backend = response
+                .get("source_backend")
+                .and_then(Value::as_str)
+                .unwrap_or("sdi");
+            self.signal_summary = format!("Signal locked ({backend}): {w}x{h}");
+        }
+    }
+
+    /// Record a truthful scoped error on the widget surface without affecting
+    /// other surfaces or workflows.
+    pub fn apply_error(&mut self, err: &str) {
+        self.signal_summary = format!("Error: {}", err.trim());
+    }
+
+    /// Render contract-bound readout lines from this widget surface for the
+    /// Operations panel and live status diagnostics.
+    pub fn render_lines(&self) -> Vec<String> {
+        let state = self.state();
+        let mut lines = Vec::new();
+        let dev = state["sdi.input.status.device"]
+            .as_str()
+            .unwrap_or("No SDI device present");
+        let sig = state["sdi.input.status.signal"]
+            .as_str()
+            .unwrap_or("No SDI capture device detected on this host");
+        lines.push(format!("SDI Device: {dev}"));
+        if !self.key_device.is_empty() {
+            lines.push(format!("SDI Key Device: {}", self.key_device));
+        }
+        lines.push(format!("Signal: {sig}"));
+        lines.push(format!(
+            "Format: {}  ·  Key/Fill: {}  ·  Audio: {}  ·  TC: {}",
+            state["sdi.input.format"].as_str().unwrap_or("auto"),
+            state["sdi.input.status.key_fill"].as_str().unwrap_or("external_key_fill"),
+            state["sdi.input.status.audio"].as_str().unwrap_or("1+2"),
+            state["sdi.input.status.timecode"].as_str().unwrap_or("auto (auto)"),
+        ));
+        lines
     }
 
     /// Render the widget's live bound state mapped to every declared data contract.
