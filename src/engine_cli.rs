@@ -1715,6 +1715,86 @@ fn validate_strict_operation_fields(
         "chroma_key" => {
             crate::chroma_key::validate_request_object(fields)?;
         }
+        "audials_autotag" => {
+            let action = match fields.get("action") {
+                None => "status",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The audials_autotag action must be text")?,
+            };
+            // The list below is the module's own per-action field set: a
+            // field the operation reads but this list refuses would be
+            // unreachable from the command line, and one listed here but not
+            // read would pass the gate and then be refused deeper in.
+            let allowed: &[&str] = match action {
+                "status" => &["action", "wishlist_dir"],
+                "analyze" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                ],
+                "split" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "output_dir",
+                    "output_format",
+                    "cover",
+                    "embed_cover",
+                    "write_tags",
+                    "name_template",
+                    "album",
+                    "artist",
+                    "genre",
+                    "min_track_seconds",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                ],
+                "wishlist" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "output_dir",
+                    "output_format",
+                    "cover",
+                    "embed_cover",
+                    "write_tags",
+                    "name_template",
+                    "album",
+                    "artist",
+                    "genre",
+                    "match_genre",
+                    "wishlist_dir",
+                    "silence_threshold_db",
+                    "min_silence_seconds",
+                    "detect_fades",
+                    "padding_ms",
+                ],
+                "enrich" => &[
+                    "action",
+                    "source",
+                    "metadata",
+                    "output",
+                    "cover",
+                    "album",
+                    "artist",
+                    "genre",
+                ],
+                "embed_cover" => &["action", "source", "output", "cover"],
+                other => return Err(format!("Unknown audials_autotag action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown audials_autotag field {key:?}"));
+                }
+            }
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -6439,6 +6519,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "cd_rip"
             | "radio_recorder"
             | "radio_hub"
+            | "audials_autotag"
             | "podcast_hub"
             | "audiobook_hub"
             | "restore_presets"
@@ -6962,6 +7043,9 @@ fn operation_defaults_inner(
     if name == "webp_sequence" {
         crate::webp_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "audials_autotag" {
+        crate::audials_autotag::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -7152,6 +7236,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("spherical_video.") {
         crate::spherical_video::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("audials_autotag.") {
+        crate::audials_autotag::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -7544,6 +7631,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_track_splitter"
             | "radio_recorder"
             | "radio_hub"
+            | "audials_autotag"
             | "podcast_hub"
             | "audiobook_hub"
             | "restore_presets"
@@ -7767,6 +7855,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
+                | "audials_autotag"
         ) {
             // Keep the panel's request alongside the built fields instead of
             // moving it into them, so the saved settings below only fill what
@@ -7808,6 +7897,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "loudness_normalizer"
                 | "spectral_audio_editor"
                 | "cd_rip"
+                | "audials_autotag"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -7831,6 +7921,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 "spectral_audio_editor" => crate::spectral_audio_editor::SAVED_DEFAULT_FIELDS,
                 "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
+                "audials_autotag" => crate::audials_autotag::SAVED_DEFAULT_FIELDS,
                 _ => &["directory"],
             };
             for key in saved_map.keys() {
@@ -7853,7 +7944,10 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             if name == "cd_rip" {
                 crate::cd_rip::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
+            if name == "audials_autotag" {
+                crate::audials_autotag::validate_defaults(&saved_map)?;
+            }
+        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         } else if name == "premiere_ingest" {
@@ -7931,6 +8025,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "spherical_video" => Some("spherical_video."),
         "spectral_audio_editor" => Some("spectral_audio_editor."),
         "cd_rip" => Some("cd_rip."),
+        "audials_autotag" => Some("audials_autotag."),
         "layout_scaling" => Some("layout."),
         "ab_compare" => Some("ab_compare."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
@@ -8794,6 +8889,10 @@ pub(crate) fn run_operation(
             }
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
+        "audials_autotag" => {
+            sync_memory_budget_settings()?;
+            crate::audials_autotag::operation(&x)
+        }
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
         "premiere_ingest" => {

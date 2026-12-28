@@ -47,6 +47,8 @@ pub mod midi_file;
 pub mod media_organizer;
 pub mod library_export;
 pub mod media_hub;
+pub mod cover_art;
+pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;

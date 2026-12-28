@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:1dc5d22dd927b969fe5c6c6ec3cd336294ab16d93330877b2a59fedb372bc12b",
+  "content_digest": "sha256:f5072966558ff94337ac398a5bc60573839c46c6e5e3fd5d884c0cea3e77d365",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -2534,6 +2534,38 @@
         "bitrate_kbps:uint",
         "output_depth:choice:source|8|10|12|16",
         "alpha:choice:preserve|discard|black"
+      ]
+    },
+    "audials_autotag": {
+      "label": "Wishlist and autotag",
+      "actions": [
+        "status",
+        "analyze",
+        "split",
+        "wishlist",
+        "enrich",
+        "embed_cover"
+      ],
+      "fields": [
+        "source:path",
+        "output_dir:path",
+        "output:path",
+        "metadata:path",
+        "cover:path",
+        "output_format:choice:source|wav|flac|mp3|mp2|ogg|opus|m4a|alac|aiff",
+        "silence_threshold_db:float",
+        "min_silence_seconds:float",
+        "detect_fades:bool",
+        "padding_ms:uint",
+        "min_track_seconds:float",
+        "write_tags:bool",
+        "embed_cover:bool",
+        "name_template:text",
+        "album:text",
+        "artist:text",
+        "genre:text",
+        "match_genre:bool",
+        "wishlist_dir:path"
       ]
     }
   }
