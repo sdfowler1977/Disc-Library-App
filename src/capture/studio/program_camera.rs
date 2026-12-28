@@ -447,8 +447,14 @@ fn run(
                                 scenes: vec![scene.clone()],
                             };
                             let mut next = StudioSession::load_with_scenes(settings, scenes)?;
+                            let runtime_reg = crate::engine_cli::runtime_settings().ok();
                             recorder::register_scene_sources(
-                                &mut next, settings, &clock, None, &cancelled,
+                                &mut next,
+                                settings,
+                                &clock,
+                                None,
+                                &cancelled,
+                                runtime_reg.as_ref(),
                             )?;
                             separate = Some((scene.clone(), next));
                         }
@@ -492,9 +498,15 @@ fn run(
                         next.registry = std::mem::take(&mut previous.registry);
                     }
                 }
-                if let Err(error) =
-                    recorder::register_scene_sources(&mut next, settings, &clock, None, &cancelled)
-                {
+                let runtime_reg = crate::engine_cli::runtime_settings().ok();
+                if let Err(error) = recorder::register_scene_sources(
+                    &mut next,
+                    settings,
+                    &clock,
+                    None,
+                    &cancelled,
+                    runtime_reg.as_ref(),
+                ) {
                     if cancelled.load(Ordering::Acquire) {
                         continue;
                     }
@@ -530,14 +542,24 @@ fn run(
         // picture. The lease ensures it cannot open a second device. Neither
         // ring pressure nor a failed conversion may suppress device delivery.
         if producers != 0 {
-            use disc_library::streaming_outputs as outputs;
             let receipt = match ring_capacity {
-                Some(capacity) => {
-                    outputs::publish_recorder_frame(sequence, w, h, fps, pts, &frame.bgra, capacity)
-                }
-                None => {
-                    outputs::publish_live_recorder_vcam_frame(sequence, w, h, fps, pts, &frame.bgra)
-                }
+                Some(capacity) => crate::streaming_backend::publish_recorder_frame(
+                    sequence,
+                    w,
+                    h,
+                    fps,
+                    pts,
+                    &frame.bgra,
+                    capacity,
+                ),
+                None => crate::streaming_backend::publish_live_recorder_vcam_frame(
+                    sequence,
+                    w,
+                    h,
+                    fps,
+                    pts,
+                    &frame.bgra,
+                ),
             };
             sequence = sequence.wrapping_add(1);
             if cancelled.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {

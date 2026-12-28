@@ -12,7 +12,19 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs, UdpSocket};
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use disc_library::simulcast_failover::{
+    decide as decide_failover, probe_order as failover_probe_order, FailoverEndpoint,
+    FailoverPolicy, FailoverRecord, ProbeOrder,
+};
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 use super::super::frame::R;
 use super::encoder::{Packet, PacketKind, PacketSink};
@@ -1446,6 +1458,9 @@ pub enum RtmpAudioMode {
 /// and automatic background reconnect via `streaming_outputs::ReconnectController`.
 pub struct RtmpStreamSink {
     endpoint: Endpoint,
+    backup_endpoint: Option<Endpoint>,
+    failover_policy: FailoverPolicy,
+    failover: FailoverRecord,
     timeout: Duration,
     connection: Option<RtmpConnection>,
     tracks: StreamTracks,
@@ -1459,7 +1474,7 @@ pub struct RtmpStreamSink {
     needs_keyframe: bool,
     recovery: crate::streaming_outputs::ReconnectController,
     started: Instant,
-    reconnect_result: Option<std::sync::mpsc::Receiver<R<RtmpConnection>>>,
+    reconnect_result: Option<std::sync::mpsc::Receiver<R<(FailoverEndpoint, RtmpConnection)>>>,
     dropped_packets: u64,
     wire_bytes_offset: u64,
 }
@@ -1525,16 +1540,106 @@ impl RtmpStreamSink {
         audio_tracks: u32,
         timeout: Duration,
     ) -> R<Self> {
+        Self::connect_with_failover(
+            endpoint,
+            None,
+            FailoverPolicy::default(),
+            FailoverRecord::default(),
+            tracks,
+            metadata,
+            audio_mode,
+            audio_tracks,
+            timeout,
+        )
+    }
+
+    /// Connect an RTMP/RTMPS streaming sink with optional backup endpoint and
+    /// automatic failover both at connection setup and mid-stream when an
+    /// established connection breaks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_failover(
+        primary: &Endpoint,
+        backup: Option<&Endpoint>,
+        failover_policy: FailoverPolicy,
+        mut failover: FailoverRecord,
+        tracks: StreamTracks,
+        metadata: RtmpStreamMetadata,
+        audio_mode: RtmpAudioMode,
+        audio_tracks: u32,
+        timeout: Duration,
+    ) -> R<Self> {
         if audio_tracks > u32::from(u8::MAX) + 1 {
             return Err("RTMP audio track IDs must fit in one byte".into());
         }
-        let mut connection = RtmpConnection::connect_endpoint(endpoint, timeout)?;
-        connection.publish_with_capabilities(
-            endpoint,
-            metadata.video_codec,
-            tracks.audio && audio_tracks > 1,
-        )?;
-        connection.send_metadata(tracks, metadata)?;
+        let open_conn = |ep: &Endpoint| -> R<RtmpConnection> {
+            let mut conn = RtmpConnection::connect_endpoint(ep, timeout)?;
+            conn.publish_with_capabilities(
+                ep,
+                metadata.video_codec,
+                tracks.audio && audio_tracks > 1,
+            )?;
+            conn.send_metadata(tracks, metadata)?;
+            Ok(conn)
+        };
+        let has_backup = backup.is_some();
+        let now = now_unix_ms();
+        let order = failover_probe_order(has_backup, &failover, &failover_policy, now);
+        let connection = match order {
+            ProbeOrder::PrimaryFirst => match open_conn(primary) {
+                Ok(conn) => {
+                    let _ = decide_failover(
+                        has_backup,
+                        &mut failover,
+                        &failover_policy,
+                        Some(true),
+                        None,
+                        now,
+                        None,
+                    );
+                    conn
+                }
+                Err(primary_err) => {
+                    let decision = decide_failover(
+                        has_backup,
+                        &mut failover,
+                        &failover_policy,
+                        Some(false),
+                        None,
+                        now,
+                        None,
+                    );
+                    if let (Some(backup_ep), FailoverEndpoint::Backup) = (backup, decision.endpoint) {
+                        open_conn(backup_ep).map_err(|backup_err| {
+                            format!("{primary_err}; backup endpoint also refused: {backup_err}")
+                        })?
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+            },
+            ProbeOrder::BackupFirst => {
+                if let Some(backup_ep) = backup {
+                    match open_conn(backup_ep) {
+                        Ok(conn) => conn,
+                        Err(backup_err) => {
+                            let conn = open_conn(primary).map_err(|primary_err| {
+                                format!("{backup_err}; primary endpoint also refused: {primary_err}")
+                            })?;
+                            failover.active = FailoverEndpoint::Primary;
+                            failover.primary_failures = 0;
+                            failover.failbacks = failover.failbacks.saturating_add(1);
+                            failover.last_reason =
+                                "the backup endpoint refused the connection; the primary endpoint carried the stream"
+                                    .to_string();
+                            failover.switched_at_ms = now;
+                            conn
+                        }
+                    }
+                } else {
+                    open_conn(primary)?
+                }
+            }
+        };
         let aac_bitrate = metadata.audio_bitrate_kbps.max(64);
         let aac = crate::media_pipeline::aac::AacPcmStream::new(
             crate::media_pipeline::aac::AacEncoder::new(48_000, 2, aac_bitrate),
@@ -1549,7 +1654,10 @@ impl RtmpStreamSink {
             }
         }
         Ok(Self {
-            endpoint: endpoint.clone(),
+            endpoint: primary.clone(),
+            backup_endpoint: backup.cloned(),
+            failover_policy,
+            failover,
             timeout,
             connection: Some(connection),
             tracks,
@@ -1570,6 +1678,34 @@ impl RtmpStreamSink {
             dropped_packets: 0,
             wire_bytes_offset: 0,
         })
+    }
+
+    /// Attach a backup endpoint and failover policy to an established RTMP sink.
+    pub fn with_failover(
+        mut self,
+        backup: Endpoint,
+        policy: FailoverPolicy,
+        record: FailoverRecord,
+    ) -> Self {
+        self.backup_endpoint = Some(backup);
+        self.failover_policy = policy;
+        self.failover = record;
+        self
+    }
+
+    /// The endpoint currently carrying this RTMP stream (`Primary` or `Backup`).
+    pub fn active_endpoint(&self) -> FailoverEndpoint {
+        self.failover.active
+    }
+
+    /// Snapshot of this RTMP sink's failover state.
+    pub fn failover_record(&self) -> &FailoverRecord {
+        &self.failover
+    }
+
+    /// Whether this RTMP sink currently holds an established live connection.
+    pub fn is_connected(&self) -> bool {
+        self.connection.is_some()
     }
 
     pub fn stream_id(&self) -> u32 {
@@ -1642,6 +1778,17 @@ impl RtmpStreamSink {
         }
     }
 
+    fn open_rtmp_endpoint(&self, endpoint: &Endpoint) -> R<RtmpConnection> {
+        let mut conn = RtmpConnection::connect_endpoint(endpoint, self.timeout)?;
+        conn.publish_with_capabilities(
+            endpoint,
+            self.metadata.video_codec,
+            self.tracks.audio && self.audio_tracks > 1,
+        )?;
+        conn.send_metadata(self.tracks, self.metadata)?;
+        Ok(conn)
+    }
+
     fn handle_send_error(&mut self, reason: String) -> String {
         if let Some(mut conn) = self.connection.take() {
             self.wire_bytes_offset = self
@@ -1652,6 +1799,59 @@ impl RtmpStreamSink {
         self.aac_config_sent = false;
         for (_, sent) in self.aux_audio_tracks.values_mut() {
             *sent = false;
+        }
+        let has_backup = self.backup_endpoint.is_some();
+        let now_unix = now_unix_ms();
+        if has_backup {
+            let previous = self.failover.active;
+            if previous == FailoverEndpoint::Primary {
+                let decision = decide_failover(
+                    true,
+                    &mut self.failover,
+                    &self.failover_policy,
+                    Some(false),
+                    None,
+                    now_unix,
+                    None,
+                );
+                if decision.endpoint == FailoverEndpoint::Backup {
+                    if let Some(backup_ep) = self.backup_endpoint.clone() {
+                        if let Ok(conn) = self.open_rtmp_endpoint(&backup_ep) {
+                            self.connection = Some(conn);
+                            self.recovery.reset("rtmp");
+                            self.needs_keyframe = self.tracks.video;
+                            return format!(
+                                "RTMP_RETRYABLE: primary lost ({reason}); failed over to backup endpoint"
+                            );
+                        }
+                    }
+                }
+            } else {
+                let _ = decide_failover(
+                    true,
+                    &mut self.failover,
+                    &self.failover_policy,
+                    None,
+                    Some(false),
+                    now_unix,
+                    None,
+                );
+                let primary_ep = self.endpoint.clone();
+                if let Ok(conn) = self.open_rtmp_endpoint(&primary_ep) {
+                    self.failover.active = FailoverEndpoint::Primary;
+                    self.failover.primary_failures = 0;
+                    self.failover.failbacks = self.failover.failbacks.saturating_add(1);
+                    self.failover.last_reason =
+                        "the backup endpoint lost its connection; failed back to primary".to_string();
+                    self.failover.switched_at_ms = now_unix;
+                    self.connection = Some(conn);
+                    self.recovery.reset("rtmp");
+                    self.needs_keyframe = self.tracks.video;
+                    return format!(
+                        "RTMP_RETRYABLE: backup lost ({reason}); failed back to primary endpoint"
+                    );
+                }
+            }
         }
         let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let _ = self.recovery.begin("rtmp", now_ms);
@@ -1664,8 +1864,25 @@ impl RtmpStreamSink {
         use std::sync::mpsc::TryRecvError;
         if let Some(rx) = &self.reconnect_result {
             match rx.try_recv() {
-                Ok(Ok(conn)) => {
+                Ok(Ok((connected_ep, conn))) => {
                     self.reconnect_result = None;
+                    let now_unix = now_unix_ms();
+                    let has_backup = self.backup_endpoint.is_some();
+                    if connected_ep == FailoverEndpoint::Primary {
+                        let _ = decide_failover(
+                            has_backup,
+                            &mut self.failover,
+                            &self.failover_policy,
+                            Some(true),
+                            None,
+                            now_unix,
+                            None,
+                        );
+                        self.failover.active = FailoverEndpoint::Primary;
+                        self.failover.primary_failures = 0;
+                    } else {
+                        self.failover.active = FailoverEndpoint::Backup;
+                    }
                     self.connection = Some(conn);
                     self.recovery.reset("rtmp");
                     self.aac_config_sent = false;
@@ -1677,6 +1894,19 @@ impl RtmpStreamSink {
                 }
                 Ok(Err(reason)) => {
                     self.reconnect_result = None;
+                    let now_unix = now_unix_ms();
+                    let has_backup = self.backup_endpoint.is_some();
+                    if has_backup && self.failover.active == FailoverEndpoint::Primary {
+                        let _ = decide_failover(
+                            true,
+                            &mut self.failover,
+                            &self.failover_policy,
+                            Some(false),
+                            None,
+                            now_unix,
+                            None,
+                        );
+                    }
                     return Err(format!("RTMP_RETRYABLE: reconnect failed: {reason}"));
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -1693,7 +1923,20 @@ impl RtmpStreamSink {
                 return Err("RTMP reconnect attempts exhausted".into());
             }
             ReconnectPoll::Due(_) => {
-                let endpoint = self.endpoint.clone();
+                let now_unix = now_unix_ms();
+                let has_backup = self.backup_endpoint.is_some();
+                let order = failover_probe_order(
+                    has_backup,
+                    &self.failover,
+                    &self.failover_policy,
+                    now_unix,
+                );
+                let (target_kind, endpoint) = match (order, &self.backup_endpoint) {
+                    (ProbeOrder::BackupFirst, Some(backup)) => {
+                        (FailoverEndpoint::Backup, backup.clone())
+                    }
+                    _ => (FailoverEndpoint::Primary, self.endpoint.clone()),
+                };
                 let tracks = self.tracks;
                 let meta = self.metadata;
                 let multitrack_audio = tracks.audio && self.audio_tracks > 1;
@@ -1702,11 +1945,11 @@ impl RtmpStreamSink {
                 std::thread::Builder::new()
                     .name("rtmp-reconnect".into())
                     .spawn(move || {
-                        let res = (|| -> R<RtmpConnection> {
+                        let res = (|| -> R<(FailoverEndpoint, RtmpConnection)> {
                             let mut conn = RtmpConnection::connect_endpoint(&endpoint, timeout)?;
                             conn.publish_with_capabilities(&endpoint, meta.video_codec, multitrack_audio)?;
                             conn.send_metadata(tracks, meta)?;
-                            Ok(conn)
+                            Ok((target_kind, conn))
                         })();
                         let _ = tx.send(res);
                     })
@@ -1850,7 +2093,24 @@ impl RtmpStreamSink {
 
 impl PacketSink for RtmpStreamSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
-        self.send_packet(packet)
+        let first = self.send_packet(packet);
+        // If mid-stream failover switched cleanly to a new live connection on
+        // this call and the current packet is a KeyFrame or Config (or Audio),
+        // immediately transmit it on the backup connection without losing it!
+        if first.is_err()
+            && self.connection.is_some()
+            && matches!(
+                packet.kind,
+                PacketKind::KeyFrame | PacketKind::Config | PacketKind::Audio
+            )
+        {
+            return self.send_packet(packet);
+        }
+        first
+    }
+
+    fn wants_keyframe(&self) -> bool {
+        self.needs_keyframe
     }
 
     fn finish(&mut self) -> R<()> {
@@ -2040,6 +2300,9 @@ pub struct SrtStreamSink {
     studio_pcm: bool,
     connection: SrtConnection,
     passphrase: String,
+    backup_connection: Option<(SrtConnection, String)>,
+    failover_policy: FailoverPolicy,
+    failover: FailoverRecord,
     tracks: StreamTracks,
     recovery: crate::streaming_outputs::ReconnectController,
     started: Instant,
@@ -2047,7 +2310,7 @@ pub struct SrtStreamSink {
     needs_keyframe: bool,
     dropped_packets: u64,
     wire_bytes_sent: u64,
-    reconnect_result: Option<std::sync::mpsc::Receiver<R<crate::stream::LiveLink>>>,
+    reconnect_result: Option<std::sync::mpsc::Receiver<R<(FailoverEndpoint, crate::stream::LiveLink)>>>,
 }
 
 #[derive(Clone)]
@@ -2148,10 +2411,102 @@ impl SrtStreamSink {
         Self::connect_with_passphrase(endpoint, tracks, &passphrase, timeout)
     }
 
-    pub fn connect_with_passphrase(endpoint: &Endpoint, tracks: StreamTracks,
-                                  passphrase: &str, timeout: Duration) -> R<Self> {
-        let connection = SrtConnection::from_endpoint(endpoint, timeout)?;
-        let link = connection.open(passphrase)?;
+    pub fn connect_with_passphrase(
+        endpoint: &Endpoint,
+        tracks: StreamTracks,
+        passphrase: &str,
+        timeout: Duration,
+    ) -> R<Self> {
+        Self::connect_with_failover(
+            endpoint,
+            passphrase,
+            None,
+            FailoverPolicy::default(),
+            FailoverRecord::default(),
+            tracks,
+            timeout,
+        )
+    }
+
+    /// Connect an SRT streaming sink with optional backup SRT endpoint and
+    /// automatic failover both at connection setup and mid-stream when an
+    /// established link breaks or the peer becomes idle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_failover(
+        primary: &Endpoint,
+        primary_passphrase: &str,
+        backup: Option<(&Endpoint, &str)>,
+        failover_policy: FailoverPolicy,
+        mut failover: FailoverRecord,
+        tracks: StreamTracks,
+        timeout: Duration,
+    ) -> R<Self> {
+        let connection = SrtConnection::from_endpoint(primary, timeout)?;
+        let backup_connection = match backup {
+            Some((ep, pass)) => Some((SrtConnection::from_endpoint(ep, timeout)?, pass.to_owned())),
+            None => None,
+        };
+        let has_backup = backup_connection.is_some();
+        let now = now_unix_ms();
+        let order = failover_probe_order(has_backup, &failover, &failover_policy, now);
+        let link = match order {
+            ProbeOrder::PrimaryFirst => match connection.open(primary_passphrase) {
+                Ok(link) => {
+                    let _ = decide_failover(
+                        has_backup,
+                        &mut failover,
+                        &failover_policy,
+                        Some(true),
+                        None,
+                        now,
+                        None,
+                    );
+                    link
+                }
+                Err(primary_err) => {
+                    let decision = decide_failover(
+                        has_backup,
+                        &mut failover,
+                        &failover_policy,
+                        Some(false),
+                        None,
+                        now,
+                        None,
+                    );
+                    if let (Some((backup_conn, backup_pass)), FailoverEndpoint::Backup) =
+                        (&backup_connection, decision.endpoint)
+                    {
+                        backup_conn.open(backup_pass).map_err(|backup_err| {
+                            format!("{primary_err}; backup SRT endpoint also refused: {backup_err}")
+                        })?
+                    } else {
+                        return Err(primary_err);
+                    }
+                }
+            },
+            ProbeOrder::BackupFirst => {
+                if let Some((backup_conn, backup_pass)) = &backup_connection {
+                    match backup_conn.open(backup_pass) {
+                        Ok(link) => link,
+                        Err(backup_err) => {
+                            let link = connection.open(primary_passphrase).map_err(|primary_err| {
+                                format!("{backup_err}; primary SRT endpoint also refused: {primary_err}")
+                            })?;
+                            failover.active = FailoverEndpoint::Primary;
+                            failover.primary_failures = 0;
+                            failover.failbacks = failover.failbacks.saturating_add(1);
+                            failover.last_reason =
+                                "the backup SRT endpoint refused the connection; the primary endpoint carried the stream"
+                                    .to_string();
+                            failover.switched_at_ms = now;
+                            link
+                        }
+                    }
+                } else {
+                    connection.open(primary_passphrase)?
+                }
+            }
+        };
         let policy = if let Ok(reg) = crate::engine_cli::runtime_settings() {
             use disc_library::settings_registry::Origin;
             let explicit = |k: &str| {
@@ -2182,7 +2537,10 @@ impl SrtStreamSink {
         Ok(Self {
             link: Some(link),
             connection,
-            passphrase: passphrase.to_owned(),
+            passphrase: primary_passphrase.to_owned(),
+            backup_connection,
+            failover_policy,
+            failover,
             tracks,
             recovery: crate::streaming_outputs::ReconnectController::new(policy, 0),
             started: Instant::now(),
@@ -2193,6 +2551,36 @@ impl SrtStreamSink {
             studio_pcm: false,
             reconnect_result: None,
         })
+    }
+
+    /// Attach a backup SRT endpoint and failover policy to an established sink.
+    pub fn with_failover(
+        mut self,
+        backup_endpoint: &Endpoint,
+        backup_passphrase: &str,
+        policy: FailoverPolicy,
+        record: FailoverRecord,
+    ) -> R<Self> {
+        let backup_conn = SrtConnection::from_endpoint(backup_endpoint, self.connection.timeout)?;
+        self.backup_connection = Some((backup_conn, backup_passphrase.to_owned()));
+        self.failover_policy = policy;
+        self.failover = record;
+        Ok(self)
+    }
+
+    /// The endpoint currently carrying this SRT stream (`Primary` or `Backup`).
+    pub fn active_endpoint(&self) -> FailoverEndpoint {
+        self.failover.active
+    }
+
+    /// Snapshot of this SRT sink's failover state.
+    pub fn failover_record(&self) -> &FailoverRecord {
+        &self.failover
+    }
+
+    /// Whether this SRT sink currently holds an established live link.
+    pub fn is_connected(&self) -> bool {
+        self.link.is_some()
     }
 
     /// Carry one encoded packet over the authenticated link.
@@ -2281,7 +2669,81 @@ impl SrtStreamSink {
         self.send_live_kind(0x80 | track_id, pts_ms, bytes)
     }
 
+    fn handle_srt_link_loss(&mut self, reason: String) -> R<String> {
+        self.link.take();
+        let has_backup = self.backup_connection.is_some();
+        let now_unix = now_unix_ms();
+        if has_backup {
+            let previous = self.failover.active;
+            if previous == FailoverEndpoint::Primary {
+                let decision = decide_failover(
+                    true,
+                    &mut self.failover,
+                    &self.failover_policy,
+                    Some(false),
+                    None,
+                    now_unix,
+                    None,
+                );
+                if decision.endpoint == FailoverEndpoint::Backup {
+                    if let Some((ref backup_conn, ref backup_pass)) = self.backup_connection {
+                        if let Ok(link) = backup_conn.open(backup_pass) {
+                            self.link = Some(link);
+                            self.recovery.reset("srt");
+                            self.needs_keyframe = self.tracks.video;
+                            return Ok(format!(
+                                "SRT_RETRYABLE: primary lost ({reason}); failed over to backup endpoint"
+                            ));
+                        }
+                    }
+                }
+            } else {
+                let _ = decide_failover(
+                    true,
+                    &mut self.failover,
+                    &self.failover_policy,
+                    None,
+                    Some(false),
+                    now_unix,
+                    None,
+                );
+                if let Ok(link) = self.connection.open(&self.passphrase) {
+                    self.failover.active = FailoverEndpoint::Primary;
+                    self.failover.primary_failures = 0;
+                    self.failover.failbacks = self.failover.failbacks.saturating_add(1);
+                    self.failover.last_reason =
+                        "the backup SRT endpoint lost its connection; failed back to primary"
+                            .to_string();
+                    self.failover.switched_at_ms = now_unix;
+                    self.link = Some(link);
+                    self.recovery.reset("srt");
+                    self.needs_keyframe = self.tracks.video;
+                    return Ok(format!(
+                        "SRT_RETRYABLE: backup lost ({reason}); failed back to primary endpoint"
+                    ));
+                }
+            }
+        }
+        let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.recovery.begin("srt", now_ms)?;
+        self.dropped_packets += 1;
+        Ok(format!("SRT_RETRYABLE: link lost: {reason}"))
+    }
+
     fn send_live_kind(&mut self, kind: u8, pts_ms: u64, payload: Vec<u8>) -> R<()> {
+        // Pump any queued peer ACKs / ICMP resets from the OS UDP receive
+        // buffer BEFORE testing `peer_is_idle()`, so a healthy peer whose ACK
+        // arrived while encoding the next frame is not falsely marked idle.
+        if let Some(link) = self.link.as_mut() {
+            if let Err(reason) = link.pump_live() {
+                let msg = self.handle_srt_link_loss(reason)?;
+                return Err(msg);
+            }
+            if link.peer_is_idle() {
+                let msg = self.handle_srt_link_loss("SRT peer went idle".into())?;
+                return Err(msg);
+            }
+        }
         let live = crate::stream::LivePacket { kind, pts_ms, payload };
         match self.link.as_mut().ok_or("SRT link disconnected")?.send(&live) {
             Ok(written) => {
@@ -2289,11 +2751,8 @@ impl SrtStreamSink {
                 Ok(())
             }
             Err(reason) => {
-                self.link.take();
-                let now_ms = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-                self.recovery.begin("srt", now_ms)?;
-                self.dropped_packets += 1;
-                Err(format!("SRT_RETRYABLE: link lost: {reason}"))
+                let msg = self.handle_srt_link_loss(reason)?;
+                Err(msg)
             }
         }
     }
@@ -2302,6 +2761,13 @@ impl SrtStreamSink {
 
     /// Cumulative SRT datagram wire bytes written by this sink.
     pub fn wire_bytes_sent(&self) -> u64 { self.wire_bytes_sent }
+
+    /// The round-trip time the last SRT acknowledgement measured, in
+    /// milliseconds, or `None` while no acknowledgement has arrived or the
+    /// link is down.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.link.as_ref().and_then(|link| link.network_rtt_ms())
+    }
 
     /// Live measured SRT wire telemetry for the stream health monitor.
     ///
@@ -2361,8 +2827,25 @@ impl SrtStreamSink {
         use std::sync::mpsc::TryRecvError;
         if let Some(receiver) = &self.reconnect_result {
             match receiver.try_recv() {
-                Ok(Ok(link)) => {
+                Ok(Ok((connected_ep, link))) => {
                     self.reconnect_result = None;
+                    let now_unix = now_unix_ms();
+                    let has_backup = self.backup_connection.is_some();
+                    if connected_ep == FailoverEndpoint::Primary {
+                        let _ = decide_failover(
+                            has_backup,
+                            &mut self.failover,
+                            &self.failover_policy,
+                            Some(true),
+                            None,
+                            now_unix,
+                            None,
+                        );
+                        self.failover.active = FailoverEndpoint::Primary;
+                        self.failover.primary_failures = 0;
+                    } else {
+                        self.failover.active = FailoverEndpoint::Backup;
+                    }
                     self.link = Some(link);
                     self.recovery.reset("srt");
                     self.needs_keyframe = self.tracks.video;
@@ -2370,6 +2853,19 @@ impl SrtStreamSink {
                 }
                 Ok(Err(reason)) => {
                     self.reconnect_result = None;
+                    let now_unix = now_unix_ms();
+                    let has_backup = self.backup_connection.is_some();
+                    if has_backup && self.failover.active == FailoverEndpoint::Primary {
+                        let _ = decide_failover(
+                            true,
+                            &mut self.failover,
+                            &self.failover_policy,
+                            Some(false),
+                            None,
+                            now_unix,
+                            None,
+                        );
+                    }
                     return Err(format!("SRT_RETRYABLE: reconnect failed: {reason}"));
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -2384,11 +2880,27 @@ impl SrtStreamSink {
             ReconnectPoll::Waiting => {}
             ReconnectPoll::GivenUp { .. } => return Err("SRT_RETRYABLE: retry policy exhausted".into()),
             ReconnectPoll::Due(_) => {
-                let connection = self.connection.clone();
-                let passphrase = self.passphrase.clone();
+                let now_unix = now_unix_ms();
+                let has_backup = self.backup_connection.is_some();
+                let order = failover_probe_order(
+                    has_backup,
+                    &self.failover,
+                    &self.failover_policy,
+                    now_unix,
+                );
+                let (target_kind, connection, passphrase) = match (order, &self.backup_connection) {
+                    (ProbeOrder::BackupFirst, Some((bconn, bpass))) => {
+                        (FailoverEndpoint::Backup, bconn.clone(), bpass.clone())
+                    }
+                    _ => (
+                        FailoverEndpoint::Primary,
+                        self.connection.clone(),
+                        self.passphrase.clone(),
+                    ),
+                };
                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
                 std::thread::Builder::new().name("srt-reconnect".into()).spawn(move || {
-                    let _ = sender.send(connection.open(&passphrase));
+                    let _ = sender.send(connection.open(&passphrase).map(|l| (target_kind, l)));
                 }).map_err(|error| format!("SRT_RETRYABLE: start reconnect: {error}"))?;
                 self.reconnect_result = Some(receiver);
             }
@@ -2399,7 +2911,18 @@ impl SrtStreamSink {
 
 impl PacketSink for SrtStreamSink {
     fn write_packet(&mut self, packet: &Packet) -> R<()> {
-        self.send_packet(packet)
+        let first = self.send_packet(packet);
+        if first.is_err()
+            && self.link.is_some()
+            && matches!(packet.kind, PacketKind::KeyFrame | PacketKind::Config)
+        {
+            return self.send_packet(packet);
+        }
+        first
+    }
+
+    fn wants_keyframe(&self) -> bool {
+        self.needs_keyframe
     }
 
     fn finish(&mut self) -> R<()> {
@@ -3793,5 +4316,445 @@ mod tests {
         assert_eq!(packet.kind, 3);
         assert_eq!(packet.pts_ms, 81);
         assert_eq!(packet.payload, vec![3, 1, 4]);
+    }
+
+    #[test]
+    fn established_rtmp_stream_sink_switches_to_backup_mid_stream_on_primary_drop() {
+        let _lock = crate::overrides::test_env_lock();
+        let _settings = SrtTestSettings::isolate();
+
+        let spawn_rtmp = |drop_after_video: Option<usize>| -> (u16, std::thread::JoinHandle<usize>) {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut c0c1 = vec![0u8; 1537];
+                s.read_exact(&mut c0c1).unwrap();
+                let mut s0s1s2 = vec![3u8];
+                let s1 = vec![0x33u8; 1536];
+                s0s1s2.extend_from_slice(&s1);
+                s0s1s2.extend_from_slice(&c0c1[1..]);
+                s.write_all(&s0s1s2).unwrap();
+                let mut c2 = vec![0u8; 1536];
+                s.read_exact(&mut c2).unwrap();
+                let mut chunk_size = 128usize;
+                let mut headers: HashMap<u32, (usize, u8, u32)> = HashMap::new();
+                let mut video_count = 0usize;
+                let read_basic = |st: &mut TcpStream| -> Option<(u8, u32)> {
+                    let mut b = [0u8; 1];
+                    st.read_exact(&mut b).ok()?;
+                    let fmt = b[0] >> 6;
+                    let low = (b[0] & 0x3F) as u32;
+                    let csid = if low == 0 {
+                        let mut x = [0u8; 1];
+                        st.read_exact(&mut x).ok()?;
+                        u32::from(x[0]) + 64
+                    } else if low == 1 {
+                        let mut x = [0u8; 2];
+                        st.read_exact(&mut x).ok()?;
+                        u32::from(u16::from_le_bytes(x)) + 64
+                    } else {
+                        low
+                    };
+                    Some((fmt, csid))
+                };
+                let send_reply = |st: &mut TcpStream, csid: u8, sid: u32, payload: &[u8]| {
+                    let len = payload.len() as u32;
+                    let mut out = vec![
+                        csid,
+                        0,
+                        0,
+                        0,
+                        (len >> 16) as u8,
+                        (len >> 8) as u8,
+                        len as u8,
+                        0x14,
+                    ];
+                    out.extend_from_slice(&sid.to_le_bytes());
+                    for (i, ch) in payload.chunks(128).enumerate() {
+                        if i > 0 {
+                            out.push(0xC0 | csid);
+                        }
+                        out.extend_from_slice(ch);
+                    }
+                    let _ = st.write_all(&out);
+                };
+                while let Some((fmt, csid)) = read_basic(&mut s) {
+                    let prev = headers.get(&csid).copied();
+                    let (len, mtype, sid) = match fmt {
+                        0 => {
+                            let mut raw = [0u8; 11];
+                            if s.read_exact(&mut raw).is_err() {
+                                break;
+                            }
+                            let ts = u32::from_be_bytes([0, raw[0], raw[1], raw[2]]);
+                            if ts == 0x00FF_FFFF {
+                                let mut ext = [0u8; 4];
+                                let _ = s.read_exact(&mut ext);
+                            }
+                            (
+                                u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                                raw[6],
+                                u32::from_le_bytes([raw[7], raw[8], raw[9], raw[10]]),
+                            )
+                        }
+                        1 => {
+                            let mut raw = [0u8; 7];
+                            if s.read_exact(&mut raw).is_err() {
+                                break;
+                            }
+                            let (_, _, psid) = prev.unwrap();
+                            (
+                                u32::from_be_bytes([0, raw[3], raw[4], raw[5]]) as usize,
+                                raw[6],
+                                psid,
+                            )
+                        }
+                        2 => {
+                            let mut raw = [0u8; 3];
+                            if s.read_exact(&mut raw).is_err() {
+                                break;
+                            }
+                            prev.unwrap()
+                        }
+                        _ => prev.unwrap(),
+                    };
+                    headers.insert(csid, (len, mtype, sid));
+                    let mut payload = Vec::with_capacity(len);
+                    while payload.len() < len {
+                        if !payload.is_empty() && read_basic(&mut s).is_none() {
+                            break;
+                        }
+                        let want = (len - payload.len()).min(chunk_size);
+                        let mut part = vec![0u8; want];
+                        if s.read_exact(&mut part).is_err() {
+                            break;
+                        }
+                        payload.extend_from_slice(&part);
+                    }
+                    match mtype {
+                        0x01 if payload.len() >= 4 => {
+                            chunk_size =
+                                (u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]])
+                                    & 0x7FFF_FFFF) as usize;
+                        }
+                        0x14 => {
+                            if payload.windows(7).any(|w| w == b"connect") {
+                                let mut rep = Vec::new();
+                                rep.extend_from_slice(&[0x02, 0x00, 0x07]);
+                                rep.extend_from_slice(b"_result");
+                                rep.push(0x00);
+                                rep.extend_from_slice(&1.0f64.to_be_bytes());
+                                rep.push(0x05);
+                                rep.push(0x05);
+                                send_reply(&mut s, 3, 0, &rep);
+                            } else if payload.windows(12).any(|w| w == b"createStream") {
+                                let mut rep = Vec::new();
+                                rep.extend_from_slice(&[0x02, 0x00, 0x07]);
+                                rep.extend_from_slice(b"_result");
+                                rep.push(0x00);
+                                rep.extend_from_slice(&2.0f64.to_be_bytes());
+                                rep.push(0x05);
+                                rep.push(0x00);
+                                rep.extend_from_slice(&1.0f64.to_be_bytes());
+                                send_reply(&mut s, 3, 0, &rep);
+                            } else if payload.windows(7).any(|w| w == b"publish") {
+                                let mut rep = Vec::new();
+                                rep.extend_from_slice(&[0x02, 0x00, 0x08]);
+                                rep.extend_from_slice(b"onStatus");
+                                rep.push(0x00);
+                                rep.extend_from_slice(&0.0f64.to_be_bytes());
+                                rep.push(0x05);
+                                rep.push(0x05);
+                                send_reply(&mut s, 5, 1, &rep);
+                            }
+                        }
+                        0x09 => {
+                            video_count += 1;
+                            if drop_after_video.is_some_and(|limit| video_count >= limit) {
+                                let _ = s.shutdown(std::net::Shutdown::Both);
+                                drop(s);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                video_count
+            });
+            (port, handle)
+        };
+
+        // Primary drops after receiving sequence header + 1 keyframe (2 video messages).
+        let (primary_port, primary_srv) = spawn_rtmp(Some(2));
+        let (backup_port, backup_srv) = spawn_rtmp(None);
+
+        let primary_ep =
+            Endpoint::parse(&format!("rtmp://127.0.0.1:{primary_port}/live/primary_key")).unwrap();
+        let backup_ep =
+            Endpoint::parse(&format!("rtmp://127.0.0.1:{backup_port}/live/backup_key")).unwrap();
+
+        let mut sink = RtmpStreamSink::connect_with_failover(
+            &primary_ep,
+            Some(&backup_ep),
+            FailoverPolicy::default(),
+            FailoverRecord::default(),
+            StreamTracks::BOTH,
+            RtmpStreamMetadata::default(),
+            RtmpAudioMode::AacLc,
+            1,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(sink.active_endpoint(), FailoverEndpoint::Primary);
+
+        // Send AVCC config + initial keyframe to established primary.
+        let avcc = vec![1, 0x42, 0xE0, 0x1F, 0xFF, 0xE1, 0, 4, 0x67, 0x42, 0xE0, 0x1F, 1, 0, 2, 0x68, 0xCE];
+        sink.write_packet(&Packet {
+            kind: PacketKind::Config,
+            pts_ms: 0,
+            bytes: avcc,
+        })
+        .unwrap();
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: vec![0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21],
+        })
+        .unwrap();
+
+        // Wait until primary server has closed the socket mid-stream.
+        let primary_videos = primary_srv.join().unwrap();
+        assert_eq!(primary_videos, 2, "primary took config + first keyframe before dropping");
+
+        // Keep streaming packets until TCP write detects the closed primary socket
+        // and triggers mid-stream automatic failover to backup!
+        let mut switched = false;
+        for step in 1..=64u64 {
+            let pkt = Packet {
+                kind: if sink.wants_keyframe() || step % 4 == 0 {
+                    PacketKind::KeyFrame
+                } else {
+                    PacketKind::DeltaFrame
+                },
+                pts_ms: step * 33,
+                // Large enough payload to force OS TCP send error promptly after peer close.
+                bytes: vec![0x41; 64 * 1024],
+            };
+            let _ = sink.write_packet(&pkt);
+            if sink.active_endpoint() == FailoverEndpoint::Backup && sink.is_connected() {
+                switched = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            switched,
+            "established RTMP sink must fail over to backup mid-stream"
+        );
+        assert_eq!(sink.failover_record().failovers, 1);
+
+        // Send a fresh keyframe + delta frame on the backup endpoint (simulating
+        // EncodedStreamSink responding to wants_keyframe()).
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 3_000,
+            bytes: vec![0, 0, 0, 4, 0x65, 0x88, 0x84, 0x21],
+        })
+        .unwrap();
+        sink.write_packet(&Packet {
+            kind: PacketKind::DeltaFrame,
+            pts_ms: 3_033,
+            bytes: vec![0, 0, 0, 4, 0x41, 0x9A, 0x22, 0x11],
+        })
+        .unwrap();
+        sink.finish().unwrap();
+
+        let backup_videos = backup_srv.join().unwrap();
+        assert!(
+            backup_videos >= 3,
+            "backup RTMP server must receive replayed AVCC config + keyframe + delta (got {backup_videos})"
+        );
+    }
+
+    #[test]
+    fn established_srt_stream_sink_switches_to_backup_mid_stream_on_primary_drop() {
+        let _lock = crate::overrides::test_env_lock();
+        let _settings = SrtTestSettings::isolate();
+
+        let reserve_udp = || -> SocketAddr {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let a = s.local_addr().unwrap();
+            drop(s);
+            a
+        };
+        let primary_addr = reserve_udp();
+        let backup_addr = reserve_udp();
+
+        // Short peer idle timeout so dropping the primary SRT listener is
+        // detected deterministically mid-stream without long sleeps.
+        let srt_cfg = crate::transport_srt::TransportConfig::new(
+            120,
+            500,
+            SRT_MTU + 16,
+            0,
+            crate::transport_srt::FecMatrix::new(2, 2).unwrap(),
+            256,
+        )
+        .unwrap();
+
+        // Primary listener receives 2 packets (config + keyframe), then drops its socket!
+        let p_cfg = srt_cfg.clone();
+        let primary_srv = std::thread::spawn(move || {
+            let mut link = crate::stream::LiveLink::open(
+                crate::transport_srt::PeerRole::Listener,
+                primary_addr,
+                None,
+                "primary-srt-phrase",
+                p_cfg,
+                Duration::from_secs(10),
+            )
+            .unwrap();
+            let mut got = 0usize;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while got < 2 && Instant::now() < deadline {
+                if let Ok(pkts) = link.receive(Duration::from_millis(20)) {
+                    got += pkts.len();
+                }
+            }
+            got
+        });
+
+        // Backup listener waits for failover and captures config + keyframe + delta!
+        let b_cfg = crate::transport_srt::TransportConfig::new(
+            120,
+            15_000,
+            SRT_MTU + 16,
+            0,
+            crate::transport_srt::FecMatrix::new(2, 2).unwrap(),
+            256,
+        )
+        .unwrap();
+        let backup_srv = std::thread::spawn(move || {
+            let mut link = crate::stream::LiveLink::open(
+                crate::transport_srt::PeerRole::Listener,
+                backup_addr,
+                None,
+                "backup-srt-phrase",
+                b_cfg,
+                Duration::from_secs(15),
+            )
+            .unwrap();
+            let mut packets = Vec::new();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while packets.len() < 3 && Instant::now() < deadline {
+                if let Ok(pkts) = link.receive(Duration::from_millis(25)) {
+                    packets.extend(pkts);
+                }
+            }
+            packets
+        });
+
+        let wait_bound = |addr: SocketAddr| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while UdpSocket::bind(addr).is_ok() {
+                assert!(Instant::now() < deadline, "SRT listener did not bind {addr}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        wait_bound(primary_addr);
+        wait_bound(backup_addr);
+
+        // Configure tight SRT timeout (500 ms) via settings so peer_is_idle fires promptly.
+        let _ = crate::engine_cli::settings_command(&[
+            "--settings-set".to_string(),
+            "srt.timeout_ms=500".to_string(),
+        ]);
+
+        let primary_ep = Endpoint::parse(&format!("srt://{primary_addr}")).unwrap();
+        let backup_ep = Endpoint::parse(&format!("srt://{backup_addr}")).unwrap();
+
+        let mut sink = SrtStreamSink::connect_with_failover(
+            &primary_ep,
+            "primary-srt-phrase",
+            Some((&backup_ep, "backup-srt-phrase")),
+            FailoverPolicy::default(),
+            FailoverRecord::default(),
+            StreamTracks::BOTH,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(sink.active_endpoint(), FailoverEndpoint::Primary);
+
+        // Stream config + first keyframe onto established primary SRT link.
+        sink.write_packet(&Packet {
+            kind: PacketKind::Config,
+            pts_ms: 0,
+            bytes: vec![1, 0x42, 0xE0, 0x1F, 0xFF, 0xE1, 0, 2, 0x67, 0x42],
+        })
+        .unwrap();
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 0,
+            bytes: vec![0, 0, 0, 1, 0x65, 0x88, 0x84],
+        })
+        .unwrap();
+
+        // Primary listener closes mid-stream!
+        assert_eq!(primary_srv.join().unwrap(), 2);
+
+        // Wait past peer_is_idle window (500 ms) or ICMP reset, then keep streaming;
+        // SrtStreamSink switches automatically to backup mid-stream!
+        let mut switched = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seq = 1u64;
+        while Instant::now() < deadline {
+            let pkt = Packet {
+                kind: if sink.wants_keyframe() {
+                    PacketKind::KeyFrame
+                } else {
+                    PacketKind::DeltaFrame
+                },
+                pts_ms: seq * 33,
+                bytes: vec![0, 0, 0, 1, 0x41, seq as u8],
+            };
+            let _ = sink.write_packet(&pkt);
+            if sink.active_endpoint() == FailoverEndpoint::Backup && sink.is_connected() {
+                switched = true;
+                break;
+            }
+            seq += 1;
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        assert!(
+            switched,
+            "established SRT sink must fail over to backup mid-stream"
+        );
+        assert_eq!(sink.failover_record().failovers, 1);
+
+        // Now send a keyframe (fulfilling wants_keyframe) and a delta frame on backup!
+        sink.write_packet(&Packet {
+            kind: PacketKind::KeyFrame,
+            pts_ms: 1_000,
+            bytes: vec![0, 0, 0, 1, 0x65, 0xAA, 0xBB],
+        })
+        .unwrap();
+        sink.write_packet(&Packet {
+            kind: PacketKind::DeltaFrame,
+            pts_ms: 1_033,
+            bytes: vec![0, 0, 0, 1, 0x41, 0xCC, 0xDD],
+        })
+        .unwrap();
+        sink.finish().unwrap();
+
+        let backup_packets = backup_srv.join().unwrap();
+        assert!(
+            backup_packets.len() >= 3,
+            "backup SRT listener must receive replayed config + keyframe + delta (got {})",
+            backup_packets.len()
+        );
+        assert_eq!(backup_packets[0].kind, 0, "backup opens with config packet");
+        assert_eq!(backup_packets[1].kind, 1, "backup follows with keyframe");
     }
 }

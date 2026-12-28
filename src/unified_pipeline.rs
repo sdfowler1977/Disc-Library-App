@@ -2334,7 +2334,9 @@ impl Intermediate {
 }
 impl Drop for Intermediate {
     fn drop(&mut self) {
-        for extension in ["mp4", "mpg", "wav", "ppm"] {
+        for extension in ["mpg", "ppm"].into_iter().chain(
+            disc_library::audio_codecs::FORMAT_CHOICES.iter().copied().filter(|ext| *ext != "auto")
+        ) {
             let _ = std::fs::remove_file(self.path(extension));
         }
         let _ = std::fs::remove_dir(&self.0);
@@ -2346,7 +2348,11 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
     if plan.is_empty() { return Err("Select at least one media operation".into()); }
     if !source.is_file() { return Err("A media source file is required".into()); }
     let output_extension = output.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if !output_extension.eq_ignore_ascii_case("mp4") && !output_extension.eq_ignore_ascii_case("wav") {
+    if let Some(("live_voice_chain", options)) = plan.last() {
+        disc_library::audio_codecs::AudioFormat::resolve_output(
+            output, options.get("format").and_then(serde_json::Value::as_str),
+        )?;
+    } else if !output_extension.eq_ignore_ascii_case("mp4") && !output_extension.eq_ignore_ascii_case("wav") {
         return Err("Media delivery requires an MP4 or WAV output".into());
     }
     if output.try_exists().map_err(|e| e.to_string())? { return Err("Media output already exists".into()); }
@@ -2356,11 +2362,22 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
     let count = plan.len();
     for (i, (name, mut options)) in plan.into_iter().enumerate() {
         let temporary = (i+1 < count).then(|| Intermediate::new(output)).transpose()?;
-        let extension = match current.extension().and_then(|s| s.to_str()) {
+        let mut extension = match current.extension().and_then(|s| s.to_str()) {
             Some(s) if s.eq_ignore_ascii_case("wav") || s.eq_ignore_ascii_case("ac3") => "wav",
             Some(s) if s.eq_ignore_ascii_case("ppm") => "ppm",
             _ => "mp4",
         };
+        if name == "live_voice_chain" && temporary.is_some() {
+            use disc_library::audio_codecs::AudioFormat;
+            let format = options.get("format").and_then(serde_json::Value::as_str).unwrap_or("auto");
+            extension = match AudioFormat::parse_option(format)? {
+                Some(format) => format.extension(),
+                None if AudioFormat::from_path(&current).is_some_and(|f| !f.supports_video()
+                    && !f.supports_multi_track()) => "wav",
+                None => "mp4",
+            };
+            options.insert("format".into(), serde_json::json!(extension));
+        }
         let target = temporary.as_ref().map_or_else(|| output.to_owned(), |f| f.path(extension));
         if name == "media_organizer" {
             options.entry("tag_source").or_insert_with(|| serde_json::json!(source));
@@ -2371,7 +2388,17 @@ pub(crate) fn studio(source: &Path, output: &Path, steps: &serde_json::Value) ->
             .map_err(|e| format!("Step {} ({name}): {e}", i+1))?;
         let bytes = target.metadata().map_err(|e| format!("{name} output: {e}"))?.len();
         if bytes == 0 { return Err(format!("{name} produced no media")); }
-        if extension == "mp4" && source::detect(&current)? == SourceKind::Mp4 {
+        // A requested extraction or downmix intentionally changes track
+        // count. Preserve the MP4 integrity check for full-program delivery.
+        let verify_tracks = name != "live_voice_chain" || (
+            disc_library::audio_codecs::AudioFormat::from_path(&target)
+                == Some(disc_library::audio_codecs::AudioFormat::Mp4)
+            && disc_library::audio_codecs::AudioFormat::from_path(&current)
+                == Some(disc_library::audio_codecs::AudioFormat::Mp4)
+            && !result["detail"]["track_selection"].is_number()
+            && result["detail"]["downmix"] != true
+        );
+        if verify_tracks && extension == "mp4" && source::detect(&current)? == SourceKind::Mp4 {
             let delivered = mp4::read_tracks(&target)?;
             let source_tracks = mp4::read_tracks(&current)?;
             let source_audio: Vec<_> = source_tracks.iter().filter(|t| t.handler == *b"soun").collect();

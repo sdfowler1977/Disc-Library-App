@@ -772,7 +772,7 @@ fn validate_encode_choices(
     use disc_os_ffi::encode_settings::{EncodeRateControl, EncodeVideoCodec};
     if EncodeVideoCodec::parse(codec).is_none() {
         return Err(format!(
-            "The {mode} video codec must be h264, h264_intra, hevc, av1, prores_proxy, prores_lt, prores_422 or prores_422_hq, not {codec:?}"
+            "The {mode} video codec must be h264, h264_intra, hevc, av1, prores_proxy, prores_lt, prores_422, prores_422_hq, prores_4444 or prores_4444_xq, not {codec:?}"
         ));
     }
     if EncodeRateControl::parse(rate_control).is_none() {

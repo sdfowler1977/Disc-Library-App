@@ -267,6 +267,9 @@ impl CaptureHandle {
     pub fn frames(&self) -> u64 {
         self.frames.load(Ordering::Relaxed)
     }
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         self.pause.clone()
     }
@@ -282,6 +285,22 @@ impl CaptureHandle {
         match self.worker.take() {
             Some(j) => j.join().map_err(|_| "Capture worker panicked".to_string())?,
             None => Err("Capture already stopped".into()),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_worker_for_test(
+        output: PathBuf,
+        frames: u64,
+        worker: JoinHandle<R<CaptureSummary>>,
+    ) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            started: Instant::now(),
+            frames: Arc::new(AtomicU64::new(frames)),
+            pause: Arc::new(Mutex::new(PauseController::new())),
+            _output: output,
+            worker: Some(worker),
         }
     }
 }
@@ -333,7 +352,6 @@ pub enum ActiveCapture {
     Window(CaptureHandle),
     /// One of the capture engine's modes.
     Engine(crate::screen_capture::engine::CaptureHandle),
-    Studio(crate::screen_capture::studio::recorder::Monitor),
 }
 
 impl ActiveCapture {
@@ -342,7 +360,6 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.frames(),
             ActiveCapture::Engine(handle) => handle.frames(),
-            ActiveCapture::Studio(monitor) => monitor.frames.load(std::sync::atomic::Ordering::Relaxed),
         }
     }
 
@@ -351,7 +368,14 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.elapsed(),
             ActiveCapture::Engine(handle) => handle.elapsed(),
-            ActiveCapture::Studio(monitor) => monitor.started.elapsed(),
+        }
+    }
+
+    /// Whether the capture worker has exited.
+    pub fn finished(&self) -> bool {
+        match self {
+            ActiveCapture::Window(handle) => handle.finished(),
+            ActiveCapture::Engine(handle) => handle.finished(),
         }
     }
 
@@ -360,7 +384,6 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.pause_controller(),
             ActiveCapture::Engine(handle) => handle.pause_controller(),
-            ActiveCapture::Studio(monitor) => monitor.pause.clone(),
         }
     }
 
@@ -369,7 +392,29 @@ impl ActiveCapture {
         match self {
             ActiveCapture::Window(handle) => handle.pause_status(),
             ActiveCapture::Engine(handle) => handle.pause_status(),
-            ActiveCapture::Studio(monitor) => monitor.pause.lock().map(|p| p.status()).map_err(|_| "Pause control unavailable".into()),
+        }
+    }
+
+    /// Whether this active capture runs through the capture engine rather than direct window capture.
+    pub fn is_engine(&self) -> bool {
+        matches!(self, ActiveCapture::Engine(_))
+    }
+
+    /// Stop the capture and collect what it produced.
+    pub fn stop(self) -> R<crate::screen_capture::engine::CaptureSummary> {
+        match self {
+            ActiveCapture::Window(handle) => handle.stop().map(|summary| {
+                crate::screen_capture::engine::CaptureSummary {
+                    mode: crate::screen_capture::engine::EngineMode::Standard,
+                    output: summary.output,
+                    frames: summary.frames,
+                    duration_ms: summary.duration_ms,
+                    backend: summary.backend,
+                    chapters_sidecar: None,
+                    warnings: Vec::new(),
+                }
+            }),
+            ActiveCapture::Engine(handle) => handle.stop(),
         }
     }
 }

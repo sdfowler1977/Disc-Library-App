@@ -111,8 +111,8 @@ mod media_pipeline {
     mod h264_deblock;
     #[path = "../../src/media_pipeline/legacy.rs"]
     pub mod legacy;
-    #[path = "../../src/media_pipeline/prores.rs"]
-    pub mod prores;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
     #[path = "../../src/media_pipeline/metadata.rs"]
     pub mod metadata;
     #[path = "../../src/media_pipeline/mkv.rs"]
@@ -131,6 +131,8 @@ mod media_pipeline {
     pub mod picture_clock;
     #[path = "../../src/media_pipeline/profile.rs"]
     pub mod profile;
+    #[path = "../../src/media_pipeline/prores.rs"]
+    pub mod prores;
     #[path = "../../src/media_pipeline/ps.rs"]
     pub mod ps;
     #[path = "../../src/media_pipeline/quality.rs"]
@@ -3451,10 +3453,18 @@ mod active_topology_tests {
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Performance));
         let perf_topo = active_topology(false);
         assert_eq!(perf_topo.memory.policy, MemoryPolicy::Performance);
+        let expected_perf = perf_topo
+            .memory
+            .total_system_bytes
+            .saturating_sub(crate::memory_budget::DEFAULT_RESERVE_BYTES)
+            .max(perf_topo.memory.total_system_bytes / 2);
+        assert_eq!(perf_topo.memory.resident_ceiling_bytes, expected_perf);
         assert_eq!(
             perf_topo.memory.resident_ceiling_bytes,
             crate::memory_budget::shared_system_policy().system_ceiling()
         );
+        assert!(perf_topo.memory.resident_ceiling_bytes > std_topo.memory.resident_ceiling_bytes);
+        assert!(perf_topo.memory.resident_ceiling_bytes < perf_topo.memory.total_system_bytes);
 
         crate::memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
         let yolo_topo = active_topology(false);
@@ -3533,6 +3543,8 @@ mod capture;
 mod capture_select;
 #[path = "../src/mp4_mux.rs"]
 mod mp4_mux;
+#[path = "../src/streaming_backend/camera.rs"]
+mod streaming_backend;
 #[cfg(windows)]
 use disc_library::replay_buffer;
 
@@ -3552,7 +3564,7 @@ fn recorder_frames_reach_the_streaming_camera_ring() {
     let _guard = LIVE_VCAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     streaming_outputs::reset_live_vcam_ring();
     let bgra = [11, 22, 33, 255].repeat(64 * 48);
-    let receipt = streaming_outputs::publish_live_recorder_vcam_frame(1, 64, 48, 25, 40, &bgra)
+    let receipt = streaming_backend::publish_live_recorder_vcam_frame(1, 64, 48, 25, 40, &bgra)
         .expect("recorder frame publishes through shared streaming camera ring");
     assert!(receipt.accepted);
     assert_eq!(receipt.frames_published, 1);
@@ -3619,6 +3631,20 @@ mod queue {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("disc-library-sota-e2e-capture-data"))
     }
+
+    #[cfg(windows)]
+    pub struct Config {
+        pub device: String,
+    }
+
+    #[cfg(windows)]
+    impl Config {
+        pub fn load() -> Self {
+            let saved = std::fs::read_to_string(home().join("settings")).unwrap_or_default();
+            let device = saved.lines().nth(12).filter(|value| !value.is_empty()).unwrap_or("cpu");
+            Self { device: device.to_owned() }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -3661,6 +3687,7 @@ mod dvd_reader;
 #[cfg(windows)]
 #[path = "../src/css.rs"]
 mod css;
+// The legacy footage decoder uses explicit paths for its path-loaded children.
 #[cfg(windows)]
 #[path = "../src"]
 mod readers {
@@ -3668,6 +3695,9 @@ mod readers {
 }
 #[cfg(windows)]
 use readers::legacy_footage;
+#[cfg(windows)]
+#[path = "../src/color_scopes.rs"]
+mod color_scopes;
 #[cfg(windows)]
 #[path = "../src/footage.rs"]
 mod footage;
@@ -3691,7 +3721,15 @@ mod per_app_audio {
     }
 }
 
+#[cfg(windows)]
+#[path = "../src/game_capture.rs"]
+mod game_capture;
+
 mod engine_cli {
+    pub fn sync_memory_budget_settings() -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
         if path.is_file() {
@@ -3702,6 +3740,11 @@ mod engine_cli {
         } else {
             Ok(disc_library::settings_registry::SettingsRegistry::new())
         }
+    }
+
+    pub(crate) fn load_streaming_outputs_secrets_snapshot(
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Ok(std::collections::BTreeMap::new())
     }
 
     #[cfg(windows)]
