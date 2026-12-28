@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:774888a8c4a32b0bf08de6ce00f7f6510bfd1bc9aea1f9c3e7d3fd186470bc5e",
+  "content_digest": "sha256:cf7066cbcd44ef8185d936f17e5d26fdb423f29d88b9cd3994f68ebb32dcbdcc",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1580,6 +1580,30 @@
         "resource_mode:choice:standard|performance|yolo",
         "workers:uint",
         "mkv_metadata_limit_bytes:uint"
+      ]
+    },
+    "tga_sequence_export": {
+      "label": "Targa image-sequence export",
+      "fields": [
+        "source:path",
+        "timeline:path",
+        "reels:object",
+        "output:path",
+        "number_padding:uint",
+        "start_number:int",
+        "frame_start:uint",
+        "frame_end:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "bit_depth:choice:24|32",
+        "alpha:choice:keep|opaque|straight|premultiplied|discard",
+        "source_alpha:choice:auto|straight|premultiplied",
+        "rle:bool",
+        "origin:choice:bottom_left|top_left",
+        "order:choice:left_right|right_left",
+        "background:text",
+        "workers:uint",
+        "yolo:bool"
       ]
     }
   }

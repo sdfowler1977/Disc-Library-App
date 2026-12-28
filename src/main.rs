@@ -107,6 +107,7 @@ mod footage;
 mod legacy_footage;
 mod alpha_channel;
 mod captions_operation;
+mod tga_sequence;
 mod edit;
 mod sound;
 mod picture;

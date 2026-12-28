@@ -1334,6 +1334,7 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
         return Err(format!("Unsupported TGA bit depth {depth}"));
     }
     let top_origin = (desc & 0x20) != 0;
+    let right_to_left = (desc & 0x10) != 0;
     let cmap_bytes = if cmap_type != 0 {
         cmap_len * cmap_depth.div_ceil(8)
     } else {
@@ -1438,7 +1439,10 @@ pub fn decode_tga_bytes(data: &[u8], resident: usize) -> Result<FrameData, Strin
     for y in 0..height {
         let src_y = if top_origin { y } else { (height - 1) - y };
         for x in 0..width {
-            let s = (src_y * width + x) * bpp;
+            // A right-to-left picture stores each row from its far edge, so the
+            // stored column counts back from the last one.
+            let src_x = if right_to_left { (width - 1) - x } else { x };
+            let s = (src_y * width + src_x) * bpp;
             let px = decode_px(&raw[s..s + bpp]);
             let d = (y * width + x) * 4;
             rgba16[d] = u16::from(px[0]) * 257;

@@ -6455,6 +6455,26 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
+    // A Targa sequence reads one picture source or one timeline edit, so a
+    // saved path of the kind the request does not name is dropped rather than
+    // carried into a request that would refuse both at once.
+    let tga_sequence_excluded = if name == "tga_sequence_export" {
+        let named = |key: &str| {
+            explicit
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        };
+        if named("timeline") {
+            Some(vec!["source".to_owned()])
+        } else if named("source") {
+            Some(vec!["timeline".to_owned()])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let delivery_action = if name == "network_delivery" {
         explicit
             .get("action")
@@ -6654,6 +6674,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "output_projector" if output_projector_action != "configure" => Some("output_projector."),
         "captions" => Some("captions."),
         "timecode_slate" => Some("timecode_slate."),
+        "tga_sequence_export" => Some("tga_sequence_export."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
         "broadcast_capture" => Some("broadcast_capture."),
@@ -6722,6 +6743,11 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             // carried into a request the action would refuse.
             if let Some(allowed) = &timecode_slate_allowed {
                 if !allowed.contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(excluded) = &tga_sequence_excluded {
+                if excluded.iter().any(|key| key == field) {
                     continue;
                 }
             }
@@ -7326,6 +7352,7 @@ pub(crate) fn run_operation(
         }
         "captions" => crate::captions_operation::operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
+        "tga_sequence_export" => crate::tga_sequence::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
         "live_chapter_markers" => {

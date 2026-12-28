@@ -2908,6 +2908,27 @@ pub const TIMECODE_SLATE_CODECS: [&str; 4] = ["auto", "h264", "prores", "png"];
 /// The H.264 video rate-control modes the timecode burn-in supports.
 pub const TIMECODE_SLATE_RATE_CONTROLS: [&str; 5] = ["auto", "crf", "cqp", "vbr", "cbr"];
 
+/// The truecolour pixel depths a Targa sequence may be written at.
+pub const TGA_SEQUENCE_BIT_DEPTHS: [&str; 2] = ["24", "32"];
+
+/// The corners a Targa sequence may place the first stored pixel row at.
+pub const TGA_SEQUENCE_ORIGINS: [&str; 2] = ["bottom_left", "top_left"];
+
+/// The directions a Targa sequence may run the pixels of one stored row.
+pub const TGA_SEQUENCE_ORDERS: [&str; 2] = ["left_right", "right_left"];
+
+/// The ways Targa sequence colour may relate to the alpha channel.
+pub const TGA_SEQUENCE_ALPHA_MODES: [&str; 5] = [
+    "keep",
+    "opaque",
+    "straight",
+    "premultiplied",
+    "discard",
+];
+
+/// The ways a source may store colour against its own alpha channel.
+pub const TGA_SEQUENCE_SOURCE_ALPHA_MODES: [&str; 3] = ["auto", "straight", "premultiplied"];
+
 /// Bounded legacy input aliases for `scene_collections.export_format` and
 /// export requests so existing `studio.json` files and scripts continue to
 /// load without ever advertising or writing the obsolete identifiers.
@@ -4575,6 +4596,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "SMPTE timecode burn-in, broadcast slate card and title/action safe-area guides (burn, slate or guides; source, output, report, output_depth, codec, bitrate_kbps, rate_control, quality, gop, clock rate and start reading, timecode position and size, slate words and background, safe-area percentages, guide style)",
         r#"{}"#,
     ),
+    (
+        "tga_sequence_export",
+        "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
+        r#"{}"#,
+    ),
 ];
 
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
@@ -6035,6 +6061,142 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             SettingValue::Int(0),
             Rule::NonNegativeU32,
         ),
+        (
+            "tga_sequence_export.source",
+            "Media or still picture the Targa sequence is read from",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.timeline",
+            "Timeline edit the Targa sequence is read from",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.output",
+            "Path template or directory the Targa pictures are written to",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.number_padding",
+            "Digits the frame number is padded to",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(4),
+            Rule::BoundedInt { min: 1, max: 20 },
+        ),
+        (
+            "tga_sequence_export.start_number",
+            "Number the first Targa picture carries",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::AnyInt,
+        ),
+        (
+            "tga_sequence_export.frame_start",
+            "First frame of the sequence (zero-based)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.frame_end",
+            "Last frame of the sequence, or zero for the end of the source",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.frame_count",
+            "Number of frames in the sequence, or zero for the end of the source",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.frame_rate",
+            "Frame rate the sequence is written at, as a fraction or a decimal (empty follows the source)",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.bit_depth",
+            "Truecolour pixel depth of every Targa picture",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("32".into()),
+            Rule::Choice(&TGA_SEQUENCE_BIT_DEPTHS),
+        ),
+        (
+            "tga_sequence_export.alpha",
+            "Way exported colour relates to the alpha channel",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("keep".into()),
+            Rule::Choice(&TGA_SEQUENCE_ALPHA_MODES),
+        ),
+        (
+            "tga_sequence_export.source_alpha",
+            "Way the source stores colour against its own alpha channel",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&TGA_SEQUENCE_SOURCE_ALPHA_MODES),
+        ),
+        (
+            "tga_sequence_export.rle",
+            "Write the pictures with run-length compression",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
+        (
+            "tga_sequence_export.origin",
+            "Corner the first stored pixel row belongs to",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("bottom_left".into()),
+            Rule::Choice(&TGA_SEQUENCE_ORIGINS),
+        ),
+        (
+            "tga_sequence_export.order",
+            "Direction the pixels of one stored row run in",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("left_right".into()),
+            Rule::Choice(&TGA_SEQUENCE_ORDERS),
+        ),
+        (
+            "tga_sequence_export.background",
+            "Colour a discarded alpha channel composites over",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("#000000".into()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.workers",
+            "Worker count the export runs at (zero for the host CPU count)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
     ] {
         entries.push(descriptor(
             key,
@@ -7228,6 +7390,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "motion_graphics"
         || key == "preview_viewport"
         || key.starts_with("timecode_slate.")
+        || key == "tga_sequence_export"
+        || key.starts_with("tga_sequence_export.")
     {
         "nle_color"
     } else if key.starts_with("disc.")
