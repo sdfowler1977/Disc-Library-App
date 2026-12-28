@@ -2325,6 +2325,23 @@ fn format_sgi_rgb_sequence_lines(response: &OperationValue) -> Vec<String> {
                 format!("{omitted} further sample{} omitted", plural(omitted)),
             );
         }
+        if let Some(mode) = response["resource_mode"].as_str() {
+            let budget_label = if response["memory_budget_uncapped"].as_bool().unwrap_or(false) {
+                "uncapped".to_owned()
+            } else if let Some(budget) = response["memory_budget_bytes"].as_u64() {
+                format_byte_count(budget)
+            } else {
+                "auto".to_owned()
+            };
+            let peak = response["peak_resident_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Mode {mode}  ·  budget {budget_label}  ·  peak {}",
+                    format_byte_count(peak)
+                ),
+            );
+        }
         return lines;
     }
     let frames = response["frames"].as_u64().unwrap_or(0);
@@ -32924,8 +32941,9 @@ mod operation_tests {
             serde_json::json!(1_048_576)
         );
         assert_eq!(resp["streaming"], serde_json::json!(true));
-        let written_path = std::path::Path::new(resp["files"][0]["path"].as_str().unwrap());
-        let raw = std::fs::read(written_path).unwrap();
+        let written_path =
+            std::path::PathBuf::from(resp["files"][0]["path"].as_str().unwrap());
+        let raw = std::fs::read(&written_path).unwrap();
         assert_eq!(&raw[0..2], &[0x01, 0xda]);
         assert_eq!(raw[2], 1); // standard 1-byte RLE storage at offset 2
         assert_eq!(raw[3], 1); // standard 1-byte BPC=1 at offset 3
@@ -32933,6 +32951,97 @@ mod operation_tests {
         assert!(
             app.operation.result.contains("Mode performance"),
             "GUI result should show active resource mode: {}",
+            app.operation.result
+        );
+
+        // Verify multi-frame filename collision is rejected in the GUI without creating output_dir.
+        let folder_in = work_root.join("two-sgi");
+        std::fs::create_dir_all(&folder_in).unwrap();
+        std::fs::copy(&written_path, folder_in.join("frame_0001.sgi")).unwrap();
+        std::fs::copy(&written_path, folder_in.join("frame_0002.sgi")).unwrap();
+        let collide_out = work_root.join("gui-collision-out");
+        *app.operation.field_mut("source").unwrap() = folder_in.to_string_lossy().into_owned();
+        *app.operation.field_mut("output_dir").unwrap() =
+            collide_out.to_string_lossy().into_owned();
+        app.operation
+            .fields
+            .insert("name_pattern".into(), "collision.sgi".into());
+        app.operation.fields.insert("overwrite".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && (app.operation.result.contains("collides")
+                    || app.operation.result.contains("{frame}")),
+            "GUI must refuse multi-frame filename collision, got {:?}",
+            app.operation.result
+        );
+        assert!(!collide_out.exists(), "GUI collision must not create output_dir");
+
+        // Switch to the Probe action in GUI and verify resource_mode, memory_budget_bytes,
+        // yolo, and sample_limit controls are rendered and functional.
+        app.action("op:action:probe").unwrap();
+        app.draw(&mut canvas);
+        let mut probe_hits = std::collections::BTreeSet::new();
+        for page in 0..8usize {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                probe_hits.insert(hit.action.clone());
+            }
+        }
+        assert!(
+            probe_hits
+                .iter()
+                .any(|a| a.starts_with("op:choice:resource_mode:")),
+            "GUI probe must expose resource_mode control, got {probe_hits:?}"
+        );
+        assert!(
+            probe_hits.contains("op:field:memory_budget_bytes"),
+            "GUI probe must expose memory_budget_bytes control"
+        );
+        assert!(
+            probe_hits.contains("op:field:sample_limit"),
+            "GUI probe must expose sample_limit control"
+        );
+        assert!(
+            probe_hits.iter().any(|a| a.starts_with("op:toggle:yolo")),
+            "GUI probe must expose yolo control"
+        );
+        let _ = app.action("op:fields:0");
+        app.draw(&mut canvas);
+
+        // Over-budget Standard probe in GUI returns a scoped error.
+        *app.operation.field_mut("source").unwrap() = written_path.to_string_lossy().into_owned();
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.operation
+            .fields
+            .insert("memory_budget_bytes".into(), "128".into());
+        app.operation.fields.insert("sample_limit".into(), "0".into());
+        app.operation.fields.insert("yolo".into(), "false".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.starts_with("Error:")
+                && app.operation.result.contains("exceeding"),
+            "GUI over-budget Standard probe must fail cleanly, got {:?}",
+            app.operation.result
+        );
+
+        // Switching probe to YOLO mode in GUI lifts the cap and probes the real SGI file.
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        execute(&mut app, &mut canvas);
+        let probe_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI YOLO probe must return response");
+        assert_eq!(probe_resp["action"], serde_json::json!("probe"));
+        assert_eq!(probe_resp["resource_mode"], serde_json::json!("yolo"));
+        assert_eq!(probe_resp["memory_budget_uncapped"], serde_json::json!(true));
+        assert_eq!(probe_resp["samples_count"], serde_json::json!(12));
+        assert!(
+            app.operation.result.contains("Mode yolo")
+                && app.operation.result.contains("budget uncapped"),
+            "GUI probe result should display mode and budget: {}",
             app.operation.result
         );
     }

@@ -1559,3 +1559,292 @@ fn streaming_folder_and_timeline_honor_standard_performance_and_yolo_memory_budg
         json!(one_frame_budget * 2)
     );
 }
+
+#[test]
+fn multi_frame_name_pattern_collision_is_refused_while_single_frame_pattern_succeeds() {
+    let scratch = Scratch::new("name-collision");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // Seed two real SGI frames in a folder (exact reproduction of audit finding 1).
+    let folder = root.join("two-frames");
+    let seed = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": folder.to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+            "frame_start": 0,
+            "frame_end": 1,
+        }),
+    );
+    assert_eq!(seed["frames"], json!(2));
+
+    // Multi-frame export with a static name_pattern and overwrite=true must fail cleanly.
+    let collided = root.join("collided-out");
+    let err = cli_fails(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "source": folder.to_string_lossy(),
+                "output_dir": collided.to_string_lossy(),
+                "name_pattern": "collision.sgi",
+                "overwrite": true,
+                "workers": 1,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        err.contains("collides") || err.contains("{frame}"),
+        "collision must be refused clearly: {err}"
+    );
+    assert!(!collided.exists(), "colliding export must not create output_dir");
+
+    // Multi-frame FPS upsampling with `{source_frame}` (maps multiple frames to the same source_frame)
+    // must also be rejected instead of overwriting files.
+    let upsampled = root.join("upsampled-collision");
+    let err = cli_fails(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output_dir": upsampled.to_string_lossy(),
+                "fps": FPS * 2,
+                "name_pattern": "{name}-{source_frame}.sgi",
+                "overwrite": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("collides"), "duplicate source_frame names must fail: {err}");
+    assert!(!upsampled.exists(), "upsampled collision must not create output_dir");
+
+    // Single-frame export with a static filename pattern preserves valid single-frame behavior.
+    let single_out = root.join("single-out");
+    let single = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": single_out.to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+            "frame_start": 1,
+            "frame_end": 1,
+            "name_pattern": "single-frame.sgi",
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(single["frames"], json!(1));
+    assert_eq!(file_names(&single), vec!["single-frame.sgi"]);
+    let probed = probe(&data, &single_out.join("single-frame.sgi"));
+    assert_samples(&probed, &expected_samples(1, 3, 8), "single-frame literal pattern");
+}
+
+#[test]
+fn probe_honors_runtime_resource_mode_memory_budget_sample_limit_and_yolo_across_cli_settings_and_rpc() {
+    let scratch = Scratch::new("probe-budget-e2e");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // Export both an 8-bit verbatim SGI and a 16-bit RLE SGI from real media.
+    let verbatim_out = root.join("verbatim");
+    let v_exp = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": verbatim_out.to_string_lossy(),
+            "bit_depth": "8",
+            "channels": "3",
+            "compression": "verbatim",
+            "frame_start": 1,
+            "frame_end": 1,
+        }),
+    );
+    let v_sgi = PathBuf::from(v_exp["files"][0]["path"].as_str().unwrap());
+
+    let rle_out = root.join("rle");
+    let r_exp = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": rle_out.to_string_lossy(),
+            "bit_depth": "16",
+            "channels": "3",
+            "compression": "rle",
+            "frame_start": 2,
+            "frame_end": 2,
+        }),
+    );
+    let r_sgi = PathBuf::from(r_exp["files"][0]["path"].as_str().unwrap());
+
+    // Baseline full probes for exact checksum and channel bounds comparison.
+    let v_full = probe(&data, &v_sgi);
+    let r_full = probe(&data, &r_sgi);
+
+    // 1. Tight Standard budget refuses unbounded sample_limit=0 probe on real SGI files.
+    for (label, sgi) in [("verbatim", &v_sgi), ("rle", &r_sgi)] {
+        let err = cli_fails(
+            &data,
+            &[
+                "--sgi-rgb-sequence",
+                &json!({
+                    "action": "probe",
+                    "source": sgi.to_string_lossy(),
+                    "resource_mode": "standard",
+                    "memory_budget_bytes": 4096,
+                    "sample_limit": 0,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(
+            err.contains("exceeding") && err.contains("Standard"),
+            "{label}: tight Standard probe must fail: {err}"
+        );
+    }
+
+    // 2. Bounded sample_limit fits under a tight Standard budget while preserving exact
+    //    full-image checksum and channel min/max bounds!
+    let v_bounded = cli_ok(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "action": "probe",
+                "source": v_sgi.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": 4096,
+                "sample_limit": 12,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(v_bounded["resource_mode"], json!("standard"));
+    assert_eq!(v_bounded["memory_budget_bytes"], json!(4096));
+    assert_eq!(v_bounded["samples_count"], json!(WIDTH * HEIGHT * 3));
+    assert_eq!(v_bounded["samples_omitted"], json!(WIDTH * HEIGHT * 3 - 12));
+    assert_eq!(v_bounded["samples"].as_array().unwrap().len(), 12);
+    assert_eq!(v_bounded["checksum"], v_full["checksum"]);
+    assert_eq!(v_bounded["channels"], v_full["channels"]);
+    assert!(v_bounded["peak_resident_bytes"].as_u64().unwrap() <= 4096);
+
+    // 3. YOLO mode lifts the software memory budget cap even with tiny memory_budget_bytes.
+    let r_yolo = cli_ok(
+        &data,
+        &[
+            "--sgi-rgb-sequence",
+            &json!({
+                "action": "probe",
+                "source": r_sgi.to_string_lossy(),
+                "resource_mode": "yolo",
+                "memory_budget_bytes": 128,
+                "sample_limit": 0,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(r_yolo["resource_mode"], json!("yolo"));
+    assert_eq!(r_yolo["memory_budget_uncapped"], json!(true));
+    assert_eq!(r_yolo["yolo"], json!(true));
+    assert_eq!(r_yolo["checksum"], r_full["checksum"]);
+    assert_samples(&r_yolo, &expected_samples(2, 3, 16), "YOLO full RLE probe");
+
+    // 4. Settings registry drives probe resource_mode, memory_budget_bytes, and sample_limit.
+    cli_ok(&data, &["--settings-set", "sgi_rgb_sequence.resource_mode=performance"]);
+    cli_ok(&data, &["--settings-set", "sgi_rgb_sequence.memory_budget_bytes=8192"]);
+    cli_ok(&data, &["--settings-set", "sgi_rgb_sequence.sample_limit=15"]);
+    let from_settings = probe(&data, &v_sgi);
+    assert_eq!(from_settings["resource_mode"], json!("performance"));
+    assert_eq!(from_settings["configured_memory_budget_bytes"], json!(8192));
+    assert_eq!(from_settings["sample_limit"], json!(15));
+    assert_eq!(from_settings["samples"].as_array().unwrap().len(), 15);
+    assert_eq!(from_settings["checksum"], v_full["checksum"]);
+
+    // 5. Served RPC enforces probe Standard budget (scoped error) and stays healthy afterward.
+    let server = Server::start(&data);
+    let (status, bad) = server.post(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "sgi_rgb_sequence",
+            "arguments": {
+                "action": "probe",
+                "source": v_sgi.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": 256,
+                "sample_limit": 0,
+            }
+        }
+    }));
+    assert_eq!(status, 200);
+    assert!(
+        bad.get("error").is_some() || bad["result"]["isError"] == json!(true),
+        "RPC over-budget probe must return a scoped error: {bad}"
+    );
+    // Server stays healthy for subsequent YOLO probe.
+    let ok_rpc = server.call(
+        "sgi_rgb_sequence",
+        json!({
+            "action": "probe",
+            "source": v_sgi.to_string_lossy(),
+            "resource_mode": "yolo",
+            "memory_budget_bytes": 128,
+            "sample_limit": 0,
+        }),
+    );
+    let text = ok_rpc["content"][0]["text"].as_str().expect("RPC YOLO text");
+    let parsed: Value = serde_json::from_str(text).expect("RPC YOLO JSON");
+    assert_eq!(parsed["resource_mode"], json!("yolo"));
+    assert_eq!(parsed["memory_budget_uncapped"], json!(true));
+    assert_samples(&parsed, &expected_samples(1, 3, 8), "RPC YOLO probe");
+}
+
+#[test]
+fn explicit_workers_are_honored_and_yolo_auto_uses_available_cores() {
+    let scratch = Scratch::new("workers-r16");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // Explicit workers=1 in YOLO is honored per R16 (not overridden).
+    let explicit_one = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": root.join("yolo-one").to_string_lossy(),
+            "resource_mode": "yolo",
+            "workers": 1,
+        }),
+    );
+    assert_eq!(explicit_one["resource_mode"], json!("yolo"));
+    assert_eq!(explicit_one["workers"], json!(1));
+    assert_eq!(explicit_one["frames"], json!(FRAMES as u64));
+
+    // YOLO without explicit workers uses available host cores (up to frame count).
+    let expected_auto = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(FRAMES)
+        .max(1);
+    let yolo_auto = export(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output_dir": root.join("yolo-auto").to_string_lossy(),
+            "resource_mode": "yolo",
+        }),
+    );
+    assert_eq!(yolo_auto["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_auto["workers"], json!(expected_auto));
+    assert_eq!(yolo_auto["frames"], json!(FRAMES as u64));
+}

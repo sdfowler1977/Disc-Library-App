@@ -7628,18 +7628,22 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 1,
     ));
     entries.push(descriptor(
-        "sgi_rgb_sequence.resource_mode", "Resource mode for SGI sequence streaming memory budget (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
+        "sgi_rgb_sequence.resource_mode", "Resource mode for SGI sequence export and probe memory budget (auto follows memory_budget.mode)", ValueType::Text, Unit::Choice,
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "standard", "performance", "yolo"]),
         BOTH_MODES, 1,
     ));
     entries.push(descriptor(
-        "sgi_rgb_sequence.memory_budget_bytes", "Working memory budget in bytes for SGI sequence streaming (zero follows the active resource mode)", ValueType::Int, Unit::Bytes,
+        "sgi_rgb_sequence.memory_budget_bytes", "Working memory budget in bytes for SGI sequence export and probe (zero follows the active resource mode)", ValueType::Int, Unit::Bytes,
         SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 1,
     ));
     entries.push(descriptor(
-        "sgi_rgb_sequence.yolo", "Lift the software budget ceilings while the sequence is written", ValueType::Bool, Unit::None,
+        "sgi_rgb_sequence.yolo", "Lift the software budget ceilings during SGI sequence export and probe", ValueType::Bool, Unit::None,
         SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 1,
+    ));
+    entries.push(descriptor(
+        "sgi_rgb_sequence.sample_limit", "Maximum decoded samples returned by an SGI probe (zero returns every sample)", ValueType::Int, Unit::Count,
+        SettingValue::Int(0), Rule::NonNegative, BOTH_MODES, 1,
     ));
     entries.push(descriptor(
         "sgi_rgb_sequence.sources", "Reel names and the media each reel of a timeline draws from", ValueType::Text, Unit::None,

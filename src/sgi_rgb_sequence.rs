@@ -18,7 +18,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::mem::size_of;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -88,6 +89,9 @@ pub const PROBE_FIELDS: &[&str] = &[
     "compression",
     "orientation",
     "sample_limit",
+    "resource_mode",
+    "memory_budget_bytes",
+    "yolo",
 ];
 
 /// The magic number every standard SGI file starts with (0x01da).
@@ -284,6 +288,7 @@ impl SequenceConfig {
     }
 
     /// Effective R16 resource mode for this run.
+    #[allow(dead_code)]
     pub fn effective_resource_mode(&self) -> ResourceMode {
         if self.yolo {
             return ResourceMode::Yolo;
@@ -483,18 +488,71 @@ pub fn config_from_request(fields: &Map<String, Value>) -> R<SequenceConfig> {
     };
     config.overwrite = field_bool(fields, "overwrite", false)?;
     config.workers = field_uint(fields, "workers", 0)? as usize;
+    let (resource_mode, memory_budget_bytes, yolo) = parse_budget_overrides(fields)?;
+    config.resource_mode = resource_mode;
+    config.memory_budget_bytes = memory_budget_bytes;
+    config.yolo = yolo;
+    config.sample_limit = field_uint(fields, "sample_limit", 0)?;
+    Ok(config)
+}
+
+/// Parse optional per-operation R16 resource-mode and memory-budget overrides.
+fn parse_budget_overrides(fields: &Map<String, Value>) -> R<(Option<ResourceMode>, u64, bool)> {
     let resource_mode = choice_choice(fields, "resource_mode", &RESOURCE_MODES, "auto")?;
-    config.resource_mode = match resource_mode.as_str() {
+    let parsed_mode = match resource_mode.as_str() {
         "auto" => None,
         "standard" => Some(ResourceMode::Standard),
         "performance" => Some(ResourceMode::Performance),
         "yolo" => Some(ResourceMode::Yolo),
         _ => None,
     };
-    config.memory_budget_bytes = field_uint(fields, "memory_budget_bytes", 0)?;
-    config.yolo = field_bool(fields, "yolo", false)?;
-    config.sample_limit = field_uint(fields, "sample_limit", 0)?;
-    Ok(config)
+    let memory_budget_bytes = field_uint(fields, "memory_budget_bytes", 0)?;
+    let yolo = field_bool(fields, "yolo", false)?;
+    Ok((parsed_mode, memory_budget_bytes, yolo))
+}
+
+/// Resolve the active R16 mode, effective byte ceiling, and uncapped flag.
+fn resolve_budget_ceiling(
+    resource_mode: Option<ResourceMode>,
+    memory_budget_bytes: u64,
+    yolo: bool,
+) -> (ResourceMode, u64, bool) {
+    let mode = if yolo {
+        ResourceMode::Yolo
+    } else {
+        resource_mode.unwrap_or_else(|| shared_config().mode)
+    };
+    let shared = shared_config();
+    let ceiling = if memory_budget_bytes > 0 {
+        Ceiling::Bytes(memory_budget_bytes)
+    } else {
+        shared.ceiling
+    };
+    let policy = BudgetConfig {
+        mode,
+        ceiling,
+        reserve: shared.reserve,
+    }
+    .to_policy(measure_system());
+    let effective_bytes = policy.system_ceiling();
+    let uncapped = mode.is_yolo() || effective_bytes == UNBOUNDED_CEILING;
+    (mode, effective_bytes, uncapped)
+}
+
+/// Estimate resident bytes per frame for one JSON `files` report entry
+/// (`{"name": ..., "path": ..., "bytes": ...}`).
+fn estimate_manifest_entry_bytes(output: &Path, sample_name_len: usize) -> u64 {
+    let path_len = output
+        .as_os_str()
+        .len()
+        .saturating_add(1)
+        .saturating_add(sample_name_len);
+    let value_overhead = (size_of::<Value>() as u64)
+        .saturating_mul(4)
+        .saturating_add(64);
+    value_overhead
+        .saturating_add(sample_name_len as u64)
+        .saturating_add(path_len as u64)
 }
 
 // ===========================================================================
@@ -517,6 +575,10 @@ pub struct StreamBudget {
     pub per_frame_bytes: u64,
     /// Decoded `Picture` size in bytes for a single frame.
     pub decoded_frame_bytes: u64,
+    /// Resident bytes reserved for export planning metadata (source index + compact written ledger).
+    pub planning_bytes: u64,
+    /// Estimated resident bytes for the final JSON `files` manifest array.
+    pub manifest_bytes: u64,
     /// Bounded worker thread count.
     pub workers: usize,
     /// Bounded in-flight channel depth between producer and workers.
@@ -530,6 +592,7 @@ pub struct StreamBudget {
 impl StreamBudget {
     /// Plan streaming concurrency, queue depth, and reader cache size from the
     /// active R16 resource mode and configured memory budget without artificial caps.
+    #[allow(dead_code)]
     pub fn plan(
         config: &SequenceConfig,
         width: u32,
@@ -537,27 +600,40 @@ impl StreamBudget {
         frame_count: u64,
         source_frames: usize,
     ) -> R<Self> {
-        let mode = config.effective_resource_mode();
-        let shared = shared_config();
-        let ceiling = if config.memory_budget_bytes > 0 {
-            Ceiling::Bytes(config.memory_budget_bytes)
-        } else {
-            shared.ceiling
-        };
-        let policy = BudgetConfig {
-            mode,
-            ceiling,
-            reserve: shared.reserve,
-        }
-        .to_policy(measure_system());
-        let effective_bytes = policy.system_ceiling();
-        let uncapped = mode.is_yolo() || effective_bytes == UNBOUNDED_CEILING;
+        Self::plan_detailed(
+            config,
+            width,
+            height,
+            frame_count,
+            source_frames,
+            true,
+            0,
+            256,
+        )
+    }
+
+    /// Plan streaming concurrency, queue depth, reader cache size, and
+    /// planning/manifest overhead under the active R16 resource mode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_detailed(
+        config: &SequenceConfig,
+        width: u32,
+        height: u32,
+        frame_count: u64,
+        source_frames: usize,
+        source_has_alpha: bool,
+        source_index_bytes: u64,
+        manifest_entry_bytes: u64,
+    ) -> R<Self> {
+        let (mode, effective_bytes, uncapped) =
+            resolve_budget_ceiling(config.resource_mode, config.memory_budget_bytes, config.yolo);
 
         let pixels = u64::from(width)
             .checked_mul(u64::from(height))
             .ok_or("picture dimensions overflow memory accounting")?;
         // Decoded Picture holds RGB16 (6 bytes/pixel) plus optional alpha16 (2 bytes/pixel).
-        let decoded_frame_bytes = pixels.saturating_mul(8).max(1);
+        let bytes_per_pixel = if source_has_alpha { 8u64 } else { 6u64 };
+        let decoded_frame_bytes = pixels.saturating_mul(bytes_per_pixel).max(1);
         let raw_encoded_bytes = pixels
             .saturating_mul(u64::from(config.channels))
             .saturating_mul(config.sample_size() as u64);
@@ -575,21 +651,36 @@ impl StreamBudget {
             .saturating_add(encoded_frame_bytes)
             .max(1);
 
-        if !uncapped && per_frame_bytes > effective_bytes {
+        // Export planning streams frame indices on the fly (no positions/names/source_frames
+        // vectors), keeping only the source index and compact (index, bytes) written ledger
+        // during execution, followed by the JSON `files` manifest after frames drop.
+        let written_ledger_bytes =
+            frame_count.saturating_mul(size_of::<(u64, u64)>() as u64);
+        let planning_bytes = source_index_bytes.saturating_add(written_ledger_bytes);
+        let manifest_bytes = frame_count.saturating_mul(manifest_entry_bytes);
+        let streaming_minimum = planning_bytes.saturating_add(per_frame_bytes);
+        let manifest_minimum = written_ledger_bytes.saturating_add(manifest_bytes);
+        let required_minimum = streaming_minimum.max(manifest_minimum);
+
+        if !uncapped && required_minimum > effective_bytes {
             return Err(format!(
-                "SGI RGB sequence frame ({width}x{height}) requires {per_frame_bytes} bytes, exceeding the {effective_bytes}-byte memory budget in {} mode",
+                "SGI RGB sequence export ({width}x{height}, {frame_count} frame(s)) requires {required_minimum} bytes ({per_frame_bytes} frame + {planning_bytes} planning / {manifest_bytes} manifest), exceeding the {effective_bytes}-byte memory budget in {} mode",
                 mode.label()
             ));
         }
 
         let host = host_cpu_cores().max(1);
         let target_frames = usize::try_from(frame_count.max(1)).unwrap_or(usize::MAX);
+        let available_for_pipeline = effective_bytes.saturating_sub(planning_bytes);
         let total_slots = if uncapped {
             usize::MAX
         } else {
-            usize::try_from((effective_bytes / per_frame_bytes).max(1)).unwrap_or(usize::MAX)
+            usize::try_from((available_for_pipeline / per_frame_bytes).max(1))
+                .unwrap_or(usize::MAX)
         };
 
+        // Honor explicit user-requested worker counts without clamping to host cores;
+        // when workers == 0, scale automatically (YOLO uses all host cores).
         let workers = if mode.is_yolo() {
             let base = if config.workers > 0 {
                 config.workers
@@ -599,7 +690,7 @@ impl StreamBudget {
             base.min(target_frames).max(1)
         } else {
             let base = if config.workers > 0 {
-                config.workers.min(host)
+                config.workers
             } else {
                 auto_parallel_encodes(mode, host)
             };
@@ -618,7 +709,7 @@ impl StreamBudget {
             (source_frames.max(YOLO_MIN_READ_CACHE_FRAMES), false)
         } else {
             let pipeline_bytes = ((workers + queue_capacity) as u64).saturating_mul(per_frame_bytes);
-            let cache_budget = effective_bytes.saturating_sub(pipeline_bytes);
+            let cache_budget = available_for_pipeline.saturating_sub(pipeline_bytes);
             let cache_slots =
                 usize::try_from(cache_budget / decoded_frame_bytes.max(1)).unwrap_or(usize::MAX);
             if cache_slots < 2 {
@@ -640,6 +731,8 @@ impl StreamBudget {
             uncapped,
             per_frame_bytes,
             decoded_frame_bytes,
+            planning_bytes,
+            manifest_bytes,
             workers,
             queue_capacity,
             reader_cache_frames,
@@ -647,9 +740,13 @@ impl StreamBudget {
         })
     }
 
-    /// Active pipeline reservation in bytes for the in-flight working set.
+    /// Active pipeline reservation in bytes for the in-flight working set plus planning metadata.
     fn pipeline_reservation_bytes(&self) -> u64 {
-        ((self.workers + self.queue_capacity).max(1) as u64).saturating_mul(self.per_frame_bytes)
+        let streaming = self.planning_bytes.saturating_add(
+            ((self.workers + self.queue_capacity).max(1) as u64)
+                .saturating_mul(self.per_frame_bytes),
+        );
+        streaming.max(self.manifest_bytes)
     }
 
     /// Maximum number of timeline reel readers kept open simultaneously under
@@ -670,6 +767,118 @@ impl StreamBudget {
         let allowed =
             usize::try_from(cache_budget / per_reader_bytes.max(1)).unwrap_or(usize::MAX);
         allowed.min(total_reels.max(1)).max(1)
+    }
+}
+
+/// Effective probe execution budget derived from R16 resource mode and
+/// runtime-configured memory limits.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeBudget {
+    /// Active R16 resource mode (`Standard`, `Performance`, or `Yolo`).
+    pub mode: ResourceMode,
+    /// Explicitly configured per-operation memory budget (`0` = automatic).
+    pub configured_bytes: u64,
+    /// Effective byte budget enforced (`UNBOUNDED_CEILING` when uncapped/YOLO).
+    pub effective_bytes: u64,
+    /// True when software memory caps are lifted (YOLO or unmeasured uncapped host).
+    pub uncapped: bool,
+    /// Total samples in the image (`width * height * channels`).
+    pub total_samples: u64,
+    /// Number of decoded samples retained for the JSON response.
+    pub kept_samples: usize,
+    /// Estimated working memory in bytes for streaming decode + sample report.
+    pub required_bytes: u64,
+}
+
+impl ProbeBudget {
+    /// Plan a streaming probe under the active R16 resource mode and memory budget.
+    pub fn plan(
+        width: u32,
+        height: u32,
+        channels: u8,
+        bpc: u8,
+        headered: bool,
+        rle: bool,
+        file_size: u64,
+        sample_limit: u64,
+        resource_mode: Option<ResourceMode>,
+        memory_budget_bytes: u64,
+        yolo: bool,
+    ) -> R<Self> {
+        let (mode, effective_bytes, uncapped) =
+            resolve_budget_ceiling(resource_mode, memory_budget_bytes, yolo);
+
+        let total_samples = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|area| area.checked_mul(u64::from(channels)))
+            .ok_or("probe image dimensions overflow memory accounting")?;
+        let kept_u64 = if sample_limit == 0 {
+            total_samples
+        } else {
+            sample_limit.min(total_samples)
+        };
+        let kept_samples = usize::try_from(kept_u64)
+            .map_err(|_| "probe sample count does not fit in memory")?;
+
+        let row_bytes = u64::from(width).saturating_mul(u64::from(bpc));
+        let decode_row_bytes = u64::from(width).saturating_mul(2);
+        let scanline_io_bytes = if headered && rle {
+            let table_bytes = u64::from(height)
+                .saturating_mul(u64::from(channels))
+                .saturating_mul(8);
+            // Offset + length tables plus one worst-case RLE scanline buffer.
+            let worst_rle_row = row_bytes.saturating_mul(2).saturating_add(4).min(file_size);
+            table_bytes.saturating_add(worst_rle_row)
+        } else if !headered && rle {
+            file_size.min(16_384)
+        } else {
+            row_bytes
+        };
+        let samples_vec_bytes = kept_u64.saturating_mul(2);
+        let samples_json_bytes = kept_u64.saturating_mul(size_of::<Value>() as u64);
+        let required_bytes = scanline_io_bytes
+            .saturating_add(decode_row_bytes)
+            .saturating_add(samples_vec_bytes)
+            .saturating_add(samples_json_bytes)
+            .max(1);
+
+        if !uncapped && required_bytes > effective_bytes {
+            return Err(format!(
+                "SGI probe ({width}x{height}, {channels} channel(s), sample_limit={sample_limit}) requires {required_bytes} bytes, exceeding the {effective_bytes}-byte memory budget in {} mode",
+                mode.label()
+            ));
+        }
+
+        Ok(ProbeBudget {
+            mode,
+            configured_bytes: memory_budget_bytes,
+            effective_bytes,
+            uncapped,
+            total_samples,
+            kept_samples,
+            required_bytes,
+        })
+    }
+
+    /// Re-verify against actual measured RLE scanline table + row buffer bytes.
+    fn verify_rle_io_bytes(&self, actual_io_bytes: u64, width: u32) -> R<u64> {
+        let decode_row_bytes = u64::from(width).saturating_mul(2);
+        let kept_u64 = self.kept_samples as u64;
+        let samples_bytes = kept_u64
+            .saturating_mul(2)
+            .saturating_add(kept_u64.saturating_mul(size_of::<Value>() as u64));
+        let total = actual_io_bytes
+            .saturating_add(decode_row_bytes)
+            .saturating_add(samples_bytes)
+            .max(1);
+        if !self.uncapped && total > self.effective_bytes {
+            return Err(format!(
+                "SGI probe RLE scanline buffers require {total} bytes, exceeding the {}-byte memory budget in {} mode",
+                self.effective_bytes,
+                self.mode.label()
+            ));
+        }
+        Ok(total)
     }
 }
 
@@ -708,6 +917,7 @@ fn quantize(value: u16, bit_depth: u8) -> u16 {
 
 /// The samples of a picture, one to four channels per pixel, at the
 /// precision of the file.
+#[cfg(test)]
 fn channel_values(picture: &Picture, channels: u8, bit_depth: u8) -> Vec<u16> {
     let pixels = picture.pixels();
     let alpha = picture.alpha();
@@ -1103,7 +1313,39 @@ fn column_at(position: u32, width: u32, orientation: u8) -> u32 {
     }
 }
 
-/// Encodes one picture into a complete standard SGI file (or headerless `.rgb`).
+#[inline]
+fn pixel_channel_sample(
+    pixels: &[Colour],
+    alpha: Option<&[u16]>,
+    pixel_index: usize,
+    channel: u8,
+    channels: u8,
+    bit_depth: u8,
+) -> u16 {
+    let colour = &pixels[pixel_index];
+    let raw = match (channels, channel) {
+        (1, _) => luma(colour),
+        (2, 0) => luma(colour),
+        (2, _) => alpha
+            .and_then(|plane| plane.get(pixel_index))
+            .copied()
+            .unwrap_or(65_535),
+        (3, 0) => colour.r,
+        (3, 1) => colour.g,
+        (3, _) => colour.b,
+        (_, 0) => colour.r,
+        (_, 1) => colour.g,
+        (_, 2) => colour.b,
+        (_, _) => alpha
+            .and_then(|plane| plane.get(pixel_index))
+            .copied()
+            .unwrap_or(65_535),
+    };
+    quantize(raw, bit_depth)
+}
+
+/// Encodes one picture into a complete standard SGI file (or headerless `.rgb`),
+/// converting scanlines on the fly without allocating an intermediate full-frame sample buffer.
 fn encode_frame(
     picture: &Picture,
     config: &SequenceConfig,
@@ -1117,7 +1359,29 @@ fn encode_frame(
     }
     let channels = config.channels;
     let bpc = config.sample_size();
-    let values = channel_values(picture, channels, config.bit_depth);
+    let pixels = picture.pixels();
+    let alpha = picture.alpha();
+
+    let fill_row = |row: &mut Vec<u8>, source_plane: u8, source_row: u32| {
+        row.clear();
+        let row_offset = source_row as usize * width as usize;
+        for column in 0..width {
+            let source_column = column_at(column, width, config.orientation) as usize;
+            let value = pixel_channel_sample(
+                pixels,
+                alpha,
+                row_offset + source_column,
+                source_plane,
+                channels,
+                config.bit_depth,
+            );
+            if bpc == 2 {
+                row.extend_from_slice(&value.to_be_bytes());
+            } else {
+                row.push((value >> 8) as u8);
+            }
+        }
+    };
 
     if headerless {
         let mut data = Vec::new();
@@ -1126,19 +1390,7 @@ fn encode_frame(
             let source_plane = plane_at(plane, channels, config.orientation);
             for row_position in 0..height {
                 let source_row = row_at(row_position, height, config.orientation);
-                row.clear();
-                for column in 0..width {
-                    let source_column = column_at(column, width, config.orientation);
-                    let value = values
-                        [(source_row as usize * width as usize + source_column as usize)
-                            * usize::from(channels)
-                            + usize::from(source_plane)];
-                    if bpc == 2 {
-                        row.extend_from_slice(&value.to_be_bytes());
-                    } else {
-                        row.push((value >> 8) as u8);
-                    }
-                }
+                fill_row(&mut row, source_plane, source_row);
                 if config.rle {
                     rle_encode_scanline(&row, bpc, &mut data);
                 } else {
@@ -1164,19 +1416,7 @@ fn encode_frame(
             let source_plane = plane_at(plane, channels, config.orientation);
             for row_position in 0..height {
                 let source_row = row_at(row_position, height, config.orientation);
-                row.clear();
-                for column in 0..width {
-                    let source_column = column_at(column, width, config.orientation);
-                    let value = values
-                        [(source_row as usize * width as usize + source_column as usize)
-                            * usize::from(channels)
-                            + usize::from(source_plane)];
-                    if bpc == 2 {
-                        row.extend_from_slice(&value.to_be_bytes());
-                    } else {
-                        row.push((value >> 8) as u8);
-                    }
-                }
+                fill_row(&mut row, source_plane, source_row);
                 file.extend_from_slice(&row);
             }
         }
@@ -1203,19 +1443,7 @@ fn encode_frame(
         let source_plane = plane_at(plane, channels, config.orientation);
         for row_position in 0..height {
             let source_row = row_at(row_position, height, config.orientation);
-            row.clear();
-            for column in 0..width {
-                let source_column = column_at(column, width, config.orientation);
-                let value = values
-                    [(source_row as usize * width as usize + source_column as usize)
-                        * usize::from(channels)
-                        + usize::from(source_plane)];
-                if bpc == 2 {
-                    row.extend_from_slice(&value.to_be_bytes());
-                } else {
-                    row.push((value >> 8) as u8);
-                }
-            }
+            fill_row(&mut row, source_plane, source_row);
             let scanline_start = rle_data.len();
             rle_encode_scanline(&row, bpc, &mut rle_data);
             let scanline_len = rle_data.len() - scanline_start;
@@ -1241,6 +1469,7 @@ fn encode_frame(
 }
 
 /// The facts a decoded SGI file carries.
+#[allow(dead_code)]
 pub struct Decoded {
     /// Whether the file carries the standard 512-byte SGI header block.
     pub headered: bool,
@@ -1338,32 +1567,111 @@ pub fn probe_hints(fields: &Map<String, Value>) -> R<ProbeHints> {
     Ok(hints)
 }
 
-/// Reorders planar stored samples into interleaved top-down RGB(A) pixel order.
-fn reorder_planar_samples(
-    stored: &[u16],
+/// Scatters one decoded planar scanline directly into an interleaved sample slice
+/// (or prefix of length `out.len()`), eliminating any intermediate planar buffer.
+#[inline]
+fn scatter_scanline_into_samples(
+    row_samples: &[u16],
+    stored_plane: u8,
+    stored_row: u32,
     width: u32,
     height: u32,
     channels: u8,
     orientation: u8,
-) -> Vec<u16> {
-    let mut samples = Vec::with_capacity(stored.len());
-    for y in 0..height {
-        for x in 0..width {
-            for channel in 0..channels {
-                let plane = plane_at(channel, channels, orientation);
-                let row = row_at(y, height, orientation);
-                let column = column_at(x, width, orientation);
-                samples.push(
-                    stored[(usize::from(plane) * height as usize + row as usize) * width as usize
-                        + column as usize],
-                );
-            }
+    out: &mut [u16],
+) {
+    let dest_channel = usize::from(plane_at(stored_plane, channels, orientation));
+    let dest_y = row_at(stored_row, height, orientation) as usize;
+    let row_base = dest_y * width as usize;
+    let ch_count = usize::from(channels);
+    for (stored_x, &sample) in row_samples.iter().enumerate() {
+        let dest_x = column_at(stored_x as u32, width, orientation) as usize;
+        let idx = (row_base + dest_x) * ch_count + dest_channel;
+        if idx < out.len() {
+            out[idx] = sample;
         }
     }
-    samples
 }
 
-/// Decodes contiguous verbatim or headerless-RLE planar scanlines.
+/// Decodes one standard SGI RLE scanline directly from a `BufRead` stream into `out`.
+fn rle_decode_scanline_reader<B: BufRead>(
+    reader: &mut B,
+    bpc: usize,
+    width: usize,
+    out: &mut Vec<u16>,
+) -> R<()> {
+    out.clear();
+    let mut b1 = [0u8; 1];
+    let mut b2 = [0u8; 2];
+    loop {
+        let pixel = if bpc == 2 {
+            match reader.read(&mut b2[..1]) {
+                Ok(0) => break,
+                Ok(_) => {
+                    reader
+                        .read_exact(&mut b2[1..2])
+                        .map_err(|_| "the run-length encoded scanline ends inside a control word".to_owned())?;
+                    u16::from_be_bytes(b2)
+                }
+                Err(e) => return Err(format!("reading RLE scanline: {e}")),
+            }
+        } else {
+            match reader.read(&mut b1) {
+                Ok(0) => break,
+                Ok(_) => u16::from(b1[0]),
+                Err(e) => return Err(format!("reading RLE scanline: {e}")),
+            }
+        };
+        let count = (pixel & 0x7f) as usize;
+        if count == 0 {
+            break;
+        }
+        if out.len() + count > width {
+            return Err("the run-length encoded data overruns its row".to_owned());
+        }
+        if pixel & 0x80 != 0 {
+            if bpc == 2 {
+                for _ in 0..count {
+                    reader
+                        .read_exact(&mut b2)
+                        .map_err(|_| "the run-length encoded data ends inside a literal run".to_owned())?;
+                    out.push(u16::from_be_bytes(b2));
+                }
+            } else {
+                for _ in 0..count {
+                    reader
+                        .read_exact(&mut b1)
+                        .map_err(|_| "the run-length encoded data ends inside a literal run".to_owned())?;
+                    out.push(u16::from(b1[0]) * 257);
+                }
+            }
+        } else {
+            let sample = if bpc == 2 {
+                reader
+                    .read_exact(&mut b2)
+                    .map_err(|_| "the run-length encoded data ends inside a run".to_owned())?;
+                u16::from_be_bytes(b2)
+            } else {
+                reader
+                    .read_exact(&mut b1)
+                    .map_err(|_| "the run-length encoded data ends inside a run".to_owned())?;
+                u16::from(b1[0]) * 257
+            };
+            out.resize(out.len() + count, sample);
+        }
+    }
+    if out.len() != width {
+        return Err(format!(
+            "the run-length encoded scanline decoded {} samples for a row width of {width}",
+            out.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Decodes contiguous verbatim or headerless-RLE planar scanlines directly into
+/// interleaved pixel order without allocating a duplicate planar buffer.
+#[cfg(test)]
 fn decode_contiguous_samples(
     data: &[u8],
     width: u32,
@@ -1378,14 +1686,24 @@ fn decode_contiguous_samples(
         .checked_mul(height as usize)
         .and_then(|area| area.checked_mul(usize::from(channels)))
         .ok_or("the image is larger than memory can index")?;
-    let mut stored = Vec::with_capacity(total_samples);
+    let mut samples = vec![0u16; total_samples];
+    let mut row_buf = Vec::with_capacity(row_samples);
     let mut position = 0usize;
-    for _plane in 0..channels {
-        for _row in 0..height {
+    for plane in 0..channels {
+        for row in 0..height {
             if rle {
                 let (decoded_row, consumed) =
                     rle_decode_scanline(&data[position..], bpc, row_samples)?;
-                stored.extend_from_slice(&decoded_row);
+                scatter_scanline_into_samples(
+                    &decoded_row,
+                    plane,
+                    row,
+                    width,
+                    height,
+                    channels,
+                    orientation,
+                    &mut samples,
+                );
                 position += consumed;
             } else {
                 let row_bytes = row_samples
@@ -1398,15 +1716,26 @@ fn decode_contiguous_samples(
                     return Err("the image data ends inside a row".to_owned());
                 }
                 let slice = &data[position..end];
+                row_buf.clear();
                 if bpc == 2 {
                     for chunk in slice.chunks_exact(2) {
-                        stored.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                        row_buf.push(u16::from_be_bytes([chunk[0], chunk[1]]));
                     }
                 } else {
                     for &byte in slice {
-                        stored.push(u16::from(byte) * 257);
+                        row_buf.push(u16::from(byte) * 257);
                     }
                 }
+                scatter_scanline_into_samples(
+                    &row_buf,
+                    plane,
+                    row,
+                    width,
+                    height,
+                    channels,
+                    orientation,
+                    &mut samples,
+                );
                 position = end;
             }
         }
@@ -1417,17 +1746,13 @@ fn decode_contiguous_samples(
             data.len() - position
         ));
     }
-    Ok(reorder_planar_samples(
-        &stored,
-        width,
-        height,
-        channels,
-        orientation,
-    ))
+    Ok(samples)
 }
 
-/// Decodes standard headered SGI RLE using the scanline offset and length tables.
+/// Decodes standard headered SGI RLE using the scanline offset and length tables
+/// directly into interleaved pixel order without allocating a duplicate planar buffer.
 /// Supports deduplicated/shared scanline offsets produced by external SGI writers.
+#[cfg(test)]
 fn decode_rle_table_samples(
     bytes: &[u8],
     header: &SgiHeader,
@@ -1455,7 +1780,7 @@ fn decode_rle_table_samples(
         .checked_mul(header.height as usize)
         .and_then(|area| area.checked_mul(usize::from(header.channels)))
         .ok_or("the image is larger than memory can index")?;
-    let mut stored = Vec::with_capacity(total_samples);
+    let mut samples = vec![0u16; total_samples];
     let bpc = usize::from(header.bpc);
     let mut min_offset = u64::MAX;
 
@@ -1480,7 +1805,16 @@ fn decode_rle_table_samples(
             min_offset = min_offset.min(start as u64);
             let (decoded_row, _) =
                 rle_decode_scanline(&bytes[start..end], bpc, header.width as usize)?;
-            stored.extend_from_slice(&decoded_row);
+            scatter_scanline_into_samples(
+                &decoded_row,
+                plane,
+                row,
+                header.width,
+                header.height,
+                header.channels,
+                orientation,
+                &mut samples,
+            );
         }
     }
     let effective_offset = if min_offset == u64::MAX {
@@ -1489,18 +1823,348 @@ fn decode_rle_table_samples(
         min_offset
     };
     let datasize = bytes.len().saturating_sub(data_base) as u64;
-    let samples = reorder_planar_samples(
-        &stored,
-        header.width,
-        header.height,
-        header.channels,
-        orientation,
-    );
     Ok((samples, effective_offset, datasize))
+}
+
+/// Header and layout metadata inspected from disk in O(1) memory before streaming pixel data.
+struct SgiFileMeta {
+    headered: bool,
+    width: u32,
+    height: u32,
+    channels: u8,
+    bpc: u8,
+    bit_depth: u8,
+    dimension: u16,
+    storage: u8,
+    pixmin: u32,
+    pixmax: u32,
+    image_name: String,
+    colormap: u32,
+    imasize: u64,
+    orientation: u8,
+    file_size: u64,
+}
+
+/// Inspects an SGI (or headerless `.rgb`) file's metadata without loading its pixel payload.
+fn inspect_sgi_file(path: &Path, hints: &ProbeHints, label: &str) -> R<SgiFileMeta> {
+    let file_size = fs::metadata(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .len();
+    if let Some(header) = read_sgi_header_only(path)? {
+        let bit_depth = header.bpc * 8;
+        let orientation = hints.orientation.unwrap_or(DEFAULT_ORIENTATION);
+        let imasize = u64::from(header.width)
+            .checked_mul(u64::from(header.height))
+            .and_then(|area| area.checked_mul(u64::from(header.channels)))
+            .and_then(|samples| samples.checked_mul(u64::from(header.bpc)))
+            .ok_or("the image data size overflows")?;
+        if header.storage == STORAGE_VERBATIM {
+            let payload_len = file_size.saturating_sub(HEADER_LEN as u64);
+            if payload_len < imasize {
+                return Err(format!(
+                    "{label} needs {imasize} image bytes after the header but holds {payload_len}"
+                ));
+            }
+        }
+        Ok(SgiFileMeta {
+            headered: true,
+            width: header.width,
+            height: header.height,
+            channels: header.channels,
+            bpc: header.bpc,
+            bit_depth,
+            dimension: header.dimension,
+            storage: header.storage,
+            pixmin: header.pixmin,
+            pixmax: header.pixmax,
+            image_name: header.image_name,
+            colormap: header.colormap,
+            imasize,
+            orientation,
+            file_size,
+        })
+    } else {
+        let width = hints.width.ok_or_else(|| {
+            format!("{label} carries no header; the probe needs the width it stores")
+        })?;
+        let height = hints.height.ok_or_else(|| {
+            format!("{label} carries no header; the probe needs the height it stores")
+        })?;
+        if width == 0 || height == 0 {
+            return Err(format!("{label} carries an empty picture"));
+        }
+        let channels = hints.channels.unwrap_or(DEFAULT_CHANNELS);
+        let bit_depth = hints.bit_depth.unwrap_or(DEFAULT_BIT_DEPTH);
+        let bpc: u8 = if bit_depth == 16 { 2 } else { 1 };
+        let rle = hints.rle.unwrap_or(false);
+        let orientation = hints.orientation.unwrap_or(DEFAULT_ORIENTATION);
+        let imasize = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|area| area.checked_mul(u64::from(channels)))
+            .and_then(|samples| samples.checked_mul(u64::from(bpc)))
+            .ok_or("the image data size overflows")?;
+        if !rle && imasize != file_size {
+            return Err(format!(
+                "{label} holds {file_size} bytes; a headerless {width}x{height} {channels}-channel {bit_depth}-bit picture holds {imasize}"
+            ));
+        }
+        let dimension: u16 = if channels > 1 {
+            3
+        } else if height > 1 {
+            2
+        } else {
+            1
+        };
+        Ok(SgiFileMeta {
+            headered: false,
+            width,
+            height,
+            channels,
+            bpc,
+            bit_depth,
+            dimension,
+            storage: if rle { STORAGE_RLE } else { STORAGE_VERBATIM },
+            pixmin: 0,
+            pixmax: if bpc == 2 { 65_535 } else { 255 },
+            image_name: String::new(),
+            colormap: 0,
+            imasize,
+            orientation,
+            file_size,
+        })
+    }
+}
+
+/// Streams an SGI file's scanlines from disk one row at a time without loading
+/// the full file into memory. Calls `on_scanline(stored_plane, stored_row, samples)`
+/// for every scanline and returns `(offset, datasize, peak_io_bytes)`.
+fn stream_sgi_scanlines(
+    file: &mut File,
+    meta: &SgiFileMeta,
+    label: &str,
+    probe_budget: Option<&ProbeBudget>,
+    mut on_scanline: impl FnMut(u8, u32, &[u16]),
+) -> R<(u64, u64, u64)> {
+    let bpc = usize::from(meta.bpc);
+    let width = meta.width as usize;
+
+    if meta.headered && meta.storage == STORAGE_RLE {
+        let tablen = (meta.height as usize)
+            .checked_mul(usize::from(meta.channels))
+            .ok_or("the RLE scanline table overflows")?;
+        let table_bytes = tablen
+            .checked_mul(4)
+            .ok_or("the RLE scanline table byte size overflows")?;
+        let data_base = HEADER_LEN
+            .checked_add(table_bytes)
+            .and_then(|v| v.checked_add(table_bytes))
+            .ok_or("the RLE scanline data offset overflows")?;
+        if (data_base as u64) > meta.file_size {
+            return Err(format!(
+                "{label} ends inside its RLE scanline offset and length tables"
+            ));
+        }
+        file.seek(SeekFrom::Start(HEADER_LEN as u64))
+            .map_err(|e| format!("{label}: {e}"))?;
+        let mut raw_tables = vec![0u8; table_bytes * 2];
+        file.read_exact(&mut raw_tables)
+            .map_err(|e| format!("{label}: {e}"))?;
+        let mut starts = Vec::with_capacity(tablen);
+        let mut lengths = Vec::with_capacity(tablen);
+        let mut min_offset = u64::MAX;
+        let mut max_row_len = 0usize;
+        for entry in 0..tablen {
+            let start = read_u32(&raw_tables, entry * 4)? as u64;
+            let len = read_u32(&raw_tables, table_bytes + entry * 4)? as u64;
+            if start < data_base as u64 {
+                return Err(format!(
+                    "{label} RLE scanline entry {entry} points inside the header or tables (offset {start})"
+                ));
+            }
+            let end = start
+                .checked_add(len)
+                .ok_or("the RLE scanline range overflows")?;
+            if end > meta.file_size {
+                return Err(format!(
+                    "{label} RLE scanline entry {entry} (offset {start}, length {len}) reaches past the file end"
+                ));
+            }
+            let len_usize = usize::try_from(len)
+                .map_err(|_| "the RLE scanline length does not fit in memory")?;
+            min_offset = min_offset.min(start);
+            max_row_len = max_row_len.max(len_usize);
+            starts.push(start);
+            lengths.push(len_usize);
+        }
+        drop(raw_tables);
+
+        let tables_resident = (tablen as u64).saturating_mul((size_of::<u64>() + size_of::<usize>()) as u64);
+        let io_bytes = tables_resident.saturating_add(max_row_len as u64);
+        if let Some(budget) = probe_budget {
+            budget.verify_rle_io_bytes(io_bytes, meta.width)?;
+        }
+
+        let mut rle_buf = Vec::with_capacity(max_row_len);
+        let mut cursor = data_base as u64;
+        for plane in 0..meta.channels {
+            for row in 0..meta.height {
+                let entry = usize::from(plane) * meta.height as usize + row as usize;
+                let start = starts[entry];
+                let len = lengths[entry];
+                if cursor != start {
+                    file.seek(SeekFrom::Start(start))
+                        .map_err(|e| format!("{label}: {e}"))?;
+                    cursor = start;
+                }
+                rle_buf.resize(len, 0);
+                file.read_exact(&mut rle_buf)
+                    .map_err(|e| format!("{label}: {e}"))?;
+                cursor = cursor.saturating_add(len as u64);
+                let (decoded_row, _) = rle_decode_scanline(&rle_buf, bpc, width)?;
+                on_scanline(plane, row, &decoded_row);
+            }
+        }
+        let effective_offset = if min_offset == u64::MAX {
+            data_base as u64
+        } else {
+            min_offset
+        };
+        let datasize = meta.file_size.saturating_sub(data_base as u64);
+        return Ok((effective_offset, datasize, io_bytes));
+    }
+
+    if !meta.headered && meta.storage == STORAGE_RLE {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("{label}: {e}"))?;
+        let buf_cap = (meta.file_size as usize).clamp(1, 16_384);
+        let mut reader = BufReader::with_capacity(buf_cap, file);
+        let mut row_samples = Vec::with_capacity(width);
+        for plane in 0..meta.channels {
+            for row in 0..meta.height {
+                rle_decode_scanline_reader(&mut reader, bpc, width, &mut row_samples)?;
+                on_scanline(plane, row, &row_samples);
+            }
+        }
+        let mut trailing = 0u64;
+        let mut sink = [0u8; 4096];
+        loop {
+            let n = reader
+                .read(&mut sink)
+                .map_err(|e| format!("{label}: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            trailing = trailing.saturating_add(n as u64);
+        }
+        if trailing > 0 {
+            return Err(format!(
+                "the run-length encoded data holds {trailing} bytes past the last row"
+            ));
+        }
+        return Ok((0, meta.file_size, buf_cap as u64));
+    }
+
+    // Headered or headerless verbatim: stream one scanline at a time.
+    let start_offset = if meta.headered { HEADER_LEN as u64 } else { 0u64 };
+    file.seek(SeekFrom::Start(start_offset))
+        .map_err(|e| format!("{label}: {e}"))?;
+    let row_bytes = width
+        .checked_mul(bpc)
+        .ok_or("the row byte size overflows")?;
+    let mut raw_row = vec![0u8; row_bytes];
+    let mut row_samples = Vec::with_capacity(width);
+    for plane in 0..meta.channels {
+        for row in 0..meta.height {
+            file.read_exact(&mut raw_row)
+                .map_err(|_| "the image data ends inside a row".to_owned())?;
+            row_samples.clear();
+            if bpc == 2 {
+                for chunk in raw_row.chunks_exact(2) {
+                    row_samples.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                }
+            } else {
+                for &byte in &raw_row {
+                    row_samples.push(u16::from(byte) * 257);
+                }
+            }
+            on_scanline(plane, row, &row_samples);
+        }
+    }
+    Ok((start_offset, 0, row_bytes as u64))
+}
+
+/// Streams an SGI file directly from disk into a `Picture` without allocating
+/// whole-file raw byte buffers or intermediate planar/interleaved sample buffers.
+fn decode_sgi_file_to_picture(path: &Path, hints: &ProbeHints, need_alpha: bool) -> R<Picture> {
+    let label = path.display().to_string();
+    let meta = inspect_sgi_file(path, hints, &label)?;
+    let pixels_count = (meta.width as usize)
+        .checked_mul(meta.height as usize)
+        .ok_or("the picture is larger than memory can index")?;
+    let mut pixels = vec![Colour::new(0, 0, 0); pixels_count];
+    let mut alpha = if need_alpha && (meta.channels == 2 || meta.channels == 4) {
+        Some(vec![65_535u16; pixels_count])
+    } else {
+        None
+    };
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    stream_sgi_scanlines(
+        &mut file,
+        &meta,
+        &label,
+        None,
+        |stored_plane, stored_row, row_samples| {
+            let dest_channel = plane_at(stored_plane, meta.channels, meta.orientation);
+            let dest_y = row_at(stored_row, meta.height, meta.orientation) as usize;
+            let row_base = dest_y * meta.width as usize;
+            for (stored_x, &sample) in row_samples.iter().enumerate() {
+                let dest_x = column_at(stored_x as u32, meta.width, meta.orientation) as usize;
+                let idx = row_base + dest_x;
+                match (meta.channels, dest_channel) {
+                    (1, _) => pixels[idx] = Colour::new(sample, sample, sample),
+                    (2, 0) => pixels[idx] = Colour::new(sample, sample, sample),
+                    (2, _) => {
+                        if let Some(plane) = alpha.as_mut() {
+                            plane[idx] = sample;
+                        }
+                    }
+                    (3, 0) | (_, 0) => pixels[idx].r = sample,
+                    (3, 1) | (_, 1) => pixels[idx].g = sample,
+                    (3, _) | (_, 2) => pixels[idx].b = sample,
+                    (_, _) => {
+                        if let Some(plane) = alpha.as_mut() {
+                            plane[idx] = sample;
+                        }
+                    }
+                }
+            }
+        },
+    )?;
+    Picture::with_alpha(meta.width, meta.height, pixels, alpha).map_err(|e| e.to_string())
+}
+
+/// Computes the FNV-1a checksum of a file by streaming in 16 KiB stack chunks.
+fn checksum_file(file: &mut File, label: &str) -> R<String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|e| format!("{label}: {e}"))?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut buf = [0u8; 16_384];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("{label}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        for &byte in &buf[..n] {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    Ok(format!("{hash:016x}"))
 }
 
 /// Decodes SGI bytes in memory (either a standard 512-byte headered SGI file
 /// or a headerless `.rgb` payload).
+#[cfg(test)]
 fn decode_bytes_with_label(bytes: &[u8], hints: &ProbeHints, label: &str) -> R<Decoded> {
     let headered = bytes.len() >= 2 && u16::from_be_bytes([bytes[0], bytes[1]]) == SGI_MAGIC;
     if headered {
@@ -1617,56 +2281,55 @@ fn decode_bytes_with_label(bytes: &[u8], hints: &ProbeHints, label: &str) -> R<D
     }
 }
 
-/// Reads a standard SGI file (or headerless `.rgb` file) from disk.
+/// Reads a standard SGI file (or headerless `.rgb` file) from disk by streaming
+/// scanlines without holding a whole-file raw byte copy in memory.
+#[allow(dead_code)]
 pub fn decode_file(path: &Path, hints: &ProbeHints) -> R<Decoded> {
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    decode_bytes_with_label(&bytes, hints, &path.display().to_string())
-}
-
-/// A picture from the samples a decoded file carries.
-fn picture_from_sgi(decoded: &Decoded) -> R<Picture> {
-    let (width, height, channels) = (decoded.width, decoded.height, decoded.channels);
-    let pixels_count = (width as usize)
-        .checked_mul(height as usize)
-        .ok_or("the picture is larger than memory can index")?;
-    let mut pixels = Vec::with_capacity(pixels_count);
-    let mut alpha = if channels == 2 || channels == 4 {
-        Some(vec![0u16; pixels_count])
-    } else {
-        None
-    };
-    for index in 0..pixels_count {
-        match channels {
-            1 => {
-                let value = decoded.samples[index];
-                pixels.push(Colour::new(value, value, value));
-            }
-            2 => {
-                let value = decoded.samples[index * 2];
-                let coverage = decoded.samples[index * 2 + 1];
-                pixels.push(Colour::new(value, value, value));
-                if let Some(plane) = alpha.as_mut() {
-                    plane[index] = coverage;
-                }
-            }
-            3 => pixels.push(Colour::new(
-                decoded.samples[index * 3],
-                decoded.samples[index * 3 + 1],
-                decoded.samples[index * 3 + 2],
-            )),
-            _ => {
-                pixels.push(Colour::new(
-                    decoded.samples[index * 4],
-                    decoded.samples[index * 4 + 1],
-                    decoded.samples[index * 4 + 2],
-                ));
-                if let Some(plane) = alpha.as_mut() {
-                    plane[index] = decoded.samples[index * 4 + 3];
-                }
-            }
-        }
-    }
-    Picture::with_alpha(width, height, pixels, alpha).map_err(|e| e.to_string())
+    let label = path.display().to_string();
+    let meta = inspect_sgi_file(path, hints, &label)?;
+    let total_samples = (meta.width as usize)
+        .checked_mul(meta.height as usize)
+        .and_then(|area| area.checked_mul(usize::from(meta.channels)))
+        .ok_or("the image is larger than memory can index")?;
+    let mut samples = vec![0u16; total_samples];
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (offset, datasize, _) = stream_sgi_scanlines(
+        &mut file,
+        &meta,
+        &label,
+        None,
+        |stored_plane, stored_row, row_samples| {
+            scatter_scanline_into_samples(
+                row_samples,
+                stored_plane,
+                stored_row,
+                meta.width,
+                meta.height,
+                meta.channels,
+                meta.orientation,
+                &mut samples,
+            );
+        },
+    )?;
+    Ok(Decoded {
+        headered: meta.headered,
+        width: meta.width,
+        height: meta.height,
+        channels: meta.channels,
+        bpc: meta.bpc,
+        bit_depth: meta.bit_depth,
+        dimension: meta.dimension,
+        storage: meta.storage,
+        pixmin: meta.pixmin,
+        pixmax: meta.pixmax,
+        image_name: meta.image_name,
+        colormap: meta.colormap,
+        imasize: meta.imasize,
+        datasize,
+        offset,
+        orientation: meta.orientation,
+        samples,
+    })
 }
 
 /// Byte footprint of a decoded `Picture`.
@@ -1746,21 +2409,34 @@ fn is_sgi_extension(extension: &str) -> bool {
     matches!(extension, "sgi" | "rgb" | "rgba" | "bw")
 }
 
-/// Streaming folder source: indexes file paths and probes only target
-/// dimensions upfront, decoding one image at a time on demand instead of
-/// holding the complete folder sequence in memory.
+/// Streaming folder source: indexes file paths under the active memory budget
+/// and probes only target dimensions upfront, decoding one image at a time on
+/// demand instead of holding the complete folder sequence in memory.
 struct FolderStream {
     paths: Vec<PathBuf>,
+    index_bytes: u64,
     target_width: u32,
     target_height: u32,
     reference: Option<(u32, u32)>,
     hints: ProbeHints,
+    need_alpha: bool,
 }
 
 impl FolderStream {
+    #[cfg(test)]
     fn open(folder: &Path, hints: &ProbeHints) -> R<Self> {
+        Self::open_budgeted(folder, hints, true, None)
+    }
+
+    fn open_budgeted(
+        folder: &Path,
+        hints: &ProbeHints,
+        need_alpha: bool,
+        max_index_bytes: Option<u64>,
+    ) -> R<Self> {
         let entries = fs::read_dir(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let mut paths = Vec::new();
+        let mut index_bytes = 0u64;
         for entry in entries {
             let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
             let path = entry.path();
@@ -1776,6 +2452,16 @@ impl FolderStream {
                 extension.as_str(),
                 "sgi" | "rgb" | "rgba" | "bw" | "png" | "jpg" | "jpeg" | "bmp" | "ppm"
             ) {
+                let entry_bytes = (size_of::<PathBuf>() as u64)
+                    .saturating_add(path.as_os_str().len() as u64);
+                index_bytes = index_bytes.saturating_add(entry_bytes);
+                if let Some(limit) = max_index_bytes {
+                    if index_bytes > limit {
+                        return Err(format!(
+                            "folder image index requires {index_bytes} bytes, exceeding the {limit}-byte memory budget"
+                        ));
+                    }
+                }
                 paths.push(path);
             }
         }
@@ -1799,6 +2485,17 @@ impl FolderStream {
                     break;
                 }
             } else {
+                if let Some(limit) = max_index_bytes {
+                    let size = fs::metadata(path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?
+                        .len();
+                    if size.saturating_add(index_bytes) > limit {
+                        return Err(format!(
+                            "probing still image {} ({size} bytes) exceeds the {limit}-byte memory budget",
+                            path.display()
+                        ));
+                    }
+                }
                 let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
                 let picture = still_picture(path, &data)?;
                 reference = Some((picture.width(), picture.height()));
@@ -1838,6 +2535,17 @@ impl FolderStream {
                 (width, height)
             }
         } else {
+            if let Some(limit) = max_index_bytes {
+                let size = fs::metadata(first_path)
+                    .map_err(|e| format!("{}: {e}", first_path.display()))?
+                    .len();
+                if size.saturating_add(index_bytes) > limit {
+                    return Err(format!(
+                        "probing still image {} ({size} bytes) exceeds the {limit}-byte memory budget",
+                        first_path.display()
+                    ));
+                }
+            }
             let data = fs::read(first_path).map_err(|e| format!("{}: {e}", first_path.display()))?;
             let picture = still_picture(first_path, &data)?;
             (picture.width(), picture.height())
@@ -1845,15 +2553,21 @@ impl FolderStream {
 
         Ok(FolderStream {
             paths,
+            index_bytes,
             target_width,
             target_height,
             reference,
             hints: *hints,
+            need_alpha,
         })
     }
 
     fn frame_count(&self) -> u64 {
         self.paths.len() as u64
+    }
+
+    fn index_bytes(&self) -> u64 {
+        self.index_bytes
     }
 
     fn load_frame(&self, index: usize) -> R<(Picture, u64)> {
@@ -1874,8 +2588,7 @@ impl FolderStream {
             if file_hints.height.is_none() {
                 file_hints.height = self.reference.map(|(_, h)| h);
             }
-            let decoded = decode_file(path, &file_hints)?;
-            picture_from_sgi(&decoded)?
+            decode_sgi_file_to_picture(path, &file_hints, self.need_alpha)?
         } else {
             let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
             still_picture(path, &data)?
@@ -1950,6 +2663,7 @@ struct TimelineStream {
     spans: Vec<ClipSpan>,
     sources: BTreeMap<String, PathBuf>,
     reel_frame_counts: BTreeMap<String, usize>,
+    index_bytes: u64,
     total_frames: u64,
     target_width: u32,
     target_height: u32,
@@ -1961,7 +2675,20 @@ struct TimelineStream {
 }
 
 impl TimelineStream {
-    fn open(text: &str, rate: Rational, sources: &BTreeMap<String, PathBuf>) -> R<Self> {
+    fn open_budgeted(
+        text: &str,
+        rate: Rational,
+        sources: &BTreeMap<String, PathBuf>,
+        max_index_bytes: Option<u64>,
+    ) -> R<Self> {
+        let mut index_bytes = text.len() as u64;
+        if let Some(limit) = max_index_bytes {
+            if index_bytes > limit {
+                return Err(format!(
+                    "timeline document requires {index_bytes} bytes, exceeding the {limit}-byte memory budget"
+                ));
+            }
+        }
         let timeline = read_timeline(text, rate)?;
         let mut reel_headers = BTreeMap::new();
         let mut reel_frame_counts = BTreeMap::new();
@@ -1973,6 +2700,17 @@ impl TimelineStream {
                 ));
             }
             let header = probe_precision_header(path)?;
+            index_bytes = index_bytes
+                .saturating_add((size_of::<String>() + size_of::<PathBuf>()) as u64)
+                .saturating_add(reel.len() as u64)
+                .saturating_add(path.as_os_str().len() as u64);
+            if let Some(limit) = max_index_bytes {
+                if index_bytes > limit {
+                    return Err(format!(
+                        "timeline reel metadata requires {index_bytes} bytes, exceeding the {limit}-byte memory budget"
+                    ));
+                }
+            }
             reel_frame_counts.insert(reel.clone(), header.frame_count);
             reel_headers.insert(reel.clone(), header);
         }
@@ -2007,6 +2745,16 @@ impl TimelineStream {
                     target_size = Some((header.width as u32, header.height as u32));
                 }
                 let count = (end - start) as u64;
+                index_bytes = index_bytes
+                    .saturating_add(size_of::<ClipSpan>() as u64)
+                    .saturating_add(clip.reel.len() as u64);
+                if let Some(limit) = max_index_bytes {
+                    if index_bytes > limit {
+                        return Err(format!(
+                            "timeline clip index requires {index_bytes} bytes, exceeding the {limit}-byte memory budget"
+                        ));
+                    }
+                }
                 spans.push(ClipSpan {
                     reel: clip.reel.clone(),
                     source_start: start,
@@ -2028,6 +2776,7 @@ impl TimelineStream {
             spans,
             sources: sources.clone(),
             reel_frame_counts,
+            index_bytes,
             total_frames,
             target_width,
             target_height,
@@ -2041,6 +2790,10 @@ impl TimelineStream {
 
     fn max_reel_frames(&self) -> usize {
         self.reel_frame_counts.values().copied().max().unwrap_or(2)
+    }
+
+    fn index_bytes(&self) -> u64 {
+        self.index_bytes
     }
 
     fn configure_budget(&mut self, budget: &StreamBudget) {
@@ -2114,7 +2867,10 @@ impl TimelineStream {
 /// The frame of a source that a frame of the sequence falls on.
 fn source_frame_for(sequence: u64, sequence_rate: (u32, u32), source_rate: (u32, u32)) -> u64 {
     let numerator = sequence as u128 * u128::from(sequence_rate.1) * u128::from(source_rate.0);
-    let denominator = u128::from(sequence_rate.0) * u128::from(sequence_rate.1);
+    let denominator = u128::from(sequence_rate.0) * u128::from(source_rate.1);
+    if denominator == 0 {
+        return 0;
+    }
     (numerator / denominator) as u64
 }
 
@@ -2122,7 +2878,10 @@ fn source_frame_for(sequence: u64, sequence_rate: (u32, u32), source_rate: (u32,
 /// holds.
 fn frames_in_source(source_frames: u64, source_rate: (u32, u32), sequence_rate: (u32, u32)) -> u64 {
     let numerator = source_frames as u128 * u128::from(source_rate.1) * u128::from(sequence_rate.0);
-    let denominator = u128::from(source_rate.0) * u128::from(source_rate.1);
+    let denominator = u128::from(source_rate.0) * u128::from(sequence_rate.1);
+    if denominator == 0 {
+        return 0;
+    }
     (numerator / denominator) as u64
 }
 
@@ -2151,16 +2910,16 @@ fn frame_range(config: &SequenceConfig, available: u64) -> R<(u64, u64)> {
     Ok((config.frame_start, last))
 }
 
-/// The positions of the frames that are written.
-fn selection(config: &SequenceConfig, first: u64, last: u64) -> Vec<u64> {
+/// Number of frames written in `[first, last]` stepping by `config.frame_step` in O(1) memory.
+fn selection_count(config: &SequenceConfig, first: u64, last: u64) -> u64 {
     let step = config.frame_step.max(1);
-    let mut positions = Vec::new();
-    let mut position = first;
-    while position <= last {
-        positions.push(position);
-        position = position.saturating_add(step);
-    }
-    positions
+    ((last - first) / step).saturating_add(1)
+}
+
+/// Source timeline/sequence position for output frame `index` in `0..count`.
+#[inline]
+fn position_at(first: u64, step: u64, index: u64) -> u64 {
+    first.saturating_add(index.saturating_mul(step.max(1)))
 }
 
 /// Whether a file name carries the data without a header.
@@ -2194,7 +2953,7 @@ fn frame_file_name(config: &SequenceConfig, name: &str, number: u64, source_fram
 
 /// One frame on its way to a worker.
 struct Job {
-    position: u64,
+    index: u64,
     name: String,
     picture: Picture,
     picture_bytes: u64,
@@ -2204,10 +2963,11 @@ struct Job {
 struct Written {
     frames: u64,
     bytes: u64,
-    files: Vec<(String, String, u64)>,
+    /// Compact per-frame ledger `(output_index, bytes_written)` sorted by `output_index`.
+    entries: Vec<(u64, u64)>,
     headerless: bool,
-    first: u64,
-    last: u64,
+    first_source_frame: u64,
+    last_source_frame: u64,
     peak_resident_bytes: u64,
 }
 
@@ -2221,9 +2981,63 @@ fn record_peak(peak: &AtomicU64, candidate: u64) {
     }
 }
 
+/// Validates output file containment, uniqueness across multi-frame exports,
+/// and overwrite safety in O(1) memory before creating `output_dir` or touching disk.
+fn validate_sequence_plan(
+    output: &Path,
+    config: &SequenceConfig,
+    image_name: &str,
+    first: u64,
+    count: u64,
+    source_frame_of: &dyn Fn(u64) -> u64,
+) -> R<(bool, u64, u64)> {
+    let step = config.frame_step.max(1);
+    config
+        .start_number
+        .checked_add(count.saturating_sub(1))
+        .ok_or("the sequence frame numbering overflows")?;
+
+    let mut prev_name: Option<String> = None;
+    let mut first_headerless = false;
+    let mut first_source_frame = 0u64;
+    let mut last_source_frame = 0u64;
+
+    for index in 0..count {
+        let position = position_at(first, step, index);
+        let source_frame = source_frame_of(position);
+        let number = config.start_number + index;
+        let name = frame_file_name(config, image_name, number, source_frame)?;
+        validate_output_file_name(&name, "output file name")?;
+        let candidate = output.join(&name);
+        if candidate.parent() != Some(output) {
+            return Err(format!(
+                "output file {name:?} escapes the selected output directory"
+            ));
+        }
+        if prev_name.as_deref() == Some(name.as_str()) {
+            return Err(format!(
+                "multi-frame export ({count} frames) collides on output file {name:?}; include {{frame}} or {{source_frame}} in name_pattern so every frame writes a distinct file"
+            ));
+        }
+        if !config.overwrite && candidate.exists() {
+            return Err(format!(
+                "{name} is already there; the export refuses to write over it"
+            ));
+        }
+        if index == 0 {
+            first_headerless = headerless(&name);
+            first_source_frame = source_frame;
+        }
+        last_source_frame = source_frame;
+        prev_name = Some(name);
+    }
+    Ok((first_headerless, first_source_frame, last_source_frame))
+}
+
 /// Writes the frames of the sequence into the output folder.
 ///
 /// Frames stream one at a time through a bounded channel sized by `budget`,
+/// without materializing `positions`, `names`, or `source_frames` vectors,
 /// keeping resident memory within the active R16 policy across Standard,
 /// Performance, and YOLO modes.
 #[allow(clippy::too_many_arguments)]
@@ -2232,25 +3046,18 @@ fn write_sequence(
     config: &SequenceConfig,
     budget: &StreamBudget,
     image_name: &str,
-    names: Vec<String>,
-    source_frames: Vec<u64>,
-    positions: &[u64],
+    first: u64,
     count: u64,
+    source_frame_of: &dyn Fn(u64) -> u64,
     mut load: impl FnMut(u64) -> R<(Picture, u64)>,
 ) -> R<Written> {
-    // Re-verify every output name before creating `output_dir` or touching disk.
-    for name in &names {
-        validate_output_file_name(name, "output file name")?;
-        let candidate = output.join(name);
-        if candidate.parent() != Some(output) {
-            return Err(format!(
-                "output file {name:?} escapes the selected output directory"
-            ));
-        }
-    }
+    let step = config.frame_step.max(1);
+    let (first_headerless, first_source_frame, last_source_frame) =
+        validate_sequence_plan(output, config, image_name, first, count, source_frame_of)?;
 
-    // Reserve the active working set in the process-wide R16 residency ledger
-    // when operating at or below the global resource mode; YOLO lifts caps.
+    // Reserve the active working set + planning metadata in the process-wide
+    // R16 residency ledger when operating at or below the global resource mode;
+    // YOLO lifts caps.
     let global_mode = shared_config().mode;
     let skip_global_cap = budget.uncapped || budget.mode.rank() > global_mode.rank();
     let _lease = BudgetLease::reserve(
@@ -2260,29 +3067,19 @@ fn write_sequence(
     )?;
 
     fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
-    // A file that is already there is never destroyed unless the caller
-    // says so, and the check runs before a single frame is written.
-    if !config.overwrite {
-        for name in &names {
-            let path = output.join(name);
-            if path.exists() {
-                return Err(format!(
-                    "{} is already there; the export refuses to write over it",
-                    name
-                ));
-            }
-        }
-    }
 
     let workers = budget.workers.max(1).min(count.max(1) as usize);
     let (sender, receiver) = mpsc::sync_channel::<Job>(budget.queue_capacity);
     let receiver = Mutex::new(receiver);
     let failed = AtomicBool::new(false);
-    let written = Mutex::new(Vec::with_capacity(count as usize));
+    let written: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::with_capacity(
+        usize::try_from(count).unwrap_or(0),
+    ));
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
     let inflight_bytes = AtomicU64::new(0);
-    let peak_resident = AtomicU64::new(0);
+    let peak_resident = AtomicU64::new(budget.planning_bytes);
+    let planning_base = budget.planning_bytes;
 
     thread::scope(|scope| {
         for _ in 0..workers {
@@ -2323,7 +3120,7 @@ fn write_sequence(
                     let encoded_len = bytes.len() as u64;
                     let after_encode = inflight_bytes.fetch_add(encoded_len, Ordering::Relaxed)
                         + encoded_len;
-                    record_peak(peak_resident, after_encode);
+                    record_peak(peak_resident, planning_base.saturating_add(after_encode));
                     let write_res = fs::write(&path, &bytes)
                         .map_err(|e| format!("writing {}: {e}", job.name));
                     drop(bytes);
@@ -2335,9 +3132,8 @@ fn write_sequence(
                 inflight_bytes.fetch_sub(picture_bytes, Ordering::Relaxed);
                 match result {
                     Ok(bytes) => {
-                        let written_path = path_display(output, &job.name);
                         let mut list = written.lock().expect("the written list is not poisoned");
-                        list.push((job.position, job.name, written_path, bytes));
+                        list.push((job.index, bytes));
                     }
                     Err(error) => {
                         failed.store(true, Ordering::Relaxed);
@@ -2350,11 +3146,24 @@ fn write_sequence(
                 }
             });
         }
-        for (index, name) in names.iter().enumerate() {
+        for index in 0..count {
             if failed.load(Ordering::Relaxed) {
                 break;
             }
-            let position = positions[index];
+            let position = position_at(first, step, index);
+            let source_frame = source_frame_of(position);
+            let number = config.start_number + index;
+            let name = match frame_file_name(config, image_name, number, source_frame) {
+                Ok(name) => name,
+                Err(error) => {
+                    failed.store(true, Ordering::Relaxed);
+                    let mut guard = failure.lock().expect("the failure is not poisoned");
+                    if guard.is_none() {
+                        *guard = Some(error);
+                    }
+                    break;
+                }
+            };
             let (picture, cache_bytes) = match load(position) {
                 Ok(loaded) => loaded,
                 Err(error) => {
@@ -2368,10 +3177,13 @@ fn write_sequence(
             };
             let picture_bytes = picture_resident_bytes(&picture);
             let live = inflight_bytes.fetch_add(picture_bytes, Ordering::Relaxed) + picture_bytes;
-            record_peak(&peak_resident, live.saturating_add(cache_bytes));
+            record_peak(
+                &peak_resident,
+                planning_base.saturating_add(live).saturating_add(cache_bytes),
+            );
             let job = Job {
-                position,
-                name: name.clone(),
+                index,
+                name,
                 picture,
                 picture_bytes,
             };
@@ -2385,25 +3197,19 @@ fn write_sequence(
     if let Some(error) = failure.lock().expect("the failure is not poisoned").take() {
         return Err(error);
     }
-    let mut list = written.lock().expect("the written list is not poisoned").clone();
-    list.sort_by_key(|(position, _, _, _)| *position);
-    if list.is_empty() {
+    let mut entries = std::mem::take(&mut *written.lock().expect("the written list is not poisoned"));
+    entries.sort_by_key(|(index, _)| *index);
+    if entries.is_empty() {
         return Err("no frame was written".to_owned());
     }
-    let bytes = list.iter().map(|(_, _, _, bytes)| *bytes).sum();
-    let first = source_frames.first().copied().unwrap_or(0);
-    let last = source_frames.last().copied().unwrap_or(0);
-    let headerless = headerless(&list[0].1);
+    let bytes = entries.iter().map(|(_, bytes)| *bytes).sum();
     Ok(Written {
-        frames: list.len() as u64,
+        frames: entries.len() as u64,
         bytes,
-        files: list
-            .into_iter()
-            .map(|(_, name, path, bytes)| (name, path, bytes))
-            .collect(),
-        headerless,
-        first,
-        last,
+        entries,
+        headerless: first_headerless,
+        first_source_frame,
+        last_source_frame,
         peak_resident_bytes: peak_resident.load(Ordering::Relaxed),
     })
 }
@@ -2428,30 +3234,35 @@ fn export_frames(
 ) -> R<Value> {
     let started = Instant::now();
     let (first, last) = frame_range(config, available)?;
-    let positions = selection(config, first, last);
-    let count = positions.len() as u64;
+    let count = selection_count(config, first, last);
     if count == 0 {
         return Err("the frame range holds no frame to write".to_owned());
-    }
-    let mut names = Vec::with_capacity(count as usize);
-    let mut source_frames = Vec::with_capacity(count as usize);
-    for (index, &position) in positions.iter().enumerate() {
-        let source_frame = source_frame_of(position);
-        let number = config.start_number + index as u64;
-        names.push(frame_file_name(config, image_name, number, source_frame)?);
-        source_frames.push(source_frame);
     }
     let written = write_sequence(
         output,
         config,
         budget,
         image_name,
-        names,
-        source_frames,
-        &positions,
+        first,
         count,
+        source_frame_of,
         load,
     )?;
+    let step = config.frame_step.max(1);
+    let mut files = Vec::with_capacity(written.entries.len());
+    for (index, bytes) in written.entries {
+        let position = position_at(first, step, index);
+        let source_frame = source_frame_of(position);
+        let number = config.start_number + index;
+        let name = frame_file_name(config, image_name, number, source_frame)?;
+        let path = path_display(output, &name);
+        files.push(json!({
+            "name": name,
+            "path": path,
+            "bytes": bytes,
+        }));
+    }
+    let peak_resident_bytes = written.peak_resident_bytes.max(budget.manifest_bytes);
     Ok(json!({
         "operation": OPERATION,
         "action": "export",
@@ -2470,23 +3281,20 @@ fn export_frames(
         "orientation_code": config.orientation,
         "headerless": written.headerless,
         "image_name": image_name,
-        "frame_start": written.first,
-        "frame_end": written.last,
+        "frame_start": written.first_source_frame,
+        "frame_end": written.last_source_frame,
         "frame_step": config.frame_step,
         "start_number": config.start_number,
         "name_pattern": config.name_pattern,
-        "files": written.files.iter().map(|(name, path, bytes)| json!({
-            "name": name,
-            "path": path,
-            "bytes": bytes,
-        })).collect::<Vec<_>>(),
+        "files": files,
         "workers": budget.workers,
         "resource_mode": budget.mode.key(),
         "memory_budget_bytes": if budget.uncapped { Value::Null } else { json!(budget.effective_bytes) },
         "configured_memory_budget_bytes": budget.configured_bytes,
         "memory_budget_uncapped": budget.uncapped,
+        "planning_bytes": budget.planning_bytes,
         "reader_cache_frames": budget.reader_cache_frames,
-        "peak_resident_bytes": written.peak_resident_bytes,
+        "peak_resident_bytes": peak_resident_bytes,
         "streaming": true,
         "yolo": budget.mode.is_yolo(),
         "overwrite": config.overwrite,
@@ -2518,34 +3326,44 @@ fn export_source_action(input: &Value) -> R<Value> {
     }
     let output = PathBuf::from(&output_dir);
     let path = Path::new(&source);
+    let (_, effective_bytes, uncapped) =
+        resolve_budget_ceiling(config.resource_mode, config.memory_budget_bytes, config.yolo);
+    let max_index_bytes = if uncapped { None } else { Some(effective_bytes) };
+    let need_alpha = config.channels == 2 || config.channels == 4;
+
     if path.is_dir() {
         let hints = probe_hints(fields)?;
-        let stream = FolderStream::open(path, &hints)?;
+        let stream = FolderStream::open_budgeted(path, &hints, need_alpha, max_index_bytes)?;
         let available = stream.frame_count();
         let (first, last) = frame_range(&config, available)?;
-        let selected_count = selection(&config, first, last).len() as u64;
-        let budget = StreamBudget::plan(
+        let selected_count = selection_count(&config, first, last);
+        let image_name = config
+            .image_name
+            .clone()
+            .unwrap_or_else(|| source_stem(path));
+        let sample_name = frame_file_name(&config, &image_name, config.start_number, first)?;
+        let budget = StreamBudget::plan_detailed(
             &config,
             stream.target_width,
             stream.target_height,
             selected_count,
             available as usize,
+            need_alpha,
+            stream.index_bytes(),
+            estimate_manifest_entry_bytes(&output, sample_name.len()),
         )?;
-        let image_name = config
-            .image_name
-            .clone()
-            .unwrap_or_else(|| source_stem(path));
+        let (target_width, target_height) = (stream.target_width, stream.target_height);
         return export_frames(
             &config,
             &budget,
             &source,
             &output,
-            stream.target_width,
-            stream.target_height,
+            target_width,
+            target_height,
             available,
             &image_name,
             &|position| position,
-            |position| stream.load_frame(position as usize),
+            move |position| stream.load_frame(position as usize),
         );
     }
     if !path.is_file() {
@@ -2558,14 +3376,26 @@ fn export_source_action(input: &Value) -> R<Value> {
         .to_ascii_lowercase();
     if is_sgi_extension(&extension) {
         let hints = probe_hints(fields)?;
-        let decoded = decode_file(path, &hints)?;
-        let picture = picture_from_sgi(&decoded)?;
-        let (width, height) = (picture.width(), picture.height());
-        let budget = StreamBudget::plan(&config, width, height, 1, 1)?;
+        let label = path.display().to_string();
+        let meta = inspect_sgi_file(path, &hints, &label)?;
         let image_name = config
             .image_name
             .clone()
             .unwrap_or_else(|| source_stem(path));
+        let sample_name = frame_file_name(&config, &image_name, config.start_number, 0)?;
+        let source_has_alpha = need_alpha && (meta.channels == 2 || meta.channels == 4);
+        let budget = StreamBudget::plan_detailed(
+            &config,
+            meta.width,
+            meta.height,
+            1,
+            1,
+            source_has_alpha,
+            0,
+            estimate_manifest_entry_bytes(&output, sample_name.len()),
+        )?;
+        let picture = decode_sgi_file_to_picture(path, &hints, need_alpha)?;
+        let (width, height) = (meta.width, meta.height);
         return export_frames(
             &config,
             &budget,
@@ -2576,7 +3406,7 @@ fn export_source_action(input: &Value) -> R<Value> {
             1,
             &image_name,
             &|_| 0,
-            |_| Ok((picture.clone(), 0)),
+            move |_| Ok((picture.clone(), 0)),
         );
     }
     let image_name = config
@@ -2594,10 +3424,22 @@ fn export_source_action(input: &Value) -> R<Value> {
             let available =
                 frames_in_source(header.frame_count as u64, source_rate, sequence_rate);
             let (first, last) = frame_range(&config, available)?;
-            let selected_count = selection(&config, first, last).len() as u64;
+            let selected_count = selection_count(&config, first, last);
             let (width, height) = (header.width as u32, header.height as u32);
-            let budget =
-                StreamBudget::plan(&config, width, height, selected_count, header.frame_count)?;
+            let first_source_frame = source_frame_for(first, sequence_rate, source_rate);
+            let sample_name =
+                frame_file_name(&config, &image_name, config.start_number, first_source_frame)?;
+            let source_index_bytes = (header.frame_count as u64).saturating_mul(16);
+            let budget = StreamBudget::plan_detailed(
+                &config,
+                width,
+                height,
+                selected_count,
+                header.frame_count,
+                true,
+                source_index_bytes,
+                estimate_manifest_entry_bytes(&output, sample_name.len()),
+            )?;
             let mut reader = PrecisionVideoReader::open(path, budget.reader_cache_frames)?;
             let clear_after = budget.clear_reader_cache_after_frame;
             export_frames(
@@ -2622,11 +3464,31 @@ fn export_source_action(input: &Value) -> R<Value> {
             )
         }
         Err(movie_error) => {
+            let file_size = fs::metadata(path)
+                .map_err(|e| format!("{}: {e}", path.display()))?
+                .len();
+            if !uncapped && file_size > effective_bytes {
+                return Err(format!(
+                    "still image {} ({file_size} bytes) exceeds the {effective_bytes}-byte memory budget",
+                    path.display()
+                ));
+            }
             let data = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
             let picture = still_picture(path, &data)
                 .map_err(|still_error| format!("{movie_error}; and {still_error}"))?;
+            drop(data);
             let (width, height) = (picture.width(), picture.height());
-            let budget = StreamBudget::plan(&config, width, height, 1, 1)?;
+            let sample_name = frame_file_name(&config, &image_name, config.start_number, 0)?;
+            let budget = StreamBudget::plan_detailed(
+                &config,
+                width,
+                height,
+                1,
+                1,
+                false,
+                0,
+                estimate_manifest_entry_bytes(&output, sample_name.len()),
+            )?;
             export_frames(
                 &config,
                 &budget,
@@ -2637,7 +3499,7 @@ fn export_source_action(input: &Value) -> R<Value> {
                 1,
                 &image_name,
                 &|_| 0,
-                |_| Ok((picture.clone(), 0)),
+                move |_| Ok((picture.clone(), 0)),
             )
         }
     }
@@ -2654,6 +3516,11 @@ fn export_timeline_action(input: &Value) -> R<Value> {
     if output_dir.trim().is_empty() {
         return Err("the export needs the folder it writes the frames into".to_owned());
     }
+    let output = PathBuf::from(&output_dir);
+    let (_, effective_bytes, uncapped) =
+        resolve_budget_ceiling(config.resource_mode, config.memory_budget_bytes, config.yolo);
+    let max_index_bytes = if uncapped { None } else { Some(effective_bytes) };
+
     let text = match fields.get("timeline_text").and_then(Value::as_str) {
         Some(text) => text.to_owned(),
         None => {
@@ -2661,6 +3528,16 @@ fn export_timeline_action(input: &Value) -> R<Value> {
                 .get("timeline")
                 .and_then(Value::as_str)
                 .ok_or("the export needs the timeline it writes the frames from")?;
+            if let Some(limit) = max_index_bytes {
+                let size = fs::metadata(path)
+                    .map_err(|e| format!("{path}: {e}"))?
+                    .len();
+                if size > limit {
+                    return Err(format!(
+                        "timeline file {path} ({size} bytes) exceeds the {limit}-byte memory budget"
+                    ));
+                }
+            }
             fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?
         }
     };
@@ -2673,38 +3550,44 @@ fn export_timeline_action(input: &Value) -> R<Value> {
     if sources.is_empty() {
         return Err("the timeline needs the reels it draws from".to_owned());
     }
-    let mut stream = TimelineStream::open(&text, rate, &sources)?;
+    let mut stream = TimelineStream::open_budgeted(&text, rate, &sources, max_index_bytes)?;
+    drop(text);
     let available = stream.total_frames;
     let (first, last) = frame_range(&config, available)?;
-    let selected_count = selection(&config, first, last).len() as u64;
-    let budget = StreamBudget::plan(
+    let selected_count = selection_count(&config, first, last);
+    let image_name = config
+        .image_name
+        .clone()
+        .unwrap_or_else(|| SEQUENCE_NAME.to_owned());
+    let sample_name = frame_file_name(&config, &image_name, config.start_number, first)?;
+    let budget = StreamBudget::plan_detailed(
         &config,
         stream.target_width,
         stream.target_height,
         selected_count,
         stream.max_reel_frames(),
+        true,
+        stream.index_bytes(),
+        estimate_manifest_entry_bytes(&output, sample_name.len()),
     )?;
     stream.configure_budget(&budget);
     let (width, height) = (stream.target_width, stream.target_height);
-    let image_name = config
-        .image_name
-        .clone()
-        .unwrap_or_else(|| SEQUENCE_NAME.to_owned());
     export_frames(
         &config,
         &budget,
         "timeline",
-        &PathBuf::from(&output_dir),
+        &output,
         width,
         height,
         available,
         &image_name,
         &|position| position,
-        |position| stream.load_frame(position),
+        move |position| stream.load_frame(position),
     )
 }
 
 /// The checksum of the file, FNV-1a over its bytes.
+#[cfg(test)]
 fn checksum(bytes: &[u8]) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in bytes {
@@ -2731,7 +3614,8 @@ fn channel_name(count: u8, index: u8) -> &'static str {
     }
 }
 
-/// Reads a written file back and reports what it carries.
+/// Reads a written SGI file back by streaming scanlines under the active R16
+/// memory budget and reports its header, channel bounds, checksum, and samples.
 fn probe_action(input: &Value) -> R<Value> {
     let fields = input
         .as_object()
@@ -2741,74 +3625,126 @@ fn probe_action(input: &Value) -> R<Value> {
         return Err("the probe needs the file it reads back".to_owned());
     }
     let hints = probe_hints(fields)?;
+    let (resource_mode, memory_budget_bytes, yolo) = parse_budget_overrides(fields)?;
+    let limit = field_uint(fields, "sample_limit", 0)?;
     let path = Path::new(&path_text);
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let size = bytes.len() as u64;
-    let decoded = decode_bytes_with_label(&bytes, &hints, &path_text)?;
-    let limit = hints_sample_limit(fields);
-    let samples = if limit == 0 {
-        decoded.samples.clone()
-    } else {
-        decoded.samples.iter().take(limit as usize).copied().collect()
-    };
-    let omitted = decoded.samples.len().saturating_sub(samples.len());
-    let mut channels = Vec::new();
-    for index in 0..decoded.channels {
-        let mut minimum = u16::MAX;
-        let mut maximum = 0u16;
-        for sample in decoded
-            .samples
-            .iter()
-            .skip(index as usize)
-            .step_by(decoded.channels as usize)
-        {
-            minimum = minimum.min(*sample);
-            maximum = maximum.max(*sample);
-        }
+    let meta = inspect_sgi_file(path, &hints, &path_text)?;
+    let budget = ProbeBudget::plan(
+        meta.width,
+        meta.height,
+        meta.channels,
+        meta.bpc,
+        meta.headered,
+        meta.storage == STORAGE_RLE,
+        meta.file_size,
+        limit,
+        resource_mode,
+        memory_budget_bytes,
+        yolo,
+    )?;
+
+    let global_mode = shared_config().mode;
+    let skip_global_cap = budget.uncapped || budget.mode.rank() > global_mode.rank();
+    let _lease = BudgetLease::reserve(
+        "sgi_rgb_sequence_probe",
+        budget.required_bytes,
+        skip_global_cap,
+    )?;
+
+    let mut file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let file_checksum = checksum_file(&mut file, &path_text)?;
+
+    let mut samples = vec![0u16; budget.kept_samples];
+    let mut channel_min = vec![u16::MAX; usize::from(meta.channels)];
+    let mut channel_max = vec![0u16; usize::from(meta.channels)];
+
+    let (offset, datasize, peak_io_bytes) = stream_sgi_scanlines(
+        &mut file,
+        &meta,
+        &path_text,
+        Some(&budget),
+        |stored_plane, stored_row, row_samples| {
+            let dest_channel = usize::from(plane_at(stored_plane, meta.channels, meta.orientation));
+            let cmin = &mut channel_min[dest_channel];
+            let cmax = &mut channel_max[dest_channel];
+            for &sample in row_samples {
+                if sample < *cmin {
+                    *cmin = sample;
+                }
+                if sample > *cmax {
+                    *cmax = sample;
+                }
+            }
+            if !samples.is_empty() {
+                scatter_scanline_into_samples(
+                    row_samples,
+                    stored_plane,
+                    stored_row,
+                    meta.width,
+                    meta.height,
+                    meta.channels,
+                    meta.orientation,
+                    &mut samples,
+                );
+            }
+        },
+    )?;
+
+    let total_samples = budget.total_samples;
+    let omitted = total_samples.saturating_sub(samples.len() as u64);
+    let mut channels = Vec::with_capacity(usize::from(meta.channels));
+    for index in 0..meta.channels {
         channels.push(json!({
-            "name": channel_name(decoded.channels, index),
-            "minimum": minimum,
-            "maximum": maximum,
+            "name": channel_name(meta.channels, index),
+            "minimum": channel_min[usize::from(index)],
+            "maximum": channel_max[usize::from(index)],
         }));
     }
+    let kept_u64 = samples.len() as u64;
+    let peak_resident_bytes = peak_io_bytes
+        .saturating_add(u64::from(meta.width).saturating_mul(2))
+        .saturating_add(kept_u64.saturating_mul(2))
+        .saturating_add(kept_u64.saturating_mul(size_of::<Value>() as u64));
+
     Ok(json!({
         "operation": OPERATION,
         "action": "probe",
         "path": path_text,
-        "file_size": size,
-        "headered": decoded.headered,
-        "magic": if decoded.headered { json!(SGI_MAGIC) } else { Value::Null },
-        "storage": if decoded.storage == STORAGE_RLE { "rle" } else { "verbatim" },
-        "storage_code": decoded.storage,
-        "bpc": decoded.bpc,
-        "bit_depth": decoded.bit_depth,
-        "dimension": decoded.dimension,
-        "channel_count": decoded.channels,
-        "width": decoded.width,
-        "height": decoded.height,
-        "pixmin": decoded.pixmin,
-        "pixmax": decoded.pixmax,
-        "minimum": decoded.pixmin,
-        "maximum": decoded.pixmax,
-        "image_name": decoded.image_name,
-        "colormap": decoded.colormap,
-        "imasize": decoded.imasize,
-        "datasize": decoded.datasize,
-        "offset": decoded.offset,
-        "orientation": orientation_name(decoded.orientation),
-        "orientation_code": decoded.orientation,
-        "samples_count": decoded.samples.len(),
+        "file_size": meta.file_size,
+        "headered": meta.headered,
+        "magic": if meta.headered { json!(SGI_MAGIC) } else { Value::Null },
+        "storage": if meta.storage == STORAGE_RLE { "rle" } else { "verbatim" },
+        "storage_code": meta.storage,
+        "bpc": meta.bpc,
+        "bit_depth": meta.bit_depth,
+        "dimension": meta.dimension,
+        "channel_count": meta.channels,
+        "width": meta.width,
+        "height": meta.height,
+        "pixmin": meta.pixmin,
+        "pixmax": meta.pixmax,
+        "minimum": meta.pixmin,
+        "maximum": meta.pixmax,
+        "image_name": meta.image_name,
+        "colormap": meta.colormap,
+        "imasize": meta.imasize,
+        "datasize": datasize,
+        "offset": offset,
+        "orientation": orientation_name(meta.orientation),
+        "orientation_code": meta.orientation,
+        "samples_count": total_samples,
         "samples_omitted": omitted,
         "samples": samples,
-        "checksum": checksum(&bytes),
+        "checksum": file_checksum,
         "channels": channels,
         "sample_limit": limit,
+        "resource_mode": budget.mode.key(),
+        "memory_budget_bytes": if budget.uncapped { Value::Null } else { json!(budget.effective_bytes) },
+        "configured_memory_budget_bytes": budget.configured_bytes,
+        "memory_budget_uncapped": budget.uncapped,
+        "peak_resident_bytes": peak_resident_bytes,
+        "yolo": budget.mode.is_yolo(),
     }))
-}
-
-/// The sample limit a probe reports.
-fn hints_sample_limit(fields: &Map<String, Value>) -> u64 {
-    field_uint(fields, "sample_limit", 0).unwrap_or(0)
 }
 
 /// Runs the operation on a request and returns its report.
@@ -3368,17 +4304,82 @@ mod tests {
         assert_eq!(yolo_plan.effective_bytes, UNBOUNDED_CEILING);
         assert_eq!(yolo_plan.reader_cache_frames, 100);
 
-        // Tight single-frame budget in Standard limits concurrency to 1 worker and 0 queue slots.
+        // Tight single-frame + planning budget in Standard limits concurrency to 1 worker and 0 queue slots.
         let one_frame_bytes = 64u64 * 48 * 8 + 512 + 64 * 48 * 3;
+        let planning_bytes = 8u64 * (size_of::<(u64, u64)>() as u64);
         let single_slot = SequenceConfig {
             resource_mode: Some(ResourceMode::Standard),
-            memory_budget_bytes: one_frame_bytes,
+            memory_budget_bytes: one_frame_bytes + planning_bytes,
             ..Default::default()
         };
         let single_plan = StreamBudget::plan(&single_slot, 64, 48, 8, 8).expect("single slot fits");
         assert_eq!(single_plan.workers, 1);
         assert_eq!(single_plan.queue_capacity, 0);
+        assert_eq!(single_plan.planning_bytes, planning_bytes);
         assert!(single_plan.clear_reader_cache_after_frame);
+
+        // Explicit user-requested worker counts are honored without clamping to host cores (R16),
+        // while YOLO without an explicit worker count scales to all host cores.
+        let host = host_cpu_cores().max(1);
+        let explicit_workers = host.saturating_add(4);
+        let yolo_explicit = SequenceConfig {
+            resource_mode: Some(ResourceMode::Yolo),
+            workers: explicit_workers,
+            ..Default::default()
+        };
+        let yolo_explicit_plan =
+            StreamBudget::plan(&yolo_explicit, 16, 16, explicit_workers as u64, explicit_workers)
+                .expect("YOLO explicit workers");
+        assert_eq!(yolo_explicit_plan.workers, explicit_workers);
+
+        let yolo_one = SequenceConfig {
+            resource_mode: Some(ResourceMode::Yolo),
+            workers: 1,
+            ..Default::default()
+        };
+        let yolo_one_plan = StreamBudget::plan(&yolo_one, 16, 16, 8, 8).expect("YOLO workers=1");
+        assert_eq!(yolo_one_plan.workers, 1);
+
+        let yolo_auto = SequenceConfig {
+            resource_mode: Some(ResourceMode::Yolo),
+            workers: 0,
+            ..Default::default()
+        };
+        let yolo_auto_plan =
+            StreamBudget::plan(&yolo_auto, 16, 16, (host as u64).saturating_mul(2), host * 2)
+                .expect("YOLO auto workers");
+        assert_eq!(yolo_auto_plan.workers, host);
+
+        let std_explicit = SequenceConfig {
+            resource_mode: Some(ResourceMode::Standard),
+            workers: explicit_workers,
+            memory_budget_bytes: 16 * 1024 * 1024,
+            ..Default::default()
+        };
+        let std_explicit_plan =
+            StreamBudget::plan(&std_explicit, 16, 16, explicit_workers as u64, explicit_workers)
+                .expect("Standard explicit workers");
+        assert_eq!(std_explicit_plan.workers, explicit_workers);
+
+        // Export planning/manifest overhead for huge frame counts is accounted for in Standard mode
+        // and uncapped in YOLO mode.
+        let tiny_manifest_budget = SequenceConfig {
+            resource_mode: Some(ResourceMode::Standard),
+            memory_budget_bytes: 65_536,
+            ..Default::default()
+        };
+        let planning_err = StreamBudget::plan(&tiny_manifest_budget, 4, 4, 10_000, 10_000)
+            .err()
+            .expect("Standard mode must reject planning/manifest overhead exceeding budget");
+        assert!(planning_err.contains("exceeding"), "{planning_err}");
+        let yolo_huge = SequenceConfig {
+            resource_mode: Some(ResourceMode::Yolo),
+            memory_budget_bytes: 65_536,
+            ..Default::default()
+        };
+        let yolo_huge_plan = StreamBudget::plan(&yolo_huge, 4, 4, 10_000, 10_000)
+            .expect("YOLO mode lifts planning/manifest memory caps");
+        assert!(yolo_huge_plan.uncapped);
 
         // Automatic Standard vs Performance scales reader cache and ceiling cleanly.
         let std_auto = SequenceConfig {
@@ -3416,15 +4417,149 @@ mod tests {
     }
 
     #[test]
+    fn multi_frame_export_rejects_colliding_names_while_preserving_single_frame_pattern() {
+        let root = std::env::temp_dir().join(format!(
+            "sgi-rgb-collision-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let input_dir = root.join("in");
+        fs::create_dir_all(&input_dir).expect("input dir");
+        let pic = test_picture();
+        let bytes = encode_frame(&pic, &SequenceConfig::default(), "src", false).expect("encodes");
+        fs::write(input_dir.join("frame_0001.sgi"), &bytes).expect("frame 1");
+        fs::write(input_dir.join("frame_0002.sgi"), &bytes).expect("frame 2");
+
+        // Multi-frame export without a frame token collides and must fail before creating output_dir.
+        let collided_out = root.join("collided");
+        let err = operation(&json!({
+            "action": "export",
+            "source": input_dir.to_string_lossy(),
+            "output_dir": collided_out.to_string_lossy(),
+            "name_pattern": "collision.sgi",
+            "overwrite": true,
+            "workers": 1,
+        }))
+        .expect_err("multi-frame export without frame token must fail");
+        assert!(err.contains("collides") || err.contains("{frame}"), "{err}");
+        assert!(!collided_out.exists(), "colliding export must not create output_dir");
+
+        // Single-frame export with a literal filename remains valid.
+        let single_out = root.join("single");
+        let ok = operation(&json!({
+            "action": "export",
+            "source": input_dir.join("frame_0001.sgi").to_string_lossy(),
+            "output_dir": single_out.to_string_lossy(),
+            "name_pattern": "still.sgi",
+            "overwrite": true,
+        }))
+        .expect("single-frame literal pattern remains valid");
+        assert_eq!(ok["frames"], json!(1));
+        assert!(single_out.join("still.sgi").is_file());
+
+        // Multi-frame export with `{source_frame}` colliding due to duplicate source frames fails cleanly.
+        let config = SequenceConfig {
+            name_pattern: "{name}-{source_frame}.sgi".to_owned(),
+            overwrite: true,
+            ..Default::default()
+        };
+        let dup_out = root.join("dup-source-frame");
+        let err = validate_sequence_plan(&dup_out, &config, "clip", 0, 2, &|_| 0)
+            .expect_err("duplicate source_frame names must be rejected");
+        assert!(err.contains("collides"), "{err}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_action_enforces_standard_budget_streams_sample_limit_and_honors_yolo() {
+        let root = std::env::temp_dir().join(format!(
+            "sgi-rgb-probe-budget-unit-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("root dir");
+        let pic = test_picture();
+        for (label, rle) in [("verbatim.sgi", false), ("rle.sgi", true)] {
+            let file_path = root.join(label);
+            let cfg = SequenceConfig {
+                rle,
+                bit_depth: 16,
+                channels: 4,
+                ..Default::default()
+            };
+            let encoded = encode_frame(&pic, &cfg, "probe-budget", false).expect("encodes");
+            let expected_checksum = checksum(&encoded);
+            fs::write(&file_path, &encoded).expect("writes sgi");
+
+            // Full probe has 6*4*4 = 96 samples; a 512-byte Standard budget rejects sample_limit=0.
+            let err = operation(&json!({
+                "action": "probe",
+                "source": file_path.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": 512,
+                "sample_limit": 0,
+            }))
+            .expect_err("over-budget Standard probe must fail");
+            assert!(err.contains("exceeding") && err.contains("Standard"), "{label}: {err}");
+
+            // Limiting returned samples lets streaming probe succeed within a small budget
+            // while still reporting exact full-image checksum and per-channel min/max.
+            let bounded_budget = 1_024u64;
+            let bounded = operation(&json!({
+                "action": "probe",
+                "source": file_path.to_string_lossy(),
+                "resource_mode": "standard",
+                "memory_budget_bytes": bounded_budget,
+                "sample_limit": 8,
+            }))
+            .expect("bounded sample_limit probe fits");
+            assert_eq!(bounded["samples_count"], json!(96));
+            assert_eq!(bounded["samples_omitted"], json!(88));
+            assert_eq!(bounded["samples"].as_array().unwrap().len(), 8);
+            assert_eq!(bounded["checksum"], json!(expected_checksum));
+            assert_eq!(bounded["resource_mode"], json!("standard"));
+            assert_eq!(bounded["memory_budget_bytes"], json!(bounded_budget));
+            assert!(
+                bounded["peak_resident_bytes"].as_u64().unwrap() <= bounded_budget,
+                "{label}: peak {} exceeded {bounded_budget}",
+                bounded["peak_resident_bytes"]
+            );
+
+            // YOLO lifts software budget caps even with a tiny explicit memory_budget_bytes.
+            let yolo = operation(&json!({
+                "action": "probe",
+                "source": file_path.to_string_lossy(),
+                "resource_mode": "yolo",
+                "memory_budget_bytes": 128,
+                "sample_limit": 0,
+            }))
+            .expect("YOLO probe lifts budget cap");
+            assert_eq!(yolo["resource_mode"], json!("yolo"));
+            assert_eq!(yolo["memory_budget_uncapped"], json!(true));
+            assert_eq!(yolo["yolo"], json!(true));
+            assert_eq!(yolo["samples"].as_array().unwrap().len(), 96);
+            assert_eq!(yolo["channels"], bounded["channels"]);
+            assert_eq!(yolo["checksum"], json!(expected_checksum));
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn allowed_fields_include_memory_budget_and_resource_mode() {
         let export = allowed_fields_for_action("export").expect("export fields");
         assert!(export.contains(&"resource_mode"));
         assert!(export.contains(&"memory_budget_bytes"));
+        assert!(export.contains(&"yolo"));
         let timeline = allowed_fields_for_action("export_timeline").expect("timeline fields");
         assert!(timeline.contains(&"resource_mode"));
         assert!(timeline.contains(&"memory_budget_bytes"));
+        assert!(timeline.contains(&"yolo"));
         let probe = allowed_fields_for_action("probe").expect("probe fields");
-        assert!(!probe.contains(&"memory_budget_bytes"));
+        assert!(probe.contains(&"resource_mode"));
+        assert!(probe.contains(&"memory_budget_bytes"));
+        assert!(probe.contains(&"yolo"));
+        assert!(probe.contains(&"sample_limit"));
         assert!(allowed_fields_for_action("nonsense").is_err());
     }
 
