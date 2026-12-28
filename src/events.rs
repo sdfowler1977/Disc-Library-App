@@ -83,9 +83,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
-                let kind = if operation == "render" { "render_queue" } else { operation };
+                let kind = match operation {
+                    "render" => "render_queue",
+                    "autopilot-plan" => "autopilot",
+                    _ => operation,
+                };
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    if operation == "autopilot-plan" {
+                        a.operation_action("op:action:plan")?;
+                    }
                     a.operation.choices_page = index / 4;
                 }
             }

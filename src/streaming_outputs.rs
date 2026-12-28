@@ -3146,7 +3146,7 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
         "remove" => &["id", "name"],
         "list" => &[],
         "status" => &["id"],
-        "fanout" => &["targets", "frames"],
+        "fanout" => &["targets", "frames", "source", "test_pattern"],
         "rate_step" => &[
             "direction",
             "rung",
@@ -3175,6 +3175,8 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "preferred_format",
             "supported_formats",
             "publish",
+            "source",
+            "test_pattern",
         ],
         "hotkey" => &[
             "chord",
@@ -3283,12 +3285,29 @@ pub trait StreamingRuntime: Sync {
         fps: u32,
     ) -> R<Box<dyn FrameSink>>;
 
-    /// Capture or synthesize the master program I420 frame at `(width, height)`.
-    fn capture_program_frame(&self, sequence: u64, width: u32, height: u32) -> R<Frame>;
+    /// Capture the master program I420 frame at `(width, height)` from a live
+    /// studio program feed, an explicit media `source` file, or an explicitly
+    /// requested diagnostic `test_pattern`. Never silently substitutes a test
+    /// pattern when no source is active (R5).
+    fn capture_program_frame(
+        &self,
+        sequence: u64,
+        width: u32,
+        height: u32,
+        allow_test_pattern: bool,
+        media_source: Option<&Path>,
+    ) -> R<(Frame, String)>;
 
     /// Publish one live program frame into the persistent virtual camera ring
     /// and any active OS virtual camera device (`v4l2loopback` / Windows IPC).
-    fn publish_vcam(&self, config: &CameraConfig) -> R<VcamPublishReport>;
+    /// Requires a live studio program frame, an explicit media `source`, or
+    /// `allow_test_pattern == true`.
+    fn publish_vcam(
+        &self,
+        config: &CameraConfig,
+        allow_test_pattern: bool,
+        media_source: Option<&Path>,
+    ) -> R<VcamPublishReport>;
 
     /// Execute one allowed hotkey action against the live studio session or
     /// persistent studio state.
@@ -4907,6 +4926,8 @@ pub struct FanoutPlan {
     pub default_fps: u32,
     pub reconnect: ReconnectRecord,
     pub targets: Vec<TargetRecord>,
+    pub allow_test_pattern: bool,
+    pub media_source: Option<std::path::PathBuf>,
     pub stream_health: crate::stream_health::StreamHealthState,
 }
 
@@ -4937,6 +4958,7 @@ pub struct FanoutExecution {
     pub published: u64,
     pub bytes: u64,
     pub wire_bytes: u64,
+    pub video_source: String,
     pub per_target: Vec<TargetFanoutResult>,
     pub refused: Vec<(String, String)>,
     pub telemetry: TelemetrySnapshot,
@@ -5560,6 +5582,16 @@ pub fn prepare_fanout_with_health(
     for target in &targets {
         let _ = target.to_stream_target(bitrate_kbps)?;
     }
+    let allow_test_pattern = optional_bool(object, "test_pattern")?.unwrap_or(false);
+    let media_source = optional_nonempty_text(object, "source")?.map(std::path::PathBuf::from);
+    if let Some(ref src) = media_source {
+        if !src.is_file() {
+            return Err(format!(
+                "the streaming_outputs fan-out source '{}' does not exist or is not a file",
+                src.display()
+            ));
+        }
+    }
     let _ = state.reconnect.to_policy()?;
     Ok(FanoutPlan {
         frames,
@@ -5567,6 +5599,8 @@ pub fn prepare_fanout_with_health(
         default_fps: state.vcam.frame_rate.max(1),
         reconnect: state.reconnect.clone(),
         targets,
+        allow_test_pattern,
+        media_source,
         stream_health: health.clone(),
     })
 }
@@ -5618,6 +5652,27 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         }
     }
 
+    let mut master_width = 0u32;
+    let mut master_height = 0u32;
+    for target in &plan.targets {
+        let stream_target = target.to_stream_target(plan.bitrate_kbps)?;
+        master_width = master_width.max(stream_target.settings.width);
+        master_height = master_height.max(stream_target.settings.height);
+    }
+    let master_width = master_width.max(16);
+    let master_height = master_height.max(16);
+
+    // Verify a real program source (live studio frame, explicit media file, or
+    // explicitly requested diagnostic test pattern) BEFORE opening network
+    // connections so headless calls without a source fail fast (R5).
+    let (first_frame, video_source) = runtime.capture_program_frame(
+        0,
+        master_width,
+        master_height,
+        plan.allow_test_pattern,
+        plan.media_source.as_deref(),
+    )?;
+
     // Connect all destinations concurrently over a bounded multicore worker
     // scope so one unreachable/slow peer cannot stall healthy peers.
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
@@ -5666,8 +5721,6 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         };
 
     let mut refused: Vec<(String, String)> = Vec::new();
-    let mut master_width = 0u32;
-    let mut master_height = 0u32;
 
     for (idx, connect_outcome) in connect_results {
         let target = &plan.targets[idx];
@@ -5675,8 +5728,6 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
             .get(&target.id)
             .unwrap_or(&target.effective_bitrate(plan.bitrate_kbps));
         let stream_target = target.to_stream_target(bitrate)?;
-        master_width = master_width.max(stream_target.settings.width);
-        master_height = master_height.max(stream_target.settings.height);
         match connect_outcome {
             Ok(sink) => {
                 manager.add_target(stream_target, sink)?;
@@ -5697,8 +5748,6 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
             }
         }
     }
-    let master_width = master_width.max(16);
-    let master_height = master_height.max(16);
 
     let mut telemetry =
         TelemetryAccumulator::new(TelemetryConfig::new(plan.frames as usize, 5_000, 0)?)?;
@@ -5706,11 +5755,24 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
     let mut published = 0u64;
     let mut bytes = 0u64;
     let mut wire_bytes = 0u64;
+    let mut pending_first = Some(first_frame);
     let mut adapted_targets: BTreeMap<String, bool> = BTreeMap::new();
 
     for sequence in 0..u64::from(plan.frames) {
         let frame_start = Instant::now();
-        let frame = runtime.capture_program_frame(sequence, master_width, master_height)?;
+        let frame = match pending_first.take() {
+            Some(pre) => pre,
+            None => {
+                let (next_frame, _) = runtime.capture_program_frame(
+                    sequence,
+                    master_width,
+                    master_height,
+                    plan.allow_test_pattern,
+                    plan.media_source.as_deref(),
+                )?;
+                next_frame
+            }
+        };
         let bytes_before: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
         let report = manager.publish(&frame);
         let bytes_after: u64 = manager.targets().iter().map(|slot| slot.bytes_sent).sum();
@@ -5816,6 +5878,7 @@ pub fn execute_fanout(plan: &FanoutPlan, runtime: &dyn StreamingRuntime) -> R<Fa
         published,
         bytes,
         wire_bytes,
+        video_source,
         per_target,
         refused,
         telemetry: telemetry.snapshot(),
@@ -5949,6 +6012,8 @@ pub fn commit_fanout(state: &mut OperationState, execution: &FanoutExecution) ->
         "published": execution.published,
         "bytes": execution.bytes,
         "wire_bytes": execution.wire_bytes,
+        "video_source": execution.video_source,
+        "diagnostic_test_pattern": execution.video_source == "test_pattern",
         "coverage_percent": (coverage * 10.0).round() / 10.0,
         "targets": per_target_json,
         "refused": execution
@@ -6341,6 +6406,16 @@ fn action_vcam(
     runtime: &dyn StreamingRuntime,
 ) -> R<Value> {
     let publish = optional_bool(object, "publish")?.unwrap_or(false);
+    let allow_test_pattern = optional_bool(object, "test_pattern")?.unwrap_or(false);
+    let media_source = optional_nonempty_text(object, "source")?.map(std::path::PathBuf::from);
+    if let Some(ref src) = media_source {
+        if !src.is_file() {
+            return Err(format!(
+                "the streaming_outputs virtual camera source '{}' does not exist or is not a file",
+                src.display()
+            ));
+        }
+    }
     let width = match optional_u32(object, "width")? {
         None => None,
         Some(v) => Some(validate_dimension(v, "width")?),
@@ -6453,7 +6528,8 @@ fn action_vcam(
     }
     let config = state.vcam.to_camera_config()?;
     if publish {
-        let report = runtime.publish_vcam(&config)?;
+        let report =
+            runtime.publish_vcam(&config, allow_test_pattern, media_source.as_deref())?;
         state.vcam.published = report.accepted;
         Ok(json!({
             "action": "vcam",
@@ -6468,6 +6544,7 @@ fn action_vcam(
             "os_sink_active": report.os_sink_active,
             "sink_status": report.sink_status,
             "source": report.source,
+            "diagnostic_test_pattern": report.source == "test_pattern",
             "vcam": state.vcam.to_value(),
         }))
     } else {

@@ -28,6 +28,7 @@ pub mod timeline_edl;
 pub mod multicam_sync;
 pub mod quality_guard;
 pub mod video_filters;
+pub mod video_stabilizer;
 pub mod studio_audio_mixer;
 pub mod proxy_smartrender;
 pub mod time_remap;
@@ -51,6 +52,7 @@ pub mod audio_track_splitter;
 pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod captions_engine;
+pub mod chroma_key;
 pub mod cd_rip;
 pub mod disc_mastering;
 pub mod disc_filesystem;
@@ -58,7 +60,9 @@ pub mod hevc_av1;
 pub mod hdr_color;
 pub mod color_scopes;
 pub mod overrides;
+pub mod render_delay_filter;
 pub mod pgs_subtitles;
+pub mod ui_font;
 pub mod premiere_ingest;
 #[path = "legacy_footage"]
 mod hevc_root {

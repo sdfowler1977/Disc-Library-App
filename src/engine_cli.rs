@@ -1368,14 +1368,303 @@ fn delivery_options(input: &Value) -> R<crate::network_delivery::DeliveryOptions
     Ok(options)
 }
 
+/// Hold a studio source's pictures back so it lines up with the other sources
+/// in the mix.
+///
+/// The delay is kept in the settings registry, so it is there again after a
+/// restart, and it is applied to the capture running in this process, so a
+/// change reaches the compositor while that capture runs.
+fn render_delay_operation(x: &Value) -> R<Value> {
+    use crate::settings_registry::SettingValue;
+    use disc_library::render_delay_filter::{
+        self, RenderDelayAction, RenderDelayRequest, RenderDelaySpec,
+    };
+
+    let action = match x.get("action") {
+        None | Some(Value::Null) => RenderDelayAction::Status,
+        Some(Value::String(text)) => RenderDelayAction::parse(text)?,
+        Some(_) => return Err("The render delay action must be text".into()),
+    };
+    let request = RenderDelayRequest::from_value(x)?;
+    let mut settings = runtime_settings()?;
+    let default = crate::settings_registry::render_delay_spec(&settings)?;
+    let mut sources = crate::settings_registry::render_delay_sources(&settings)?;
+    let policy = effective_memory_budget_policy()?;
+    let frame_bytes = crate::settings_registry::canvas_frame_bytes(&settings);
+    let live = render_delay_filter::active_control();
+
+    match action {
+        RenderDelayAction::Set => {
+            let base = request
+                .source
+                .as_deref()
+                .and_then(|id| sources.get(id).copied())
+                .unwrap_or(default);
+            let mut spec = request.spec(base)?;
+            // Setting a delay turns it on unless the request says otherwise.
+            spec.enabled = request.enabled.unwrap_or(true);
+            match request.source.clone() {
+                Some(source) => {
+                    sources.insert(source.clone(), spec);
+                    let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                        &default,
+                        &sources,
+                        frame_bytes,
+                        &policy,
+                    )?;
+                    let document = render_delay_filter::sources_to_json(&sources).to_string();
+                    settings
+                        .set_user("render_delay.sources", SettingValue::Text(document))
+                        .map_err(|e| e.to_string())?;
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::apply_to_active(Some(&source), spec);
+                    render_delay_result(
+                        action,
+                        Some(&source),
+                        Some(&spec),
+                        &default,
+                        &sources,
+                        live.is_some(),
+                        estimated_bytes,
+                    )
+                }
+                None => {
+                    let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                        &spec,
+                        &sources,
+                        frame_bytes,
+                        &policy,
+                    )?;
+                    let delay_ms = i64::try_from(spec.delay_ms)
+                        .map_err(|_| "The render delay in milliseconds does not fit".to_owned())?;
+                    let delay_frames = i64::try_from(spec.delay_frames)
+                        .map_err(|_| "The render delay in frames does not fit".to_owned())?;
+                    if !spec.enabled {
+                        settings
+                            .set_user("render_delay.enabled", SettingValue::Bool(false))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    settings
+                        .set_user(
+                            "render_delay.frame_rate_num",
+                            SettingValue::Int(i64::from(spec.frame_rate_num)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.frame_rate_den",
+                            SettingValue::Int(i64::from(spec.frame_rate_den)),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.unit",
+                            SettingValue::Text(spec.unit.as_str().into()),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user("render_delay.delay_ms", SettingValue::Int(delay_ms))
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.delay_frames",
+                            SettingValue::Int(delay_frames),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if spec.enabled {
+                        settings
+                            .set_user("render_delay.enabled", SettingValue::Bool(true))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::apply_to_active(None, spec);
+                    render_delay_result(
+                        action,
+                        None,
+                        Some(&spec),
+                        &spec,
+                        &sources,
+                        live.is_some(),
+                        estimated_bytes,
+                    )
+                }
+            }
+        }
+        RenderDelayAction::Clear => {
+            match request.source.clone() {
+                Some(source) => {
+                    let removed = sources.remove(&source).is_some();
+                    let document = render_delay_filter::sources_to_json(&sources).to_string();
+                    settings
+                        .set_user("render_delay.sources", SettingValue::Text(document))
+                        .map_err(|e| e.to_string())?;
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::clear_in_active(Some(&source));
+                    let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                        &default,
+                        &sources,
+                        frame_bytes,
+                        &crate::memory_budget::BudgetPolicy::new(
+                            crate::memory_budget::ResourceMode::Yolo,
+                            policy.capacity,
+                        ),
+                    )
+                    .unwrap_or(0);
+                    render_delay_result(
+                        action,
+                        Some(&source),
+                        None,
+                        &default,
+                        &sources,
+                        live.is_some(),
+                        estimated_bytes,
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("removed".into(), json!(removed));
+                        }
+                        result
+                    })
+                }
+                None => {
+                    // Clearing without a source clears the default delay and
+                    // every source's own delay with it.
+                    sources.clear();
+                    let document = render_delay_filter::sources_to_json(&sources).to_string();
+                    settings
+                        .set_user("render_delay.sources", SettingValue::Text(document))
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user("render_delay.enabled", SettingValue::Bool(false))
+                        .map_err(|e| e.to_string())?;
+                    save_studio_settings(&settings)?;
+                    render_delay_filter::clear_in_active(None);
+                    let cleared = RenderDelaySpec::disabled();
+                    render_delay_result(
+                        action,
+                        None,
+                        Some(&cleared),
+                        &cleared,
+                        &sources,
+                        live.is_some(),
+                        0,
+                    )
+                }
+            }
+        }
+        RenderDelayAction::Status | RenderDelayAction::List => {
+            let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                &default,
+                &sources,
+                frame_bytes,
+                &crate::memory_budget::BudgetPolicy::new(
+                    crate::memory_budget::ResourceMode::Yolo,
+                    policy.capacity,
+                ),
+            )
+            .unwrap_or(0);
+            render_delay_result(
+                action,
+                request.source.as_deref(),
+                None,
+                &default,
+                &sources,
+                live.is_some(),
+                estimated_bytes,
+            )
+        }
+    }
+}
+
+/// The result the render delay operation answers with.
+fn render_delay_result(
+    action: disc_library::render_delay_filter::RenderDelayAction,
+    source: Option<&str>,
+    delay: Option<&disc_library::render_delay_filter::RenderDelaySpec>,
+    default: &disc_library::render_delay_filter::RenderDelaySpec,
+    sources: &std::collections::BTreeMap<String, disc_library::render_delay_filter::RenderDelaySpec>,
+    capture_running: bool,
+    estimated_bytes: u64,
+) -> R<Value> {
+    let mut out = serde_json::Map::new();
+    out.insert("action".into(), json!(action.as_str()));
+    out.insert("ok".into(), json!(true));
+    out.insert("capture_running".into(), json!(capture_running));
+    out.insert("default".into(), default.to_json());
+    if let Some(source) = source {
+        out.insert("source".into(), json!(source));
+    }
+    if let Some(delay) = delay {
+        out.insert("delay".into(), delay.to_json());
+    }
+    let listed: Vec<Value> = sources
+        .iter()
+        .map(|(id, spec)| {
+            let mut entry = spec.to_json();
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("source".into(), json!(id));
+            }
+            entry
+        })
+        .collect();
+    out.insert("sources".into(), Value::Array(listed));
+    // The running capture's own view of the delays, when a capture runs.
+    let live_reports: Vec<Value> = disc_library::render_delay_filter::active_control()
+        .and_then(|control| control.lock().ok().map(|held| held.reports().to_vec()))
+        .unwrap_or_default()
+        .iter()
+        .map(|report| report.to_json())
+        .collect();
+    out.insert("capture_sources".into(), Value::Array(live_reports));
+    let budget = crate::memory_budget::cached_shared_status();
+    out.insert(
+        "memory_budget".into(),
+        json!({
+            "mode": budget.mode.label(),
+            "system_ceiling": budget.system_ceiling,
+            "resident_system": budget.resident_system,
+            "headroom_system": budget.headroom_system,
+            "estimated_bytes": estimated_bytes,
+            "over_budget": budget.over_budget,
+        }),
+    );
+    Ok(Value::Object(out))
+}
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
-/// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, or `audio_route`
-/// request belongs to the chosen operation and action.
+/// `live_chapter_markers`, `audio_loudness`, `audio_mastering`, `audio_route`,
+/// or `render_delay` request belongs to the chosen operation and action.
 fn validate_strict_operation_fields(
     name: &str,
     fields: &serde_json::Map<String, Value>,
 ) -> R<()> {
     match name {
+        "render_delay" => {
+            use disc_library::render_delay_filter::RenderDelayAction;
+            let action = match fields.get("action") {
+                None | Some(Value::Null) => RenderDelayAction::Status,
+                Some(v) => RenderDelayAction::parse(
+                    v.as_str().ok_or("The render delay action must be text")?,
+                )?,
+            };
+            // The list below is the module's own per-action field set: a field
+            // the operation reads but this list refuses would be unreachable
+            // from the command line, and one listed here but not read would
+            // pass the gate and then be refused deeper in.
+            let allowed = disc_library::render_delay_filter::allowed_fields_for_action(
+                action.as_str(),
+            );
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!(
+                        "Field {key:?} is not valid for render_delay action {}",
+                        action.as_str()
+                    ));
+                }
+            }
+        }
+        "chroma_key" => {
+            crate::chroma_key::validate_request_object(fields)?;
+        }
         "live_chapter_markers" => {
             let action = match fields.get("action") {
                 None => "status",
@@ -1862,6 +2151,12 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
         "color_scopes" => {
             crate::color_scopes::validate_request(&Value::Object(fields.clone()))?;
         }
+        "clip_color_match" => {
+            crate::clip_color_match::validate_request(&Value::Object(fields.clone()))?;
+        }
+        "video_stabilizer" => {
+            crate::video_stabilizer::validate_request(&Value::Object(fields.clone()))?;
+        }
         "captions" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "report",
@@ -1922,6 +2217,9 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 other => return Err(format!("Unknown captions action {other}")),
             };
             reject_unknown_fields(&Value::Object(fields.clone()), "captions", allowed)?;
+        }
+        "radio_podcast" => {
+            crate::radio_subscriptions::validate_operation(fields)?;
         }
         "streaming_outputs" => {
             let action = fields
@@ -5565,6 +5863,8 @@ pub fn help() -> String {
          --studio CONNECTION_FILE dvd_nav JSON         DVD navigation operation\n\
          --studio CONNECTION_FILE preview_viewport JSON    Preview framing and comparison\n\
          --studio CONNECTION_FILE disc_mastering JSON  Optical disc mastering and burn operation\n\
+         --studio CONNECTION_FILE autopilot JSON       Automatic workflow operation\n\
+         --autopilot [status | propose JSON | accept JSON | execute JSON | plan JSON | undo | FILE | --disc NAME | --capture NAME | --undo]\n\
          --playbook-list | --playbook-run NAME [--var KEY=VALUE]    List or execute capture playbooks\n\
          --hotkey-profile FILE [--save OUT] [--macro-run NAME]      Load a hotkey/macro profile\n\
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
@@ -5692,6 +5992,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "autopilot"
             | "transport_rist"
             | "render_queue"
             | "dvd_remote"
@@ -5713,8 +6014,10 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "podcast_manager"
             | "color_scopes"
             | "spherical_video"
+            | "clip_color_match"
             | "captions"
             | "timecode_slate"
+            | "render_delay"
             | "streaming_outputs"
             | "stream_health"
             | "jpeg2000"
@@ -6121,6 +6424,10 @@ fn operation_defaults_inner(
     reject_duplicate_json_keys(text)?;
     let values =
         serde_json::from_str::<serde_json::Map<String, Value>>(text).map_err(|e| e.to_string())?;
+    if name == "autopilot" {
+        crate::autopilot::validate_fields(&values, true)?;
+        return Ok(values);
+    }
     if name == "streaming_outputs" {
         let _ = crate::streaming_outputs::OperationState::from_text(text)?;
         return Ok(values);
@@ -6197,6 +6504,9 @@ fn operation_defaults_inner(
     }
     if name == "cd_rip" {
         crate::cd_rip::validate_defaults(&values)?;
+    }
+    if name == "webp_sequence" {
+        crate::webp_sequence::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
@@ -6293,6 +6603,12 @@ fn operation_defaults_inner(
     if name == "color_scopes" {
         crate::color_scopes::validate_defaults(&Value::Object(values.clone()))?;
     }
+    if name == "clip_color_match" {
+        crate::clip_color_match::validate_defaults(&Value::Object(values.clone()))?;
+    }
+    if name == "video_stabilizer" {
+        crate::video_stabilizer::validate_defaults(&Value::Object(values.clone()))?;
+    }
     if name == "timecode_slate" {
         crate::timecode_slate::validate_defaults(&Value::Object(values.clone()))?;
     }
@@ -6304,6 +6620,9 @@ fn operation_defaults_inner(
     }
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
+    }
+    if name == "chroma_key" {
+        crate::chroma_key::validate_defaults(&Value::Object(values.clone()))?;
     }
     if name == "premiere_ingest" {
         crate::premiere_ingest::validate_defaults(&values)?;
@@ -6340,6 +6659,9 @@ pub(crate) fn validate_dotted_operation_setting(
     }
     if let Some(field) = key.strip_prefix("cd_rip.") {
         crate::cd_rip::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("webp_sequence.") {
+        crate::webp_sequence::validate_defaults(&json!({(field): value.to_json()}))?;
     }
     if let Some(field) = key.strip_prefix("premiere_ingest.") {
         crate::premiere_ingest::validate_default_field(field, value.to_json())?;
@@ -6596,6 +6918,9 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     let mut fields = serde_json::from_str::<serde_json::Map<String, Value>>(built_in.2)
         .map_err(|e| e.to_string())?;
     let mut explicit = request.as_object().ok_or("Expected an argument object")?.clone();
+    if name == "autopilot" {
+        autopilot::validate_fields(&explicit, false)?;
+    }
     // Report unknown keys even when an action-specific validator would
     // otherwise stop at a missing discriminator.
     if matches!(name, "library_catalog" | "streaming_outputs" | "per_app_audio")
@@ -6672,8 +6997,10 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "recording_pause"
             | "color_scopes"
             | "spherical_video"
+            | "clip_color_match"
             | "captions"
             | "timecode_slate"
+            | "render_delay"
             | "streaming_outputs"
             | "stream_health"
             | "jpeg2000"
@@ -6681,10 +7008,13 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "scene_collections"
             | "scene_cut"
             | "whep_studio"
+            | "radio_podcast"
+            | "chroma_key"
             | "broadcast_capture"
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
+            | "video_stabilizer"
             | "midi_control"
             | "premiere_ingest"
     ) {
@@ -6708,17 +7038,24 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             explicit.insert("source".into(), source);
         }
     }
-    let color_scopes_allowed = if name == "color_scopes" {
+    let action_allowed = if name == "color_scopes" {
         let action = explicit
             .get("action")
             .and_then(Value::as_str)
             .ok_or("The request carries no action")?;
-        let allowed = crate::color_scopes::allowed_fields_for_action(action)?;
-        fields.retain(|key, _| allowed.contains(&key.as_str()));
-        Some(allowed)
+        Some(crate::color_scopes::allowed_fields_for_action(action)?)
+    } else if name == "clip_color_match" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or("The request carries no action")?;
+        Some(crate::clip_color_match::allowed_fields_for_action(action)?)
     } else {
         None
     };
+    if let Some(allowed) = action_allowed {
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+    }
     // The scene-cut detector reads a different field set per action, and a
     // saved default is a standing threshold document that never names the
     // picture, the destination or the replace switch.
@@ -6816,14 +7153,18 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
+                | "clip_color_match"
                 | "timecode_slate"
                 | "disc_mastering"
                 | "legacy_intake"
                 | "preview_viewport"
                 | "photo_slideshow"
                 | "recording_recovery_prompt"
+                | "video_stabilizer"
                 | "time_remap"
                 | "interchange_atoms"
+                | "autopilot"
+                | "chroma_key"
         )
     {
         if name == "capture_studio_widgets" {
@@ -6918,7 +7259,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             crate::premiere_ingest::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
-        if let Some(allowed) = color_scopes_allowed {
+        if let Some(allowed) = action_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
         if let Some(allowed) = scene_cut_allowed {
@@ -6981,6 +7322,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
+        "webp_sequence" => Some("webp_sequence."),
         "audio_track_splitter" => Some("audio_track_splitter."),
         "spherical_video" => Some("spherical_video."),
         "cd_rip" => Some("cd_rip."),
@@ -7230,6 +7572,16 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             fields.insert(field.into(), value);
         }
     }
+    if name == "autopilot" && !explicit.contains_key("peer_access") {
+        if let Some((variable, raw)) = overrides::studio_environment("autopilot.peer_access")? {
+            let enabled = match raw.trim() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => return Err(format!("{variable}: expected true or false")),
+            };
+            fields.insert("peer_access".into(), enabled.into());
+        }
+    }
     // A constant in the request replaces a saved curve/segment list. A curve
     // or segment list supplied in the same request replaces conflicting saved curves.
     if name == "time_remap" {
@@ -7264,6 +7616,18 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             .any(|key| explicit.contains_key(*key))
         {
             fields.remove("timecode");
+        }
+    }
+    if name == "chroma_key" {
+        if explicit.contains_key("key_color") && !explicit.contains_key("key_colors") {
+            fields.remove("key_colors");
+        } else if explicit.contains_key("key_colors") && !explicit.contains_key("key_color") {
+            fields.remove("key_color");
+        }
+        if explicit.contains_key("spill") && !explicit.contains_key("spill_strength") {
+            fields.remove("spill_strength");
+        } else if explicit.contains_key("spill_strength") && !explicit.contains_key("spill") {
+            fields.remove("spill");
         }
     }
     if name == "capture_studio_widgets" {
@@ -7627,10 +7991,12 @@ pub(crate) fn run_operation(
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
         "transport_rist" => transport_rist::operation(&x),
-        "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
+        "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
+        | "chroma_key" => {
             picture::operation(name, &x)
         }
         "alpha_channel_export" => crate::alpha_channel::operation(&x),
+        "webp_sequence" => crate::webp_sequence::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -7638,6 +8004,7 @@ pub(crate) fn run_operation(
         "timeline_edl" | "hotkey_macros" | "proxy_smartrender" | "media_organizer" => {
             edit::operation(name, &x)
         }
+        "autopilot" => autopilot::operation(&x),
         "library_catalog" => library_catalog::operation(&x, &library_catalog_config()),
         "per_app_audio" => per_app_audio::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
@@ -7685,6 +8052,7 @@ pub(crate) fn run_operation(
         }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
+        "radio_podcast" => crate::radio_subscriptions::dispatch(&x),
         "broadcast_capture" => {
             sync_memory_budget_settings()?;
             let mode = effective_memory_budget_policy()?.mode;
@@ -7721,7 +8089,6 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::legacy_intake::operation(&x)
         }
-        "radio_podcast" => crate::radio_podcast::operation(&x),
         "restore_presets" => crate::restore_presets::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
@@ -7732,7 +8099,21 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::spherical_video::operation(&x)
         }
+        "clip_color_match" => {
+            sync_memory_budget_settings()?;
+            register_scope_codecs();
+            crate::clip_color_match::operation(&x)
+        }
         "captions" => crate::captions_operation::operation(&x),
+        "render_delay" => {
+            sync_memory_budget_settings()?;
+            render_delay_operation(&x)
+        }
+        "video_stabilizer" => {
+            sync_memory_budget_settings()?;
+            register_stabilizer_host();
+            crate::video_stabilizer::operation(&x)
+        }
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the
@@ -7780,10 +8161,20 @@ pub(crate) fn run_operation(
 
 #[path = "scope_movie.rs"]
 mod scope_movie;
+pub(crate) use scope_movie::samples as scope_samples;
 
 fn register_scope_codecs() {
     let _ = crate::color_scopes::VIDEO_DECODER.set(decode_color_scopes_video);
     let _ = crate::color_scopes::MOVIE_WRITER.set(scope_movie::render);
+}
+
+#[path = "video_stabilizer_media.rs"]
+mod video_stabilizer_media;
+
+/// Registers the streaming host media services the video stabilisation
+/// operation runs through.
+fn register_stabilizer_host() {
+    video_stabilizer_media::register_host();
 }
 
 pub(crate) fn color_preview(
@@ -8005,11 +8396,7 @@ fn select_color_scopes_video_frame(
     Ok((selected, timestamp_ms))
 }
 
-fn decode_color_scopes_video(
-    path: &std::path::Path,
-    selection: crate::color_scopes::VideoSelection,
-    preserve: bool,
-) -> R<crate::color_scopes::VideoSourceFrame> {
+fn scope_container(path: &std::path::Path) -> R<&'static str> {
     use std::io::Read;
     let mut head = [0u8; 16];
     let head_len = std::fs::File::open(path)
@@ -8027,9 +8414,7 @@ fn decode_color_scopes_video(
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("qt"));
 
-    let file_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
-    if looks_iso_bmff || ext_mov {
-        let _index = scope_movie::index_budget(path)?;
+    if looks_iso_bmff {
         let format = if (probe.len() >= 12 && &probe[4..8] == b"ftyp" && &probe[8..12] == b"qt  ")
             || (probe.len() >= 8 && matches!(&probe[4..8], b"wide" | b"pnot"))
             || ext_mov
@@ -8038,6 +8423,125 @@ fn decode_color_scopes_video(
         } else {
             "mp4"
         };
+        return Ok(format);
+    }
+    let format = match crate::media_pipeline::source::detect(path) {
+        Ok(crate::media_pipeline::source::SourceKind::Matroska) => "mkv",
+        Ok(crate::media_pipeline::source::SourceKind::Avi) => "avi",
+        Ok(crate::media_pipeline::source::SourceKind::Asf) => "asf",
+        Ok(crate::media_pipeline::source::SourceKind::ProgramStream) => "mpeg_ps",
+        Ok(crate::media_pipeline::source::SourceKind::TransportStream) => "mpeg_ts",
+        Ok(crate::media_pipeline::source::SourceKind::Mpeg2Elementary) => "mpeg2",
+        // Preserve the QuickTime fallback for unrecognised leading atoms,
+        // without overriding a recognised container with its file suffix.
+        Err(_) if ext_mov => "mov",
+        _ => "video",
+    };
+
+    Ok(format)
+}
+
+fn scope_matroska_tags(track: &crate::legacy_footage::MatroskaVideoPackets) -> R<SignalTags> {
+    let code = |v: Option<u64>| {
+        v.map(u16::try_from)
+            .transpose()
+            .map_err(|_| "Invalid Matroska colour code")
+    };
+    let c = track.colour;
+    let tags = (
+        code(c.primaries)?,
+        code(c.transfer)?,
+        code(c.matrix)?,
+        match c.range {
+            Some(1) => Some(false),
+            Some(2) => Some(true),
+            _ => None,
+        },
+    );
+    Ok(tags)
+}
+
+fn scope_legacy_clip(
+    path: &std::path::Path,
+    format: &str,
+    file_len: u64,
+) -> R<(crate::footage::Clip, [crate::color_scopes::BudgetLease; 2])> {
+    use std::io::Read;
+    // The remaining legacy readers return a complete RGB clip. Charge their
+    // decoded timeline before asking for it, independently of compression.
+    let estimate = match crate::media_pipeline::source::probe(path) {
+        Ok(info) => {
+            let pixels = u64::from(info.size.0).saturating_mul(u64::from(info.size.1));
+            let frames = u128::from(info.ticks)
+                .saturating_mul(u128::from(info.fps.0))
+                .div_ceil(10_000_000 * u128::from(info.fps.1.max(1)));
+            let frames = if format == "mpeg2" && frames == 0 {
+                // Elementary video has no duration table. Count picture headers
+                // incrementally, including prefixes that straddle a read.
+                let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let mut buf = [0u8; 16384];
+                let mut window = u32::MAX;
+                let mut count = 0u64;
+                loop {
+                    let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+                    if n == 0 {
+                        break;
+                    }
+                    for &byte in &buf[..n] {
+                        window = (window << 8) | u32::from(byte);
+                        if window == 0x100 {
+                            count += 1;
+                        }
+                    }
+                }
+                count
+            } else {
+                u64::try_from(frames).unwrap_or(u64::MAX)
+            };
+            pixels
+                .saturating_mul(3)
+                .saturating_mul(frames.max(1).saturating_add(8))
+                .saturating_add(frames.saturating_mul(64))
+        }
+        Err(_) => file_len.saturating_mul(8),
+    };
+    let _decoded = crate::color_scopes::reserve_budget(estimate)?;
+    let clip = crate::footage::read_picture_only(path).map_err(|e| {
+        format!(
+            "The source at {} could not be decoded as a supported image or video: {e}",
+            path.display()
+        )
+    })?;
+    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
+        return Err(format!(
+            "The source at {} contains no decodable video frames",
+            path.display()
+        ));
+    }
+    let backing = clip
+        .frames
+        .iter()
+        .fold(0u64, |n, f| {
+            n.saturating_add(f.capacity() as u64).saturating_add(64)
+        })
+        .saturating_add(
+            (clip.width as u64)
+                .saturating_mul(clip.height as u64)
+                .saturating_mul(9),
+        );
+    let _extra = crate::color_scopes::reserve_budget(backing.saturating_sub(estimate))?;
+    Ok((clip, [_decoded, _extra]))
+}
+
+fn decode_color_scopes_video(
+    path: &std::path::Path,
+    selection: crate::color_scopes::VideoSelection,
+    preserve: bool,
+) -> R<crate::color_scopes::VideoSourceFrame> {
+    let format = scope_container(path)?;
+    let file_len = std::fs::metadata(path).map_err(|e| e.to_string())?.len();
+    if matches!(format, "mp4" | "mov") {
+        let _index = scope_movie::index_budget(path)?;
         let tracks = crate::media_pipeline::mp4::read_tracks(path)
             .map_err(|e| format!("Cannot read {format} container at {}: {e}", path.display()))?;
         let video = tracks.iter().find(|t| t.is_video()).ok_or_else(|| {
@@ -8143,16 +8647,6 @@ fn decode_color_scopes_video(
         });
     }
 
-    let format = match crate::media_pipeline::source::detect(path) {
-        Ok(crate::media_pipeline::source::SourceKind::Matroska) => "mkv",
-        Ok(crate::media_pipeline::source::SourceKind::Avi) => "avi",
-        Ok(crate::media_pipeline::source::SourceKind::Asf) => "asf",
-        Ok(crate::media_pipeline::source::SourceKind::ProgramStream) => "mpeg_ps",
-        Ok(crate::media_pipeline::source::SourceKind::TransportStream) => "mpeg_ts",
-        Ok(crate::media_pipeline::source::SourceKind::Mpeg2Elementary) => "mpeg2",
-        _ => "video",
-    };
-
     let _container = crate::color_scopes::reserve_budget(file_len.saturating_mul(3))?;
     if format == "mkv" {
         let track = crate::legacy_footage::matroska_video_packets(path)?;
@@ -8170,22 +8664,7 @@ fn decode_color_scopes_video(
             &pts,
             track.duration_ns.unwrap_or_default(),
         )?;
-        let code = |v: Option<u64>| {
-            v.map(u16::try_from)
-                .transpose()
-                .map_err(|_| "Invalid Matroska colour code")
-        };
-        let c = track.colour;
-        let tags = (
-            code(c.primaries)?,
-            code(c.transfer)?,
-            code(c.matrix)?,
-            match c.range {
-                Some(1) => Some(false),
-                Some(2) => Some(true),
-                _ => None,
-            },
-        );
+        let tags = scope_matroska_tags(&track)?;
         let hevc = track.codec == "V_MPEGH/ISO/HEVC";
         let _pictures = scope_decode_budget(track.width as u64, track.height as u64, hevc)?;
         let frame = if hevc {
@@ -8210,69 +8689,7 @@ fn decode_color_scopes_video(
         });
     }
 
-    // The remaining legacy readers return a complete RGB clip. Charge their
-    // decoded timeline before asking for it, independently of compression.
-    let estimate = match crate::media_pipeline::source::probe(path) {
-        Ok(info) => {
-            let pixels = u64::from(info.size.0).saturating_mul(u64::from(info.size.1));
-            let frames = u128::from(info.ticks)
-                .saturating_mul(u128::from(info.fps.0))
-                .div_ceil(10_000_000 * u128::from(info.fps.1.max(1)));
-            let frames = if format == "mpeg2" && frames == 0 {
-                // Elementary video has no duration table. Count picture headers
-                // incrementally, including prefixes that straddle a read.
-                let mut input = std::fs::File::open(path).map_err(|e| e.to_string())?;
-                let mut buf = [0u8; 16384];
-                let mut window = u32::MAX;
-                let mut count = 0u64;
-                loop {
-                    let n = input.read(&mut buf).map_err(|e| e.to_string())?;
-                    if n == 0 {
-                        break;
-                    }
-                    for &byte in &buf[..n] {
-                        window = (window << 8) | u32::from(byte);
-                        if window == 0x100 {
-                            count += 1;
-                        }
-                    }
-                }
-                count
-            } else {
-                u64::try_from(frames).unwrap_or(u64::MAX)
-            };
-            pixels
-                .saturating_mul(3)
-                .saturating_mul(frames.max(1).saturating_add(8))
-                .saturating_add(frames.saturating_mul(64))
-        }
-        Err(_) => file_len.saturating_mul(8),
-    };
-    let _decoded = crate::color_scopes::reserve_budget(estimate)?;
-    let clip = crate::footage::read_picture_only(path).map_err(|e| {
-        format!(
-            "The source at {} could not be decoded as a supported image or video: {e}",
-            path.display()
-        )
-    })?;
-    if clip.frames.is_empty() || clip.width == 0 || clip.height == 0 {
-        return Err(format!(
-            "The source at {} contains no decodable video frames",
-            path.display()
-        ));
-    }
-    let backing = clip
-        .frames
-        .iter()
-        .fold(0u64, |n, f| {
-            n.saturating_add(f.capacity() as u64).saturating_add(64)
-        })
-        .saturating_add(
-            (clip.width as u64)
-                .saturating_mul(clip.height as u64)
-                .saturating_mul(9),
-        );
-    let _extra = crate::color_scopes::reserve_budget(backing.saturating_sub(estimate))?;
+    let (clip, _leases) = scope_legacy_clip(path, format, file_len)?;
     let total_frames = clip.frames.len();
     let fps_num = u128::from(clip.fps.0.max(1));
     let fps_den = u128::from(clip.fps.1.max(1));

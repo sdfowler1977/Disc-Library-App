@@ -7,19 +7,7 @@ use std::path::PathBuf;
 /// Atomically publish part to end without replacing an existing file.
 #[cfg(windows)]
 pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
-    use std::os::windows::ffi::OsStrExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
-    }
-    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let a = w(part);
-    let b = w(end);
-    // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
-    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
-    }
-    Ok(())
+    atomic_move_no_replace(part, end).map_err(|e| e.to_string())
 }
 
 /// Atomically publish part to end without replacing an existing file (Linux).
@@ -53,9 +41,22 @@ pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
     extern "system" {
         fn MoveFileW(a: *const u16, b: *const u16) -> i32;
     }
-    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let a = w(part);
-    let b = w(end);
+    // MoveFileW does not automatically extend long paths like std::fs does.
+    // Resolve just the existing parent to a verbatim local or UNC path. The
+    // leaf may not exist yet, or may itself be a link that must not be followed.
+    let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+        let name = p.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let path = parent.canonicalize()?.join(name);
+        let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let a = wide(part)?;
+    let b = wide(end)?;
     // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
     if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
         return Err(std::io::Error::last_os_error());

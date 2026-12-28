@@ -413,6 +413,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "restore_presets"
                 | "recording_pause"
                 | "color_scopes"
+                | "clip_color_match"
                 | "streaming_outputs"
                 | "transport_rist"
                 | "stream_health"
@@ -536,6 +537,13 @@ pub(crate) fn enrich_tool(entry: &mut V) {
             "video_filters" => {
                 props["source_path"] = json!({"type":"string"});
                 props["effects"] = json!({"type":"array","items":{"type":"object"}});
+            }
+            "chroma_key" => {
+                // The panel carries the further key colours as one column of
+                // text rows, and the wire form is the same list of strings.
+                props["key_colors"] =
+                    json!({"type":"array","items":{"type":"string","minLength":1}});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":1});
             }
             "capture_playbooks" => {
                 props["source_path"] = json!({"type":"string"});

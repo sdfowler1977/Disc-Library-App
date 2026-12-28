@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:c2c085f6e1f6271cfa3063e59852b6d5cf48fa1c16b6e5ec767801c32ce04a28",
+  "content_digest": "sha256:ccf1aced8cfb7a0e4be8552480f00988f84f393b5d9e112bd4c6caac2f292694",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -59,6 +59,32 @@
         "ceiling:float",
         "inverted:bool",
         "blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "chroma_key": {
+      "label": "Chroma key",
+      "fields": [
+        "source:path",
+        "output:path",
+        "key_color:text",
+        "key_colors:list:color.text",
+        "space:choice:rgb|ycbcr|hsv|luma|chebyshev",
+        "similarity:float",
+        "smoothness:float",
+        "clip_black:float",
+        "clip_white:float",
+        "shadow:float",
+        "highlight:float",
+        "choke:float",
+        "feather:float",
+        "spill:float",
+        "spill_strength:float",
+        "spill_mode:choice:none|auto|green|blue",
+        "preview:choice:keyed|matte",
+        "enabled:bool",
+        "invert:bool",
+        "workers:uint",
         "bitrate_kbps:uint"
       ]
     },
@@ -191,6 +217,22 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "webp_sequence": {
+      "label": "WebP image sequence",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:lossless|lossy",
+        "quality:uint",
+        "alpha:choice:keep|discard",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint"
       ]
     },
     "keyframe_motion": {
@@ -479,7 +521,9 @@
         "focus:choice:always|focused|unfocused",
         "trigger:bool",
         "focused:bool",
-        "pressed:bool"
+        "pressed:bool",
+        "source:path",
+        "test_pattern:bool"
       ]
     },
     "stream_health": {
@@ -1310,6 +1354,24 @@
         "overwrite:bool"
       ]
     },
+    "render_delay": {
+      "label": "Render delay",
+      "actions": [
+        "set",
+        "clear",
+        "status",
+        "list"
+      ],
+      "fields": [
+        "source:text",
+        "delay_ms:uint",
+        "delay_frames:uint",
+        "unit:choice:milliseconds|frames",
+        "enabled:bool",
+        "frame_rate_num:uint",
+        "frame_rate_den:uint"
+      ]
+    },
     "live_chapter_markers": {
       "label": "Chapter markers",
       "actions": [
@@ -1525,6 +1587,11 @@
         "recurrence:choice:once|daily|weekly|weekdays|weekends"
       ]
     },
+    "clip_color_match": {
+      "label": "Clip colour match",
+      "actions": ["analyze", "preview", "match", "export_lut"],
+      "fields": ["reference:path", "targets:list:path.path", "output:path", "output_dir:path", "report:path", "match_strength:float", "attributes:text", "consistency:choice:off|sequence|smoothed", "consistency_window:uint", "distribution_bins:uint", "analysis_frames:uint", "iterations:uint", "damping:float", "contrast_damping:float", "lut_edge:uint", "workers:uint", "frame:uint", "timestamp_ms:uint", "timestamp_seconds:float", "alpha:choice:preserve|black", "output_depth:choice:8|16"]
+    },
     "timecode_slate": {
       "label": "Timecode burn-in, slate and safe areas",
       "actions": [
@@ -1688,7 +1755,18 @@
         "schedule_run",
         "scheduler_start",
         "scheduler_stop",
-        "scheduler_status"
+        "scheduler_status",
+        "station_list",
+        "station_search",
+        "station_add",
+        "station_remove",
+        "playlist_import",
+        "record_station",
+        "schedule_due",
+        "podcast_subscribe",
+        "podcast_unsubscribe",
+        "podcast_list",
+        "podcast_refresh"
       ],
       "fields": [
         "query:text",
@@ -1716,7 +1794,28 @@
         "kind:choice:radio|podcast",
         "start_epoch_secs:uint",
         "interval_minutes:uint",
-        "enabled:bool"
+        "enabled:bool",
+        "podcast_id:text",
+        "episode_guid:text",
+        "name:text",
+        "show:text",
+        "enclosure_url:text",
+        "source:path",
+        "playlist_text:text",
+        "bitrate_kbps:uint",
+        "homepage:text",
+        "limit:uint",
+        "output_format:choice:source|mp3|flac|wav|m4a|ac3",
+        "loudness_lufs:float",
+        "max_seconds:uint",
+        "split_on_silence:bool",
+        "start_unix:uint",
+        "duration_seconds:uint",
+        "recurrence:choice:once|daily|weekly",
+        "now_unix:uint",
+        "execute:bool",
+        "auto_save:bool",
+        "max_episodes_per_refresh:uint"
       ],
       "label": "Radio and podcasts"
     },
@@ -1756,7 +1855,6 @@
         "enabled:bool",
         "lights:bool",
         "bytes:text"
-
       ]
     },
     "recording_recovery_prompt": {
@@ -1913,6 +2011,50 @@
         "genre:text",
         "year:text"
       ]
+    },
+    "autopilot": {
+      "label": "Autopilot",
+      "description": "Measure a source, review and accept a workflow plan, and execute hardware-accelerated media conversion.",
+      "actions": [
+        "status",
+        "propose",
+        "accept",
+        "execute",
+        "plan",
+        "undo"
+      ],
+      "fields": [
+        "source:path",
+        "peer_access:bool",
+        "proposal_id:text",
+        "subject:text",
+        "output:path",
+        "output_format:choice:auto|mp4|mkv|mov|flac|wav|m4a|ac3",
+        "source_class:choice:tape|broadcast|home-recording|modern|unknown",
+        "tier:choice:faithful|archival",
+        "target:choice:keep|480p|720p|1080p|2160p",
+        "chaptering:choice:none|scene|fixed",
+        "chapter_interval_minutes:uint",
+        "encoder:choice:software|hardware",
+        "video_codec:choice:h264|h264_intra|hevc|av1",
+        "rate_control:choice:vbr_1pass|vbr_2pass|cbr|cqp|crf",
+        "target_bitrate_kbps:uint",
+        "max_bitrate_kbps:uint",
+        "passes:uint",
+        "crf:float",
+        "cqp:uint",
+        "constant_frame_rate:bool",
+        "frame_rate:text",
+        "audio_resync_ms:int",
+        "audio_speed_ratio:float",
+        "audio_sync_reference:path",
+        "label:text",
+        "execute:bool"
+      ]
+    },
+    "video_stabilizer": {
+      "label": "Video stabilisation",
+      "fields": ["source:path", "output:path", "smoothing_window:uint", "strength:float", "max_shift:float", "border:choice:crop|zoom|mirror", "rolling_shutter:bool", "readout_ms:float", "estimator:choice:phase|block|both", "block_size:uint", "search_range:uint", "estimator_scale:uint", "workers:uint", "bitrate_kbps:uint", "audio_bitrate_kbps:uint"]
     }
   }
 }

@@ -1777,8 +1777,13 @@ impl App {
         if !p.is_dir() {
             return Err("Choose a connected movie folder first".into());
         }
-        #[cfg(target_os="linux")]
-        let p = p.canonicalize().msg()?;
+        #[cfg(target_os = "linux")]
+        {
+            let canon = p.canonicalize().msg()?;
+            return disc_os_ffi::wayland_pipewire::open_directory_portal(&canon)
+                .or_else(|_| disc_os_ffi::fs::shell_open_folder(self.win, &canon));
+        }
+        #[cfg(windows)]
         disc_os_ffi::fs::shell_open_folder(self.win, &p)
     }
     fn action(&mut self, key: &str) -> R<()> {
@@ -2154,7 +2159,7 @@ impl App {
                 let _ = self.mcp.studio_set_mode("standard");
                 self.refresh_settings_validation();
                 self.cap_editing.clear();
-                self.status = "Standard Mode active — automated professional disc intake and standard MP4 capture.".into();
+                self.status = "Standard Mode active — automated disc intake, full capture tuning, and standard MP4 defaults.".into();
             }
             "capmode:professional" => {
                 self.edit.extra.capture_mode = "professional".into();

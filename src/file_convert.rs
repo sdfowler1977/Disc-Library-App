@@ -68,6 +68,95 @@ impl AudioRestorePreset {
     }
 }
 
+/// Premiere-compatible video export and rate-control settings for file conversion.
+///
+/// Every setting is optional with clean defaults so callers that omit export
+/// controls keep the standard conversion behavior, while callers that specify
+/// rate-control, mezzanine intraframe, CFR, hardware acceleration, or audio
+/// resync execute those exact settings end-to-end.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VideoExportSettings {
+    pub chapters: Option<(crate::autopilot::Chaptering, u16)>,
+    /// Video codec: `"h264"`, `"h264_intra"` (all-intra mezzanine), `"hevc"`, or `"av1"`.
+    pub video_codec: Option<String>,
+    /// Rate control mode: `"vbr"` / `"vbr_1pass"`, `"vbr_2pass"`, `"cbr"`, `"cqp"`, `"crf"`.
+    pub rate_control: Option<String>,
+    /// Target average video bitrate in kbps.
+    pub target_bitrate_kbps: Option<u32>,
+    /// Maximum peak video bitrate in kbps (VBR 1-pass / 2-pass / CRF VBV ceiling).
+    pub max_bitrate_kbps: Option<u32>,
+    /// Encoding pass count (`1` or `2`; `2` runs Pass-1 complexity analysis + Pass-2 allocation).
+    pub passes: Option<u8>,
+    /// Constant Rate Factor (`0.0..=51.0`) when `rate_control == "crf"`.
+    pub crf: Option<f32>,
+    /// Constant Quantizer (`0..=51`) when `rate_control == "cqp"`.
+    pub cqp: Option<u8>,
+    /// Target constant frame rate as exact rational `(num, den)`.
+    pub frame_rate: Option<(u32, u32)>,
+    /// Enforce constant frame rate (CFR) `stts` timing and cadence resampling.
+    pub constant_frame_rate: bool,
+    /// Optional explicit hardware encoder preference (`Some(true)` = prefer HW with
+    /// truthful CPU fallback for H.264; `Some(false)` = force multicore CPU).
+    pub hardware_encoder: Option<bool>,
+    /// Optional GOP keyframe interval in frames (`Some(1)` forces all-intra).
+    pub keyframe_interval: Option<u32>,
+    /// Optional Premiere-style lossless audio resync offset in milliseconds.
+    pub audio_resync_ms: Option<i64>,
+    /// Optional lossless video clock speed ratio (`1.0` = unchanged, e.g. `1.001` for 24->23.976).
+    pub audio_speed_ratio: Option<f64>,
+    /// Optional reference audio/media path for GCC-PHAT waveform auto-resync.
+    pub audio_sync_reference: Option<PathBuf>,
+}
+
+impl VideoExportSettings {
+    /// Returns true when any explicit export control requires the export pipeline
+    /// rather than a bare passthrough remux.
+    pub fn has_explicit_controls(&self) -> bool {
+        self.video_codec.is_some()
+            || self.rate_control.is_some()
+            || self.target_bitrate_kbps.is_some()
+            || self.max_bitrate_kbps.is_some()
+            || self.passes.is_some()
+            || self.crf.is_some()
+            || self.cqp.is_some()
+            || self.frame_rate.is_some()
+            || self.constant_frame_rate
+            || self.hardware_encoder.is_some()
+            || self.keyframe_interval.is_some()
+            || self.audio_resync_ms.is_some_and(|v| v != 0)
+            || self.audio_speed_ratio.is_some_and(|r| (r - 1.0).abs() > 1e-6)
+            || self.audio_sync_reference.is_some()
+    }
+}
+
+/// Truthful execution receipt describing what the encoder actually executed
+/// (never planning telemetry pretending to be encoded output).
+#[derive(Debug, Clone, Default)]
+pub struct ConvertExecutionReceipt {
+    pub summary: String,
+    pub video_codec: String,
+    pub rate_control: String,
+    pub passes_executed: u8,
+    pub target_bitrate_kbps: u32,
+    pub max_bitrate_kbps: Option<u32>,
+    pub crf: Option<f32>,
+    pub cqp: Option<u8>,
+    pub constant_frame_rate: bool,
+    pub frame_rate_num: u32,
+    pub frame_rate_den: u32,
+    pub all_intra: bool,
+    pub encoder_backend: String,
+    pub hardware_encoder_requested: bool,
+    pub hardware_encoder_used: bool,
+    pub fallback_to_cpu: bool,
+    pub fallback_reason: Option<String>,
+    pub frames_encoded: u64,
+    pub workers_used: Option<usize>,
+    pub audio_resync_applied: bool,
+    pub audio_resync_offset_ms: i64,
+    pub audio_speed_ratio: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConvertRequest {
     pub source: PathBuf,
@@ -98,6 +187,9 @@ pub struct ConvertRequest {
     pub split_chapters: bool,
     /// Metadata tags embedded into FLAC (`VORBIS_COMMENT`), WAV (`LIST/INFO`), and M4A.
     pub tags: AudioTags,
+    /// Premiere-compatible video export, rate-control, CFR, mezzanine, hardware
+    /// acceleration, and lossless audio resync settings.
+    pub export: VideoExportSettings,
 }
 
 impl ConvertRequest {
@@ -118,6 +210,7 @@ impl ConvertRequest {
             audio_restore: AudioRestorePreset::Off,
             split_chapters: false,
             tags: AudioTags::default(),
+            export: VideoExportSettings::default(),
         }
     }
 }
@@ -319,8 +412,19 @@ pub fn convert_batch(
 /// `.wav`, `.flac`, `.m4a`, or `.ac3` completely in-process in pure Rust.
 pub fn convert_file(
     req: &ConvertRequest,
-    mut progress: impl FnMut(f32) -> R<()>,
+    progress: impl FnMut(f32) -> R<()>,
 ) -> R<String> {
+    convert_file_with_receipt(req, progress).map(|receipt| receipt.summary)
+}
+
+/// Converts any supported local media file and returns a structured, truthful
+/// [`ConvertExecutionReceipt`] recording the exact encoder, codec, rate-control
+/// mode, pass count, bitrate targets, CFR timing, hardware dispatch/fallback,
+/// and Premiere-style audio resync actually executed.
+pub fn convert_file_with_receipt(
+    req: &ConvertRequest,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<ConvertExecutionReceipt> {
     if !req.source.is_file() {
         return Err(format!("Source file does not exist: {}", req.source.display()));
     }
@@ -331,10 +435,29 @@ pub fn convert_file(
     }
     let fmt = TargetFormat::from_path(&req.output)?;
     if fmt == TargetFormat::Srt {
-        return extract_subtitles_srt(&req.source, &req.output, req.audio_track, progress);
+        let summary = extract_subtitles_srt(&req.source, &req.output, req.audio_track, progress)?;
+        return Ok(ConvertExecutionReceipt {
+            summary,
+            video_codec: "none".into(),
+            rate_control: "subtitle".into(),
+            passes_executed: 1,
+            encoder_backend: "Pure-Rust Subtitle Extractor".into(),
+            audio_speed_ratio: 1.0,
+            ..Default::default()
+        });
     }
     if fmt.is_audio_only() {
-        return convert_audio_only(req, fmt, progress);
+        let summary = convert_audio_only(req, fmt, progress)?;
+        return Ok(ConvertExecutionReceipt {
+            summary,
+            video_codec: "none".into(),
+            rate_control: "audio".into(),
+            passes_executed: 1,
+            target_bitrate_kbps: req.audio_bitrate_kbps,
+            encoder_backend: format!("Pure-Rust {} Audio Encoder", fmt.label()),
+            audio_speed_ratio: 1.0,
+            ..Default::default()
+        });
     }
 
     let info = source::probe(&req.source)?;
@@ -350,16 +473,26 @@ pub fn convert_file(
         }
     };
 
+    // Execute the full Premiere-compatible export pipeline whenever explicit
+    // codec, rate-control, 2-pass, CFR, mezzanine, hardware-encoder, or audio
+    // resync controls are requested (and lossless remux is not forced).
+    if !req.lossless && req.export.has_explicit_controls() {
+        return encode_video_with_export_settings(req, fmt, &info, eff_height, progress);
+    }
+
     let needs_reencode = !req.lossless && (eff_height > 0 || req.quality.cleanup() || req.detail);
 
     // 1. Fast bit-exact lossless container remux whenever no scaling or cleanup is needed.
     if !needs_reencode {
-        let title = req
-            .source
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_owned();
+        let title = if !req.tags.title.trim().is_empty() {
+            req.tags.title.clone()
+        } else {
+            req.source
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned()
+        };
         let mut remux_req = media_pipeline::EncodeRequest {
             source: &req.source,
             output: &req.output,
@@ -384,7 +517,17 @@ pub fn convert_file(
             progress: &mut progress,
         };
         if let Ok(desc) = media_pipeline::remux(&mut remux_req) {
-            return Ok(desc);
+            return Ok(ConvertExecutionReceipt {
+                summary: desc,
+                video_codec: "passthrough".into(),
+                rate_control: "remux".into(),
+                passes_executed: 1,
+                frame_rate_num: info.fps.0.max(1),
+                frame_rate_den: info.fps.1.max(1),
+                encoder_backend: "Pure-Rust Lossless Remuxer".into(),
+                audio_speed_ratio: 1.0,
+                ..Default::default()
+            });
         }
         if req.lossless {
             return Err("Lossless remux is not compatible between these codecs and container; rerun without --lossless to transcode".into());
@@ -407,6 +550,8 @@ pub fn convert_file(
         video: info.video,
         audio: info.audio,
     };
+    let out_h = if eff_height > 0 { eff_height } else { info.size.1 & !1 };
+    let target_kbps = req.quality.kbps(out_h, false);
     let transcode_res = (|| -> R<String> {
         let mut p1 = |f: f32| progress(if out_is_mkv { f * 0.9 } else { f });
         let desc = crate::quality::encode_with_upscale_mode(
@@ -420,12 +565,15 @@ pub fn convert_file(
             &mut p1,
         )?;
         if out_is_mkv {
-            let title = req
-                .source
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
+            let title = if !req.tags.title.trim().is_empty() {
+                req.tags.title.clone()
+            } else {
+                req.source
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_owned()
+            };
             let (frames, _) = mkv::remux_mp4_to_mkv(
                 &stage_mp4,
                 &req.output,
@@ -441,7 +589,688 @@ pub fn convert_file(
     if out_is_mkv {
         let _ = fs::remove_file(&stage_mp4);
     }
-    transcode_res
+    let summary = transcode_res?;
+    Ok(ConvertExecutionReceipt {
+        summary,
+        video_codec: "h264".into(),
+        rate_control: "vbr".into(),
+        passes_executed: 1,
+        target_bitrate_kbps: target_kbps,
+        frame_rate_num: info.fps.0.max(1),
+        frame_rate_den: info.fps.1.max(1),
+        encoder_backend: "Pure-Rust Multicore CABAC H.264".into(),
+        audio_speed_ratio: 1.0,
+        ..Default::default()
+    })
+}
+
+/// Normalize a requested video codec key into `(canonical_name, live_codec, all_intra)`.
+fn parse_export_video_codec(
+    raw: Option<&str>,
+) -> R<(String, disc_os_ffi::h264_annexb::LiveVideoCodec, bool)> {
+    use disc_os_ffi::h264_annexb::LiveVideoCodec;
+    let key = raw.unwrap_or("h264").trim().to_ascii_lowercase();
+    match key.as_str() {
+        "" | "h264" | "h.264" | "avc" | "avc1" => Ok(("h264".into(), LiveVideoCodec::H264, false)),
+        "h264_intra" | "mezzanine" | "intra" | "all_intra" | "all-intra" | "avc_intra" => {
+            Ok(("h264_intra".into(), LiveVideoCodec::H264, true))
+        }
+        "hevc" | "h265" | "h.265" | "hvc1" => Ok(("hevc".into(), LiveVideoCodec::Hevc, false)),
+        "av1" | "av01" => Ok(("av1".into(), LiveVideoCodec::Av1, false)),
+        other => Err(format!(
+            "Unsupported export video codec {other:?}. Use h264, h264_intra (mezzanine), hevc, or av1"
+        )),
+    }
+}
+
+/// Normalize a requested rate-control mode into `(canonical_label, RateControlMode, passes)`.
+fn parse_export_rate_control(
+    exp: &VideoExportSettings,
+) -> R<(String, media_pipeline::h264::RateControlMode, u8)> {
+    use media_pipeline::h264::RateControlMode;
+    let raw = exp
+        .rate_control
+        .as_deref()
+        .unwrap_or(if exp.passes == Some(2) {
+            "vbr_2pass"
+        } else if exp.crf.is_some() {
+            "crf"
+        } else if exp.cqp.is_some() {
+            "cqp"
+        } else {
+            "vbr"
+        })
+        .trim()
+        .to_ascii_lowercase();
+    match raw.as_str() {
+        "" | "vbr" | "vbr_1pass" | "vbr1" => {
+            if exp.passes == Some(2) {
+                Ok(("vbr_2pass".into(), RateControlMode::Vbr2Pass, 2))
+            } else {
+                Ok(("vbr_1pass".into(), RateControlMode::Vbr, 1))
+            }
+        }
+        "vbr_2pass" | "vbr2" | "2pass" | "two_pass" => {
+            Ok(("vbr_2pass".into(), RateControlMode::Vbr2Pass, 2))
+        }
+        "cbr" | "constant" => Ok(("cbr".into(), RateControlMode::Cbr, 1)),
+        "cqp" | "qp" => {
+            let qp = exp.cqp.unwrap_or(18);
+            if qp > 51 {
+                return Err("CQP must be between 0 and 51".into());
+            }
+            Ok(("cqp".into(), RateControlMode::Cqp { qp }, 1))
+        }
+        "crf" => {
+            let crf = exp.crf.unwrap_or(18.0);
+            if !crf.is_finite() || !(0.0..=51.0).contains(&crf) {
+                return Err(format!("CRF value {crf} must be between 0.0 and 51.0"));
+            }
+            let crf_tenths = (crf * 10.0).round() as u16;
+            Ok(("crf".into(), RateControlMode::CrfTenths { crf_tenths }, 1))
+        }
+        other => Err(format!(
+            "Unsupported rate_control {other:?}. Use vbr_1pass, vbr_2pass, cbr, cqp, or crf"
+        )),
+    }
+}
+
+/// Chapter times use the output cadence. Borrow the decoded planes by
+/// transferring their buffers to the scene detector and back without copies.
+fn export_chapters(
+    policy: Option<(crate::autopilot::Chaptering, u16)>,
+    frames: &mut [(Vec<u8>, Vec<u8>, Vec<u8>)],
+    width: u32,
+    height: u32,
+    timestamp: impl Fn(usize) -> u64,
+) -> R<Vec<media_pipeline::types::MarkerSpan>> {
+    use crate::autopilot::Chaptering;
+    use crate::scene_chapters::{shot_boundaries, ChapterSettings};
+    use media_pipeline::types::{MarkerKind, MarkerSpan};
+    let duration = timestamp(frames.len());
+    let starts = match policy {
+        None | Some((Chaptering::None, _)) => return Ok(Vec::new()),
+        Some((Chaptering::Fixed, 0)) => return Err("Chapter interval must be positive".into()),
+        Some((Chaptering::Fixed, minutes)) => {
+            (0..duration).step_by(usize::from(minutes) * 60_000).collect::<Vec<_>>()
+        }
+        Some((Chaptering::Scene, _)) => {
+            let pictures: Vec<_> = frames.iter_mut().map(|frame| {
+                let (luma, cb, cr) = std::mem::take(frame);
+                crate::scene_qc::Picture { width, height, luma, cb, cr }
+            }).collect();
+            let cuts = shot_boundaries(&pictures, &ChapterSettings::default());
+            for (frame, picture) in frames.iter_mut().zip(pictures) {
+                *frame = (picture.luma, picture.cb, picture.cr);
+            }
+            let mut starts = vec![0];
+            starts.extend(cuts.iter().map(|cut| timestamp(cut.frame as usize)).filter(|&t| t < duration));
+            starts.dedup();
+            starts
+        }
+    };
+    // The chapter count in the container's chpl atom is a single byte.
+    if starts.len() > usize::from(u8::MAX) {
+        return Err("The chapter list exceeds the container's one-byte chapter count".into());
+    }
+    Ok(starts.iter().enumerate().map(|(i, &start_ms)| MarkerSpan {
+        start_ms,
+        end_ms: starts.get(i + 1).copied().unwrap_or(duration),
+        kind: MarkerKind::Chapter,
+        label: format!("Chapter {}", i + 1),
+    }).collect())
+}
+
+/// Execute the full Premiere-compatible video export pipeline:
+/// VBR 1-pass / 2-pass with target & max bitrate, CRF, CQP, CBR, CFR cadence
+/// pacing, edit-ready All-Intra mezzanine, hardware encoder dispatch with
+/// truthful multicore CPU fallback, and Premiere-style lossless audio resync.
+fn encode_video_with_export_settings(
+    req: &ConvertRequest,
+    fmt: TargetFormat,
+    info: &source::Info,
+    eff_height: u32,
+    mut progress: impl FnMut(f32) -> R<()>,
+) -> R<ConvertExecutionReceipt> {
+    use crate::screen_capture::studio::recorder::LiveVideoEncoder;
+    use disc_os_ffi::h264_annexb::LiveVideoCodec;
+    use media_pipeline::h264::{analyze_frame_pass1, frame_complexity_luma, solve_two_pass_plan, H264EncoderConfig, RealH264Encoder};
+
+    let (codec_name, live_codec, all_intra) =
+        parse_export_video_codec(req.export.video_codec.as_deref())?;
+    let (rc_name, rc_mode, passes) = parse_export_rate_control(&req.export)?;
+
+    if let (Some(target), Some(max)) = (req.export.target_bitrate_kbps, req.export.max_bitrate_kbps)
+    {
+        if target == 0 || max == 0 {
+            return Err("Target and max video bitrates must be greater than zero".into());
+        }
+        if max < target {
+            return Err(format!(
+                "max_bitrate_kbps ({max}) must be greater than or equal to target_bitrate_kbps ({target})"
+            ));
+        }
+    }
+
+    let clip = crate::footage::read(&req.source)?;
+    if clip.frames.is_empty() || clip.width < 16 || clip.height < 16 {
+        return Err("The source file contains no decodable video frames".into());
+    }
+
+    let (target_w, target_h) = if eff_height == 0 {
+        ((clip.width as u32) & !1, (clip.height as u32) & !1)
+    } else {
+        media_pipeline::target_size((clip.width as u32, clip.height as u32), eff_height)?
+    };
+    let (src_fps_num, src_fps_den) = if clip.fps.0 > 0 && clip.fps.1 > 0 {
+        clip.fps
+    } else if info.fps.0 > 0 && info.fps.1 > 0 {
+        info.fps
+    } else {
+        (30, 1)
+    };
+    let (out_fps_num, out_fps_den) = match req.export.frame_rate {
+        Some((n, d)) if n > 0 && d > 0 => (n, d),
+        Some(_) => return Err("Export frame_rate numerator and denominator must be positive".into()),
+        None => (src_fps_num, src_fps_den),
+    };
+    let fps_rounded = ((u64::from(out_fps_num) + u64::from(out_fps_den) / 2)
+        / u64::from(out_fps_den.max(1)))
+    .max(1) as u32;
+
+    let default_target_kbps = if all_intra {
+        req.quality.kbps(target_h, false).saturating_mul(2).max(20_000)
+    } else {
+        req.quality.kbps(target_h, false)
+    };
+    let target_kbps = req
+        .export
+        .target_bitrate_kbps
+        .filter(|&v| v > 0)
+        .unwrap_or(default_target_kbps);
+    let max_kbps = req.export.max_bitrate_kbps.map(|m| m.max(target_kbps));
+    let gop_frames = if all_intra {
+        1
+    } else {
+        req.export
+            .keyframe_interval
+            .filter(|&g| g > 0)
+            .unwrap_or(fps_rounded.saturating_mul(2).max(1))
+    };
+
+    // Exact rational CFR cadence resampling: map output frame indices onto
+    // source frames when target CFR differs from source frame rate.
+    let src_count = clip.frames.len();
+    let count = (src_count as u128 * u128::from(src_fps_den) * u128::from(out_fps_num))
+        / (u128::from(src_fps_num) * u128::from(out_fps_den));
+    let out_count = usize::try_from(count.max(1)).map_err(|_| "Output frame count overflow")?;
+    let pixels = u64::from(target_w) * u64::from(target_h);
+    let frame_bytes = pixels.checked_add(pixels / 2)
+        .and_then(|n| n.checked_add(std::mem::size_of::<[Vec<u8>; 3]>() as u64))
+        .and_then(|n| n.checked_mul(out_count as u64))
+        .ok_or("Output frame storage exceeds addressable memory")?;
+    let yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    let _frames = crate::memory_budget::BudgetLease::reserve("export pictures", frame_bytes, yolo)?;
+
+    // Prepare YUV420p frames (with optional cleanup & rescaling).
+    let cleanup_cfg = if req.quality.cleanup() {
+        media_pipeline::cleanup::Cleanup::from_settings(req.quality.texture(), 0)
+    } else {
+        media_pipeline::cleanup::Cleanup::default()
+    };
+    let mut temporal_state = media_pipeline::cleanup::TemporalState::default();
+    let scale_topo = media_pipeline::active_topology(false);
+    let resampler = if req.quality.grain() {
+        media_pipeline::scale::Resampler::Bicubic
+    } else {
+        media_pipeline::scale::Resampler::Lanczos
+    };
+    let need_scale = clip.width != target_w as usize || clip.height != target_h as usize;
+
+    let mut yuv_frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    yuv_frames.try_reserve_exact(out_count)
+        .map_err(|e| format!("Cannot reserve export frames: {e}"))?;
+    for idx in 0..out_count {
+        let source_index = (idx as u128 * u128::from(out_fps_den) * u128::from(src_fps_num))
+            / (u128::from(out_fps_num) * u128::from(src_fps_den));
+        let src_i = source_index.min((src_count - 1) as u128) as usize;
+        let (mut y, mut u, mut v) =
+            media_pipeline::color::rgb24_to_yuv420p(&clip.frames[src_i], clip.width, clip.height)?;
+        if !cleanup_cfg.is_empty() {
+            let cleaned = media_pipeline::cleanup::clean(
+                &cleanup_cfg,
+                &y,
+                &u,
+                &v,
+                clip.width,
+                clip.height,
+                &mut temporal_state,
+            );
+            y = cleaned.luma;
+            u = cleaned.cb;
+            v = cleaned.cr;
+        }
+        if need_scale {
+            let (sy, su, sv) = media_pipeline::scale::rescale_yuv420p(
+                &scale_topo,
+                resampler,
+                &y,
+                &u,
+                &v,
+                clip.width,
+                clip.height,
+                target_w as usize,
+                target_h as usize,
+            );
+            y = sy;
+            u = su;
+            v = sv;
+        }
+        yuv_frames.push((y, u, v));
+        progress(0.25 * (idx + 1) as f32 / out_count as f32)?;
+    }
+
+    let timestamp = |i: usize, scale: u64| -> u64 {
+        (i as u128 * u128::from(scale) * u128::from(out_fps_den) / u128::from(out_fps_num))
+            .min(u128::from(u64::MAX)) as u64
+    };
+    let mut workers_used = None;
+    let pass_stats = if passes == 2 {
+        let indices: Vec<_> = (0..yuv_frames.len()).collect();
+        let (stats, receipt) = media_pipeline::compute::parallel_map(
+            &scale_topo, "export picture analysis", &indices, |&i| {
+                let y = &yuv_frames[i].0;
+                let prev = i.checked_sub(1).map(|p| yuv_frames[p].0.as_slice());
+                let mut stat = analyze_frame_pass1(
+                    y, prev, target_w as usize, target_h as usize, i as u64,
+                    timestamp(i, 1_000_000), i % gop_frames as usize == 0,
+                    (i % gop_frames as usize) as u32, gop_frames, false,
+                );
+                // Include the block-local texture estimate alongside motion and scene cuts.
+                stat.combined_complexity *= frame_complexity_luma(y, target_w as usize, target_h as usize);
+                stat
+            },
+        );
+        workers_used = Some(receipt.threads);
+        progress(0.35)?;
+        Some(stats)
+    } else {
+        None
+    };
+    let out_is_mkv = fmt == TargetFormat::Mkv;
+    let stage_mp4 = if out_is_mkv {
+        req.output.with_extension("convert-stage.mp4")
+    } else {
+        req.output.clone()
+    };
+
+    let title = if !req.tags.title.trim().is_empty() {
+        req.tags.title.clone()
+    } else {
+        req.source
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_owned()
+    };
+    let tags = media_pipeline::metadata::playback_tags(&media_pipeline::MediaTags {
+        title: title.clone(),
+        ..Default::default()
+    });
+    let chapters = export_chapters(req.export.chapters, &mut yuv_frames, target_w, target_h,
+        |i| timestamp(i, 1_000))?;
+    let mut writer = mp4::Mp4Writer::create(
+        &stage_mp4,
+        target_w,
+        target_h,
+        fps_rounded,
+        &tags,
+        &chapters,
+    )?;
+    writer.set_yolo(yolo)?;
+    if fmt == TargetFormat::Mov {
+        writer.set_brand(mp4::Mp4Brand::QuickTime);
+    }
+    writer.set_picture_rate(out_fps_num, out_fps_den)?;
+
+    // Determine whether hardware encoder dispatch should be attempted.
+    // Hardware encoders handle H.264/HEVC/AV1 1-pass; 2-pass VBR, CRF, CQP,
+    // and All-Intra mezzanine run on the deterministic multicore software
+    // H.264 engine unless HEVC/AV1 explicitly requires a hardware encoder.
+    let hw_requested = req.export.hardware_encoder.unwrap_or(false)
+        || matches!(live_codec, LiveVideoCodec::Hevc | LiveVideoCodec::Av1);
+    let sw_required_for_mode = live_codec == LiveVideoCodec::H264
+        && (all_intra
+            || passes == 2
+            || matches!(
+                rc_mode,
+                media_pipeline::h264::RateControlMode::Crf { .. }
+                    | media_pipeline::h264::RateControlMode::CrfTenths { .. }
+                    | media_pipeline::h264::RateControlMode::Cqp { .. }
+            ));
+
+    if live_codec != LiveVideoCodec::H264 && (passes != 1 || !matches!(rc_mode, media_pipeline::h264::RateControlMode::Vbr | media_pipeline::h264::RateControlMode::Cbr)) {
+        return Err(format!("{} hardware export does not implement {rc_name}", live_codec.label()));
+    }
+    let topology = media_pipeline::active_topology(hw_requested && !sw_required_for_mode);
+    let mut encoder_backend = String::new();
+    let mut hardware_used = false;
+    let mut fallback_to_cpu = false;
+    let mut fallback_reason: Option<String> = None;
+    let mut frames_encoded = 0u64;
+
+    let try_hw = hw_requested && !sw_required_for_mode;
+    let mut used_hw_path = false;
+    if try_hw {
+        match LiveVideoEncoder::open_strict_codec(
+            target_w as usize,
+            target_h as usize,
+            fps_rounded,
+            target_kbps,
+            gop_frames,
+            crate::screen_capture::config::EncoderPreference::Auto,
+            live_codec,
+            topology.default_workers.max(1),
+        ) {
+            Ok(mut live_enc) if live_enc.is_hardware() => {
+                hardware_used = true;
+                encoder_backend = live_enc.label();
+                let (fourcc, cfg_fourcc) = match live_enc.codec() {
+                    LiveVideoCodec::H264 => (*b"avc1", *b"avcC"),
+                    LiveVideoCodec::Hevc => (*b"hvc1", *b"hvcC"),
+                    LiveVideoCodec::Av1 => (*b"av01", *b"av1C"),
+                };
+                let mut config_set = false;
+                let mut scratch_buf = Vec::new();
+                let mut hw_packets = Vec::new();
+                let mut hw_err: Option<String> = None;
+                for (i, (y, u, v)) in yuv_frames.iter().enumerate() {
+                    let pts_ms = timestamp(i, 1_000);
+                    let force_key = all_intra || i == 0 || (i as u32 % gop_frames == 0);
+                    match live_enc.encode_i420(
+                        &topology,
+                        y,
+                        u,
+                        v,
+                        &mut scratch_buf,
+                        fps_rounded,
+                        pts_ms,
+                        force_key,
+                    ) {
+                        Ok(pkts) => hw_packets.extend(pkts),
+                        Err(e) => {
+                            hw_err = Some(e);
+                            break;
+                        }
+                    }
+                    progress(0.35 + 0.45 * (i + 1) as f32 / yuv_frames.len().max(1) as f32)?;
+                }
+                if hw_err.is_none() {
+                    hw_packets.extend(live_enc.flush_frames());
+                }
+                if let Some(err) = hw_err {
+                    if live_codec != LiveVideoCodec::H264 {
+                        let _ = fs::remove_file(&stage_mp4);
+                        return Err(format!("{} hardware export failed: {err}", live_codec.label()));
+                    }
+                    hardware_used = false;
+                    fallback_to_cpu = true;
+                    fallback_reason = Some(format!("Hardware encoder runtime fallback: {err}"));
+                } else if hw_packets.is_empty() {
+                    if live_codec != LiveVideoCodec::H264 {
+                        let _ = fs::remove_file(&stage_mp4);
+                        return Err(format!("{} hardware encoder produced zero frames", live_codec.label()));
+                    }
+                    hardware_used = false;
+                    fallback_to_cpu = true;
+                    fallback_reason = Some("Hardware encoder returned 0 frames; fell back to multicore CPU".into());
+                } else {
+                    for pkt in &hw_packets {
+                        if !config_set {
+                            if let Some(ref cfg) = pkt.config_record {
+                                writer.set_video_codec(fourcc, cfg_fourcc, cfg.clone());
+                                config_set = true;
+                            }
+                        }
+                        writer.write_video_sample(&pkt.sample, pkt.keyframe)?;
+                        frames_encoded += 1;
+                    }
+                    used_hw_path = true;
+                }
+            }
+            Ok(_sw) => {
+                if live_codec != LiveVideoCodec::H264 {
+                    let _ = fs::remove_file(&stage_mp4);
+                    return Err(format!(
+                        "{} export requires a compatible host hardware encoder",
+                        live_codec.label()
+                    ));
+                }
+                fallback_to_cpu = hw_requested;
+                fallback_reason = Some(
+                    "No compatible hardware video encoder available; executed on multicore CPU"
+                        .into(),
+                );
+            }
+            Err(err) => {
+                if live_codec != LiveVideoCodec::H264 {
+                    let _ = fs::remove_file(&stage_mp4);
+                    return Err(format!(
+                        "{} export refused (no compatible hardware encoder): {err}",
+                        live_codec.label()
+                    ));
+                }
+                fallback_to_cpu = hw_requested;
+                fallback_reason = Some(format!(
+                    "Hardware video encoder unavailable ({err}); executed on multicore CPU"
+                ));
+            }
+        }
+    } else if hw_requested && sw_required_for_mode {
+        fallback_to_cpu = true;
+        fallback_reason = Some(format!(
+            "Mode '{rc_name}' / codec '{codec_name}' executed on deterministic multicore CPU encoder"
+        ));
+    }
+
+    if !used_hw_path {
+        let mut enc_cfg =
+            H264EncoderConfig::new_rational(target_w as usize, target_h as usize, out_fps_num, out_fps_den, target_kbps);
+        enc_cfg.rate_control = rc_mode;
+        enc_cfg.max_bitrate_kbps = max_kbps;
+        enc_cfg.keyframe_interval = gop_frames;
+        enc_cfg.all_intra = all_intra;
+        if all_intra {
+            enc_cfg.b_frames = 0;
+            enc_cfg.qp_min = 4;
+        }
+        let plan = pass_stats.as_ref().map(|stats| solve_two_pass_plan(
+            stats, f64::from(out_fps_num) / f64::from(out_fps_den), target_kbps,
+            max_kbps, None, enc_cfg.qp_min, enc_cfg.qp_max,
+        ));
+        let mut encoder = RealH264Encoder::with_config(enc_cfg);
+        if let Some(plan) = plan {
+            encoder.set_two_pass_plan(plan);
+        }
+        encoder.mv_track_threads = topology.default_workers.max(1);
+        writer.set_video_config(encoder.avcc_record());
+        encoder_backend = if all_intra {
+            "Pure-Rust Multicore CABAC H.264 All-Intra Mezzanine".into()
+        } else if passes == 2 {
+            "Pure-Rust Multicore CABAC H.264 (2-Pass VBR)".into()
+        } else {
+            format!("Pure-Rust Multicore CABAC H.264 ({})", rc_name.to_ascii_uppercase())
+        };
+        for (i, (y, u, v)) in yuv_frames.iter().enumerate() {
+            let force_key = all_intra || i % gop_frames as usize == 0;
+            let (sample, receipt) = encoder.encode_yuv420p_checked(
+                &topology, y, u, v, timestamp(i, 1_000_000), force_key,
+            )?;
+            workers_used = Some(receipt.threads.max(workers_used.unwrap_or(0)));
+            writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            frames_encoded += 1;
+            progress(0.35 + 0.45 * (i + 1) as f32 / yuv_frames.len().max(1) as f32)?;
+        }
+    }
+
+    // Carry audio tracks in preferred language order (English non-commentary first).
+    let mut audio_order: Vec<usize> = (0..clip.audio.len()).collect();
+    audio_order.sort_by_key(|&i| {
+        let tr = &clip.audio[i];
+        let is_eng = tr.language.eq_ignore_ascii_case(b"eng");
+        let is_comm = tr.name.to_ascii_lowercase().contains("commentary");
+        if is_eng && !is_comm {
+            0u8
+        } else if is_eng {
+            1u8
+        } else {
+            2u8
+        }
+    });
+    for &src_idx in &audio_order {
+        let sound = &clip.audio[src_idx];
+        if !matches!(sound.channels, 1 | 2 | 6) || sound.sample_rate == 0 || sound.samples.is_empty()
+        {
+            continue;
+        }
+        let out_rate = if matches!(
+            sound.sample_rate,
+            32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+        ) {
+            sound.sample_rate
+        } else {
+            48_000
+        };
+        let aac_enc = aac::AacEncoder::new(
+            out_rate,
+            sound.channels as u16,
+            req.audio_bitrate_kbps.max(96),
+        );
+        let track_idx = writer.add_audio(mp4::AudioTrackSpec::aac(
+            if sound.name.is_empty() { "Audio" } else { &sound.name },
+            sound.language,
+            aac_enc.sample_rate,
+            aac_enc.channels,
+            aac_enc.audio_specific_config(),
+        ));
+        let mut pcm: Vec<i16> = sound
+            .samples
+            .iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+        if aac_enc.sample_rate != sound.sample_rate {
+            pcm = aac::resample_pcm_i16(&pcm, sound.channels, sound.sample_rate, aac_enc.sample_rate);
+        }
+        let frame_len = 1024 * sound.channels;
+        if pcm.len() % frame_len != 0 {
+            pcm.resize(pcm.len().div_ceil(frame_len) * frame_len, 0);
+        }
+        for sample in aac_enc.encode_pcm(&pcm, 0) {
+            writer.set_audio_frame_samples(track_idx, sample.samples_per_channel);
+            writer.write_audio_sample(track_idx, &sample.data)?;
+        }
+    }
+
+    writer.finish()?;
+
+    // Premiere-style lossless audio resync post-pass when requested on MP4/MOV with audio.
+    let mut audio_resync_applied = false;
+    let mut audio_resync_offset_ms = req.export.audio_resync_ms.unwrap_or(0);
+    let mut audio_speed_ratio = req.export.audio_speed_ratio.unwrap_or(1.0);
+    let wants_resync = req.export.audio_sync_reference.is_some()
+        || audio_resync_offset_ms != 0
+        || (audio_speed_ratio - 1.0).abs() > 1e-6;
+    if wants_resync && (clip.audio.is_empty() || live_codec != LiveVideoCodec::H264) {
+        return Err("Audio resync requires an audio track and H.264 video".into());
+    }
+    if wants_resync {
+        if let Some(ref ref_path) = req.export.audio_sync_reference {
+            let (est, rep) = media_pipeline::audio_sync::auto_resync_mp4_from_reference(
+                &stage_mp4,
+                ref_path,
+                &stage_mp4,
+                true,
+                |f| progress(0.82 + f * 0.08),
+            )?;
+            audio_resync_applied = rep.is_some();
+            audio_resync_offset_ms = est.offset_ms;
+            audio_speed_ratio = rep
+                .as_ref()
+                .map_or(est.recommended_video_speed_ratio, |r| r.video_speed_ratio);
+        } else {
+            let rep = media_pipeline::audio_sync::resync_mp4_audio(
+                &stage_mp4,
+                &stage_mp4,
+                &media_pipeline::audio_sync::ResyncOptions {
+                    offset_ms: audio_resync_offset_ms,
+                    video_speed_ratio: audio_speed_ratio,
+                    audio_track: req.audio_track,
+                },
+                |f| progress(0.82 + f * 0.08),
+            )?;
+            audio_resync_applied = true;
+            audio_resync_offset_ms = rep.offset_ms;
+            audio_speed_ratio = rep.video_speed_ratio;
+        }
+    }
+
+    if out_is_mkv {
+        let mkv_res = mkv::remux_mp4_to_mkv(
+            &stage_mp4,
+            &req.output,
+            &title,
+            &profile::Colour::default(),
+            |f| progress(0.9 + f * 0.1),
+        );
+        let _ = fs::remove_file(&stage_mp4);
+        mkv_res?;
+    } else {
+        progress(1.0)?;
+    }
+
+    let summary = format!(
+        "{target_w} × {target_h}  ·  {}  ·  {} ({}-pass)  ·  {} kbps{}  ·  {}/{} CFR  ·  {} frames  ·  {}",
+        codec_name.to_ascii_uppercase(),
+        rc_name.to_ascii_uppercase(),
+        passes,
+        target_kbps,
+        max_kbps.map(|m| format!(" / max {m} kbps")).unwrap_or_default(),
+        out_fps_num,
+        out_fps_den,
+        frames_encoded,
+        encoder_backend
+    );
+
+    Ok(ConvertExecutionReceipt {
+        summary,
+        video_codec: codec_name,
+        rate_control: rc_name,
+        passes_executed: passes,
+        target_bitrate_kbps: target_kbps,
+        max_bitrate_kbps: max_kbps,
+        crf: match rc_mode {
+            media_pipeline::h264::RateControlMode::CrfTenths { crf_tenths } => Some(f32::from(crf_tenths) / 10.0),
+            _ => None,
+        },
+        cqp: match rc_mode {
+            media_pipeline::h264::RateControlMode::Cqp { qp } => Some(qp),
+            _ => None,
+        },
+        constant_frame_rate: req.export.constant_frame_rate || req.export.frame_rate.is_some(),
+        frame_rate_num: out_fps_num,
+        frame_rate_den: out_fps_den,
+        all_intra,
+        encoder_backend,
+        hardware_encoder_requested: hw_requested,
+        hardware_encoder_used: hardware_used,
+        fallback_to_cpu,
+        fallback_reason,
+        frames_encoded,
+        workers_used,
+        audio_resync_applied,
+        audio_resync_offset_ms,
+        audio_speed_ratio,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -739,7 +1568,7 @@ fn decode_audio(audio: &ExtractedAudio) -> R<DecodedPcm> {
             })
         }
         ExtractedAudio::Ac3(raw) => {
-            let pcm = ac3::decode_pcm(raw)?;
+            let pcm = ac3::decode_pcm(raw)?.into_wave();
             let ch = pcm.channels.max(1);
             let samples_per_ch = pcm.planes.first().map(|p| p.len()).unwrap_or(0);
             let mut native = Vec::with_capacity(samples_per_ch * ch);
@@ -2555,20 +3384,37 @@ fn convert_audio_only(
     }
 
     match fmt {
-        TargetFormat::Ac3 => match extracted {
-            ExtractedAudio::Ac3(raw) => {
-                fs::write(&req.output, &raw).map_err(|e| format!("Write AC-3: {e}"))?;
-                progress(1.0)?;
-                Ok(format!(
-                    "Dolby Digital AC-3 extracted ({} KB)",
-                    raw.len() / 1024
-                ))
+        TargetFormat::Ac3 => {
+            let (stream, method) = match extracted {
+                ExtractedAudio::Ac3(raw)
+                    if req.loudness_lufs.is_none()
+                        && req.audio_restore == AudioRestorePreset::Off => (raw, "extracted"),
+                audio => {
+                    let decoded = decode_audio(&audio)?;
+                    let (rate, channels, samples) = if req.loudness_lufs.is_some()
+                        || req.audio_restore != AudioRestorePreset::Off
+                    {
+                        let (rate, channels, _, pcm, _) =
+                            finalize_pcm(decoded, 24, req.loudness_lufs, req.audio_restore)?;
+                        let samples = pcm.into_iter().map(|s| s as f32 / 8_388_608.0).collect();
+                        (rate, channels, samples)
+                    } else {
+                        (decoded.sample_rate, decoded.channels, decoded.float_samples)
+                    };
+                    progress(0.6)?;
+                    let channels = usize::from(channels);
+                    let bitrate = ac3::resolve_bitrate_kbps(channels, req.audio_bitrate_kbps);
+                    (ac3::encode_pcm(&samples, channels, rate, bitrate)?, "encoded")
+                }
+            };
+            let check = ac3::validate_stream(&stream)?;
+            if check.crc_errors != 0 {
+                return Err(format!("AC-3 integrity errors in {} frames", check.crc_errors));
             }
-            _ => Err(
-                "Source audio is not Dolby Digital AC-3; convert to .flac, .wav, or .m4a instead"
-                    .into(),
-            ),
-        },
+            fs::write(&req.output, &stream).map_err(|e| format!("Write AC-3: {e}"))?;
+            progress(1.0)?;
+            Ok(format!("AC-3 {method} ({} frames, {} kbps)", check.frames, check.bit_rate_kbps))
+        }
         TargetFormat::Wav => {
             let decoded = decode_audio(&extracted)?;
             progress(0.6)?;
