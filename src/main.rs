@@ -14,6 +14,7 @@ mod audio_io;
 mod audio_mastering;
 mod autopilot;
 #[allow(dead_code)] mod batch_queue;
+mod beat_analysis;
 mod bridge;
 mod capture;
 mod capture_select;

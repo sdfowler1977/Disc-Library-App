@@ -350,7 +350,7 @@ pub fn properties() -> Value {
         "multipass":{"type":["string","null"],"enum":["full_res","quarter_res","two_pass",null]},
         "scene_threshold":{"type":["integer","null"],"minimum":1,"maximum":255}
     });
-    json!({
+    let mut document = json!({
         "input":{"type":["object","string"]},
         "action":{"type":"string","enum":["list","save","load","validate","apply","export"]},
         "profile":{"type":"string"},"name":{"type":"string"},
@@ -358,8 +358,51 @@ pub fn properties() -> Value {
         "markers":{"type":"array","items":marker},
         "start_frame":{"type":"integer","minimum":0},
         "workers":{"type":["integer","null"],"minimum":0},
-        "overrides":{"type":"object","additionalProperties":false,"properties":fields}
-    })
+        "overrides":{"type":"object","additionalProperties":false,"properties":fields.clone()}
+    });
+    // The operations GUI names these controls flat and the payload nests them
+    // under `overrides`. Publish both forms so a flat control name is a
+    // genuine request field; the engine hoists flat keys back into the nested
+    // form before it parses.
+    for (key, schema) in fields.as_object().expect("the override fields are an object") {
+        document[key.clone()] = schema.clone();
+    }
+    document
+}
+
+/// The override control names the engine accepts both flat at the request
+/// root and nested under `overrides`. Derived from the published schema so
+/// the two forms can never drift apart.
+fn flat_override_keys() -> Vec<String> {
+    properties()["overrides"]["properties"]
+        .as_object()
+        .expect("the override fields are an object")
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// Moves flat override control names into the nested `overrides` object so a
+/// published flat field reaches the engine the same way the GUI payload
+/// does. A nested value for the same key wins.
+fn hoist_flat_overrides(value: &mut Value) {
+    let Some(root) = value.as_object_mut() else {
+        return;
+    };
+    let mut nested = match root.get("overrides") {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    };
+    let mut moved = false;
+    for key in flat_override_keys() {
+        if let Some(flat) = root.remove(&key) {
+            moved = true;
+            nested.entry(key).or_insert(flat);
+        }
+    }
+    if moved {
+        root.insert("overrides".into(), Value::Object(nested));
+    }
 }
 pub fn validate_defaults(values: &Map<String, Value>) -> R<()> {
     if values.is_empty() {
@@ -435,8 +478,10 @@ pub(crate) fn resolve_batch_workers(requested: Option<usize>, item_count: usize)
 }
 
 pub fn operation(value: &Value, mut progress: impl FnMut(f32, String) -> R<()>) -> R<Value> {
+    let mut request = value.clone();
+    hoist_flat_overrides(&mut request);
     let req: Request =
-        serde_json::from_value(value.clone()).map_err(|e| format!("Conversion profiles: {e}"))?;
+        serde_json::from_value(request).map_err(|e| format!("Conversion profiles: {e}"))?;
     let action = req.action.as_str();
     if [&req.source, &req.output, &req.reference]
         .into_iter()
