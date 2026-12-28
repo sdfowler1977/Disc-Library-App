@@ -74,7 +74,8 @@ fn properties(name: &str, props: &mut Value) {
                 "none", "bob", "blend", "adaptive", "field", "weave", "merge", "auto", "off"
             ]);
         }
-        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest" => {
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+        | "premiere_ingest" => {
             props["input"] = json!({"type":"string","minLength":1});
         }
         "web_page" => {
@@ -308,7 +309,8 @@ pub(crate) fn tool(name: &str, description: &str, defaults: &str) -> Value {
         "properties":{"input":{"anyOf":[schema,encoded]}}});
     schema["properties"]["input"] = if matches!(
         name,
-        "audio_track_splitter" | "audiobook_hub" | "music_video_rip" | "premiere_ingest"
+        "audio_track_splitter" | "audiobook_hub" | "beat_analysis" | "music_video_rip"
+            | "premiere_ingest"
     ) {
         plain = json!({"properties":{"input":{"type":"string","minLength":1,"not":{"pattern":r"^\s*\{"}}}});
         json!({"type":["string","object"],"minLength":1})
