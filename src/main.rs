@@ -58,6 +58,7 @@ mod per_app_audio;
 #[allow(dead_code)] mod mp4_mux;
 mod media_pipeline;
 mod scene_chapters;
+mod scene_cut;
 mod scene_qc;
 mod smart_crop;
 mod spherical_video;

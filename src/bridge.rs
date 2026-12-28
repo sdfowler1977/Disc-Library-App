@@ -7770,6 +7770,47 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "relink_search_folder": {"type": "string", "minLength": 1},
                     "replacements": {"type": "object"}
                 });
+            } else if name == "scene_cut" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["analyze", "export", "cut"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "overwrite": {"type": "boolean"},
+                    "cut_mode": {"type": "string", "enum": ["segments", "chaptered"]},
+                    "bitrate_kbps": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_BITRATE_KBPS,
+                        "maximum": crate::scene_cut::MAX_BITRATE_KBPS
+                    },
+                    "stream_copy": {"type": "boolean"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "max_frames": {"type": "integer", "minimum": 0},
+                    "histogram_bins": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_HISTOGRAM_BINS,
+                        "maximum": crate::scene_cut::MAX_HISTOGRAM_BINS
+                    },
+                    "block_size": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_BLOCK_EDGE
+                    },
+                    "block_delta": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "block_change_percent": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "adaptive_window": {
+                        "type": "integer",
+                        "minimum": crate::scene_cut::MIN_ADAPTIVE_WINDOW
+                    },
+                    "cut_margin_percent": {"type": "integer", "minimum": 0},
+                    "cut_gap_frames": {"type": "integer", "minimum": 0},
+                    "black_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_min_frames": {"type": "integer", "minimum": 0},
+                    "freeze_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "freeze_min_frames": {"type": "integer", "minimum": 0}
+                });
+                entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore"

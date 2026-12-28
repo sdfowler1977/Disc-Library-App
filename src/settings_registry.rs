@@ -1623,6 +1623,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
         },
+        Rule::BoundedInt { max: i64::MAX, .. } => UpperBound::Unbounded,
         Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(*max),
             quantity: match *min {
@@ -4841,6 +4842,18 @@ fn rpc_error(reason: &str) -> String {
 
 // Each command accepts the same JSON object locally and over the bridge.
 // A saved partial object supplies defaults. Explicit request fields win.
+
+/// The standing thresholds of the scene-cut detector: the document the
+/// operation starts from when a request names none of them, and the shape
+/// [`crate::scene_cut`] reads and validates. The detector module re-exports
+/// this as its own default document, so the two never drift apart.
+pub const SCENE_CUT_DEFAULTS_JSON: &str = concat!(
+    r#"{"adaptive_window":96,"bitrate_kbps":4000,"black_min_frames":1,"black_spread":8,"#,
+    r#""black_threshold":16,"block_change_percent":35,"block_delta":8,"block_size":16,"#,
+    r#""cut_gap_frames":12,"cut_margin_percent":250,"cut_mode":"segments","freeze_min_frames":2,"#,
+    r#""freeze_threshold":1,"histogram_bins":64,"max_frames":0,"stream_copy":true,"workers":0}"#
+);
+
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "photo_slideshow",
@@ -5051,6 +5064,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_track_splitter",
         "Audio track splitter (analyze, split, tag, status; input, output_dir, output, output_format, silence_threshold_db, min_silence_seconds, detect_fades, padding_ms, name_template, write_tags, track_sheet, manual_splits, tags)",
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
+    ),
+    (
+        "scene_cut",
+        "Scene cut, black frame and freeze frame detector and scene cutter (analyze, export, cut; source, output, cut_mode, bitrate_kbps, stream_copy, adaptive_window, black_min_frames, black_spread, black_threshold, block_change_percent, block_delta, block_size, cut_gap_frames, cut_margin_percent, freeze_min_frames, freeze_threshold, histogram_bins, max_frames, overwrite, workers)",
+        SCENE_CUT_DEFAULTS_JSON,
     ),
     (
         "spectral_audio_editor",
@@ -6479,6 +6497,188 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::None,
         SettingValue::Bool(true),
         Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The scene-cut detector's own thresholds. Every one of them is a
+    // setting the user can hold, so each one is registered here and read by
+    // the operation, and each default is the value the detector ships with.
+    entries.push(descriptor(
+        "scene_cut.adaptive_window",
+        "Scene cut adaptation window in analysed frames",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(96),
+        Rule::BoundedInt {
+            min: 2,
+            max: i64::MAX,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.bitrate_kbps",
+        "Target video bitrate in kbps when re-encoding cut scenes",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(4000),
+        Rule::PositiveU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.black_min_frames",
+        "Consecutive dark frames that make a black segment",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.black_spread",
+        "Largest mean spread a dark frame may carry",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.black_threshold",
+        "Mean luma a frame must stay under to read as black",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.block_change_percent",
+        "Minimum share of picture blocks that must change to declare a cut",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(35),
+        Rule::BoundedInt { min: 0, max: 100 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.block_delta",
+        "Mean block change that makes a block differ",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(8),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.block_size",
+        "Block edge in pixels for spatial block-change measurement",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(16),
+        Rule::BoundedInt {
+            min: 2,
+            max: i64::MAX,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.cut_gap_frames",
+        "Frames that separate two cuts into two chapters",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(12),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.cut_margin_percent",
+        "Percent above the running distance a cut must reach",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(250),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.cut_mode",
+        "Output layout for scene_cut cut action (segments or chaptered)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("segments".into()),
+        Rule::Choice(&["segments", "chaptered"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.freeze_min_frames",
+        "Consecutive unchanged frames that make a freeze",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(2),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.freeze_threshold",
+        "Mean luma delta a pair may stay under to read as frozen",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(1),
+        Rule::BoundedInt { min: 0, max: 255 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.histogram_bins",
+        "Luminance bins of the cut detector histogram",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(64),
+        Rule::BoundedInt {
+            min: 4,
+            max: 256,
+        },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.max_frames",
+        "Frames to analyse, zero for the whole picture",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.stream_copy",
+        "Use lossless stream copy when scene cuts align on keyframes",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "scene_cut.workers",
+        "Worker threads the detector runs on, zero for every core",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(0),
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));

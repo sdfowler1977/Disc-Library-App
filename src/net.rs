@@ -289,6 +289,45 @@ pub(crate) fn interchange_atoms_constraints() -> V {
     ])
 }
 
+pub(crate) fn scene_cut_constraints() -> V {
+    let any_of = |keys: &[&str]| -> Vec<V> {
+        keys.iter()
+            .map(|key| json!({"type":"object","required":[key]}))
+            .collect()
+    };
+    let non_analyze = &["output", "overwrite", "cut_mode", "bitrate_kbps", "stream_copy"];
+    let cut_only = &["cut_mode", "bitrate_kbps", "stream_copy"];
+    json!([
+        {
+            "description": "The scene_cut action analyze does not accept output, overwrite, cut_mode, bitrate_kbps, or stream_copy",
+            "not": {
+                "type": "object",
+                "required": ["action"],
+                "properties": { "action": { "const": "analyze" } },
+                "anyOf": any_of(non_analyze)
+            }
+        },
+        {
+            "description": "The scene_cut action export does not accept cut_mode, bitrate_kbps, or stream_copy",
+            "not": {
+                "type": "object",
+                "required": ["action"],
+                "properties": { "action": { "const": "export" } },
+                "anyOf": any_of(cut_only)
+            }
+        },
+        {
+            "description": "The default scene_cut action analyze does not accept output, overwrite, cut_mode, bitrate_kbps, or stream_copy",
+            "not": {
+                "type": "object",
+                "required": ["source"],
+                "not": { "type": "object", "required": ["action"] },
+                "anyOf": any_of(non_analyze)
+            }
+        }
+    ])
+}
+
 pub(crate) fn enrich_time_remap_properties(props: &mut V) {
     props["speed"] = json!({"type":"number","exclusiveMinimum":0,
         "description":"Output duration divided by source duration. A speed curve or segment list takes precedence."});
@@ -392,6 +431,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
+                | "scene_cut"
                 | "audio_track_splitter"
                 | "spectral_audio_editor"
                 | "radio_recorder"

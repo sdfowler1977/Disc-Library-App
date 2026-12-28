@@ -3898,6 +3898,16 @@ fn order_soundtracks(tracks: &mut [&Soundtrack], languages: &[[u8; 3]]) {
     }
 }
 
+pub(crate) fn write_with_chapters(
+    path: &Path,
+    clip: &Clip,
+    bitrate_kbps: u32,
+    tags: &MediaTags,
+    chapters: &[crate::media_pipeline::types::MarkerSpan],
+) -> Result<(), String> {
+    write_with_audio_and_chapters(path, clip, bitrate_kbps, tags, None, None, true, chapters)
+}
+
 pub(crate) fn write_with_audio(
     path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
     compressed: Option<&[CompressedAudioTrack]>,
@@ -3911,6 +3921,16 @@ fn write_movie(
     compressed: Option<&[CompressedAudioTrack]>,
     xmp: Option<&[u8]>,
     select_main: bool,
+) -> Result<(), String> {
+    write_with_audio_and_chapters(path, clip, bitrate_kbps, tags, compressed, xmp, select_main, &[])
+}
+
+fn write_with_audio_and_chapters(
+    path: &Path, clip: &Clip, bitrate_kbps: u32, tags: &MediaTags,
+    compressed: Option<&[CompressedAudioTrack]>,
+    xmp: Option<&[u8]>,
+    select_main: bool,
+    chapters: &[crate::media_pipeline::types::MarkerSpan],
 ) -> Result<(), String> {
     if path.exists() {
         return Err("The output already exists".into());
@@ -3999,7 +4019,7 @@ fn write_movie(
     let mut encoder = RealH264Encoder::new(clip.width, clip.height, fps, bitrate_kbps);
     let topology = active_topology();
     let mut writer =
-        Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, &[])?;
+        Mp4Writer::create(path, clip.width as u32, clip.height as u32, fps, tags, chapters)?;
     writer.set_picture_rate(clip.fps.0, clip.fps.1)?;
     writer.set_video_config(encoder.avcc_record());
     if let Some(xmp) = xmp {

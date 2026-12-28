@@ -3723,6 +3723,10 @@ mod per_app_audio {
 }
 
 mod engine_cli {
+    pub fn sync_memory_budget_settings() -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
         let path = crate::queue::home().join("studio.json");
         if path.is_file() {

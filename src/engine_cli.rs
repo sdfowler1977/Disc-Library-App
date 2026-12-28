@@ -1742,6 +1742,9 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "scene_cut" => {
+            crate::scene_cut::validate_request_fields(fields)?;
+        }
         "midi_control" => {
             // The list below is the mapping module's own per-action field
             // set: a field the operation reads but this list refuses would be
@@ -6345,6 +6348,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "scene_cut"
             | "disc_mastering"
             | "whep_studio"
             | "iso_archive"
@@ -6952,6 +6956,9 @@ fn operation_defaults_inner(
     if name == "scene_collections" {
         crate::scene_collections::validate_saved_defaults(&values)?;
     }
+    if name == "scene_cut" {
+        crate::scene_cut::validate_defaults(&values)?;
+    }
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
     }
@@ -6987,6 +6994,9 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("scene_cut.") {
+        crate::scene_cut::validate_default_field(field, value.to_json())?;
     }
     if key == "ab_compare.output_fps" {
         crate::comparison::parse_output_fps(&value.to_json())?;
@@ -7424,6 +7434,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
+            | "scene_cut"
             | "whep_studio"
             | "radio_podcast"
             | "chroma_key"
@@ -7476,6 +7487,20 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if let Some(allowed) = action_allowed {
         fields.retain(|key, _| allowed.contains(&key.as_str()));
     }
+    // The scene-cut detector reads a different field set per action, and a
+    // saved default is a standing threshold document that never names the
+    // picture, the destination or the replace switch.
+    let scene_cut_allowed = if name == "scene_cut" {
+        let action = explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("analyze");
+        let allowed = crate::scene_cut::allowed_fields_for_action(action)?;
+        fields.retain(|key, _| allowed.contains(&key.as_str()));
+        Some(allowed)
+    } else {
+        None
+    };
     let library_export_allowed = if name == "library_export" {
         let action = explicit
             .get("action")
@@ -7604,10 +7629,15 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
                 | "ab_compare"
                 | "audio_track_splitter"
                 | "conversion_profiles"
+                | "scene_cut"
                 | "radio_recorder"
                 | "podcast_manager"
                 | "bmp_sequence"
         ) {
+            // Keep the panel's request alongside the built fields instead of
+            // moving it into them, so the saved settings below only fill what
+            // the panel left out and the panel's own values are re-applied
+            // over them at the end of the merge.
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -7689,6 +7719,9 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         if let Some(allowed) = action_allowed.or(library_export_allowed) {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
+        if let Some(allowed) = scene_cut_allowed {
+            saved_map.retain(|key, _| allowed.contains(&key.as_str()));
+        }
         if let Some(ref allowed) = timecode_slate_allowed {
             saved_map.retain(|key, _| allowed.contains(&key.as_str()));
         }
@@ -7764,6 +7797,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "timecode_slate" => Some("timecode_slate."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
+        "scene_cut" => Some("scene_cut."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
         // surface starts on.
@@ -7862,6 +7896,11 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             }
             if let Some(sc_action) = scene_collections_action {
                 if !crate::scene_collections::allowed_fields_for_action(sc_action).contains(&field) {
+                    continue;
+                }
+            }
+            if let Some(allowed) = scene_cut_allowed {
+                if !allowed.contains(&field) {
                     continue;
                 }
             }
@@ -8452,6 +8491,7 @@ pub(crate) fn run_operation(
         | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
+        "scene_cut" => crate::scene_cut::operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;
         // live studio actions require `--serve` or the GUI and are refused inside
         // `operation` so the CLI never returns fake live receipts.

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:0f3950c8338b9033999ad954d7f6c70d0c6515fb522cac374d7033e0091e13e1",
+  "content_digest": "sha256:90c0e95df6e492bb8270c32a96809b553f2034e3c15f0d5ce0ad2e032cd357d7",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1842,6 +1842,11 @@
         "workers:uint",
         "yolo:bool"
       ]
+    },
+    "scene_cut": {
+      "label": "Scene cut detection",
+      "actions": ["analyze", "export", "cut"],
+      "fields": ["source:path", "output:path", "overwrite:bool", "cut_mode:choice:segments|chaptered", "bitrate_kbps:uint", "stream_copy:bool", "workers:uint", "max_frames:uint", "histogram_bins:uint", "block_size:uint", "block_delta:uint", "block_change_percent:uint", "adaptive_window:uint", "cut_margin_percent:uint", "cut_gap_frames:uint", "black_threshold:uint", "black_spread:uint", "black_min_frames:uint", "freeze_threshold:uint", "freeze_min_frames:uint"]
     },
     "library_export": {
       "label": "Library export",
