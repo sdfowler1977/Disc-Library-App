@@ -1819,7 +1819,7 @@ impl App {
             .unwrap_or(crate::serve_controls::SERVE_PORT);
         let _ = self.studio_settings.set_user(
             "daemon.serve_port",
-            crate::settings_registry::SettingValue::Int(i64::from(effective_port)),
+            crate::settings_registry::SettingValue::Int(i128::from(effective_port)),
         );
         crate::engine_cli::save_runtime_settings(&self.studio_settings)?;
         crate::accelerator::configure_from_settings(
