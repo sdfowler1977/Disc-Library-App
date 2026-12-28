@@ -6643,7 +6643,8 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
         &mut lines,
         format!("{title}: {fmt}  ·  {ch} ch @ {sr} Hz  ·  {frames} frames  ·  {tracks} track(s)"),
     );
-    if let Some(out) = resp["output"].as_str().filter(|s| !s.is_empty()) {
+    let output = resp["output"].as_str().filter(|s| !s.is_empty());
+    if let Some(out) = output.filter(|_| kind != "live_voice_chain") {
         push_wrapped(&mut lines, format!("Output: {out}"));
     }
     if resp["video_preserved"].as_bool() == Some(true) {
@@ -6670,24 +6671,29 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
         }
     } else if kind == "live_voice_chain" {
         if let Some(preset) = detail["voice_preset"].as_str() {
-            push_wrapped(&mut lines, format!("Voice preset ? {preset}"));
+            push_wrapped(&mut lines, format!("Voice preset  ·  {preset}"));
         }
         for (index, track) in detail["tracks"].as_array().into_iter().flatten().enumerate() {
             let reading = |field: &str| track[field].as_f64()
-                .map(|value| format!("{value:.1}")).unwrap_or_else(|| "?".into());
-            push_wrapped(&mut lines, format!("Track {} ? {} LUFS ? {} dBTP", index + 1,
+                .map(|value| format!("{value:.1}")).unwrap_or_else(|| "—".into());
+            push_wrapped(&mut lines, format!("Track {}  ·  {} LUFS  ·  {} dBTP", index + 1,
                 reading("short_term_lufs"), reading("true_peak_dbtp")));
+            push_wrapped(&mut lines, format!("Momentary {} LUFS  ·  Delay {} frames",
+                reading("momentary_lufs"), track["latency_samples"]));
             if detail["suppression_enabled"] == true {
-                push_wrapped(&mut lines, format!("Room {} dB ? reduction {} dB",
+                push_wrapped(&mut lines, format!("Room {} dB  ·  reduction {} dB",
                     reading("noise_floor_db"), reading("noise_reduction_db")));
             }
             if detail["de_esser_enabled"] == true {
                 push_wrapped(&mut lines, format!("Sibilance reduction {} dB", reading("sibilance_db")));
             }
             if detail["loudness_enabled"] == true {
-                push_wrapped(&mut lines, format!("Ride {} dB ? limiter {} dB ? input {} dBTP",
+                push_wrapped(&mut lines, format!("Ride {} dB  ·  limiter {} dB  ·  input {} dBTP",
                     reading("ride_db"), reading("limiter_db"), reading("limiter_peak_dbtp")));
             }
+        }
+        if let Some(out) = output {
+            push_wrapped(&mut lines, format!("Output: {out}"));
         }
     } else {
         let before = detail["measured_lufs"]
@@ -8461,7 +8467,15 @@ impl App {
             return Ok(());
         }
         if key == "op:undo" {
-            self.operation.steps.pop();
+            if self.operation.steps.pop().is_some() {
+                self.operation.last_response = None;
+                self.operation.job_page = 0;
+                self.operation.result = if self.operation.steps.is_empty() {
+                    "Step removed. No steps remaining.".into()
+                } else {
+                    format!("Step removed. Steps remaining  ·  {}", self.operation.steps.len())
+                };
+            }
             self.operation.selected_step = self.operation.selected_step.min(self.operation.steps.len().saturating_sub(1));
             return Ok(());
         }
@@ -10791,6 +10805,21 @@ impl App {
                     0,
                 );
             } else if kind == "bool" {
+                let enabled = self.operation.effective_bool(key);
+                let caption = if self.operation.kind == "live_voice_chain" {
+                    let label = match key {
+                        "downmix" => "Downmix",
+                        "voice_suppression_enabled" => "Noise suppression",
+                        "voice_suppression_speech_presence" => "Speech protection",
+                        "voice_de_esser_enabled" => "De-esser",
+                        "voice_loudness_enabled" => "Loudness ride",
+                        _ => key,
+                    };
+                    format!("{label}  ·  {}", if enabled { "On" } else { "Off" })
+                } else {
+                    format!("{}: {enabled}{}", key.replace('_', " "),
+                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" })
+                };
                 self.btn(
                     c,
                     fx,
@@ -10798,23 +10827,8 @@ impl App {
                     col,
                     35,
                     &format!("op:toggle:{key}"),
-                    &format!(
-                        "{}: {}{}",
-                        match key {
-                            "voice_suppression_enabled" => "Noise suppression".to_owned(),
-                            "voice_suppression_speech_presence" => "Speech protection".to_owned(),
-                            "voice_de_esser_enabled" => "De-esser".to_owned(),
-                            "voice_loudness_enabled" => "Loudness ride".to_owned(),
-                            _ => key.replace('_', " "),
-                        },
-                        self.operation.effective_bool(key),
-                        if self.operation.configured_bools.contains(key) { " (saved)" } else { "" }
-                    ),
-                    if self.operation.effective_bool(key) {
-                        2
-                    } else {
-                        0
-                    },
+                    &caption,
+                    if enabled { 2 } else { 0 },
                 );
             } else if kind == "choice" {
                 let label = if self.operation.kind == "time_remap" {
@@ -10836,6 +10850,7 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("live_voice_chain", "format") => "Output format".into(),
                         ("live_voice_chain", "voice_preset") => "Voice preset".into(),
                         ("live_voice_chain", "voice_suppression_quality") => "Analysis quality".into(),
                         ("preview_viewport", "fit") => "Framing".to_owned(),
@@ -10889,6 +10904,7 @@ impl App {
                 }
                 let compact_segmented =
                     (self.operation.kind == "streaming_outputs" && key == "protocol")
+                    || (self.operation.kind == "live_voice_chain" && key == "voice_preset" && col >= 320)
                     || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.display_choice(key);
@@ -10908,6 +10924,12 @@ impl App {
                             "surround_5_1" => "5.1 Surround".to_owned(),
                             "surround_7_1" => "7.1 Surround".to_owned(),
                             other => other.replace('_', " "),
+                        }
+                    } else if self.operation.kind == "live_voice_chain" && key == "format" {
+                        if current.is_empty() || current == "auto" {
+                            "From output file".to_owned()
+                        } else {
+                            current.to_ascii_uppercase()
                         }
                     } else if current.is_empty() {
                         "Choose".to_owned()
@@ -10954,6 +10976,10 @@ impl App {
                 for (n, choice) in choices.iter().enumerate() {
                     let choice_label = if self.operation.kind == "live_voice_chain" {
                         match *choice {
+                            "off" => "Off",
+                            "podcast" => "Podcast",
+                            "streaming" => "Stream",
+                            "broadcast" => "Broadcast",
                             "low_latency" => "Fast",
                             "balanced" => "Balanced",
                             "high_quality" => "Detail",
@@ -11024,14 +11050,24 @@ impl App {
                         "output" => "Output file",
                         "track" => "Track (from zero)",
                         "bitrate_kbps" => "Bitrate (kbps)",
-                        "voice_suppression_strength" => "Noise reduction (0?1)",
-                        "voice_suppression_adaptation" => "Adaptation (0?1)",
+                        "voice_suppression_strength" => "Noise reduction (0 to 1)",
+                        "voice_suppression_adaptation" => "Adaptation (0 to 1)",
+                        "voice_de_esser_split_hz" => "Crossover (Hz)",
                         "voice_de_esser_amount_db" => "Sibilance range (dB)",
+                        "voice_de_esser_threshold_db" => "Sibilance threshold (dB)",
                         "voice_de_esser_max_reduction_db" => "Maximum reduction (dB)",
                         "voice_de_esser_quality" => "Crossover Q (0 for automatic)",
-                        "voice_de_esser_mix" => "De-esser mix (0?1)",
+                        "voice_de_esser_attack_ms" => "De-esser attack (ms)",
+                        "voice_de_esser_release_ms" => "De-esser release (ms)",
+                        "voice_de_esser_mix" => "De-esser mix (0 to 1)",
                         "voice_target_lufs" => "Target (LUFS)",
                         "voice_ceiling_dbtp" => "Ceiling (dBTP)",
+                        "voice_limiter_attack_ms" => "Limiter attack (ms)",
+                        "voice_limiter_release_ms" => "Limiter release (ms)",
+                        "voice_limiter_lookahead_ms" => "Limiter lookahead (ms)",
+                        "voice_ride_ms" => "Ride time (ms)",
+                        "voice_max_boost_db" => "Maximum boost (dB)",
+                        "voice_max_cut_db" => "Maximum cut (dB)",
                         _ => key.trim_start_matches("voice_"),
                     }.replace('_', " ")
                 } else if self.operation.kind == "preview_viewport" {
@@ -18784,9 +18820,19 @@ mod operation_tests {
         app.input(output.to_str().unwrap());
         app.draw(&mut canvas);
         audio_panel_snapshot(&mut canvas, "voice-controls");
+        assert!(app.hits.iter().any(|hit| hit.action == "op:step"));
+        app.action("op:step").unwrap();
+        let step = &app.operation.steps[0];
+        assert_eq!(step["operation"], "live_voice_chain");
+        assert_eq!(step["voice_preset"], "streaming");
+        assert_eq!(step["voice_suppression_enabled"], false);
+        assert!(step.get("source").is_none() && step.get("output").is_none());
+        app.action("op:undo").unwrap();
+        assert!(app.operation.result.contains("No steps remaining"));
         for page in 1..app.operation.visible_fields().len().div_ceil(9) {
             app.action(&format!("op:fields:{page}")).unwrap();
             app.draw(&mut canvas);
+            audio_panel_snapshot(&mut canvas, &format!("voice-fields-{page}"));
         }
         app.action("op:fields:0").unwrap();
         execute(&mut app, &mut canvas);

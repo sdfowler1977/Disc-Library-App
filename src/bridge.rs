@@ -8335,8 +8335,10 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
             } else if name == "live_voice_chain" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["not"] = json!({
+                    "type":"object", "required":["track","downmix"], "properties":{"downmix":{"const":true}}
+                });
                 let mut props = json!({
-                    "input": {"type": ["object", "string"]},
                     "source": {"type": "string", "minLength": 1},
                     "output": {"type": "string", "minLength": 1},
                     "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},

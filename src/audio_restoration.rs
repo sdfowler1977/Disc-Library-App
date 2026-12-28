@@ -1771,13 +1771,18 @@ impl SibilanceControl {
                 self.release
             };
             self.gain_db += coefficient * (target - self.gain_db);
-            if self.gain_db > 0.01 {
+            let gain = 10f64.powf(-self.gain_db / 20.0);
+            // The meter follows the high band after the wet/dry blend.
+            // With zero mix the detector can still run, but no cut is heard.
+            let reduction = if self.mix == 1.0 {
+                self.gain_db
+            } else {
+                -20.0 * ((1.0 - self.mix) + self.mix * gain).log10()
+            };
+            if reduction > 0.01 {
                 outcome.frames += 1;
             }
-            if self.gain_db > outcome.reduction_db {
-                outcome.reduction_db = self.gain_db;
-            }
-            let gain = 10f64.powf(-self.gain_db / 20.0);
+            outcome.reduction_db = outcome.reduction_db.max(reduction);
             let controlled = low_pass + gain * high;
             *sample = self.mix * controlled + (1.0 - self.mix) * input;
         }

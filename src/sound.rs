@@ -993,6 +993,8 @@ fn live_voice_chain_operation(x: &Value) -> Result<Value, String> {
         &[],
         json!({
             "settings": settings.to_values(),
+            "track_selection": track_opt,
+            "downmix": downmix,
             "voice_preset": settings.preset.name(),
             "suppression_enabled": settings.noise.enabled,
             "suppression_strength": settings.noise.strength,

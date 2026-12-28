@@ -1413,81 +1413,101 @@ impl DelayLine {
     }
 }
 
-/// The measurement of the programme loudness.
-///
-/// The programme is weighted with the published filter, cut into blocks of a
-/// tenth of a second, and the loudness of the last four blocks is the
-/// momentary loudness while the last thirty blocks are the short-term one.
+/// Sliding sum with a fresh, subtraction-free total every window. This
+/// bounds floating-point drift even across long captures followed by silence.
+struct EnergyWindow {
+    length: usize,
+    sum: f64,
+    fresh: f64,
+    count: usize,
+}
+
+impl EnergyWindow {
+    fn new(length: usize) -> Self {
+        Self {
+            length,
+            sum: 0.0,
+            fresh: 0.0,
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, history: &VecDeque<f64>, energy: f64) {
+        if history.len() >= self.length {
+            self.sum -= history[history.len() - self.length];
+        }
+        self.sum += energy;
+        self.fresh += energy;
+        self.count += 1;
+        if self.count == self.length {
+            self.sum = self.fresh;
+            self.fresh = 0.0;
+            self.count = 0;
+        }
+    }
+
+    fn loudness(&self, available: usize) -> f64 {
+        loudness_of(self.sum / available.min(self.length).max(1) as f64)
+    }
+}
+
+/// Both windows end at the last received frame, including a partial final
+/// block. The channels share one history of weighted energy per frame.
 struct LoudnessMeter {
     /// The weighting filters, one pair per channel.
     filters: Vec<(Biquad, Biquad)>,
     /// The weight every channel carries in the measurement.
     weights: Vec<f64>,
-    /// The weighted energy of the block being measured.
-    block_energy: f64,
-    /// How many samples the block holds so far.
-    block_count: usize,
-    /// How many samples a block holds.
-    block_length: usize,
-    /// The blocks of the last three seconds.
-    blocks: VecDeque<f64>,
+    history: VecDeque<f64>,
+    momentary: EnergyWindow,
+    short_term: EnergyWindow,
 }
 
 impl LoudnessMeter {
     /// A meter for a programme of the given rate and channel count.
-    fn new(rate: u32, channels: usize) -> Self {
+    fn new(rate: u32, channels: usize) -> R<Self> {
         let (shelf, rumble) = weighting_filters(rate as f64);
         let weights = crate::audio_restoration::measurement_weights(channels);
-        Self {
+        let length = (rate as usize)
+            .checked_mul(3)
+            .ok_or("Loudness window overflow")?;
+        let mut history = VecDeque::new();
+        history
+            .try_reserve_exact(length)
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
             filters: (0..channels.max(1)).map(|_| (shelf, rumble)).collect(),
             weights,
-            block_energy: 0.0,
-            block_count: 0,
-            block_length: (rate as f64 / 10.0).round() as usize,
-            blocks: VecDeque::with_capacity(40),
-        }
+            history,
+            momentary: EnergyWindow::new((0.4 * f64::from(rate)).round().max(1.0) as usize),
+            short_term: EnergyWindow::new(length),
+        })
     }
 
     /// Measure the samples of the programme.
     fn measure(&mut self, samples: &[f64], channels: usize) {
-        for frame_index in 0..samples.len() / channels.max(1) {
-            for channel_index in 0..channels {
-                let value = samples[frame_index * channels + channel_index];
+        for frame in samples.chunks_exact(channels) {
+            let mut energy = 0.0;
+            for (channel_index, &value) in frame.iter().enumerate() {
                 let (shelf, rumble) = &mut self.filters[channel_index];
                 let weighted = rumble.process(shelf.process(value));
-                self.block_energy += weighted * weighted * self.weights[channel_index];
+                energy += weighted * weighted * self.weights[channel_index];
             }
-            self.block_count += 1;
-            if self.block_count >= self.block_length {
-                let mean = self.block_energy / self.block_count as f64;
-                self.blocks.push_back(mean);
-                while self.blocks.len() > 30 {
-                    self.blocks.pop_front();
-                }
-                self.block_energy = 0.0;
-                self.block_count = 0;
+            self.momentary.push(&self.history, energy);
+            self.short_term.push(&self.history, energy);
+            if self.history.len() == self.short_term.length {
+                self.history.pop_front();
             }
+            self.history.push_back(energy);
         }
     }
 
-    /// The loudness of the last four blocks, in loudness units.
     fn momentary(&self) -> f64 {
-        self.block_loudness(4)
+        self.momentary.loudness(self.history.len())
     }
 
-    /// The loudness of the last thirty blocks, in loudness units.
     fn short_term(&self) -> f64 {
-        self.block_loudness(30)
-    }
-
-    /// The loudness of the last blocks, in loudness units.
-    fn block_loudness(&self, count: usize) -> f64 {
-        let take = count.min(self.blocks.len());
-        if take == 0 {
-            return loudness_of(self.block_energy / self.block_count.max(1) as f64);
-        }
-        let sum: f64 = self.blocks.iter().rev().take(take).sum();
-        loudness_of(sum / take as f64)
+        self.short_term.loudness(self.history.len())
     }
 }
 
@@ -1497,8 +1517,6 @@ struct LoudnessStage {
     channels: usize,
     /// The measurement of the programme as it arrives.
     input_meter: LoudnessMeter,
-    /// The measurement of the programme as the desk hears it.
-    output_meter: LoudnessMeter,
     /// The scratch the channels of one frame are measured in.
     plane: Vec<f64>,
     /// The gain the ride is holding, in decibels.
@@ -1520,11 +1538,6 @@ struct LoudnessStage {
     detectors: Vec<TruePeakChannel>,
     /// The loudest true peak the limiter saw.
     true_peak: f64,
-    /// The true-peak detectors of the programme as it leaves the chain, one
-    /// per channel.
-    output_detectors: Vec<TruePeakDetector>,
-    /// The loudest true peak of the programme as it leaves the chain.
-    output_true_peak: f64,
 }
 
 impl LoudnessStage {
@@ -1536,8 +1549,7 @@ impl LoudnessStage {
         let ceiling = 10f64.powf(settings.ceiling_dbtp / 20.0);
         Ok(Self {
             channels,
-            input_meter: LoudnessMeter::new(rate, channels),
-            output_meter: LoudnessMeter::new(rate, channels),
+            input_meter: LoudnessMeter::new(rate, channels)?,
             plane: vec![0.0; channels.max(1)],
             ride_db: 0.0,
             ride_coefficient: 1.0 - (-1.0 / (ride_ms / 1000.0 * rate as f64)).exp(),
@@ -1552,8 +1564,6 @@ impl LoudnessStage {
                 .map(|_| TruePeakChannel::new(lookahead))
                 .collect::<R<_>>()?,
             true_peak: 0.0,
-            output_detectors: (0..channels).map(|_| TruePeakDetector::new()).collect(),
-            output_true_peak: 0.0,
         })
     }
 
@@ -1693,6 +1703,10 @@ pub struct VoiceChain {
     alignment: Vec<DelayLine>,
     /// The loudness stage of the programme.
     programme: Option<LoudnessStage>,
+    /// Output metering also runs when the ride and limiter are bypassed.
+    output_meter: LoudnessMeter,
+    output_detectors: Vec<TruePeakDetector>,
+    output_true_peak: f64,
     /// What the chain measured.
     report: VoiceChainReport,
 }
@@ -1715,6 +1729,9 @@ impl VoiceChain {
             de_esser_settings: None,
             alignment: Vec::new(),
             programme: None,
+            output_meter: LoudnessMeter::new(rate, channels)?,
+            output_detectors: (0..channels).map(|_| TruePeakDetector::new()).collect(),
+            output_true_peak: 0.0,
             report: VoiceChainReport::default(),
         };
         chain.apply(settings)?;
@@ -1932,6 +1949,22 @@ impl VoiceChain {
         if samples.is_empty() {
             return Ok(());
         }
+        self.apply_programme(samples)?;
+        self.output_meter.measure(samples, self.channels);
+        for frame in samples.chunks_exact(self.channels) {
+            for (detector, &sample) in self.output_detectors.iter_mut().zip(frame) {
+                let peak = detector.push(sample).unwrap_or_default().max(sample.abs());
+                self.output_true_peak = self.output_true_peak.max(peak);
+            }
+        }
+        self.report.momentary_lufs = self.output_meter.momentary();
+        self.report.short_term_lufs = self.output_meter.short_term();
+        self.report.true_peak_dbtp = 20.0 * self.output_true_peak.max(1e-12).log10();
+        Ok(())
+    }
+
+    // Files are metered after removing the delay and quantizing the PCM.
+    fn apply_programme(&mut self, samples: &mut [f64]) -> R<()> {
         let Some(stage) = self.programme.as_mut() else {
             return Ok(());
         };
@@ -2007,31 +2040,11 @@ impl VoiceChain {
             for channel_index in 0..channels {
                 samples[frame_index * channels + channel_index] *= gain;
             }
-
-            // The programme as it leaves the chain is measured with the same
-            // kernel, so the report states the peak the desk hears and not
-            // only the peak the limiter had to work against.
-            for channel_index in 0..channels {
-                let value = samples[frame_index * channels + channel_index];
-                if let Some(peak) = stage.output_detectors[channel_index].push(value) {
-                    stage.output_true_peak = stage.output_true_peak.max(peak);
-                }
-                stage.output_true_peak = stage.output_true_peak.max(value.abs());
-            }
-
-            // The programme as the desk hears it is measured for the report.
-            for channel_index in 0..channels {
-                stage.plane[channel_index] = samples[frame_index * channels + channel_index];
-            }
-            stage.output_meter.measure(&stage.plane, channels);
         }
-        self.report.momentary_lufs = stage.output_meter.momentary();
-        self.report.short_term_lufs = stage.output_meter.short_term();
         self.report.ride_db = stage.ride_db;
         self.report.limiter_db = 20.0 * stage.limiter_gain.max(1e-9).log10();
-        self.report.true_peak_dbtp = 20.0 * stage.output_true_peak.max(1e-12).log10();
         self.report.limiter_peak_dbtp = 20.0 * stage.true_peak.max(1e-12).log10();
-        Ok(())
+        self.check_samples(samples)
     }
 
     /// Run the whole chain over a recording and keep it in step with the
@@ -2055,6 +2068,11 @@ impl VoiceChain {
         if samples.is_empty() {
             return Err("The voice recording contains no samples".into());
         }
+        // A file is a new programme. Delay queues, filters and meter
+        // histories from an earlier file must not bleed into its opening.
+        if !self.output_meter.history.is_empty() {
+            *self = Self::new(self.rate, self.channels, &self.settings)?;
+        }
         let channels = self.channels;
         let delay = self
             .latency()
@@ -2065,10 +2083,18 @@ impl VoiceChain {
         tail.try_reserve_exact(delay).map_err(|e| e.to_string())?;
         tail.resize(delay, 0.0);
         self.process_source(0, samples)?;
-        self.process_programme(samples)?;
+        self.apply_programme(samples)?;
         if delay != 0 {
+            let floor = self.report.noise_floor_db;
+            let reduction = self.report.noise_reduction_db;
             self.process_source(0, &mut tail)?;
-            self.process_programme(&mut tail)?;
+            // Padding for the limiter must not replace a measured room
+            // floor with silence. Short clips need their first padded FFT.
+            if samples.len() / channels >= self.source_latency() {
+                self.report.noise_floor_db = floor;
+                self.report.noise_reduction_db = reduction;
+            }
+            self.apply_programme(&mut tail)?;
             let n = samples.len();
             let retained = n.saturating_sub(delay);
             if retained != 0 {
@@ -2099,10 +2125,9 @@ impl VoiceChain {
                 peak = self.recording_peak(samples);
             }
         }
-        let mut meter = LoudnessMeter::new(self.rate, channels);
-        meter.measure(samples, channels);
-        self.report.momentary_lufs = meter.momentary();
-        self.report.short_term_lufs = meter.short_term();
+        self.output_meter.measure(samples, channels);
+        self.report.momentary_lufs = self.output_meter.momentary();
+        self.report.short_term_lufs = self.output_meter.short_term();
         self.report.true_peak_dbtp = 20.0 * peak.max(1e-12).log10();
         Ok(())
     }
@@ -2372,6 +2397,84 @@ mod live_voice_chain_tests {
             loudest.0
         );
         assert!(loudest.1 > 0.1, "the sound must still be there");
+    }
+
+    #[test]
+    fn recording_meter_follows_the_mix_and_resets_between_files() {
+        let mut settings = VoicePreset::Off.settings();
+        settings.de_esser.enabled = true;
+        let hiss = sine(9_000.0, 0.08, 0.4);
+        for mix in [0.0, 0.5, 1.0] {
+            settings.de_esser.mix = mix;
+            let mut chain = VoiceChain::new(RATE, 1, &settings).unwrap();
+            let mut samples = hiss.clone();
+            chain.process_recording(&mut samples).unwrap();
+            let reduction = chain.report().sibilance_db;
+            if mix == 0.0 {
+                assert_eq!(reduction, 0.0);
+                assert_eq!(samples, hiss);
+            } else if mix == 0.5 {
+                assert!(reduction > 3.0 && reduction < 6.0, "{reduction}");
+            } else {
+                assert!(reduction > 9.0, "{reduction}");
+            }
+            let mut silence = vec![0.0; 75];
+            chain.process_recording(&mut silence).unwrap();
+            assert!(silence.iter().all(|&v| v == 0.0));
+            assert_eq!(chain.report().sibilance_db, 0.0);
+            assert!(chain.report().short_term_lufs < -150.0);
+        }
+    }
+
+    #[test]
+    fn live_and_file_meters_include_the_last_partial_block_in_bypass() {
+        let mut samples = vec![0.0; RATE as usize * 3];
+        samples.extend(sine(997.0, 0.05, 0.25));
+        let (mut shelf, mut rumble) = weighting_filters(f64::from(RATE));
+        let energy: f64 = samples
+            .iter()
+            .map(|&s| rumble.process(shelf.process(s)).powi(2))
+            .sum();
+        let expected_momentary = loudness_of(energy / (0.4 * f64::from(RATE)));
+        let expected_short = loudness_of(energy / (3.0 * f64::from(RATE)));
+        // Direct convolution at the non-silent end. An abrupt cut can
+        // produce an inter-sample peak above the original sine amplitude.
+        let phases = interpolation_phases();
+        let peak_at_end = |end: usize| {
+            let mut peak = 0.0_f64;
+            for i in RATE as usize * 3 - OVERSAMPLE_HALF..end {
+                for phase in &phases {
+                    let value: f64 = phase
+                        .iter()
+                        .enumerate()
+                        .map(|(tap, gain)| {
+                            gain * samples
+                                .get(i + tap - OVERSAMPLE_HALF)
+                                .copied()
+                                .unwrap_or(0.0)
+                        })
+                        .sum();
+                    peak = peak.max(value.abs());
+                }
+            }
+            20.0 * peak.log10()
+        };
+        let live_peak = peak_at_end(samples.len() - OVERSAMPLE_HALF);
+        let file_peak = peak_at_end(samples.len());
+        let mut live = VoiceChain::new(RATE, 1, &VoicePreset::Off.settings()).unwrap();
+        let mut file = VoiceChain::new(RATE, 1, &VoicePreset::Off.settings()).unwrap();
+        let original = samples.clone();
+        for block in samples.chunks_mut(317) {
+            live.process_programme(block).unwrap();
+        }
+        file.process_recording(&mut samples).unwrap();
+        assert_eq!(samples, original);
+        for reading in [live.report(), file.report()] {
+            assert!((reading.momentary_lufs - expected_momentary).abs() < 1e-9);
+            assert!((reading.short_term_lufs - expected_short).abs() < 1e-9);
+        }
+        assert!((live.report().true_peak_dbtp - live_peak).abs() < 1e-9);
+        assert!((file.report().true_peak_dbtp - file_peak).abs() < 1e-9);
     }
 
     #[test]

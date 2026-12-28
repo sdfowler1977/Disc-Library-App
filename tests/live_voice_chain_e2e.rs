@@ -126,6 +126,10 @@ fn programme() -> Vec<f64> {
 
 /// Write the programme as a wave the product reads back.
 fn write_wav(path: &Path, samples: &[f64]) {
+    write_wav_at_rate(path, samples, RATE);
+}
+
+fn write_wav_at_rate(path: &Path, samples: &[f64], rate: u32) {
     let bytes = (samples.len() * 2) as u32;
     let mut data = Vec::with_capacity(samples.len() * 2 + 44);
     data.extend_from_slice(b"RIFF");
@@ -134,8 +138,8 @@ fn write_wav(path: &Path, samples: &[f64]) {
     data.extend_from_slice(&16u32.to_le_bytes());
     data.extend_from_slice(&1u16.to_le_bytes());
     data.extend_from_slice(&(CHANNELS as u16).to_le_bytes());
-    data.extend_from_slice(&RATE.to_le_bytes());
-    data.extend_from_slice(&(RATE * CHANNELS as u32 * 2).to_le_bytes());
+    data.extend_from_slice(&rate.to_le_bytes());
+    data.extend_from_slice(&(rate * CHANNELS as u32 * 2).to_le_bytes());
     data.extend_from_slice(&(CHANNELS as u16 * 2).to_le_bytes());
     data.extend_from_slice(&16u16.to_le_bytes());
     data.extend_from_slice(b"data");
@@ -404,6 +408,65 @@ fn bypass_preserves_the_wave_and_reports_its_actual_peak() {
         .unwrap();
     let sample_peak = output.iter().copied().map(f64::abs).fold(0.0, f64::max);
     assert!(measured < -1.0 && measured >= 20.0 * sample_peak.log10() - 1e-8);
+}
+
+#[test]
+fn isolated_binary_handles_narrowband_speech_after_a_scoped_failure() {
+    let scratch = Scratch::new("narrowband");
+    let isolated = scratch.path().join("program");
+    fs::create_dir(&isolated).unwrap();
+    let built = Path::new(env!("CARGO_BIN_EXE_disc-library"));
+    let binary = isolated.join(built.file_name().unwrap());
+    fs::copy(built, &binary).unwrap();
+    let source = scratch.path().join("speech.wav");
+    let output = scratch.path().join("processed.wav");
+    let rate = 8_000;
+    let speech: Vec<_> = (0..rate)
+        .map(|i| VOICE * voice(f64::from(i) / f64::from(rate)))
+        .collect();
+    write_wav_at_rate(&source, &speech, rate);
+    let run = |operation: &str, fields: Value| {
+        Command::new(&binary)
+            .current_dir(&isolated)
+            .env("DISC_LIBRARY_DATA", scratch.data())
+            .arg(operation)
+            .arg(fields.to_string())
+            .output()
+            .unwrap()
+    };
+    let request = serde_json::json!({"source": source, "output": output, "voice_preset":"podcast"});
+    let mut invalid = request.clone();
+    invalid["voice_de_esser_split_hz"] = 5_500.into();
+    let refused = run("--live-voice-chain", invalid);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("voice_de_esser_split_hz"));
+    assert!(!output.exists());
+    let measured = scratch.path().join("loudness.wav");
+    let other = run(
+        "--audio-loudness",
+        serde_json::json!({"source":source, "output":measured}),
+    );
+    assert!(
+        other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&other.stderr)
+    );
+    assert_eq!(read_wav(&measured).2.len(), speech.len());
+    let result = run("--live-voice-chain", request);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let answer: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(answer["detail"]["tracks"][0]["de_esser_split_hz"], 3_000.0);
+    let (actual_rate, channels, samples) = read_wav(&output);
+    assert_eq!(
+        (actual_rate, channels, samples.len()),
+        (rate, 1, speech.len())
+    );
+    assert!(samples.iter().all(|s| s.is_finite()));
+    assert!(samples.iter().any(|s| s.abs() > 0.01));
 }
 
 #[test]

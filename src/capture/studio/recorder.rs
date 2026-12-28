@@ -437,6 +437,22 @@ fn replay_aux_kind_for_studio_track(track_id: u64) -> Option<ReplayKind> {
     }
 }
 
+// The stream can select a single source while the archive contains the
+// whole mix minus its excluded source. Use the same aligned archive as the
+// recording, even during the final drain. Never fill a delay gap with the
+// selected stream.
+fn replay_archive_bytes(
+    dsp: &AudioMixDspConfig,
+    tracks: &std::collections::BTreeMap<u64, AudioChunk>,
+    stream: Option<&[u8]>,
+) -> Option<Vec<u8>> {
+    if dsp.vod_track_enabled {
+        tracks.get(&dsp.vod_track_index).map(super::encoder::audio_packet_bytes)
+    } else {
+        stream.map(<[u8]>::to_vec)
+    }
+}
+
 /// Collect all auxiliary replay audio packets for one live capture tick so
 /// every enabled isolated track (Mic, VOD Clean, Desktop, and all active or
 /// configured scene source tracks `4..=N`, uncapped) flows into both the
@@ -1815,7 +1831,9 @@ fn run(
             let stream_bytes = aligned_stream
                 .as_ref()
                 .map(|(_, c)| super::encoder::audio_packet_bytes(c));
-            let vod_replay_bytes = stream_bytes.clone();
+            let vod_replay_bytes = replay_archive_bytes(
+                &audio_dsp, &aligned_extra_tracks, stream_bytes.as_deref(),
+            );
             (
                 aligned_program,
                 aligned_stream,
@@ -2249,11 +2267,11 @@ fn run(
             &mut program_aligner,
             &mut stream_aligner,
         )? {
-            let vod_tail_bytes = tail_stream_override
+            let stream_tail_bytes = tail_stream_override
                 .as_ref()
                 .map(super::encoder::audio_packet_bytes);
             if let Ok(mut guard) = stream_audio_override.lock() {
-                *guard = vod_tail_bytes.clone();
+                *guard = stream_tail_bytes.clone();
             }
             let mut tail_tracks = std::collections::BTreeMap::new();
             if !align_app_voice && (extra_track_bus.is_some() || replay_aux.is_some()) {
@@ -2314,11 +2332,13 @@ fn run(
                             bytes: stem.iter().flat_map(|s| ((s * 32768.0).round() as i16).to_le_bytes()).collect(),
                         });
                     }
-                } else if let Some(ref vod_bytes) = vod_tail_bytes {
+                } else if let Some(vod_bytes) = replay_archive_bytes(
+                    &audio_dsp, &tail_tracks, stream_tail_bytes.as_deref(),
+                ) {
                     tail_replay_packets.push(ReplayPacket {
                         kind: ReplayKind::AudioAux(2),
                         pts_ms: tail_pts_ms,
-                        bytes: vod_bytes.clone(),
+                        bytes: vod_bytes,
                     });
                 }
                 for (tid, chunk) in tail_tracks {
@@ -8990,6 +9010,49 @@ mod tests {
         assert_eq!(second, [vec![0.12, -0.22], vec![0.7, 0.8]]);
         let tail = aligned_application_stems(&mut queues, &[], Some(&[1.0; 4]), 4, 4, 4).unwrap();
         assert_eq!(tail, [vec![0.3, 0.4, 0.5, 0.6], vec![1.0; 4]]);
+    }
+
+    #[test]
+    fn live_voice_replay_uses_the_archive_mix_through_the_last_frame() {
+        let mut session = session();
+        let mut dsp = AudioMixDspConfig::from_registry(None);
+        let mut settings = disc_library::live_voice_chain::VoicePreset::Streaming.settings();
+        settings.loudness.enabled = false;
+        dsp.voice_chain = Some(settings);
+        dsp.limiter_enabled = false;
+        dsp.stream_audio_track = 2;
+        dsp.vod_track_enabled = true;
+        dsp.vod_track_index = 2;
+        let mut state = AudioMixDspState::default();
+        let delay = dsp.lookahead_frames();
+        let mut archive = ExtraTrackTimelineAligner::new_pre_delayed(delay, 0, 2, 48_000);
+        let mut program = LiveAudioTimelineAligner::new(delay, 0, 2, 48_000);
+        let mut stream = LiveAudioTimelineAligner::new(delay, 0, 2, 48_000);
+        let frames = delay + 77;
+        let chunk = |level| AudioChunk {
+            sample_rate: 48_000, channels: 2, samples: vec![level; frames * 2],
+        };
+        let desktop = chunk(1234);
+        let expected = super::super::encoder::audio_packet_bytes(&desktop);
+        let mixed = mix_scene_audio(&mut session, 0, Some(desktop), Some(chunk(-700)),
+            &Default::default(), &Default::default(), &dsp, &mut state, None).unwrap();
+        let mut tracks = std::collections::BTreeMap::new();
+        program.align_chunk(mixed.program.unwrap()).unwrap();
+        let (_, selected) = stream.align_chunk(mixed.stream_override.unwrap()).unwrap();
+        let selected = super::super::encoder::audio_packet_bytes(&selected);
+        assert!(replay_archive_bytes(&dsp, &tracks, Some(&selected)).is_none());
+        tracks.insert(2, archive.process_block(mixed.recorded_tracks.get(&2), frames).unwrap());
+        let mut bytes = replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap();
+        assert_ne!(bytes, selected);
+        let (_, _, separate) = drain_audio_dsp_tail(&mut state, &dsp, &mut program, &mut stream)
+            .unwrap().unwrap();
+        let selected = super::super::encoder::audio_packet_bytes(&separate.unwrap());
+        let tail = drain_archive_tail(&mut state, &dsp, 2).unwrap().unwrap();
+        tracks.insert(2, archive.align_pre_delayed_tail(tail).unwrap());
+        bytes.extend(replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap());
+        assert_eq!(bytes, expected);
+        dsp.vod_track_enabled = false;
+        assert_eq!(replay_archive_bytes(&dsp, &tracks, Some(&selected)).unwrap(), selected);
     }
 
     #[test]
