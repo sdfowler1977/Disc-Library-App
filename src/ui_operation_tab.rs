@@ -12200,6 +12200,66 @@ mod operation_tests {
         assert!(clip.is_file());
     }
 
+    #[test]
+    fn autopilot_panel_reviews_and_exports_a_real_clip_with_typed_settings() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("autopilot-export");
+        let clip = data.path.join("Review.m2v");
+        std::fs::write(&clip, generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 64, height: 32, aspect: VideoAspect::Ratio4x3, frame_count: 4,
+            telecined: false, letterboxed: false, luma_level: 104,
+        })).unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:autopilot").unwrap();
+        app.action("op:action:propose").unwrap();
+        app.action("op:field:source").unwrap();
+        app.input(clip.to_str().unwrap());
+        app.action("op:choice:target:keep").unwrap();
+        app.action("op:choice:encoder:software").unwrap();
+        app.action("op:toggle:peer_access").unwrap();
+        execute(&mut app, &mut canvas);
+        let staged = app.operation.last_response.clone().expect(&app.operation.result);
+        assert_eq!(staged["status"], "pending_acceptance");
+        app.action("op:action:accept").unwrap();
+        assert_eq!(app.operation.field("proposal_id"), staged["proposal_id"].as_str().unwrap());
+        let fields = app.operation.visible_fields();
+        let mut reached = std::collections::BTreeSet::new();
+        for page in 0..fields.len().div_ceil(9) {
+            app.action(&format!("op:fields:{page}")).unwrap();
+            app.draw(&mut canvas);
+            reached.extend(app.hits.iter().map(|hit| hit.action.clone()));
+        }
+        for action in ["op:field:crf", "op:field:frame_rate", "op:field:target_bitrate_kbps",
+            "op:toggle:constant_frame_rate", "op:toggle:execute"] {
+            assert!(reached.contains(action), "{action}");
+        }
+        app.action("op:choice:rate_control:crf").unwrap();
+        app.action("op:field:crf").unwrap();
+        app.input("19.7");
+        app.action("op:field:frame_rate").unwrap();
+        app.input("24000/1001");
+        app.action("op:toggle:execute").unwrap();
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:field:output"));
+        let output = data.path.join("Reviewed.mp4");
+        app.action("op:field:output").unwrap();
+        app.input(output.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        let saved = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(saved["execution"]["verified"], true);
+        assert_eq!(saved["execution"]["export"]["rate_control"], "crf");
+        assert_eq!(saved["execution"]["export"]["frame_rate"], "24000/1001");
+        assert_eq!(saved["plan"]["crf"], 19.7);
+        assert!(crate::media_pipeline::mp4::read_tracks(&output).unwrap().iter()
+            .any(|t| t.is_video() && t.sizes.len() >= 2));
+        app.action("op:action:plan").unwrap();
+        assert!(!app.operation.effective_bool("execute"));
+        assert_eq!(app.operation.field("output"), "");
+    }
+
     fn audio_panel_snapshot(canvas: &mut Canvas, name: &str) {
         if let Some(root) = std::env::var_os("DISC_AUDIO_PANEL_SNAPSHOTS") {
             let path = PathBuf::from(root).join(format!("{name}.png"));

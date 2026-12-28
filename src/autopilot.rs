@@ -3062,6 +3062,19 @@ pub(crate) fn validate_fields(fields: &serde_json::Map<String, Value>, defaults:
                 }
             }
         }
+        for key in fields.keys() {
+            let valid = match key.as_str() {
+                "proposal_id" => action == "accept",
+                "subject" => matches!(action, "accept" | "execute"),
+                "execute" => matches!(action, "plan" | "accept"),
+                "audio_sync_reference" | "output" => action == "execute"
+                    || (matches!(action, "plan" | "accept") && fields.get("execute") == Some(&Value::Bool(true))),
+                _ => true,
+            };
+            if !valid {
+                return Err(format!("Autopilot {action} does not take {key} without the corresponding operation"));
+            }
+        }
         if let Some(fmt) = fields.get("output_format").and_then(Value::as_str) {
             if !fmt.is_empty() && fmt != "auto" && OutputFormat::parse(fmt).is_none() {
                 return Err(format!("Unknown autopilot output_format {fmt:?}"));
@@ -3171,6 +3184,9 @@ fn apply_plan_overrides(
         edits.push("rate_control");
     }
     if let Some(passes) = input["passes"].as_u64() {
+        if passes == 2 && !matches!(plan.rate_control.as_str(), "vbr_1pass" | "vbr_2pass" | "vbr") {
+            return Err("Two passes require variable bitrate control".into());
+        }
         if passes == 2
             && (plan.rate_control == "vbr_1pass" || plan.rate_control == "vbr")
         {
@@ -3188,6 +3204,13 @@ fn apply_plan_overrides(
     if let Some(kbps) = input["max_bitrate_kbps"].as_u64() {
         plan.max_bitrate_kbps = Some(u32::try_from(kbps).map_err(|_| "Bitrate exceeds the supported range")?);
         edits.push("max_bitrate_kbps");
+    }
+    if (input.get("crf").is_some() && input.get("cqp").is_some())
+        || (input.get("rate_control").is_some()
+            && ((input.get("crf").is_some() && plan.rate_control != "crf")
+                || (input.get("cqp").is_some() && plan.rate_control != "cqp")))
+    {
+        return Err("The supplied quantizer conflicts with the selected rate control".into());
     }
     if let Some(crf) = input["crf"].as_f64() {
         if !crf.is_finite() || !(0.0..=51.0).contains(&crf) {
@@ -3208,6 +3231,12 @@ fn apply_plan_overrides(
             plan.rate_control = "cqp".to_owned();
         }
         edits.push("cqp");
+    }
+    if plan.rate_control != "crf" {
+        plan.crf_tenths = None;
+    }
+    if plan.rate_control != "cqp" {
+        plan.cqp = None;
     }
     if let Some(cfr) = input["constant_frame_rate"].as_bool() {
         plan.constant_frame_rate = cfr;
@@ -3853,15 +3882,6 @@ fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R
         };
 
     let _ = apply_plan_overrides(&mut plan, input, requested_format)?;
-    if requested_format.is_none() {
-        if let Some(ref out) = explicit_output {
-            if let Some(ext) = out.extension().and_then(|e| e.to_str()) {
-                if let Some(fmt) = OutputFormat::parse(ext) {
-                    plan.output_format = fmt;
-                }
-            }
-        }
-    }
     validate_plan_semantics(&obs, &plan, &compute)?;
 
     let (execution, quality) = run_execution_pipeline(

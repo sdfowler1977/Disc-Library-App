@@ -1570,3 +1570,80 @@ fn long_audio_source_propose_accept_execute_measures_bounded_snr_e2e() {
         exec["quality_metrics"]
     );
 }
+
+#[test]
+fn served_export_preserves_existing_outputs_and_reports_unwritable_learning_state() {
+    let scratch = Scratch::new("export-isolation");
+    let source = scratch.clip("Archive.m2v");
+    let output = scratch.path("Cut.mov");
+    let rpc = Rpc::start(&scratch);
+    // No reports, test manifests, prior receipts, or recipe database are required.
+    let proposal = rpc.tool("autopilot", json!({
+        "action":"propose", "source":source, "target":"keep", "peer_access":false,
+        "encoder":"software", "rate_control":"crf", "crf":17.4, "frame_rate":"30000/1001"
+    }));
+    let accept = json!({
+        "action":"accept", "proposal_id":proposal["proposal_id"], "execute":true, "output":output
+    });
+    fs::write(&output, b"existing user media").unwrap();
+    let failed = rpc.reply("mcp", "autopilot", accept.clone());
+    assert!(failed.get("error").is_some(), "{failed}");
+    assert_eq!(fs::read(&output).unwrap(), b"existing user media");
+    assert_eq!(rpc.tool("autopilot", json!({"action":"status"}))["filed"], 0);
+    assert!(rpc.listed().contains(&"memory_budget".to_owned()));
+    assert!(rpc.tool("memory_budget", json!({"action":"status"})).is_object());
+
+    fs::rename(&output, scratch.path("Original.mov")).unwrap();
+    fs::create_dir_all(scratch.path("autopilot/recipe-history.json")).unwrap();
+    let accepted = rpc.tool("autopilot", accept.clone());
+    let execution = &accepted["execution"];
+    assert_eq!(execution["verified"], true, "{accepted}");
+    assert_eq!(execution["output_format"], "mov");
+    assert_eq!(execution["output_path"], json!(output));
+    assert_eq!(execution["export"]["frame_rate"], "30000/1001");
+    assert!((execution["export"]["crf"].as_f64().unwrap() - 17.4).abs() < 0.001);
+    assert!(execution["verified_video"]["frames"].as_u64().unwrap() > 0);
+    assert_eq!(execution["quality_measured"], true);
+    assert_eq!(accepted["recipe_history"]["recorded"], false);
+    assert!(accepted["recipe_history"]["reason"].is_string());
+    let bytes = fs::read(&output).unwrap();
+    assert_eq!(execution["sha256"], hex(&Sha256::digest(&bytes)));
+    assert_eq!(&bytes[4..8], b"ftyp");
+    let saved: Value = serde_json::from_slice(
+        &fs::read(accepted["decision_document"].as_str().unwrap()).unwrap()
+    ).unwrap();
+    assert_eq!(saved["execution"], *execution);
+    let repeated = rpc.reply("mcp", "autopilot", json!({
+        "action":"execute", "subject":"Archive", "output":output
+    }));
+    assert!(repeated.get("error").is_some(), "{repeated}");
+    assert_eq!(fs::read(output).unwrap(), bytes);
+    assert_eq!(rpc.tool("autopilot", json!({"action":"status"}))["filed"], 1);
+}
+
+#[test]
+fn acceptance_needs_one_live_source_and_one_unambiguous_proposal() {
+    let scratch = Scratch::new("proposal-selection");
+    let source = scratch.clip("Film.m2v");
+    let first = scratch.autopilot(json!({
+        "action":"propose", "source":source, "peer_access":false, "target":"keep",
+        "target_bitrate_kbps":600_000, "frame_rate":"300"
+    }));
+    assert_eq!(first["plan"]["target_bitrate_kbps"], 600_000);
+    assert_eq!(first["plan"]["frame_rate"], "300");
+    let other = scratch.clip("Short.m2v");
+    let second = scratch.autopilot(json!({
+        "action":"propose", "source":other, "peer_access":false, "target":"keep"
+    }));
+    assert!(scratch.refused(&["--autopilot","accept"]).contains("proposal_id"));
+    fs::rename(&source, scratch.path("Moved.m2v")).unwrap();
+    let failure = scratch.refused(&["--autopilot","accept",
+        &json!({"proposal_id":first["proposal_id"]}).to_string()]);
+    assert!(failure.contains("source file"), "{failure}");
+    assert!(!scratch.journal().exists());
+    let accepted = scratch.autopilot(json!({
+        "action":"accept", "proposal_id":second["proposal_id"]
+    }));
+    assert_eq!(accepted["subject"], "Short");
+    assert_eq!(scratch.autopilot(json!({"action":"status"}))["pending_proposals"].as_array().unwrap().len(), 1);
+}

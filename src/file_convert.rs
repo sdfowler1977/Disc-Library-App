@@ -655,7 +655,10 @@ fn parse_export_rate_control(
         }
         "cbr" | "constant" => Ok(("cbr".into(), RateControlMode::Cbr, 1)),
         "cqp" | "qp" => {
-            let qp = exp.cqp.unwrap_or(18).min(51);
+            let qp = exp.cqp.unwrap_or(18);
+            if qp > 51 {
+                return Err("CQP must be between 0 and 51".into());
+            }
             Ok(("cqp".into(), RateControlMode::Cqp { qp }, 1))
         }
         "crf" => {
@@ -798,26 +801,16 @@ fn encode_video_with_export_settings(
     // Exact rational CFR cadence resampling: map output frame indices onto
     // source frames when target CFR differs from source frame rate.
     let src_count = clip.frames.len();
-    let out_frame_indices: Vec<usize> = if (out_fps_num as u64) * (src_fps_den as u64)
-        == (src_fps_num as u64) * (out_fps_den as u64)
-    {
-        (0..src_count).collect()
-    } else {
-        let out_count = (((src_count as u128)
-            * u128::from(src_fps_den)
-            * u128::from(out_fps_num))
-            / (u128::from(src_fps_num.max(1)) * u128::from(out_fps_den.max(1))))
-        .max(1) as usize;
-        (0..out_count)
-            .map(|i| {
-                let src_idx = ((i as u128)
-                    * u128::from(out_fps_den)
-                    * u128::from(src_fps_num))
-                    / (u128::from(out_fps_num.max(1)) * u128::from(src_fps_den.max(1)));
-                (src_idx as usize).min(src_count - 1)
-            })
-            .collect()
-    };
+    let count = (src_count as u128 * u128::from(src_fps_den) * u128::from(out_fps_num))
+        / (u128::from(src_fps_num) * u128::from(out_fps_den));
+    let out_count = usize::try_from(count.max(1)).map_err(|_| "Output frame count overflow")?;
+    let pixels = u64::from(target_w) * u64::from(target_h);
+    let frame_bytes = pixels.checked_add(pixels / 2)
+        .and_then(|n| n.checked_add(std::mem::size_of::<[Vec<u8>; 3]>() as u64))
+        .and_then(|n| n.checked_mul(out_count as u64))
+        .ok_or("Output frame storage exceeds addressable memory")?;
+    let yolo = crate::memory_budget::shared_config().mode.is_yolo();
+    let _frames = crate::memory_budget::BudgetLease::reserve("export pictures", frame_bytes, yolo)?;
 
     // Prepare YUV420p frames (with optional cleanup & rescaling).
     let cleanup_cfg = if req.quality.cleanup() {
@@ -834,9 +827,13 @@ fn encode_video_with_export_settings(
     };
     let need_scale = clip.width != target_w as usize || clip.height != target_h as usize;
 
-    let mut yuv_frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> =
-        Vec::with_capacity(out_frame_indices.len());
-    for (idx, &src_i) in out_frame_indices.iter().enumerate() {
+    let mut yuv_frames: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+    yuv_frames.try_reserve_exact(out_count)
+        .map_err(|e| format!("Cannot reserve export frames: {e}"))?;
+    for idx in 0..out_count {
+        let source_index = (idx as u128 * u128::from(out_fps_den) * u128::from(src_fps_num))
+            / (u128::from(out_fps_num) * u128::from(src_fps_den));
+        let src_i = source_index.min((src_count - 1) as u128) as usize;
         let (mut y, mut u, mut v) =
             media_pipeline::color::rgb24_to_yuv420p(&clip.frames[src_i], clip.width, clip.height)?;
         if !cleanup_cfg.is_empty() {
@@ -870,7 +867,7 @@ fn encode_video_with_export_settings(
             v = sv;
         }
         yuv_frames.push((y, u, v));
-        progress(0.25 * (idx + 1) as f32 / out_frame_indices.len().max(1) as f32)?;
+        progress(0.25 * (idx + 1) as f32 / out_count as f32)?;
     }
 
     let timestamp = |i: usize, scale: u64| -> u64 {
@@ -930,7 +927,7 @@ fn encode_video_with_export_settings(
         &tags,
         &chapters,
     )?;
-    writer.set_yolo(crate::memory_budget::shared_config().mode.is_yolo())?;
+    writer.set_yolo(yolo)?;
     if fmt == TargetFormat::Mov {
         writer.set_brand(mp4::Mp4Brand::QuickTime);
     }
@@ -1180,11 +1177,12 @@ fn encode_video_with_export_settings(
     let mut audio_resync_applied = false;
     let mut audio_resync_offset_ms = req.export.audio_resync_ms.unwrap_or(0);
     let mut audio_speed_ratio = req.export.audio_speed_ratio.unwrap_or(1.0);
-    let wants_resync = !clip.audio.is_empty()
-        && live_codec == LiveVideoCodec::H264
-        && (req.export.audio_sync_reference.is_some()
-            || audio_resync_offset_ms != 0
-            || (audio_speed_ratio - 1.0).abs() > 1e-6);
+    let wants_resync = req.export.audio_sync_reference.is_some()
+        || audio_resync_offset_ms != 0
+        || (audio_speed_ratio - 1.0).abs() > 1e-6;
+    if wants_resync && (clip.audio.is_empty() || live_codec != LiveVideoCodec::H264) {
+        return Err("Audio resync requires an audio track and H.264 video".into());
+    }
     if wants_resync {
         if let Some(ref ref_path) = req.export.audio_sync_reference {
             let (est, rep) = media_pipeline::audio_sync::auto_resync_mp4_from_reference(
@@ -1250,8 +1248,14 @@ fn encode_video_with_export_settings(
         passes_executed: passes,
         target_bitrate_kbps: target_kbps,
         max_bitrate_kbps: max_kbps,
-        crf: req.export.crf,
-        cqp: req.export.cqp,
+        crf: match rc_mode {
+            media_pipeline::h264::RateControlMode::CrfTenths { crf_tenths } => Some(f32::from(crf_tenths) / 10.0),
+            _ => None,
+        },
+        cqp: match rc_mode {
+            media_pipeline::h264::RateControlMode::Cqp { qp } => Some(qp),
+            _ => None,
+        },
         constant_frame_rate: req.export.constant_frame_rate || req.export.frame_rate.is_some(),
         frame_rate_num: out_fps_num,
         frame_rate_den: out_fps_den,
