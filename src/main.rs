@@ -37,6 +37,7 @@ mod drive_widgets;
 mod color_scopes;
 mod motion_tracking_masks;
 mod loudness_normalizer;
+mod audio_reverb;
 mod clip_color_match;
 mod audio_fingerprint;
 mod command;
