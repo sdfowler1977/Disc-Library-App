@@ -6627,7 +6627,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui && !matches!(name, "desktop_audio_loopback" | "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6983,6 +6983,22 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 }
             }
             fields.insert(field.into(), value);
+        }
+    }
+    if name == "desktop_audio_loopback" {
+        // Device-only selection must not reset the Studio clock or layout. Native
+        // capture must not pass built-in stereo defaults as process format hints.
+        let native = explicit.get("native_format").or_else(|| fields.get("native_format"))
+            .and_then(Value::as_bool).unwrap_or(false);
+        if native || request["action"] == "select" {
+            for key in ["sample_rate", "channels"] {
+                if !explicit.contains_key(key) && (native || origin == Origin::BuiltInDefault) {
+                    fields.remove(key);
+                }
+            }
+        }
+        if explicit.contains_key("device_name") && !explicit.contains_key("device") {
+            fields.remove("device");
         }
     }
     // A constant in the request replaces a saved curve/segment list. A curve

@@ -1634,6 +1634,18 @@ fn encode_pcm_chunk(samples: &[f32], bit_depth: u16, scratch: &mut Vec<u8>) {
     }
 }
 
+/// Keep the previous recording intact until the new header and data are complete.
+/// The temporary file is created exclusively beside its destination for atomic rename.
+struct PendingWave(PathBuf);
+
+impl Drop for PendingWave {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+
 /// Streaming WAV / RF64 (EBU Tech 3306) disk writer.
 ///
 /// Writes encoded PCM directly through a bounded `BufWriter<File>` without
@@ -1654,7 +1666,7 @@ pub struct StreamingWavWriter {
     data_bytes: u64,
     frames_written: u64,
     scratch: Vec<u8>,
-    finalized: bool,
+    pending: PendingWave,
 }
 
 impl StreamingWavWriter {
@@ -1708,12 +1720,19 @@ impl StreamingWavWriter {
                 std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", path.display()))?;
             }
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if path.file_name().is_none() || path.is_dir() || path.metadata().is_ok_and(|m| m.permissions().readonly()) {
+            return Err(format!("{} is not a writable audio file", path.display()));
+        }
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let (file, pending) = loop {
+            let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+            let tmp = path.with_file_name(format!(".desktop-audio-{}-{nonce}.part", std::process::id()));
+            match OpenOptions::new().create_new(true).write(true).open(&tmp) {
+                Ok(file) => break (file, PendingWave(tmp)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        };
         let mut writer = BufWriter::with_capacity(write_buffer_bytes, file);
         let initial_header = Self::build_header(
             sample_rate,
@@ -1742,7 +1761,7 @@ impl StreamingWavWriter {
             data_bytes: 0,
             frames_written: 0,
             scratch: Vec::new(),
-            finalized: false,
+            pending,
         })
     }
 
@@ -1929,7 +1948,9 @@ impl StreamingWavWriter {
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
         file.flush()
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
-        self.finalized = true;
+        fs::rename(&self.pending.0, &self.path)
+            .map_err(|e| format!("Publish {}: {e}", self.path.display()))?;
+        self.pending.0.clear();
         let total = self
             .header_len()
             .saturating_add(self.data_bytes)
@@ -2239,7 +2260,6 @@ fn capture_stream(
                 peak_memory_bytes = peak_memory_bytes.max(observed_peak_bytes);
                 if observed_peak_bytes > budget_lease.host_bytes() {
                     if let Err(err) = budget_lease.resize(&policy, observed_peak_bytes) {
-                        let _ = writer.finalize();
                         return Err(err);
                     }
                     peak_reserved_bytes = peak_reserved_bytes.max(budget_lease.host_bytes());
@@ -2302,10 +2322,7 @@ fn capture_stream(
                     std::thread::park_timeout(poll_sleep.min(wait));
                 }
             }
-            Err(error) => {
-                let _ = writer.finalize();
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         }
     }
 
@@ -2320,10 +2337,10 @@ fn capture_stream(
         }
     }
     let frames = writer.frames_written();
-    let (bytes, actual_wav_format) = writer.finalize()?;
-    if captured_dst_frames == 0 || frames == 0 || frames <= offset_frames_signed.max(0) as u64 {
+    if captured_dst_frames == 0 || frames <= offset_frames_signed.max(0) as u64 {
         return Err("Desktop audio capture produced no source frames".into());
     }
+    let (bytes, actual_wav_format) = writer.finalize()?;
     if let Some(p) = progress {
         p.record(frames, bytes, peak);
         p.record_memory(0, peak_memory_bytes, peak_reserved_bytes);
@@ -2642,8 +2659,14 @@ fn start_worker(
     }
     request.label = label.clone();
     let _lifecycle = lock(lifecycle_lock());
-    if let Some(old) = lock(sessions()).remove(&label) {
-        let _ = finish_and_join_session(old);
+    let output = std::path::absolute(&request.output).map_err(|e| e.to_string())?;
+    for (other_label, active) in lock(sessions()).iter() {
+        let active = lock(active);
+        if other_label != &label && active.is_running()
+            && std::path::absolute(&active.output).is_ok_and(|p| p == output)
+        {
+            return Err(format!("Output is in use by desktop audio session {other_label}"));
+        }
     }
 
     // Open and drive the platform audio source entirely on its dedicated worker
@@ -2703,6 +2726,11 @@ fn start_worker(
                 &worker_stop,
                 Some(&worker_progress),
                 || {
+                    // A rejected replacement must leave the current session recording.
+                    let previous = lock(sessions()).remove(&worker_label);
+                    if let Some(previous) = previous {
+                        let _ = finish_and_join_session(previous);
+                    }
                     opened = true;
                     let _ = ready_tx.send(Ok((
                         describe.clone(),
@@ -2903,7 +2931,7 @@ pub fn session_status(label: &str) -> R<Value> {
         .ok_or_else(|| format!("no desktop audio session {label}"))?;
     let guard = lock(&session);
     let captured = lock(&guard.report).clone();
-    let is_running = guard.is_running();
+    let is_running = captured.is_none() && guard.running.load(Ordering::Acquire);
     let (frames, bytes, peak, current_memory_bytes, peak_memory_bytes, reserved_memory_bytes) =
         guard.progress.snapshot();
     Ok(json!({
@@ -3181,9 +3209,12 @@ mod tests {
         assert!(session_status(label).is_err());
         request.output = dir.join("empty.wav");
         request.sync_offset_ms = 20.0;
+        write_wav(&request.output, &[0.5, -0.25], 48_000, 2, 16).unwrap();
+        let original = fs::read(&request.output).unwrap();
         let mut source = FixtureSource::tone(0.1, 48_000, 2, 440.0, 0.2);
         source.buffer.clear();
         assert!(capture_to_file(&source, &request, Some(Duration::from_millis(15)), &AtomicBool::new(false)).is_err());
+        assert_eq!(fs::read(request.output).unwrap(), original);
     }
 
     #[test]
