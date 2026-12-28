@@ -3011,7 +3011,11 @@ fn format_desktop_audio_loopback_lines(response: &OperationValue) -> Vec<String>
             let def = if dev["is_default"] == true { " [default]" } else { "" };
             push_wrapped(
                 &mut lines,
-                format!("  [{kind}] {name} ({ch}ch @ {rate} Hz{pid}){def}"),
+                if ch == 0 || rate == 0 {
+                    format!("  [{kind}] {name} (format unavailable{pid}){def}")
+                } else {
+                    format!("  [{kind}] {name} ({ch}ch @ {rate} Hz{pid}){def}")
+                },
             );
         }
     }
@@ -9895,10 +9899,17 @@ impl App {
                 } else {
                     "Output".to_owned()
                 };
-                let label = format!("{kind}  ?  {name}  ?  {} ch at {} Hz", device["channels"], device["sample_rate"]);
+                let rate = device["sample_rate"].as_u64().unwrap_or(0);
+                let channels = device["channels"].as_u64().unwrap_or(0);
+                let format = if channels == 0 || rate == 0 {
+                    "Format unavailable".to_owned()
+                } else {
+                    format!("{channels} ch at {rate} Hz")
+                };
+                let label = format!("{kind}  \u{b7}  {name}  \u{b7}  {format}");
                 (format!("op:desktop-source:{index}"), label)
             }).collect();
-        let heading = format!("Choose a source  ?  Page {} of {}", page + 1, count.div_ceil(per_page));
+        let heading = format!("Choose a source  \u{b7}  Page {} of {}", page + 1, count.div_ceil(per_page));
         c.txt(x + 24, y, width - 224, &heading, 14, true, WHITE);
         if page > 0 {
             self.btn(c, x + width - 178, y, 70, 32, &format!("op:jobs:{}", page - 1), "Back", 0);

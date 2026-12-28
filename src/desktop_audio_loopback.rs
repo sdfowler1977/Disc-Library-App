@@ -15,7 +15,7 @@ use crate::studio_audio_mixer::{Block, MixReport, Mixer, TrackSettings};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(test)]
@@ -1603,14 +1603,15 @@ fn format_params(bit_depth: u16) -> R<(u16, usize)> {
     }
 }
 
-fn encode_pcm_chunk(samples: &[f32], bit_depth: u16, scratch: &mut Vec<u8>) {
+fn encode_pcm_chunk(samples: &[f32], bit_depth: u16, scratch: &mut Vec<u8>) -> R<()> {
     scratch.clear();
     let bps = match bit_depth {
         16 => 2,
         24 => 3,
         _ => 4,
     };
-    scratch.reserve(samples.len() * bps);
+    let bytes = samples.len().checked_mul(bps).ok_or("PCM packet size overflow")?;
+    scratch.try_reserve_exact(bytes).map_err(|e| format!("PCM packet: {e}"))?;
     match bit_depth {
         16 => {
             for &sample in samples {
@@ -1632,6 +1633,40 @@ fn encode_pcm_chunk(samples: &[f32], bit_depth: u16, scratch: &mut Vec<u8>) {
             }
         }
     }
+    Ok(())
+}
+
+// The write buffer is user-sized, including in uncapped mode. Reserve it
+// fallibly so an impossible request cannot abort unrelated live sessions.
+struct WaveBuffer {
+    file: File,
+    bytes: Vec<u8>,
+}
+
+impl WaveBuffer {
+    fn new(file: File, capacity: usize) -> R<Self> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(capacity).map_err(|e| format!("WAV write buffer: {e}"))?;
+        Ok(Self { file, bytes })
+    }
+
+    fn write_all(&mut self, block: &[u8]) -> std::io::Result<()> {
+        if block.len() > self.bytes.capacity() - self.bytes.len() {
+            self.flush()?;
+        }
+        if block.len() >= self.bytes.capacity() {
+            self.file.write_all(block)
+        } else {
+            self.bytes.extend_from_slice(block);
+            Ok(())
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.file.write_all(&self.bytes)?;
+        self.bytes.clear();
+        Ok(())
+    }
 }
 
 /// Keep the previous recording intact until the new header and data are complete.
@@ -1648,14 +1683,14 @@ impl Drop for PendingWave {
 
 /// Streaming WAV / RF64 (EBU Tech 3306) disk writer.
 ///
-/// Writes encoded PCM directly through a bounded `BufWriter<File>` without
+/// Writes encoded PCM directly through a configurable buffer without
 /// retaining audio samples in memory. In `Auto` mode it reserves a 36-byte
 /// `JUNK` placeholder chunk at the head of the file so finalization patches
 /// standard RIFF/WAVE headers for recordings under 4 GiB and upgrades in-place
 /// to 64-bit RF64 (`ds64`) for recordings exceeding 4 GiB in O(1) time.
 pub struct StreamingWavWriter {
     path: PathBuf,
-    writer: BufWriter<File>,
+    writer: WaveBuffer,
     sample_rate: u32,
     channels: u16,
     bit_depth: u16,
@@ -1733,7 +1768,7 @@ impl StreamingWavWriter {
                 Err(e) => return Err(format!("{}: {e}", path.display())),
             }
         };
-        let mut writer = BufWriter::with_capacity(write_buffer_bytes, file);
+        let mut writer = WaveBuffer::new(file, write_buffer_bytes)?;
         let initial_header = Self::build_header(
             sample_rate,
             channels,
@@ -1858,7 +1893,7 @@ impl StreamingWavWriter {
             return Ok(());
         }
         let usable = &samples[..frames * ch];
-        encode_pcm_chunk(usable, self.bit_depth, &mut self.scratch);
+        encode_pcm_chunk(usable, self.bit_depth, &mut self.scratch)?;
         let next_bytes = self
             .data_bytes
             .checked_add(self.scratch.len() as u64)
@@ -1941,18 +1976,19 @@ impl StreamingWavWriter {
             self.frames_written,
             use_rf64,
         );
-        let file = self.writer.get_mut();
+        let file = &mut self.writer.file;
         file.seek(SeekFrom::Start(0))
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
         file.write_all(&header)
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
         file.flush()
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
+        let header_len = self.header_len();
+        drop(self.writer);
         fs::rename(&self.pending.0, &self.path)
             .map_err(|e| format!("Publish {}: {e}", self.path.display()))?;
         self.pending.0.clear();
-        let total = self
-            .header_len()
+        let total = header_len
             .saturating_add(self.data_bytes)
             .saturating_add(if pad_byte { 1 } else { 0 });
         let label = if use_rf64 { "rf64" } else { "wav" };
@@ -3195,6 +3231,7 @@ mod tests {
         let raw = fs::read(&path).unwrap();
         assert!(raw.ends_with(&[1.25f32.to_le_bytes(), (-1.5f32).to_le_bytes()].concat()));
         assert!(StreamingWavWriter::create(&path, 96_000, u16::MAX, 32, WavFormatMode::Auto, 128).is_err());
+        assert!(StreamingWavWriter::create(&path, 48_000, 2, 16, WavFormatMode::Auto, isize::MAX as usize).is_err());
         assert_eq!(fs::read(path).unwrap(), raw);
     }
 

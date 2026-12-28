@@ -542,6 +542,16 @@ fn session_lifecycle_handles_timed_completion_and_duplicate_label_replacement() 
         std::thread::sleep(Duration::from_millis(5));
     }
 
+    // A second writer or a rejected replacement must leave the original live.
+    for (other, path) in [
+        (format!("{label}-other"), out2.clone()),
+        (label.clone(), scratch.path().to_path_buf()),
+    ] {
+        let request = CaptureRequest::simple(path, 48_000, 2, 16, 0.0, other.clone());
+        let source = TestToneSource::tone(0.1, 48_000, 2, 660.0, 0.5);
+        assert!(start_with_source(other, request, Box::new(source), None).is_err());
+        assert_eq!(session_status(&label).unwrap()["running"], true);
+    }
     let out3 = scratch.path().join("second_replacement.wav");
     let req3 = CaptureRequest::simple(out3.clone(), 48_000, 2, 16, 0.0, label.clone());
     start_with_source(
@@ -720,7 +730,16 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(status["studio_selection"]["resource_mode"], "performance");
     assert_eq!(status["sessions"], json!([]));
 
-    // source_switch accepts Windows WASAPI-style GUIDs and PipeWire-style names for audio_output & app_audio.
+    // A missing application selector must not publish an unusable layer.
+    let (code, missing) = server.post_rpc(&json!({
+        "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+        "params": {"name": "source_switch", "arguments": {
+            "kind": "app_audio", "layer": "MissingAudio"
+        }}
+    }));
+    assert!(code >= 400 || missing["result"]["isError"] == true || missing.get("error").is_some(), "{missing}");
+
+    // Both endpoint IDs and application selectors must survive scene publication.
     let (code, sw_resp) = server.post_rpc(&json!({
         "jsonrpc": "2.0",
         "id": 4,
@@ -737,7 +756,12 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(code, 200, "{sw_resp}");
     assert_ne!(sw_resp["result"]["isError"], json!(true), "{sw_resp}");
 
-    assert!(sw_resp["result"]["content"][0]["text"].as_str().is_some(), "{sw_resp}");
+    let scene: Value = serde_json::from_str(sw_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let layers = scene["layers"].as_array().unwrap();
+    assert!(!layers.iter().any(|layer| layer["name"] == "MissingAudio"));
+    assert!(layers.iter().any(|layer| layer["name"] == "DesktopLoopback"
+        && layer["kind"] == "audio_output"
+        && layer["source"] == "{0.0.0.00000000}.{aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee}"), "{scene}");
     let (code, app_resp) = server.post_rpc(&json!({
         "jsonrpc": "2.0",
         "id": 5,
@@ -754,7 +778,10 @@ fn cli_and_served_mcp_execute_desktop_audio_loopback_and_studio_source_switch_e2
     assert_eq!(code, 200, "{app_resp}");
     assert_ne!(app_resp["result"]["isError"], json!(true), "{app_resp}");
 
-    assert!(app_resp["result"]["content"][0]["text"].as_str().is_some(), "{app_resp}");
+    let scene: Value = serde_json::from_str(app_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(scene["layers"].as_array().unwrap().iter().any(|layer| layer["name"] == "GameAudio"
+        && layer["kind"] == "app_audio"
+        && layer["source"] == format!("pid:{}", std::process::id())), "{scene}");
 
     // Windows per-process loopback E2E via CLI & served MCP:
     // - dead PID surfaces an explicit error (never silently falls back to desktop monitor)

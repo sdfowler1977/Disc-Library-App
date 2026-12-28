@@ -2596,7 +2596,7 @@ pub fn wasapi_application_sessions() -> R<Vec<WasapiApplicationSession>> {
         }
         let device_id = com_device_id(&device);
         let (channels, sample_rate, bits_per_sample, channel_mask) =
-            com_device_mix_format(&device).unwrap_or((2, 48_000, 32, 0));
+            com_device_mix_format(&device).unwrap_or((0, 0, 0, 0));
 
         let mut mgr = Com::default();
         if vcall!(

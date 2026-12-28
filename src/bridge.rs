@@ -3718,6 +3718,9 @@ impl Studio {
                     endpoint.to_string()
                 }
                 (SourceKind::Srt, None) => return Err("SRT source needs an endpoint".into()),
+                (SourceKind::ApplicationAudio, None) => {
+                    return Err("Application audio needs a process identifier or application name".into());
+                }
                 (SourceKind::AudioOutput | SourceKind::ApplicationAudio, Some(raw)) => {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
