@@ -316,6 +316,8 @@ pub enum Unit {
     Nits,
     /// A dimensionless ratio.
     Ratio,
+    /// An angle in degrees.
+    Degrees,
 }
 
 impl Unit {
@@ -341,6 +343,7 @@ impl Unit {
             Unit::Megabytes => "megabytes",
             Unit::Nits => "nits",
             Unit::Ratio => "ratio",
+            Unit::Degrees => "degrees",
         }
     }
 }
@@ -915,6 +918,8 @@ pub enum Rule {
     Boolean,
     /// Any whole number, positive, negative or zero.
     AnyInt,
+    /// Any finite number, positive, negative or zero.
+    AnyFloat,
     /// A number larger than zero.
     Positive,
     /// A positive count that fits in an unsigned 32-bit integer.
@@ -1007,6 +1012,12 @@ impl Rule {
         }
         match self {
             Rule::Boolean | Rule::AnyInt => Ok(()),
+            Rule::AnyFloat => match value {
+                SettingValue::Float(v) if !v.is_finite() => {
+                    Err("the value must be a finite number".to_owned())
+                }
+                _ => Ok(()),
+            },
             Rule::Positive => match value {
                 SettingValue::Int(v) if *v <= 0 => {
                     Err("the value must be larger than zero".to_owned())
@@ -4693,6 +4704,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
     (
+        "spherical_video",
+        "Spherical video: inspect, preview, still, stabilize, reframe or convert 360/180 footage (source or source_path, output, source_projection, projection, stereo, stereo_half_size, swapped_eyes, view_yaw, view_pitch, view_roll, view_fov, start_seconds, duration_seconds, width, height, fps, bitrate_kbps, workers, horizon_strength, horizon_smoothing, horizon_max_roll, keyframe_interpolation, bezier_x1, bezier_y1, bezier_x2, bezier_y2, view_keyframes, overlay_text, overlay_color, overlay_yaw, overlay_pitch, overlay_scale, overlay_opacity, overlay_image, write_metadata)",
+        "{}",
+    ),
+    (
         "midi_control",
         "MIDI control-surface mapping for studio and library actions (devices, state, profiles, actions, profile_save, profile_delete, profile_activate, profile_export, profile_import, bind, unbind, learn_start, learn_cancel, feedback, run, listen)",
         "{}",
@@ -4887,6 +4903,142 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         SettingValue::Text("auto".into()),
         Rule::Choice(&["auto", "gpu", "npu", "cpu"]),
         BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.source_projection", "Untagged source projection (auto follows projection)", ValueType::Text, Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "equirectangular", "half_equirectangular", "cubemap", "mesh"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.projection", "Output projection and fallback for untagged footage", ValueType::Text, Unit::Choice,
+        SettingValue::Text("equirectangular".into()),
+        Rule::Choice(&["equirectangular", "half_equirectangular", "cubemap", "mesh"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.stereo", "Packing of the two eyes in one frame", ValueType::Text, Unit::Choice,
+        SettingValue::Text("monoscopic".into()),
+        Rule::Choice(&["monoscopic", "side_by_side", "top_bottom"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.stereo_half_size", "Each eye occupies half of its slot, centred", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.swapped_eyes", "The left and right eyes are exchanged in the source", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_yaw", "Starting heading of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_pitch", "Starting tilt of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_roll", "Starting roll of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.view_fov", "Field of view of the rendered view in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(90.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.start_seconds", "First source second the operation reads", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(0.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.duration_seconds", "Seconds read from the source (zero to the end)", ValueType::Float, Unit::Seconds,
+        SettingValue::Float(0.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.width", "Output width in pixels (zero keeps the source)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::PictureSizeOrKeep, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.height", "Output height in pixels (zero keeps the source)", ValueType::Int, Unit::Pixels,
+        SettingValue::Int(0), Rule::PictureSizeOrKeep, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.fps", "Output frame rate (zero keeps the source)", ValueType::Float, Unit::FramesPerSecond,
+        SettingValue::Float(0.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bitrate_kbps", "Video bitrate in kbps (automatic when zero)", ValueType::Int, Unit::KilobitsPerSecond,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.workers", "Render workers (automatic when zero)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.horizon_strength", "Share of the measured horizon correction applied", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0), Rule::NonNegative, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.horizon_smoothing", "Low-pass share carried between frames of the roll track", ValueType::Float, Unit::None,
+        SettingValue::Float(0.9), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.horizon_max_roll", "Largest roll correction held in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(30.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.keyframe_interpolation", "Easing applied between saved view keyframes", ValueType::Text, Unit::Choice,
+        SettingValue::Text("smooth".into()),
+        Rule::Choice(&["smooth", "hold", "linear", "bezier"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_x1", "First bezier control point of the keyframe easing, horizontal", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_y1", "First bezier control point of the keyframe easing, vertical", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_x2", "Second bezier control point of the keyframe easing, horizontal", ValueType::Float, Unit::None,
+        SettingValue::Float(2.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.bezier_y2", "Second bezier control point of the keyframe easing, vertical", ValueType::Float, Unit::None,
+        SettingValue::Float(2.0 / 3.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_text", "Title drawn over the spherical picture", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_color", "Title colour as a hexadecimal RGB value", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_yaw", "Heading the title is anchored at in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_pitch", "Tilt the title is anchored at in degrees", ValueType::Float, Unit::Degrees,
+        SettingValue::Float(0.0), Rule::AnyFloat, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_scale", "Size of the title and image overlays", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_opacity", "Opacity of the overlays from nothing to all", ValueType::Float, Unit::None,
+        SettingValue::Float(1.0), Rule::Fraction, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.overlay_image", "Image file drawn over the spherical picture", ValueType::Text, Unit::None,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "spherical_video.write_metadata", "Write the projection and stereo tags into the output", ValueType::Bool, Unit::None,
+        SettingValue::Bool(true), Rule::Boolean, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "alpha_channel_export.format", "Alpha channel export format", ValueType::Text, Unit::Choice,

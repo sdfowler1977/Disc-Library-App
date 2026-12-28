@@ -2361,6 +2361,57 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 allowed,
             )?;
         }
+        "spherical_video" => {
+            // The list below is the operation's own field set: a field the
+            // operation reads but this list refuses would be unreachable from
+            // the command line, and one listed here but not read would pass
+            // the gate and then be refused deeper in. The source may arrive
+            // under either name; the rename folds them together later.
+            const ALLOWED: &[&str] = &[
+                "action",
+                "source",
+                "source_path",
+                "output",
+                "source_projection",
+                "projection",
+                "stereo",
+                "stereo_half_size",
+                "swapped_eyes",
+                "view_yaw",
+                "view_pitch",
+                "view_roll",
+                "view_fov",
+                "start_seconds",
+                "duration_seconds",
+                "width",
+                "height",
+                "fps",
+                "bitrate_kbps",
+                "workers",
+                "horizon_strength",
+                "horizon_smoothing",
+                "horizon_max_roll",
+                "keyframe_interpolation",
+                "bezier_x1",
+                "bezier_y1",
+                "bezier_x2",
+                "bezier_y2",
+                "overlay_text",
+                "overlay_color",
+                "overlay_yaw",
+                "overlay_pitch",
+                "overlay_scale",
+                "overlay_opacity",
+                "overlay_image",
+                "view_keyframes",
+                "write_metadata",
+            ];
+            for key in fields.keys() {
+                if !ALLOWED.contains(&key.as_str()) {
+                    return Err(format!("Unknown spherical_video field {key:?}"));
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -5708,6 +5759,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "recording_recovery_prompt"
             | "podcast_manager"
             | "color_scopes"
+            | "spherical_video"
             | "captions"
             | "timecode_slate"
             | "streaming_outputs"
@@ -6162,6 +6214,9 @@ fn operation_defaults_inner(
     if name == "time_remap" {
         crate::sound::validate_remap_options(&values)?;
     }
+    if name == "spherical_video" {
+        crate::spherical_video::validate_defaults(&values)?;
+    }
     if name == "dvd_remote" {
         crate::dvd_remote::validate_defaults(&values)?;
     }
@@ -6339,6 +6394,9 @@ pub(crate) fn validate_dotted_operation_setting(
         let mut map = serde_json::Map::new();
         map.insert(field.to_owned(), value.to_json());
         crate::sound::validate_remap_options(&map)?;
+    }
+    if let Some(field) = key.strip_prefix("spherical_video.") {
+        crate::spherical_video::validate_default_field(field, value.to_json())?;
     }
     Ok(())
 }
@@ -6654,6 +6712,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "restore_presets"
             | "recording_pause"
             | "color_scopes"
+            | "spherical_video"
             | "captions"
             | "timecode_slate"
             | "streaming_outputs"
@@ -6681,7 +6740,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         .map_err(|error| operation_error(name, request, error))?;
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
-        | "multicam_sync" | "scene_transitions")
+        | "multicam_sync" | "scene_transitions" | "spherical_video")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -6940,6 +6999,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "time_remap" => Some("time_remap."),
         "alpha_channel_export" => Some("alpha_channel_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "spherical_video" => Some("spherical_video."),
         "cd_rip" => Some("cd_rip."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
@@ -7678,6 +7738,10 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             register_scope_codecs();
             color_scopes::operation(&x)
+        }
+        "spherical_video" => {
+            sync_memory_budget_settings()?;
+            crate::spherical_video::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
         "midi_control" => midi_control_operation(&x),
