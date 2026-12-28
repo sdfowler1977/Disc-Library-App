@@ -250,6 +250,7 @@ pub enum StreamProtocol {
     Rtsp,
     MpegTsHttp,
     MpegTsUdp,
+    Rist,
     IcecastRadio,
     PodcastFeed,
 }
@@ -261,6 +262,9 @@ impl StreamProtocol {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("rtsp://") || lower.starts_with("rtsps://") {
             return Ok(Self::Rtsp);
+        }
+        if lower.starts_with("rist://") {
+            return Ok(Self::Rist);
         }
         if lower.starts_with("udp://") || lower.starts_with("rtp://") {
             return Ok(Self::MpegTsUdp);
@@ -306,6 +310,7 @@ impl StreamProtocol {
             Self::Rtsp => "RTSP/RTP (RFC 2326)",
             Self::MpegTsHttp => "MPEG-TS over HTTP(S)",
             Self::MpegTsUdp => "MPEG-TS over UDP",
+            Self::Rist => "RIST (VSF TR-06-1/TR-06-2)",
             Self::IcecastRadio => "Icecast/SHOUTcast Live Radio (ICY)",
             Self::PodcastFeed => "Podcast RSS/Atom Feed",
         }
@@ -1791,6 +1796,176 @@ fn ingest_mpegts_udp(
     })
 }
 
+fn ingest_rist(
+    url: &str,
+    config: &StreamIngestConfig,
+    stop: &AtomicBool,
+) -> R<StreamIngestSummary> {
+    let parsed = crate::transport_rist::RistUrl::parse(url)?;
+    let mut rist_cfg = crate::transport_rist::RistConfig::default();
+    parsed.apply_to(&mut rist_cfg);
+    rist_cfg.timeout_ms = config.timeout.as_millis().max(1_000) as u64;
+    rist_cfg.validate()?;
+
+    let role = parsed
+        .role
+        .unwrap_or(crate::transport_rist::RistRole::Listener);
+    let addr = (parsed.host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Resolve RIST ingest address {}:{}: {e}", parsed.host, parsed.port))?
+        .next()
+        .ok_or("RIST ingest URL resolved to no addresses")?;
+    let (bind, peer) = match role {
+        crate::transport_rist::RistRole::Listener => (addr, None),
+        crate::transport_rist::RistRole::Caller => {
+            let b = if addr.is_ipv4() {
+                "0.0.0.0:0".parse().expect("v4 bind")
+            } else {
+                "[::]:0".parse().expect("v6 bind")
+            };
+            (b, Some(addr))
+        }
+        crate::transport_rist::RistRole::Rendezvous => (addr, Some(addr)),
+    };
+    validate_safe_directory_root(&config.library_root, "library_root")?;
+    let path = plan_organized_output(&config.library_root, &config.title, 0, "ts");
+    validate_safe_new_output_path(&path, "RIST stream capture")?;
+
+    let mut receiver = crate::transport_rist::RistReceiver::open(role, bind, peer, rist_cfg.clone())?;
+
+    let mut file: Option<File> = None;
+    let mut bytes_written = 0u64;
+    let mut packets = 0usize;
+    let deadline = Instant::now() + config.timeout;
+    let mut idle_since: Option<Instant> = None;
+    let mut stopped = false;
+
+    let write_payload = |payload: &[u8],
+                         file: &mut Option<File>,
+                         bytes_written: &mut u64,
+                         packets: &mut usize|
+     -> R<bool> {
+        if payload.is_empty() {
+            return Ok(false);
+        }
+        if config.max_bytes.is_some_and(|m| *bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| *packets >= m)
+        {
+            return Ok(true);
+        }
+        check_mpegts_scrambling(payload)?;
+        let out = match file.as_mut() {
+            Some(f) => f,
+            None => {
+                let f = open_exclusive_new_file(&path, "RIST stream capture")?;
+                file.insert(f)
+            }
+        };
+        if let Err(e) = out.write_all(payload) {
+            if *bytes_written == 0 {
+                file.take();
+                let _ = fs::remove_file(&path);
+            }
+            return Err(format!("Write RIST TS: {e}"));
+        }
+        *bytes_written += payload.len() as u64;
+        *packets += 1;
+        Ok(config.max_bytes.is_some_and(|m| *bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| *packets >= m))
+    };
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            stopped = true;
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        if config.max_bytes.is_some_and(|m| bytes_written as usize >= m)
+            || config.max_segments.is_some_and(|m| packets >= m)
+        {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = remaining.min(Duration::from_millis(25));
+        let rtp_packets = receiver.receive_rtp(wait)?;
+        if rtp_packets.is_empty() {
+            if receiver.peer_sent_bye() || receiver.peer_disconnected() {
+                break;
+            }
+            if bytes_written > 0 {
+                let started_idle = idle_since.get_or_insert_with(Instant::now);
+                let settle = Duration::from_millis((u64::from(rist_cfg.buffer_ms) * 2).max(250));
+                if started_idle.elapsed() >= settle {
+                    break;
+                }
+            }
+            continue;
+        }
+        idle_since = None;
+        let mut limit_reached = false;
+        for pkt in rtp_packets {
+            if write_payload(&pkt.payload, &mut file, &mut bytes_written, &mut packets)? {
+                limit_reached = true;
+                break;
+            }
+        }
+        if limit_reached {
+            break;
+        }
+    }
+
+    for tail in receiver.flush_rtp() {
+        if write_payload(&tail.payload, &mut file, &mut bytes_written, &mut packets)? {
+            break;
+        }
+    }
+
+    if bytes_written == 0 || packets == 0 {
+        if file.take().is_some() {
+            let _ = fs::remove_file(&path);
+        }
+        let stats = receiver.stats();
+        let reason = if stats.auth_failures > 0 {
+            format!(
+                "RIST ingest ended without receiving media ({} authentication/decryption failure(s))",
+                stats.auth_failures
+            )
+        } else if receiver.peer_sent_bye() {
+            "RIST ingest ended without receiving media (peer sent RTCP BYE)".to_string()
+        } else if receiver.peer_disconnected() {
+            "RIST ingest ended without receiving media (peer disconnected)".to_string()
+        } else if stopped {
+            "RIST ingest stopped before receiving media".to_string()
+        } else if config.max_bytes == Some(0) || config.max_segments == Some(0) {
+            "RIST ingest ended without receiving media (capture limit is zero)".to_string()
+        } else {
+            "RIST ingest timed out without receiving media".to_string()
+        };
+        return Err(reason);
+    }
+
+    if let Some(mut out) = file {
+        out.flush().map_err(|e| format!("Flush RIST TS: {e}"))?;
+    }
+
+    let variant = format!(
+        "RIST {} ({})",
+        rist_cfg.profile.id(),
+        rist_cfg.encryption.id()
+    );
+    Ok(StreamIngestSummary {
+        protocol: StreamProtocol::Rist,
+        selected_variant: Some(variant),
+        output_files: vec![path],
+        segments_captured: packets,
+        bytes_written,
+        aes128_decrypted_segments: 0,
+        episodes_split: 1,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Pure-Rust RTSP (RFC 2326) + Interleaved RTP (RFC 6184 H.264 / RFC 2250 TS)
 // ---------------------------------------------------------------------------
@@ -2127,6 +2302,7 @@ pub fn capture_stream(
         StreamProtocol::Rtsp => ingest_rtsp(url, config, stop),
         StreamProtocol::MpegTsHttp => ingest_mpegts_http(url, config, stop),
         StreamProtocol::MpegTsUdp => ingest_mpegts_udp(url, config, stop),
+        StreamProtocol::Rist => ingest_rist(url, config, stop),
         StreamProtocol::IcecastRadio => {
             let radio = capture_radio_stream(
                 url,

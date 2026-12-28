@@ -50,10 +50,11 @@ impl InputFormat {
 /// The output containers the split can write.
 ///
 /// `M4a` carries AAC-LC and `Alac` carries Apple lossless; both are MP4
-/// family files with an `.m4a` extension. `Mp2` is MPEG-1 Layer II, the DVD
-/// audio family. `Opus` is Ogg Opus, which keeps the codec of an Opus input
-/// instead of transcoding it. `Source` keeps whatever container the input
-/// used when that container is writable.
+/// family files with an `.m4a` extension. `M4b` carries AAC-LC inside an
+/// `M4B `-branded MP4 audiobook/podcast container with an `.m4b` extension.
+/// `Mp2` is MPEG-1 Layer II, the DVD audio family. `Opus` is Ogg Opus, which
+/// keeps the codec of an Opus input instead of transcoding it. `Source` keeps
+/// whatever container the input used when that container is writable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
     Source,
@@ -64,6 +65,7 @@ pub enum OutputFormat {
     Ogg,
     Opus,
     M4a,
+    M4b,
     Alac,
     Aiff,
 }
@@ -71,8 +73,8 @@ pub enum OutputFormat {
 /// Every `output_format` option string accepted by [`OutputFormat::from_option`]
 /// and persisted through the `audio_track_splitter.output_format` setting.
 pub const OUTPUT_FORMAT_CHOICES: &[&str] = &[
-    "source", "auto", "wav", "flac", "mp3", "mp2", "ogg", "oga", "opus", "m4a", "mp4", "aac",
-    "alac", "aiff", "aifc",
+    "source", "auto", "wav", "flac", "mp3", "mp2", "ogg", "oga", "opus", "m4a", "m4b", "mp4",
+    "aac", "alac", "aiff", "aifc",
 ];
 
 impl OutputFormat {
@@ -87,10 +89,11 @@ impl OutputFormat {
             "ogg" | "oga" => Ok(Self::Ogg),
             "opus" => Ok(Self::Opus),
             "m4a" | "mp4" | "aac" => Ok(Self::M4a),
+            "m4b" => Ok(Self::M4b),
             "alac" => Ok(Self::Alac),
             "aiff" | "aifc" => Ok(Self::Aiff),
             other => Err(format!(
-                "Unsupported output format {other:?}; supported formats: source, wav, flac, mp3, mp2, ogg, opus, m4a, alac, aiff"
+                "Unsupported output format {other:?}; supported formats: source, wav, flac, mp3, mp2, ogg, opus, m4a, m4b, alac, aiff"
             )),
         }
     }
@@ -106,6 +109,7 @@ impl OutputFormat {
             Self::Ogg => "ogg",
             Self::Opus => "opus",
             Self::M4a | Self::Alac => "m4a",
+            Self::M4b => "m4b",
             Self::Aiff => "aiff",
         }
     }
@@ -121,6 +125,7 @@ impl OutputFormat {
             Self::Ogg => "ogg",
             Self::Opus => "opus",
             Self::M4a => "m4a",
+            Self::M4b => "m4b",
             Self::Alac => "alac",
             Self::Aiff => "aiff",
         }
@@ -129,7 +134,7 @@ impl OutputFormat {
 
 /// Every output format the operation can write, in status order.
 pub const WRITABLE_FORMATS: &[&str] =
-    &["wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "alac", "aiff"];
+    &["wav", "flac", "mp3", "mp2", "ogg", "opus", "m4a", "m4b", "alac", "aiff"];
 
 /// Every input format the operation reads, in status order.
 pub const READABLE_FORMATS: &[&str] = &[
@@ -141,6 +146,7 @@ pub const READABLE_FORMATS: &[&str] = &[
     "opus",
     "aiff",
     "m4a",
+    "m4b",
     "mp4",
     "mov",
     "mkv",
@@ -567,6 +573,7 @@ pub fn render_output(
         OutputFormat::M4a => {
             mp4_audio::write_m4a(track, tags, mp4_audio::M4aCodec::Aac, bitrate_kbps)
         }
+        OutputFormat::M4b => mp4_audio::write_m4b(track, tags, bitrate_kbps),
         OutputFormat::Alac => {
             mp4_audio::write_m4a(track, tags, mp4_audio::M4aCodec::Alac, bitrate_kbps)
         }
@@ -615,6 +622,13 @@ fn verify_rendered(format: OutputFormat, track: &PcmTrack, bytes: &[u8]) -> R<()
                 Ok(())
             } else {
                 Err("The rendered MP4 carries no ftyp box".into())
+            }
+        }
+        OutputFormat::M4b => {
+            if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && &bytes[8..12] == b"M4B " {
+                Ok(())
+            } else {
+                Err("The rendered M4B carries no M4B ftyp box".into())
             }
         }
         OutputFormat::Aiff => aiff::verify_aiff(bytes, track.float),

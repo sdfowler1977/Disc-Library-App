@@ -24,6 +24,50 @@ pub enum ProResProfile {
     Hq,
 }
 
+const QMAT_PROXY: [u8; 64] = [
+    4,  7,  9, 11, 13, 14, 15, 63,
+    7,  7, 11, 12, 14, 15, 63, 63,
+    9, 11, 13, 14, 15, 63, 63, 63,
+   11, 11, 13, 14, 63, 63, 63, 63,
+   11, 13, 14, 63, 63, 63, 63, 63,
+   13, 14, 63, 63, 63, 63, 63, 63,
+   13, 63, 63, 63, 63, 63, 63, 63,
+   63, 63, 63, 63, 63, 63, 63, 63,
+];
+
+const QMAT_LT: [u8; 64] = [
+    4,  5,  6,  7,  9, 11, 13, 15,
+    5,  5,  7,  8, 11, 13, 15, 17,
+    6,  7,  9, 11, 13, 15, 15, 17,
+    7,  7,  9, 11, 13, 15, 17, 19,
+    7,  9, 11, 13, 14, 16, 19, 23,
+    9, 11, 13, 14, 16, 19, 23, 29,
+    9, 11, 13, 15, 17, 21, 28, 35,
+   11, 13, 16, 17, 21, 28, 35, 41,
+];
+
+const QMAT_STANDARD: [u8; 64] = [
+    4,  4,  5,  5,  6,  7,  7,  9,
+    4,  4,  5,  6,  7,  7,  9,  9,
+    5,  5,  6,  7,  7,  9,  9, 10,
+    5,  5,  6,  7,  7,  9,  9, 10,
+    5,  6,  7,  7,  8,  9, 10, 12,
+    6,  7,  7,  8,  9, 10, 12, 15,
+    6,  7,  7,  9, 10, 11, 14, 17,
+    7,  7,  9, 10, 11, 14, 17, 21,
+];
+
+const QMAT_HQ: [u8; 64] = [
+    4,  4,  4,  4,  4,  4,  4,  4,
+    4,  4,  4,  4,  4,  4,  4,  4,
+    4,  4,  4,  4,  4,  4,  4,  4,
+    4,  4,  4,  4,  4,  4,  4,  5,
+    4,  4,  4,  4,  4,  4,  5,  5,
+    4,  4,  4,  4,  4,  5,  5,  6,
+    4,  4,  4,  4,  5,  5,  6,  7,
+    4,  4,  4,  4,  5,  6,  7,  7,
+];
+
 impl ProResProfile {
     /// QuickTime sample entry FourCC.
     pub const fn fourcc(self) -> [u8; 4] {
@@ -73,6 +117,16 @@ impl ProResProfile {
     /// Alias matching SMPTE RDD 36 quantization index naming.
     pub const fn default_qidx(self) -> u8 {
         self.default_qscale()
+    }
+
+    /// Luma matrix for the original single-matrix encoder API.
+    pub const fn quant_matrix(self) -> &'static [u8; 64] {
+        match self {
+            Self::Proxy => &QMAT_PROXY,
+            Self::Lt => &QMAT_LT,
+            Self::Standard => &QMAT_STANDARD,
+            Self::Hq => &QMAT_HQ,
+        }
     }
 
     /// Parse a profile name or QuickTime FourCC.
@@ -291,6 +345,8 @@ pub struct ProResEncoder {
     pub fps: (u32, u32),
     pub profile: ProResProfile,
     pub qscale: u8,
+    /// Quantization index used by callers of the original encoder.
+    pub qidx: u8,
     pub color: ProResColorInfo,
     dct_cos: [[f64; 8]; 8],
     last_frame_bytes: Option<Vec<u8>>,
@@ -304,10 +360,15 @@ impl ProResEncoder {
             fps: (30, 1),
             profile,
             qscale: profile.default_qscale(),
+            qidx: profile.default_qidx(),
             color: ProResColorInfo::default(),
             dct_cos: build_dct_cos_table(),
             last_frame_bytes: None,
         }
+    }
+
+    pub fn encode_yuv422_10bit(&self, y: &[u16], cb: &[u16], cr: &[u16]) -> Vec<u8> {
+        self.encode_yuv422p10(y, cb, cr).unwrap_or_default()
     }
 
     pub fn with_color(mut self, color: ProResColorInfo) -> Self {
@@ -396,7 +457,11 @@ impl ProResEncoder {
 
         let luma_qmat = self.profile.luma_qmat();
         let chroma_qmat = self.profile.chroma_qmat();
-        let qscale_code = self.qscale.clamp(1, 224);
+        let qscale_code = if self.qscale == self.profile.default_qscale() {
+            self.qidx
+        } else {
+            self.qscale
+        }.clamp(1, 224);
         let qscale_val = decode_qscale(qscale_code);
 
         // Encode slices (each slice is fully independent; parallelize across CPU cores per R4).
@@ -492,6 +557,13 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
     if hdr_size < 20 || hdr_size > hdr.len() {
         return Err("ProRes frame header truncated".into());
     }
+    // Keep the prediction and transform conventions of both existing
+    // recording writers when reading their previously authored files.
+    let coding = match &hdr[4..8] {
+        b"dl00" => CoefficientCoding::Original,
+        b"pr42" => CoefficientCoding::Progressive422,
+        _ => CoefficientCoding::Standard,
+    };
     let width = u16::from_be_bytes([hdr[8], hdr[9]]) as usize;
     let height = u16::from_be_bytes([hdr[10], hdr[11]]) as usize;
     if width < 2 || height < 2 || width % 2 != 0 || height % 2 != 0 {
@@ -601,9 +673,9 @@ pub fn decode_prores_frame(frame: &[u8]) -> R<DecodedProResFrame> {
             let cb_stream = &sl[sl_hdr_size + y_bytes..sl_hdr_size + y_bytes + cb_bytes];
             let cr_stream = &sl[sl_hdr_size + y_bytes + cb_bytes..];
 
-            let y_blocks = decode_component(y_stream, mb_count * 4, &luma_qmat, qscale, &dct_cos)?;
-            let cb_blocks = decode_component(cb_stream, mb_count * 2, &chroma_qmat, qscale, &dct_cos)?;
-            let cr_blocks = decode_component(cr_stream, mb_count * 2, &chroma_qmat, qscale, &dct_cos)?;
+            let y_blocks = decode_component(y_stream, mb_count * 4, &luma_qmat, qscale, &dct_cos, coding)?;
+            let cb_blocks = decode_component(cb_stream, mb_count * 2, &chroma_qmat, qscale, &dct_cos, coding)?;
+            let cr_blocks = decode_component(cr_stream, mb_count * 2, &chroma_qmat, qscale, &dct_cos, coding)?;
 
             for m in 0..mb_count {
                 let gx = (mb_x + m) * 16;
@@ -726,7 +798,7 @@ fn forward_dct_8x8(block: &[i32; 64], cos: &[[f64; 8]; 8]) -> [f64; 64] {
     out
 }
 
-fn inverse_dct_8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8]) -> [u16; 64] {
+fn inverse_dct_8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8], legacy_range: bool) -> [u16; 64] {
     let mut tmp = [0.0f64; 64];
     for v in 0..8 {
         for x in 0..8 {
@@ -744,7 +816,8 @@ fn inverse_dct_8x8(coeffs: &[f64; 64], cos: &[[f64; 8]; 8]) -> [u16; 64] {
             for v in 0..8 {
                 sum += tmp[v * 8 + x] * cos[v][y];
             }
-            let sample = (sum.round() as i32 + 512).clamp(4, 1019);
+            let centered = (sum.round() as i32).saturating_add(512);
+            let sample = if legacy_range { centered.clamp(0, 1023) } else { centered.clamp(4, 1019) };
             out[y * 8 + x] = sample as u16;
         }
     }
@@ -1133,12 +1206,20 @@ fn encode_component(blocks: &[[i32; 64]]) -> Vec<u8> {
     bw.finish()
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoefficientCoding {
+    Standard,
+    Original,
+    Progressive422,
+}
+
 fn decode_component(
     bytes: &[u8],
     num_blocks: usize,
     qmat: &[u8; 64],
     qscale: i32,
     dct_cos: &[[f64; 8]; 8],
+    coding: CoefficientCoding,
 ) -> R<Vec<[u16; 64]>> {
     let mut coeffs = vec![[0i32; 64]; num_blocks];
     if num_blocks == 0 {
@@ -1149,18 +1230,19 @@ fn decode_component(
         .ok_or("ProRes truncated first DC codeword")?;
     let mut prev_dc = from_unsigned(first_raw);
     coeffs[0][0] = prev_dc;
-    let mut prev_delta: i32 = 3;
+    let mut selector = if coding == CoefficientCoding::Progressive422 { 5 } else { 3 };
+    let mut sign = 1i32;
     for blk in coeffs.iter_mut().skip(1) {
-        let idx = (prev_delta.unsigned_abs() as usize).min(DC_CODEBOOK.len() - 1);
-        let raw = decode_codeword(&mut br, DC_CODEBOOK[idx])
+        let raw = decode_codeword(&mut br, DC_CODEBOOK[selector])
             .ok_or("ProRes truncated DC delta codeword")?;
-        let mut diff = from_unsigned(raw);
-        if prev_delta < 0 {
-            diff = -diff;
-        }
-        prev_dc += diff;
+        let diff = sign.checked_mul(from_unsigned(raw)).ok_or("ProRes DC delta overflow")?;
+        prev_dc = prev_dc.checked_add(diff).ok_or("ProRes DC coefficient overflow")?;
         blk[0] = prev_dc;
-        prev_delta = diff;
+        if coding != CoefficientCoding::Original || diff != 0 {
+            sign = if diff < 0 { -1 } else { 1 };
+        }
+        let next = if coding == CoefficientCoding::Progressive422 { raw } else { diff.unsigned_abs() };
+        selector = (next as usize).min(DC_CODEBOOK.len() - 1);
     }
 
     let mut prev_run = 4u32;
@@ -1214,9 +1296,15 @@ fn decode_component(
     for blk in coeffs {
         let mut dequant = [0.0f64; 64];
         for k in 0..64 {
-            dequant[k] = f64::from(blk[k]) * f64::from(i32::from(qmat[k]) * qscale);
+            let value = f64::from(blk[k]) * f64::from(i32::from(qmat[k]) * qscale);
+            // The original writer scaled its forward transform by eight.
+            dequant[k] = if coding == CoefficientCoding::Original {
+                (value / 4.0).trunc() / 2.0
+            } else {
+                value
+            };
         }
-        out.push(inverse_dct_8x8(&dequant, dct_cos));
+        out.push(inverse_dct_8x8(&dequant, dct_cos, coding == CoefficientCoding::Original));
     }
     Ok(out)
 }
@@ -1224,6 +1312,83 @@ fn decode_component(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codeword_round_trips_every_codebook_and_range() {
+        let codebooks = [FIRST_DC_CODEBOOK, 0x04, 0x05, 0x06, 0x0A, 0x28, 0x29, 0x4C, 0x4D, 0x70];
+        let values = [0u32, 1, 2, 3, 4, 5, 7, 8, 15, 16, 31, 63, 128, 511, 2048, 8191];
+        for cb in codebooks {
+            let mut bw = BitWriter::new();
+            for &v in &values {
+                encode_codeword(&mut bw, v, cb);
+            }
+            let bytes = bw.finish();
+            let mut br = BitReader::new(&bytes);
+            for &v in &values {
+                assert_eq!(decode_codeword(&mut br, cb), Some(v), "cb=0x{cb:02X} val={v}");
+            }
+        }
+    }
+
+    #[test]
+    fn prores_422_profiles_encode_and_decode_with_high_fidelity() {
+        let (w, h) = (64usize, 48usize);
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![128u8; (w / 2) * (h / 2)];
+        let mut v = vec![128u8; (w / 2) * (h / 2)];
+        for r in 0..h {
+            for c in 0..w {
+                y[r * w + c] = (32 + ((c * 3 + r * 2) % 192)) as u8;
+            }
+        }
+        for r in 0..(h / 2) {
+            for c in 0..(w / 2) {
+                u[r * (w / 2) + c] = (96 + ((c * 2) % 64)) as u8;
+                v[r * (w / 2) + c] = (144 - ((r * 2) % 48)) as u8;
+            }
+        }
+
+        for profile in [
+            ProResProfile::Proxy,
+            ProResProfile::Lt,
+            ProResProfile::Standard,
+            ProResProfile::Hq,
+        ] {
+            let mut enc = ProResEncoder::new(w, h, profile);
+            let packet = enc.encode_yuv420p(&y, &u, &v);
+            assert_eq!(&packet[4..8], b"icpf");
+            let dec = decode_prores_frame(&packet).expect("prores decode");
+            assert_eq!((dec.width, dec.height), (w, h));
+            let (dy, _, _) = dec.to_yuv420p_8bit();
+            let mse: f64 = y
+                .iter()
+                .zip(dy.iter())
+                .map(|(&a, &b)| {
+                    let d = f64::from(a) - f64::from(b);
+                    d * d
+                })
+                .sum::<f64>()
+                / (w * h) as f64;
+            let psnr = if mse == 0.0 {
+                99.0
+            } else {
+                10.0 * (255.0 * 255.0 / mse).log10()
+            };
+            let floor = match profile {
+                ProResProfile::Hq => 40.0,
+                ProResProfile::Standard => 36.0,
+                ProResProfile::Lt => 33.0,
+                ProResProfile::Proxy => 28.0,
+            };
+            assert!(
+                psnr >= floor,
+                "ProRes {:?} PSNR {:.2} dB below {:.1} dB floor",
+                profile,
+                psnr,
+                floor
+            );
+        }
+    }
 
     #[test]
     fn prores_422_profiles_round_trip_with_high_psnr() {
@@ -1470,7 +1635,7 @@ mod tests {
         blk[PROGRESSIVE_SCAN[1]] = 15;
         blk[PROGRESSIVE_SCAN[5]] = -9;
         let full = encode_component(&[blk]);
-        assert!(decode_component(&full, 1, &qmat, 1, &dct_cos).is_ok());
+        assert!(decode_component(&full, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_ok());
 
         // 2. Truncating the AC stream byte-by-byte before completion must fail (never silently Ok).
         assert!(full.len() >= 3);
@@ -1480,7 +1645,7 @@ mod tests {
         encode_codeword(&mut bw_trunc_level, 0, RUN_CODEBOOK[4]);
         let trunc_after_run = bw_trunc_level.finish();
         assert!(
-            decode_component(&trunc_after_run, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&trunc_after_run, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "AC stream truncated after run (missing level) must return Err"
         );
 
@@ -1536,7 +1701,7 @@ mod tests {
             out
         };
         assert!(
-            decode_component(&no_sign_exact_len_bits, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&no_sign_exact_len_bits, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "AC stream truncated right before sign bit must return Err"
         );
 
@@ -1548,7 +1713,7 @@ mod tests {
         bw_overflow.put_bit(0);
         let overflow_stream = bw_overflow.finish();
         assert!(
-            decode_component(&overflow_stream, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&overflow_stream, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "AC run overflowing 63 AC positions must return Err"
         );
 
@@ -1559,7 +1724,7 @@ mod tests {
         bw_lone_bit.put_bit(1);
         let lone_bit = bw_lone_bit.finish();
         assert!(
-            decode_component(&lone_bit, 1, &qmat, 1, &dct_cos).is_err(),
+            decode_component(&lone_bit, 1, &qmat, 1, &dct_cos, CoefficientCoding::Standard).is_err(),
             "stray trailing 1 bit after DC/AC must return Err"
         );
 
