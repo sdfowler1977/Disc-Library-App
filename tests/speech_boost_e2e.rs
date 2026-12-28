@@ -155,6 +155,7 @@ fn the_extra_track_is_written_beside_the_untouched_original() {
     assert_eq!(report["detail"]["enabled"], json!(true), "{report}");
     assert_eq!(report["detail"]["original_tracks"], json!(1), "{report}");
     assert_eq!(report["detail"]["extra_track_index"], json!(1), "{report}");
+    assert_eq!(report["detail"]["default_track_index"], json!(0), "{report}");
     assert_eq!(report["detail"]["source_track"], json!(0), "{report}");
     assert_eq!(report["detail"]["track_name"], json!("Speech Boost"), "{report}");
     assert_eq!(report["detail"]["language"], json!("eng"), "{report}");
@@ -170,6 +171,156 @@ fn the_extra_track_is_written_beside_the_untouched_original() {
         "the extra track's name is not in the container"
     );
     assert!(bytes.len() > 4096, "the container holds no signal");
+
+    // Reload the written file via --audio-master-check and confirm the
+    // physical order and default flags match the returned indices: the original
+    // `und` source track remains index 0 and default, while the derived `eng`
+    // "Speech Boost" track sits at extra_track_index 1 and is non-default.
+    let reloaded = cli(&dir, &["--audio-master-check", output.to_str().unwrap()]);
+    let tracks = reloaded["audio_tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2, "{reloaded}");
+    assert_eq!(tracks[0]["index"], json!(0), "{reloaded}");
+    assert_eq!(tracks[0]["default"], json!(true), "{reloaded}");
+    assert_eq!(tracks[0]["language"], json!("und"), "{reloaded}");
+    assert_ne!(tracks[0]["name"], json!("Speech Boost"), "{reloaded}");
+    assert_eq!(tracks[1]["index"], json!(1), "{reloaded}");
+    assert_eq!(tracks[1]["default"], json!(false), "{reloaded}");
+    assert_eq!(tracks[1]["language"], json!("eng"), "{reloaded}");
+    assert_eq!(tracks[1]["name"], json!("Speech Boost"), "{reloaded}");
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Loud speech material lifted with the default boost_db=6 must stay below
+/// full scale without clipping on FLAC/Matroska write and reload, while the
+/// limiter ceiling and bypass remain runtime-configurable.
+#[test]
+fn default_lift_preserves_peaks_without_clipping_on_loud_speech() {
+    let dir = scratch("headroom");
+    let source = dir.join("loud-speech.wav");
+    let rate = 44_100u32;
+    let frames = (rate * 2) as usize;
+    let mut samples = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let t = i as f64 / f64::from(rate);
+        let env = 0.25 + 0.75 * (2.0 * std::f64::consts::PI * 4.5 * t).sin().abs();
+        let voice = 0.55 * (2.0 * std::f64::consts::PI * 1_100.0 * t).sin()
+            + 0.45 * (2.0 * std::f64::consts::PI * 1_850.0 * t).sin();
+        let s = (voice * env * 0.78 * f64::from(i16::MAX)) as i16;
+        samples.push(s);
+        samples.push(s);
+    }
+    write_wav(&source, rate, 2, &samples);
+
+    let output = dir.join("boosted-headroom.mka");
+    let report = cli(
+        &dir,
+        &[
+            "--speech-boost",
+            &json!({"source": source, "output": output}).to_string(),
+        ],
+    );
+    assert_eq!(report["detail"]["limit"], json!(true), "{report}");
+    assert_eq!(report["detail"]["ceiling_db"], json!(-1.0), "{report}");
+    assert_eq!(report["detail"]["limited"], json!(true), "{report}");
+    let peak_after = report["detail"]["peak_after_db"].as_f64().unwrap();
+    let tp_after = report["detail"]["true_peak_after_dbtp"].as_f64().unwrap();
+    assert!(peak_after <= -1.0 + 1e-2, "derived sample peak exceeded ceiling: {report}");
+    assert!(tp_after <= -1.0 + 1e-2, "derived true peak exceeded ceiling: {report}");
+
+    // Reload the written Matroska/FLAC container and verify the extra track is
+    // non-default at index 1 and stays strictly unclipped below 0 dBTP.
+    let reloaded = cli(&dir, &["--audio-master-check", output.to_str().unwrap()]);
+    let tracks = reloaded["audio_tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 2, "{reloaded}");
+    assert_eq!(tracks[0]["default"], json!(true), "{reloaded}");
+    assert_eq!(tracks[1]["default"], json!(false), "{reloaded}");
+    assert_eq!(tracks[1]["name"], json!("Speech Boost"), "{reloaded}");
+    let reloaded_peak = tracks[1]["loudness"]["sample_peak"].as_f64().unwrap();
+    let reloaded_tp = tracks[1]["loudness"]["max_true_peak"].as_f64().unwrap();
+    assert!(reloaded_peak <= -0.95, "reloaded FLAC sample peak clipped: {reloaded}");
+    assert!(reloaded_tp <= -0.9, "reloaded FLAC true peak clipped: {reloaded}");
+
+    // Custom ceiling and limiter bypass remain runtime-configurable.
+    let custom_out = dir.join("boosted-ceiling-3.mka");
+    let custom = cli(
+        &dir,
+        &[
+            "--speech-boost",
+            &json!({
+                "source": source,
+                "output": custom_out,
+                "ceiling_db": -3.0,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        custom["detail"]["true_peak_after_dbtp"].as_f64().unwrap() <= -3.0 + 1e-2,
+        "{custom}"
+    );
+
+    let unlimited_out = dir.join("boosted-unlimited.mka");
+    let unlimited = cli(
+        &dir,
+        &[
+            "--speech-boost",
+            &json!({
+                "source": source,
+                "output": unlimited_out,
+                "limit": false,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(unlimited["detail"]["limited"], json!(false), "{unlimited}");
+    assert!(
+        unlimited["detail"]["peak_after_db"].as_f64().unwrap() > 0.0,
+        "bypassing limiter must preserve raw boost capability: {unlimited}"
+    );
+
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Large hum_harmonics and tiny analysis_ms complete cleanly in linear time
+/// without artificial hardcoded caps or quadratic blow-up.
+#[test]
+fn large_hum_harmonics_and_tiny_analysis_window_stay_bounded() {
+    let dir = scratch("bounded-work");
+    let source = dir.join("speech.wav");
+    modulated_tone(&source, 48_000, 2, 1);
+
+    let hum_out = dir.join("hum-many.mka");
+    let hum_report = cli(
+        &dir,
+        &[
+            "--speech-boost",
+            &json!({
+                "source": source,
+                "output": hum_out,
+                "hum_frequency_hz": 60.0,
+                "hum_harmonics": 50_000_000,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(hum_report["audio_tracks"], json!(2), "{hum_report}");
+
+    let tiny_out = dir.join("tiny-analysis.mka");
+    let tiny_report = cli(
+        &dir,
+        &[
+            "--speech-boost",
+            &json!({
+                "source": source,
+                "output": tiny_out,
+                "analysis_ms": 0.0001,
+                "modulation_window_ms": 120.0,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(tiny_report["audio_tracks"], json!(2), "{tiny_report}");
 
     fs::remove_dir_all(&dir).unwrap();
 }
@@ -296,6 +447,11 @@ fn saved_settings_reach_an_operation_that_names_no_value() {
         "speech_boost.presence_frequency_hz",
         "speech_boost.presence_gain_db",
         "speech_boost.trim_db",
+        "speech_boost.limit",
+        "speech_boost.ceiling_db",
+        "speech_boost.limiter_attack_ms",
+        "speech_boost.limiter_release_ms",
+        "speech_boost.limiter_lookahead_ms",
         "speech_boost.name",
         "speech_boost.language",
     ] {
@@ -457,6 +613,11 @@ fn the_served_tool_is_strict_and_reproduces_the_cli_result() {
         "gate_floor_db",
         "gate_ceiling_db",
         "trim_db",
+        "limit",
+        "ceiling_db",
+        "limiter_attack_ms",
+        "limiter_release_ms",
+        "limiter_lookahead_ms",
     ] {
         assert!(
             properties.contains_key(key),
@@ -559,6 +720,11 @@ fn the_operations_widget_carries_the_contract_with_a_valid_digest() {
         "presence_frequency_hz:float",
         "presence_gain_db:float",
         "trim_db:float",
+        "limit:bool",
+        "ceiling_db:float",
+        "limiter_attack_ms:float",
+        "limiter_release_ms:float",
+        "limiter_lookahead_ms:float",
     ] {
         assert!(flat.contains(&key), "operations.dzv3 is missing {key}");
     }

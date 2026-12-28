@@ -1238,6 +1238,22 @@ impl ContainerEncodeOptions {
             &mut speech_boost.presence_gain_db,
         );
         number("speech_boost.trim_db", &mut speech_boost.trim_db);
+        if let Ok(value) = reg.get_bool("speech_boost.limit") {
+            speech_boost.limit = value;
+        }
+        number("speech_boost.ceiling_db", &mut speech_boost.ceiling_db);
+        number(
+            "speech_boost.limiter_attack_ms",
+            &mut speech_boost.limiter_attack_ms,
+        );
+        number(
+            "speech_boost.limiter_release_ms",
+            &mut speech_boost.limiter_release_ms,
+        );
+        number(
+            "speech_boost.limiter_lookahead_ms",
+            &mut speech_boost.limiter_lookahead_ms,
+        );
         if let Ok(value) = reg.get_bool("speech_boost.enabled") {
             speech_boost.enabled = value;
         }
@@ -1257,9 +1273,11 @@ impl ContainerEncodeOptions {
                 speech_boost.language = code;
             }
         }
-        if crate::speech_boost::validate_structure(&speech_boost).is_ok() {
-            self.speech_boost = Some(speech_boost);
+        crate::speech_boost::validate_structure(&speech_boost)?;
+        if self.audio_format.is_some() {
+            crate::speech_boost::validate(&speech_boost, track_rate)?;
         }
+        self.speech_boost = Some(speech_boost);
         Ok(())
     }
 }
@@ -6237,12 +6255,22 @@ impl ContainerMediaSink {
             None
         };
 
+        // Validate speech-boost settings against the exact live output sample
+        // rate before creating any backend file so live recording reports
+        // invalid or Nyquist-violating settings identically to offline export.
+        if let Some(settings) = options.speech_boost.as_ref() {
+            crate::speech_boost::validate_structure(settings)?;
+            if output_rate > 0 {
+                crate::speech_boost::validate(settings, output_rate)?;
+            }
+        }
+
         // The speech-boost track is derived from the primary audio rather than
         // captured, so it joins the extra tracks with the primary's own geometry
         // and is fed from the primary's own samples.
         let mut extra_track_configs = options.extra_audio_tracks.clone();
         let speech_boost_extra_index = match options.speech_boost.as_ref() {
-            Some(settings) if settings.enabled => {
+            Some(settings) if settings.enabled && output_rate > 0 => {
                 let index = extra_track_configs.len();
                 extra_track_configs.push(ExtraAudioTrackConfig {
                     name: settings.name.clone(),
@@ -6366,7 +6394,7 @@ impl ContainerMediaSink {
                     settings,
                     output_rate,
                     audio_channels.max(1),
-                ),
+                )?,
             ),
             _ => None,
         };
@@ -8672,6 +8700,16 @@ impl ContainerMediaSink {
         }
         let tail_audio = self.encode_audio_packets(&[], true);
         self.write_encoded_audio_packets(tail_audio)?;
+
+        if let (Some(stream), Some(index)) = (
+            self.speech_boost_stream.as_mut(),
+            self.speech_boost_extra_index,
+        ) {
+            let tail = stream.flush();
+            if !tail.is_empty() {
+                self.push_extra_audio_internal(index, &tail, None)?;
+            }
+        }
 
         let extra_count = self.extra_audio.len();
         for idx in 0..extra_count {
@@ -12215,6 +12253,82 @@ mod tests {
             !plain.windows(12).any(|w| w == b"Speech Boost"),
             "a disabled derivation still wrote its track"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_recording_rejects_invalid_and_nyquist_speech_boost_settings_like_offline_export() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("disc-speech-boost-rec-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default 8 kHz band_high_hz equals the Nyquist limit of 16 kHz audio.
+        let default_settings = crate::speech_boost::SpeechBoostSettings::default();
+        let expected_err = crate::speech_boost::validate(&default_settings, 16_000).unwrap_err();
+        let bad_path = dir.join("nyquist-refused.mka");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((16_000, 2)),
+        );
+        opts.speech_boost = Some(default_settings.clone());
+        let err = match ContainerMediaSink::create(&bad_path, opts) {
+            Ok(_) => panic!("16 kHz recording must refuse 8 kHz band_high_hz at Nyquist"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err, expected_err,
+            "live recording and offline export must report the same Nyquist error"
+        );
+        assert!(
+            !bad_path.exists(),
+            "refused recording must not leave an output file behind"
+        );
+
+        // 2. apply_registry must also reject Nyquist-violating and structurally
+        // invalid settings instead of silently dropping them.
+        let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+        let mut opts_16k = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((16_000, 2)),
+        );
+        let reg_err = opts_16k
+            .apply_registry(&reg)
+            .expect_err("apply_registry at 16 kHz must refuse default 8 kHz band_high_hz");
+        assert!(reg_err.contains("Nyquist"), "{reg_err}");
+
+        reg.set_user(
+            "speech_boost.band_low_hz",
+            disc_library::settings_registry::SettingValue::Float(500.0),
+        )
+        .unwrap();
+        reg.set_user(
+            "speech_boost.band_high_hz",
+            disc_library::settings_registry::SettingValue::Float(200.0),
+        )
+        .unwrap();
+        let mut opts_48k = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        let struct_err = opts_48k
+            .apply_registry(&reg)
+            .expect_err("apply_registry must refuse inverted band_low_hz/band_high_hz");
+        assert!(struct_err.contains("band_high_hz"), "{struct_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

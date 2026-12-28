@@ -58,7 +58,7 @@ const LOUDNESS_OFFSET: f64 = -0.691;
 const OVERSAMPLE_PHASES: usize = 8;
 
 /// How many taps one interpolation phase carries on each side of centre.
-const OVERSAMPLE_HALF: usize = 16;
+pub(crate) const OVERSAMPLE_HALF: usize = 16;
 
 /// The window shape used to keep the interpolation taps well behaved.
 const OVERSAMPLE_WINDOW: f64 = 8.5;
@@ -67,7 +67,7 @@ const OVERSAMPLE_WINDOW: f64 = 8.5;
 const OVERSAMPLE_RADIUS: f64 = 17.0;
 
 /// Guard factor (-0.13 dB) for the 8x polyphase true-peak limiter.
-const LIMITER_GUARD: f64 = 0.985;
+pub(crate) const LIMITER_GUARD: f64 = 0.985;
 
 /// The length of one loudness block, in tenths of a second.
 const BLOCK_TENTHS: usize = 4;
@@ -461,7 +461,7 @@ fn bessel_zero(x: f64) -> f64 {
 }
 
 /// The eight interpolation phases of a windowed sinc interpolation kernel.
-fn interpolation_phases() -> Vec<Vec<f64>> {
+pub(crate) fn interpolation_phases() -> Vec<Vec<f64>> {
     let scale = bessel_zero(OVERSAMPLE_WINDOW);
     let width = 2 * OVERSAMPLE_HALF + 1;
     let mut phases = Vec::with_capacity(OVERSAMPLE_PHASES);
@@ -1408,31 +1408,99 @@ pub(crate) struct SpeechFrontEnd {
     presence: Option<Section>,
 }
 
+/// Exact number of harmonics of `hum_frequency` that sit strictly below the
+/// Nyquist frequency of `sample_rate`, capped only by the requested count.
+pub(crate) fn hum_harmonics_below_nyquist(
+    hum_frequency: f64,
+    hum_harmonics: usize,
+    sample_rate: u32,
+) -> usize {
+    if !(hum_frequency > 0.0 && hum_frequency.is_finite()) || sample_rate == 0 {
+        return 0;
+    }
+    let nyquist = f64::from(sample_rate) / 2.0;
+    if !(hum_frequency < nyquist) {
+        return 0;
+    }
+    let requested = hum_harmonics.max(1);
+    let ratio = nyquist / hum_frequency;
+    if !ratio.is_finite() || ratio >= usize::MAX as f64 {
+        return requested;
+    }
+    let mut below = ratio.floor() as usize;
+    while below > 0 && !(hum_frequency * below as f64 < nyquist) {
+        below -= 1;
+    }
+    while below < usize::MAX && hum_frequency * (below as f64 + 1.0) < nyquist {
+        below += 1;
+    }
+    requested.min(below)
+}
+
 impl SpeechFrontEnd {
     pub(crate) fn new(settings: &SpeechCleanup, sample_rate: u32) -> Self {
         let rate = f64::from(sample_rate);
-        let rumble = (settings.rumble_cutoff > 0.0)
+        let rumble = (settings.rumble_cutoff > 0.0 && settings.rumble_cutoff < rate / 2.0)
             .then(|| Section::high_pass(settings.rumble_cutoff, rate));
         let mut hum = Vec::new();
-        if settings.hum_frequency > 0.0 {
+        if settings.hum_frequency > 0.0 && settings.hum_frequency.is_finite() {
+            let nyquist = rate / 2.0;
             for harmonic in 1..=settings.hum_harmonics.max(1) {
                 let frequency = settings.hum_frequency * harmonic as f64;
-                if frequency < rate / 2.0 {
-                    hum.push(Section::notch(
-                        frequency,
-                        settings.hum_resonance.max(0.1),
-                        rate,
-                    ));
+                if !(frequency < nyquist) {
+                    break;
                 }
+                hum.push(Section::notch(
+                    frequency,
+                    settings.hum_resonance.max(0.1),
+                    rate,
+                ));
             }
         }
-        let presence = (settings.presence_frequency > 0.0 && settings.presence_gain != 0.0)
+        let presence = (settings.presence_frequency > 0.0
+            && settings.presence_frequency < rate / 2.0
+            && settings.presence_gain != 0.0)
             .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
         Self {
             rumble,
             hum,
             presence,
         }
+    }
+
+    pub(crate) fn try_new(settings: &SpeechCleanup, sample_rate: u32) -> Result<Self, String> {
+        let rate = f64::from(sample_rate);
+        let nyquist = rate / 2.0;
+        let rumble = (settings.rumble_cutoff > 0.0 && settings.rumble_cutoff < nyquist)
+            .then(|| Section::high_pass(settings.rumble_cutoff, rate));
+        let count = hum_harmonics_below_nyquist(
+            settings.hum_frequency,
+            settings.hum_harmonics,
+            sample_rate,
+        );
+        let mut hum = Vec::new();
+        hum.try_reserve_exact(count)
+            .map_err(|e| format!("Hum notch allocation failed ({count} harmonics): {e}"))?;
+        for harmonic in 1..=count {
+            let frequency = settings.hum_frequency * harmonic as f64;
+            if !(frequency < nyquist) {
+                break;
+            }
+            hum.push(Section::notch(
+                frequency,
+                settings.hum_resonance.max(0.1),
+                rate,
+            ));
+        }
+        let presence = (settings.presence_frequency > 0.0
+            && settings.presence_frequency < nyquist
+            && settings.presence_gain != 0.0)
+            .then(|| Section::peaking(settings.presence_frequency, 1.0, settings.presence_gain, rate));
+        Ok(Self {
+            rumble,
+            hum,
+            presence,
+        })
     }
 
     /// Push one sample through the shaping and get the shaped sample back.

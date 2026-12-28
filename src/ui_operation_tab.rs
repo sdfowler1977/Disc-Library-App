@@ -8253,7 +8253,10 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
     }
     if kind == "speech_boost" {
         let written = detail["enabled"].as_bool().unwrap_or(false);
-        let name = detail["name"].as_str().unwrap_or("");
+        let name = detail["track_name"]
+            .as_str()
+            .or_else(|| detail["name"].as_str())
+            .unwrap_or("");
         let language = detail["language"].as_str().unwrap_or("");
         let boost = detail["boost_db"].as_f64().unwrap_or(0.0);
         let reduction = detail["reduction_db"].as_f64().unwrap_or(0.0);
@@ -8269,10 +8272,11 @@ fn format_audio_operation_lines(kind: &str, resp: &OperationValue) -> Vec<String
         let activity = detail["mean_activity"].as_f64().unwrap_or(0.0);
         let before = detail["peak_before_db"].as_f64().unwrap_or(0.0);
         let after = detail["peak_after_db"].as_f64().unwrap_or(0.0);
+        let true_peak = detail["true_peak_after_dbtp"].as_f64().unwrap_or(after);
         push_wrapped(
             &mut lines,
             format!(
-                "Speech in {speech} of {frames} frames  ·  Mean activity {activity:.3}  ·  Peak {before:.2} -> {after:.2} dBFS"
+                "Speech in {speech} of {frames} frames  ·  Mean activity {activity:.3}  ·  Peak {before:.2} -> {after:.2} dBFS ({true_peak:.2} dBTP)"
             ),
         );
     } else if kind == "audio_route" {

@@ -317,6 +317,8 @@ struct AudioState {
     /// silence so the two stay together.
     /// Offset in milliseconds to hold this audio track back via ISO BMFF `edts`/`elst`.
     lead_ms: u64,
+    /// Optional explicit default/enabled override (`tkhd` bit 0).
+    default_override: Option<bool>,
 }
 
 /// Preserve the rational picture rate while making an edit-list start
@@ -654,8 +656,17 @@ impl Mp4Writer {
             header: Vec::new(),
             len_rel: 0,
             lead_ms: 0,
+            default_override: None,
         });
         index
+    }
+
+    /// Explicitly set whether an audio track is marked enabled/default in its
+    /// `tkhd` flags (`0x03` vs `0x02`).
+    pub fn set_audio_default(&mut self, track: usize, is_default: bool) {
+        if let Some(state) = self.audio.get_mut(track) {
+            state.default_override = Some(is_default);
+        }
     }
 
     /// Hold the track back by the given number of milliseconds.
@@ -1298,7 +1309,7 @@ impl Mp4Writer {
         }
         for (idx, &track) in order.iter().enumerate() {
             let track_id = first_audio_id + idx as u32;
-            let is_default = idx == 0;
+            let is_default = self.audio[track].default_override.unwrap_or(idx == 0);
             self.write_audio_trak_into(
                 &mut out,
                 track,

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:65630093edada5653ccf102f3f6881a41feda0fdb4e7f54161b6dd5966bd9048",
+  "content_digest": "sha256:1b19e48068bcd608139132674a5c882cf780920f98b60d573c4722e3c210f8da",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -880,7 +880,12 @@
         "hum_resonance:float",
         "presence_frequency_hz:float",
         "presence_gain_db:float",
-        "trim_db:float"
+        "trim_db:float",
+        "limit:bool",
+        "ceiling_db:float",
+        "limiter_attack_ms:float",
+        "limiter_release_ms:float",
+        "limiter_lookahead_ms:float"
       ]
     },
     "live_voice_chain": {

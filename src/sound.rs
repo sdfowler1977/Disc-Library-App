@@ -2,7 +2,10 @@
 //! pure-Rust audio/container decoders, encoders, and signal engines; inputs
 //! and outputs support WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC,
 //! OGG, Opus, MP4, MKV, MOV, and legacy media containers.
-use crate::audio_io::{read_media, write_media, MediaProgram};
+use crate::audio_io::{
+    read_media, read_media_container_order, write_media, write_media_preserving_order,
+    MediaProgram,
+};
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::{active_topology, compute::parallel_map};
 use crate::studio_audio_mixer::{
@@ -137,6 +140,11 @@ fn parse_speech_boost_settings(
         presence_frequency_hz: optional_f64(x, "presence_frequency_hz", 0.0, ctx)?,
         presence_gain_db: optional_f64(x, "presence_gain_db", 0.0, ctx)?,
         trim_db: optional_f64(x, "trim_db", 0.0, ctx)?,
+        limit: optional_bool(x, "limit", true)?,
+        ceiling_db: sound_level(x, "ceiling_db", -1.0)?,
+        limiter_attack_ms: optional_f64(x, "limiter_attack_ms", 0.5, ctx)?,
+        limiter_release_ms: optional_f64(x, "limiter_release_ms", 120.0, ctx)?,
+        limiter_lookahead_ms: optional_f64(x, "limiter_lookahead_ms", 5.0, ctx)?,
         name: optional_str(x, "name")?
             .unwrap_or("Speech Boost")
             .trim()
@@ -736,6 +744,55 @@ fn save_program(
         0
     };
     save_program_with_bitrate(x, program, extra_sources, out_bitrate, detail)
+}
+fn save_program_preserving_order(
+    x: &Value,
+    program: &MediaProgram,
+    default_flags: &[bool],
+    extra_sources: &[&str],
+    detail: Value,
+) -> Result<Value, String> {
+    let primary = program.audio.first().ok_or("Invalid output audio")?;
+    if primary.frames() == 0 || primary.samples.iter().any(|v| !v.is_finite()) {
+        return Err("Invalid output audio".into());
+    }
+    let path = field(x, "output")?;
+    let mut all_sources: Vec<&str> = extra_sources.to_vec();
+    for key in ["source", "second"] {
+        if let Some(s) = x[key].as_str() {
+            all_sources.push(s);
+        }
+    }
+    validate_new_output_path(path, &all_sources)?;
+    let destination = Path::new(path);
+    let format_opt = x.get("format").and_then(Value::as_str);
+    let out_fmt = AudioFormat::resolve_output(destination, format_opt)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        for tr in &program.audio {
+            out_fmt.validate_bitrate_kbps(br, Some(tr.channels), true)?;
+        }
+        if program.audio.is_empty() {
+            out_fmt.validate_bitrate_kbps(br, None, true)?;
+        }
+    }
+    let out_bitrate = if out_fmt.uses_lossy_bitrate() {
+        bitrate_opt.unwrap_or(0)
+    } else {
+        0
+    };
+    let receipt =
+        write_media_preserving_order(destination, program, default_flags, format_opt, out_bitrate)?;
+    Ok(json!({
+        "output": path,
+        "format": receipt.format.extension(),
+        "frames": primary.frames(),
+        "channels": primary.channels,
+        "sample_rate": primary.sample_rate,
+        "audio_tracks": receipt.audio_tracks,
+        "video_preserved": receipt.video_preserved,
+        "detail": detail,
+    }))
 }
 fn save(x: &Value, sound: &Soundtrack, detail: Value) -> Result<Value, String> {
     save_program(x, &MediaProgram::audio_only(vec![sound.clone()]), &[], detail)
@@ -1474,7 +1531,7 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
     }
     let settings = parse_speech_boost_settings(x)?;
     let track_index = optional_usize(x, "track", ctx)?.unwrap_or(0);
-    let program = read_media(Path::new(source_path))?;
+    let (program, mut defaults) = read_media_container_order(Path::new(source_path))?;
     if program.audio.is_empty() {
         return Err("Source has no audio".into());
     }
@@ -1489,6 +1546,11 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
             out_fmt.validate_bitrate_kbps(br, Some(track.channels), true)?;
         }
     }
+    if defaults.len() != program.audio.len() {
+        defaults = (0..program.audio.len()).map(|idx| idx == 0).collect();
+    } else if !defaults.iter().any(|&d| d) && !defaults.is_empty() {
+        defaults[0] = true;
+    }
     let source_track = &program.audio[track_index];
     crate::speech_boost::validate(&settings, source_track.sample_rate)?;
     let mut audio = program.audio.clone();
@@ -1499,11 +1561,15 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
         "mean_activity": 0.0,
         "peak_before_db": 0.0,
         "peak_after_db": 0.0,
+        "true_peak_after_dbtp": 0.0,
+        "limited": false,
+        "max_gain_reduction_db": 0.0,
     });
     if settings.enabled {
         let (boosted, report) = crate::speech_boost::boost(source_track, &settings)?;
         let index = audio.len();
         audio.push(boosted);
+        defaults.push(false);
         extra = json!(index);
         measured = json!({
             "analysis_frames": report.frames,
@@ -1511,8 +1577,12 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
             "mean_activity": report.mean_activity,
             "peak_before_db": report.peak_before_db,
             "peak_after_db": report.peak_after_db,
+            "true_peak_after_dbtp": report.true_peak_after_dbtp,
+            "limited": report.limited,
+            "max_gain_reduction_db": report.max_gain_reduction_db,
         });
     }
+    let default_track_index = defaults.iter().position(|&d| d).unwrap_or(0);
     let out_program = MediaProgram {
         video_compressed: program.video_compressed,
         video_decoded: program.video_decoded,
@@ -1522,6 +1592,7 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
         "enabled": settings.enabled,
         "source_track": track_index,
         "extra_track_index": extra,
+        "default_track_index": default_track_index,
         "original_tracks": program.audio.len(),
         "track_name": settings.name,
         "language": String::from_utf8_lossy(&settings.language),
@@ -1546,6 +1617,11 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
         "presence_frequency_hz": settings.presence_frequency_hz,
         "presence_gain_db": settings.presence_gain_db,
         "trim_db": settings.trim_db,
+        "limit": settings.limit,
+        "ceiling_db": settings.ceiling_db,
+        "limiter_attack_ms": settings.limiter_attack_ms,
+        "limiter_release_ms": settings.limiter_release_ms,
+        "limiter_lookahead_ms": settings.limiter_lookahead_ms,
     });
     detail
         .as_object_mut()
@@ -1556,7 +1632,7 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
                 .ok_or("Invalid speech boost measurement")?
                 .clone(),
         );
-    save_program(x, &out_program, &[], detail)
+    save_program_preserving_order(x, &out_program, &defaults, &[], detail)
 }
 
 /// Multi-bus routing: every source file is a track on the desk, routed onto

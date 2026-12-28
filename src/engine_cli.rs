@@ -2596,6 +2596,11 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 "presence_frequency_hz",
                 "presence_gain_db",
                 "trim_db",
+                "limit",
+                "ceiling_db",
+                "limiter_attack_ms",
+                "limiter_release_ms",
+                "limiter_lookahead_ms",
             ];
             for (key, value) in fields {
                 if key == "action" {
@@ -3912,10 +3917,12 @@ fn hdr_json(levels: &crate::hevc_av1::HdrMetadata) -> Value {
 pub fn audio_master_check(a: &[String]) -> R<String> {
     let path = first_path(a, "--audio-master-check FILE")?;
     crate::audio_io::refuse_parent_dir_segments(path, "source")?;
-    let program = crate::audio_io::read_media(path)?;
+    let (program, defaults) = crate::audio_io::read_media_container_order(path)?;
+    let default_idx = defaults.iter().position(|&d| d).unwrap_or(0);
     let track = program
         .audio
-        .first()
+        .get(default_idx)
+        .or_else(|| program.audio.first())
         .ok_or_else(|| format!("{}: no audio track found", path.display()))?;
     let report = crate::audio_mastering::measure(track);
     let track_reports: Vec<Value> = program
@@ -3927,7 +3934,7 @@ pub fn audio_master_check(a: &[String]) -> R<String> {
             let lang = std::str::from_utf8(&tr.language).unwrap_or("und");
             json!({
                 "index": idx,
-                "default": idx == 0,
+                "default": defaults.get(idx).copied().unwrap_or(idx == 0),
                 "language": lang,
                 "name": tr.name,
                 "sample_rate": tr.sample_rate,

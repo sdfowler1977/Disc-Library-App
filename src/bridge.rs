@@ -8742,7 +8742,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "hum_resonance": {"type": "number", "exclusiveMinimum": 0.0},
                     "presence_frequency_hz": {"type": "number", "minimum": 0.0},
                     "presence_gain_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
-                    "trim_db": {"type": "number", "minimum": -32.0, "maximum": 32.0}
+                    "trim_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "limit": {"type": "boolean"},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "limiter_attack_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
                 });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
