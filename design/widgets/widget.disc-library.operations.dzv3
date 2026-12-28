@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:934fa1ff23f25b3eae92f59cff5544a0dceaaad32716087900af7edce56a76d6",
+  "content_digest": "sha256:0557d5aa661440c103551a9feb90958aacc2f2d1a0d9da0f13f6af81012e5928",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1197,6 +1197,41 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_reverb": {
+      "label": "Room acoustics and reverb",
+      "fields": [
+        "action:choice:render|monitor",
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "engine:choice:algorithmic|convolution",
+        "room:choice:studio|room|chamber|hall|cathedral|plate|spring",
+        "room_size:float",
+        "decay_s:float",
+        "damping:float",
+        "diffusion:float",
+        "predelay_ms:float",
+        "mix:float",
+        "reverb_gain_db:float",
+        "low_cut_hz:float",
+        "stereo_width:float",
+        "early_reflections:bool",
+        "impulse_response:path",
+        "peak_ceiling_db:float",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "hardware:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
       ]
     },
     "live_voice_chain": {
@@ -2663,6 +2698,11 @@
         "max_episodes_per_refresh:uint"
       ],
       "label": "Radio and podcasts"
+    },
+    "dlna": {
+      "label": "Media server",
+      "actions": ["status", "start", "stop", "discover", "renderers", "browse", "search", "send", "control"],
+      "fields": ["renderer:text", "source:path", "object_id:text", "filter:text", "command:choice:play|pause|stop|next|previous|seek|volume|transport_info|position_info", "position:text", "volume:uint", "timeout_ms:uint", "title:text"]
     },
     "watch_folder_auto_convert": {
       "label": "Watch folder convert",
