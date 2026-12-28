@@ -36,8 +36,16 @@ pub const RAW_SECTOR: usize = 2352;
 /// The size of a Mode 2 sector without its sync pattern.
 pub const MODE2_SECTOR: usize = 2336;
 
-/// The number of PCM audio bytes a CD-DA sector carries.
-pub const AUDIO_PAYLOAD: usize = 2328;
+/// The number of PCM audio bytes a CD-DA sector carries (all 2352 bytes,
+/// with no sync pattern or sector header).
+pub const AUDIO_PAYLOAD: usize = RAW_SECTOR;
+
+/// The 12-byte Yellow Book (ECMA-130) sync pattern at the start of every raw
+/// 2352-byte data sector. Red Book CD-DA audio sectors do not carry this sync
+/// pattern or a 4-byte sector header.
+pub const RAW_SYNC: [u8; 12] = [
+    0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00,
+];
 
 impl SectorLayout {
     /// Every framing name the archive accepts, including the automatic
@@ -99,73 +107,103 @@ impl SectorLayout {
 
     /// The user data carried by one sector of this framing.
     ///
-    /// For a raw sector the mode in the header decides the shape: an audio
-    /// sector carries 2328 bytes of PCM, a Mode 1 sector carries 2048 bytes of
-    /// user data after the sync pattern, the header and the two-byte
-    /// sub-header, and a Mode 2 sector carries 2048 bytes of user data after
-    /// the eight-byte sub-header, which is where a video packet header sits.
+    /// For a raw 2352-byte sector, a Yellow Book data sector begins with the
+    /// 12-byte sync pattern and a 4-byte MSF+mode header (`sector[15]`): Mode 1
+    /// carries 2048 bytes of user data at offset 16 and Mode 2 Form 1 carries
+    /// 2048 bytes after the 8-byte sub-header at offset 24. A Red Book CD-DA
+    /// audio sector carries no sync or header at all: all 2352 bytes are PCM.
     pub fn payload(self, sector: &[u8]) -> &[u8] {
         match self {
             SectorLayout::Logical2048 => sector,
             SectorLayout::Raw2352 => {
-                let Some(&mode) = sector.get(12) else {
+                if sector.len() < RAW_SECTOR {
                     return &[];
-                };
-                match mode {
-                    0x00 => sector.get(24..24 + AUDIO_PAYLOAD).unwrap_or(&[]),
-                    0x01 => sector.get(18..18 + LOGICAL_BLOCK).unwrap_or(&[]),
-                    _ => sector.get(24..24 + LOGICAL_BLOCK).unwrap_or(&[]),
+                }
+                if has_data_header(sector) {
+                    match sector[15] {
+                        0x01 => &sector[16..16 + LOGICAL_BLOCK],
+                        0x02 => &sector[24..24 + LOGICAL_BLOCK],
+                        _ => &sector[16..16 + LOGICAL_BLOCK],
+                    }
+                } else {
+                    &sector[..RAW_SECTOR]
                 }
             }
-            SectorLayout::Mode2_2336 => sector.get(12..12 + LOGICAL_BLOCK).unwrap_or(&[]),
+            SectorLayout::Mode2_2336 => sector.get(8..8 + LOGICAL_BLOCK).unwrap_or(&[]),
         }
     }
 
     /// The 2048-byte logical block of one sector, when the sector has one.
     ///
-    /// A CD-DA sector carries 2328 bytes of PCM and has no 2048-byte logical
-    /// block, so it yields `None` and no mountable image is produced for it.
+    /// A Red Book CD-DA audio sector carries 2352 bytes of PCM and has no
+    /// 2048-byte logical block, so it yields `None` and no mountable image is
+    /// produced for it.
     pub fn logical_block(self, sector: &[u8]) -> Option<&[u8]> {
         match self {
             SectorLayout::Logical2048 => sector.get(..LOGICAL_BLOCK),
-            SectorLayout::Raw2352 => match sector.get(12) {
-                Some(0x00) => None,
-                Some(0x01) => sector.get(18..18 + LOGICAL_BLOCK),
-                Some(_) => sector.get(24..24 + LOGICAL_BLOCK),
-                None => None,
-            },
-            SectorLayout::Mode2_2336 => sector.get(12..12 + LOGICAL_BLOCK),
+            SectorLayout::Raw2352 => {
+                if !has_data_header(sector) {
+                    return None;
+                }
+                match sector[15] {
+                    0x01 => sector.get(16..16 + LOGICAL_BLOCK),
+                    0x02 => sector.get(24..24 + LOGICAL_BLOCK),
+                    _ => None,
+                }
+            }
+            SectorLayout::Mode2_2336 => sector.get(8..8 + LOGICAL_BLOCK),
         }
     }
 
     /// Whether a sector of this framing carries CD-DA audio.
+    ///
+    /// A raw 2352-byte sector without a Yellow Book sync pattern and valid
+    /// MSF+mode header is a Red Book CD-DA audio sector.
     pub fn is_audio_sector(self, sector: &[u8]) -> bool {
         match self {
-            SectorLayout::Raw2352 => sector.get(12) == Some(&0x00),
+            SectorLayout::Raw2352 => sector.len() == RAW_SECTOR && !has_data_header(sector),
             _ => false,
         }
     }
 
-    /// The absolute sector address recorded in a raw sector header.
+    /// The absolute sector address recorded in a raw data sector header.
     ///
-    /// A CD-DA sector carries its minute, second and frame in the header in
-    /// binary coded decimal, so the address of an audio sector is recovered
-    /// from the sector itself. A data sector carries no address in its bytes,
-    /// so it yields `None` rather than a made-up address.
+    /// A Yellow Book raw data sector carries its minute, second and frame in
+    /// bytes 12..15 in binary coded decimal (with the mode in byte 15). A
+    /// Red Book CD-DA audio sector carries no inline header, so it yields
+    /// `None` rather than a made-up address.
     pub fn sector_address(self, sector: &[u8]) -> Option<u32> {
         match self {
             SectorLayout::Raw2352 => {
-                if sector.get(12) != Some(&0x00) {
+                if !has_data_header(sector) {
                     return None;
                 }
-                let minute = bcd(sector.get(13)?)?;
-                let second = bcd(sector.get(14)?)?;
-                let frame = bcd(sector.get(15)?)?;
+                let minute = bcd(sector.get(12)?)?;
+                let second = bcd(sector.get(13)?)?;
+                let frame = bcd(sector.get(14)?)?;
                 Some(((minute * 60) + second) * 75 + frame)
             }
             SectorLayout::Mode2_2336 | SectorLayout::Logical2048 => None,
         }
     }
+}
+
+/// Whether `sector` begins with a valid Yellow Book 12-byte sync pattern and
+/// 4-byte BCD MSF + mode header (bytes 0..16).
+fn has_data_header(sector: &[u8]) -> bool {
+    if sector.len() < RAW_SECTOR || sector[..12] != RAW_SYNC {
+        return false;
+    }
+    let Some(_) = bcd(&sector[12]) else {
+        return false;
+    };
+    let Some(second) = bcd(&sector[13]) else {
+        return false;
+    };
+    let Some(frame) = bcd(&sector[14]) else {
+        return false;
+    };
+    second < 60 && frame < 75 && matches!(sector[15], 0x00 | 0x01 | 0x02)
 }
 
 /// Read a number that is written in binary coded decimal.
@@ -198,8 +236,12 @@ mod tests {
     #[test]
     fn a_raw_mode_one_sector_yields_its_user_data() {
         let mut sector = vec![0u8; RAW_SECTOR];
-        sector[12] = 0x01;
-        for (index, byte) in sector[18..18 + LOGICAL_BLOCK].iter_mut().enumerate() {
+        sector[..12].copy_from_slice(&RAW_SYNC);
+        sector[12] = 0x00;
+        sector[13] = 0x02;
+        sector[14] = 0x00;
+        sector[15] = 0x01;
+        for (index, byte) in sector[16..16 + LOGICAL_BLOCK].iter_mut().enumerate() {
             *byte = index as u8;
         }
         let payload = SectorLayout::Raw2352.payload(&sector);
@@ -210,30 +252,63 @@ mod tests {
             SectorLayout::Raw2352.logical_block(&sector).map(<[u8]>::len),
             Some(LOGICAL_BLOCK)
         );
+        assert!(!SectorLayout::Raw2352.is_audio_sector(&sector));
     }
 
     #[test]
-    fn a_raw_audio_sector_carries_pcm_and_no_logical_block() {
+    fn a_raw_mode_two_sector_yields_its_user_data() {
         let mut sector = vec![0u8; RAW_SECTOR];
-        sector[12] = 0x00;
-        assert_eq!(SectorLayout::Raw2352.payload(&sector).len(), AUDIO_PAYLOAD);
-        assert!(SectorLayout::Raw2352.logical_block(&sector).is_none());
-        assert!(SectorLayout::Raw2352.is_audio_sector(&sector));
-    }
-
-    #[test]
-    fn the_header_address_decodes_the_minute_second_frame() {
-        let mut sector = vec![0u8; RAW_SECTOR];
+        sector[..12].copy_from_slice(&RAW_SYNC);
         sector[12] = 0x00;
         sector[13] = 0x02;
-        sector[14] = 0x03;
-        sector[15] = 0x04;
-        assert_eq!(SectorLayout::Raw2352.sector_address(&sector), Some((2 * 60 + 3) * 75 + 4));
+        sector[14] = 0x16;
+        sector[15] = 0x02;
+        for (index, byte) in sector[24..24 + LOGICAL_BLOCK].iter_mut().enumerate() {
+            *byte = (index ^ 0x5A) as u8;
+        }
+        let payload = SectorLayout::Raw2352.payload(&sector);
+        assert_eq!(payload.len(), LOGICAL_BLOCK);
+        assert_eq!(payload[0], 0x5A);
+        assert_eq!(
+            SectorLayout::Raw2352.logical_block(&sector),
+            Some(&sector[24..24 + LOGICAL_BLOCK])
+        );
+        assert!(!SectorLayout::Raw2352.is_audio_sector(&sector));
+    }
+
+    #[test]
+    fn a_raw_audio_sector_carries_all_2352_pcm_bytes_and_no_logical_block() {
+        let mut sector = vec![0u8; RAW_SECTOR];
+        // Even when byte 12 or byte 15 is non-zero PCM audio data, the absence
+        // of a Yellow Book sync+header classifies it as CD-DA and preserves
+        // every byte from 0..2352.
+        for (index, byte) in sector.iter_mut().enumerate() {
+            *byte = ((index * 37) & 0xFF) as u8;
+        }
         sector[12] = 0x01;
+        sector[15] = 0x01;
+        assert_eq!(SectorLayout::Raw2352.payload(&sector), sector.as_slice());
+        assert_eq!(SectorLayout::Raw2352.payload(&sector).len(), AUDIO_PAYLOAD);
+        assert_eq!(AUDIO_PAYLOAD, RAW_SECTOR);
+        assert!(SectorLayout::Raw2352.logical_block(&sector).is_none());
+        assert!(SectorLayout::Raw2352.is_audio_sector(&sector));
+        assert_eq!(SectorLayout::Raw2352.sector_address(&sector), None);
+    }
+
+    #[test]
+    fn the_header_address_decodes_the_minute_second_frame_for_data_sectors() {
+        let mut sector = vec![0u8; RAW_SECTOR];
+        sector[..12].copy_from_slice(&RAW_SYNC);
+        sector[12] = 0x02;
+        sector[13] = 0x03;
+        sector[14] = 0x04;
+        sector[15] = 0x01;
         assert_eq!(
             SectorLayout::Raw2352.sector_address(&sector),
-            None,
-            "a data sector carries no address of its own"
+            Some((2 * 60 + 3) * 75 + 4)
         );
+        // Without the Yellow Book sync pattern it is CD-DA audio with no inline MSF header.
+        sector[0] = 0x12;
+        assert_eq!(SectorLayout::Raw2352.sector_address(&sector), None);
     }
 }

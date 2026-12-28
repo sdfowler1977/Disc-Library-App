@@ -309,8 +309,11 @@ struct ResolvedSource {
     name: String,
     kind: &'static str,
     layout: SectorLayout,
+    sector_count: u64,
+    tracks: Vec<cue::CueTrack>,
     track_starts: Vec<u64>,
     audio: bool,
+    audio_big_endian: bool,
 }
 
 /// Find the disc a request reads.
@@ -323,6 +326,8 @@ fn resolve_source(request: &ArchiveRequest) -> Result<ResolvedSource, String> {
     let name = source
         .file_name()
         .and_then(|name| name.to_str())
+        .or_else(|| source.to_str())
+        .filter(|name| !name.is_empty())
         .ok_or("The source path names no file")?
         .to_owned();
     let extension = source
@@ -335,22 +340,25 @@ fn resolve_source(request: &ArchiveRequest) -> Result<ResolvedSource, String> {
             .map_err(|e| format!("Cannot read the cue sheet {}: {e}", source.display()))?;
         let sheet = cue::parse(&text)?;
         let image = cue::resolve_image(source, &sheet)?;
-        let audio = sheet.tracks.iter().any(|track| track.mode.eq_ignore_ascii_case("AUDIO"));
-        let layout = match request.layout {
-            Some(layout) => layout,
-            None => match sheet.tracks.first() {
-                Some(track) => layout_from_track_mode(&track.mode),
-                None => SectorLayout::detect(
-                    std::fs::metadata(&image)
-                        .map_err(|e| format!("Cannot read {}: {e}", image.display()))?
-                        .len(),
-                )
-                .unwrap_or(SectorLayout::Logical2048),
-            },
+        let audio = !sheet.tracks.is_empty()
+            && sheet
+                .tracks
+                .iter()
+                .all(|track| track.mode.eq_ignore_ascii_case("AUDIO"));
+        let audio_big_endian = sheet.sector_file().is_some_and(|file| {
+            file.kind.eq_ignore_ascii_case("MOTOROLA") || file.kind.eq_ignore_ascii_case("AIFF")
+        });
+        let requested_layout = match request.layout {
+            Some(layout) => Some(layout),
+            None => sheet
+                .tracks
+                .first()
+                .map(|track| layout_from_track_mode(&track.mode)),
         };
+        let opened = source::SectorSource::open(&image, requested_layout)?;
         let mut track_starts = sheet.track_starts();
-        if track_starts.first() != Some(&0) {
-            track_starts.insert(0, 0);
+        if track_starts.is_empty() {
+            track_starts.push(0);
         }
         let image_name = image
             .file_name()
@@ -360,33 +368,35 @@ fn resolve_source(request: &ArchiveRequest) -> Result<ResolvedSource, String> {
         return Ok(ResolvedSource {
             path: image,
             name: image_name,
-            kind: "file",
-            layout,
+            kind: opened.kind().name(),
+            layout: opened.layout(),
+            sector_count: opened.sector_count(),
+            tracks: sheet.tracks,
             track_starts,
             audio,
+            audio_big_endian,
         });
     }
-    let layout = match request.layout {
-        Some(layout) => layout,
-        None => {
-            let metadata = std::fs::metadata(source)
-                .map_err(|e| format!("Cannot read {}: {e}", source.display()))?;
-            SectorLayout::detect(metadata.len()).ok_or_else(|| {
-                format!(
-                    "The source length {} does not fit a whole number of sectors; \
-                     name the framing with \"layout\"",
-                    metadata.len()
-                )
-            })?
-        }
-    };
+    let opened = source::SectorSource::open(source, request.layout)?;
+    let kind = opened.kind().name();
+    let layout = opened.layout();
+    let sector_count = opened.sector_count();
+    let audio = opened.kind() == source::SourceKind::File && detect_audio(source, layout);
+    let audio_big_endian = matches!(extension.as_str(), "cdr" | "cdda");
+    let mut track_starts = request.track_starts.clone();
+    if track_starts.is_empty() && audio {
+        track_starts.push(0);
+    }
     Ok(ResolvedSource {
         path: source.clone(),
         name,
-        kind: source_kind_of(source),
+        kind,
         layout,
-        track_starts: request.track_starts.clone(),
-        audio: detect_audio(source, layout),
+        sector_count,
+        tracks: Vec::new(),
+        track_starts,
+        audio,
+        audio_big_endian,
     })
 }
 
@@ -415,22 +425,6 @@ fn detect_audio(path: &Path, layout: SectorLayout) -> bool {
         return false;
     }
     layout.is_audio_sector(&sector)
-}
-
-/// Whether a source is a drive or a file.
-fn source_kind_of(path: &Path) -> &'static str {
-    let metadata = std::fs::metadata(path).ok();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::FileTypeExt;
-        if let Some(metadata) = &metadata {
-            if metadata.file_type().is_block_device() || metadata.file_type().is_char_device() {
-                return "device";
-            }
-        }
-    }
-    let _ = metadata;
-    "file"
 }
 
 /// The framing a track mode names.
@@ -606,11 +600,17 @@ fn dump(
     }
 
     let cue_written = if request.write_cue && source.layout == SectorLayout::Raw2352 {
-        let sheet = cue::build(
+        let file_kind = if source.audio_big_endian {
+            "MOTOROLA"
+        } else {
+            "BINARY"
+        };
+        let sheet = cue::build_with_file_kind(
             &bin_path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("disc.bin"),
+            file_kind,
             source.layout.name(),
             source.audio,
             &source.track_starts,
@@ -696,12 +696,16 @@ fn payload_of(layout: SectorLayout, data: &[u8]) -> Option<Vec<u8>> {
     Some(payload)
 }
 
-/// The number of sectors a disc holds.
+/// The number of sectors a disc holds, taken from `SectorSource::open` (so
+/// optical drive nodes use the device capacity rather than `metadata.len()`).
 fn sector_count_of(source: &ResolvedSource) -> Result<u64, String> {
-    let metadata = std::fs::metadata(&source.path)
-        .map_err(|e| format!("Cannot read {}: {e}", source.path.display()))?;
-    let sector_size = source.layout.sector_size() as u64;
-    Ok(metadata.len().div_ceil(sector_size))
+    if source.sector_count == 0 {
+        return Err(format!(
+            "The source {} reports zero readable sectors",
+            source.path.display()
+        ));
+    }
+    Ok(source.sector_count)
 }
 
 /// The kind of source a disc came from.
@@ -956,6 +960,8 @@ struct ImageFile {
     lba: u64,
     /// The extents of a UDF file.
     extents: Vec<udf::Extent>,
+    /// Immediate bytes stored inside a UDF ICB (allocation type 3).
+    inline_data: Option<Vec<u8>>,
 }
 
 /// Read the files of an image.
@@ -975,6 +981,7 @@ fn read_tree(path: &Path, layout: Option<SectorLayout>) -> Result<ImageTree, Str
                     is_dir: entry.is_dir,
                     lba: entry.lba,
                     extents: entry.extents,
+                    inline_data: entry.inline_data,
                 })
                 .collect();
             return Ok(ImageTree {
@@ -988,8 +995,11 @@ fn read_tree(path: &Path, layout: Option<SectorLayout>) -> Result<ImageTree, Str
     let (primary, supplementary) = iso9660::read_volumes(&mut reader).map_err(|reason| {
         format!("{reason}; the image holds no UDF volume either: {udf_error}")
     })?;
-    let joliet = supplementary.as_ref().map(|volume| volume.joliet).unwrap_or(false);
-    let entries = iso9660::walk(&mut reader, &primary, joliet)?;
+    let (active_volume, joliet) = match supplementary.as_ref() {
+        Some(svd) if svd.joliet && svd.root_lba != 0 && svd.root_size > 0 => (svd, true),
+        _ => (&primary, false),
+    };
+    let entries = iso9660::walk(&mut reader, active_volume, joliet)?;
     let files = entries
         .into_iter()
         .map(|entry| ImageFile {
@@ -998,6 +1008,7 @@ fn read_tree(path: &Path, layout: Option<SectorLayout>) -> Result<ImageTree, Str
             is_dir: entry.is_dir,
             lba: entry.lba,
             extents: Vec::new(),
+            inline_data: None,
         })
         .collect();
     Ok(ImageTree {
@@ -1022,7 +1033,7 @@ fn file_name_of(path: &Path) -> String {
 /// List the files of an image.
 fn browse(request: &ArchiveRequest) -> Result<Value, String> {
     let source = resolve_source(request)?;
-    let tree = read_tree(&source.path, request.layout)?;
+    let tree = read_tree(&source.path, Some(source.layout))?;
     let files: Vec<&ImageFile> = tree
         .entries
         .iter()
@@ -1078,7 +1089,7 @@ fn extract(
     if request.track.is_some() {
         return extract_track(request, &source, destination, on_progress);
     }
-    let tree = read_tree(&source.path, request.layout)?;
+    let tree = read_tree(&source.path, Some(source.layout))?;
     let selected: Vec<&ImageFile> = tree
         .entries
         .iter()
@@ -1096,15 +1107,17 @@ fn extract(
     if selected.is_empty() {
         return Err("The archive request names no file to extract".to_owned());
     }
-    let mut reader = match request.layout {
-        Some(layout) => image::ImageReader::open_with_layout(&source.path, layout)?,
-        None => image::ImageReader::open(&source.path)?,
-    };
-    let mut written = Vec::new();
-    let total = selected.len() as u64;
-    for (index, entry) in selected.iter().enumerate() {
+    let mut reader = image::ImageReader::open_with_layout(&source.path, source.layout)?;
+    let mut planned: Vec<(&ImageFile, PathBuf)> = Vec::with_capacity(selected.len());
+    for entry in &selected {
         let relative = entry.path.trim_start_matches('/');
-        let target = output::resolve_destination(destination, relative)?;
+        let destination_path = output::resolve_destination(destination, relative)?;
+        let target = output::resolve_output_path(&destination_path, request.overwrite)?;
+        planned.push((*entry, target));
+    }
+    let mut written = Vec::new();
+    let total = planned.len() as u64;
+    for (index, (entry, target)) in planned.into_iter().enumerate() {
         if let Some(parent) = target.parent() {
             output::ensure_directory(parent)?;
         }
@@ -1113,6 +1126,7 @@ fn extract(
         written.push(json!({
             "path": entry.path,
             "bytes": bytes.len(),
+            "output": target.display().to_string(),
         }));
         on_progress("extract", index as u64 + 1, total);
     }
@@ -1131,6 +1145,12 @@ fn read_entry_bytes(
     reader: &mut image::ImageReader,
     entry: &ImageFile,
 ) -> Result<Vec<u8>, String> {
+    if let Some(inline) = &entry.inline_data {
+        return Ok(inline[..entry.size.min(inline.len() as u64) as usize].to_vec());
+    }
+    if entry.size == 0 {
+        return Ok(Vec::new());
+    }
     if !entry.extents.is_empty() {
         let mut bytes = Vec::with_capacity(entry.size as usize);
         for extent in &entry.extents {
@@ -1146,6 +1166,19 @@ fn read_entry_bytes(
     Ok(bytes[..entry.size as usize].to_vec())
 }
 
+/// Convert 16-bit stereo CD-DA PCM samples to RIFF WAV little-endian byte order.
+///
+/// Big-endian CD audio streams (CUE `MOTOROLA`/`AIFF` or `.cdr`) are
+/// byte-swapped per 16-bit sample; little-endian Red Book `BINARY` PCM is
+/// already in WAV sample byte order.
+pub(crate) fn convert_cdda_pcm_to_wav_le(pcm: &mut [u8], big_endian_source: bool) {
+    if big_endian_source {
+        for sample in pcm.chunks_exact_mut(2) {
+            sample.swap(0, 1);
+        }
+    }
+}
+
 /// Write the audio of a CD-DA track to a directory.
 fn extract_track(
     request: &ArchiveRequest,
@@ -1154,22 +1187,67 @@ fn extract_track(
     on_progress: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<Value, String> {
     let track_number = request.track.unwrap_or(1);
+    if track_number == 0 {
+        return Err("The disc carries no track 0".to_owned());
+    }
     let starts = &source.track_starts;
     if starts.is_empty() {
         return Err("The disc carries no track boundaries to extract".to_owned());
     }
-    let index = (track_number as usize).saturating_sub(1);
+    let index = (track_number as usize) - 1;
     let Some(start) = starts.get(index).copied() else {
         return Err(format!("The disc carries no track {track_number}"));
     };
-    let end = starts.get(index + 1).copied().unwrap_or(u64::MAX);
+    let track_is_audio = source
+        .tracks
+        .get(index)
+        .map(|track| track.mode.eq_ignore_ascii_case("AUDIO"))
+        .unwrap_or(source.audio);
+    if !source.tracks.is_empty() && !track_is_audio {
+        return Err(format!(
+            "Track {track_number} is not a CD-DA audio track"
+        ));
+    }
     let sector_size = source.layout.sector_size();
     let mut reader = source::SectorSource::open(&source.path, Some(source.layout))?;
+    let image_end = reader.sector_count();
+    if start >= image_end {
+        return Err(format!(
+            "Track {track_number} starts at sector {start}, which is at or past the end of the image ({image_end} sectors)"
+        ));
+    }
+    let end = starts
+        .get(index + 1)
+        .copied()
+        .unwrap_or(image_end)
+        .min(image_end);
+    if end <= start {
+        return Err(format!(
+            "Track {track_number} has an empty sector span ({start}..{end})"
+        ));
+    }
+    let stem = request
+        .output
+        .as_ref()
+        .and_then(|path| path.file_stem())
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .or_else(|| {
+            Path::new(&source.name)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|stem| !stem.is_empty())
+        })
+        .unwrap_or("disc");
+    let file_name = format!("{stem}.track{track_number:02}.wav");
+    let target = output::resolve_destination(destination, &file_name)?;
+    let target = output::resolve_output_path(&target, request.overwrite)?;
     let policy = request.read_policy();
-    let total = end.saturating_sub(start);
-    let mut audio: Vec<u8> = Vec::new();
+    let total = end - start;
+    let mut audio: Vec<u8> = Vec::with_capacity((total as usize).saturating_mul(sector_size));
     let chunk_sectors = chunk_sectors_for(request.sector_stride, request.chunk_sectors);
     let mut address = start;
+    let mut previous: Vec<u8> = Vec::new();
     while address < end {
         let sectors = chunk_sectors.min(end - address);
         let mut data = vec![0u8; sectors as usize * sector_size];
@@ -1178,17 +1256,28 @@ fn extract_track(
             if request.fill_policy == FillPolicy::Fail {
                 return Err(format!("The disc could not be read at sector {address}"));
             }
-            data.fill(0);
+            source_fill(source, sectors, &mut data, &policy, &previous);
         }
         for sector in data.chunks(sector_size) {
-            audio.extend_from_slice(source.layout.payload(sector));
+            if track_is_audio && source.layout == SectorLayout::Raw2352 {
+                audio.extend_from_slice(sector);
+            } else {
+                audio.extend_from_slice(source.layout.payload(sector));
+            }
         }
+        previous = data;
         address += sectors;
         on_progress("extract", address - start, total);
     }
+    convert_cdda_pcm_to_wav_le(&mut audio, source.audio_big_endian);
+    let data_bytes = u32::try_from(audio.len())
+        .map_err(|_| "The extracted audio track exceeds the 4 GiB RIFF WAV limit".to_owned())?;
+    let riff_size = data_bytes
+        .checked_add(36)
+        .ok_or_else(|| "The extracted audio track exceeds the 4 GiB RIFF WAV limit".to_owned())?;
     let mut wave = Vec::with_capacity(audio.len() + 44);
     wave.extend_from_slice(b"RIFF");
-    wave.extend_from_slice(&((audio.len() + 36) as u32).to_le_bytes());
+    wave.extend_from_slice(&riff_size.to_le_bytes());
     wave.extend_from_slice(b"WAVEfmt ");
     wave.extend_from_slice(&16u32.to_le_bytes());
     wave.extend_from_slice(&1u16.to_le_bytes());
@@ -1198,11 +1287,8 @@ fn extract_track(
     wave.extend_from_slice(&(AUDIO_SAMPLE_BYTES as u16).to_le_bytes());
     wave.extend_from_slice(&16u16.to_le_bytes());
     wave.extend_from_slice(b"data");
-    wave.extend_from_slice(&(audio.len() as u32).to_le_bytes());
+    wave.extend_from_slice(&data_bytes.to_le_bytes());
     wave.extend_from_slice(&audio);
-    let base = resolve_base(request, &source.name)?;
-    let target = output_path(&base, &format!("track{track_number:02}.wav"));
-    let target = output::resolve_output_path(&target, request.overwrite)?;
     output::write_bytes(&target, &wave)?;
     Ok(json!({
         "action": "extract",

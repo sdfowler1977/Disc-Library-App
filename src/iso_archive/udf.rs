@@ -39,8 +39,11 @@ pub const TAG_EXTENDED_FILE_ENTRY: u16 = 266;
 /// The tag identifier of a file identifier descriptor.
 pub const TAG_FILE_IDENTIFIER: u16 = 257;
 
-/// The tag identifier of an extended attribute.
-pub const TAG_EXTENDED_ATTRIBUTE: u16 = 258;
+/// The tag identifier of an allocation extent descriptor (ECMA-167 4/14.5).
+pub const TAG_ALLOC_EXTENT: u16 = 258;
+
+/// Kept as an alias for the allocation extent descriptor tag (258).
+pub const TAG_EXTENDED_ATTRIBUTE: u16 = TAG_ALLOC_EXTENT;
 
 /// How many sectors the reader scans for a partition descriptor when the
 /// anchor points at a partition-relative sequence.
@@ -61,6 +64,9 @@ pub struct UdfEntry {
     /// The extents the entry's data is held in, counted from the start of the
     /// image.
     pub extents: Vec<Extent>,
+    /// Immediate file or directory data stored inside the ICB when the file
+    /// entry uses allocation descriptor type 3 (in-ICB).
+    pub inline_data: Option<Vec<u8>>,
 }
 
 /// The fields of a UDF volume the archive reads.
@@ -76,6 +82,11 @@ pub struct UdfVolume {
     pub partition_blocks: u64,
     /// The size of a logical block in bytes.
     pub block_size: u64,
+    /// The partition-relative logical block of the File Set Descriptor
+    /// recorded in the Logical Volume Descriptor (`LogicalVolumeContentsUse`).
+    pub fsd_block: u64,
+    /// The partition reference number recorded for the File Set Descriptor.
+    pub fsd_partition: u16,
 }
 
 /// An extent of a file: how many bytes it holds and where it starts.
@@ -88,27 +99,69 @@ pub struct Extent {
     pub block: u64,
 }
 
+/// Read one 2048-byte logical block from the image, returning an error if the
+/// sector carries no logical block.
+fn read_logical_block(reader: &mut ImageReader, lba: u64) -> Result<Vec<u8>, String> {
+    reader
+        .read_block(lba)?
+        .ok_or_else(|| format!("Sector {lba} carries no logical block"))
+}
+
 /// Read the volume descriptor sequence of a UDF image.
 pub fn read_volume(reader: &mut ImageReader) -> Result<UdfVolume, String> {
-    let anchor = reader.read_sector(ANCHOR_SECTOR)?;
-    let (tag_id, _) = read_tag(&anchor)
-        .ok_or_else(|| "The anchor volume descriptor pointer has no tag".to_owned())?;
-    if tag_id != TAG_ANCHOR {
-        return Err(format!(
-            "The anchor volume descriptor pointer carries tag {tag_id} instead of {TAG_ANCHOR}"
-        ));
+    let mut avdp_candidates = vec![ANCHOR_SECTOR];
+    let total_sectors = reader.sector_count();
+    if total_sectors > 0 {
+        let last = total_sectors - 1;
+        if !avdp_candidates.contains(&last) {
+            avdp_candidates.push(last);
+        }
+        if total_sectors > 256 {
+            let backup = total_sectors - 257;
+            if !avdp_candidates.contains(&backup) {
+                avdp_candidates.push(backup);
+            }
+        }
     }
+    let mut anchor = None;
+    let mut last_err = "The image carries no UDF anchor volume descriptor pointer".to_owned();
+    for candidate in avdp_candidates {
+        match read_logical_block(reader, candidate) {
+            Ok(block) => match read_tag(&block) {
+                Some((TAG_ANCHOR, _)) => {
+                    anchor = Some(block);
+                    break;
+                }
+                Some((other, _)) => {
+                    last_err = format!(
+                        "The anchor volume descriptor pointer at sector {candidate} carries tag {other} instead of {TAG_ANCHOR}"
+                    );
+                }
+                None => {
+                    last_err = format!(
+                        "The anchor volume descriptor pointer at sector {candidate} has no tag"
+                    );
+                }
+            },
+            Err(err) => {
+                last_err = err;
+            }
+        }
+    }
+    let anchor = anchor.ok_or(last_err)?;
     let sequence_length = read_u32(&anchor, 16) as u64;
     let sequence_location = read_u32(&anchor, 20) as u64;
     let sequence_sectors = sequence_length.div_ceil(2048).max(1);
 
-    // The sequence location is a block inside the partition in a standard
-    // image and an absolute block in the images this product writes, so both
-    // readings are tried and the one that holds a real descriptor wins.
+    // The sequence location is an absolute sector in standard ECMA-167 and in
+    // the images this product writes; fall back to partition-relative if an
+    // image places it inside the partition.
     let partition_start = find_partition_start(reader);
     let mut bases = vec![0u64];
     if let Some(start) = partition_start {
-        bases.push(start);
+        if start != 0 {
+            bases.push(start);
+        }
     }
     let mut chosen: Option<(u64, UdfVolume)> = None;
     for base in bases {
@@ -118,10 +171,8 @@ pub fn read_volume(reader: &mut ImageReader) -> Result<UdfVolume, String> {
         };
         match &chosen {
             None => chosen = Some((base, volume)),
-            Some((chosen_base, _)) => {
-                // A partition-relative reading only wins when the absolute
-                // reading did not hold a partition descriptor.
-                if chosen_base == &0 && volume.partition_blocks > 0 && partition_start.is_none() {
+            Some((chosen_base, chosen_vol)) => {
+                if *chosen_base == 0 && chosen_vol.partition_blocks == 0 && volume.partition_blocks > 0 {
                     chosen = Some((base, volume));
                 }
             }
@@ -143,9 +194,11 @@ fn read_sequence(
     let mut partition_blocks = 0u64;
     let mut block_size = 2048u64;
     let mut revision = String::new();
+    let mut fsd_block = 0u64;
+    let mut fsd_partition = 0u16;
     let mut saw_descriptor = false;
     for index in 0..sectors {
-        let Some(sector) = reader.read_sector(location + index).ok() else {
+        let Some(sector) = read_logical_block(reader, base + location + index).ok() else {
             break;
         };
         let Some((tag_id, _)) = read_tag(&sector) else {
@@ -164,11 +217,14 @@ fn read_sequence(
             TAG_LOGICAL_VOLUME => {
                 saw_descriptor = true;
                 block_size = u64::from(read_u32(&sector, 212));
-                revision = format!(
-                    "{:02x}.{:02x}",
-                    sector[240],
-                    sector[241]
-                );
+                // Domain Identifier suffix at bytes 240..242 holds the UDF
+                // revision as little-endian BCD (e.g. 0x0250 -> [0x50, 0x02]).
+                revision = format!("{:02x}.{:02x}", sector[241], sector[240]);
+                // ECMA-167 3/10.6.6: LogicalVolumeContentsUse (bytes 248..264)
+                // is a 16-byte long_ad locating the File Set Descriptor inside
+                // the partition.
+                fsd_block = u64::from(read_u32(&sector, 252));
+                fsd_partition = read_u16(&sector, 256);
             }
             8 => break,
             _ => {}
@@ -177,21 +233,23 @@ fn read_sequence(
     if !saw_descriptor {
         return Ok(None);
     }
-    let _ = base;
     Ok(Some(UdfVolume {
         label,
         revision,
         partition_start,
         partition_blocks,
         block_size,
+        fsd_block,
+        fsd_partition,
     }))
 }
 
 /// Find the block a partition starts in by scanning the early sectors.
 fn find_partition_start(reader: &mut ImageReader) -> Option<u64> {
-    for sector in 0..PARTITION_SCAN_SECTORS {
-        let Ok(block) = reader.read_sector(sector) else {
-            break;
+    let limit = PARTITION_SCAN_SECTORS.min(reader.sector_count());
+    for sector in 0..limit {
+        let Ok(block) = read_logical_block(reader, sector) else {
+            continue;
         };
         let Some((tag_id, _)) = read_tag(&block) else {
             continue;
@@ -222,16 +280,16 @@ fn read_root_icb(reader: &mut ImageReader, volume: &UdfVolume) -> Result<u64, St
     Ok(file_set)
 }
 
-/// Read the file set descriptor of a volume and return the root block.
+/// Read the file set descriptor at the partition-relative address recorded in
+/// the Logical Volume Descriptor and return the root directory ICB block.
 fn read_file_set(reader: &mut ImageReader, volume: &UdfVolume) -> Result<u64, String> {
-    // The file set descriptor is the first block of the partition.
-    let block = volume.partition_start;
-    let sector = reader.read_sector(block)?;
+    let block = volume.partition_start.saturating_add(volume.fsd_block);
+    let sector = read_logical_block(reader, block)?;
     let (tag_id, _) = read_tag(&sector)
         .ok_or_else(|| "The file set descriptor has no tag".to_owned())?;
     if tag_id != TAG_FILE_SET {
         return Err(format!(
-            "The file set descriptor carries tag {tag_id} instead of {TAG_FILE_SET}"
+            "The file set descriptor at block {block} carries tag {tag_id} instead of {TAG_FILE_SET}"
         ));
     }
     Ok(u64::from(read_u32(&sector, 404)))
@@ -279,10 +337,11 @@ fn walk_into(
             lba: extents
                 .first()
                 .map(|extent| extent.block)
-                .unwrap_or(volume.partition_start),
+                .unwrap_or(volume.partition_start + child_block),
             size: child.size,
             is_dir: child.is_dir,
             extents,
+            inline_data: child.inline_data,
         });
         if child.is_dir {
             walk_into(
@@ -305,6 +364,7 @@ struct FileEntry {
     size: u64,
     is_dir: bool,
     extents: Vec<Extent>,
+    inline_data: Option<Vec<u8>>,
 }
 
 /// Read a file entry.
@@ -313,7 +373,7 @@ fn read_file_entry(
     volume: &UdfVolume,
     icb_block: u64,
 ) -> Result<FileEntry, String> {
-    let sector = reader.read_sector(volume.partition_start + icb_block)?;
+    let sector = read_logical_block(reader, volume.partition_start + icb_block)?;
     let (tag_id, _) = read_tag(&sector)
         .ok_or_else(|| format!("The information control block {icb_block} has no tag"))?;
     let candidates: &[(usize, usize, usize, usize)] = match tag_id {
@@ -348,6 +408,13 @@ fn read_file_entry(
 }
 
 /// Parse a file entry with one candidate layout.
+///
+/// Per ECMA-167 4/14.6.8, bits 0..2 of ICB Tag Flags (`sector[34] & 0x07`)
+/// specify the allocation descriptor representation:
+/// - `0`: Short allocation descriptors (`short_ad`, 8 bytes each)
+/// - `1`: Long allocation descriptors (`long_ad`, 16 bytes each)
+/// - `2`: Extended allocation descriptors (`ext_ad`, 20 bytes each)
+/// - `3`: Immediate data stored directly in the ICB allocation descriptor area
 fn parse_file_entry(
     reader: &mut ImageReader,
     volume: &UdfVolume,
@@ -369,22 +436,32 @@ fn parse_file_entry(
     let l_ea = read_u32(sector, l_ea_at) as usize;
     let l_ad = read_u32(sector, l_ad_at) as usize;
     let ad_start = l_ad_at + 4 + l_ea;
-    if ad_start + l_ad > sector.len() {
+    if ad_start.checked_add(l_ad).is_none_or(|end| end > sector.len()) {
         return Err("The allocation descriptors overflow the file entry".to_owned());
     }
+    let ad_bytes = &sector[ad_start..ad_start + l_ad];
     let descriptor_type = sector[34] & 0x07;
-    let extents = match descriptor_type {
-        0 => parse_short_ad(&sector[ad_start..ad_start + l_ad])?,
-        2 => parse_long_ad(&sector[ad_start..ad_start + l_ad])?,
-        3 => {
-            // The allocation descriptors live in an extended attribute that
-            // the information control block points at.
-            let attribute_block = u64::from(read_u32(sector, 52));
-            let attribute = read_extended_attribute(reader, volume, attribute_block)?;
-            parse_extended_ad(&attribute)?
+    if descriptor_type == 3 {
+        if size > l_ad as u64 {
+            return Err(format!(
+                "The in-ICB file entry claims {size} bytes but only {l_ad} bytes live in the ICB"
+            ));
         }
-        other => return Err(format!("The file entry uses the allocation type {other}")),
-    };
+        return Ok(FileEntry {
+            size,
+            is_dir,
+            extents: Vec::new(),
+            inline_data: Some(ad_bytes[..size as usize].to_vec()),
+        });
+    }
+    let mut visited_aed = Vec::new();
+    let extents = parse_allocation_descriptors(
+        reader,
+        volume,
+        descriptor_type,
+        ad_bytes,
+        &mut visited_aed,
+    )?;
     let block_size = volume.block_size.max(1);
     let total: u64 = extents.iter().map(|extent| extent.length).sum();
     if size > total {
@@ -392,76 +469,150 @@ fn parse_file_entry(
             "The file entry claims {size} bytes but its extents hold {total}"
         ));
     }
-    for extent in &extents {
-        let blocks = extent.length.div_ceil(block_size);
-        if extent.block + blocks > volume.partition_blocks.max(u64::MAX / 2) {
-            return Err("An extent reaches past the end of the partition".to_owned());
+    if volume.partition_blocks > 0 {
+        for extent in &extents {
+            let blocks = extent.length.div_ceil(block_size);
+            if extent.block.saturating_add(blocks) > volume.partition_blocks {
+                return Err("An extent reaches past the end of the partition".to_owned());
+            }
         }
     }
     Ok(FileEntry {
         size,
         is_dir,
         extents,
+        inline_data: None,
     })
 }
 
-/// Parse short allocation descriptors.
-fn parse_short_ad(data: &[u8]) -> Result<Vec<Extent>, String> {
+/// Parse short (0), long (1), or extended (2) allocation descriptors,
+/// following ECMA-167 Allocation Extent Descriptor (Tag 258) chains when an
+/// entry carries extent type 3.
+fn parse_allocation_descriptors(
+    reader: &mut ImageReader,
+    volume: &UdfVolume,
+    descriptor_type: u8,
+    data: &[u8],
+    visited_aed: &mut Vec<u64>,
+) -> Result<Vec<Extent>, String> {
+    let (extents, next_aed) = match descriptor_type {
+        0 => parse_short_ad(data)?,
+        1 => parse_long_ad(data)?,
+        2 => parse_extended_ad(data)?,
+        other => return Err(format!("The file entry uses the allocation type {other}")),
+    };
+    let mut all = extents;
+    if let Some(aed_block) = next_aed {
+        if visited_aed.contains(&aed_block) {
+            return Err(format!(
+                "Allocation extent descriptor chain loops back to block {aed_block}"
+            ));
+        }
+        visited_aed.push(aed_block);
+        let chained = read_alloc_extent(reader, volume, aed_block)?;
+        let more = parse_allocation_descriptors(
+            reader,
+            volume,
+            descriptor_type,
+            &chained,
+            visited_aed,
+        )?;
+        all.extend(more);
+    }
+    Ok(all)
+}
+
+/// Parse short allocation descriptors (`short_ad`, 8 bytes each, ECMA-167 4/14.14.1).
+fn parse_short_ad(data: &[u8]) -> Result<(Vec<Extent>, Option<u64>), String> {
     let mut extents = Vec::new();
     for chunk in data.chunks_exact(8) {
-        let length = u64::from(read_u32(chunk, 0) & 0x3FFF_FFFF);
+        let raw_len = read_u32(chunk, 0);
+        let extent_type = raw_len >> 30;
+        let length = u64::from(raw_len & 0x3FFF_FFFF);
         let block = u64::from(read_u32(chunk, 4));
+        if extent_type == 3 {
+            if length > 0 {
+                return Ok((extents, Some(block)));
+            }
+            break;
+        }
         if length > 0 {
             extents.push(Extent { length, block });
         }
     }
-    Ok(extents)
+    Ok((extents, None))
 }
 
-/// Parse long allocation descriptors.
-fn parse_long_ad(data: &[u8]) -> Result<Vec<Extent>, String> {
+/// Parse long allocation descriptors (`long_ad`, 16 bytes each, ECMA-167 4/14.14.2).
+fn parse_long_ad(data: &[u8]) -> Result<(Vec<Extent>, Option<u64>), String> {
     let mut extents = Vec::new();
     for chunk in data.chunks_exact(16) {
-        let length = u64::from(read_u32(chunk, 0) & 0x3FFF_FFFF);
+        let raw_len = read_u32(chunk, 0);
+        let extent_type = raw_len >> 30;
+        let length = u64::from(raw_len & 0x3FFF_FFFF);
         let block = u64::from(read_u32(chunk, 4));
+        if extent_type == 3 {
+            if length > 0 {
+                return Ok((extents, Some(block)));
+            }
+            break;
+        }
         if length > 0 {
             extents.push(Extent { length, block });
         }
     }
-    Ok(extents)
+    Ok((extents, None))
 }
 
-/// Parse the allocation descriptors of an extended attribute.
-fn parse_extended_ad(data: &[u8]) -> Result<Vec<Extent>, String> {
-    if data.len() < 24 {
-        return Err("The extended attribute is shorter than the standard allows".to_owned());
+/// Parse extended allocation descriptors (`ext_ad`, 20 bytes each, ECMA-167 4/14.14.3).
+fn parse_extended_ad(data: &[u8]) -> Result<(Vec<Extent>, Option<u64>), String> {
+    let mut extents = Vec::new();
+    for chunk in data.chunks_exact(20) {
+        let raw_len = read_u32(chunk, 0);
+        let extent_type = raw_len >> 30;
+        let extent_len = u64::from(raw_len & 0x3FFF_FFFF);
+        let recorded_len = u64::from(read_u32(chunk, 4) & 0x3FFF_FFFF);
+        let info_len = u64::from(read_u32(chunk, 8));
+        let block = u64::from(read_u32(chunk, 12));
+        if extent_type == 3 {
+            if extent_len > 0 {
+                return Ok((extents, Some(block)));
+            }
+            break;
+        }
+        let length = if info_len > 0 {
+            info_len.min(extent_len)
+        } else if recorded_len > 0 {
+            recorded_len.min(extent_len)
+        } else {
+            extent_len
+        };
+        if length > 0 {
+            extents.push(Extent { length, block });
+        }
     }
-    let length = read_u32(data, 20) as usize;
-    if 24 + length > data.len() {
-        return Err("The extended attribute overflows its own length".to_owned());
-    }
-    parse_short_ad(&data[24..24 + length])
+    Ok((extents, None))
 }
 
-/// Read the extended attribute an information control block points at.
-fn read_extended_attribute(
+/// Read the allocation descriptor payload of an Allocation Extent Descriptor (Tag 258).
+fn read_alloc_extent(
     reader: &mut ImageReader,
     volume: &UdfVolume,
     block: u64,
 ) -> Result<Vec<u8>, String> {
-    let sector = reader.read_sector(volume.partition_start + block)?;
+    let sector = read_logical_block(reader, volume.partition_start + block)?;
     let (tag_id, _) = read_tag(&sector)
-        .ok_or_else(|| "The extended attribute has no tag".to_owned())?;
-    if tag_id != TAG_EXTENDED_ATTRIBUTE {
+        .ok_or_else(|| "The allocation extent descriptor has no tag".to_owned())?;
+    if tag_id != TAG_ALLOC_EXTENT {
         return Err(format!(
-            "The extended attribute carries tag {tag_id} instead of {TAG_EXTENDED_ATTRIBUTE}"
+            "The allocation extent descriptor carries tag {tag_id} instead of {TAG_ALLOC_EXTENT}"
         ));
     }
-    let length = read_u32(&sector, 16) as usize;
-    if length < 24 || length > sector.len() {
-        return Err("The extended attribute carries an unusable length".to_owned());
+    let l_ad = read_u32(&sector, 20) as usize;
+    if 24 + l_ad > sector.len() {
+        return Err("The allocation extent descriptor overflows its sector".to_owned());
     }
-    Ok(sector[..length].to_vec())
+    Ok(sector[24..24 + l_ad].to_vec())
 }
 
 /// Read the identifier stream of a directory.
@@ -471,19 +622,21 @@ fn read_identifier_stream(
     entry: &FileEntry,
 ) -> Result<Vec<(String, u64)>, String> {
     let block_size = volume.block_size.max(1);
-    let mut bytes = Vec::new();
-    for extent in &entry.extents {
-        let blocks = extent.length.div_ceil(block_size);
-        for index in 0..blocks {
-            let block = extent.block + index;
-            let sector = reader.read_sector(volume.partition_start + block)?;
-            let take = ((extent.length - index * block_size).min(block_size)) as usize;
-            let logical = reader
-                .logical_block_of(&sector)
-                .ok_or("The identifier stream holds a sector with no logical block")?;
-            bytes.extend_from_slice(&logical[..take.min(logical.len())]);
+    let mut bytes = if let Some(inline) = &entry.inline_data {
+        inline.clone()
+    } else {
+        let mut collected = Vec::new();
+        for extent in &entry.extents {
+            let blocks = extent.length.div_ceil(block_size);
+            for index in 0..blocks {
+                let block = extent.block + index;
+                let logical = read_logical_block(reader, volume.partition_start + block)?;
+                let take = ((extent.length - index * block_size).min(block_size)) as usize;
+                collected.extend_from_slice(&logical[..take.min(logical.len())]);
+            }
         }
-    }
+        collected
+    };
     bytes.truncate(entry.size as usize);
     let mut out = Vec::new();
     let mut offset = 0usize;
@@ -543,7 +696,7 @@ fn read_identifier_stream(
 
 /// Whether a block holds a file entry.
 fn holds_file_entry(reader: &mut ImageReader, volume: &UdfVolume, block: u64) -> bool {
-    let Ok(sector) = reader.read_sector(volume.partition_start + block) else {
+    let Ok(sector) = read_logical_block(reader, volume.partition_start + block) else {
         return false;
     };
     match read_tag(&sector) {
@@ -617,6 +770,14 @@ fn decode_dchars(bytes: &[u8]) -> String {
         .collect()
 }
 
+/// Read a 16-bit little-endian value.
+fn read_u16(data: &[u8], offset: usize) -> u16 {
+    if offset + 2 > data.len() {
+        return 0;
+    }
+    u16::from_le_bytes([data[offset], data[offset + 1]])
+}
+
 /// Read a 32-bit little-endian value.
 fn read_u32(data: &[u8], offset: usize) -> u32 {
     if offset + 4 > data.len() {
@@ -656,5 +817,34 @@ mod tests {
         prefixed.extend_from_slice(b"NOTES.TXT");
         assert_eq!(decode_fid_name(&prefixed), "NOTES.TXT");
         assert_eq!(decode_fid_name(b"NOTES.TXT"), "NOTES.TXT");
+    }
+
+    #[test]
+    fn ecma_167_allocation_descriptor_types_parse_accurately() {
+        // Type 0: short_ad (8 bytes)
+        let mut short_bytes = [0u8; 8];
+        short_bytes[0..4].copy_from_slice(&512u32.to_le_bytes());
+        short_bytes[4..8].copy_from_slice(&42u32.to_le_bytes());
+        let (short_extents, short_next) = parse_short_ad(&short_bytes).expect("short_ad parses");
+        assert_eq!(short_extents, vec![Extent { length: 512, block: 42 }]);
+        assert_eq!(short_next, None);
+
+        // Type 1: long_ad (16 bytes)
+        let mut long_bytes = [0u8; 16];
+        long_bytes[0..4].copy_from_slice(&1024u32.to_le_bytes());
+        long_bytes[4..8].copy_from_slice(&77u32.to_le_bytes());
+        let (long_extents, long_next) = parse_long_ad(&long_bytes).expect("long_ad parses");
+        assert_eq!(long_extents, vec![Extent { length: 1024, block: 77 }]);
+        assert_eq!(long_next, None);
+
+        // Type 2: ext_ad (20 bytes)
+        let mut ext_bytes = [0u8; 20];
+        ext_bytes[0..4].copy_from_slice(&2048u32.to_le_bytes()); // extent length
+        ext_bytes[4..8].copy_from_slice(&2048u32.to_le_bytes()); // recorded length
+        ext_bytes[8..12].copy_from_slice(&1500u32.to_le_bytes()); // info length
+        ext_bytes[12..16].copy_from_slice(&99u32.to_le_bytes()); // block
+        let (ext_extents, ext_next) = parse_extended_ad(&ext_bytes).expect("ext_ad parses");
+        assert_eq!(ext_extents, vec![Extent { length: 1500, block: 99 }]);
+        assert_eq!(ext_next, None);
     }
 }

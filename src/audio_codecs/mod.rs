@@ -505,7 +505,7 @@ pub fn resample_f32(
 /// Convert float sample `[-1.0, 1.0]` to clamped 24-bit signed integer.
 #[inline]
 pub(crate) fn f32_to_i24(v: f32) -> i32 {
-    let scaled = (f64::from(v.clamp(-1.0, 1.0)) * 8_388_607.0).round() as i64;
+    let scaled = (f64::from(v.clamp(-1.0, 1.0)) * 8_388_608.0).round() as i64;
     scaled.clamp(-8_388_608, 8_388_607) as i32
 }
 

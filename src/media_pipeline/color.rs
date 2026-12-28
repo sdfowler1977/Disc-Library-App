@@ -55,29 +55,43 @@ fn transfer_encode(value: f64, transfer: u16) -> f64 {
     }
 }
 
-/// Decode an H.273 YCbCr 4:2:0 picture into RGB code values expanded to 16 bits.
+/// Decode an H.273 YCbCr (4:0:0, 4:2:0, 4:2:2, or 4:4:4) picture at 8..=16-bit
+/// native depth into RGB code values expanded to 16 bits.
 /// Values remain transfer encoded; transfer is used only by constant-luminance
 /// BT.2020, whose green component must be solved in linear light.
-pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
+#[allow(clippy::too_many_arguments)]
+pub fn yuv_planar_matrix_to_rgb16<T: Copy + Into<u16>>(
     y: &[T],
     u: &[T],
     v: &[T],
     width: usize,
     height: usize,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
     depth: u8,
     matrix: u16,
     full_range: bool,
     transfer: Option<u16>,
 ) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
-    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || !(8..=16).contains(&depth)
-    {
-        return Err("invalid YUV420 picture dimensions or sample depth".into());
+    if width == 0 || height == 0 || !(8..=16).contains(&depth) {
+        return Err("invalid YUV picture dimensions or sample depth".into());
     }
     let count = width
         .checked_mul(height)
-        .ok_or("YUV420 picture dimensions overflow")?;
-    let chroma = count / 4;
-    if y.len() < count || u.len() < chroma || v.len() < chroma {
+        .ok_or("YUV picture dimensions overflow")?;
+    let (cw, ch) = if mono_chrome {
+        (0usize, 0usize)
+    } else {
+        (
+            if subsampling_x { width.div_ceil(2) } else { width },
+            if subsampling_y { height.div_ceil(2) } else { height },
+        )
+    };
+    let chroma = cw
+        .checked_mul(ch)
+        .ok_or("YUV chroma dimensions overflow")?;
+    if y.len() < count || (!mono_chrome && (u.len() < chroma || v.len() < chroma)) {
         return Err("The picture does not hold the planes it needs".into());
     }
     let (kr, kb) = match matrix {
@@ -108,8 +122,16 @@ pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
         Ok(values)
     };
     let y_samples = copy_plane(y, count)?;
-    let u_samples = copy_plane(u, chroma)?;
-    let v_samples = copy_plane(v, chroma)?;
+    let u_samples = if mono_chrome {
+        Vec::new()
+    } else {
+        copy_plane(u, chroma)?
+    };
+    let v_samples = if mono_chrome {
+        Vec::new()
+    } else {
+        copy_plane(v, chroma)?
+    };
     if y_samples
         .iter()
         .chain(&u_samples)
@@ -130,6 +152,8 @@ pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
     let mut green = allocate()?;
     let mut blue = allocate()?;
     let transfer = transfer.unwrap_or(14);
+    let sx_shift = usize::from(subsampling_x);
+    let sy_shift = usize::from(subsampling_y);
     let convert = |first_row: usize, r_band: &mut [u16], g_band: &mut [u16], b_band: &mut [u16]| {
         for (local_row, ((r_row, g_row), b_row)) in r_band
             .chunks_exact_mut(width)
@@ -139,32 +163,40 @@ pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
         {
             let row = first_row + local_row;
             for col in 0..width {
-                let ci = (row / 2) * (width / 2) + col / 2;
                 let yy = f64::from(y_samples[row * width + col]);
-                let uu = f64::from(u_samples[ci]);
-                let vv = f64::from(v_samples[ci]);
+                let (uu, vv) = if mono_chrome {
+                    (c_mid, c_mid)
+                } else {
+                    let ci = (row >> sy_shift) * cw + (col >> sx_shift);
+                    (f64::from(u_samples[ci]), f64::from(v_samples[ci]))
+                };
                 let yn = (yy - y_min) / y_span;
                 let cb = (uu - c_mid) / c_span;
                 let cr = (vv - c_mid) / c_span;
-                let (r, g, b) = match matrix {
-                    0 => ((vv - y_min) / y_span, yn, (uu - y_min) / y_span),
-                    8 => (yn - cb + cr, yn + cb, yn - cb - cr),
-                    10 => {
-                        let r = yn + cr * if cr <= 0.0 { 1.7184 } else { 0.9936 };
-                        let b = yn + cb * if cb <= 0.0 { 1.9404 } else { 1.5816 };
-                        let g_linear = (transfer_decode(yn, transfer)
-                            - kr * transfer_decode(r, transfer)
-                            - kb * transfer_decode(b, transfer))
-                            / (1.0 - kr - kb);
-                        (r, transfer_encode(g_linear, transfer), b)
-                    }
-                    _ => {
-                        let kg = 1.0 - kr - kb;
-                        let r = yn + 2.0 * (1.0 - kr) * cr;
-                        let b = yn + 2.0 * (1.0 - kb) * cb;
-                        let g =
-                            yn - 2.0 * kb * (1.0 - kb) / kg * cb - 2.0 * kr * (1.0 - kr) / kg * cr;
-                        (r, g, b)
+                let (r, g, b) = if mono_chrome {
+                    (yn, yn, yn)
+                } else {
+                    match matrix {
+                        0 => ((vv - y_min) / y_span, yn, (uu - y_min) / y_span),
+                        8 => (yn - cb + cr, yn + cb, yn - cb - cr),
+                        10 => {
+                            let r = yn + cr * if cr <= 0.0 { 1.7184 } else { 0.9936 };
+                            let b = yn + cb * if cb <= 0.0 { 1.9404 } else { 1.5816 };
+                            let g_linear = (transfer_decode(yn, transfer)
+                                - kr * transfer_decode(r, transfer)
+                                - kb * transfer_decode(b, transfer))
+                                / (1.0 - kr - kb);
+                            (r, transfer_encode(g_linear, transfer), b)
+                        }
+                        _ => {
+                            let kg = 1.0 - kr - kb;
+                            let r = yn + 2.0 * (1.0 - kr) * cr;
+                            let b = yn + 2.0 * (1.0 - kb) * cb;
+                            let g = yn
+                                - 2.0 * kb * (1.0 - kb) / kg * cb
+                                - 2.0 * kr * (1.0 - kr) / kg * cr;
+                            (r, g, b)
+                        }
                     }
                 };
                 r_row[col] = encode(r);
@@ -178,7 +210,8 @@ pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
             .map(|n| n.get())
             .unwrap_or(1)
             .min(8)
-            .min(height / 16);
+            .min(height / 16)
+            .max(1);
         let rows = height.div_ceil(workers).div_ceil(2) * 2;
         let pixels_per_band = rows
             .checked_mul(width)
@@ -206,6 +239,74 @@ pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
         convert(0, &mut red, &mut green, &mut blue);
     }
     Ok((red, green, blue))
+}
+
+/// Decode an H.273 YCbCr (4:0:0, 4:2:0, 4:2:2, or 4:4:4) picture at 8..=16-bit
+/// native depth into packed RGB24.
+#[allow(clippy::too_many_arguments)]
+pub fn yuv_planar_matrix_to_rgb24<T: Copy + Into<u16>>(
+    y: &[T],
+    cb: &[T],
+    cr: &[T],
+    width: usize,
+    height: usize,
+    subsampling_x: bool,
+    subsampling_y: bool,
+    mono_chrome: bool,
+    depth: u8,
+    matrix_coefficients: u16,
+    full_range: bool,
+) -> R<Vec<u8>> {
+    let (r, g, b) = yuv_planar_matrix_to_rgb16(
+        y,
+        cb,
+        cr,
+        width,
+        height,
+        subsampling_x,
+        subsampling_y,
+        mono_chrome,
+        depth,
+        matrix_coefficients,
+        full_range,
+        None,
+    )?;
+    let len = r
+        .len()
+        .checked_mul(3)
+        .ok_or("RGB picture dimensions overflow")?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..r.len() {
+        out.extend_from_slice(&[
+            ((u32::from(r[i]) * 255 + 32767) / 65535) as u8,
+            ((u32::from(g[i]) * 255 + 32767) / 65535) as u8,
+            ((u32::from(b[i]) * 255 + 32767) / 65535) as u8,
+        ]);
+    }
+    Ok(out)
+}
+
+/// Decode an H.273 YCbCr 4:2:0 picture into RGB code values expanded to 16 bits.
+/// Values remain transfer encoded; transfer is used only by constant-luminance
+/// BT.2020, whose green component must be solved in linear light.
+pub fn yuv420p_matrix_to_rgb16<T: Copy + Into<u16>>(
+    y: &[T],
+    u: &[T],
+    v: &[T],
+    width: usize,
+    height: usize,
+    depth: u8,
+    matrix: u16,
+    full_range: bool,
+    transfer: Option<u16>,
+) -> R<(Vec<u16>, Vec<u16>, Vec<u16>)> {
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || !(8..=16).contains(&depth)
+    {
+        return Err("invalid YUV420 picture dimensions or sample depth".into());
+    }
+    yuv_planar_matrix_to_rgb16(
+        y, u, v, width, height, true, true, false, depth, matrix, full_range, transfer,
+    )
 }
 
 pub fn yuv420p_matrix_to_rgb24(

@@ -65,6 +65,7 @@ impl CueSheet {
 /// Parse a cue sheet.
 pub fn parse(text: &str) -> Result<CueSheet, String> {
     let mut sheet = CueSheet::default();
+    let mut track_has_index_01 = false;
     for (number, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -92,10 +93,11 @@ pub fn parse(text: &str) -> Result<CueSheet, String> {
                     pregap: 0,
                     postgap: 0,
                 });
+                track_has_index_01 = false;
             }
             "INDEX" => {
                 let mut parts = rest.split_whitespace();
-                let _index = parts.next();
+                let index_num = parts.next().and_then(|value| value.parse::<u32>().ok());
                 let position = parts.next().unwrap_or("00:00:00");
                 let frames = parse_position(position).ok_or_else(|| {
                     format!("The cue sheet index on line {} is not a position", number + 1)
@@ -106,7 +108,10 @@ pub fn parse(text: &str) -> Result<CueSheet, String> {
                         number + 1
                     ));
                 };
-                if track.start == 0 {
+                if index_num == Some(1) {
+                    track.start = frames;
+                    track_has_index_01 = true;
+                } else if !track_has_index_01 && track.start == 0 {
                     track.start = frames;
                 }
             }
@@ -143,19 +148,31 @@ fn split_keyword(line: &str) -> (String, &str) {
     }
 }
 
-/// Parse the file line of a cue sheet.
+/// Parse the file line of a cue sheet, preserving spaces inside quoted names.
 fn parse_file(rest: &str) -> Result<(String, String), String> {
-    let mut parts = rest.split_whitespace();
-    let first = parts.next().unwrap_or_default();
-    let name = if first.starts_with('"') {
-        let Some(end) = first[1..].find('"') else {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("The cue sheet file line names no file".to_owned());
+    }
+    let (name, after) = if let Some(after_open) = trimmed.strip_prefix('"') {
+        let Some(end) = after_open.find('"') else {
             return Err("The cue sheet file name is not closed".to_owned());
         };
-        first[1..1 + end].to_owned()
+        (after_open[..end].to_owned(), after_open[end + 1..].trim())
     } else {
-        first.to_owned()
+        match trimmed.find(char::is_whitespace) {
+            Some(space) => (trimmed[..space].to_owned(), trimmed[space..].trim()),
+            None => (trimmed.to_owned(), ""),
+        }
     };
-    let kind = parts.next().unwrap_or("BINARY").to_ascii_uppercase();
+    if name.is_empty() {
+        return Err("The cue sheet file line names an empty file".to_owned());
+    }
+    let kind = after
+        .split_whitespace()
+        .next()
+        .unwrap_or("BINARY")
+        .to_ascii_uppercase();
     Ok((name, kind))
 }
 
@@ -215,8 +232,20 @@ pub fn build(
     audio: bool,
     track_starts: &[u64],
 ) -> String {
+    build_with_file_kind(image_name, "BINARY", layout_name, audio, track_starts)
+}
+
+/// Build the cue sheet of an archived disc with an explicit CUE `FILE` kind
+/// (such as `BINARY` or `MOTOROLA`).
+pub fn build_with_file_kind(
+    image_name: &str,
+    file_kind: &str,
+    layout_name: &str,
+    audio: bool,
+    track_starts: &[u64],
+) -> String {
     let mut out = String::new();
-    out.push_str(&format!("FILE \"{image_name}\" BINARY\n"));
+    out.push_str(&format!("FILE \"{image_name}\" {file_kind}\n"));
     let starts = if track_starts.is_empty() {
         vec![0u64]
     } else {
@@ -287,5 +316,22 @@ mod tests {
     #[test]
     fn a_sheet_that_names_no_file_is_refused() {
         assert!(parse("REM nothing here\n").is_err());
+    }
+
+    #[test]
+    fn a_cue_sheet_with_spaces_in_the_file_name_round_trips() {
+        let text = build("My Favorite Album (Disc 1).bin", "raw2352", true, &[0, 75 * 10]);
+        let sheet = parse(&text).expect("quoted file name with spaces parses");
+        assert_eq!(sheet.files.len(), 1);
+        assert_eq!(sheet.files[0].name, "My Favorite Album (Disc 1).bin");
+        assert_eq!(sheet.files[0].kind, "BINARY");
+        assert_eq!(sheet.tracks.len(), 2);
+        assert_eq!(sheet.tracks[1].start, 75 * 10);
+
+        let motorola = "FILE \"Live Concert 1999.bin\" MOTOROLA\n  TRACK 01 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 00:02:00\n";
+        let parsed = parse(motorola).expect("MOTOROLA sheet with spaces parses");
+        assert_eq!(parsed.files[0].name, "Live Concert 1999.bin");
+        assert_eq!(parsed.files[0].kind, "MOTOROLA");
+        assert_eq!(parsed.tracks[0].start, 150);
     }
 }

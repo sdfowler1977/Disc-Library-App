@@ -3,13 +3,22 @@
 
 pub mod accel;
 pub mod capture_devices;
+pub mod cdda;
 pub mod compute;
 pub mod drives;
 pub mod encode_settings;
 pub mod dvd_css_io;
 pub mod fs;
+pub mod pipewire_audio;
+#[cfg(any(windows, test))]
+pub mod audio_sessions;
+#[cfg(target_os = "linux")]
+pub mod window_inventory;
 pub mod optical_burn;
+pub mod pure_tls;
 pub mod signal;
+pub mod simd_kernels;
+pub mod stop_signal;
 pub mod tls_http;
 pub mod tray_win;
 pub mod umask;
@@ -17,9 +26,13 @@ pub mod umask;
 pub mod platform_win;
 #[cfg(target_os = "linux")]
 pub mod platform_linux;
+#[cfg(target_os = "linux")]
+pub mod wayland_client;
 
 pub mod audio_linux;
+pub mod audio_out;
 pub mod h264_annexb;
+pub mod midi;
 pub mod vcam_com;
 pub mod vcam_win;
 pub mod wayland_pipewire;

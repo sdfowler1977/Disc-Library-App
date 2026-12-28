@@ -37,9 +37,9 @@ const fn nil() -> P {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
-struct G(u32, u16, u16, [u8; 8]);
-const fn g(v: u128) -> G {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct G(u32, u16, u16, [u8; 8]);
+pub(crate) const fn g(v: u128) -> G {
     let b = v.to_be_bytes();
     G(
         u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
@@ -83,8 +83,8 @@ const KEYFRAME: G = g(0xc16eb52b73a1476f8d62839d6a020652);
 const RC_MODES: G = g(0x705177d845cb11e0ac7db91ce0d72085);
 const RC_VARIABLE: u32 = 0x01;
 const RC_CONSTANT: u32 = 0x02;
-// H.264 High profile (profile_idc 100): the profile an editor takes without
-// a transcode, so a capture records into a Premiere-safe stream.
+// H.264 High profile (profile_idc 100): the baseline profile an NLE edits without
+// a transcode, so a capture records into an ingest-ready stream.
 const H264_PROFILE_HIGH: u32 = 100;
 
 // DXGI / D3D11 / WASAPI / WinRT GUIDs
@@ -94,8 +94,13 @@ const IID_IDXGIFACTORY1: G = g(0x770aae78f26f4dbaa829253c83d1b387);
 const IID_ID3D11_TEXTURE2D: G = g(0x6f15aaf2d2084e899ab4489535d34f9c);
 const CLSID_MMDEVICE_ENUMERATOR: G = g(0xbcde0395e52f467c8e3d_c4579291692e);
 const IID_IMMDEVICE_ENUMERATOR: G = g(0xa95664d296144f35a746_de8db63617e6);
-const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
+const IID_IMMENDPOINT: G = g(0x1be09788689440898586_9a2a6c265ac5);
+pub(crate) const IID_IAUDIO_CLIENT: G = g(0x1cb9ad4cdbfa4c32b178_c2f568a703b2);
 const IID_IAUDIO_CAPTURE_CLIENT: G = g(0xc8adbd64e71e48a0a4de_185c395cd317);
+const IID_IUNKNOWN: G = g(0x0000000000000000c000_000000000046);
+const IID_IAGILE_OBJECT: G = g(0x94ea2b94e9cc49e0c0ff_ee64ca8f5b90);
+const IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER: G =
+    g(0x41d949ab9862444a80f6_c261334da5eb);
 // Windows Graphics Capture interfaces (WinRT C ABI). IGraphicsCaptureItemInterop and the
 // *Statics interfaces are what RoGetActivationFactory hands back for their runtime classes.
 const IID_IGRAPHICS_CAPTURE_ITEM_INTEROP: G = g(0x3628e81b3cac4c60b7f423ce0e0c3356);
@@ -106,8 +111,10 @@ const IID_GRAPHICS_CAPTURE_SESSION2: G = g(0x2c39ae407d2e5044804e8b6799d4cf9e);
 const IID_GRAPHICS_CAPTURE_SESSION_STATICS: G = g(0x2224a540597449aab2320882536f4cb5);
 const IID_ICLOSABLE: G = g(0x30d5a8297fa4402683bbd75bae4ea99e);
 
-const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
-const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+pub(crate) const AUDCLNT_SHAREMODE_SHARED: u32 = 0;
+pub(crate) const AUDCLNT_STREAMFLAGS_LOOPBACK: u32 = 0x0002_0000;
+const AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM: u32 = 0x8000_0000;
+const AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY: u32 = 0x0800_0000;
 const DXGI_ERROR_WAIT_TIMEOUT: i32 = 0x887A_0027u32 as i32;
 const DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026u32 as i32;
 const DXGI_ERROR_NOT_FOUND: i32 = 0x887A_0002u32 as i32;
@@ -147,8 +154,10 @@ pub(crate) struct BitmapInfoHeader {
     pub(crate) clr_important: u32,
 }
 
-#[repr(C)]
-struct WaveFormatEx {
+// WAVEFORMATEX is packed in the system ABI, including when a driver
+// allocates just the 18-byte base format without extension bytes.
+#[repr(C, packed)]
+pub(crate) struct WaveFormatEx {
     format_tag: u16,
     channels: u16,
     samples_per_sec: u32,
@@ -158,12 +167,54 @@ struct WaveFormatEx {
     cb_size: u16,
 }
 
+impl WaveFormatEx {
+    #[cfg(test)]
+    pub(crate) fn stereo_float(sample_rate: u32) -> Self {
+        Self::pcm_float(sample_rate, 2)
+    }
+
+    pub(crate) fn pcm_float(sample_rate: u32, channels: u16) -> Self {
+        let block_align = channels.saturating_mul(4);
+        Self {
+            format_tag: 3,
+            channels,
+            samples_per_sec: sample_rate,
+            avg_bytes_per_sec: sample_rate.saturating_mul(u32::from(block_align)),
+            block_align,
+            bits_per_sample: 32,
+            cb_size: 0,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<WaveFormatEx>() == 18);
+
 #[repr(C)]
-struct WaveFormatExtensible {
+pub(crate) struct WaveFormatExtensible {
     format: WaveFormatEx,
     valid_bits_per_sample: u16,
     channel_mask: u32,
     sub_format: G,
+}
+
+impl WaveFormatExtensible {
+    pub(crate) fn pcm_float(sample_rate: u32, channels: u16, channel_mask: u32) -> Self {
+        let block_align = channels.saturating_mul(4);
+        Self {
+            format: WaveFormatEx {
+                format_tag: 0xFFFE,
+                channels,
+                samples_per_sec: sample_rate,
+                avg_bytes_per_sec: sample_rate.saturating_mul(u32::from(block_align)),
+                block_align,
+                bits_per_sample: 32,
+                cb_size: 22,
+            },
+            valid_bits_per_sample: 32,
+            channel_mask,
+            sub_format: KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+        }
+    }
 }
 
 /// KSDATAFORMAT_SUBTYPE_IEEE_FLOAT `{00000003-0000-0010-8000-00aa00389b71}`
@@ -348,7 +399,13 @@ struct SizeI32 {
 extern "system" {
     fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
     fn QueryPerformanceCounter(count: *mut i64) -> i32;
+    fn CreateEventW(attrs: P, manual_reset: i32, initial_state: i32, name: *const u16) -> P;
+    fn SetEvent(event: P) -> i32;
+    fn WaitForSingleObject(handle: P, millis: u32) -> u32;
+    fn LoadLibraryExW(name: *const u16, file: P, flags: u32) -> P;
+    fn GetProcAddress(module: P, name: *const u8) -> P;
 }
+use crate::win_kernel::CloseHandle;
 #[link(name = "user32")]
 extern "system" {
     fn GetSystemMetrics(i: i32) -> i32;
@@ -357,6 +414,7 @@ extern "system" {
     fn GetWindowRect(w: H, r: *mut Rect) -> i32;
     fn IsWindowVisible(w: H) -> i32;
     fn GetWindowTextW(w: H, buf: *mut u16, max: i32) -> i32;
+    fn GetWindowThreadProcessId(w: H, pid: *mut u32) -> u32;
     fn EnumWindows(cb: unsafe extern "system" fn(H, isize) -> i32, lparam: isize) -> i32;
     fn PrintWindow(w: H, dc: H, flags: u32) -> i32;
 }
@@ -401,10 +459,10 @@ extern "system" {
 }
 #[link(name = "ole32")]
 extern "system" {
-    fn CoInitializeEx(a: P, f: u32) -> i32;
-    fn CoUninitialize();
+    pub(crate) fn CoInitializeEx(a: P, f: u32) -> i32;
+    pub(crate) fn CoUninitialize();
     fn CoCreateInstance(c: *const u8, u: H, f: u32, i: *const u8, o: *mut H) -> i32;
-    fn CoTaskMemFree(p: *mut u16);
+    pub(crate) fn CoTaskMemFree(p: *mut u16);
 }
 #[link(name = "mfplat")]
 extern "system" {
@@ -441,7 +499,7 @@ pub fn qpc_now() -> i64 {
     c
 }
 
-struct Com(P);
+pub(crate) struct Com(pub(crate) P);
 impl Default for Com {
     fn default() -> Self {
         Self(nil())
@@ -474,6 +532,8 @@ macro_rules! vcall {
     };
 }
 
+pub(crate) use vcall;
+
 macro_rules! vcall_void {
     ($obj:expr, $idx:expr $(, $ty:ty => $arg:expr)*) => {
         unsafe {
@@ -495,7 +555,7 @@ fn com_addref(c: &Com) -> Com {
     Com(c.0)
 }
 
-fn ck(hr: i32, ctx: &str) -> R<()> {
+pub(crate) fn ck(hr: i32, ctx: &str) -> R<()> {
     if hr < 0 {
         Err(format!("{ctx}: HRESULT 0x{:08x}", hr as u32))
     } else {
@@ -1310,6 +1370,37 @@ fn close_iclosable(c: &Com) {
     }
 }
 
+pub(crate) fn audio_endpoints() -> R<Com> {
+    let mut enumerator = Com::default();
+    // SAFETY: both GUIDs are static and the output owns the returned reference.
+    let hr = unsafe {
+        CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
+            0,
+            23,
+            &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
+            &mut enumerator.0 as *mut P as *mut H,
+        )
+    };
+    ck(hr, "Audio device enumerator")?;
+    if enumerator.0.is_null() {
+        return Err("No audio device enumerator".into());
+    }
+    Ok(enumerator)
+}
+
+pub(crate) fn audio_capture_service(client: &Com) -> R<Com> {
+    let mut capture = Com::default();
+    ck(
+        vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0),
+        "IAudioClient::GetService",
+    )?;
+    if capture.0.is_null() {
+        return Err("No audio capture service".into());
+    }
+    Ok(capture)
+}
+
 pub struct WasapiLoopback {
     client: Com,
     capture: Com,
@@ -1322,21 +1413,7 @@ pub struct WasapiLoopback {
 
 impl WasapiLoopback {
     pub fn open() -> Option<Self> {
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes a class GUID, scalar aggregation/clsctx arguments,
-        // an interface GUID and an out pointer for the new object.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-                0,
-                23,
-                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-                &mut enumerator.0 as *mut P as *mut H,
-            )
-        };
-        if hr < 0 || enumerator.0.is_null() {
-            return None;
-        }
+        let enumerator = audio_endpoints().ok()?;
         let mut device = Com::default();
         if vcall!(enumerator, 4, u32 => 0, u32 => 0, *mut P => &mut device.0) < 0 {
             return None;
@@ -1369,10 +1446,7 @@ impl WasapiLoopback {
         if init_hr < 0 {
             return None;
         }
-        let mut capture = Com::default();
-        if vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0) < 0 {
-            return None;
-        }
+        let capture = audio_capture_service(&client).ok()?;
         if vcall!(client, 10) < 0 {
             return None;
         }
@@ -1515,24 +1589,38 @@ pub struct WasapiMicCapture {
 }
 
 impl WasapiMicCapture {
+    /// Resolve a user-selected capture endpoint by its exact device ID.
+    /// A missing or render-only endpoint must never select the default mic.
+    pub fn open_endpoint(id: &str) -> Option<Self> {
+        if id.is_empty() || id.contains('\0') {
+            return None;
+        }
+        let enumerator = audio_endpoints().ok()?;
+        let wide: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut device = Com::default();
+        if vcall!(enumerator, 5, *const u16 => wide.as_ptr(), *mut P => &mut device.0) < 0
+            || device.0.is_null()
+        {
+            return None;
+        }
+        let mut endpoint = Com::default();
+        if vcall!(device, 0, *const G => &IID_IMMENDPOINT, *mut P => &mut endpoint.0) < 0
+            || endpoint.0.is_null()
+        {
+            return None;
+        }
+        let mut flow = 0u32;
+        if vcall!(endpoint, 3, *mut u32 => &mut flow) < 0 || flow != 1 {
+            return None;
+        }
+        Self::open_device(device)
+    }
+
     /// Open the system default capture (microphone/multichannel interface) endpoint, trying
     /// `eCommunications` first and falling back to `eConsole`. Returns `None` cleanly if no
     /// capture hardware is attached or permissions are denied.
     pub fn open() -> Option<Self> {
-        let mut enumerator = Com::default();
-        // SAFETY: CoCreateInstance takes a class GUID, scalar clsctx, interface GUID and out pointer.
-        let hr = unsafe {
-            CoCreateInstance(
-                &CLSID_MMDEVICE_ENUMERATOR as *const G as *const u8,
-                0,
-                23,
-                &IID_IMMDEVICE_ENUMERATOR as *const G as *const u8,
-                &mut enumerator.0 as *mut P as *mut H,
-            )
-        };
-        if hr < 0 || enumerator.0.is_null() {
-            return None;
-        }
+        let enumerator = audio_endpoints().ok()?;
         // EDataFlow::eCapture = 1; try ERole::eCommunications (2) then ERole::eConsole (0).
         let mut device = Com::default();
         if vcall!(enumerator, 4, u32 => 1, u32 => 2, *mut P => &mut device.0) < 0
@@ -1545,6 +1633,10 @@ impl WasapiMicCapture {
                 return None;
             }
         }
+        Self::open_device(device)
+    }
+
+    fn open_device(device: Com) -> Option<Self> {
         let mut client = Com::default();
         if vcall!(device, 3, *const G => &IID_IAUDIO_CLIENT, u32 => 23, P => nil(), *mut P => &mut client.0)
             < 0
@@ -1575,11 +1667,7 @@ impl WasapiMicCapture {
         if init_hr < 0 {
             return None;
         }
-        let mut capture = Com::default();
-        if vcall!(client, 14, *const G => &IID_IAUDIO_CAPTURE_CLIENT, *mut P => &mut capture.0) < 0
-        {
-            return None;
-        }
+        let capture = audio_capture_service(&client).ok()?;
         if vcall!(client, 10) < 0 {
             return None;
         }
@@ -1706,6 +1794,416 @@ impl WasapiMicCapture {
 }
 
 impl Drop for WasapiMicCapture {
+    fn drop(&mut self) {
+        let _ = vcall!(self.client, 11);
+    }
+}
+
+/// Visible desktop application candidate for per-application WASAPI Process Loopback capture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioProcessInfo {
+    pub pid: u32,
+    pub title: String,
+    pub hwnd: H,
+}
+
+/// Enumerate visible desktop windows with their owning Win32 process IDs
+/// (deduplicated by PID) for per-application audio capture selection.
+pub fn enumerate_audio_processes() -> Vec<AudioProcessInfo> {
+    unsafe extern "system" fn cb(w: H, p: isize) -> i32 {
+        if IsWindowVisible(w) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(w, buf.as_mut_ptr(), 256);
+        if n <= 0 {
+            return 1;
+        }
+        let title = String::from_utf16_lossy(&buf[..n as usize]).trim().to_owned();
+        if title.is_empty() {
+            return 1;
+        }
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(w, &mut pid);
+        if pid == 0 {
+            return 1;
+        }
+        let out = &mut *(p as *mut Vec<AudioProcessInfo>);
+        if !out.iter().any(|existing| existing.pid == pid) {
+            out.push(AudioProcessInfo { pid, title, hwnd: w });
+        }
+        1
+    }
+    let mut out: Vec<AudioProcessInfo> = Vec::new();
+    // SAFETY: `cb` is a valid EnumWindows callback and `&mut out` lives across the call.
+    unsafe {
+        EnumWindows(cb, &mut out as *mut _ as isize);
+    }
+    out
+}
+
+/// Resolve the Win32 process ID owning a window handle (`HWND`).
+pub fn window_process_id(hwnd: H) -> Option<u32> {
+    if hwnd <= 0 {
+        return None;
+    }
+    let mut pid = 0u32;
+    // SAFETY: `GetWindowThreadProcessId` validates `hwnd` and writes `pid` safely.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, &mut pid);
+    }
+    (pid > 0).then_some(pid)
+}
+
+#[repr(C)]
+struct AudioClientProcessLoopbackParams {
+    target_process_id: u32,
+    process_loopback_mode: u32,
+}
+
+#[repr(C)]
+struct AudioClientActivationParams {
+    activation_type: u32,
+    process_loopback_params: AudioClientProcessLoopbackParams,
+}
+
+#[repr(C)]
+struct PropVariantBlob {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    cb_size: u32,
+    _pad: u32,
+    p_blob_data: *mut u8,
+}
+
+#[repr(C)]
+struct ActivateHandlerVtbl {
+    query_interface: unsafe extern "system" fn(P, *const G, *mut P) -> i32,
+    add_ref: unsafe extern "system" fn(P) -> u32,
+    release: unsafe extern "system" fn(P) -> u32,
+    activate_completed: unsafe extern "system" fn(P, P) -> i32,
+}
+
+#[repr(C)]
+struct ActivateHandlerObj {
+    vtbl: *const ActivateHandlerVtbl,
+    refs: std::sync::atomic::AtomicU32,
+    event: P,
+    hr: std::sync::atomic::AtomicI32,
+    client: std::sync::atomic::AtomicPtr<c_void>,
+}
+
+fn guid_eq(a: &G, b: &G) -> bool {
+    a.0 == b.0 && a.1 == b.1 && a.2 == b.2 && a.3 == b.3
+}
+
+unsafe extern "system" fn ah_qi(this: P, riid: *const G, out: *mut P) -> i32 {
+    if out.is_null() {
+        return -2147467261; // E_POINTER
+    }
+    *out = nil();
+    if riid.is_null() {
+        return -2147467262; // E_NOINTERFACE
+    }
+    let id = &*riid;
+    if guid_eq(id, &IID_IUNKNOWN)
+        || guid_eq(id, &IID_IAGILE_OBJECT)
+        || guid_eq(id, &IID_IACTIVATE_AUDIO_INTERFACE_COMPLETION_HANDLER)
+    {
+        ah_add_ref(this);
+        *out = this;
+        0
+    } else {
+        -2147467262 // E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn ah_add_ref(this: P) -> u32 {
+    let obj = &*(this as *const ActivateHandlerObj);
+    obj.refs.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn ah_release(this: P) -> u32 {
+    let obj = &*(this as *const ActivateHandlerObj);
+    let prev = obj.refs.fetch_sub(1, std::sync::atomic::Ordering::Release);
+    if prev == 1 {
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+        drop(Box::from_raw(this as *mut ActivateHandlerObj));
+    }
+    prev.saturating_sub(1)
+}
+
+unsafe extern "system" fn ah_completed(this: P, op: P) -> i32 {
+    let obj = &*(this as *const ActivateHandlerObj);
+    if !op.is_null() {
+        // IActivateAudioInterfaceAsyncOperation::GetActivateResult is vtable slot 3.
+        let mut activate_hr: i32 = -1;
+        let mut iface: P = nil();
+        let vt = *(op as *const *const P);
+        let get_result: unsafe extern "system" fn(P, *mut i32, *mut P) -> i32 =
+            std::mem::transmute(*vt.add(3));
+        let call_hr = get_result(op, &mut activate_hr, &mut iface);
+        if call_hr >= 0 && activate_hr >= 0 && !iface.is_null() {
+            let mut client_ptr: P = nil();
+            let qi_vt = *(iface as *const *const P);
+            let qi: unsafe extern "system" fn(P, *const G, *mut P) -> i32 =
+                std::mem::transmute(*qi_vt);
+            let rel: unsafe extern "system" fn(P) -> u32 = std::mem::transmute(*qi_vt.add(2));
+            let qhr = qi(iface, &IID_IAUDIO_CLIENT, &mut client_ptr);
+            rel(iface);
+            if qhr >= 0 && !client_ptr.is_null() {
+                obj.client
+                    .store(client_ptr, std::sync::atomic::Ordering::Release);
+                obj.hr.store(0, std::sync::atomic::Ordering::Release);
+            } else {
+                obj.hr.store(qhr, std::sync::atomic::Ordering::Release);
+            }
+        } else {
+            let err_hr = if call_hr < 0 { call_hr } else { activate_hr };
+            obj.hr.store(err_hr, std::sync::atomic::Ordering::Release);
+        }
+    }
+    let _ = SetEvent(obj.event);
+    0
+}
+
+static ACTIVATE_HANDLER_VTBL: ActivateHandlerVtbl = ActivateHandlerVtbl {
+    query_interface: ah_qi,
+    add_ref: ah_add_ref,
+    release: ah_release,
+    activate_completed: ah_completed,
+};
+
+/// Native Windows 10/11 WASAPI Process Loopback capture isolating audio from a
+/// single target application PID (or excluding it), delivering 48 kHz stereo PCM16.
+pub struct WasapiProcessLoopback {
+    client: Com,
+    capture: Com,
+    target_pid: u32,
+    include_tree: bool,
+}
+
+impl WasapiProcessLoopback {
+    /// Open a WASAPI Process Loopback stream targeting `pid`.
+    /// When `include_tree` is `true`, captures only `pid` and its child processes
+    /// (`PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE`); when `false`, captures
+    /// all system audio EXCEPT `pid` and its child processes.
+    pub fn open_for_pid(pid: u32, include_tree: bool) -> R<Self> {
+        if pid == 0 {
+            return Err("WASAPI process loopback requires a non-zero target process ID".into());
+        }
+        // Load `ActivateAudioInterfaceAsync` dynamically from system32\mmdevapi.dll.
+        let dll_name: Vec<u16> = "mmdevapi.dll\0".encode_utf16().collect();
+        // SAFETY: UTF-16 NUL-terminated system DLL name with LOAD_LIBRARY_SEARCH_SYSTEM32 (0x800).
+        let module = unsafe { LoadLibraryExW(dll_name.as_ptr(), nil(), 0x800) };
+        if module.is_null() {
+            return Err("mmdevapi.dll is unavailable on this Windows host".into());
+        }
+        // SAFETY: `module` is live and symbol name is NUL-terminated.
+        let sym = unsafe { GetProcAddress(module, b"ActivateAudioInterfaceAsync\0".as_ptr()) };
+        if sym.is_null() {
+            return Err("ActivateAudioInterfaceAsync is unavailable on this Windows build".into());
+        }
+        type ActivateFn = unsafe extern "system" fn(
+            *const u16,
+            *const G,
+            *mut PropVariantBlob,
+            P,
+            *mut P,
+        ) -> i32;
+        // SAFETY: Matches the exact Windows `ActivateAudioInterfaceAsync` ABI.
+        let activate_async: ActivateFn = unsafe { std::mem::transmute(sym) };
+
+        // SAFETY: `CreateEventW` allocates an anonymous manual-reset Win32 event.
+        let event = unsafe { CreateEventW(nil(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err("Failed creating WASAPI activation synchronization event".into());
+        }
+
+        let handler_raw = Box::into_raw(Box::new(ActivateHandlerObj {
+            vtbl: &ACTIVATE_HANDLER_VTBL,
+            refs: std::sync::atomic::AtomicU32::new(1),
+            event,
+            hr: std::sync::atomic::AtomicI32::new(-1),
+            client: std::sync::atomic::AtomicPtr::new(nil()),
+        })) as P;
+
+        let mut params = AudioClientActivationParams {
+            activation_type: 1, // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+            process_loopback_params: AudioClientProcessLoopbackParams {
+                target_process_id: pid,
+                process_loopback_mode: if include_tree { 0 } else { 1 },
+            },
+        };
+        let mut prop = PropVariantBlob {
+            vt: 65, // VT_BLOB
+            reserved1: 0,
+            reserved2: 0,
+            reserved3: 0,
+            cb_size: std::mem::size_of::<AudioClientActivationParams>() as u32,
+            _pad: 0,
+            p_blob_data: &mut params as *mut _ as *mut u8,
+        };
+        let device_id: Vec<u16> = "VAD\\Process_Loopback\0".encode_utf16().collect();
+        let mut async_op = Com::default();
+        // SAFETY: All pointers remain valid until `ActivateAudioInterfaceAsync` returns
+        // and the completion event fires; COM AddRef/Release owns `handler_raw`.
+        let hr = unsafe {
+            activate_async(
+                device_id.as_ptr(),
+                &IID_IAUDIO_CLIENT,
+                &mut prop,
+                handler_raw,
+                &mut async_op.0,
+            )
+        };
+        if hr < 0 {
+            unsafe {
+                ah_release(handler_raw);
+                let _ = CloseHandle(event);
+            }
+            return Err(format!(
+                "WASAPI process loopback activation failed (HRESULT {hr:#010x})"
+            ));
+        }
+        // SAFETY: Wait up to 3 seconds for COM activation callback.
+        let wait_rc = unsafe { WaitForSingleObject(event, 3_000) };
+        let (act_hr, raw_client) = unsafe {
+            let obj = &*(handler_raw as *const ActivateHandlerObj);
+            (
+                obj.hr.load(std::sync::atomic::Ordering::Acquire),
+                obj.client.swap(nil(), std::sync::atomic::Ordering::AcqRel),
+            )
+        };
+        unsafe {
+            ah_release(handler_raw);
+            let _ = CloseHandle(event);
+        }
+        drop(async_op);
+        if wait_rc != 0 {
+            if !raw_client.is_null() {
+                let _ = Com(raw_client);
+            }
+            return Err("WASAPI process loopback activation timed out".into());
+        }
+        if act_hr < 0 || raw_client.is_null() {
+            return Err(format!(
+                "WASAPI process loopback returned HRESULT {act_hr:#010x}"
+            ));
+        }
+
+        let client = Com(raw_client);
+        let wf = WaveFormatEx {
+            format_tag: 1, // WAVE_FORMAT_PCM
+            channels: 2,
+            samples_per_sec: 48_000,
+            avg_bytes_per_sec: 48_000 * 4,
+            block_align: 4,
+            bits_per_sample: 16,
+            cb_size: 0,
+        };
+        let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+            | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+            | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        let init_hr = vcall!(
+            client,
+            3,
+            u32 => AUDCLNT_SHAREMODE_SHARED,
+            u32 => flags,
+            i64 => 10_000_000,
+            i64 => 0,
+            P => &wf as *const WaveFormatEx as P,
+            P => nil()
+        );
+        if init_hr < 0 {
+            return Err(format!(
+                "WASAPI process loopback Initialize failed (HRESULT {init_hr:#010x})"
+            ));
+        }
+        let mut capture = Com::default();
+        let cap_hr = vcall!(
+            client,
+            14,
+            *const G => &IID_IAUDIO_CAPTURE_CLIENT,
+            *mut P => &mut capture.0
+        );
+        if cap_hr < 0 || capture.0.is_null() {
+            return Err(format!(
+                "WASAPI process loopback GetService(IAudioCaptureClient) failed (HRESULT {cap_hr:#010x})"
+            ));
+        }
+        let start_hr = vcall!(client, 10);
+        if start_hr < 0 {
+            return Err(format!(
+                "WASAPI process loopback Start failed (HRESULT {start_hr:#010x})"
+            ));
+        }
+        Ok(Self {
+            client,
+            capture,
+            target_pid: pid,
+            include_tree,
+        })
+    }
+
+    /// Open a WASAPI Process Loopback stream targeting the process owning `hwnd`.
+    pub fn open_for_hwnd(hwnd: H, include_tree: bool) -> R<Self> {
+        let pid = window_process_id(hwnd)
+            .ok_or("Target capture window has no resolvable process ID for audio isolation")?;
+        Self::open_for_pid(pid, include_tree)
+    }
+
+    pub fn target_pid(&self) -> u32 {
+        self.target_pid
+    }
+
+    pub fn include_tree(&self) -> bool {
+        self.include_tree
+    }
+
+    /// Drain available 48 kHz stereo 16-bit PCM bytes isolated to the target application.
+    pub fn read_stereo_48k_pcm(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let mut pkt_len = 0u32;
+            if vcall!(self.capture, 5, *mut u32 => &mut pkt_len) < 0 || pkt_len == 0 {
+                break;
+            }
+            let mut data_ptr: P = nil();
+            let mut num_frames = 0u32;
+            let mut flags = 0u32;
+            let mut dev_pos = 0u64;
+            let mut qpc_pos = 0u64;
+            let hr = vcall!(
+                self.capture,
+                3,
+                *mut P => &mut data_ptr,
+                *mut u32 => &mut num_frames,
+                *mut u32 => &mut flags,
+                *mut u64 => &mut dev_pos,
+                *mut u64 => &mut qpc_pos
+            );
+            if hr < 0 {
+                break;
+            }
+            let byte_len = num_frames as usize * 4;
+            let silent = (flags & 2) != 0 || data_ptr.is_null();
+            if silent {
+                out.resize(out.len() + byte_len, 0u8);
+            } else {
+                // SAFETY: `data_ptr` holds `num_frames` stereo 16-bit PCM frames for this packet.
+                let slice = unsafe { std::slice::from_raw_parts(data_ptr as *const u8, byte_len) };
+                out.extend_from_slice(slice);
+            }
+            let _ = vcall!(self.capture, 4, u32 => num_frames);
+        }
+        out
+    }
+}
+
+impl Drop for WasapiProcessLoopback {
     fn drop(&mut self) {
         let _ = vcall!(self.client, 11);
     }
@@ -1937,6 +2435,18 @@ impl Mp4SinkWriter {
     /// constant frame rate recording an editor-safe one, and an H.264 stream
     /// is held at the High profile so an editor takes it without a transcode.
     pub fn configure_video(&mut self, settings: &VideoEncodeSettings) -> R<()> {
+        if matches!(
+            settings.codec,
+            EncodeVideoCodec::ProResProxy
+                | EncodeVideoCodec::ProResLt
+                | EncodeVideoCodec::ProRes422
+                | EncodeVideoCodec::ProRes422Hq
+        ) {
+            return Err(format!(
+                "{} must be encoded through the QuickTime ProRes container writer, not the Media Foundation MP4 sink",
+                settings.codec.label()
+            ));
+        }
         let v_out = Self::media_type("MFCreateMediaType v_out")?;
         set_guid(&v_out, MAJOR, VID)?;
         set_guid(&v_out, SUB, kind(settings.codec.fourcc()))?;
@@ -1946,27 +2456,30 @@ impl Mp4SinkWriter {
         set_pair(&v_out, RATE, settings.fps, 1)?;
         set_pair(&v_out, PAR, 1, 1)?;
         // The rate control mode the runtime settings chose. The platform's
-        // H.264 encoder carries a constant or a variable mode; a quantizer
-        // or lossless target is carried as the variable mode at the rate the
-        // settings name, which is what the encoder can hold of it.
+        // H.264 encoder carries a constant or a variable mode; CRF, 2-pass VBR,
+        // quantizer, and lossless targets map to the variable rate envelope on MF.
         let modes = match settings.rate_control {
             EncodeRateControl::ConstantBitrate => RC_CONSTANT,
             EncodeRateControl::VariableBitrate
             | EncodeRateControl::VariableBitrate2Pass
-            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::ConstantQuantizer
+            | EncodeRateControl::ConstantRateFactor
             | EncodeRateControl::Lossless => RC_VARIABLE,
         };
         set_u32(&v_out, RC_MODES, modes)?;
-        // The keyframe interval the runtime settings chose; zero leaves the
-        // interval to the encoder.
-        if settings.keyframe_interval_frames > 0 {
-            set_u32(&v_out, KEYFRAME, settings.keyframe_interval_frames)?;
+        // The keyframe interval the runtime settings chose; all-intra forces 1.
+        let kf = if settings.codec == EncodeVideoCodec::H264Intra {
+            1
+        } else {
+            settings.keyframe_interval_frames
+        };
+        if kf > 0 {
+            set_u32(&v_out, KEYFRAME, kf)?;
         }
         // An H.264 stream is held at the High profile, the profile an editor
         // takes without a transcode. The other codecs carry their own profile
         // signalling and are left to the encoder.
-        if settings.codec == EncodeVideoCodec::H264 {
+        if matches!(settings.codec, EncodeVideoCodec::H264 | EncodeVideoCodec::H264Intra) {
             set_u32(&v_out, PROFILE, H264_PROFILE_HIGH)?;
         }
         let mut v_stream = 0u32;
@@ -2262,6 +2775,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_microphone_ids_are_never_reinterpreted_as_defaults() {
+        for id in ["", "unused\0endpoint"] {
+            assert!(WasapiMicCapture::open_endpoint(id).is_none());
+        }
+    }
+
+    #[test]
     fn source_hwnd_encoding_maps_displays_and_windows() {
         assert_eq!(display_index_for_hwnd(0), Some(0));
         assert_eq!(display_index_for_hwnd(-1), Some(1));
@@ -2309,7 +2829,6 @@ mod tests {
         assert_eq!(round(1920), 1920);
         assert_eq!(round(1), 2);
     }
-
     #[test]
     fn wasapi_extensible_7_1_float_and_pcm24_preserve_all_eight_discrete_channels() {
         // Verify WaveFormatExtensible parsing for 7.1 (8-channel) 32-bit IEEE float.

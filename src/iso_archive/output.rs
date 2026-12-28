@@ -288,6 +288,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_link_is_never_written_through() {
         let dir = scratch("link");

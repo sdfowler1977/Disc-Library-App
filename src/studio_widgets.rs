@@ -1201,12 +1201,16 @@ fn command_decibels(value: Option<&Value>) -> Result<f64, BindingError> {
 
 /// The source kinds the studio offers, in the order the source list draws
 /// them.
-const SOURCE_KINDS: [SourceKind; 7] = [
+const SOURCE_KINDS: [SourceKind; 11] = [
     SourceKind::Screen,
     SourceKind::Window,
+    SourceKind::GameCapture,
     SourceKind::Camera,
     SourceKind::Microphone,
     SourceKind::MediaFile,
+    SourceKind::Image,
+    SourceKind::Text,
+    SourceKind::Browser,
     SourceKind::Sdi,
     SourceKind::Color,
 ];
@@ -2385,7 +2389,17 @@ mod tests {
         assert_eq!(
             kinds,
             vec![
-                "screen", "window", "camera", "microphone", "media", "sdi", "color"
+                "screen",
+                "window",
+                "game_capture",
+                "camera",
+                "microphone",
+                "media",
+                "image",
+                "text",
+                "browser",
+                "sdi",
+                "color"
             ]
         );
     }

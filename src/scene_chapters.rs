@@ -1456,6 +1456,14 @@ pub fn cli(a: &[String]) -> Option<String> {
             }
         }
     };
+    let widget = crate::audio_sub_widgets::subtitles_chapters_widget_view(
+        &facts.label,
+        &pictures,
+        Some(&audio),
+        &timing,
+        Vec::new(),
+    )
+    .ok();
     Some(
         json!({
             "label": facts.label,
@@ -1463,6 +1471,7 @@ pub fn cli(a: &[String]) -> Option<String> {
             "receipt": verified.receipt().line(),
             "chapters": verified.proposal.to_value(),
             "list": verified.proposal.text_lines(),
+            "widget": widget,
             "source": match verified.source {
                 DecisionSource::Refined => "refined",
                 DecisionSource::Deterministic => "deterministic",

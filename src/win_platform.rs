@@ -45,7 +45,11 @@ pub fn cursor(hand: bool) {
 pub fn display_bounds_are_physical() -> bool {
     true
 }
-#[cfg(test)]
+/// The desktop's current DPI in thousandths, read through the Win32 monitor path.
+pub fn surface_dpi_x1000() -> Option<u32> {
+    disc_os_ffi::capture_devices::desktop_dpi_x1000()
+}
+#[allow(dead_code)]
 pub fn start(hidden: bool) -> H {
     ffi::co_initialize_apartment();
     ffi::set_per_monitor_dpi_aware();
@@ -130,6 +134,14 @@ pub fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
         margin,
     );
     ffi::set_window_size(win, cw.max(1) as i32, ch.max(1) as i32, 0xcf0000);
+}
+pub fn focus_window(win: H) {
+    if win == 0 {
+        return;
+    }
+    ffi::show_window(win, 9);
+    ffi::set_foreground_window(win);
+    ffi::set_focus(win);
 }
 pub fn pick(w: H, folder: bool, title: &str) -> Option<PathBuf> {
     {
@@ -281,6 +293,25 @@ impl Canvas {
             ffi::select_object(self.dc, prev);
             ffi::gdi_flush();
         }
+    }
+    /// Measure `s` in canvas buffer pixels using the same GDI font setup as [`Canvas::text`].
+    pub fn text_size(&mut self, s: &str, w: i32, size: i32, bold: bool) -> (i32, i32) {
+        let ht = self.px(size).max(9);
+        let weight = if bold { 620 } else { 400 };
+        let font = *self.fonts.entry((ht, weight)).or_insert_with(|| {
+            ffi::create_font(-ht, weight, &wide("Segoe UI"))
+        });
+        let prev = ffi::select_object(self.dc, font);
+        let mut r = Rect { l: 0, t: 0, r: 0, b: 0 };
+        let sample = if s.is_empty() { "|" } else { s };
+        ffi::draw_text(self.dc, &wide(sample), &mut r, 0x0400 | 32 | 2048);
+        ffi::select_object(self.dc, prev);
+        let tw = if s.is_empty() {
+            0
+        } else {
+            (r.r - r.l).clamp(0, self.px(w).max(1))
+        };
+        (tw, (r.b - r.t).max(ht))
     }
 }
 

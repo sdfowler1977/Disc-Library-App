@@ -6,7 +6,7 @@ fn main() {
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
     }
-    // Compile Dazzle slot names and labels into the native renderer. The rest
+    // Compile UI slot names and labels into the native renderer. The rest
     // of each design file is editable layout and accessibility metadata.
     let mut code = String::new();
     for page in ["import", "review", "connections", "preview", "settings", "operations", "studio", "restore"] {

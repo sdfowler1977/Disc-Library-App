@@ -113,6 +113,9 @@ impl SectorSource {
     /// names one, and a drive always reads 2048-byte logical blocks because
     /// that is what the operating system exposes.
     pub fn open(path: &Path, layout: Option<SectorLayout>) -> Result<Self, String> {
+        if is_device_path_hint(path) {
+            return Self::open_device(path);
+        }
         let metadata = std::fs::metadata(path)
             .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
         let is_device = is_device_path(path, &metadata);
@@ -156,12 +159,13 @@ impl SectorSource {
         let capacity = device
             .capacity()
             .map_err(|e| format!("Cannot read the capacity of {}: {e}", path.display()))?;
-        let sector_size = disc_os_ffi::dvd_css_io::DVD_SECTOR_SIZE as u64;
+        let sector_size = disc_os_ffi::dvd_css_io::DVD_SECTOR_SIZE;
+        let sector_count = sector_count_from_device_capacity(path, capacity, sector_size)?;
         Ok(Self {
             path: path.to_path_buf(),
             kind: SourceKind::Device,
             layout: SectorLayout::Logical2048,
-            sector_count: capacity / sector_size,
+            sector_count,
             file: None,
             device: Some(device),
         })
@@ -315,6 +319,41 @@ fn read_file_chunk(file: &mut File, offset: u64, buf: &mut [u8]) -> io::Result<u
     Ok(filled)
 }
 
+/// Derive the sector count of an optical drive from its reported capacity in
+/// bytes, refusing a zero-capacity drive so a drive dump never succeeds empty.
+pub(crate) fn sector_count_from_device_capacity(
+    path: &Path,
+    capacity: u64,
+    sector_size: usize,
+) -> Result<u64, String> {
+    let sector_size = u64::try_from(sector_size.max(1)).unwrap_or(2048);
+    let sectors = capacity / sector_size;
+    if sectors == 0 {
+        return Err(format!(
+            "The optical drive {} reports zero readable sectors (capacity {capacity} bytes)",
+            path.display()
+        ));
+    }
+    Ok(sectors)
+}
+
+/// Whether a path string directly names a platform optical device node even
+/// before `std::fs::metadata` is called.
+fn is_device_path_hint(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy().to_ascii_lowercase();
+        if text.starts_with("\\\\.\\") && text.len() > 4 {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+    }
+    false
+}
+
 /// Whether a path names an optical drive rather than a regular file.
 fn is_device_path(path: &Path, metadata: &std::fs::Metadata) -> bool {
     #[cfg(unix)]
@@ -323,14 +362,15 @@ fn is_device_path(path: &Path, metadata: &std::fs::Metadata) -> bool {
         if metadata.file_type().is_block_device() || metadata.file_type().is_char_device() {
             return true;
         }
-        if path.to_string_lossy().contains("/dev/sr") || path.to_string_lossy().contains("/dev/sg") {
+        let text = path.to_string_lossy();
+        if text.starts_with("/dev/sr") || text.starts_with("/dev/sg") {
             return true;
         }
     }
     #[cfg(windows)]
     {
-        let text = path.to_string_lossy().to_ascii_lowercase();
-        if text.starts_with("\\\\.\\") && text.len() > 4 {
+        let _ = metadata;
+        if is_device_path_hint(path) {
             return true;
         }
     }
@@ -411,5 +451,18 @@ mod tests {
             .expect_err("the fail policy stops the run");
         assert!(error.contains("could not be read"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn device_capacity_derives_sector_count_and_refuses_empty_drive() {
+        let path = Path::new("/dev/sr0");
+        assert_eq!(
+            sector_count_from_device_capacity(path, 2048 * 350_000, 2048)
+                .expect("positive capacity yields exact sector count"),
+            350_000
+        );
+        let err = sector_count_from_device_capacity(path, 0, 2048)
+            .expect_err("zero capacity must never report an empty dump");
+        assert!(err.contains("zero readable sectors"), "{err}");
     }
 }

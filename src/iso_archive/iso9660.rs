@@ -77,8 +77,8 @@ struct RawRecord {
 pub fn read_volumes(
     reader: &mut ImageReader,
 ) -> Result<(IsoVolume, Option<IsoVolume>), String> {
-    let mut primary = None;
-    let mut supplementary = None;
+    let mut primary: Option<IsoVolume> = None;
+    let mut supplementary: Option<IsoVolume> = None;
     for index in 0..MAX_DESCRIPTORS {
         let sector = DESCRIPTOR_SECTOR + u64::from(index);
         let Some(block) = reader.read_block(sector)? else {
@@ -94,8 +94,11 @@ pub fn read_volumes(
                 }
             }
             2 => {
-                if supplementary.is_none() {
-                    supplementary = Some(parse_descriptor(&block)?);
+                let candidate = parse_descriptor(&block)?;
+                if supplementary.is_none()
+                    || (candidate.joliet && !supplementary.as_ref().is_some_and(|v| v.joliet))
+                {
+                    supplementary = Some(candidate);
                 }
             }
             255 => break,
@@ -114,17 +117,17 @@ fn parse_descriptor(block: &[u8]) -> Result<IsoVolume, String> {
     let joliet = block[88..120]
         .windows(3)
         .any(|window| window == b"%/@" || window == b"%/C" || window == b"%/E");
-    let root = parse_dir_record(&block[156..190]);
+    let root = parse_dir_record(&block[156..190], joliet);
     let (root_lba, root_size) = match root {
         Some(record) => (record.lba, record.size),
         None => (0, 0),
     };
     Ok(IsoVolume {
         label: decode_text(&block[40..72], joliet),
-        system_id: decode_text(&block[8..40], false),
-        publisher: decode_text(&block[190..318], false),
-        preparer: decode_text(&block[318..446], false),
-        application: decode_text(&block[446..574], false),
+        system_id: decode_text(&block[8..40], joliet),
+        publisher: decode_text(&block[190..318], joliet),
+        preparer: decode_text(&block[318..446], joliet),
+        application: decode_text(&block[446..574], joliet),
         block_size: u64::from(both_u16(block, 128)),
         path_table_size: u64::from(both_u32(block, 132)),
         path_table_lba: u64::from(both_u32(block, 140)),
@@ -135,8 +138,9 @@ fn parse_descriptor(block: &[u8]) -> Result<IsoVolume, String> {
     })
 }
 
-/// Read a directory record.
-fn parse_dir_record(record: &[u8]) -> Option<RawRecord> {
+/// Read a directory record, decoding its identifier as UCS-2BE when `joliet`
+/// is set for a supplementary volume descriptor tree.
+fn parse_dir_record(record: &[u8], joliet: bool) -> Option<RawRecord> {
     if record.len() < 33 {
         return None;
     }
@@ -153,8 +157,8 @@ fn parse_dir_record(record: &[u8]) -> Option<RawRecord> {
     let identifier = if name_len == 1 && (name[0] == 0x00 || name[0] == 0x01) {
         // A directory record names itself or its parent with a single byte.
         String::new()
-    } else if flags & 0x80 != 0 {
-        decode_ucs2be(name)
+    } else if joliet {
+        strip_version_str(&decode_ucs2be(name))
     } else {
         strip_version(name)
     };
@@ -185,7 +189,7 @@ fn parse_records(data: &[u8], joliet: bool) -> Vec<RawRecord> {
         if length < 33 || offset + length > data.len() {
             break;
         }
-        if let Some(record) = parse_dir_record(&data[offset..offset + length]) {
+        if let Some(record) = parse_dir_record(&data[offset..offset + length], joliet) {
             if !record.identifier.is_empty() {
                 records.push(record);
             }
@@ -327,6 +331,19 @@ pub fn decode_ucs2be(bytes: &[u8]) -> String {
     out
 }
 
+/// Drop the version suffix an ISO 9660 or Joliet file identifier carries.
+fn strip_version_str(text: &str) -> String {
+    match text.rsplit_once(';') {
+        Some((stem, ver)) if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit()) => {
+            stem.to_owned()
+        }
+        _ => match text.find(';') {
+            Some(index) => text[..index].to_owned(),
+            None => text.to_owned(),
+        },
+    }
+}
+
 /// Drop the version suffix an ISO 9660 file identifier carries.
 fn strip_version(name: &[u8]) -> String {
     let text: String = name
@@ -334,10 +351,7 @@ fn strip_version(name: &[u8]) -> String {
         .take_while(|byte| **byte != 0)
         .map(|byte| char::from(*byte))
         .collect();
-    match text.find(';') {
-        Some(index) => text[..index].to_owned(),
-        None => text,
-    }
+    strip_version_str(&text)
 }
 
 #[cfg(test)]
@@ -348,12 +362,40 @@ mod tests {
     fn a_version_suffix_is_dropped() {
         assert_eq!(strip_version(b"NOTES.TXT;1"), "NOTES.TXT");
         assert_eq!(strip_version(b"NOTES.TXT"), "NOTES.TXT");
+        assert_eq!(strip_version_str("Long Note Name.txt;1"), "Long Note Name.txt");
     }
 
     #[test]
     fn a_joliet_name_is_decoded() {
         let bytes = [0x00, b'N', 0x00, b'o', 0x00, b't', 0x00, b'e'];
         assert_eq!(decode_ucs2be(&bytes), "Note");
+    }
+
+    #[test]
+    fn joliet_directory_record_decodes_ucs2be_without_multi_extent_flag() {
+        let ucs2: Vec<u8> = "Mixed Case (2026).txt;1"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let len = 33 + ucs2.len() + (33 + ucs2.len()) % 2;
+        let mut record = vec![0u8; len];
+        record[0] = len as u8;
+        record[25] = 0x00; // Regular file, bit 7 NOT set
+        record[32] = ucs2.len() as u8;
+        record[33..33 + ucs2.len()].copy_from_slice(&ucs2);
+        let parsed = parse_dir_record(&record, true).expect("Joliet record parses");
+        assert_eq!(parsed.identifier, "Mixed Case (2026).txt");
+
+        // Non-Joliet multi-extent record (bit 7 set) still decodes as ISO single-byte.
+        let iso_name = b"LARGE.BIN;1";
+        let iso_len = 33 + iso_name.len();
+        let mut iso_record = vec![0u8; iso_len];
+        iso_record[0] = iso_len as u8;
+        iso_record[25] = 0x80; // Multi-extent bit
+        iso_record[32] = iso_name.len() as u8;
+        iso_record[33..33 + iso_name.len()].copy_from_slice(iso_name);
+        let parsed_iso = parse_dir_record(&iso_record, false).expect("ISO multi-extent parses");
+        assert_eq!(parsed_iso.identifier, "LARGE.BIN");
     }
 
     #[test]
