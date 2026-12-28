@@ -52,8 +52,10 @@ use crate::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Track, Mp4Writer};
 use crate::media_pipeline::types::{MarkerKind, MarkerSpan, MediaTags};
 use crate::timeline_edl::{Edl, EdlEvent, Rational, Timebase, Timecode};
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
@@ -2949,10 +2951,72 @@ fn check_targets_writable(targets: &[PathBuf], overwrite: bool) -> R<()> {
     Ok(())
 }
 
+/// Allocates a unique sibling file in `directory` via `create_new(true)` so
+/// staging and backup operations never clobber or delete pre-existing user
+/// files at predictable names.
+fn create_unique_sibling_file(
+    directory: &Path,
+    target_name: &str,
+    role: &str,
+) -> R<(PathBuf, fs::File)> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    static SIBLING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let pid = std::process::id();
+    for attempt in 0u64..64 {
+        let seq = SIBLING_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0u128, |d| d.as_nanos());
+        let mut h1 = RandomState::new().build_hasher();
+        h1.write_u32(pid);
+        h1.write_u64(seq);
+        h1.write_u128(nanos);
+        h1.write_u64(attempt);
+        let r1 = h1.finish();
+        let mut h2 = RandomState::new().build_hasher();
+        h2.write_u64(r1 ^ 0x9E37_79B9_7F4A_7C15);
+        h2.write(role.as_bytes());
+        h2.write(target_name.as_bytes());
+        let r2 = h2.finish();
+
+        let candidate = directory.join(format!(
+            ".{target_name}.scene-cut-{role}-{pid:x}-{seq:x}-{r1:016x}{r2:016x}"
+        ));
+        if fs::symlink_metadata(&candidate).is_ok() {
+            continue;
+        }
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(format!(
+                    "The scene_cut {role} file {} could not be created: {error}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "Could not allocate a unique scene_cut {role} file in {}",
+        directory.display()
+    ))
+}
+
 /// Writes the five export files into the destination folder by a staged
 /// publish: the collision check runs before any file is touched, every file
-/// is written beside its target first, and a failure part-way through rolls
-/// every published file back.
+/// is written to a unique exclusively-created sibling first, and a failure
+/// part-way through rolls every published file back without touching unrelated
+/// files in the folder.
 fn write_exports(
     directory: &Path,
     overwrite: bool,
@@ -2972,14 +3036,27 @@ fn write_exports(
     let mut staged: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (name, bytes) in files {
         let target = directory.join(name);
-        let staging = directory.join(format!(".{name}.scene-cut-staging"));
-        let _ = fs::remove_file(&staging);
-        fs::write(&staging, bytes).map_err(|error| {
-            format!(
+        let (staging, mut file) = match create_unique_sibling_file(directory, name, "staging") {
+            Ok(pair) => pair,
+            Err(error) => {
+                for (prev, _) in &staged {
+                    let _ = fs::remove_file(prev);
+                }
+                return Err(error);
+            }
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|_| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&staging);
+            for (prev, _) in &staged {
+                let _ = fs::remove_file(prev);
+            }
+            return Err(format!(
                 "The scene_cut staging file {} could not be written: {error}",
                 staging.display()
-            )
-        })?;
+            ));
+        }
+        drop(file);
         staged.push((staging, target));
     }
     commit_staged(&staged)?;
@@ -3007,24 +3084,36 @@ fn commit_staged(staged: &[(PathBuf, PathBuf)]) -> R<()> {
     Ok(())
 }
 
-/// Publishes every staged file over its target, keeping a backup of every
-/// replaced target for the rollback.
+/// Publishes every staged file over its target, keeping an exclusively-owned
+/// unique backup of every replaced target for rollback without ever removing
+/// pre-existing files at predictable names.
 fn publish_staged(staged: &[(PathBuf, PathBuf)], state: &mut PublishState) -> R<()> {
     for (staging, target) in staged {
+        let mut backed_up_current = false;
         match fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "The scene_cut target {} is a symbolic link, which is refused",
+                    target.display()
+                ));
+            }
             Ok(_) => {
-                let backup = target
+                let parent = target
                     .parent()
-                    .unwrap_or(Path::new("."))
-                    .join(format!(".{}-backup", target_display(target)));
-                let _ = fs::remove_file(&backup);
-                fs::rename(target, &backup).map_err(|error| {
-                    format!(
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(Path::new("."));
+                let (backup, placeholder) =
+                    create_unique_sibling_file(parent, &target_display(target), "backup")?;
+                drop(placeholder);
+                if let Err(error) = fs::rename(target, &backup) {
+                    let _ = fs::remove_file(&backup);
+                    return Err(format!(
                         "The scene_cut target {} could not be backed up: {error}",
                         target.display()
-                    )
-                })?;
+                    ));
+                }
                 state.backups.push((backup, target.clone()));
+                backed_up_current = true;
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 state.fresh.push(target.clone());
@@ -3036,18 +3125,19 @@ fn publish_staged(staged: &[(PathBuf, PathBuf)], state: &mut PublishState) -> R<
                 ))
             }
         }
-        fs::rename(staging, target).map_err(|error| {
-            if let Some((backup, target)) = state.backups.last() {
-                let _ = fs::rename(backup, target);
-                state.backups.pop();
-            } else if let Some(position) = state.fresh.iter().position(|p| p == target) {
-                state.fresh.remove(position);
+        if let Err(error) = fs::rename(staging, target) {
+            if backed_up_current {
+                if let Some((backup, orig_target)) = state.backups.pop() {
+                    let _ = fs::rename(&backup, &orig_target);
+                }
+            } else {
+                state.fresh.pop();
             }
-            format!(
+            return Err(format!(
                 "The scene_cut output {} could not be published: {error}",
                 target.display()
-            )
-        })?;
+            ));
+        }
     }
     Ok(())
 }
@@ -3097,6 +3187,7 @@ struct CutPlan {
     name: String,
     target: PathBuf,
     staging: PathBuf,
+    staging_file: RefCell<Option<fs::File>>,
     start: usize,
     end: usize,
     markers: Vec<MarkerSpan>,
@@ -3800,15 +3891,25 @@ impl<'a> SegmentStreamSink<'a> {
                     plan.index, plan.start
                 ));
             }
-            let _ = fs::remove_file(&plan.staging);
+            let staging_file = plan
+                .staging_file
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| {
+                    format!(
+                        "The scene_cut staging handle for {} was already consumed",
+                        plan.name
+                    )
+                })?;
             let encoder = crate::media_pipeline::h264::RealH264Encoder::new(
                 self.width,
                 self.height,
                 self.fps_u32,
                 self.bitrate_kbps,
             );
-            let mut writer = Mp4Writer::create(
+            let mut writer = Mp4Writer::create_with_file(
                 &plan.staging,
+                staging_file,
                 self.width as u32,
                 self.height as u32,
                 self.fps_u32,
@@ -4519,17 +4620,15 @@ fn reencode_plans_budgeted(
     }
 }
 
-/// Attempts a fast lossless stream-copy of sample range `[start..end)` from a
-/// clean MP4 source into `staging_path` with optional `chpl` chapters and zero
-/// non-playback metadata. Returns `Ok(true)` if stream-copied, `Ok(false)` if
-/// the caller should use the frame-accurate streaming re-encode path.
-fn try_stream_copy_mp4_range(
-    source: &Path,
-    staging_path: &Path,
-    start: usize,
-    end: usize,
-    chapters: &[MarkerSpan],
-) -> R<bool> {
+/// Attempts a fast lossless stream-copy of sample range `[plan.start..plan.end)`
+/// from a clean MP4 source into `plan`'s exclusively created staging file with
+/// optional `chpl` chapters and zero non-playback metadata. Returns `Ok(true)`
+/// if stream-copied, `Ok(false)` if the caller should use the frame-accurate
+/// streaming re-encode path.
+fn try_stream_copy_mp4_range(source: &Path, plan: &CutPlan) -> R<bool> {
+    let start = plan.start;
+    let end = plan.end;
+    let chapters = &plan.markers;
     let Ok(tracks) = mp4::read_tracks(source) else {
         return Ok(false);
     };
@@ -4611,9 +4710,19 @@ fn try_stream_copy_mp4_range(
 
     let mut input = fs::File::open(source).map_err(|e| e.to_string())?;
     let fps = (video.timescale / video.sample_delta).max(1);
-    let _ = fs::remove_file(staging_path);
-    let mut writer = Mp4Writer::create(
-        staging_path,
+    let staging_file = plan
+        .staging_file
+        .borrow_mut()
+        .take()
+        .ok_or_else(|| {
+            format!(
+                "The scene_cut staging handle for {} was already consumed",
+                plan.name
+            )
+        })?;
+    let mut writer = Mp4Writer::create_with_file(
+        &plan.staging,
+        staging_file,
         video.width,
         video.height,
         fps,
@@ -4693,7 +4802,16 @@ fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
         .map_err(|_| "The scene_cut field bitrate_kbps overflows".to_owned())?;
     let fps = scan.timing.fps;
 
-    let mut plans: Vec<CutPlan> = Vec::new();
+    struct CutSpec {
+        index: u32,
+        name: String,
+        target: PathBuf,
+        start: usize,
+        end: usize,
+        markers: Vec<MarkerSpan>,
+    }
+
+    let mut specs: Vec<CutSpec> = Vec::new();
     let mut targets: Vec<PathBuf> = Vec::new();
 
     if settings.cut_mode == "chaptered" {
@@ -4729,16 +4847,13 @@ fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
         if target == settings.source {
             return Err("The scene_cut output must not match the source".to_owned());
         }
-        let parent = target.parent().unwrap_or(Path::new("."));
         let name = target_display(&target);
-        let staging = parent.join(format!(".scene-cut-staging-{name}"));
         let end = usize::try_from(scan.frames).map_err(|_| "Frame count overflow")?;
         targets.push(target.clone());
-        plans.push(CutPlan {
+        specs.push(CutSpec {
             index: 1,
             name,
             target,
-            staging,
             start: 0,
             end,
             markers: mp4_chapter_markers(&scan.chapters, fps),
@@ -4764,13 +4879,11 @@ fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
             if target == settings.source {
                 return Err("The scene_cut output must not match the source".to_owned());
             }
-            let staging = destination.join(format!(".scene-cut-staging-{name}"));
             targets.push(target.clone());
-            plans.push(CutPlan {
+            specs.push(CutSpec {
                 index: chapter.index + 1,
                 name,
                 target,
-                staging,
                 start,
                 end,
                 markers: Vec::new(),
@@ -4780,20 +4893,42 @@ fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
 
     check_targets_writable(&targets, settings.overwrite)?;
 
+    let mut plans: Vec<CutPlan> = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let parent = spec
+            .target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let (staging, file) = match create_unique_sibling_file(parent, &spec.name, "staging") {
+            Ok(pair) => pair,
+            Err(error) => {
+                for prev in &plans {
+                    prev.staging_file.borrow_mut().take();
+                    let _ = fs::remove_file(&prev.staging);
+                }
+                return Err(error);
+            }
+        };
+        plans.push(CutPlan {
+            index: spec.index,
+            name: spec.name,
+            target: spec.target,
+            staging,
+            staging_file: RefCell::new(Some(file)),
+            start: spec.start,
+            end: spec.end,
+            markers: spec.markers,
+        });
+    }
+
     let mut methods: Vec<&'static str> = vec!["reencode"; plans.len()];
     let mut need_reencode: Vec<usize> = Vec::new();
 
     let write_outcome: R<()> = (|| {
         for (idx, plan) in plans.iter().enumerate() {
-            let _ = fs::remove_file(&plan.staging);
             let copied = if settings.stream_copy {
-                try_stream_copy_mp4_range(
-                    &settings.source,
-                    &plan.staging,
-                    plan.start,
-                    plan.end,
-                    &plan.markers,
-                )?
+                try_stream_copy_mp4_range(&settings.source, plan)?
             } else {
                 false
             };
@@ -4812,6 +4947,7 @@ fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
 
     if let Err(err) = write_outcome {
         for plan in &plans {
+            plan.staging_file.borrow_mut().take();
             let _ = fs::remove_file(&plan.staging);
         }
         return Err(err);

@@ -1988,3 +1988,274 @@ fn runtime_and_persisted_settings_accept_values_above_removed_arbitrary_ceilings
         let _ = cli_fails(&data, &["--settings-set", invalid], &[]);
     }
 }
+
+#[test]
+fn export_and_cut_preserve_colliding_sentinel_staging_and_backup_files() {
+    let scratch = Scratch::new("sentinel-preservation");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = three_field_fixture(root);
+
+    // 1. Export: place sentinel files at every predictable staging and backup name
+    //    previously deleted by write_exports and publish_staged.
+    let out = root.join("export-out");
+    fs::create_dir_all(&out).expect("export output dir created");
+    let export_names = [
+        "chapters.txt",
+        "chapters.xml",
+        "chapters.edl",
+        "report.csv",
+        "report.json",
+    ];
+    let mut export_sentinels: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for name in export_names {
+        let staging_sentinel = out.join(format!(".{name}.scene-cut-staging"));
+        let staging_bytes = format!("user-staging-sentinel:{name}").into_bytes();
+        fs::write(&staging_sentinel, &staging_bytes).expect("staging sentinel written");
+        export_sentinels.push((staging_sentinel, staging_bytes));
+
+        let backup_sentinel = out.join(format!(".{name}-backup"));
+        let backup_bytes = format!("user-backup-sentinel:{name}").into_bytes();
+        fs::write(&backup_sentinel, &backup_bytes).expect("backup sentinel written");
+        export_sentinels.push((backup_sentinel, backup_bytes));
+    }
+
+    // Fresh export with overwrite=false must succeed and preserve every sentinel.
+    scan(
+        &data,
+        &json!({
+            "action": "export",
+            "source": source,
+            "output": out,
+            "overwrite": false,
+        }),
+    );
+    for name in export_names {
+        assert!(
+            fs::metadata(out.join(name))
+                .expect("export file created")
+                .len()
+                > 0,
+            "export file {name} must be non-empty"
+        );
+    }
+    for (path, expected) in &export_sentinels {
+        let actual = fs::read(path)
+            .unwrap_or_else(|e| panic!("sentinel {} must survive fresh export: {e}", path.display()));
+        assert_eq!(
+            &actual,
+            expected,
+            "sentinel {} contents must be unchanged after fresh export",
+            path.display()
+        );
+    }
+    assert_eq!(
+        fs::read_dir(&out).expect("list export out").count(),
+        export_names.len() + export_sentinels.len(),
+        "no leftover temporary staging or backup files after fresh export"
+    );
+
+    // Overwrite export exercises backup creation in publish_staged; every sentinel
+    // (including .{target}-backup) must still survive untouched.
+    scan(
+        &data,
+        &json!({
+            "action": "export",
+            "source": source,
+            "output": out,
+            "overwrite": true,
+        }),
+    );
+    for name in export_names {
+        assert!(
+            fs::metadata(out.join(name))
+                .expect("overwritten export file exists")
+                .len()
+                > 0,
+            "overwritten export file {name} must be non-empty"
+        );
+    }
+    for (path, expected) in &export_sentinels {
+        let actual = fs::read(path).unwrap_or_else(|e| {
+            panic!(
+                "sentinel {} must survive overwrite export: {e}",
+                path.display()
+            )
+        });
+        assert_eq!(
+            &actual,
+            expected,
+            "sentinel {} contents must be unchanged after overwrite export",
+            path.display()
+        );
+    }
+    assert_eq!(
+        fs::read_dir(&out).expect("list export out after overwrite").count(),
+        export_names.len() + export_sentinels.len(),
+        "no leftover temporary staging or backup files after overwrite export"
+    );
+
+    // 2. Cut: place sentinel files at predictable cut staging and backup names.
+    let cut_out = root.join("cut-out");
+    fs::create_dir_all(&cut_out).expect("cut output dir created");
+    let segment_names = ["scene_001.mp4", "scene_002.mp4", "scene_003.mp4"];
+    let mut cut_sentinels: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    for name in segment_names {
+        for (label, filename) in [
+            ("legacy-cut-staging", format!(".scene-cut-staging-{name}")),
+            ("dot-staging", format!(".{name}.scene-cut-staging")),
+            ("dot-backup", format!(".{name}-backup")),
+        ] {
+            let path = cut_out.join(filename);
+            let bytes = format!("user-{label}-sentinel:{name}").into_bytes();
+            fs::write(&path, &bytes).expect("cut sentinel written");
+            cut_sentinels.push((path, bytes));
+        }
+    }
+
+    for overwrite in [false, true] {
+        let cut_report = scan(
+            &data,
+            &json!({
+                "action": "cut",
+                "source": source,
+                "output": cut_out,
+                "cut_mode": "segments",
+                "overwrite": overwrite,
+            }),
+        );
+        assert_eq!(array_of(&cut_report, "segments").len(), segment_names.len());
+        for name in segment_names {
+            assert!(
+                fs::metadata(cut_out.join(name))
+                    .expect("cut segment exists")
+                    .len()
+                    > 0,
+                "cut segment {name} must be non-empty"
+            );
+        }
+        for (path, expected) in &cut_sentinels {
+            let actual = fs::read(path).unwrap_or_else(|e| {
+                panic!(
+                    "cut sentinel {} must survive cut (overwrite={overwrite}): {e}",
+                    path.display()
+                )
+            });
+            assert_eq!(
+                &actual,
+                expected,
+                "cut sentinel {} contents must be unchanged (overwrite={overwrite})",
+                path.display()
+            );
+        }
+        assert_eq!(
+            fs::read_dir(&cut_out).expect("list cut out").count(),
+            segment_names.len() + cut_sentinels.len(),
+            "no leftover temporary files after cut (overwrite={overwrite})"
+        );
+    }
+}
+
+#[test]
+fn spherical_video_and_scene_cut_coexist_across_cli_settings_mcp_and_widget() {
+    use sha2::{Digest, Sha256};
+
+    let scratch = Scratch::new("coexist-spherical");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = three_field_fixture(root);
+
+    // 1. Operations widget declaration carries both operations and a valid canonical content_digest.
+    let widget_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("design/widgets/widget.disc-library.operations.dzv3");
+    let raw_widget = fs::read_to_string(&widget_path).expect("operations.dzv3 reads");
+    let widget: Value = serde_json::from_str(&raw_widget).expect("operations.dzv3 parses");
+    let controls = widget["controls"]
+        .as_object()
+        .expect("operations.dzv3 has controls object");
+    assert!(
+        controls.contains_key("scene_cut"),
+        "operations.dzv3 must keep scene_cut"
+    );
+    assert!(
+        controls.contains_key("spherical_video"),
+        "operations.dzv3 must keep spherical_video"
+    );
+    let declared = widget["content_digest"]
+        .as_str()
+        .expect("operations.dzv3 declares content_digest");
+    let mut body = widget.clone();
+    body.as_object_mut()
+        .expect("widget root is object")
+        .remove("content_digest");
+    let canonical = serde_json::to_string(&body).expect("widget canonicalizes");
+    let mut hasher = Sha256::new();
+    hasher.update(canonical.as_bytes());
+    let computed = format!(
+        "sha256:{}",
+        hasher
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    assert_eq!(
+        declared, computed,
+        "operations.dzv3 content_digest must match canonical merged document"
+    );
+
+    // 2. CLI runs both scene_cut and spherical_video on real encoded media.
+    let sc_cli = analyze(&data, &source);
+    assert_eq!(sc_cli["operation"], json!("scene_cut"));
+    assert_eq!(sc_cli["frames"], json!(FRAMES));
+
+    let sv_req = json!({ "action": "inspect", "source": source }).to_string();
+    let sv_cli = cli_ok(&data, &["--spherical-video", sv_req.as_str()], &[]);
+    assert_eq!(sv_cli["operation"], json!("spherical_video"));
+    assert_eq!(sv_cli["frames"], json!(FRAMES));
+
+    // 3. Settings registry preserves both operation families.
+    settings_set(&data, "scene_cut.black_threshold=4");
+    assert_eq!(
+        settings_get(&data, "scene_cut.black_threshold")["value"],
+        json!(4)
+    );
+    settings_set(&data, "spherical_video.projection=half_equirectangular");
+    assert_eq!(
+        settings_get(&data, "spherical_video.projection")["value"],
+        json!("half_equirectangular")
+    );
+
+    // 4. Served MCP surface advertises and executes both operations on real media.
+    let server = Server::start(&data);
+    let listed = server.tools_list();
+    let tools = listed["tools"].as_array().expect("tools array");
+    assert!(
+        tools.iter().any(|t| t["name"].as_str() == Some("scene_cut")),
+        "MCP tools/list must advertise scene_cut"
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|t| t["name"].as_str() == Some("spherical_video")),
+        "MCP tools/list must advertise spherical_video"
+    );
+
+    let sc_mcp = server.call(
+        "scene_cut",
+        json!({ "action": "analyze", "source": source }),
+    );
+    assert_eq!(sc_mcp["isError"], json!(false), "MCP scene_cut: {sc_mcp}");
+    assert_eq!(call_answer(&sc_mcp)["frames"], json!(FRAMES));
+
+    let sv_mcp = server.call(
+        "spherical_video",
+        json!({ "action": "inspect", "source": source }),
+    );
+    assert_eq!(
+        sv_mcp["isError"],
+        json!(false),
+        "MCP spherical_video: {sv_mcp}"
+    );
+    assert_eq!(call_answer(&sv_mcp)["frames"], json!(FRAMES));
+}
