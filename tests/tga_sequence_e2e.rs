@@ -94,9 +94,9 @@ fn written_path(receipt: &Value, index: usize) -> PathBuf {
 // Fixtures: real media written by the product's own encoders.
 // ---------------------------------------------------------------------------
 
-/// A real still picture.
-fn still(dir: &Path) -> PathBuf {
-    let output = dir.join("slate.png");
+/// A real still picture with a specific slate timecode.
+fn still_at(dir: &Path, name: &str, start_timecode: &str) -> PathBuf {
+    let output = dir.join(name);
     cli(
         dir,
         &[
@@ -104,6 +104,7 @@ fn still(dir: &Path) -> PathBuf {
             &json!({
                 "action": "slate",
                 "burn_in": true,
+                "start_timecode": start_timecode,
                 "width": 64,
                 "height": 48,
                 "output": path_text(&output)
@@ -113,6 +114,11 @@ fn still(dir: &Path) -> PathBuf {
     );
     assert!(output.is_file(), "the still picture is written");
     output
+}
+
+/// A real still picture.
+fn still(dir: &Path) -> PathBuf {
+    still_at(dir, "slate.png", "01:00:00:00")
 }
 
 /// A real H.264 movie.
@@ -127,6 +133,41 @@ fn movie(dir: &Path, pictures: &[PathBuf]) -> PathBuf {
         &[
             "--photo-slideshow",
             &json!({"images": images, "output": path_text(&output)}).to_string(),
+        ],
+    );
+    assert!(output.is_file(), "the movie is written");
+    output
+}
+
+/// A real H.264 movie at a chosen frame rate and slide durations.
+fn movie_at_rate(
+    dir: &Path,
+    name: &str,
+    slides: &[(&Path, u64)],
+    fps: u32,
+    denominator: u32,
+) -> PathBuf {
+    let output = dir.join(name);
+    let images: Vec<Value> = slides
+        .iter()
+        .map(|(path, duration_ms)| json!({"path": path_text(path), "duration_ms": *duration_ms}))
+        .collect();
+    cli(
+        dir,
+        &[
+            "--photo-slideshow",
+            &json!({
+                "images": images,
+                "width": 64,
+                "height": 48,
+                "fps": fps,
+                "denominator": denominator,
+                "transition": "cut",
+                "transition_ms": 0,
+                "motion": "still",
+                "output": path_text(&output)
+            })
+            .to_string(),
         ],
     );
     assert!(output.is_file(), "the movie is written");
@@ -366,6 +407,119 @@ fn a_timeline_leg_exports_the_clipped_window_of_a_real_movie() {
             "the clip window is honoured"
         );
     }
+}
+
+#[test]
+fn a_mixed_rate_timeline_exports_at_timeline_rate_and_discloses_source_rate() {
+    let dir = scratch("mixed-rate-timeline");
+    let first_still = still_at(&dir, "slate_first.png", "01:00:00:00");
+    let second_still = still_at(&dir, "slate_second.png", "02:22:22:22");
+    let reel = movie_at_rate(
+        &dir,
+        "reel_24fps.mp4",
+        &[(&first_still, 500), (&second_still, 500)],
+        24,
+        1,
+    );
+    let probed_first = read_back(&reel);
+    assert_eq!(probed_first.media.fps, (24, 1), "the fixture reel runs at 24 fps");
+    assert_eq!(probed_first.media.frame_count, 24, "the 1-second 24 fps reel carries 24 frames");
+
+    let probed_last = disc_library::preview_media_io::read_source_frame(
+        &reel,
+        &disc_library::preview_media_io::FrameSelector {
+            frame: Some(23),
+            ..Default::default()
+        },
+        0,
+    )
+    .unwrap();
+    assert_ne!(
+        probed_first.rgba16, probed_last.rgba16,
+        "the first and second halves of the reel carry distinct picture content"
+    );
+
+    let folder = pictures(&dir, "out");
+    let edit = dir.join("mixed.xml");
+    fs::write(
+        &edit,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <timeline format=\"timeline.interchange\" title=\"Mixed Rate Targa\" frame-rate=\"30/1\">\n\
+         <track kind=\"video\" name=\"Picture\" timebase=\"30/1\">\n\
+         <clip name=\"Shot\" reel=\"REEL24\" source-in=\"0/1\" source-out=\"1/1\" timeline-in=\"0/1\"/>\n\
+         </track>\n\
+         </timeline>\n",
+    )
+    .unwrap();
+
+    let receipt = tga(
+        &dir,
+        json!({
+            "timeline": path_text(&edit),
+            "reels": {"REEL24": path_text(&reel)},
+            "output": path_text(&folder.join("mixed_%04d.tga")),
+            "bit_depth": "24"
+        }),
+    );
+
+    assert_eq!(receipt["timeline"], path_text(&edit));
+    assert_eq!(receipt["frames"], 30, "a 1-second clip on a 30 fps timeline yields 30 TGA frames");
+    assert_eq!(receipt["frame_rate"], json!([30, 1]), "output runs at the 30 fps timeline rate");
+    assert_eq!(
+        receipt["source_frame_rate"],
+        json!([24, 1]),
+        "source_frame_rate discloses the reel's actual 24 fps rate"
+    );
+
+    let files = receipt["files"].as_array().unwrap();
+    assert_eq!(files.len(), 30);
+    let source_frames: Vec<u64> = files
+        .iter()
+        .map(|file| file["source_frame"].as_u64().unwrap())
+        .collect();
+    assert_eq!(source_frames[0], 0);
+    assert_eq!(source_frames[29], 23);
+    assert!(
+        source_frames.windows(2).all(|pair| pair[0] <= pair[1]),
+        "sampled source frames advance monotonically: {source_frames:?}"
+    );
+    for expected in 0..24u64 {
+        assert!(
+            source_frames.contains(&expected),
+            "source frame {expected} is represented in the 30-frame export: {source_frames:?}"
+        );
+    }
+    for index in 0..30 {
+        let written = written_path(&receipt, index);
+        assert!(written.is_file(), "mixed_{index:04}.tga is written");
+    }
+
+    // Verify real pixel readback at the start and end of the 30-frame sequence.
+    let exported_first = read_back(&written_path(&receipt, 0));
+    let exported_last = read_back(&written_path(&receipt, 29));
+    assert_eq!(exported_first.width, 64);
+    assert_eq!(exported_first.height, 48);
+    assert_eq!(exported_last.width, 64);
+    assert_eq!(exported_last.height, 48);
+    for pixel in 0..(64 * 48) {
+        let base = pixel * 4;
+        for channel in 0..3 {
+            assert_eq!(
+                exported_first.rgba16[base + channel],
+                (probed_first.rgba16[base + channel] >> 8) * 257,
+                "first exported frame pixel {pixel} channel {channel} matches reel frame 0"
+            );
+            assert_eq!(
+                exported_last.rgba16[base + channel],
+                (probed_last.rgba16[base + channel] >> 8) * 257,
+                "last exported frame pixel {pixel} channel {channel} matches reel frame 23"
+            );
+        }
+    }
+    assert_ne!(
+        exported_first.rgba16, exported_last.rgba16,
+        "exported timeline frames transition across the retimed 24 fps reel"
+    );
 }
 
 #[test]

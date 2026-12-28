@@ -737,18 +737,36 @@ struct TimelineSpan {
     from: u64,
     /// The number of timeline frames the clip covers.
     length: u64,
+    /// The time the clip starts at on the timeline, in seconds.
+    timeline_in: disc_library::timeline_edl::Rational,
+    /// The time the clip starts at inside its source, in seconds.
+    source_in: disc_library::timeline_edl::Rational,
     /// The first source frame index the clip draws.
     source_from: u64,
+    /// The exclusive last source frame index the clip may draw.
+    source_end: u64,
+    /// The frame rate the clip's source actually runs at.
+    source_rate: disc_library::timeline_edl::Rational,
 }
 
 /// Reads a timeline edit and resolves every picture clip to a source.
 ///
-/// The clip windows are measured on the rate the reels actually run at, so a
-/// timeline whose picture rate differs from the rate of its reels still
-/// addresses the right pictures.
+/// Clip placements and durations are planned on the timeline's own frame rate
+/// while each clip's source window and frame sampling use its reel's actual
+/// frame rate, so a mixed-rate timeline covers the full timeline duration and
+/// reports the reel's true source rate.
 fn timeline_spans(
     settings: &Settings,
-) -> Result<(Vec<TimelineSpan>, disc_library::timeline_edl::Rational, u32, u32), String> {
+) -> Result<
+    (
+        Vec<TimelineSpan>,
+        disc_library::timeline_edl::Rational,
+        disc_library::timeline_edl::Rational,
+        u32,
+        u32,
+    ),
+    String,
+> {
     let path = settings
         .timeline
         .as_deref()
@@ -784,19 +802,32 @@ fn timeline_spans(
             path.display()
         ));
     }
-    let (reel_rate, width, height) = {
+
+    let mut reel_info: BTreeMap<
+        String,
+        (PathBuf, disc_library::timeline_edl::Rational, u64, u32, u32),
+    > = BTreeMap::new();
+    for (name, reel_path) in &reels {
         let frame = disc_library::preview_media_io::read_source_frame(
-            &reels[0].1,
+            reel_path,
             &disc_library::preview_media_io::FrameSelector::default(),
             0,
         )
-        .map_err(|error| format!("reel {}: {error}", reels[0].0))?;
-        (
-            source_frame_rate(&frame),
-            frame.width,
-            frame.height,
-        )
-    };
+        .map_err(|error| format!("reel {name}: {error}"))?;
+        reel_info.insert(
+            name.clone(),
+            (
+                reel_path.clone(),
+                source_frame_rate(&frame),
+                frame.media.frame_count,
+                frame.width,
+                frame.height,
+            ),
+        );
+    }
+    let &(_, primary_source_rate, _, width, height) = reel_info
+        .get(&reels[0].0)
+        .expect("at least one reel was probed");
 
     let mut spans = Vec::new();
     for track in &timeline.tracks {
@@ -804,14 +835,34 @@ fn timeline_spans(
             continue;
         }
         for clip in &track.clips {
-            let source = settings
-                .reels
+            let (source, reel_rate, reel_frame_count, _, _) = reel_info
                 .get(&clip.reel)
-                .cloned()
-                .unwrap_or_else(|| directory.join(&clip.reel));
+                .expect("every video clip reel was probed")
+                .clone();
+            if clip.source_out <= clip.source_in {
+                return Err(format!(
+                    "The clip {} of reel {} covers no picture",
+                    clip.name, clip.reel
+                ));
+            }
+            let duration = clip.source_out - clip.source_in;
+            let from = frame_of(clip.timeline_in, timeline.frame_rate);
+            let timeline_to = frame_of(clip.timeline_in + duration, timeline.frame_rate);
+            if timeline_to <= from {
+                return Err(format!(
+                    "The clip {} of reel {} covers no picture",
+                    clip.name, clip.reel
+                ));
+            }
             let source_from = frame_of(clip.source_in, reel_rate);
             let source_to = frame_of(clip.source_out, reel_rate);
-            if source_to <= source_from {
+            let source_limit = if reel_frame_count > 0 {
+                reel_frame_count
+            } else {
+                source_to
+            };
+            let source_end = source_to.max(source_from.saturating_add(1)).min(source_limit);
+            if source_end <= source_from {
                 return Err(format!(
                     "The clip {} of reel {} covers no picture",
                     clip.name, clip.reel
@@ -819,14 +870,18 @@ fn timeline_spans(
             }
             spans.push(TimelineSpan {
                 source,
-                from: frame_of(clip.timeline_in, timeline.frame_rate),
-                length: source_to - source_from,
+                from,
+                length: timeline_to - from,
+                timeline_in: clip.timeline_in,
+                source_in: clip.source_in,
                 source_from,
+                source_end,
+                source_rate: reel_rate,
             });
         }
     }
     spans.sort_by_key(|span| span.from);
-    Ok((spans, timeline.frame_rate, width, height))
+    Ok((spans, timeline.frame_rate, primary_source_rate, width, height))
 }
 
 /// A timeline position in seconds as a frame index on the given rate.
@@ -836,35 +891,97 @@ fn frame_of(time: disc_library::timeline_edl::Rational, rate: disc_library::time
     if denominator <= 0 || numerator <= 0 {
         return 0;
     }
-    u64::try_from(numerator / denominator).unwrap_or(u64::MAX)
+    u64::try_from((numerator * 2 + denominator) / (denominator * 2)).unwrap_or(u64::MAX)
+}
+
+fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    a.max(1)
+}
+
+/// The zero-based source frame index inside `span` sampled for output frame
+/// `output_index` at `output_rate` (which maps to `timeline_offset` inside the
+/// span on `timeline_rate`).
+fn source_frame_for_span(
+    span: &TimelineSpan,
+    output_index: u64,
+    timeline_offset: u64,
+    timeline_rate: &disc_library::timeline_edl::Rational,
+    output_rate: &disc_library::timeline_edl::Rational,
+) -> u64 {
+    let max_source = span.source_end.saturating_sub(1).max(span.source_from);
+    if span.source_rate == *timeline_rate {
+        return span
+            .source_from
+            .saturating_add(timeline_offset)
+            .min(max_source);
+    }
+
+    // Compute exact elapsed time from `span.timeline_in` at `output_rate`, then
+    // sample from `span.source_in` at the reel's actual frame rate.
+    let o_num = i128::from(output_rate.num());
+    let o_den = i128::from(output_rate.den());
+    let t_num = i128::from(span.timeline_in.num());
+    let t_den = i128::from(span.timeline_in.den());
+    let dt_num = (i128::from(output_index) * o_den * t_den - t_num * o_num).max(0);
+    let dt_den = o_num * t_den;
+    let dt_gcd = gcd_u128(dt_num as u128, dt_den as u128) as i128;
+    let dt_num = dt_num / dt_gcd;
+    let dt_den = dt_den / dt_gcd;
+
+    let s_in_num = i128::from(span.source_in.num());
+    let s_in_den = i128::from(span.source_in.den());
+    let src_time_num = s_in_num * dt_den + dt_num * s_in_den;
+    let src_time_den = s_in_den * dt_den;
+    let st_gcd = gcd_u128(src_time_num.unsigned_abs(), src_time_den as u128) as i128;
+    let src_time_num = src_time_num / st_gcd;
+    let src_time_den = src_time_den / st_gcd;
+
+    let r_num = i128::from(span.source_rate.num());
+    let r_den = i128::from(span.source_rate.den());
+    let sampled = if src_time_num <= 0 {
+        0
+    } else {
+        u64::try_from((src_time_num * r_num) / (src_time_den * r_den)).unwrap_or(u64::MAX)
+    };
+    sampled.clamp(span.source_from, max_source)
 }
 
 /// The pictures a request asks for, in the order they are written.
 fn plan_frames(
     settings: &Settings,
 ) -> Result<(Vec<PlannedFrame>, (i64, i64), (i64, i64), u32, u32), String> {
-    let (spans, timeline_rate, width, height) = match settings.timeline.as_deref() {
-        Some(_) => timeline_spans(settings)?,
-        None => {
-            let source = settings
-                .source
-                .as_deref()
-                .ok_or_else(|| format!("{OPERATION_NAME}: needs a source picture"))?;
-            let frame = disc_library::preview_media_io::read_source_frame(
-                source,
-                &disc_library::preview_media_io::FrameSelector::default(),
-                0,
-            )?;
-            let rate = source_frame_rate(&frame);
-            let spans = vec![TimelineSpan {
-                source: source.to_path_buf(),
-                from: 0,
-                length: frame.media.frame_count,
-                source_from: 0,
-            }];
-            (spans, rate, frame.width, frame.height)
-        }
-    };
+    let (spans, timeline_rate, reported_source_rate, width, height) =
+        match settings.timeline.as_deref() {
+            Some(_) => timeline_spans(settings)?,
+            None => {
+                let source = settings
+                    .source
+                    .as_deref()
+                    .ok_or_else(|| format!("{OPERATION_NAME}: needs a source picture"))?;
+                let frame = disc_library::preview_media_io::read_source_frame(
+                    source,
+                    &disc_library::preview_media_io::FrameSelector::default(),
+                    0,
+                )?;
+                let rate = source_frame_rate(&frame);
+                let spans = vec![TimelineSpan {
+                    source: source.to_path_buf(),
+                    from: 0,
+                    length: frame.media.frame_count,
+                    timeline_in: disc_library::timeline_edl::Rational::from_int(0),
+                    source_in: disc_library::timeline_edl::Rational::from_int(0),
+                    source_from: 0,
+                    source_end: frame.media.frame_count,
+                    source_rate: rate,
+                }];
+                (spans, rate, rate, frame.width, frame.height)
+            }
+        };
 
     let (width, height) = match (u16::try_from(width), u16::try_from(height)) {
         (Ok(width), Ok(height)) => (width, height),
@@ -920,11 +1037,20 @@ fn plan_frames(
         if offset >= span.length {
             continue;
         }
+        let number = settings.start_number
+            + i64::try_from(index - settings.frame_start).unwrap_or(i64::MAX);
+        let source_frame = source_frame_for_span(
+            span,
+            index,
+            offset,
+            &timeline_rate,
+            &output_rate,
+        );
         planned.push(PlannedFrame {
-            number: settings.start_number + i64::try_from(index - settings.frame_start).unwrap_or(i64::MAX),
-            path: sequence_path(&settings.output, settings.start_number + i64::try_from(index - settings.frame_start).unwrap_or(i64::MAX), settings.number_padding, &stem)?,
+            number,
+            path: sequence_path(&settings.output, number, settings.number_padding, &stem)?,
             source: span.source.clone(),
-            source_frame: span.source_from + offset,
+            source_frame,
         });
     }
     if planned.is_empty() {
@@ -936,7 +1062,7 @@ fn plan_frames(
     Ok((
         planned,
         (output_rate.num(), output_rate.den()),
-        (timeline_rate.num(), timeline_rate.den()),
+        (reported_source_rate.num(), reported_source_rate.den()),
         width as u32,
         height as u32,
     ))
@@ -1552,5 +1678,47 @@ mod tests {
         assert_eq!(retime(10, &twelve, &twenty_four), 5);
         assert_eq!(last_frame_index(100, &twenty_four, &twenty_four), 99);
         assert_eq!(last_frame_index(100, &twenty_four, &twelve), 49);
+    }
+
+    #[test]
+    fn mixed_rate_span_samples_full_timeline_duration_within_reel_bounds() {
+        let timeline_rate = disc_library::timeline_edl::Rational::new(30, 1);
+        let reel_rate = disc_library::timeline_edl::Rational::new(24, 1);
+        let span = TimelineSpan {
+            source: PathBuf::from("reel.mp4"),
+            from: 0,
+            length: 30,
+            timeline_in: disc_library::timeline_edl::Rational::from_int(0),
+            source_in: disc_library::timeline_edl::Rational::from_int(0),
+            source_from: 0,
+            source_end: 24,
+            source_rate: reel_rate,
+        };
+        let sampled: Vec<u64> = (0..30)
+            .map(|index| {
+                source_frame_for_span(&span, index, index, &timeline_rate, &timeline_rate)
+            })
+            .collect();
+        assert_eq!(sampled.len(), 30);
+        assert_eq!(sampled[0], 0);
+        assert_eq!(sampled[29], 23);
+        assert!(sampled.windows(2).all(|pair| pair[0] <= pair[1]));
+        for expected in 0..24u64 {
+            assert!(
+                sampled.contains(&expected),
+                "source frame {expected} is covered across the 30 timeline frames"
+            );
+        }
+
+        // Overriding output rate back to 24 fps maps one-to-one with no dropped
+        // source frames.
+        let native_sampled: Vec<u64> = (0..24)
+            .map(|index| {
+                let offset = retime(i128::from(index), &timeline_rate, &reel_rate) as u64;
+                source_frame_for_span(&span, index, offset, &timeline_rate, &reel_rate)
+            })
+            .collect();
+        let expected_linear: Vec<u64> = (0..24).collect();
+        assert_eq!(native_sampled, expected_linear);
     }
 }
