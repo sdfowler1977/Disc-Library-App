@@ -29,6 +29,7 @@ pub use playback_engine::{
     DecodedFrame,
 };
 pub(crate) use playback_engine::active_player_count;
+pub(crate) use playback_engine::release_viewer;
 
 use disc_io::DiscMedium;
 use playback_engine::{
@@ -118,6 +119,27 @@ pub fn operation_with_frame(
     input: &Value,
     dir: &Path,
 ) -> Result<(Value, Option<DecodedFrame>), String> {
+    execute(input, dir, None)
+}
+
+pub(crate) fn watch_duration(path: &Path, title: u32) -> Result<u64, String> {
+    let disc = Disc::open(path)?;
+    if title == 0 || title as usize > disc.title_count() {
+        return Err(format!("Title {title} is not on this disc"));
+    }
+    Ok(disc.title_duration_ms(title))
+}
+
+pub(crate) fn resume_title(
+    dir: &Path, profile: &str, source: &Path, title: u32, position: u64,
+) -> Result<Value, String> {
+    let input = json!({"source":source, "action":"status"});
+    execute(&input, dir, Some((profile, title, position))).map(|(report, _)| report)
+}
+
+fn execute(
+    input: &Value, dir: &Path, resume: Option<(&str, u32, u64)>,
+) -> Result<(Value, Option<DecodedFrame>), String> {
     let fields = input.as_object().ok_or("Expected a remote request")?;
     validate_fields(fields, false)?;
     let requested_contract = negotiate_contract(fields)?;
@@ -188,7 +210,31 @@ pub fn operation_with_frame(
     let _lock = state_lock(dir, "dvd-remote-session.lock")?;
     let path = dir.join("dvd-remote-session.json");
     let mut store = read_session_store(&path)?;
-    let mut remote = Remote::open(disc, dir, settings, &store.sessions);
+    let viewer = match resume {
+        Some((viewer, ..)) => viewer.to_owned(),
+        None => crate::watch_state::active_profile(dir)?,
+    };
+    // Keep the original path keys intact for the original viewer, including
+    // session files from before profiles were supported.
+    let session_key = if viewer == crate::watch_state::DEFAULT_PROFILE {
+        disc.source.to_string_lossy().into_owned()
+    } else {
+        json!([viewer, disc.source]).to_string()
+    };
+    let mut remote = Remote::open(disc, dir, settings, store.sessions.get(&session_key));
+    let previous = (remote.session.current_title, remote.session.position_ms);
+    if let Some((_, title, position)) = resume {
+        let chapter = (1..=remote.disc.title_chapters(title)).rev()
+            .find(|&c| remote.disc.chapter_start_ms(title, c) <= position)
+            .unwrap_or(1);
+        remote.jump(&json!({"title":title, "chapter":chapter}))?;
+        remote.session.in_title = true;
+        remote.session.menu_open = false;
+        remote.session.menu_domain = MenuDomain::None;
+        remote.session.paused = false;
+        remote.session.position_ms = position;
+        playback_engine::unload_viewer(dir, &remote.disc.source, &viewer);
+    }
 
     let mut reset_clock = false;
     let mut freeze_clock_now = false;
@@ -196,7 +242,7 @@ pub fn operation_with_frame(
 
     // On a newly inserted disc with `auto_skip_warnings` enabled, skip any
     // dedicated leading short warning intro title or warning VM pre-commands.
-    if remote.is_fresh_session && remote.settings.auto_skip_warnings {
+    if resume.is_none() && remote.is_fresh_session && remote.settings.auto_skip_warnings {
         remote.apply_auto_skip_warnings();
     }
 
@@ -238,6 +284,7 @@ pub fn operation_with_frame(
     let (measured_ms, playback, decoded_frame) = sync_live_playback(
         dir,
         PlaybackRequest {
+            viewer: &viewer,
             medium: &remote.disc.medium,
             format: remote.disc.format,
             in_title: remote.session.in_title,
@@ -290,14 +337,14 @@ pub fn operation_with_frame(
         }
     }
 
-    store.sessions.insert(
-        remote.disc.source.to_string_lossy().into_owned(),
-        remote.session.to_value(),
-    );
+    if resume.is_some() && (!playback.media_backed || decoded_frame.is_none()) {
+        return Err("The selected title has no playable disc media".into());
+    }
+    store.sessions.insert(session_key, remote.session.to_value());
     save_session_store(&path, &store)?;
     drop(_lock);
 
-    let report = remote.report(
+    let mut report = remote.report(
         action,
         input,
         requested_contract,
@@ -306,6 +353,22 @@ pub fn operation_with_frame(
         decoded_frame.as_ref(),
         exported_frame_path.as_deref(),
     );
+    report["profile"] = json!(viewer);
+    if remote.session.in_title && playback.media_backed && title_duration_ms > 0 && resume.is_none()
+        && measured_ms > 0 && (previous != (remote.session.current_title, measured_ms) || freeze_clock_now)
+    {
+        let save = (|| {
+            let threshold = crate::watch_state::preferences(dir)?.threshold_percent;
+            let mut player = crate::watch_state::Playback::open(
+                dir, Some(&viewer), &remote.disc.source, remote.session.current_title,
+                title_duration_ms, threshold,
+            )?;
+            player.record(measured_ms)
+        })();
+        if let Err(error) = save {
+            report["watch_error"] = json!(error);
+        }
+    }
     Ok((report, decoded_frame))
 }
 
@@ -343,7 +406,7 @@ fn resolve_button(input: &Value, keymap: &BTreeMap<String, String>) -> Result<St
 
 /// The settings store beside the session: `studio.json` when the product
 /// wrote one, built-in defaults otherwise.
-fn load_registry(dir: &Path) -> Result<SettingsRegistry, String> {
+pub(crate) fn load_registry(dir: &Path) -> Result<SettingsRegistry, String> {
     let path = dir.join("studio.json");
     match fs::read_to_string(&path) {
         Ok(text) => {
@@ -579,6 +642,20 @@ impl Session {
 struct SessionStore {
     sessions: Map<String, Value>,
     migrated_from: Option<String>,
+}
+
+/// Older sessions have no watch timestamp. Keep it unknown and recover the
+/// saved position only for the original viewer, never over an explicit edit.
+pub(crate) fn saved_positions(dir: &Path) -> Vec<(PathBuf, u32, u64)> {
+    let Ok(store) = read_session_store(&dir.join("dvd-remote-session.json")) else {
+        return Vec::new();
+    };
+    store.sessions.into_iter().filter_map(|(key, value)| {
+        let source = PathBuf::from(key);
+        let session = Session::from_value(&value);
+        (source.is_absolute() && session.in_title && session.position_ms > 0)
+            .then_some((source, session.current_title, session.position_ms))
+    }).collect()
 }
 
 fn read_session_store(path: &Path) -> Result<SessionStore, String> {
@@ -1549,9 +1626,8 @@ struct Remote {
 }
 
 impl Remote {
-    fn open(disc: Disc, dir: &Path, settings: Settings, sessions: &Map<String, Value>) -> Remote {
+    fn open(disc: Disc, dir: &Path, settings: Settings, existing: Option<&Value>) -> Remote {
         let keymap = effective_keymap(dir);
-        let existing = sessions.get(disc.source.to_string_lossy().as_ref());
         let is_fresh_session = existing.is_none();
         let mut session = existing.map(Session::from_value).unwrap_or_else(Session::fresh);
         clamp_session(&disc, &mut session);

@@ -1138,7 +1138,9 @@ impl LivePlayer {
                 let elapsed_ms = started.elapsed().as_millis() as u64;
                 let num = u64::from(self.fps.0.max(1));
                 let den = u64::from(self.fps.1.max(1));
-                let target_frame = elapsed_ms.saturating_mul(num) / (1000u64.saturating_mul(den));
+                let origin = self.stream_key.as_ref().map_or(0, |k| k.chapter_anchor_ms);
+                let target_frame = self.anchor_ms.saturating_sub(origin)
+                    .saturating_add(elapsed_ms).saturating_mul(num) / (1000u64.saturating_mul(den));
 
                 // Progressively decode forward windows until `target_frame` sits
                 // in the current window or genuine end-of-stream is reached.
@@ -1187,7 +1189,7 @@ impl LivePlayer {
                     .saturating_mul(1000)
                     .saturating_mul(den)
                     / num;
-                let eos_pos = self.anchor_ms.saturating_add(media_span_ms);
+                let eos_pos = origin.saturating_add(media_span_ms);
                 let final_pos = if self.title_duration_ms > 0 {
                     clamped_pos.min(eos_pos).min(self.title_duration_ms)
                 } else {
@@ -1215,8 +1217,6 @@ impl LivePlayer {
 
     /// Explicitly advance the live player to an exact target frame index (used by
     /// progressive window tests and frame-accurate seeking).
-    #[cfg(test)]
-    #[allow(dead_code)]
     pub(crate) fn seek_to_frame(&mut self, target_frame: u64) -> Option<&DecodedFrame> {
         while target_frame >= self.window_start_frame.saturating_add(self.frames.len() as u64)
             && !self.eos
@@ -1226,13 +1226,16 @@ impl LivePlayer {
             }
         }
         let window_end = self.window_start_frame.saturating_add(self.frames.len() as u64);
-        if target_frame < window_end {
+        if target_frame >= self.window_start_frame && target_frame < window_end {
             let local_idx = (target_frame - self.window_start_frame) as usize;
             self.current_frame_idx = local_idx;
             self.frames_presented = target_frame.saturating_add(1);
             self.snapshot.current_frame_index = target_frame as usize;
             self.snapshot.frames_presented = self.frames_presented;
             self.snapshot.end_of_stream = false;
+            self.snapshot.frame_digest = Some(self.frames[local_idx].digest.clone());
+            self.snapshot.mean_luma = Some(self.frames[local_idx].mean_luma);
+            self.sync_origin_to_snapshot(local_idx);
             self.frames.get(local_idx)
         } else {
             self.eos = true;
@@ -1249,7 +1252,7 @@ impl LivePlayer {
     }
 }
 
-type RegistryKey = (PathBuf, PathBuf);
+type RegistryKey = (PathBuf, PathBuf, String);
 
 struct RegistryEntry {
     module_name: String,
@@ -1261,10 +1264,10 @@ fn registry() -> &'static Mutex<BTreeMap<RegistryKey, RegistryEntry>> {
     ENGINES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn canonical_key(dir: &Path, source: &Path) -> RegistryKey {
+fn canonical_key(dir: &Path, source: &Path, viewer: &str) -> RegistryKey {
     let d = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let s = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
-    (d, s)
+    (d, s, viewer.into())
 }
 
 fn player_module_name(key: &RegistryKey) -> String {
@@ -1272,6 +1275,8 @@ fn player_module_name(key: &RegistryKey) -> String {
     hasher.update(key.0.to_string_lossy().as_bytes());
     hasher.update([0u8]);
     hasher.update(key.1.to_string_lossy().as_bytes());
+    hasher.update([0u8]);
+    hasher.update(key.2.as_bytes());
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
@@ -1302,7 +1307,12 @@ pub(crate) fn active_player_count() -> usize {
 /// Unload one cached disc playback engine on demand, immediately releasing its
 /// decoded RGBA frames and residency ledger slot (R16).
 pub fn unload_player(dir: &Path, source: &Path) -> bool {
-    let key = canonical_key(dir, source);
+    let Ok(viewer) = crate::watch_state::active_profile(dir) else { return false };
+    unload_viewer(dir, source, &viewer)
+}
+
+pub(super) fn unload_viewer(dir: &Path, source: &Path, viewer: &str) -> bool {
+    let key = canonical_key(dir, source, viewer);
     let removed = {
         let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.remove(&key)
@@ -1312,6 +1322,20 @@ pub fn unload_player(dir: &Path, source: &Path) -> bool {
         true
     } else {
         false
+    }
+}
+
+/// Do not let a cached monotonic clock continue counting time while another
+/// viewer is using this library. Navigation and position remain on disk.
+pub(crate) fn release_viewer(dir: &Path, viewer: &str) {
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_owned());
+    let removed: Vec<_> = {
+        let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<_> = map.keys().filter(|k| k.0 == dir && k.2 == viewer).cloned().collect();
+        keys.iter().filter_map(|key| map.remove(key)).collect()
+    };
+    for entry in removed {
+        memory_budget::unload_shared(&entry.module_name);
     }
 }
 
@@ -1331,8 +1355,8 @@ pub fn unload_all_players() -> usize {
     count
 }
 
-pub(crate) fn get_or_create_player(dir: &Path, medium: &DiscMedium) -> Arc<Mutex<LivePlayer>> {
-    let key = canonical_key(dir, medium.source());
+fn get_or_create_player(dir: &Path, medium: &DiscMedium, viewer: &str) -> Arc<Mutex<LivePlayer>> {
+    let key = canonical_key(dir, medium.source(), viewer);
     let module_name = player_module_name(&key);
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     let entry = map.entry(key).or_insert_with(|| RegistryEntry {
@@ -1349,7 +1373,7 @@ pub(crate) fn get_or_create_player(dir: &Path, medium: &DiscMedium) -> Arc<Mutex
 
 /// Read the latest live decoded RGBA frame and telemetry for a disc session, if active.
 pub fn live_frame(dir: &Path, source: &Path) -> Option<(DecodedFrame, Value)> {
-    let key = canonical_key(dir, source);
+    let key = canonical_key(dir, source, &crate::watch_state::active_profile(dir).ok()?);
     let player = {
         let map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.get(&key).map(|e| e.player.clone())
@@ -1365,7 +1389,8 @@ pub fn live_frame(dir: &Path, source: &Path) -> Option<(DecodedFrame, Value)> {
 /// Drain any newly decoded PCM audio chunks queued for real-time OS playback
 /// from the active disc session.
 pub fn drain_live_audio(dir: &Path, source: &Path) -> Vec<DecodedAudioChunk> {
-    let key = canonical_key(dir, source);
+    let Ok(viewer) = crate::watch_state::active_profile(dir) else { return Vec::new() };
+    let key = canonical_key(dir, source, &viewer);
     let Some(player) = ({
         let map = registry().lock().unwrap_or_else(|e| e.into_inner());
         map.get(&key).map(|e| e.player.clone())
@@ -1387,6 +1412,7 @@ pub fn drain_live_audio(dir: &Path, source: &Path) -> Vec<DecodedAudioChunk> {
 
 /// Inputs describing the exact playback target after a remote command or status poll.
 pub(crate) struct PlaybackRequest<'a> {
+    pub(crate) viewer: &'a str,
     pub(crate) medium: &'a DiscMedium,
     pub(crate) format: &'static str,
     pub(crate) in_title: bool,
@@ -1422,7 +1448,7 @@ pub(crate) fn sync_live_playback(
     dir: &Path,
     req: PlaybackRequest<'_>,
 ) -> Result<(u64, PlaybackSnapshot, Option<DecodedFrame>), String> {
-    let player = get_or_create_player(dir, req.medium);
+    let player = get_or_create_player(dir, req.medium, req.viewer);
     let mut guard = player.lock().unwrap_or_else(|e| e.into_inner());
 
     let new_key = StreamKey {
@@ -1437,7 +1463,8 @@ pub(crate) fn sync_live_playback(
         chapter_anchor_ms: req.chapter_anchor_ms,
     };
 
-    let stream_changed = guard.stream_key.as_ref() != Some(&new_key);
+    let stream_changed = guard.stream_key.as_ref() != Some(&new_key)
+        || (req.reset_clock && guard.window_start_frame > 0);
 
     if req.freeze_clock_now && !stream_changed {
         let frozen_ms = guard.tick();
@@ -1580,6 +1607,31 @@ pub(crate) fn sync_live_playback(
             clock_running: req.in_title && !req.paused && decoded.media_backed,
             media_note: decoded.media_note,
         };
+        if req.in_title && guard.snapshot.media_backed && initial_ms > req.chapter_anchor_ms {
+            let target = (initial_ms - req.chapter_anchor_ms)
+                .saturating_mul(u64::from(guard.fps.0.max(1)))
+                / (1000 * u64::from(guard.fps.1.max(1)));
+            guard.seek_to_frame(target);
+            // The decoder starts at a chapter boundary. Skip the same preroll
+            // in the soundtrack as in the picture, on whole sample frames.
+            let mut skip_ms = initial_ms - req.chapter_anchor_ms;
+            while let Some(chunk) = guard.pending_audio.front_mut() {
+                let rate = u64::from(chunk.sample_rate.max(1));
+                let channels = usize::from(chunk.channels.max(1));
+                let count = chunk.pcm_i16.len() / channels;
+                let frames = skip_ms.saturating_mul(rate) / 1000;
+                if frames < count as u64 {
+                    chunk.pcm_i16.drain(..frames as usize * channels);
+                    chunk.pts_ms = initial_ms;
+                    break;
+                }
+                skip_ms = skip_ms.saturating_sub(count as u64 * 1000 / rate);
+                guard.pending_audio.pop_front();
+            }
+            if !req.paused {
+                guard.started_at = Some(Instant::now());
+            }
+        }
     } else {
         guard.in_title = req.in_title;
         guard.paused = req.paused;

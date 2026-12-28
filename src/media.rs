@@ -329,7 +329,7 @@ pub fn encode(
     ))
 }
 
-pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool) -> R<()> {
+pub fn preview(src: &Path, start_ms: u64, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> bool) -> R<()> {
     let _s = Session::new()?;
     let r = C::reader(src)?;
     let i = r.info()?;
@@ -351,8 +351,8 @@ pub fn preview(src: &Path, mut frame: impl FnMut(Vec<u32>, (u32, u32), i64) -> b
         }
         let start = *first.get_or_insert(ts);
         let ms = (ts - start) / 10000;
-        if ms > 30000 {
-            break;
+        if ms < start_ms as i64 {
+            continue;
         }
         let mut buf = vec![0u32; 640 * 360];
         sample.pixels(|p| {

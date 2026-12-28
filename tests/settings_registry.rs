@@ -2,6 +2,7 @@
 //! the audit and the saved document.
 
 pub use disc_library::audio_ducking;
+pub use disc_library::watch_state;
 pub use disc_library::audials_autotag;
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;

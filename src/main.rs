@@ -151,6 +151,7 @@ mod render;
 mod playback;
 mod overlay_removal;
 use disc_library::dvd_remote;
+pub use disc_library::watch_state;
 pub mod dvd_remote_window;
 mod dvd_nav;
 mod planner;

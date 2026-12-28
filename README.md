@@ -15,6 +15,33 @@ Pure-Rust desktop and command-line media conversion, optical disc archival, audi
 - **[Batch conversion and NLE ingest](docs/conversion-profiles.md)** — Choose a goal, save an encoding and audio routing preset, or export a frame-based XML timeline and JSON marker manifest for an existing recording.
 
 
+## Continue Watching
+
+Open **Library catalog → Continue Watching** or choose **Continue Watching**
+in Operations. **New / switch viewer** creates a profile the first time you
+enter its name. **Viewers** switches between existing profiles. **Library**
+shows catalog files, including unwatched titles. You can also open a video
+directly with **Play / resume**. For a disc, enter the path and title number.
+
+Playback remembers the last displayed position. **Replay** starts over.
+Completed items stay in **History**. Marking an item unwatched clears the
+resume point and retains its last viewing time. History lives in the local
+application data folder and leaves media files unchanged. Existing disc
+sessions belong to the **Default** viewer.
+
+```sh
+disc-library --watch-state select '{"profile":"Living room"}'
+disc-library --watch-state update '{"source":"movies/Trip.mp4","position_ms":12500}'
+disc-library --watch-state continue
+disc-library --watch-state resume '{"source":"movies/Trip.mp4"}'
+disc-library --settings-set watch_state.threshold_percent=92.5
+```
+
+Settings also offers `watch_state.auto_resume` for ordinary file playback and
+`watch_state.checkpoint_ms` for the save interval. The defaults are automatic
+resume on, 90 percent watched and a five-second interval. Zero milliseconds
+saves each displayed frame. Explicit Resume works with automatic resume off.
+
 ## Photo slideshow movies
 
 In **Operations → Photo slideshow**, choose a folder or add photos to a list in

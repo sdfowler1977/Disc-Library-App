@@ -4,8 +4,30 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:41c6322cbd35e406ad99fd6c50c96efb670239c423434d0d9cf9a76fcdc843ed",
+  "content_digest": "sha256:c8e9f346843f4ff285ebf323dc4cd5b09c4f4202542baa3aecb57307f5bee687",
   "controls": {
+    "watch_state": {
+      "label": "Continue Watching",
+      "actions": [
+        "continue",
+        "library",
+        "history",
+        "profiles",
+        "select",
+        "resume",
+        "status",
+        "update",
+        "watched",
+        "unwatched"
+      ],
+      "fields": [
+        "profile:text",
+        "source:path",
+        "title:uint",
+        "position_ms:uint",
+        "threshold_percent:float"
+      ]
+    },
     "web_page": {
       "label": "Web page source",
       "actions": [

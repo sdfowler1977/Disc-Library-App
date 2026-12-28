@@ -554,6 +554,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .hide_tray();
+    a.flush_watch();
     crate::broadcast_capture::stop_all_schedule_runners();
     let studio_result = a.mcp.shutdown_studio();
     if crate::output_projector::has_session_activity() {
