@@ -9408,6 +9408,91 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 }
                 props.insert("dynamics_ratio".into(), json!({"type": "number", "minimum": 1}));
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "audio_reverb" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": ["render", "monitor"]}),
+                );
+                for path_key in [
+                    "source",
+                    "output",
+                    "output_directory",
+                    "report",
+                    "impulse_response",
+                ] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "sources".into(),
+                    json!({"type": "array", "items": {"type": "string", "minLength": 1}}),
+                );
+                props.insert("name_template".into(), json!({"type": "string", "minLength": 1}));
+                props.insert(
+                    "engine".into(),
+                    json!({"type": "string", "enum": ["algorithmic", "convolution"]}),
+                );
+                props.insert(
+                    "room".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "studio",
+                            "room",
+                            "chamber",
+                            "hall",
+                            "cathedral",
+                            "plate",
+                            "spring"
+                        ]
+                    }),
+                );
+                props.insert("room_size".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("decay_s".into(), json!({"type": "number", "minimum": 0.1, "maximum": 20}));
+                props.insert("damping".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert("diffusion".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert(
+                    "predelay_ms".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 500}),
+                );
+                props.insert("mix".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
+                props.insert(
+                    "reverb_gain_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 24}),
+                );
+                props.insert(
+                    "low_cut_hz".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 20000}),
+                );
+                props.insert(
+                    "stereo_width".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert("early_reflections".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "peak_ceiling_db".into(),
+                    json!({"type": "number", "minimum": -60, "maximum": 0}),
+                );
+                props.insert("track".into(), json!({"type": "integer", "minimum": 0}));
+                for flag_key in ["downmix", "overwrite", "strip_metadata", "hardware"] {
+                    props.insert(flag_key.into(), json!({"type": "boolean"}));
+                }
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES}),
+                );
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 0, "maximum": u32::MAX}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "resource_mode".into(),
+                    json!({"type": "string", "enum": ["auto", "standard", "performance", "yolo"]}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "clip_color_match" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -9563,6 +9648,28 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     }},
                     "silence_threshold_db": {"type": "number"},
                     "min_silence_seconds": {"type": "number"}
+                });
+            } else if name == "dlna" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "start", "stop", "discover", "renderers",
+                                 "browse", "search", "send", "control"]
+                    },
+                    "renderer": {"type": "string", "minLength": 1},
+                    "source": {"type": "string", "minLength": 1},
+                    "object_id": {"type": "string", "minLength": 1},
+                    "filter": {"type": "string", "minLength": 1},
+                    "command": {
+                        "type": "string",
+                        "enum": ["play", "pause", "stop", "next", "previous", "seek",
+                                 "volume", "transport_info", "position_info"]
+                    },
+                    "position": {"type": "string", "minLength": 1},
+                    "volume": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "timeout_ms": {"type": "integer", "minimum": 1},
+                    "title": {"type": "string"}
                 });
             } else if name == "audio_track_splitter" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

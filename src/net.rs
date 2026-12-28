@@ -463,6 +463,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "speech_boost"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
+                | "audio_reverb"
                 | "library_export"
                 | "live_voice_chain"
                 | "iso_archive"

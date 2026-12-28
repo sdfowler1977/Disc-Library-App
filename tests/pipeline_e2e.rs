@@ -3804,13 +3804,19 @@ pub use disc_library::stream_ingest;
 mod video_capture_device;
 #[cfg(windows)]
 pub use disc_library::{
-    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
-    transport_srt,
+    audio_track_splitter, captions_engine, media_organizer, monitor_picker, motion_graphics,
+    streaming_outputs, transport_rist, transport_srt,
 };
 
 #[cfg(windows)]
 #[path = "../src/captions_operation.rs"]
 mod captions_operation;
+#[cfg(windows)]
+#[path = "../src/stream_ingest.rs"]
+mod stream_ingest;
+#[cfg(windows)]
+#[path = "../src/video_capture_device.rs"]
+mod video_capture_device;
 #[cfg(windows)]
 #[path = "../src/caption_burn_in.rs"]
 mod caption_burn_in;
