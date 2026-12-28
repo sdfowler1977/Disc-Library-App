@@ -1084,13 +1084,13 @@ pub fn documents(dir: &Path) -> R<Vec<(PathBuf, String)>> {
 /// Write a document atomically: a temporary file beside the target, flushed,
 /// then renamed over it.
 pub fn write_atomic(path: &Path, text: &str) -> R<()> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("The folder '{}' cannot be created: {e}", parent.display()))?;
         }
     }
-    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("document");

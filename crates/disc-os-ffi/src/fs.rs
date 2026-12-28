@@ -1,6 +1,22 @@
 //! Thin safe wrappers for OS filesystem, network share, shell-open, and process-group calls.
 
 use std::path::Path;
+/// Stable Windows file identity from an open handle, independent of path reuse.
+#[cfg(windows)]
+pub fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    use crate::win_kernel::{ByHandleFileInformation, GetFileInformationByHandle};
+    use std::os::windows::io::AsRawHandle;
+
+    let mut info = ByHandleFileInformation::zeroed();
+    // SAFETY: the file remains open and `info` is a valid writable Win32 structure.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some((
+        info.volume_serial_number,
+        (u64::from(info.file_index_high) << 32) | u64::from(info.file_index_low),
+    ))
+}
 #[cfg(any(windows, target_os = "linux"))]
 use std::path::PathBuf;
 
@@ -107,16 +123,38 @@ fn create_output_at(_path: &Path) -> std::io::Result<std::fs::File> {
 /// Atomically publish part to end without replacing an existing file.
 #[cfg(windows)]
 pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
+    atomic_move_no_replace(part, end).map_err(|e| e.to_string())
+}
+
+/// Set or clear the Windows hidden attribute (`FILE_ATTRIBUTE_HIDDEN`) on a file or directory.
+#[cfg(windows)]
+pub fn set_hidden_attribute(path: &Path, hidden: bool) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
     #[link(name = "kernel32")]
     extern "system" {
-        fn MoveFileW(a: *const u16, b: *const u16) -> i32;
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
     }
-    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let a = w(part);
-    let b = w(end);
-    // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
-    if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is a NUL-terminated UTF-16 buffer valid for the duration of both calls.
+    let current = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let updated = if hidden {
+        current | FILE_ATTRIBUTE_HIDDEN
+    } else {
+        let cleared = current & !FILE_ATTRIBUTE_HIDDEN;
+        if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        }
+    };
+    if unsafe { SetFileAttributesW(wide.as_ptr(), updated) } == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
     Ok(())
@@ -153,9 +191,22 @@ pub fn atomic_move_no_replace(part: &Path, end: &Path) -> std::io::Result<()> {
     extern "system" {
         fn MoveFileW(a: *const u16, b: *const u16) -> i32;
     }
-    let w = |p: &Path| p.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>();
-    let a = w(part);
-    let b = w(end);
+    // MoveFileW does not automatically extend long paths like std::fs does.
+    // Resolve just the existing parent to a verbatim local or UNC path. The
+    // leaf may not exist yet, or may itself be a link that must not be followed.
+    let wide = |p: &Path| -> std::io::Result<Vec<u16>> {
+        let name = p.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+        let parent = p.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let path = parent.canonicalize()?.join(name);
+        let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let a = wide(part)?;
+    let b = wide(end)?;
     // SAFETY: a and b are NUL-terminated UTF-16 buffers valid for the duration of MoveFileW.
     if unsafe { MoveFileW(a.as_ptr(), b.as_ptr()) } == 0 {
         return Err(std::io::Error::last_os_error());

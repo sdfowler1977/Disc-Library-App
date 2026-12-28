@@ -91,7 +91,7 @@ impl App {
             Page::Capture => {
                 if !self.cap_editing.is_empty() {
                     Some(format!("capture:{}", self.cap_editing))
-                } else if !self.is_professional() && self.capture.is_none() {
+                } else if !self.is_professional() && !self.has_active_capture() {
                     Some("capture:title".into())
                 } else {
                     None
@@ -665,7 +665,7 @@ impl App {
                     self.am_target_buf = value;
                     true
                 }
-                "cs_frame_rate" if self.capture.is_none() => {
+                "cs_frame_rate" if !self.has_active_capture() => {
                     self.cs_frame_rate_buf = value;
                     if let Some(rate) = self
                         .cs_frame_rate_buf
@@ -686,7 +686,7 @@ impl App {
                     }
                     true
                 }
-                "cs_bitrate" if self.capture.is_none() => {
+                "cs_bitrate" if !self.has_active_capture() => {
                     self.cs_bitrate_buf = value;
                     if let Some(kbps) = self
                         .cs_bitrate_buf
@@ -707,39 +707,39 @@ impl App {
                     }
                     true
                 }
-                "region" if self.capture.is_none() => {
+                "region" if !self.has_active_capture() => {
                     self.cap_region_text = value;
                     true
                 }
-                "scene" if self.capture.is_none() => {
+                "scene" if !self.has_active_capture() => {
                     self.edit.extra.capture_scene = value;
                     true
                 }
-                "layers" if self.capture.is_none() => {
+                "layers" if !self.has_active_capture() => {
                     self.edit.extra.capture_layers = value;
                     true
                 }
-                "stream" if self.capture.is_none() => {
+                "stream" if !self.has_active_capture() => {
                     self.edit.extra.capture_stream = value;
                     true
                 }
-                "card" if self.capture.is_none() => {
+                "card" if !self.has_active_capture() => {
                     self.edit.extra.capture_card = value;
                     true
                 }
-                "bitrate" if self.capture.is_none() => {
+                "bitrate" if !self.has_active_capture() => {
                     self.edit.extra.capture_video_bitrate_kbps = value;
                     true
                 }
-                "fps" if self.capture.is_none() => {
+                "fps" if !self.has_active_capture() => {
                     self.edit.extra.capture_fps = value;
                     true
                 }
-                "audio_tracks" if self.capture.is_none() => {
+                "audio_tracks" if !self.has_active_capture() => {
                     self.edit.extra.capture_audio_tracks = value;
                     true
                 }
-                "" if !self.is_professional() && self.capture.is_none() => {
+                "" if !self.is_professional() && !self.has_active_capture() => {
                     self.cap_title = value;
                     true
                 }

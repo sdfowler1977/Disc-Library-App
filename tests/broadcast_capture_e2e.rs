@@ -1004,7 +1004,8 @@ fn independent_stream_vs_record_settings_6_tracks_replay_hotkey_and_widget_diges
         &json!({
             "action": "fanout",
             "targets": ["live-stream"],
-            "frames": 3
+            "frames": 3,
+            "test_pattern": true
         })
         .to_string(),
     ]);
