@@ -7777,6 +7777,29 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "conversion_profiles" {
+            let mut lines = vec![];
+            for goal in resp["goals"].as_array().into_iter().flatten() {
+                lines.push(format!("{} · {}", goal["id"].as_str()?, goal["label"].as_str()?));
+            }
+            for id in resp["saved"].as_array().into_iter().flatten() {
+                lines.push(format!("Saved · {}", id.as_str()?));
+            }
+            if let Some(profile) = resp.get("profile") {
+                lines.push(format!("{} · {} · {}",profile["codec"].as_str()?,
+                    profile["container"].as_str()?,profile["rate_control"].as_str()?));
+            }
+            if let Some(count) = resp.get("converted") {
+                lines.push(format!("{count} converted · {} failed",resp["failed"]));
+                for err in resp["errors"].as_array().into_iter().flatten() {
+                    push_wrapped(&mut lines,format!("{} · {}",err["source"].as_str()?,err["error"].as_str()?));
+                }
+            }
+            for key in ["media","xml","manifest"] {
+                if let Some(path) = resp[key].as_str() { push_wrapped(&mut lines,path.to_owned()); }
+            }
+            return Some((lines, "Conversion profiles"));
+        }
         if kind == "transport_rist" {
             let lines = format_transport_rist_lines(resp);
             if !lines.is_empty() {
@@ -8692,6 +8715,52 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 allowed.contains(&key)
             });
+        } else if self.kind == "conversion_profiles" {
+            const OVERRIDE_KEYS: [&str; 21] = [
+                "codec",
+                "container",
+                "rate_control",
+                "target_kbps",
+                "max_kbps",
+                "buffer_size_kbps",
+                "multipass",
+                "quantizer",
+                "keyframe_interval",
+                "cfr",
+                "drop_frame",
+                "sidecars",
+                "detect_scenes",
+                "scene_threshold",
+                "audio_codec",
+                "audio_bit_depth",
+                "audio_bitrate_kbps",
+                "audio_sample_rate",
+                "audio_offset_ms",
+                "drift_ppm",
+                "stems",
+            ];
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "save" => matches!(key, "profile" | "name") || OVERRIDE_KEYS.contains(&key),
+                    "validate" => key == "profile" || OVERRIDE_KEYS.contains(&key),
+                    "load" => key == "profile",
+                    "apply" => key != "name",
+                    "export" => matches!(
+                        key,
+                        "profile"
+                            | "source"
+                            | "output"
+                            | "start_frame"
+                            | "markers"
+                            | "drop_frame"
+                            | "sidecars"
+                            | "detect_scenes"
+                            | "scene_threshold"
+                    ),
+                    _ => false,
+                }
+            });
         } else if self.kind == "stream_health" {
             // Each stream health action reads its own fields, and the engine
             // refuses a field the action does not accept. The panel shows and
@@ -9227,6 +9296,7 @@ impl OperationPanel {
                 | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
+                | "conversion_profiles"
                 | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
@@ -9643,6 +9713,16 @@ impl OperationPanel {
             crate::per_app_audio::validate_request(&OperationValue::Object(values.clone()))?;
         }
         for (key, rows) in &self.rows {
+            if self.kind == "conversion_profiles" {
+                let keep = match key.as_str() {
+                    "markers" => matches!(self.action, "apply" | "export"),
+                    "stems" => matches!(self.action, "validate" | "save" | "apply"),
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
             if self.kind == "render_queue" && matches!(self.action, "watch_status" | "watch_stop" | "list") { continue; }
             if self.kind == "color_scopes"
                 && !crate::color_scopes::allowed_fields_for_action(self.action)
@@ -9717,6 +9797,109 @@ impl OperationPanel {
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(colours));
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
+            }
+        }
+        if self.kind == "conversion_profiles" {
+            let mut overrides = serde_json::Map::new();
+            for key in ["codec", "container", "rate_control", "multipass", "audio_codec"] {
+                if let Some(val) = values.remove(key) {
+                    if let Some(s) = val.as_str() {
+                        if !s.eq_ignore_ascii_case("auto") && !s.is_empty() {
+                            overrides.insert(key.into(), OperationValue::String(s.to_owned()));
+                        }
+                    }
+                }
+            }
+            if let Some(val) = values.remove("audio_bit_depth") {
+                if let Some(s) = val.as_str() {
+                    if let Ok(bits) = s.parse::<u16>() {
+                        overrides.insert("audio_bit_depth".into(), OperationValue::from(bits));
+                    }
+                }
+            }
+            for key in ["drop_frame", "sidecars", "detect_scenes"] {
+                if let Some(val) = values.remove(key) {
+                    if let Some(s) = val.as_str() {
+                        match s {
+                            "true" => {
+                                overrides.insert(key.into(), OperationValue::Bool(true));
+                            }
+                            "false" => {
+                                overrides.insert(key.into(), OperationValue::Bool(false));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(val) = values.remove("cfr") {
+                if let Some(raw) = val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let (n, d) = raw.split_once('/').unwrap_or((raw, "1"));
+                    let num = n.trim().parse::<u32>().map_err(|_| "Enter a valid CFR numerator")?;
+                    let den = d.trim().parse::<u32>().map_err(|_| "Enter a valid CFR denominator")?;
+                    overrides.insert("cfr".into(), serde_json::json!([num, den]));
+                }
+            }
+            for key in [
+                "target_kbps",
+                "max_kbps",
+                "buffer_size_kbps",
+                "quantizer",
+                "keyframe_interval",
+                "scene_threshold",
+                "audio_bitrate_kbps",
+                "audio_sample_rate",
+                "audio_offset_ms",
+                "drift_ppm",
+            ] {
+                if let Some(val) = values.remove(key) {
+                    overrides.insert(key.into(), val);
+                }
+            }
+            if let Some(OperationValue::Array(rows)) = values.remove("stems") {
+                let mut stems = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let name = row["name"].as_str().ok_or("Enter stem name")?.to_owned();
+                    let track = row["track"].as_u64().ok_or("Enter stem track")?;
+                    let channels: Vec<usize> = match row.get("channels").and_then(OperationValue::as_str) {
+                        Some(raw) if !raw.trim().is_empty() => raw
+                            .split(',')
+                            .map(|c| {
+                                c.trim()
+                                    .parse::<usize>()
+                                    .map_err(|_| "Enter comma-separated channel numbers".to_owned())
+                            })
+                            .collect::<Result<Vec<_>, _>>()?,
+                        _ => Vec::new(),
+                    };
+                    let offset_ms = row.get("offset_ms").and_then(OperationValue::as_i64).unwrap_or(0);
+                    stems.push(serde_json::json!({
+                        "name": name,
+                        "track": track,
+                        "channels": channels,
+                        "offset_ms": offset_ms
+                    }));
+                }
+                if !stems.is_empty() {
+                    overrides.insert("stems".into(), OperationValue::Array(stems));
+                }
+            }
+            if let Some(OperationValue::Array(rows)) = values.get_mut("markers") {
+                for row in rows.iter_mut() {
+                    if let Some(obj) = row.as_object_mut() {
+                        if obj.get("end_frame").and_then(OperationValue::as_u64) == Some(0) {
+                            obj.remove("end_frame");
+                        }
+                    }
+                }
+            }
+            if !overrides.is_empty()
+                && matches!(self.action, "validate" | "save" | "apply" | "export")
+            {
+                values.insert("overrides".into(), OperationValue::Object(overrides));
+            }
+            if self.action != "apply" {
+                values.remove("workers");
             }
         }
         if self.kind == "cd_rip" {
@@ -10704,7 +10887,13 @@ impl App {
                 "set"
             } else if value == "legacy_intake" {
                 "probe"
-            } else if value == "streaming_outputs" || value == "restore_presets" || value == "scene_collections" {
+            } else if matches!(
+                value,
+                "streaming_outputs"
+                    | "restore_presets"
+                    | "scene_collections"
+                    | "conversion_profiles"
+            ) {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"

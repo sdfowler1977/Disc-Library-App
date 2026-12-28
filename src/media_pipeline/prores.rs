@@ -521,6 +521,61 @@ impl DecodedProResFrame {
     }
 }
 
+/// Precomputed orthonormal 8x8 DCT-II cosine matrix (`c[k][n]`).
+pub(super) fn dct_cos_table() -> [[f64; 8]; 8] {
+    build_dct_cos_table()
+}
+
+/// Forward 8x8 DCT scaled by 8 (orthonormal 2D DCT * 8).
+pub(super) fn fdct8x8(block: &[i16; 64], cos: &[[f64; 8]; 8]) -> [i32; 64] {
+    let mut tmp = [0.0f64; 64];
+    for r in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0;
+            for c in 0..8 {
+                sum += f64::from(block[r * 8 + c]) * cos[u][c];
+            }
+            tmp[r * 8 + u] = sum;
+        }
+    }
+    let mut out = [0i32; 64];
+    for v in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0;
+            for r in 0..8 {
+                sum += tmp[r * 8 + u] * cos[v][r];
+            }
+            out[v * 8 + u] = (sum * 8.0).round() as i32;
+        }
+    }
+    out
+}
+
+/// Inverse 8x8 DCT from the 8x-scaled coefficient domain back to centered samples.
+pub(super) fn idct8x8(coeffs: &[i32; 64], cos: &[[f64; 8]; 8]) -> [i16; 64] {
+    let mut tmp = [0.0f64; 64];
+    for r in 0..8 {
+        for u in 0..8 {
+            let mut sum = 0.0;
+            for v in 0..8 {
+                sum += f64::from(coeffs[v * 8 + u]) * cos[v][r];
+            }
+            tmp[r * 8 + u] = sum;
+        }
+    }
+    let mut out = [0i16; 64];
+    for r in 0..8 {
+        for c in 0..8 {
+            let mut sum = 0.0;
+            for u in 0..8 {
+                sum += tmp[r * 8 + u] * cos[u][c];
+            }
+            out[r * 8 + c] = (sum / 8.0).round().clamp(-512.0, 511.0) as i16;
+        }
+    }
+    out
+}
+
 /// SMPTE RDD 36 4:2:2 intraframe mezzanine encoder.
 #[derive(Clone, Debug)]
 pub struct ProResEncoder {
@@ -840,6 +895,13 @@ impl ProResEncoder {
         let frame = self.encode_yuv420p_checked(y, u, v).unwrap_or_default();
         self.last_frame_bytes = Some(frame.clone());
         frame
+    }
+
+    /// Encode one 10-bit 4:2:2 frame and retain it for duplicate-frame holds.
+    pub fn encode_and_retain_422(&mut self, y: &[u16], cb: &[u16], cr: &[u16]) -> R<Vec<u8>> {
+        let frame = self.encode_yuv422p10(y, cb, cr)?;
+        self.last_frame_bytes = Some(frame.clone());
+        Ok(frame)
     }
 
     /// Encode one 8-bit planar YUV420p frame by upsampling cleanly to 10-bit

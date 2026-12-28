@@ -368,40 +368,170 @@ pub fn convert_batch(
         ));
     }
     let total = files.len();
-    let mut report = BatchConvertReport::default();
-    for (idx, src) in files.iter().enumerate() {
-        let stem = src
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("converted");
-        let mut out = dst_dir.join(format!("{stem}.{}", format.extension()));
-        if out == *src {
-            out = dst_dir.join(format!("{stem}-converted.{}", format.extension()));
-        }
-        let mut req = template.clone();
-        req.source = src.clone();
-        req.output = out.clone();
-        let file_label = src
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .to_owned();
-        let base = idx as f32 / total as f32;
-        let span = 1.0 / total as f32;
-        progress(base, format!("({}/{total}) {file_label}", idx + 1))?;
-        match convert_file(&req, |f| {
-            progress(
-                (base + f * span).clamp(0.0, 1.0),
-                format!("({}/{total}) {file_label} · {:.0}%", idx + 1, f * 100.0),
-            )
-        }) {
-            Ok(_) => {
-                report.converted += 1;
-                report.outputs.push(out);
+    let mut planned_outputs =
+        crate::conversion_profiles::batch_output_paths(&files, dst_dir, format.extension());
+    // Avoid overwriting the source file when converting in-place (comparing
+    // case-insensitively so Windows/macOS and mixed-case names never collide),
+    // and ensure fallback `-converted` names stay unique case-insensitively.
+    let same_dir = fs::canonicalize(src_dir).ok() == fs::canonicalize(dst_dir).ok();
+    let mut used_lower: std::collections::HashSet<String> = planned_outputs
+        .iter()
+        .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()))
+        .collect();
+    for (src, out) in files.iter().zip(planned_outputs.iter_mut()) {
+        let same_name = same_dir
+            && src
+                .file_name()
+                .zip(out.file_name())
+                .is_some_and(|(a, b)| a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase());
+        if *out == *src || same_name {
+            let base_stem = out
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("converted")
+                .to_owned();
+            let ext = format.extension();
+            let mut candidate = format!("{base_stem}-converted.{ext}");
+            let mut n = 2usize;
+            while used_lower.contains(&candidate.to_lowercase()) {
+                candidate = format!("{base_stem}-converted-{n}.{ext}");
+                n += 1;
             }
-            Err(err) => {
-                report.failed += 1;
-                report.errors.push(format!("{file_label}: {err}"));
+            used_lower.insert(candidate.to_lowercase());
+            *out = dst_dir.join(candidate);
+        }
+    }
+
+    let worker_count = crate::conversion_profiles::resolve_batch_workers(None, total);
+    let mut report = BatchConvertReport::default();
+    if worker_count <= 1 {
+        for (idx, (src, out)) in files.iter().zip(planned_outputs.into_iter()).enumerate() {
+            let mut req = template.clone();
+            req.source = src.clone();
+            req.output = out.clone();
+            let file_label = src
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file")
+                .to_owned();
+            let base = idx as f32 / total as f32;
+            let span = 1.0 / total as f32;
+            progress(base, format!("({}/{total}) {file_label}", idx + 1))?;
+            match convert_file(&req, |f| {
+                progress(
+                    (base + f * span).clamp(0.0, 1.0),
+                    format!("({}/{total}) {file_label} · {:.0}%", idx + 1, f * 100.0),
+                )
+            }) {
+                Ok(_) => {
+                    report.converted += 1;
+                    report.outputs.push(out);
+                }
+                Err(err) => {
+                    report.failed += 1;
+                    report.errors.push(format!("{file_label}: {err}"));
+                }
+            }
+        }
+    } else {
+        use std::sync::{
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        };
+        enum Msg {
+            Progress(usize, f32, String),
+            Done(usize, Result<PathBuf, String>),
+        }
+        let next_idx = AtomicUsize::new(0);
+        let cancelled = AtomicBool::new(false);
+        let mut slots: Vec<Option<Result<PathBuf, String>>> = vec![None; total];
+        let mut item_progress = vec![0.0f32; total];
+        let mut cancel_err: Option<String> = None;
+
+        std::thread::scope(|scope| {
+            let (tx, rx) = mpsc::channel::<Msg>();
+            for _ in 0..worker_count {
+                let tx = tx.clone();
+                let files_ref = &files;
+                let outputs_ref = &planned_outputs;
+                let tmpl = template;
+                let next_ref = &next_idx;
+                let cancelled_ref = &cancelled;
+                scope.spawn(move || loop {
+                    if cancelled_ref.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::AcqRel);
+                    if idx >= files_ref.len() {
+                        break;
+                    }
+                    let src = &files_ref[idx];
+                    let out = &outputs_ref[idx];
+                    let file_label = src
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_owned();
+                    let mut req = tmpl.clone();
+                    req.source = src.clone();
+                    req.output = out.clone();
+                    let _ = tx.send(Msg::Progress(
+                        idx,
+                        0.0,
+                        format!("({}/{total}) {file_label}", idx + 1),
+                    ));
+                    let res = convert_file(&req, |f| {
+                        if cancelled_ref.load(Ordering::Acquire) {
+                            return Err("cancelled".into());
+                        }
+                        let _ = tx.send(Msg::Progress(
+                            idx,
+                            f.clamp(0.0, 1.0),
+                            format!("({}/{total}) {file_label} · {:.0}%", idx + 1, f * 100.0),
+                        ));
+                        Ok(())
+                    })
+                    .map(|_| out.clone())
+                    .map_err(|err| format!("{file_label}: {err}"));
+                    let _ = tx.send(Msg::Done(idx, res));
+                });
+            }
+            drop(tx);
+
+            for msg in rx {
+                match msg {
+                    Msg::Progress(idx, frac, note) => {
+                        item_progress[idx] = frac;
+                        if cancel_err.is_none() {
+                            let overall =
+                                (item_progress.iter().sum::<f32>() / total as f32).clamp(0.0, 1.0);
+                            if let Err(e) = progress(overall, note) {
+                                cancelled.store(true, Ordering::Release);
+                                cancel_err = Some(e);
+                            }
+                        }
+                    }
+                    Msg::Done(idx, res) => {
+                        item_progress[idx] = 1.0;
+                        slots[idx] = Some(res);
+                    }
+                }
+            }
+        });
+
+        if let Some(e) = cancel_err {
+            return Err(e);
+        }
+        for slot in slots {
+            match slot.unwrap_or_else(|| Err("Batch worker exited unexpectedly".into())) {
+                Ok(out) => {
+                    report.converted += 1;
+                    report.outputs.push(out);
+                }
+                Err(err) => {
+                    report.failed += 1;
+                    report.errors.push(err);
+                }
             }
         }
     }
@@ -3203,7 +3333,7 @@ fn extract_subtitles_srt(
     Ok(format!("SRT Subtitles · {} cue(s) extracted", cues.len()))
 }
 
-fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
+pub(crate) fn read_source_chapters(path: &Path) -> Vec<media_pipeline::types::MarkerSpan> {
     match source::detect(path) {
         Ok(source::SourceKind::Mp4) => mp4::read_chapters(path).unwrap_or_default(),
         Ok(source::SourceKind::Matroska) => mkv::read_mkv_media(path)
@@ -3429,12 +3559,13 @@ fn write_m4a_from_pcm(
     };
     let mut writer = mp4::Mp4Writer::create(
         path,
-        16,
-        16,
+        0,
+        0,
         1,
         &media_pipeline::metadata::playback_tags(&mtags),
         &[],
     )?;
+    writer.set_brand(mp4::Mp4Brand::M4a);
     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac("Audio", *b"eng", out_sr, out_ch, asc));
     for s in &encoded {
         writer.set_audio_frame_samples(aidx, 1024);
@@ -3625,9 +3756,14 @@ fn convert_audio_only(
                         ..Default::default()
                     };
                     let mut writer = mp4::Mp4Writer::create(
-                        &req.output, 16, 16, 1,
-                        &media_pipeline::metadata::playback_tags(&mtags), &[],
+                        &req.output,
+                        0,
+                        0,
+                        1,
+                        &media_pipeline::metadata::playback_tags(&mtags),
+                        &[],
                     )?;
+                    writer.set_brand(mp4::Mp4Brand::M4a);
                     let aidx = writer.add_audio(mp4::AudioTrackSpec::aac(
                         "Audio", *b"eng", sample_rate, channels, asc,
                     ));

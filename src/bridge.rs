@@ -8510,6 +8510,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
             } else if name == crate::iso_archive::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
+            } else if name == "conversion_profiles" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::conversion_profiles::properties();
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:d8070365976dd8cf44e164bd3d384d7be22a66db94b0998467c1d708b549b4e3",
+  "content_digest": "sha256:b43c2d1f1dcb345eb97b166d3925372bcbf5519b638272fef7a2f854061a445f",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1477,6 +1477,48 @@
         "enabled:bool",
         "frame_rate_num:uint",
         "frame_rate_den:uint"
+      ]
+    },
+    "conversion_profiles": {
+      "label": "Conversion profiles",
+      "actions": [
+        "list",
+        "load",
+        "validate",
+        "save",
+        "apply",
+        "export"
+      ],
+      "fields": [
+        "profile:text",
+        "name:text",
+        "source:path",
+        "output:path",
+        "reference:path",
+        "start_frame:uint",
+        "workers:uint",
+        "codec:choice:auto|h264|h264_intra|prores_proxy|prores_lt|prores_422|prores_hq|dnxhr_hq|ffv1",
+        "container:choice:auto|mp4|mov|mkv",
+        "rate_control:choice:auto|intra|vbr_1pass|vbr_2pass|cqp|crf|cbr",
+        "target_kbps:uint",
+        "max_kbps:uint",
+        "buffer_size_kbps:uint",
+        "multipass:choice:auto|full_res|quarter_res|two_pass",
+        "quantizer:uint",
+        "keyframe_interval:uint",
+        "cfr:text",
+        "drop_frame:choice:auto|true|false",
+        "sidecars:choice:auto|true|false",
+        "detect_scenes:choice:auto|true|false",
+        "scene_threshold:uint",
+        "audio_codec:choice:auto|aac|pcm|flac|ac3",
+        "audio_bit_depth:choice:auto|16|24",
+        "audio_bitrate_kbps:uint",
+        "audio_sample_rate:uint",
+        "audio_offset_ms:int",
+        "drift_ppm:int",
+        "stems:list:name.text|track.uint|channels.text|offset_ms.int",
+        "markers:list:kind.text|frame.uint|end_frame.uint|label.text"
       ]
     },
     "live_chapter_markers": {

@@ -160,6 +160,8 @@ pub mod media_pipeline {
     pub mod vorbis;
     #[path = "vp8.rs"]
     pub mod vp8;
+    #[path = "vc3.rs"]
+    pub mod vc3;
     #[path = "vp9.rs"]
     pub mod vp9;
 

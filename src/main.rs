@@ -35,6 +35,7 @@ mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
+mod conversion_profiles;
 mod recording_recovery_prompt;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
