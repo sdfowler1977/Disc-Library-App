@@ -5626,6 +5626,22 @@ fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
         response["cuts"].as_u64().unwrap_or(0),
         response["average_tightness"].as_f64().unwrap_or(0.0),
     ));
+    if let Some(cues) = response.get("cue_weights") {
+        let motion = cues["motion"].as_f64().unwrap_or(0.0);
+        let saliency = cues["saliency"].as_f64().unwrap_or(0.0);
+        let person = cues["person"].as_f64().unwrap_or(0.0);
+        let peak = cues["peak"].as_f64().unwrap_or(0.0);
+        // A weight written at the edge of a double is written in the short
+        // form, so the line stays readable.
+        let largest = if peak >= 1000.0 || (peak > 0.0 && peak < 0.001) {
+            format!("{peak:e}")
+        } else {
+            format!("{peak}")
+        };
+        lines.push(format!(
+            "Cue weights: motion {motion:.3}  ·  saliency {saliency:.3}  ·  person {person:.3}  (shares of {largest})"
+        ));
+    }
     let sound = response["audio_tracks"].as_u64();
     let markers = response["chapters"].as_u64();
     if sound.is_some() || markers.is_some() {
@@ -28620,6 +28636,91 @@ mod operation_tests {
         assert_eq!(parsed["output_width"], 10000);
         assert_eq!(parsed["tightest_share"], 0.35);
         assert_eq!(parsed["motion_weight"], 2.0);
+    }
+
+    #[test]
+    fn the_reframe_panel_carries_a_cue_weight_of_any_size_and_shows_the_shares() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("auto-reframe-weights");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:auto_reframe").unwrap();
+        app.draw(&mut canvas);
+
+        let source = _data.path.join("in.mp4");
+        std::fs::write(&source, b"placeholder").unwrap();
+        let output = _data.path.join("out.mp4");
+        app.action("op:field:source").unwrap();
+        app.input(&source.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&output.to_string_lossy());
+
+        // A weight of any size is carried by the panel as it was written.
+        app.operation
+            .fields
+            .insert("motion_weight".into(), "1e308".into());
+        app.operation
+            .fields
+            .insert("person_weight".into(), "1.8".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let parsed = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect("the panel must carry a weight of any size");
+        assert_eq!(parsed["motion_weight"], 1e308);
+        assert_eq!(parsed["person_weight"], 1.8);
+
+        // A weight that cannot be used is refused by name, and the panel
+        // carries on.
+        app.operation
+            .fields
+            .insert("saliency_weight".into(), "-1".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let error = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect_err("a weight that cannot be used is refused");
+        assert!(error.contains("saliency_weight"), "{error}");
+        app.operation
+            .fields
+            .insert("saliency_weight".into(), "0.7".into());
+        let raw_payload = app.operation.payload().unwrap();
+        assert!(
+            crate::engine_cli::operation_input("auto_reframe", &raw_payload, true).is_ok(),
+            "the panel carries on after a weight that cannot be used"
+        );
+
+        // The panel shows the shares the scoring used, so the operator reads
+        // the same numbers the command line and the served tool answer with.
+        let response = serde_json::json!({
+            "width": 134,
+            "height": 240,
+            "shape": "Vertical",
+            "aspect": "9:16",
+            "container": "mp4",
+            "frames": 12,
+            "cuts": 1,
+            "average_tightness": 0.75,
+            "audio_tracks": 1,
+            "chapters": 2,
+            "cue_weights": {
+                "motion": 1.0,
+                "saliency": 0.3888888888888889,
+                "person": 0.5555555555555556,
+                "peak": 1e308,
+            },
+        });
+        let lines = format_auto_reframe_lines(&response);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("Cue weights:"),
+            "the panel must show the cue weights: {joined}"
+        );
+        assert!(
+            joined.contains("motion 1.000") && joined.contains("person 0.556"),
+            "the panel must show the shares: {joined}"
+        );
+        assert!(
+            joined.contains("e308"),
+            "the panel must show the largest weight: {joined}"
+        );
     }
 
     #[test]
