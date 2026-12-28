@@ -5190,6 +5190,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"scopes":"all","vectorscope_cells":32,"histogram_bins":256,"lut_intensity":1,"workers":0}"#,
     ),
     (
+        "iso_archive",
+        "Bit-exact optical disc archive and verification (dump, manifest, verify, browse, extract; source, output, output_dir, destination, manifest, layout, sector_stride, retry_count, retry_backoff_ms, fill_policy, fill_pattern, workers, chunk_sectors, overwrite, write_bin, write_iso, write_cue, write_manifest, paths, all, track, include, exclude)",
+        r#"{"sector_stride":1,"retry_count":3,"retry_backoff_ms":0,"fill_policy":"fail","workers":0,"chunk_sectors":32,"overwrite":"refuse","write_bin":true,"write_iso":false,"write_cue":true,"write_manifest":true}"#,
+    ),
+    (
         "spherical_video",
         "Spherical video: inspect, preview, still, stabilize, reframe or convert 360/180 footage (source or source_path, output, source_projection, projection, stereo, stereo_half_size, swapped_eyes, view_yaw, view_pitch, view_roll, view_fov, start_seconds, duration_seconds, width, height, fps, bitrate_kbps, workers, horizon_strength, horizon_smoothing, horizon_max_roll, keyframe_interpolation, bezier_x1, bezier_y1, bezier_x2, bezier_y2, view_keyframes, overlay_text, overlay_color, overlay_yaw, overlay_pitch, overlay_scale, overlay_opacity, overlay_image, write_metadata)",
         "{}",
@@ -5302,6 +5307,94 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         2,
     ));
+    // The archive: how a disc is read, what a sector that stays unreadable
+    // receives, and where the outputs of a run are written.
+    for (key, label, value, unit, rule) in [
+        (
+            "iso_archive.sector_stride",
+            "Sectors in one manifest group",
+            1,
+            Unit::Count,
+            Rule::PositiveU32,
+        ),
+        (
+            "iso_archive.retry_count",
+            "Read attempts before a sector is filled",
+            3,
+            Unit::Count,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.retry_backoff_ms",
+            "Wait between read attempts in milliseconds",
+            0,
+            Unit::Milliseconds,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.fill_pattern",
+            "Byte the pattern fill policy writes",
+            0,
+            Unit::Count,
+            Rule::BoundedInt { min: 0, max: 255 },
+        ),
+        (
+            "iso_archive.workers",
+            "Reader workers (zero for every core)",
+            0,
+            Unit::Count,
+            Rule::NonNegativeU32,
+        ),
+        (
+            "iso_archive.chunk_sectors",
+            "Sectors in one read chunk",
+            32,
+            Unit::Count,
+            Rule::PositiveU32,
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
+    for (key, label, value, rule) in [
+        (
+            "iso_archive.layout",
+            "Disc image framing",
+            "auto",
+            Rule::Choice(&["auto", "logical2048", "raw2352", "mode2_2336"]),
+        ),
+        (
+            "iso_archive.fill_policy",
+            "What an unreadable sector receives",
+            "fail",
+            Rule::Choice(&["fail", "zero", "repeat", "pattern"]),
+        ),
+        (
+            "iso_archive.overwrite",
+            "What an output that already exists receives",
+            "refuse",
+            Rule::Choice(&["refuse", "replace", "unique"]),
+        ),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text(value.to_owned()),
+            rule,
+            BOTH_MODES,
+            1,
+        ));
+    }
     entries.push(descriptor(
         "time_remap.speed", "Output duration ratio", ValueType::Float, Unit::Ratio,
         SettingValue::Float(1.0), Rule::Positive, BOTH_MODES, 2,

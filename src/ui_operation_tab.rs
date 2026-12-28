@@ -6801,6 +6801,146 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_iso_archive_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("dump");
+    match action {
+        "dump" => {
+            let sectors = response["sector_count"].as_u64().unwrap_or(0);
+            let sector_size = response["sector_size"].as_u64().unwrap_or(2048);
+            let layout = response["layout"].as_str().unwrap_or("logical2048");
+            let readers = response["workers"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Disc image: {sectors} sector(s) of {sector_size} bytes  ·  Framing: {layout}  ·  Readers: {readers}"
+                ),
+            );
+            let filled = response["filled_sectors"].as_u64().unwrap_or(0);
+            if filled > 0 {
+                push_wrapped(&mut lines, format!("Filled sectors: {filled}"));
+            }
+            if let Some(outputs) = response["outputs"].as_object() {
+                for key in ["bin", "iso", "cue", "manifest"] {
+                    if let Some(path) = outputs.get(key).and_then(OperationValue::as_str) {
+                        push_wrapped(&mut lines, format!("{}: {path}", key.to_uppercase()));
+                    }
+                }
+            }
+            if let Some(sha) = response["image_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Image SHA-256: {sha}"));
+            }
+            if let Some(crc) = response["image_crc32"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Image CRC-32: {crc}"));
+            }
+        }
+        "manifest" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Sector manifest: {} group(s) over {} sector(s)  ·  Framing: {}",
+                    response["group_count"].as_u64().unwrap_or(0),
+                    response["sector_count"].as_u64().unwrap_or(0),
+                    response["layout"].as_str().unwrap_or("logical2048"),
+                ),
+            );
+            if let Some(path) = response["manifest"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Manifest: {path}"));
+            }
+            if let Some(sha) = response["image_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Image SHA-256: {sha}"));
+            }
+        }
+        "verify" => {
+            let label = if response["matched"].as_bool().unwrap_or(false) {
+                "verified"
+            } else {
+                "mismatched"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Disc verification: {label}  ·  Groups checked: {}  ·  Mismatched: {}",
+                    response["groups_checked"].as_u64().unwrap_or(0),
+                    response["mismatched_groups"]
+                        .as_array()
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                ),
+            );
+            if let Some(path) = response["manifest"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Manifest: {path}"));
+            }
+            if let Some(sha) = response["expected_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Expected SHA-256: {sha}"));
+            }
+            if let Some(sha) = response["actual_sha256"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Actual SHA-256: {sha}"));
+            }
+        }
+        "browse" => {
+            let files = response["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Image browser ({}): {} file(s)  ·  {}",
+                    response["filesystem"].as_str().unwrap_or("iso9660"),
+                    response["file_count"].as_u64().unwrap_or(0),
+                    format_byte_count(response["total_bytes"].as_u64().unwrap_or(0)),
+                ),
+            );
+            for file in files.iter().take(24) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}",
+                        file["path"].as_str().unwrap_or(""),
+                        format_byte_count(file["size"].as_u64().unwrap_or(0))
+                    ),
+                );
+            }
+            if files.len() > 24 {
+                push_wrapped(
+                    &mut lines,
+                    format!("... and {} more file(s)", files.len() - 24),
+                );
+            }
+        }
+        "extract" => {
+            let files = response["files"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Extracted {} file(s) from {} to {}",
+                    response["file_count"].as_u64().unwrap_or(0),
+                    response["source"].as_str().unwrap_or("the image"),
+                    response["destination"].as_str().unwrap_or(""),
+                ),
+            );
+            for file in files.iter().take(24) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "{}  ·  {}",
+                        file["path"].as_str().unwrap_or(""),
+                        format_byte_count(file["bytes"].as_u64().unwrap_or(0))
+                    ),
+                );
+            }
+            if files.len() > 24 {
+                push_wrapped(
+                    &mut lines,
+                    format!("... and {} more file(s)", files.len() - 24),
+                );
+            }
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Disc archive ({other})"));
+        }
+    }
+    lines
+}
+
 fn format_ab_compare_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let mode = response["mode"].as_str().unwrap_or("");
@@ -7399,6 +7539,12 @@ fn operation_result_lines(
         }
         if kind == "disc_mastering" {
             let lines = format_disc_mastering_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "iso_archive" {
+            let lines = format_iso_archive_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -8047,6 +8193,8 @@ struct OperationPanel {
     receiver: Option<Receiver<Result<OperationValue, String>>>,
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
     progress: Option<crate::disc_mastering::MasteringProgress>,
+    archive_progress_rx: Option<Receiver<crate::iso_archive::Progress>>,
+    archive_progress: Option<crate::iso_archive::Progress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
     watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     watch_folder_progress_rx: Option<Receiver<OperationValue>>,
@@ -8135,6 +8283,8 @@ impl Default for OperationPanel {
             receiver: None,
             progress_rx: None,
             progress: None,
+            archive_progress_rx: None,
+            archive_progress: None,
             movie: None,
             watch_folder_stop: None,
             watch_folder_progress_rx: None,
@@ -8866,6 +9016,83 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "iso_archive" {
+            // Every archive action carries its own field set, so the panel
+            // shows and sends exactly the fields the action honours.
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "dump" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "output_dir"
+                            | "layout"
+                            | "sector_stride"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                            | "overwrite"
+                            | "write_bin"
+                            | "write_iso"
+                            | "write_cue"
+                            | "write_manifest"
+                    ),
+                    "manifest" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "manifest"
+                            | "layout"
+                            | "sector_stride"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                            | "overwrite"
+                    ),
+                    "verify" => matches!(
+                        key,
+                        "source"
+                            | "manifest"
+                            | "layout"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                    ),
+                    "browse" => matches!(key, "source" | "layout" | "include" | "exclude"),
+                    "extract" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "output_dir"
+                            | "destination"
+                            | "layout"
+                            | "paths"
+                            | "all"
+                            | "track"
+                            | "include"
+                            | "exclude"
+                            | "overwrite"
+                            | "retry_count"
+                            | "retry_backoff_ms"
+                            | "fill_policy"
+                            | "fill_pattern"
+                            | "workers"
+                            | "chunk_sectors"
+                    ),
+                    _ => false,
+                }
+            });
+        }
         if self.kind == "timecode_slate" {
             if let Ok(allowed) = crate::timecode_slate::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -9006,6 +9233,7 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "radio_podcast"
+                | "iso_archive"
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
@@ -10462,6 +10690,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "iso_archive" {
+                "dump"
             } else if value == "spherical_video" {
                 "preview"
             } else if value == "clip_color_match" {
@@ -10546,6 +10776,34 @@ impl App {
             if value == "autopilot" {
                 let defaults = crate::engine_cli::operation_input(value, "{}", true)?;
                 self.operation.bool_defaults.insert("peer_access".into(), defaults["peer_access"] == true);
+            }
+            if value == "iso_archive" {
+                // The archive's own saved defaults carry the switches, so the
+                // panel shows what a run will do rather than a bare false.
+                let settings = crate::engine_cli::runtime_settings().unwrap_or_default();
+                let saved = settings.get_text("iso_archive").unwrap_or_default();
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).unwrap_or(OperationValue::Null);
+                let origin = settings
+                    .get_with_origin("iso_archive")
+                    .map(|(_, origin)| origin)
+                    .unwrap_or(crate::settings_registry::Origin::BuiltInDefault);
+                for (key, default_on) in [
+                    ("write_bin", true),
+                    ("write_iso", false),
+                    ("write_cue", true),
+                    ("write_manifest", true),
+                    ("all", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation
+                        .bool_defaults
+                        .insert(key.into(), configured[key].as_bool().unwrap_or(default_on));
+                }
             }
             if matches!(
                 value,
@@ -11073,6 +11331,8 @@ impl App {
             self.operation.progress_rx = None;
             self.operation.watch_folder_stop = None;
             self.operation.watch_folder_progress_rx = None;
+            self.operation.archive_progress = None;
+            self.operation.archive_progress_rx = None;
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
@@ -11475,6 +11735,8 @@ impl App {
             self.operation.progress_rx = None;
             self.operation.watch_folder_stop = None;
             self.operation.watch_folder_progress_rx = None;
+            self.operation.archive_progress = None;
+            self.operation.archive_progress_rx = None;
             self.operation.picture_frame = None;
             self.operation.picture_open = false;
             self.operation.menu_frame = None;
@@ -11536,6 +11798,15 @@ impl App {
                             let _ = prog_tx.send(snapshot);
                         },
                     );
+                    let _ = tx.send(result);
+                });
+            } else if name == "iso_archive" {
+                let (prog_tx, prog_rx) = mpsc::channel();
+                self.operation.archive_progress_rx = Some(prog_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::gui_iso_archive(&payload, &mut |p| {
+                        let _ = prog_tx.send(p);
+                    });
                     let _ = tx.send(result);
                 });
             } else if name == "preview_viewport" {
@@ -12020,6 +12291,11 @@ impl App {
             }
             if let Some(snapshot) = latest {
                 self.operation.last_response = Some(snapshot);
+            }
+        }
+        if let Some(prx) = &self.operation.archive_progress_rx {
+            while let Ok(update) = prx.try_recv() {
+                self.operation.archive_progress = Some(update);
             }
         }
         if let Some(rx) = &self.operation.receiver {
@@ -12938,6 +13214,11 @@ impl App {
                 ("disc_mastering", "list_burners") => "Burners",
                 ("disc_mastering", "burn_disc") => "Burn disc",
                 ("disc_mastering", "burn_audio_cd") => "Burn Audio CD",
+                ("iso_archive", "dump") => "Dump image",
+                ("iso_archive", "manifest") => "Write manifest",
+                ("iso_archive", "verify") => "Verify",
+                ("iso_archive", "browse") => "Browse",
+                ("iso_archive", "extract") => "Extract",
                 ("jpeg2000", "probe") => "Probe",
                 ("jpeg2000", "encode_image") => "Encode img",
                 ("jpeg2000", "decode_image") => "Decode img",
@@ -14109,7 +14390,49 @@ impl App {
                 } else {
                     0
                 };
-                let lines_y = result_y + 24 + status_offset + queue_offset + progress_offset;
+                let archive_progress_offset = if self.operation.kind == "iso_archive"
+                    && self.operation.archive_progress.is_some()
+                {
+                    if let Some(ref prog) = self.operation.archive_progress {
+                        let frac = prog.fraction();
+                        c.txt(
+                            x + 24,
+                            result_y + 20 + progress_offset,
+                            width - 48,
+                            &format!("{}  ·  {:.0}%", prog.detail, frac * 100.0),
+                            13,
+                            true,
+                            CYAN,
+                        );
+                        let bar_w = (width - 48).max(120);
+                        c.panel(
+                            x + 24,
+                            result_y + 40 + progress_offset,
+                            bar_w,
+                            10,
+                            4,
+                            FIELD,
+                            LINE,
+                        );
+                        let fill_w = ((bar_w as f64) * frac).round() as i32;
+                        if fill_w > 0 {
+                            c.panel(
+                                x + 24,
+                                result_y + 40 + progress_offset,
+                                fill_w.min(bar_w),
+                                10,
+                                4,
+                                CYAN,
+                                CYAN,
+                            );
+                        }
+                    }
+                    36
+                } else {
+                    0
+                };
+                let lines_y =
+                    result_y + 24 + status_offset + queue_offset + progress_offset + archive_progress_offset;
                 let rendered = operation_result_lines(
                     self.operation.kind,
                     self.operation.last_response.as_ref(),
@@ -23060,6 +23383,85 @@ mod operation_tests {
                 operation_result_lines("disc_mastering", Some(&sample_resp), "").unwrap();
             assert_eq!(tab, "Details");
             assert_labeled_no_braces(&lines, prefix);
+        }
+    }
+
+    #[test]
+    fn the_iso_archive_gui_dumps_a_disc_and_formats_its_result() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("iso-archive-gui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        let archive_idx = operation_names()
+            .iter()
+            .position(|&name| name == "iso_archive")
+            .expect("iso_archive in operations");
+        app.action(&format!("op:page:{}", archive_idx / 4)).unwrap();
+        app.action("op:kind:iso_archive").unwrap();
+        assert_eq!(
+            app.operation.action, "dump",
+            "the archive dumps the disc by default"
+        );
+
+        // The panel offers the fields the dump action honours and none of the
+        // fields that belong to another action.
+        let fields = app.operation.visible_fields();
+        assert!(
+            fields.iter().any(|field| field.starts_with("source:")),
+            "{fields:?}"
+        );
+        assert!(
+            fields.iter().any(|field| field.starts_with("output_dir:")),
+            "{fields:?}"
+        );
+        assert!(
+            !fields.iter().any(|field| field.starts_with("destination:")),
+            "the dump action does not ask for an extraction destination: {fields:?}"
+        );
+
+        // A plain image of two sectors is dumped through the panel.
+        let source = data.path.join("disc.img");
+        let mut bytes = Vec::new();
+        for sector in 0..2u32 {
+            let mut block = vec![0u8; 2048];
+            block[..5].copy_from_slice(format!("S{sector:04}").as_bytes());
+            bytes.extend_from_slice(&block);
+        }
+        fs::write(&source, &bytes).unwrap();
+        let out = data.path.join("archive");
+        fs::create_dir_all(&out).unwrap();
+        for (key, value) in [
+            ("source", source.display().to_string()),
+            ("output_dir", out.display().to_string()),
+        ] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(&value);
+        }
+        execute(&mut app, &mut canvas);
+        assert_eq!(
+            fs::read(out.join("disc.bin")).unwrap(),
+            bytes,
+            "the panel dumped the image byte for byte"
+        );
+
+        let (lines, tab) = operation_result_lines(
+            app.operation.kind,
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("the archive returns formatted lines");
+        assert_eq!(tab, "Details");
+        assert!(
+            lines.iter().any(|line| line.starts_with("Disc image:")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|line| line.starts_with("BIN:")), "{lines:?}");
+        for line in &lines {
+            assert!(
+                !line.contains('{') && !line.contains('}'),
+                "the archive lines hold no raw JSON braces: {line:?}"
+            );
         }
     }
 

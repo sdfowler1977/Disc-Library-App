@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:3997d6c898b768cfa47301fd6362a3b71e7638097e218ce7bb64f15532c3809d",
+  "content_digest": "sha256:d8070365976dd8cf44e164bd3d384d7be22a66db94b0998467c1d708b549b4e3",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -400,6 +400,41 @@
         "sources:list:source.path|disc_path.text",
         "chapters:list:start_ms.uint|title.text",
         "tracks:list:source.path|title.text|performer.text|pregap_frames.uint"
+      ]
+    },
+    "iso_archive": {
+      "label": "Disc image archive",
+      "actions": [
+        "dump",
+        "manifest",
+        "verify",
+        "browse",
+        "extract"
+      ],
+      "fields": [
+        "source:path",
+        "output:path",
+        "output_dir:path",
+        "destination:path",
+        "manifest:path",
+        "layout:choice:auto|logical2048|raw2352|mode2_2336",
+        "sector_stride:uint",
+        "retry_count:uint",
+        "retry_backoff_ms:uint",
+        "fill_policy:choice:fail|zero|repeat|pattern",
+        "fill_pattern:uint",
+        "workers:uint",
+        "chunk_sectors:uint",
+        "overwrite:choice:refuse|replace|unique",
+        "write_bin:bool",
+        "write_iso:bool",
+        "write_cue:bool",
+        "write_manifest:bool",
+        "all:bool",
+        "track:uint",
+        "paths:list:path.text",
+        "include:list:path.text",
+        "exclude:list:path.text"
       ]
     },
     "scene_transitions": {
