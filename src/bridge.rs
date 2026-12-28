@@ -7078,7 +7078,10 @@ impl Desktop {
 
 pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V {
             let mut entry = tool(name, &format!("{description}. Pass input as a JSON object or text. Defaults {defaults}"), "input?");
-            if name == "network_delivery" {
+            if name == "autopilot" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::autopilot::input_properties();
+            } else if name == "network_delivery" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
@@ -7252,6 +7255,19 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 if let (Some(dst), Some(src)) = (props.as_object_mut(), extra_props.as_object()) {
                     for (k, v) in src {
                         dst.insert(k.clone(), v.clone());
+                    }
+                }
+                let extra = crate::radio_subscriptions::mcp_input_properties();
+                for (key, schema) in extra.as_object().unwrap() {
+                    if key == "action" {
+                        let actions = props[key]["enum"].as_array_mut().unwrap();
+                        for action in schema["enum"].as_array().unwrap() {
+                            if !actions.contains(action) {
+                                actions.push(action.clone());
+                            }
+                        }
+                    } else if props.get(key).is_none() {
+                        props[key] = schema.clone();
                     }
                 }
                 entry["inputSchema"]["properties"] = props;
@@ -7770,6 +7786,53 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "maxLength": crate::recording_pause::MAX_CONNECTION_PATH_BYTES
                     }
                 });
+            } else if name == "ab_compare" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "second": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "reference": {"type":"string","enum":["first","second"]},
+                    "alignment": {"type":"string","enum":["frame","time"]},
+                    "mode": {"type": "string", "enum": ["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]},
+                    "split_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "difference_gain": {"type": "number", "exclusiveMinimum": 0.0},
+                    "metrics": {"type": "boolean"},
+                    "video_codec": {"type": "string", "enum": ["auto", "h264", "h264_intra", "hevc", "prores", "prores_hq", "prores_lt", "prores_proxy"]},
+                    "rate_control": {"type": "string", "enum": ["vbr", "cbr", "crf", "cqp", "lossless", "abr"]},
+                    "multipass": {"type": "string", "enum": ["single", "quarter_res", "full_res"]},
+                    "video_bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "max_bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "qp_crf": {"type": "integer", "minimum": 0, "maximum": 51},
+                    "cfr": {"type": "boolean"},
+                    "output_fps": {
+                        "description": "Rational output video frame rate (e.g. \"30000/1001\", \"60\", \"29.97\", [30000, 1001], or \"auto\"/empty to keep video source cadence and 25 fps for stills)",
+                        "oneOf": [
+                            {
+                                "type": "string",
+                                "pattern": "^(\\s*|\\s*([aA][uU][tT][oO]|[sS][oO][uU][rR][cC][eE])\\s*|\\s*[1-9][0-9]*\\s*/\\s*[1-9][0-9]*\\s*|\\s*([1-9][0-9]*(\\.[0-9]+)?|0\\.[0-9]*[1-9][0-9]*)\\s*)$"
+                            },
+                            {
+                                "type": "number",
+                                "exclusiveMinimum": 0.0
+                            },
+                            {
+                                "type": "array",
+                                "minItems": 2,
+                                "maxItems": 2,
+                                "items": {
+                                    "type": "integer",
+                                    "minimum": 1
+                                }
+                            }
+                        ]
+                    },
+                    "keyframe_interval": {"type": "integer", "minimum": 0},
+                    "preset": {"type": "string", "enum": ["ultrafast", "fast", "balanced", "quality", "max_quality", "low_latency"]},
+                    "profile": {"type": "string", "enum": ["baseline", "main", "high"]}
+                });
+                entry["inputSchema"]["required"] = json!(["source", "second", "output"]);
             } else if name == "color_scopes" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let curve_points_schema = json!({
@@ -7836,16 +7899,11 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "lut_edge".into(),
                     json!({
                         "type": "integer",
-                        "minimum": 2,
-                        "maximum": crate::color_scopes::MAX_LUT_EDGE
+                        "minimum": 2
                     }),
                 );
                 props.insert("lut_intensity".into(), json!({"type": "number", "minimum": 0, "maximum": 1}));
-                let mut workers = json!({"type":"integer","minimum":0});
-                if !crate::memory_budget::shared_config().mode.is_yolo() {
-                    workers["maximum"] = json!(crate::color_scopes::MAX_WORKERS);
-                }
-                props.insert("workers".into(), workers);
+                props.insert("workers".into(), json!({"type":"integer","minimum":0}));
                 props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
                 props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
                 for wheel_key in [
@@ -7864,6 +7922,57 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert("pivot".into(), json!({"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1}));
                 props.insert("curve_points".into(), curve_points_schema);
                 props.insert("keys".into(), keys_schema);
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "clip_color_match" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({"type": "string", "enum": crate::clip_color_match::ACTIONS}),
+                );
+                for path_key in ["reference", "output", "output_dir", "report"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "targets".into(),
+                    json!({"type": "array", "items": {"oneOf": [
+                        {"type": "string", "minLength": 1},
+                        {"type": "object", "required": ["path"], "additionalProperties": false,
+                         "properties": {"path": {"type": "string", "minLength": 1}}}
+                    ]}}),
+                );
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_seconds".into(), json!({"type": "number", "minimum": 0}));
+                props.insert(
+                    "match_strength".into(),
+                    json!({"type": "number", "minimum": 0, "maximum": 1}),
+                );
+                props.insert(
+                    "attributes".into(),
+                    json!({
+                        "type": ["array", "string"],
+                        "items": {"type": "string", "enum": crate::clip_color_match::ATTRIBUTES}
+                    }),
+                );
+                props.insert(
+                    "consistency".into(),
+                    json!({"type": "string", "enum": crate::clip_color_match::CONSISTENCY_MODES}),
+                );
+                props.insert("consistency_window".into(), json!({"type": "integer", "minimum": 1}));
+                for field in ["distribution_bins", "lut_edge"] {
+                    props.insert(field.into(), json!({"type":"integer","minimum":2}));
+                }
+                for field in ["analysis_frames", "iterations"] {
+                    props.insert(field.into(), json!({"type":"integer","minimum":1}));
+                }
+                for field in ["damping", "contrast_damping"] {
+                    props.insert(field.into(), json!({"type":"number","exclusiveMinimum":0,"maximum":1}));
+                }
+                props.insert("workers".into(), json!({"type":"integer","minimum":0}));
+                props.insert("alpha".into(), json!({"type":"string","enum":["black","preserve"]}));
+                props.insert("output_depth".into(), json!({"type":"integer","enum":[8,16]}));
                 entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "radio_hub" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -8041,6 +8150,37 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         }
                     }
                 });
+            } else if name == "spectral_audio_editor" {
+                entry["inputSchema"]["properties"] = json!({
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "analyze", "select", "attenuate", "remove", "heal",
+                            "undo", "redo", "preview", "export", "status", "reset",
+                        ],
+                    },
+                    "source": {"type": "string", "minLength": 1},
+                    "track": {"type": "integer", "minimum": 0},
+                    "start_ms": {"type": "number"},
+                    "end_ms": {"type": "number"},
+                    "low_hz": {"type": "number", "minimum": 0},
+                    "high_hz": {"type": "number", "exclusiveMinimum": 0},
+                    "channel": {"type": "integer", "minimum": 0},
+                    "gain_db": {"type": "number"},
+                    "fft_size": {"type": "integer", "minimum": 64},
+                    "hop_size": {"type": "integer", "minimum": 1},
+                    "fade_ms": {"type": "number", "minimum": 0},
+                    "history_limit": {"type": "integer", "minimum": 1},
+                    "spectrogram_columns": {"type": "integer", "minimum": 0},
+                    "spectrogram_rows": {"type": "integer", "minimum": 0},
+                    "hardware": {"type": "boolean"},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 0},
+                    "input": {"type": ["object", "string"]},
+                });
+                entry["inputSchema"]["required"] = json!(["source"]);
+                entry["inputSchema"]["additionalProperties"] = json!(false);
             } else if name == "cd_rip" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -8117,6 +8257,13 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 // does not declare.
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
+            } else if name == "render_delay" {
+                // The render delay tool is strict on the wire the same way:
+                // the shipped DZV3 widget injects its typed field properties
+                // into this schema and the engine refuses fields and actions
+                // it does not declare.
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"]["input"] = json!({"type":["object","string"]});
             } else if name == "streaming_outputs" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -8160,8 +8307,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     ),
                     (
                         "frames",
-                        json!({"type": "integer", "minimum": 1, "maximum": crate::streaming_outputs::MAX_FANOUT_FRAMES}),
+                        json!({"type": "integer", "minimum": 1}),
                     ),
+                    ("max_frames", json!({"type": "integer", "minimum": 0})),
+                    ("yolo", json!({"type": "boolean"})),
+                    ("source", json!({"type": "string", "minLength": 1})),
+                    ("test_pattern", json!({"type": "boolean"})),
                     ("rung", json!({"type": "integer", "minimum": 0})),
                     ("rtt_ms", json!({"type": "integer", "minimum": 0})),
                     (
@@ -8222,6 +8373,48 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 props.insert(
                     "focus".into(),
                     json!({"type": "string", "enum": ["always", "focused", "unfocused"]}),
+                );
+                props.insert(
+                    "backup_url".into(),
+                    json!({"type": "string", "minLength": 1}),
+                );
+                props.insert(
+                    "backup_stream_key".into(),
+                    json!({"type": "string", "writeOnly": true, "minLength": 0}),
+                );
+                props.insert(
+                    "failback".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILBACK_POLICIES}),
+                );
+                props.insert(
+                    "promote_after_failures".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 1
+                    }),
+                );
+                props.insert(
+                    "hold_ms".into(),
+                    json!({
+                        "type": "integer",
+                        "minimum": 0
+                    }),
+                );
+                props.insert(
+                    "command".into(),
+                    json!({"type": "string", "enum": crate::simulcast_failover::FAILOVER_COMMANDS}),
+                );
+                props.insert(
+                    "source".into(),
+                    json!({"type": "string", "minLength": 1}),
+                );
+                props.insert(
+                    "test_pattern".into(),
+                    json!({"type": "boolean"}),
+                );
+                props.insert(
+                    "media_source".into(),
+                    json!({"type": "string", "enum": ["live_studio", "media_file", "test_pattern"]}),
                 );
                 props.insert(
                     "targets".into(),
@@ -8314,6 +8507,12 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] =
                     crate::disc_mastering::mcp_input_properties();
+            } else if name == crate::iso_archive::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::iso_archive::mcp_input_properties();
+            } else if name == "conversion_profiles" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = crate::conversion_profiles::properties();
             } else if name == crate::live_chapter_markers::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({
@@ -8332,6 +8531,37 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "journal": {"type": "string"},
                     "finalize": {"type": "boolean"}
                 });
+            } else if name == "live_voice_chain" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["not"] = json!({
+                    "type":"object", "required":["track","downmix"], "properties":{"downmix":{"const":true}}
+                });
+                let mut props = json!({
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "downmix": {"type": "boolean"},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
+                });
+                for &field in disc_library::live_voice_chain::FIELD_NAMES {
+                    props[field] = match field {
+                        "voice_preset" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_PRESET_CHOICES}),
+                        "voice_suppression_quality" => json!({"type":"string","enum":disc_library::settings_registry::VOICE_QUALITY_CHOICES}),
+                        "voice_suppression_enabled" | "voice_suppression_speech_presence"
+                        | "voice_de_esser_enabled" | "voice_loudness_enabled" => json!({"type":"boolean"}),
+                        "voice_suppression_strength" | "voice_suppression_adaptation" | "voice_de_esser_mix" =>
+                            json!({"type":"number","minimum":0.0,"maximum":1.0}),
+                        "voice_target_lufs" | "voice_ceiling_dbtp" | "voice_de_esser_threshold_db" =>
+                            json!({"type":"number","minimum":-70.0,"maximum":0.0}),
+                        "voice_de_esser_split_hz" | "voice_de_esser_attack_ms" | "voice_de_esser_release_ms"
+                        | "voice_limiter_attack_ms" | "voice_limiter_release_ms" | "voice_ride_ms" =>
+                            json!({"type":"number","exclusiveMinimum":0.0}),
+                        _ => json!({"type":"number","minimum":0.0}),
+                    };
+                }
+                entry["inputSchema"]["properties"] = props;
             } else if name == "audio_loudness" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["required"] = json!(["source", "output"]);
@@ -8436,6 +8666,99 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "bind": {"type": "string", "minLength": 1},
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
+                });
+            } else if name == crate::chroma_key::OPERATION {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                for path_key in ["source", "output"] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert("enabled".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "space".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::KEY_SPACES}),
+                );
+                props.insert(
+                    "key_color".into(),
+                    json!({"type": "string", "minLength": 1, "maxLength": 7}),
+                );
+                props.insert(
+                    "key_colors".into(),
+                    json!({
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1, "maxLength": 7}
+                    }),
+                );
+                for share_key in [
+                    "similarity",
+                    "smoothness",
+                    "clip_black",
+                    "clip_white",
+                    "shadow",
+                    "highlight",
+                    "spill",
+                    "spill_strength",
+                ] {
+                    props.insert(
+                        share_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 1}),
+                    );
+                }
+                for pixel_key in ["choke", "feather"] {
+                    props.insert(pixel_key.into(), json!({"type": "number", "minimum": 0}));
+                }
+                props.insert("invert".into(), json!({"type": "boolean"}));
+                props.insert(
+                    "spill_mode".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::SPILL_MODES}),
+                );
+                props.insert(
+                    "preview".into(),
+                    json!({"type": "string", "enum": crate::chroma_key::MATTE_PREVIEWS}),
+                );
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "bitrate_kbps".into(),
+                    json!({"type": "integer", "minimum": 1}),
+                );
+                entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "library_export" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": crate::library_export::ACTIONS},
+                    "root": {"type": "string", "minLength": 1},
+                    "source": {"type": "string", "minLength": 1},
+                    "art": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "target": {"type": "string", "enum": crate::library_export::TARGETS},
+                    "kinds": {"type": ["array", "string"], "items": {"type": "string", "enum": crate::library_export::KINDS}},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "collision": {"type": "string", "enum": crate::library_export::COLLISIONS},
+                    "dry_run": {"type": "boolean"},
+                    "embed": {"type": "boolean"},
+                    "xml_indent": {"type": "boolean"},
+                    "title": {"type": "string"},
+                    "year": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "plot": {"type": "string"},
+                    "genre": {"type": "string"},
+                    "studio": {"type": "string"},
+                    "director": {"type": "string"},
+                    "actors": {"type": "string"},
+                    "rating": {"type": "number"},
+                    "showtitle": {"type": "string"},
+                    "season": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "episode": {"type": "integer", "minimum": 0, "maximum": u32::MAX},
+                    "movie_folder_template": {"type": "string"},
+                    "show_folder_template": {"type": "string"},
+                    "season_folder_template": {"type": "string"},
+                    "movie_nfo_template": {"type": "string"},
+                    "show_nfo_template": {"type": "string"},
+                    "episode_nfo_template": {"type": "string"},
+                    "poster_name": {"type": "string"},
+                    "fanart_name": {"type": "string"},
+                    "banner_name": {"type": "string"}
                 });
             } else if name == "broadcast_capture" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
@@ -8716,6 +9039,21 @@ impl App for Desktop {
     }
     fn operation_error(&self, name: &str, request: &V, error: String) -> String {
         crate::engine_cli::operation_error(name, request, error)
+    }
+    fn dispatch_cancellable(
+        &self,
+        k: &str,
+        x: &V,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<V> {
+        if k == "watch_folder_auto_convert" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.dispatch(k, x)
     }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
@@ -10274,6 +10612,48 @@ fn finalize_recording_deliverables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_iso_archive_tool_carries_a_closed_schema() {
+        let desktop = Desktop::default();
+        let tools = desktop.build_tools(false, None);
+        let entry = tools
+            .iter()
+            .find(|entry| entry["name"] == crate::iso_archive::OPERATION)
+            .expect("the archive is offered as a tool");
+        assert_eq!(
+            entry["inputSchema"]["additionalProperties"],
+            json!(false),
+            "the archive schema admits no field it does not name"
+        );
+        let properties = entry["inputSchema"]["properties"]
+            .as_object()
+            .expect("the archive schema carries properties");
+        assert!(
+            properties.contains_key("input"),
+            "the wrapped operation contract exposes the input envelope"
+        );
+        assert_eq!(
+            properties.len(),
+            crate::iso_archive::REQUEST_FIELDS.len() + 1,
+            "the schema names every field the archive accepts plus the input envelope"
+        );
+        let direct = entry["inputSchema"]["oneOf"][1]["properties"]["input"]["anyOf"][0]
+            ["properties"]
+            .as_object()
+            .expect("the direct archive schema carries properties");
+        assert_eq!(
+            direct.len(),
+            crate::iso_archive::REQUEST_FIELDS.len(),
+            "the direct schema names every field the archive accepts and nothing else"
+        );
+        for field in crate::iso_archive::REQUEST_FIELDS {
+            assert!(
+                properties.contains_key(*field) && direct.contains_key(*field),
+                "the archive schema carries the field {field}"
+            );
+        }
+    }
 
     #[test]
     fn nle_all_discrete_audio_layout_is_uncapped_without_channel_collisions() {

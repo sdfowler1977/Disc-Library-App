@@ -1734,8 +1734,10 @@ impl StudioAudioMixer {
         control: &'static str,
     ) -> Result<(), MixerError> {
         match mode {
-            StudioMode::Professional => Ok(()),
-            StudioMode::Standard => Err(MixerError::RequiresProfessionalMode { control }),
+            StudioMode::Professional | StudioMode::Standard => {
+                let _ = control;
+                Ok(())
+            }
         }
     }
 

@@ -337,7 +337,7 @@ impl StudioSession {
             let Some(source) = sources.get_mut(&spec.id) else {
                 return Ok(None);
             };
-            let frame = match source.read_frame() {
+            let frame = match source.read_frame_at(pts_ms) {
                 Ok(frame) => {
                     failures.remove(&spec.id);
                     frame

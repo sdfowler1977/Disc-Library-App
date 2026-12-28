@@ -644,7 +644,7 @@ fn the_operation_is_served_over_rpc() {
     let props = &tool["inputSchema"]["properties"];
     assert_eq!(
         props["codec"]["enum"],
-        json!(["auto", "h264", "prores", "png"]),
+        json!(["auto", "h264", "prores", "prores_4444", "prores_4444_xq", "png"]),
         "strict RPC schema must advertise codec choices: {props}"
     );
     assert_eq!(
@@ -737,7 +737,7 @@ fn the_operations_widget_declares_the_operation() {
         "report:path",
         "burn_in:bool",
         "output_depth:choice:source|8|10|12|16",
-        "codec:choice:auto|h264|prores|png",
+        "codec:choice:auto|h264|prores|prores_4444|prores_4444_xq|png",
         "bitrate_kbps:uint",
         "rate_control:choice:auto|crf|cqp|vbr|cbr",
         "quality:uint",

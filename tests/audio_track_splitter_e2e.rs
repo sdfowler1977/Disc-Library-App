@@ -211,8 +211,58 @@ fn operation_envs() -> [&'static str; 8] {
     ]
 }
 
+#[cfg(windows)]
+fn normalize_windows_json_arg(arg: &str) -> String {
+    let trimmed = arg.trim_start();
+    if !trimmed.starts_with('{') || serde_json::from_str::<Value>(arg).is_ok() {
+        return arg.to_owned();
+    }
+    // Several test calls interpolate `Path::display()` directly into raw JSON
+    // templates. On Windows those paths contain unescaped `\` separators.
+    let mut out = String::with_capacity(arg.len() + 32);
+    let mut chars = arg.chars().peekable();
+    let mut in_str = false;
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_str = !in_str;
+            out.push(ch);
+        } else if in_str && ch == '\\' {
+            match chars.peek().copied() {
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') => {
+                    // Only treat as an already-valid escape when it is not a
+                    // Windows path segment like `\target` or `\build` or `\files`.
+                    // A Windows drive path contains `:\` earlier in the string;
+                    // escaping every lone `\` inside JSON strings that failed
+                    // initial JSON parsing restores the exact literal path.
+                    out.push('\\');
+                    out.push('\\');
+                }
+                _ => {
+                    out.push('\\');
+                    out.push('\\');
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if serde_json::from_str::<Value>(&out).is_ok() {
+        out
+    } else {
+        arg.to_owned()
+    }
+}
+
 fn command(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    #[cfg(windows)]
+    let normalized: Vec<String> = args
+        .iter()
+        .map(|a| normalize_windows_json_arg(a))
+        .collect();
+    #[cfg(windows)]
+    command.args(&normalized).env("DISC_LIBRARY_DATA", data);
+    #[cfg(not(windows))]
     command.args(args).env("DISC_LIBRARY_DATA", data);
     for name in operation_envs() {
         command.env_remove(name);
