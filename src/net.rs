@@ -459,6 +459,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audio_mastering"
                 | "audio_route"
                 | "auto_reframe"
+                | "speech_boost"
                 | "motion_tracking_masks"
                 | "loudness_normalizer"
                 | "library_export"
@@ -5038,6 +5039,126 @@ mod checks {
             json!(true),
             "{response}"
         );
+        drop(server);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    struct PanickingToolAgent {
+        root: PathBuf,
+    }
+    impl App for PanickingToolAgent {
+        fn name(&self) -> &str {
+            "panic-test"
+        }
+        fn root(&self) -> PathBuf {
+            self.root.clone()
+        }
+        fn queue(&self) -> V {
+            json!([])
+        }
+        fn tools(&self) -> Vec<V> {
+            vec![
+                tool("boom", "Tool that panics on purpose.", ""),
+                tool("healthy", "Healthy unrelated tool.", ""),
+            ]
+        }
+        fn dispatch(&self, method: &str, _: &V) -> R<V> {
+            match method {
+                "boom" => panic!("deliberate scoped handler panic"),
+                "healthy" => Ok(json!({"status": "ok"})),
+                _ => Err("Rejected".into()),
+            }
+        }
+        fn output(&self, id: &str) -> R<PathBuf> {
+            input(&self.root, id)
+        }
+    }
+
+    #[test]
+    fn panicking_rpc_handler_releases_connection_count() {
+        let root = std::env::temp_dir().join(random());
+        fs::create_dir(&root).unwrap();
+        let key = random();
+        let server = listen(
+            Arc::new(PanickingToolAgent { root: root.clone() }),
+            &key,
+            0,
+            None,
+            false,
+        )
+        .unwrap();
+        let port = server.port();
+        let peer_path = root.join("panic.peer");
+        fs::write(&peer_path, format!("127.0.0.1:{port}\n{key}")).unwrap();
+        let peer = Client::load(&peer_path).unwrap();
+
+        // Trigger more panics than the 24-connection ceiling. Each panicking
+        // connection thread must release its slot on unwind.
+        let panic_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "boom", "arguments": {}}
+        })
+        .to_string();
+        for _ in 0..28 {
+            let _ = peer.http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                panic_body.as_bytes(),
+            );
+        }
+
+        // Wait briefly for the last unwinding thread to drop its Connection guard.
+        thread::sleep(Duration::from_millis(50));
+
+        // Unrelated RPC methods and healthy tools must still respond cleanly.
+        let list_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string();
+        let list_raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                list_body.as_bytes(),
+            )
+            .expect("tools/list must still answer after 28 handler panics");
+        let list_json: V = serde_json::from_slice(&list_raw).unwrap();
+        assert!(
+            list_json["result"]["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|t| t["name"] == "healthy")),
+            "expected healthy tool in tools/list: {list_json}"
+        );
+
+        let healthy_body = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "healthy", "arguments": {}}
+        })
+        .to_string();
+        let healthy_raw = peer
+            .http(
+                "POST",
+                "/mcp",
+                "Content-Type: application/json\r\n",
+                healthy_body.as_bytes(),
+            )
+            .expect("healthy tool must still execute after 28 handler panics");
+        let healthy_json: V = serde_json::from_slice(&healthy_raw).unwrap();
+        assert_eq!(
+            healthy_json["result"]["structuredContent"]["status"],
+            json!("ok"),
+            "{healthy_json}"
+        );
+
         drop(server);
         fs::remove_dir_all(root).unwrap();
     }

@@ -10151,6 +10151,46 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "stems_dir": {"type": "string", "minLength": 1},
                     "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304}
                 });
+            } else if name == "speech_boost" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["required"] = json!(["source", "output"]);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "source": {"type": "string", "minLength": 1},
+                    "output": {"type": "string", "minLength": 1},
+                    "format": {"type": "string", "enum": disc_library::audio_codecs::FORMAT_CHOICES},
+                    "track": {"type": "integer", "minimum": 0},
+                    "bitrate_kbps": {"type": "integer", "minimum": 16, "maximum": 2304},
+                    "enabled": {"type": "boolean"},
+                    "name": {"type": "string"},
+                    "language": {"type": "string"},
+                    "boost_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "band_center_hz": {"type": "number", "exclusiveMinimum": 0.0},
+                    "band_width_hz": {"type": "number", "exclusiveMinimum": 0.0},
+                    "reduction_db": {"type": "number", "minimum": 0.0},
+                    "band_low_hz": {"type": "number", "minimum": 0.0},
+                    "band_high_hz": {"type": "number", "minimum": 0.0},
+                    "gate_floor_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "gate_ceiling_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "analysis_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "modulation_window_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "modulation_floor": {"type": "number", "minimum": 0.0},
+                    "modulation_ceiling": {"type": "number", "exclusiveMinimum": 0.0},
+                    "attack_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 1000.0},
+                    "release_ms": {"type": "number", "exclusiveMinimum": 0.0, "maximum": 5000.0},
+                    "rumble_cutoff_hz": {"type": "number", "minimum": 0.0},
+                    "hum_frequency_hz": {"type": "number", "minimum": 0.0},
+                    "hum_harmonics": {"type": "integer", "minimum": 1},
+                    "hum_resonance": {"type": "number", "exclusiveMinimum": 0.0},
+                    "presence_frequency_hz": {"type": "number", "minimum": 0.0},
+                    "presence_gain_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "trim_db": {"type": "number", "minimum": -32.0, "maximum": 32.0},
+                    "limit": {"type": "boolean"},
+                    "ceiling_db": {"type": "number", "minimum": -70.0, "maximum": 0.0},
+                    "limiter_attack_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_release_ms": {"type": "number", "exclusiveMinimum": 0.0},
+                    "limiter_lookahead_ms": {"type": "number", "minimum": 0.0}
+                });
             } else if name == "whep_studio" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 entry["inputSchema"]["properties"] = json!({

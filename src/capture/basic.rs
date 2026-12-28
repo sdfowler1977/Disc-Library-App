@@ -1982,7 +1982,7 @@ fn build_basic_container_options(
         audio_format,
     );
     if let Some(reg) = registry {
-        let _ = opts.apply_registry(reg);
+        opts.apply_registry(reg)?;
     }
     opts.container = container;
     opts.cfr = cfr;
@@ -3579,5 +3579,28 @@ mod tests {
                 "{tag}: missing recovered audio track"
             );
         }
+    }
+
+    #[test]
+    fn basic_container_options_rejects_nyquist_speech_boost_settings() {
+        let reg = crate::settings_registry::SettingsRegistry::new();
+        let err = match build_basic_container_options(
+            crate::container_recording::RecordingContainer::Matroska,
+            160,
+            128,
+            30,
+            1_200,
+            Some((16_000, 2)),
+            true,
+            EncoderPreference::Auto,
+            "h264",
+            "vbr",
+            30,
+            Some(&reg),
+        ) {
+            Ok(_) => panic!("16 kHz basic recording must reject default 8 kHz band_high_hz"),
+            Err(err) => err,
+        };
+        assert!(err.contains("Nyquist"), "{err}");
     }
 }
