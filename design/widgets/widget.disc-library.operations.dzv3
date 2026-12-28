@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:6375dca6bf86e83cf4d4bb73480089f810db1f50e9f91e7224e263a2c597e103",
+  "content_digest": "sha256:cbf1b43ff753314fa954ade6678951d2128f5ea67bf07ea6a825b0e258a6a659",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -15,6 +15,26 @@
         "fps:uint",
         "denominator:uint",
         "sources:list:reel.text|path.path",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "nested_sequences": {
+      "label": "Nested sequences",
+      "fields": [
+        "source:path",
+        "output:path",
+        "preview:path",
+        "fps:uint",
+        "denominator:uint",
+        "root:text",
+        "sequences:list:name.text|text_file.path",
+        "changes:list:sequence.text|text_file.path",
+        "placements:list:parent.text|sequence.text|track.uint|at.float|source_in.float|source_out.float|transition.text",
+        "sources:list:reel.text|path.path",
+        "carry_markers:bool",
+        "carry_effects:bool",
+        "mix_audio:bool",
+        "follow_source_length:bool",
         "bitrate_kbps:uint"
       ]
     },
@@ -889,6 +909,48 @@
         "stems_dir:path",
         "stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint"
+      ]
+    },
+    "loudness_normalizer": {
+      "label": "Loudness normalizer",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "profile:choice:ebu_r128|atsc_a85|custom",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "workers:uint",
+        "yolo:bool",
+        "target_lufs:float",
+        "target_range_lu:float",
+        "ceiling_db:float",
+        "tolerance_lu:float",
+        "max_passes:uint",
+        "oversample:uint",
+        "peak_kernel_half:uint",
+        "peak_kernel_window:float",
+        "momentary_ms:uint",
+        "short_term_ms:uint",
+        "hop_ms:uint",
+        "absolute_gate_lu:float",
+        "relative_gate_lu:float",
+        "range_relative_gate_lu:float",
+        "range_low_percentile:float",
+        "range_high_percentile:float",
+        "limit:bool",
+        "attack_ms:float",
+        "release_ms:float",
+        "lookahead_ms:float",
+        "shape_range:bool",
+        "dynamics_ratio:float"
       ]
     },
     "live_voice_chain": {
@@ -2341,6 +2403,11 @@
         "genre:text",
         "year:text"
       ]
+    },
+    "desktop_audio_loopback": {
+      "label": "Desktop audio loopback",
+      "actions": ["list", "select", "start", "stop", "status"],
+      "fields": ["device:text", "device_name:text", "kind:choice:monitor|application", "enabled:bool", "output:path", "native_format:bool", "sample_rate:uint", "channels:uint", "bit_depth:uint", "sync_offset_ms:float", "duration_ms:uint", "queue_limit_ms:uint", "chunk_frames:uint", "write_buffer_bytes:uint", "poll_interval_ms:uint", "resource_mode:choice:auto|standard|performance|yolo", "wav_format:choice:auto|wav|rf64", "label:text"]
     },
     "autopilot": {
       "label": "Autopilot",
