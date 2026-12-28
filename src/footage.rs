@@ -2267,6 +2267,11 @@ impl PrecisionVideoReader {
         self
     }
 
+    /// The maximum number of decoded frames this reader caches.
+    pub fn cache_capacity(&self) -> usize {
+        self.max_cached_frames
+    }
+
     pub fn frames_decoded(&self) -> usize {
         self.frames_decoded
     }

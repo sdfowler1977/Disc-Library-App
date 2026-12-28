@@ -1465,6 +1465,84 @@ pub fn checked_u16_buffer(samples: usize, resident_bytes: usize) -> Result<Vec<u
     Ok(buf)
 }
 
+/// Read per-frame presentation timestamps in milliseconds in display order when
+/// the media container carries a frame timestamp index (such as MP4/MOV
+/// `stts`/`ctts` or Matroska/WebM block timestamps), without decoding video
+/// pixels. Returns `Ok(None)` for containers or stills without a separate
+/// timestamp index.
+pub fn read_source_frame_timestamps_ms(
+    path: &Path,
+    resident_bytes: usize,
+) -> Result<Option<Vec<u64>>, String> {
+    let kind = match source::detect(path) {
+        Ok(kind) => kind,
+        Err(_) => return Ok(None),
+    };
+    match kind {
+        SourceKind::Mp4 => {
+            let tracks = mp4::read_tracks(path)?;
+            let Some(video) = tracks.iter().find(|t| t.is_video()) else {
+                return Ok(None);
+            };
+            if video.sizes.is_empty() || video.timescale == 0 {
+                return Ok(None);
+            }
+            let sample_delta = video.sample_delta.max(1);
+            let frame_count = video.sizes.len();
+            let mut order: Vec<(i128, usize)> = Vec::with_capacity(frame_count);
+            let mut dts = 0i128;
+            for i in 0..frame_count {
+                let cto = i128::from(video.composition_offsets.get(i).copied().unwrap_or(0));
+                order.push((dts + cto, i));
+                let dur = video
+                    .sample_durations
+                    .get(i)
+                    .copied()
+                    .unwrap_or(sample_delta)
+                    .max(1);
+                dts += i128::from(dur);
+            }
+            order.sort_by_key(|&(pts, idx)| (pts, idx));
+            let min_pts = order.first().map(|&(p, _)| p).unwrap_or(0);
+            let mut timestamps_ms = Vec::with_capacity(frame_count);
+            for &(pts, _) in &order {
+                let rel = (pts - min_pts).max(0) as u128;
+                let ms = rel
+                    .checked_mul(1000)
+                    .map(|v| v / u128::from(video.timescale))
+                    .and_then(|v| u64::try_from(v).ok())
+                    .ok_or("MP4 presentation timestamp overflows 64-bit milliseconds")?;
+                timestamps_ms.push(ms);
+            }
+            Ok(Some(timestamps_ms))
+        }
+        SourceKind::Matroska => {
+            let headroom = active_preview_headroom(resident_bytes)?;
+            let Some(track) = mkv::index_mkv_video_streaming(path, headroom)? else {
+                return Ok(None);
+            };
+            if track.packets.is_empty() {
+                return Ok(None);
+            }
+            let has_reordered_pts = track
+                .packets
+                .windows(2)
+                .any(|w| w[1].timestamp_ms < w[0].timestamp_ms);
+            let mut order: Vec<(u64, usize)> = track
+                .packets
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| (p.timestamp_ms, idx))
+                .collect();
+            if has_reordered_pts {
+                order.sort_by_key(|&(pts, idx)| (pts, idx));
+            }
+            Ok(Some(order.into_iter().map(|(pts, _)| pts).collect()))
+        }
+        _ => Ok(None),
+    }
+}
+
 /// Read any supported still image (PNG, PAM, PPM/PGM/PBM/PFM, BMP, JPEG, TIFF,
 /// TGA, QOI, GIF, DPX, WebP) or media video/mezzanine/legacy source (MP4/MOV/M4V,
 /// MKV/WebM, MPEG-2 PS/VOB/MPG, MPEG-2 TS/M2TS, MPEG-2 ES, IVF, Y4M, AVI, FLV,
@@ -1544,8 +1622,10 @@ pub fn read_source_frame_with_chunk(
         return Ok(frame);
     }
     if head_len >= 4
-        && ((&magic[0..2] == b"II" && u16::from_le_bytes([magic[2], magic[3]]) == 42)
-            || (&magic[0..2] == b"MM" && u16::from_be_bytes([magic[2], magic[3]]) == 42))
+        && ((&magic[0..2] == b"II"
+            && matches!(u16::from_le_bytes([magic[2], magic[3]]), 42 | 43))
+            || (&magic[0..2] == b"MM"
+                && matches!(u16::from_be_bytes([magic[2], magic[3]]), 42 | 43)))
     {
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
@@ -1594,6 +1674,22 @@ pub fn read_source_frame_with_chunk(
         let bytes = reserve_file_within_budget(path, resident_bytes)?;
         let file_len = bytes.len();
         let mut frame = crate::preview_stills::decode_webp_bytes(&bytes, resident_bytes)?;
+        drop(bytes);
+        frame.decode.peak_bytes = frame
+            .decode
+            .peak_bytes
+            .max(frame.retained_bytes().saturating_add(file_len));
+        return Ok(frame);
+    }
+    if head_len >= 4
+        && magic[0] == crate::pcx::MANUFACTURER
+        && matches!(magic[1], 0 | 2 | 3 | 4 | 5)
+        && magic[2] <= 1
+        && matches!(magic[3], 1 | 2 | 4 | 8)
+    {
+        let bytes = reserve_file_within_budget(path, resident_bytes)?;
+        let file_len = bytes.len();
+        let mut frame = crate::preview_stills::decode_pcx_bytes(&bytes, resident_bytes)?;
         drop(bytes);
         frame.decode.peak_bytes = frame
             .decode
@@ -4767,6 +4863,7 @@ pub enum OutputFormat {
     Pam,
     Png,
     Bmp,
+    Tiff,
 }
 
 impl OutputFormat {
@@ -4776,10 +4873,15 @@ impl OutputFormat {
             Some(ext) if ext.eq_ignore_ascii_case("pam") => Ok(Self::Pam),
             Some(ext) if ext.eq_ignore_ascii_case("png") => Ok(Self::Png),
             Some(ext) if ext.eq_ignore_ascii_case("bmp") => Ok(Self::Bmp),
+            Some(ext) if ext.eq_ignore_ascii_case("tif") || ext.eq_ignore_ascii_case("tiff") => {
+                Ok(Self::Tiff)
+            }
             Some(ext) => Err(format!(
-                "The preview output must use .ppm, .pam, .png, or .bmp, got .{ext}"
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff, got .{ext}"
             )),
-            None => Err("The preview output must use .ppm, .pam, .png, or .bmp".into()),
+            None => Err(
+                "The preview output must use .ppm, .pam, .png, .bmp, .tif or .tiff".into()
+            ),
         }
     }
 
@@ -4789,6 +4891,7 @@ impl OutputFormat {
             Self::Pam => "pam",
             Self::Png => "png",
             Self::Bmp => "bmp",
+            Self::Tiff => "tiff",
         }
     }
 }
@@ -4808,8 +4911,9 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`, `.pam`,
-/// `.png`, or `.bmp`), never overwriting an existing file.
+/// Write a rendered [`FrameData`] in the format indicated by `path` (`.ppm`,
+/// `.pam`, `.png`, `.bmp`, `.tif` or `.tiff`), never overwriting an existing
+/// file.
 pub fn write_output_frame(
     path: &Path,
     frame: &FrameData,
@@ -4866,6 +4970,19 @@ pub fn write_output_frame(
         }
         OutputFormat::Bmp => {
             let bytes = encode_bmp_bgra(frame);
+            write_new_file(path, &bytes)?;
+        }
+        OutputFormat::Tiff => {
+            let bytes = crate::tiff::encode(
+                frame.width,
+                frame.height,
+                &frame.rgba16,
+                frame.has_alpha,
+                crate::tiff::PixelFormat::Rgba,
+                if depth == 16 { 16 } else { 8 },
+                crate::tiff::SampleFormat::Unsigned,
+                &crate::tiff::EncodeOptions::default(),
+            )?;
             write_new_file(path, &bytes)?;
         }
     }

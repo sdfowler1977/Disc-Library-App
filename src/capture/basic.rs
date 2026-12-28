@@ -1466,20 +1466,27 @@ impl Drop for StopOnDrop {
 
 /// The capture device the Basic mode grabs from: the part of the desktop
 /// the recording follows, framed by `capture.source`, `capture.region`,
-/// `capture.region_mode`, and `capture.dpi_framing`.
+/// `capture.region_mode`, `capture.dpi_framing`, `capture.window_method`,
+/// and `capture.capture_cursor`.
 #[cfg(windows)]
 struct CaptureDevice {
     settings: BasicSettings,
     dpi_aware: bool,
     region: CaptureRect,
+    options: disc_os_ffi::capture_devices::WindowCaptureOptions,
+    window_id: Option<u64>,
 }
 
 #[cfg(windows)]
 impl CaptureDevice {
     /// Open the device: enumerate the desktop and resolve the saved source,
-    /// region, region mode, and DPI framing into the physical rectangle to grab.
+    /// region, region mode, DPI framing, capture method, and cursor switch.
     fn open(settings: &BasicSettings, dpi_aware: bool) -> R<Self> {
         use disc_os_ffi::capture_devices as cd;
+        let options = cd::WindowCaptureOptions {
+            method: cd::WindowCaptureMethod::parse(&settings.window_method).unwrap_or_default(),
+            capture_cursor: settings.capture_cursor,
+        };
         let monitors = cd::enumerate_monitors();
         let windows = if matches!(settings.focus, MonitorFocus::Window(_)) {
             cd::enumerate_windows()
@@ -1501,10 +1508,16 @@ impl CaptureDevice {
             gh,
             allow_partial_clip,
         )?;
+        let window_id = match settings.focus {
+            MonitorFocus::Window(id) => Some(id),
+            _ => None,
+        };
         Ok(Self {
             settings: settings.clone(),
             dpi_aware,
             region: planned.grab,
+            options,
+            window_id,
         })
     }
 
@@ -1539,10 +1552,22 @@ impl CaptureDevice {
         Ok(true)
     }
 
-    /// Grab the part of the desktop the device follows.
+    /// Grab the part of the desktop or window the device follows, honoring
+    /// the configured capture method and cursor capture option.
     fn grab(&self) -> R<(usize, usize, Vec<u8>)> {
         use disc_os_ffi::capture_devices as cd;
-        cd::capture_region_bgra(self.region)
+        if let Some(win_id) = self.window_id {
+            if self.settings.capture_region.is_none() {
+                let frame = cd::capture_window_bgra_with_options(
+                    win_id,
+                    Some(self.region),
+                    self.options,
+                )?;
+                return Ok((frame.width, frame.height, frame.bgra));
+            }
+        }
+        let frame = cd::capture_region_bgra_with_options(self.region, self.options)?;
+        Ok((frame.width, frame.height, frame.bgra))
     }
 }
 
@@ -1982,7 +2007,7 @@ fn build_basic_container_options(
         audio_format,
     );
     if let Some(reg) = registry {
-        let _ = opts.apply_registry(reg);
+        opts.apply_registry(reg)?;
     }
     opts.container = container;
     opts.cfr = cfr;
@@ -2123,7 +2148,12 @@ pub fn start_basic_capture_with_pause(
     settings.validate()?;
     use disc_os_ffi::capture_devices as cd;
     #[cfg(target_os = "linux")]
-    let mut x11_session = cd::LinuxDisplaySession::open()?;
+    let linux_options = cd::WindowCaptureOptions {
+        method: cd::WindowCaptureMethod::parse(&settings.basic.window_method).unwrap_or_default(),
+        capture_cursor: settings.basic.capture_cursor,
+    };
+    #[cfg(target_os = "linux")]
+    let mut x11_session = cd::LinuxDisplaySession::open_with_options(linux_options)?;
     let mut monitors = cd::enumerate_monitors();
     #[cfg(target_os = "linux")]
     if monitors.is_empty() {
@@ -2172,7 +2202,19 @@ pub fn start_basic_capture_with_pause(
     let region = planned.grab;
     let allow_partial_clip = matches!(settings.basic.focus, MonitorFocus::Window(_));
     #[cfg(target_os = "linux")]
-    let (gw, gh, _) = x11_session.capture_region_bgra(region)?;
+    let target_window_id = match settings.basic.focus {
+        MonitorFocus::Window(id) => Some(id),
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    let (gw, gh, _) = if let Some(win_id) = target_window_id {
+        match x11_session.capture_window_bgra(win_id, Some(region)) {
+            Ok(frame) => (frame.width, frame.height, frame.bgra),
+            Err(_) => x11_session.capture_region_bgra(region)?,
+        }
+    } else {
+        x11_session.capture_region_bgra(region)?
+    };
     #[cfg(not(target_os = "linux"))]
     let (gw, gh, _) = cd::capture_region_bgra(region)?;
     disc_os_ffi::capture_devices::validate_framebuffer_coverage(region, gw, gh, allow_partial_clip)?;
@@ -2271,7 +2313,14 @@ pub fn start_basic_capture_with_pause(
             let tick = Instant::now();
             let pts_ms = started.elapsed().as_millis() as u64;
             #[cfg(target_os = "linux")]
-            let (gw, gh, bgra) = x11_session.capture_region_bgra(region)?;
+            let (gw, gh, bgra) = if let Some(win_id) = target_window_id {
+                match x11_session.capture_window_bgra(win_id, Some(region)) {
+                    Ok(frame) => (frame.width, frame.height, frame.bgra),
+                    Err(_) => x11_session.capture_region_bgra(region)?,
+                }
+            } else {
+                x11_session.capture_region_bgra(region)?
+            };
             #[cfg(not(target_os = "linux"))]
             let (gw, gh, bgra) = cd::capture_region_bgra(region)?;
             let frame = Frame::from_bgra(gw as u32, gh as u32, pts_ms, bgra)?;
@@ -3579,5 +3628,28 @@ mod tests {
                 "{tag}: missing recovered audio track"
             );
         }
+    }
+
+    #[test]
+    fn basic_container_options_rejects_nyquist_speech_boost_settings() {
+        let reg = crate::settings_registry::SettingsRegistry::new();
+        let err = match build_basic_container_options(
+            crate::container_recording::RecordingContainer::Matroska,
+            160,
+            128,
+            30,
+            1_200,
+            Some((16_000, 2)),
+            true,
+            EncoderPreference::Auto,
+            "h264",
+            "vbr",
+            30,
+            Some(&reg),
+        ) {
+            Ok(_) => panic!("16 kHz basic recording must reject default 8 kHz band_high_hz"),
+            Err(err) => err,
+        };
+        assert!(err.contains("Nyquist"), "{err}");
     }
 }
