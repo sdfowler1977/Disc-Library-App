@@ -37,6 +37,13 @@ pub enum ReframePlan {
     /// Keep the picture whole, fit it inside the written shape, and fill the
     /// rest of the shape with a blurred copy of the picture.
     Filled,
+    /// Keep the picture whole, fit it inside the written shape, and fill the
+    /// rest of the shape with a blurred copy of the picture using a chosen
+    /// blur radius (0 selects the automatic frame-scaled radius).
+    FilledWithRadius {
+        /// Blur kernel radius in luma pixels, or zero for automatic sizing.
+        radius: usize,
+    },
 }
 
 /// The engine that decides what part of each picture is kept.
@@ -132,6 +139,47 @@ pub fn compose_filled(
     out_u: &mut Vec<u8>,
     out_v: &mut Vec<u8>,
 ) {
+    compose_filled_with_radius(
+        rescale,
+        resampler,
+        luma,
+        cb,
+        cr,
+        source_width,
+        source_height,
+        active,
+        active_width,
+        active_height,
+        frame_width,
+        frame_height,
+        0,
+        out_y,
+        out_u,
+        out_v,
+    );
+}
+
+/// Put a picture into a frame and fill the rest of the frame with a blurred
+/// copy of the picture using an explicit blur radius (0 = automatic).
+#[allow(clippy::too_many_arguments)]
+pub fn compose_filled_with_radius(
+    rescale: &mut Scratch,
+    resampler: Resampler,
+    luma: &[u8],
+    cb: &[u8],
+    cr: &[u8],
+    source_width: usize,
+    source_height: usize,
+    active: (&[u8], &[u8], &[u8]),
+    active_width: usize,
+    active_height: usize,
+    frame_width: usize,
+    frame_height: usize,
+    blur_radius: usize,
+    out_y: &mut Vec<u8>,
+    out_u: &mut Vec<u8>,
+    out_v: &mut Vec<u8>,
+) {
     let luma_len = frame_width * frame_height;
     let chroma_width = frame_width / 2;
     let chroma_height = frame_height / 2;
@@ -179,7 +227,11 @@ pub fn compose_filled(
         0,
         0,
     );
-    let radius = (frame_width.min(frame_height) / 24).max(2) | 1;
+    let radius = if blur_radius > 0 {
+        blur_radius
+    } else {
+        (frame_width.min(frame_height) / 24).max(2) | 1
+    };
     blur_plane(out_y, frame_width, frame_height, radius);
     blur_plane(out_u, chroma_width, chroma_height, (radius / 2).max(1));
     blur_plane(out_v, chroma_width, chroma_height, (radius / 2).max(1));

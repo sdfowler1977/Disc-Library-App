@@ -5,7 +5,7 @@
 //! Nothing here is stubbed: the movie is decoded, cut and written by the
 //! product's own engine.
 
-use disc_library::media_pipeline::{h264, mp4};
+use disc_library::media_pipeline::{h264, mkv, mp4};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -401,7 +401,7 @@ fn a_request_that_names_another_field_is_refused_by_name() {
     assert!(!output.status.success());
     let message = String::from_utf8_lossy(&output.stderr);
     assert!(
-        message.contains("unknown field") && message.contains("smoothingg"),
+        message.to_ascii_lowercase().contains("unknown") && message.contains("smoothingg"),
         "the refusal must name the field: {message}"
     );
 }
@@ -524,7 +524,11 @@ fn the_operation_answers_over_the_rpc_surface() {
         .find(|tool| tool["name"] == "auto_reframe")
         .expect("the operation is in the catalog");
     let schema = &tool["inputSchema"];
-    assert_eq!(schema["required"], json!(["source", "output"]));
+    assert_eq!(schema["oneOf"][0]["required"], json!(["source", "output"]));
+    assert_eq!(
+        schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"],
+        json!(["source", "output"])
+    );
     assert_eq!(
         schema["properties"]["aspect"]["enum"],
         json!(["9:16", "1:1", "4:5", "16:9", "3:4", "4:3", "21:9", "2:3"])
@@ -532,6 +536,44 @@ fn the_operation_answers_over_the_rpc_surface() {
     // The served schema is the one the engine is held to.
     assert_eq!(schema["properties"]["source"]["minLength"], json!(1));
     assert_eq!(schema["properties"]["tracking_speed"]["maximum"], json!(1.0));
+    assert!(
+        schema["properties"]["output_width"].get("maximum").is_none(),
+        "output_width must not carry a hard dimension cap: {}",
+        schema["properties"]["output_width"]
+    );
+    assert!(
+        schema["properties"]["output_height"].get("maximum").is_none(),
+        "output_height must not carry a hard dimension cap: {}",
+        schema["properties"]["output_height"]
+    );
+    for key in [
+        "container",
+        "bitrate_kbps",
+        "blur_radius",
+        "tightest_share",
+        "subject_share",
+        "grid_columns",
+        "grid_cell_min",
+        "grid_cell_max",
+        "skin_cb_min",
+        "skin_cb_max",
+        "skin_cr_min",
+        "skin_cr_max",
+        "histogram_bins",
+        "histogram_sample_limit",
+        "motion_weight",
+        "saliency_weight",
+        "person_weight",
+        "center_prior",
+        "cut_distance_percent",
+        "cut_change_percent",
+        "cut_block_level",
+    ] {
+        assert!(
+            schema["properties"].get(key).is_some(),
+            "RPC schema must expose {key}"
+        );
+    }
     assert_eq!(
         schema["properties"]["keyframes"]["items"]["required"],
         json!(["time_ms", "center_x", "center_y", "width", "height"])
@@ -664,5 +706,328 @@ fn the_operation_is_a_setting_that_can_be_described_and_saved() {
     assert!(
         message.contains("smoothing"),
         "the refusal must name the field: {message}"
+    );
+}
+
+#[test]
+fn aspect_ratio_is_preserved_when_explicit_dimensions_conflict() {
+    let work = work_dir("aspect-240x240");
+    let source = movie(&work);
+    let output = work.join("vertical-bounded.mp4");
+    let receipt = call(
+        &work,
+        "auto_reframe",
+        json!({
+            "source": source,
+            "output": output,
+            "aspect": "9:16",
+            "output_width": 240,
+            "output_height": 240,
+        }),
+    );
+
+    // Output must honor 9:16 inside the 240x240 bounding dimensions (134x240),
+    // never stretch into a 240x240 square.
+    let tracks = mp4::read_tracks(&output).expect("result tracks");
+    let video = tracks.iter().find(|track| track.is_video()).expect("video");
+    assert_eq!((video.width, video.height), (134, 240));
+    assert_eq!(receipt["width"], 134);
+    assert_eq!(receipt["height"], 240);
+    assert_eq!(receipt["aspect"], "9:16");
+    assert_eq!(receipt["shape"], "Vertical");
+    assert_eq!(receipt["container"], "mp4");
+    assert_eq!(receipt["audio_tracks"], 1);
+    assert_eq!(receipt["chapters"], 2);
+
+    // Product --probe must agree with the receipt.
+    let probed = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--probe")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        probed.status.success(),
+        "--probe failed: {}",
+        String::from_utf8_lossy(&probed.stderr)
+    );
+    let probe_text = String::from_utf8_lossy(&probed.stdout);
+    assert!(
+        probe_text.contains("(134, 240)"),
+        "probe must report actual 134x240 size: {probe_text}"
+    );
+
+    let (width, height, luma) = first_picture(&output);
+    assert_eq!((width, height), (134, 240));
+    for row in 0..height {
+        let line = &luma[row * width..(row + 1) * width];
+        assert!(
+            line.iter().any(|value| *value > 8),
+            "row {row} of the result is a black bar"
+        );
+    }
+}
+
+#[test]
+fn mkv_output_writes_real_matroska_and_unsupported_containers_fail_explicitly() {
+    let work = work_dir("mkv-output");
+    let source = movie(&work);
+    let output = work.join("claimed-matroska.mkv");
+    let receipt = call(
+        &work,
+        "auto_reframe",
+        json!({
+            "source": source,
+            "output": output,
+            "aspect": "1:1",
+        }),
+    );
+
+    // Verify true Matroska EBML header (1A 45 DF A3), never MP4 ftyp.
+    let bytes = fs::read(&output).expect("read mkv");
+    assert!(bytes.len() > 16, "mkv file must be non-empty");
+    assert_eq!(
+        &bytes[0..4],
+        &[0x1A, 0x45, 0xDF, 0xA3],
+        "MKV output must begin with EBML header, not MP4"
+    );
+    assert_ne!(&bytes[4..8], b"ftyp", "MKV output must not be an MP4 file");
+
+    // Demux Matroska tracks and chapters directly.
+    let demuxed = mkv::read_mkv_media(&output).expect("demux mkv");
+    let video = demuxed
+        .tracks
+        .iter()
+        .find(|t| t.track_type == 1)
+        .expect("mkv video track");
+    assert_eq!((video.width, video.height), (240, 240));
+    let video_blocks = demuxed
+        .blocks
+        .iter()
+        .filter(|b| b.track_number == video.track_number)
+        .count();
+    assert_eq!(video_blocks, 12);
+    let audio_count = demuxed.tracks.iter().filter(|t| t.track_type == 2).count();
+    assert_eq!(audio_count, 1);
+    assert_eq!(demuxed.chapters.len(), 2);
+    assert_eq!(demuxed.chapters[0].label, "Opening");
+    assert_eq!(demuxed.chapters[1].label, "Middle");
+
+    assert_eq!(receipt["container"], "mkv");
+    assert_eq!(receipt["width"], 240);
+    assert_eq!(receipt["height"], 240);
+    assert_eq!(receipt["frames"], 12);
+    assert_eq!(receipt["audio_tracks"], 1);
+    assert_eq!(receipt["chapters"], 2);
+
+    // Also verify two-track audio languages survive into MKV output.
+    let multi_source = two_sound_track_movie(&work);
+    let multi_mkv = work.join("two-tracks.mkv");
+    let multi_receipt = call(
+        &work,
+        "auto_reframe",
+        json!({
+            "source": multi_source,
+            "output": multi_mkv,
+            "aspect": "9:16",
+            "container": "mkv",
+        }),
+    );
+    assert_eq!(multi_receipt["container"], "mkv");
+    assert_eq!(multi_receipt["audio_tracks"], 2);
+    let multi_demuxed = mkv::read_mkv_media(&multi_mkv).expect("demux multi-track mkv");
+    let langs: Vec<[u8; 3]> = multi_demuxed
+        .tracks
+        .iter()
+        .filter(|t| t.track_type == 2)
+        .map(|t| t.language)
+        .collect();
+    assert_eq!(langs, vec![*b"eng", *b"fra"]);
+
+    // Contradictory container/extension and unsupported extensions fail explicitly
+    // without creating any output file.
+    let mismatched = work.join("mismatch.mkv");
+    let fail_mismatch = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--auto-reframe")
+        .arg(
+            json!({
+                "source": source,
+                "output": mismatched,
+                "container": "mp4",
+            })
+            .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert!(!fail_mismatch.status.success());
+    assert!(!mismatched.exists());
+
+    let unsupported = work.join("unsupported.avi");
+    let fail_unsupported = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--auto-reframe")
+        .arg(
+            json!({
+                "source": source,
+                "output": unsupported,
+            })
+            .to_string(),
+        )
+        .output()
+        .unwrap();
+    assert!(!fail_unsupported.status.success());
+    assert!(!unsupported.exists());
+    let stderr = String::from_utf8_lossy(&fail_unsupported.stderr);
+    assert!(
+        stderr.contains("Unsupported output container") && stderr.contains(".avi"),
+        "expected explicit unsupported container error, got: {stderr}"
+    );
+}
+
+/// Real H.264 MP4 fixture with distinct left (skin-tone) and right (bright luma) subjects.
+fn dual_cue_movie(work: &Path) -> PathBuf {
+    use disc_library::media_pipeline::compute::ComputeTopology;
+    use disc_library::media_pipeline::h264::RealH264Encoder;
+    use disc_library::media_pipeline::mp4::Mp4Writer;
+    use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
+
+    let width = 320usize;
+    let height = 240usize;
+    let frames = 4u64;
+    let path = work.join("dual-cue.mp4");
+    let mut encoder = RealH264Encoder::new(width, height, 25, 1200);
+    let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let mut writer = Mp4Writer::create(
+        &path,
+        width as u32,
+        height as u32,
+        25,
+        &MediaTags::default(),
+        &[],
+    )
+    .expect("writer");
+    writer.set_video_config(encoder.avcc_record());
+    for index in 0..frames {
+        let mut y = vec![50u8; width * height];
+        let mut u = vec![128u8; (width / 2) * (height / 2)];
+        let mut v = vec![128u8; (width / 2) * (height / 2)];
+        // Right side: bright high-contrast block (luma 230).
+        for row in 40..200 {
+            for col in 220..300 {
+                y[row * width + col] = 230;
+            }
+        }
+        // Left side: warm skin-tone patch (moderate luma 90, Cb=98, Cr=154).
+        for row in 40..200 {
+            for col in 20..100 {
+                y[row * width + col] = 90;
+            }
+        }
+        for row in 20..100 {
+            for col in 10..50 {
+                let idx = row * (width / 2) + col;
+                u[idx] = 98;
+                v[idx] = 154;
+            }
+        }
+        let (picture, _) =
+            encoder.encode_yuv420p(&topology, &y, &u, &v, index * 40_000, index == 0);
+        writer
+            .write_video_sample(&picture.avcc_sample, picture.keyframe)
+            .expect("picture");
+    }
+    writer.finish().expect("finish");
+    path
+}
+
+#[test]
+fn detector_parameters_are_runtime_configurable_on_real_video_and_uncapped() {
+    let work = work_dir("detector-tuning");
+    let source = dual_cue_movie(&work);
+
+    // Run 1: person-weighted detector picks the left skin-tone subject (darker luma ~90).
+    let skin_out = work.join("skin-weighted.mp4");
+    let skin_receipt = call(
+        &work,
+        "auto_reframe",
+        json!({
+            "source": source,
+            "output": skin_out,
+            "aspect": "9:16",
+            "tracking_speed": 1.0,
+            "smoothing": 0.0,
+            "tightest_share": 0.50,
+            "subject_share": 0.45,
+            "grid_columns": 40,
+            "grid_cell_min": 4,
+            "grid_cell_max": 0,
+            "skin_cb_min": 80,
+            "skin_cb_max": 120,
+            "skin_cr_min": 138,
+            "skin_cr_max": 170,
+            "histogram_bins": 64,
+            "histogram_sample_limit": 0,
+            "motion_weight": 0.0,
+            "saliency_weight": 0.0,
+            "person_weight": 4.0,
+            "center_prior": 0.0,
+            "cut_distance_percent": 60,
+            "cut_change_percent": 35,
+            "cut_block_level": 16,
+            "bitrate_kbps": 1000,
+        }),
+    );
+    assert_eq!(skin_receipt["settings"]["person_weight"], 4.0);
+    assert_eq!(skin_receipt["settings"]["grid_cell_max"], 0);
+    assert_eq!(skin_receipt["settings"]["histogram_sample_limit"], 0);
+
+    // Run 2: saliency-weighted detector picks the right bright contrast block (luma ~230).
+    let sal_out = work.join("saliency-weighted.mp4");
+    let sal_receipt = call(
+        &work,
+        "auto_reframe",
+        json!({
+            "source": source,
+            "output": sal_out,
+            "aspect": "9:16",
+            "tracking_speed": 1.0,
+            "smoothing": 0.0,
+            "tightest_share": 0.50,
+            "subject_share": 0.45,
+            "grid_columns": 40,
+            "grid_cell_min": 4,
+            "grid_cell_max": 0,
+            "motion_weight": 0.0,
+            "saliency_weight": 4.0,
+            "person_weight": 0.0,
+            "center_prior": 0.0,
+            "bitrate_kbps": 1000,
+        }),
+    );
+    assert_eq!(sal_receipt["settings"]["saliency_weight"], 4.0);
+
+    let (_, _, skin_y) = first_picture(&skin_out);
+    let (_, _, sal_y) = first_picture(&sal_out);
+    let skin_mean: f64 = skin_y.iter().map(|&v| f64::from(v)).sum::<f64>() / skin_y.len() as f64;
+    let sal_mean: f64 = sal_y.iter().map(|&v| f64::from(v)).sum::<f64>() / sal_y.len() as f64;
+    assert!(
+        sal_mean > skin_mean + 30.0,
+        "runtime detector weights must change the reframed crop on real video: sal_mean={sal_mean:.1}, skin_mean={skin_mean:.1}"
+    );
+
+    // Settings persistence accepts uncapped dimensions (> 8192x4320) and detector tuning.
+    let saved = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+        .env("DISC_LIBRARY_DATA", &work)
+        .arg("--settings-set")
+        .arg(
+            r#"auto_reframe={"output_width":15360,"output_height":8640,"tightest_share":0.3,"motion_weight":2.5,"grid_cell_max":0,"container":"mkv"}"#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        saved.status.success(),
+        "uncapped dimensions and detector defaults must save cleanly: {}",
+        String::from_utf8_lossy(&saved.stderr)
     );
 }

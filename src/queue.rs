@@ -113,11 +113,7 @@ impl Config {
             // that rewrites a saved device.
             device: {
                 let raw = next();
-                if raw.trim().is_empty() {
-                    "cpu".to_owned()
-                } else {
-                    raw.trim().to_owned()
-                }
+                crate::queue_device::saved_device(&raw).to_owned()
             },
             queen: next() == "true",
             quality: crate::quality::Quality::parse(&next(), &next()).unwrap_or_default(),
@@ -1843,7 +1839,7 @@ fn parallel_encode_slots() -> usize {
     if resolved.source == crate::overrides::OverrideSource::Default
         && crate::memory_budget::shared_config().mode.is_yolo()
     {
-        return crate::memory_budget::shared_policy()
+        return crate::memory_budget::shared_system_policy()
             .runtime_limits()
             .parallel_encodes
             .max(1);

@@ -80,8 +80,8 @@ impl Aspect {
             .trim()
             .parse()
             .map_err(|_| "The shape needs a whole height".to_string())?;
-        if width == 0 || height == 0 || width > 512 || height > 512 {
-            return Err("The shape needs both sides between 1 and 512".into());
+        if width == 0 || height == 0 {
+            return Err("The shape needs both sides above zero".into());
         }
         Ok(Self { width, height })
     }
@@ -134,6 +134,83 @@ impl Fill {
             Self::Crop => "crop",
             Self::Blurred => "blur",
         }
+    }
+}
+
+/// Requested output container for the reframed file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutputContainer {
+    /// Infer container from the output file extension.
+    Auto,
+    /// Write ISO BMFF MP4.
+    Mp4,
+    /// Write Matroska (EBML `.mkv`).
+    Mkv,
+}
+
+impl OutputContainer {
+    /// Parse a container preference name.
+    pub fn parse(raw: &str) -> R<Self> {
+        match raw.trim().to_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "mp4" | "m4v" => Ok(Self::Mp4),
+            "mkv" | "matroska" => Ok(Self::Mkv),
+            _ => Err("Name the output container: auto, mp4, or mkv".into()),
+        }
+    }
+
+    /// Canonical label for settings and JSON serialization.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+}
+
+/// Concrete container format that will actually be written to disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedContainer {
+    Mp4,
+    Mkv,
+}
+
+impl ResolvedContainer {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Mp4 => "mp4",
+            Self::Mkv => "mkv",
+        }
+    }
+}
+
+fn resolve_container(requested: OutputContainer, output: &std::path::Path) -> R<ResolvedContainer> {
+    let ext = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    match (requested, ext.as_deref()) {
+        (OutputContainer::Auto | OutputContainer::Mp4, Some("mp4" | "m4v")) => {
+            Ok(ResolvedContainer::Mp4)
+        }
+        (OutputContainer::Auto | OutputContainer::Mkv, Some("mkv")) => Ok(ResolvedContainer::Mkv),
+        (OutputContainer::Mp4, None) => Ok(ResolvedContainer::Mp4),
+        (OutputContainer::Mkv, None) => Ok(ResolvedContainer::Mkv),
+        (OutputContainer::Mp4, Some("mkv")) => Err(
+            "Output path ends in '.mkv' which contradicts requested container 'mp4'".into(),
+        ),
+        (OutputContainer::Mkv, Some("mp4" | "m4v")) => Err(format!(
+            "Output path ends in '.{}' which contradicts requested container 'mkv'",
+            ext.as_deref().unwrap_or_default()
+        )),
+        (_, Some(other)) => Err(format!(
+            "Unsupported output container '.{other}': auto_reframe writes .mp4, .m4v, or .mkv"
+        )),
+        (OutputContainer::Auto, None) => Err(
+            "Output path needs a supported extension (.mp4, .m4v, or .mkv) or an explicit container"
+                .into(),
+        ),
     }
 }
 
@@ -205,13 +282,16 @@ impl Keyframe {
 /// Every bound the reframe runs on.
 ///
 /// Each bound is a whole number or a plain share the product owns. The
-/// defaults are the ones the one-click choice uses.
+/// defaults are the ones the one-click choice uses. Every detector and
+/// framing parameter is runtime-configurable with no hard dimension caps.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
     /// The shape the pictures are written at.
     pub aspect: Aspect,
     /// How the picture fills the new shape.
     pub fill: Fill,
+    /// Requested output container (`auto`, `mp4`, or `mkv`).
+    pub container: OutputContainer,
     /// How quickly the cut follows the subject. Zero holds still, one follows
     /// the subject exactly.
     pub tracking_speed: f64,
@@ -222,26 +302,88 @@ pub struct Settings {
     pub safe_margin: f64,
     /// The manual crop overrides, in time order.
     pub keyframes: Vec<Keyframe>,
-    /// The width of the written pictures, or zero to take it from the shape.
+    /// The target/bounding width of the written pictures, or zero to derive from the shape.
     pub output_width: u32,
-    /// The height of the written pictures, or zero to keep the source height.
+    /// The target/bounding height of the written pictures, or zero to derive from the shape.
     pub output_height: u32,
+    /// Target video bitrate in kbps, or zero for automatic bitrate selection.
+    pub bitrate_kbps: u32,
+    /// Blur radius in luma pixels for blurred fill mode, or zero for automatic sizing.
+    pub blur_radius: u32,
+    /// Minimum share of the widest aspect crop that zoom-in is allowed to reach.
+    pub tightest_share: f64,
+    /// Cumulative saliency weight share defining the subject bounding box.
+    pub subject_share: f64,
+    /// Target horizontal cell divisions across the analysis grid.
+    pub grid_columns: u32,
+    /// Minimum analysis grid cell size in pixels.
+    pub grid_cell_min: u32,
+    /// Maximum analysis grid cell size in pixels, or zero for uncapped.
+    pub grid_cell_max: u32,
+    /// Minimum Cb value for skin-tone detection.
+    pub skin_cb_min: u8,
+    /// Maximum Cb value for skin-tone detection.
+    pub skin_cb_max: u8,
+    /// Minimum Cr value for skin-tone detection.
+    pub skin_cr_min: u8,
+    /// Maximum Cr value for skin-tone detection.
+    pub skin_cr_max: u8,
+    /// Number of luma histogram bins used for scene-cut detection.
+    pub histogram_bins: u32,
+    /// Maximum pixels sampled per frame for the luma histogram, or zero to sample all pixels.
+    pub histogram_sample_limit: u32,
+    /// Weight of the inter-frame motion cue.
+    pub motion_weight: f64,
+    /// Weight of the local contrast saliency cue.
+    pub saliency_weight: f64,
+    /// Weight of the skin-tone person cue.
+    pub person_weight: f64,
+    /// Strength of the center composition prior (`0.0` = flat, `1.0` = full Gaussian falloff).
+    pub center_prior: f64,
+    /// Histogram distance percent threshold for scene-cut tracker reset.
+    pub cut_distance_percent: u32,
+    /// Changed-cell percent threshold for scene-cut tracker reset.
+    pub cut_change_percent: u32,
+    /// Per-cell mean luma delta at which a grid cell counts as changed.
+    pub cut_block_level: u32,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        let chapters = scene_chapters::ChapterSettings::default();
         Self {
             aspect: Aspect {
                 width: 9,
                 height: 16,
             },
             fill: Fill::Crop,
+            container: OutputContainer::Auto,
             tracking_speed: 0.35,
             smoothing: 0.45,
             safe_margin: 0.08,
             keyframes: Vec::new(),
             output_width: 0,
             output_height: 0,
+            bitrate_kbps: 0,
+            blur_radius: 0,
+            tightest_share: DEFAULT_TIGHTEST_SHARE,
+            subject_share: DEFAULT_SUBJECT_SHARE,
+            grid_columns: DEFAULT_GRID_COLUMNS,
+            grid_cell_min: DEFAULT_GRID_CELL_MIN,
+            grid_cell_max: DEFAULT_GRID_CELL_MAX,
+            skin_cb_min: DEFAULT_SKIN_CB_MIN,
+            skin_cb_max: DEFAULT_SKIN_CB_MAX,
+            skin_cr_min: DEFAULT_SKIN_CR_MIN,
+            skin_cr_max: DEFAULT_SKIN_CR_MAX,
+            histogram_bins: DEFAULT_HISTOGRAM_BINS,
+            histogram_sample_limit: DEFAULT_HISTOGRAM_SAMPLE_LIMIT,
+            motion_weight: DEFAULT_MOTION_WEIGHT,
+            saliency_weight: DEFAULT_SALIENCY_WEIGHT,
+            person_weight: DEFAULT_PERSON_WEIGHT,
+            center_prior: DEFAULT_CENTER_PRIOR,
+            cut_distance_percent: chapters.cut_distance_percent,
+            cut_change_percent: chapters.cut_change_percent,
+            cut_block_level: u32::from(chapters.block_change_level),
         }
     }
 }
@@ -256,6 +398,9 @@ impl Settings {
         if let Some(raw) = word(value, "fill")? {
             settings.fill = Fill::parse(raw)?;
         }
+        if let Some(raw) = word(value, "container")? {
+            settings.container = OutputContainer::parse(raw)?;
+        }
         if let Some(raw) = number(value, "tracking_speed", 0.0, 1.0)? {
             settings.tracking_speed = raw;
         }
@@ -265,11 +410,88 @@ impl Settings {
         if let Some(raw) = number(value, "safe_margin", 0.0, 0.45)? {
             settings.safe_margin = raw;
         }
-        if let Some(raw) = whole(value, "output_width", 8192)? {
-            settings.output_width = raw as u32;
+        if let Some(raw) = whole_u32(value, "output_width", 0)? {
+            if raw > 0 && raw < 16 {
+                return Err("The output_width must be 0 or at least 16".into());
+            }
+            settings.output_width = raw;
         }
-        if let Some(raw) = whole(value, "output_height", 4320)? {
-            settings.output_height = raw as u32;
+        if let Some(raw) = whole_u32(value, "output_height", 0)? {
+            if raw > 0 && raw < 16 {
+                return Err("The output_height must be 0 or at least 16".into());
+            }
+            settings.output_height = raw;
+        }
+        if let Some(raw) = whole_u32(value, "bitrate_kbps", 0)? {
+            settings.bitrate_kbps = raw;
+        }
+        if let Some(raw) = whole_u32(value, "blur_radius", 0)? {
+            settings.blur_radius = raw;
+        }
+        if let Some(raw) = number(value, "tightest_share", 0.05, 1.0)? {
+            settings.tightest_share = raw;
+        }
+        if let Some(raw) = number(value, "subject_share", 0.05, 1.0)? {
+            settings.subject_share = raw;
+        }
+        if let Some(raw) = whole_u32(value, "grid_columns", 2)? {
+            settings.grid_columns = raw;
+        }
+        if let Some(raw) = whole_u32(value, "grid_cell_min", 2)? {
+            settings.grid_cell_min = raw;
+        }
+        if let Some(raw) = whole_u32(value, "grid_cell_max", 0)? {
+            settings.grid_cell_max = raw;
+        }
+        if settings.grid_cell_max != 0 && settings.grid_cell_max < settings.grid_cell_min {
+            return Err(
+                "The grid_cell_max must be 0 (uncapped) or at least grid_cell_min".into(),
+            );
+        }
+        if let Some(raw) = whole_bounded(value, "skin_cb_min", 0, 255)? {
+            settings.skin_cb_min = raw as u8;
+        }
+        if let Some(raw) = whole_bounded(value, "skin_cb_max", 0, 255)? {
+            settings.skin_cb_max = raw as u8;
+        }
+        if settings.skin_cb_min > settings.skin_cb_max {
+            return Err("The skin_cb_min must not exceed skin_cb_max".into());
+        }
+        if let Some(raw) = whole_bounded(value, "skin_cr_min", 0, 255)? {
+            settings.skin_cr_min = raw as u8;
+        }
+        if let Some(raw) = whole_bounded(value, "skin_cr_max", 0, 255)? {
+            settings.skin_cr_max = raw as u8;
+        }
+        if settings.skin_cr_min > settings.skin_cr_max {
+            return Err("The skin_cr_min must not exceed skin_cr_max".into());
+        }
+        if let Some(raw) = whole_bounded(value, "histogram_bins", 2, 256)? {
+            settings.histogram_bins = raw as u32;
+        }
+        if let Some(raw) = whole_u32(value, "histogram_sample_limit", 0)? {
+            settings.histogram_sample_limit = raw;
+        }
+        if let Some(raw) = non_negative_number(value, "motion_weight")? {
+            settings.motion_weight = raw;
+        }
+        if let Some(raw) = non_negative_number(value, "saliency_weight")? {
+            settings.saliency_weight = raw;
+        }
+        if let Some(raw) = non_negative_number(value, "person_weight")? {
+            settings.person_weight = raw;
+        }
+        if let Some(raw) = number(value, "center_prior", 0.0, 1.0)? {
+            settings.center_prior = raw;
+        }
+        if let Some(raw) = whole_bounded(value, "cut_distance_percent", 0, 100)? {
+            settings.cut_distance_percent = raw as u32;
+        }
+        if let Some(raw) = whole_bounded(value, "cut_change_percent", 0, 100)? {
+            settings.cut_change_percent = raw as u32;
+        }
+        if let Some(raw) = whole_bounded(value, "cut_block_level", 0, 255)? {
+            settings.cut_block_level = raw as u32;
         }
         match value.get("keyframes") {
             None | Some(Value::Null) => {}
@@ -291,12 +513,33 @@ impl Settings {
         json!({
             "aspect": self.aspect.label(),
             "fill": self.fill.label(),
+            "container": self.container.label(),
             "tracking_speed": self.tracking_speed,
             "smoothing": self.smoothing,
             "safe_margin": self.safe_margin,
             "keyframes": self.keyframes.iter().map(Keyframe::to_json).collect::<Vec<_>>(),
             "output_width": self.output_width,
             "output_height": self.output_height,
+            "bitrate_kbps": self.bitrate_kbps,
+            "blur_radius": self.blur_radius,
+            "tightest_share": self.tightest_share,
+            "subject_share": self.subject_share,
+            "grid_columns": self.grid_columns,
+            "grid_cell_min": self.grid_cell_min,
+            "grid_cell_max": self.grid_cell_max,
+            "skin_cb_min": self.skin_cb_min,
+            "skin_cb_max": self.skin_cb_max,
+            "skin_cr_min": self.skin_cr_min,
+            "skin_cr_max": self.skin_cr_max,
+            "histogram_bins": self.histogram_bins,
+            "histogram_sample_limit": self.histogram_sample_limit,
+            "motion_weight": self.motion_weight,
+            "saliency_weight": self.saliency_weight,
+            "person_weight": self.person_weight,
+            "center_prior": self.center_prior,
+            "cut_distance_percent": self.cut_distance_percent,
+            "cut_change_percent": self.cut_change_percent,
+            "cut_block_level": self.cut_block_level,
         })
     }
 }
@@ -314,16 +557,36 @@ pub struct Crop {
     pub height: usize,
 }
 
-/// The smallest share of the widest cut that is ever made.
-///
-/// A cut that closed in on a small subject would shake, so the cut never
-/// closes in past this share of the widest cut the shape allows.
-const TIGHTEST_SHARE: f64 = 0.55;
-
-/// The share of the weight of a picture the subject is taken to cover.
-///
-/// The parts that carry this share of the weight are the subject.
-const SUBJECT_SHARE: f64 = 0.55;
+/// Default minimum share of the widest cut allowed when tightening on a subject.
+const DEFAULT_TIGHTEST_SHARE: f64 = 0.55;
+/// Default share of total cell weight defining the subject bounding box.
+const DEFAULT_SUBJECT_SHARE: f64 = 0.55;
+/// Default target grid columns across the picture width.
+const DEFAULT_GRID_COLUMNS: u32 = 32;
+/// Default minimum grid cell size in pixels.
+const DEFAULT_GRID_CELL_MIN: u32 = 8;
+/// Default maximum grid cell size in pixels (0 = uncapped).
+const DEFAULT_GRID_CELL_MAX: u32 = 96;
+/// Default Cb lower bound for skin-tone detection.
+const DEFAULT_SKIN_CB_MIN: u8 = 77;
+/// Default Cb upper bound for skin-tone detection.
+const DEFAULT_SKIN_CB_MAX: u8 = 127;
+/// Default Cr lower bound for skin-tone detection.
+const DEFAULT_SKIN_CR_MIN: u8 = 133;
+/// Default Cr upper bound for skin-tone detection.
+const DEFAULT_SKIN_CR_MAX: u8 = 173;
+/// Default luma histogram bin count.
+const DEFAULT_HISTOGRAM_BINS: u32 = 32;
+/// Default luma histogram sample limit (0 = full-frame sampling).
+const DEFAULT_HISTOGRAM_SAMPLE_LIMIT: u32 = 65_536;
+/// Default motion cue weight.
+const DEFAULT_MOTION_WEIGHT: f64 = 1.0;
+/// Default local contrast saliency cue weight.
+const DEFAULT_SALIENCY_WEIGHT: f64 = 0.70;
+/// Default skin-tone person cue weight.
+const DEFAULT_PERSON_WEIGHT: f64 = 1.80;
+/// Default Gaussian center prior strength.
+const DEFAULT_CENTER_PRIOR: f64 = 0.30;
 
 /// The small picture the detectors look at.
 #[derive(Clone, Debug)]
@@ -354,15 +617,16 @@ impl Grid {
 
 /// The small picture the detectors look at.
 ///
-/// The cells are the parts of the picture the cues are measured over. The
-/// picture is measured on this grid and never on its own pixels, so the cost
-/// of the reframe does not grow with the size of the recording.
+/// The cells are the parts of the picture the cues are measured over. Grid
+/// granularity, skin-tone thresholds, and histogram sampling are all controlled
+/// by `settings`.
 fn build_grid(
     luma: &[u8],
     cb: &[u8],
     cr: &[u8],
     width: usize,
     height: usize,
+    settings: &Settings,
 ) -> R<Grid> {
     if width < 2 || height < 2 {
         return Err("A picture needs a width and a height".into());
@@ -375,9 +639,18 @@ fn build_grid(
     if cb.len() < chroma_width * chroma_height || cr.len() < chroma_width * chroma_height {
         return Err("The colour planes are shorter than they say".into());
     }
-    let cell = (width / 32).clamp(8, 96);
+    let grid_columns = (settings.grid_columns as usize).max(2);
+    let cell_min = (settings.grid_cell_min as usize).max(2);
+    let mut cell = (width / grid_columns).max(cell_min);
+    if settings.grid_cell_max > 0 {
+        cell = cell.min((settings.grid_cell_max as usize).max(cell_min));
+    }
     let columns = (width + cell - 1) / cell;
     let rows = (height + cell - 1) / cell;
+    let cb_min = i32::from(settings.skin_cb_min);
+    let cb_max = i32::from(settings.skin_cb_max);
+    let cr_min = i32::from(settings.skin_cr_min);
+    let cr_max = i32::from(settings.skin_cr_max);
     let mut means = vec![0u32; columns * rows];
     let mut skin = vec![0.0f64; columns * rows];
     for row in 0..rows {
@@ -412,7 +685,7 @@ fn build_grid(
                     let blue = i32::from(cb[index]);
                     let red = i32::from(cr[index]);
                     skin_count += 1;
-                    if (77..=127).contains(&blue) && (133..=173).contains(&red) {
+                    if (cb_min..=cb_max).contains(&blue) && (cr_min..=cr_max).contains(&red) {
                         skin_hits += 1;
                     }
                 }
@@ -424,7 +697,11 @@ fn build_grid(
             };
         }
     }
-    let histogram = luma_histogram(luma, 32);
+    let histogram = luma_histogram(
+        luma,
+        settings.histogram_bins as usize,
+        settings.histogram_sample_limit as usize,
+    );
     Ok(Grid {
         width: columns,
         height: rows,
@@ -436,11 +713,15 @@ fn build_grid(
 
 /// The luma histogram of a picture over a number of equal bands.
 ///
-/// The picture is measured on a sample of its pixels, so the cost of the
-/// measure does not grow with the size of the recording.
-fn luma_histogram(luma: &[u8], bins: usize) -> Vec<u32> {
+/// When `sample_limit` is zero, every pixel in the luma plane is sampled;
+/// otherwise sampling strides evenly to keep sample count bounded near `sample_limit`.
+fn luma_histogram(luma: &[u8], bins: usize, sample_limit: usize) -> Vec<u32> {
     let bins = bins.clamp(2, 256);
-    let step = (luma.len() / 65_536).max(1);
+    let step = if sample_limit == 0 {
+        1
+    } else {
+        (luma.len() / sample_limit).max(1)
+    };
     let mut counts = vec![0u32; bins];
     let mut sampled = 0u64;
     for &value in luma.iter().step_by(step) {
@@ -465,20 +746,23 @@ struct Subject {
 
 /// The weight of every cell of the grid.
 ///
-/// The motion cue, the saliency cue and the person cue are added together.
-/// A mild centre prior keeps a picture that is busy everywhere from being
-/// read as a subject that is nowhere.
-fn cell_weights(grid: &Grid, previous: Option<&Grid>) -> Vec<f64> {
+/// The motion cue, the saliency cue and the person cue are added together
+/// using the runtime-configured cue weights and center composition prior.
+fn cell_weights(grid: &Grid, previous: Option<&Grid>, settings: &Settings) -> Vec<f64> {
     let mut weights = vec![0.0f64; grid.cells()];
     let columns = grid.width as f64;
     let rows = grid.height as f64;
+    let prior_strength = settings.center_prior.clamp(0.0, 1.0);
+    let prior_base = 1.0 - prior_strength;
     for row in 0..grid.height {
         for column in 0..grid.width {
             let index = grid.cell(column, row);
             let here = grid.luma[index] as f64;
             let motion = match previous {
-                Some(previous) => (here - previous.luma[index] as f64).abs() / 255.0,
-                None => 0.0,
+                Some(previous) if previous.luma.len() == grid.luma.len() => {
+                    (here - previous.luma[index] as f64).abs() / 255.0
+                }
+                _ => 0.0,
             };
             let mut neighbour_total = 0.0;
             let mut neighbour_count = 0.0;
@@ -509,8 +793,11 @@ fn cell_weights(grid: &Grid, previous: Option<&Grid>) -> Vec<f64> {
             let person = grid.skin[index];
             let dx = (column as f64 + 0.5) / columns - 0.5;
             let dy = (row as f64 + 0.5) / rows - 0.5;
-            let prior = 0.70 + 0.30 * (-(dx * dx + dy * dy) * 4.0).exp();
-            weights[index] = (motion * 1.0 + saliency * 0.70 + person * 1.80) * prior;
+            let prior = prior_base + prior_strength * (-(dx * dx + dy * dy) * 4.0).exp();
+            weights[index] = (motion * settings.motion_weight
+                + saliency * settings.saliency_weight
+                + person * settings.person_weight)
+                * prior;
         }
     }
     weights
@@ -518,11 +805,11 @@ fn cell_weights(grid: &Grid, previous: Option<&Grid>) -> Vec<f64> {
 
 /// The subject the weights point at.
 ///
-/// The parts of the picture that carry the greater share of the weight are
+/// The parts of the picture that carry `subject_share` of the total weight are
 /// the subject. The centre of the subject is the weighted middle of every
 /// part of the picture, which moves gently, and its size is the box the
 /// chosen parts fill.
-fn subject_of(weights: &[f64], grid: &Grid) -> Subject {
+fn subject_of(weights: &[f64], grid: &Grid, subject_share: f64) -> Subject {
     let total: f64 = weights.iter().sum();
     if total <= f64::EPSILON {
         return Subject {
@@ -551,6 +838,7 @@ fn subject_of(weights: &[f64], grid: &Grid) -> Subject {
     let mut max_column = 0usize;
     let mut min_row = grid.height;
     let mut max_row = 0usize;
+    let share = subject_share.clamp(0.05, 1.0);
     for index in order {
         taken += weights[index];
         let column = index % grid.width;
@@ -559,7 +847,7 @@ fn subject_of(weights: &[f64], grid: &Grid) -> Subject {
         max_column = max_column.max(column);
         min_row = min_row.min(row);
         max_row = max_row.max(row);
-        if taken >= total * SUBJECT_SHARE {
+        if taken >= total * share {
             break;
         }
     }
@@ -605,9 +893,10 @@ impl Tracker {
         );
         self.measured = Some(measured);
         let followed = self.followed.unwrap_or(measured);
+        let step = speed.clamp(0.0, 1.0);
         let followed = (
-            followed.0 + (measured.0 - followed.0) * speed.clamp(0.02, 1.0),
-            followed.1 + (measured.1 - followed.1) * speed.clamp(0.02, 1.0),
+            followed.0 + (measured.0 - followed.0) * step,
+            followed.1 + (measured.1 - followed.1) * step,
         );
         self.followed = Some(followed);
         followed
@@ -633,9 +922,9 @@ fn fit_box(shape: (f64, f64), box_width: f64, box_height: f64) -> (f64, f64) {
 /// The cut that keeps a subject inside a shape.
 ///
 /// The cut is the widest one the shape allows. It closes in on the subject
-/// only as far as the subject needs, and never past the share that would make
-/// it shake. The cut is placed so the subject sits in the middle of it, and
-/// it never leaves the picture.
+/// only as far as the subject needs, and never past `tightest_share` of the
+/// widest cut the shape allows. The cut is placed so the subject sits in the
+/// middle of it, and it never leaves the picture.
 fn plan_crop(
     shape: (u32, u32),
     source_width: usize,
@@ -643,6 +932,7 @@ fn plan_crop(
     center: (f64, f64),
     subject: (f64, f64),
     margin: f64,
+    tightest_share: f64,
 ) -> Crop {
     let picture_width = source_width as f64;
     let picture_height = source_height as f64;
@@ -653,10 +943,11 @@ fn plan_crop(
     );
     let needed_width = subject.0 * picture_width * (1.0 + 2.0 * margin);
     let needed_height = subject.1 * picture_height * (1.0 + 2.0 * margin);
+    let min_share = tightest_share.clamp(0.05, 1.0);
     let share = if widest > 0.0 && tallest > 0.0 {
         (needed_width / widest)
             .max(needed_height / tallest)
-            .clamp(TIGHTEST_SHARE, 1.0)
+            .clamp(min_share, 1.0)
     } else {
         1.0
     };
@@ -820,10 +1111,14 @@ impl Engine {
         self.report.frames += 1;
         if self.settings.fill == Fill::Blurred {
             // The whole picture is kept, so there is nothing to follow.
+            if self.settings.blur_radius > 0 {
+                return Ok(ReframePlan::FilledWithRadius {
+                    radius: self.settings.blur_radius as usize,
+                });
+            }
             return Ok(ReframePlan::Filled);
         }
-        let grid = build_grid(luma, cb, cr, width, height)?;
-        let chapters = scene_chapters::ChapterSettings::default();
+        let grid = build_grid(luma, cb, cr, width, height, &self.settings)?;
         let cut = match &self.grid {
             Some(previous) => {
                 let distance =
@@ -831,18 +1126,18 @@ impl Engine {
                 let changed = scene_chapters::changed_block_percent(
                     &previous.luma,
                     &grid.luma,
-                    u32::from(chapters.block_change_level),
+                    self.settings.cut_block_level,
                 );
-                distance >= chapters.cut_distance_percent
-                    || changed >= chapters.cut_change_percent
+                distance >= self.settings.cut_distance_percent
+                    || changed >= self.settings.cut_change_percent
             }
             None => false,
         };
         if cut {
             self.report.cuts += 1;
         }
-        let weights = cell_weights(&grid, self.grid.as_ref());
-        let subject = subject_of(&weights, &grid);
+        let weights = cell_weights(&grid, self.grid.as_ref(), &self.settings);
+        let subject = subject_of(&weights, &grid, self.settings.subject_share);
         let center = self.tracker.update(
             subject.center,
             self.settings.smoothing,
@@ -866,6 +1161,7 @@ impl Engine {
                 center,
                 subject.size,
                 self.settings.safe_margin,
+                self.settings.tightest_share,
             ),
         };
         let widest = fit_box(
@@ -905,12 +1201,28 @@ fn shape_box(shape: (u32, u32), source_width: u32, source_height: u32) -> (usize
     )
 }
 
+/// Check whether concrete even pixel dimensions realize `aspect` within
+/// even-pixel quantization (at most 2 pixels on either side and within 5% ratio).
+pub fn dimensions_match_aspect(width: u32, height: u32, aspect: Aspect) -> bool {
+    if width < 2 || height < 2 || aspect.width == 0 || aspect.height == 0 {
+        return false;
+    }
+    let ratio = aspect.ratio();
+    let actual = f64::from(width) / f64::from(height);
+    let expected_w = f64::from(height) * ratio;
+    let expected_h = f64::from(width) / ratio;
+    let pixel_ok =
+        (f64::from(width) - expected_w).abs() <= 2.0 || (f64::from(height) - expected_h).abs() <= 2.0;
+    let rel_err = (actual - ratio).abs() / ratio;
+    pixel_ok && rel_err <= 0.05
+}
+
 /// The size the pictures are written at.
 ///
-/// The shape decides the size when the request does not name one. The size is
-/// then the widest picture of that shape that fits inside the source, so the
-/// picture is never scaled up for nothing and the written picture never
-/// carries a bar.
+/// The shape always governs the aspect ratio of the written picture. When both
+/// `output_width` and `output_height` are given, the requested shape is fitted
+/// inside that bounding box so the written picture never stretches or breaks
+/// the requested aspect ratio.
 pub fn output_size(settings: &Settings, source: (u32, u32)) -> R<(u32, u32)> {
     let (source_width, source_height) = (source.0 & !1, source.1 & !1);
     if source_width < 16 || source_height < 16 {
@@ -921,25 +1233,59 @@ pub fn output_size(settings: &Settings, source: (u32, u32)) -> R<(u32, u32)> {
         return Err("The shape needs both sides".into());
     }
     let ratio = aspect.ratio();
-    match (settings.output_width, settings.output_height) {
+    let (out_width, out_height) = match (settings.output_width, settings.output_height) {
         (0, 0) => {
             let (width, height) = shape_box(
                 (aspect.width, aspect.height),
                 source_width,
                 source_height,
             );
-            Ok((width as u32, height as u32))
+            (width as u32, height as u32)
         }
         (width, 0) => {
-            let height = (f64::from(width) / ratio).round() as u32;
-            Ok((width.max(2) & !1, height.max(2) & !1))
+            let w = width & !1;
+            let h_raw = (f64::from(w) / ratio).round();
+            if !h_raw.is_finite() || h_raw < 16.0 || h_raw > f64::from(u32::MAX) {
+                return Err(format!(
+                    "Requested output_width {width} cannot represent aspect {}",
+                    aspect.label()
+                ));
+            }
+            (w, (h_raw as u32) & !1)
         }
         (0, height) => {
-            let width = (f64::from(height) * ratio).round() as u32;
-            Ok((width.max(2) & !1, height.max(2) & !1))
+            let h = height & !1;
+            let w_raw = (f64::from(h) * ratio).round();
+            if !w_raw.is_finite() || w_raw < 16.0 || w_raw > f64::from(u32::MAX) {
+                return Err(format!(
+                    "Requested output_height {height} cannot represent aspect {}",
+                    aspect.label()
+                ));
+            }
+            ((w_raw as u32) & !1, h)
         }
-        (width, height) => Ok((width.max(2) & !1, height.max(2) & !1)),
+        (width, height) => {
+            let (fit_w, fit_h) = shape_box(
+                (aspect.width, aspect.height),
+                width & !1,
+                height & !1,
+            );
+            (fit_w as u32, fit_h as u32)
+        }
+    };
+    if out_width < 16 || out_height < 16 {
+        return Err(format!(
+            "Resolved output size {out_width}x{out_height} for aspect {} is below the 16px minimum",
+            aspect.label()
+        ));
     }
+    if !dimensions_match_aspect(out_width, out_height, aspect) {
+        return Err(format!(
+            "Resolved output size {out_width}x{out_height} cannot faithfully represent aspect {}",
+            aspect.label()
+        ));
+    }
+    Ok((out_width, out_height))
 }
 
 /// The shapes the surfaces offer.
@@ -953,34 +1299,79 @@ pub const ASPECT_CHOICES: [&str; 8] = [
 /// The ways a picture can fill a shape.
 pub const FILL_CHOICES: [&str; 2] = ["crop", "blur"];
 
+/// Supported output container choices.
+pub const CONTAINER_CHOICES: [&str; 3] = ["auto", "mp4", "mkv"];
+
 /// The fields a reframe request carries.
 ///
 /// A request that names another field is refused by name, so a mistake in the
 /// spelling is heard instead of being ignored.
-pub const FIELDS: [&str; 10] = [
+pub const FIELDS: [&str; 31] = [
     "source",
     "output",
     "aspect",
     "fill",
+    "container",
     "tracking_speed",
     "smoothing",
     "safe_margin",
     "output_width",
     "output_height",
+    "bitrate_kbps",
+    "blur_radius",
+    "tightest_share",
+    "subject_share",
+    "grid_columns",
+    "grid_cell_min",
+    "grid_cell_max",
+    "skin_cb_min",
+    "skin_cb_max",
+    "skin_cr_min",
+    "skin_cr_max",
+    "histogram_bins",
+    "histogram_sample_limit",
+    "motion_weight",
+    "saliency_weight",
+    "person_weight",
+    "center_prior",
+    "cut_distance_percent",
+    "cut_change_percent",
+    "cut_block_level",
     "keyframes",
 ];
 
 /// The fields a saved default may hold.
 ///
 /// A saved default holds the choices the user made and never a file.
-pub const DEFAULT_FIELDS: [&str; 8] = [
+pub const DEFAULT_FIELDS: [&str; 29] = [
     "aspect",
     "fill",
+    "container",
     "tracking_speed",
     "smoothing",
     "safe_margin",
     "output_width",
     "output_height",
+    "bitrate_kbps",
+    "blur_radius",
+    "tightest_share",
+    "subject_share",
+    "grid_columns",
+    "grid_cell_min",
+    "grid_cell_max",
+    "skin_cb_min",
+    "skin_cb_max",
+    "skin_cr_min",
+    "skin_cr_max",
+    "histogram_bins",
+    "histogram_sample_limit",
+    "motion_weight",
+    "saliency_weight",
+    "person_weight",
+    "center_prior",
+    "cut_distance_percent",
+    "cut_change_percent",
+    "cut_block_level",
     "keyframes",
 ];
 
@@ -1016,16 +1407,50 @@ fn number(value: &Value, name: &str, low: f64, high: f64) -> R<Option<f64>> {
     }
 }
 
-/// Read a whole number the operation holds.
-fn whole(value: &Value, name: &str, largest: u64) -> R<Option<u64>> {
+/// Read a finite non-negative number with no upper cap.
+fn non_negative_number(value: &Value, name: &str) -> R<Option<f64>> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let number = raw
+                .as_f64()
+                .ok_or_else(|| format!("The {name} must be a number"))?;
+            if !number.is_finite() || number < 0.0 {
+                return Err(format!("The {name} must be a non-negative number").into());
+            }
+            Ok(Some(number))
+        }
+    }
+}
+
+/// Read a whole number in `[low, u32::MAX]` with no artificial dimension cap.
+fn whole_u32(value: &Value, name: &str, low: u32) -> R<Option<u32>> {
     match value.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(raw) => {
             let number = raw
                 .as_u64()
                 .ok_or_else(|| format!("The {name} must be a whole number"))?;
-            if number > largest {
-                return Err(format!("The {name} must not be above {largest}").into());
+            if number < u64::from(low) || number > u64::from(u32::MAX) {
+                return Err(format!(
+                    "The {name} must be a whole number of at least {low}"
+                ));
+            }
+            Ok(Some(number as u32))
+        }
+    }
+}
+
+/// Read a whole number bounded by a physical/byte/percentage domain `[low, high]`.
+fn whole_bounded(value: &Value, name: &str, low: u64, high: u64) -> R<Option<u64>> {
+    match value.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let number = raw
+                .as_u64()
+                .ok_or_else(|| format!("The {name} must be a whole number"))?;
+            if !(low..=high).contains(&number) {
+                return Err(format!("The {name} must sit between {low} and {high}").into());
             }
             Ok(Some(number))
         }
@@ -1108,10 +1533,152 @@ pub fn operation(x: &Value) -> R<Value> {
     reframe(&options)
 }
 
+/// Removes a temporary staging file when dropped.
+struct StageGuard(PathBuf);
+
+impl Drop for StageGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn staging_mp4_path(output: &std::path::Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stem = output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("reframe");
+    let name = format!(".{stem}.reframe-stage-{}-{stamp}.mp4", std::process::id());
+    match output.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+struct VerifiedOutput {
+    width: u32,
+    height: u32,
+    frames: u64,
+    audio_tracks: usize,
+    chapters: usize,
+    bytes: u64,
+}
+
+fn verify_written_output(
+    output: &std::path::Path,
+    container: ResolvedContainer,
+    expected_size: (u32, u32),
+    aspect: Aspect,
+) -> R<VerifiedOutput> {
+    use std::io::Read;
+    let mut header = [0u8; 12];
+    let mut file = std::fs::File::open(output)
+        .map_err(|e| format!("Cannot read back reframed output {}: {e}", output.display()))?;
+    let bytes = file
+        .metadata()
+        .map_err(|e| format!("Cannot stat reframed output {}: {e}", output.display()))?
+        .len();
+    file.read_exact(&mut header)
+        .map_err(|e| format!("Reframed output {} is truncated: {e}", output.display()))?;
+
+    let (actual_width, actual_height, actual_frames, audio_tracks, chapters) = match container {
+        ResolvedContainer::Mp4 => {
+            if &header[4..8] != b"ftyp" {
+                return Err(format!(
+                    "Output {} did not produce a valid MP4 container (missing ftyp box)",
+                    output.display()
+                ));
+            }
+            let tracks = crate::media_pipeline::mp4::read_tracks(output)?;
+            let video = tracks
+                .iter()
+                .find(|track| track.is_video())
+                .ok_or("Written MP4 output has no video track")?;
+            let audio_tracks = tracks.iter().filter(|track| track.is_audio()).count();
+            let chapters = crate::media_pipeline::mp4::read_chapters(output)
+                .map(|markers| markers.len())
+                .unwrap_or(0);
+            (
+                video.width,
+                video.height,
+                video.sizes.len() as u64,
+                audio_tracks,
+                chapters,
+            )
+        }
+        ResolvedContainer::Mkv => {
+            if header[0..4] != [0x1A, 0x45, 0xDF, 0xA3] {
+                return Err(format!(
+                    "Output {} did not produce a valid Matroska container (missing EBML header)",
+                    output.display()
+                ));
+            }
+            let demuxed = crate::media_pipeline::mkv::read_mkv_media(output)?;
+            let video = demuxed
+                .tracks
+                .iter()
+                .find(|track| track.track_type == 1)
+                .ok_or("Written Matroska output has no video track")?;
+            let video_frames = demuxed
+                .blocks
+                .iter()
+                .filter(|blk| blk.track_number == video.track_number)
+                .count() as u64;
+            let audio_tracks = demuxed
+                .tracks
+                .iter()
+                .filter(|track| track.track_type == 2)
+                .count();
+            let chapters = demuxed.chapters.len();
+            (
+                video.width,
+                video.height,
+                video_frames,
+                audio_tracks,
+                chapters,
+            )
+        }
+    };
+
+    let probed = crate::media_pipeline::probe(output)?;
+    if probed.size != (actual_width, actual_height) {
+        return Err(format!(
+            "Reframed output probe size {}x{} disagreed with container track size {}x{}",
+            probed.size.0, probed.size.1, actual_width, actual_height
+        ));
+    }
+    if (actual_width, actual_height) != expected_size {
+        return Err(format!(
+            "Reframed output size {}x{} did not match planned {}x{}",
+            actual_width, actual_height, expected_size.0, expected_size.1
+        ));
+    }
+    if !dimensions_match_aspect(actual_width, actual_height, aspect) {
+        return Err(format!(
+            "Reframed output size {}x{} does not match requested aspect {}",
+            actual_width,
+            actual_height,
+            aspect.label()
+        ));
+    }
+    Ok(VerifiedOutput {
+        width: actual_width,
+        height: actual_height,
+        frames: actual_frames,
+        audio_tracks,
+        chapters,
+        bytes,
+    })
+}
+
 /// Reframe one file and write the result.
 fn reframe(options: &Options) -> R<Value> {
     let source = &options.source;
     let output = &options.output;
+    let container = resolve_container(options.settings.container, output)?;
     if !source.exists() {
         return Err(format!("The source {} is not there", source.display()).into());
     }
@@ -1143,11 +1710,21 @@ fn reframe(options: &Options) -> R<Value> {
             driven.borrow_mut().decide(luma, cb, cr, width, height)
         });
     let mut progress = |_fraction: f32| Ok(());
+
+    let stage_guard = match container {
+        ResolvedContainer::Mp4 => None,
+        ResolvedContainer::Mkv => Some(StageGuard(staging_mp4_path(output))),
+    };
+    let encode_target = stage_guard
+        .as_ref()
+        .map(|g| g.0.as_path())
+        .unwrap_or_else(|| output.as_path());
+
     let mut request = crate::media_pipeline::EncodeRequest {
         source,
-        output,
+        output: encode_target,
         height: out_height,
-        bitrate_kbps: 0,
+        bitrate_kbps: settings.bitrate_kbps,
         tags: crate::media_pipeline::MediaTags::default(),
         chapters: Vec::new(),
         cleanup: crate::media_pipeline::cleanup::Cleanup::default(),
@@ -1165,40 +1742,57 @@ fn reframe(options: &Options) -> R<Value> {
         progress: &mut progress,
     };
     crate::media_pipeline::transcode(&mut request)?;
+
+    if container == ResolvedContainer::Mkv {
+        let staged = stage_guard
+            .as_ref()
+            .expect("MKV staging guard")
+            .0
+            .as_path();
+        crate::media_pipeline::mkv::remux_mp4_to_mkv(
+            staged,
+            output,
+            "",
+            &crate::media_pipeline::profile::Colour::default(),
+            |_| Ok(()),
+        )?;
+    }
+    drop(stage_guard);
+
     let report = engine.borrow().report().clone();
-    // The written file is read back, so the receipt tells the truth about
-    // what was kept. The reader that counts the sound tracks and the markers
-    // reads MP4 files.
-    let written = crate::media_pipeline::mp4::read_tracks(output).ok();
-    let audio_tracks = written
-        .as_ref()
-        .map(|tracks| tracks.iter().filter(|track| track.is_audio()).count());
-    let chapters = crate::media_pipeline::mp4::read_chapters(output)
-        .ok()
-        .map(|markers| markers.len());
-    let summary = format!(
-        "Reframed to {}  ·  {}x{}  ·  {} pictures",
-        settings.aspect.name(),
-        out_width,
-        out_height,
+    let verified = verify_written_output(output, container, (out_width, out_height), settings.aspect)?;
+    let frames = if verified.frames > 0 {
+        verified.frames
+    } else {
         report.frames
+    };
+    let summary = format!(
+        "Reframed to {} ({})  ·  {}x{}  ·  {} pictures",
+        settings.aspect.name(),
+        container.label().to_uppercase(),
+        verified.width,
+        verified.height,
+        frames
     );
     Ok(json!({
         "operation": "auto_reframe",
         "source": source.display().to_string(),
         "output": output.display().to_string(),
+        "container": container.label(),
+        "output_bytes": verified.bytes,
         "shape": settings.aspect.name(),
         "aspect": format!("{}:{}", shape.0, shape.1),
+        "actual_aspect_ratio": f64::from(verified.width) / f64::from(verified.height),
         "fill": settings.fill.label(),
-        "width": out_width,
-        "height": out_height,
+        "width": verified.width,
+        "height": verified.height,
         "source_width": source_size.0,
         "source_height": source_size.1,
-        "frames": report.frames,
+        "frames": frames,
         "cuts": report.cuts,
         "average_tightness": report.average_tightness,
-        "audio_tracks": audio_tracks,
-        "chapters": chapters,
+        "audio_tracks": verified.audio_tracks,
+        "chapters": verified.chapters,
         "frame_rate": format!("{}:{}", frame_rate.0, frame_rate.1),
         "settings": settings.to_json(),
         "summary": summary,
@@ -1238,7 +1832,15 @@ mod tests {
 
     #[test]
     fn a_picture_of_one_shape_is_cut_to_another() {
-        let crop = plan_crop((9, 16), 1920, 1080, (0.5, 0.5), (1.0, 1.0), 0.08);
+        let crop = plan_crop(
+            (9, 16),
+            1920,
+            1080,
+            (0.5, 0.5),
+            (1.0, 1.0),
+            0.08,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         assert_eq!(crop.width, 608);
         assert_eq!(crop.height, 1080);
         assert_eq!(crop.x, 656);
@@ -1247,7 +1849,15 @@ mod tests {
 
     #[test]
     fn a_wider_shape_cuts_the_top_and_the_bottom() {
-        let crop = plan_crop((16, 9), 1024, 768, (0.5, 0.5), (1.0, 1.0), 0.08);
+        let crop = plan_crop(
+            (16, 9),
+            1024,
+            768,
+            (0.5, 0.5),
+            (1.0, 1.0),
+            0.08,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         assert_eq!(crop.width, 1024);
         assert_eq!(crop.height, 576);
         assert_eq!(crop.x, 0);
@@ -1259,7 +1869,15 @@ mod tests {
         // A small subject is held with the margin around it, so the cut is
         // narrower than the widest one the shape allows and the subject
         // still sits inside it.
-        let crop = plan_crop((9, 16), 1920, 1080, (0.5, 0.5), (0.2, 0.4), 0.08);
+        let crop = plan_crop(
+            (9, 16),
+            1920,
+            1080,
+            (0.5, 0.5),
+            (0.2, 0.4),
+            0.08,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         let subject = 0.2 * 1920.0 * (1.0 + 2.0 * 0.08);
         // The sides are whole even pixels, so the cut can sit a pixel under
         // the width the margin asks for.
@@ -1277,10 +1895,26 @@ mod tests {
 
     #[test]
     fn the_cut_never_leaves_the_picture() {
-        let crop = plan_crop((9, 16), 1920, 1080, (0.0, 0.0), (0.2, 0.4), 0.08);
+        let crop = plan_crop(
+            (9, 16),
+            1920,
+            1080,
+            (0.0, 0.0),
+            (0.2, 0.4),
+            0.08,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         assert_eq!(crop.x, 0);
         assert_eq!(crop.y, 0);
-        let crop = plan_crop((9, 16), 1920, 1080, (1.0, 1.0), (0.2, 0.4), 0.08);
+        let crop = plan_crop(
+            (9, 16),
+            1920,
+            1080,
+            (1.0, 1.0),
+            (0.2, 0.4),
+            0.08,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         assert_eq!(crop.x + crop.width, 1920);
         assert_eq!(crop.y + crop.height, 1080);
     }
@@ -1288,7 +1922,15 @@ mod tests {
     #[test]
     fn a_cut_always_starts_on_an_even_pixel() {
         // A small picture whose centred cut would land on an odd pixel.
-        let crop = plan_crop((9, 16), 64, 32, (0.5, 0.5), (1.0, 1.0), 0.08);
+        let crop = plan_crop(
+            (9, 16),
+            64,
+            32,
+            (0.5, 0.5),
+            (1.0, 1.0),
+            0.08,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         assert_eq!(crop.x % 2, 0, "the cut starts on an even pixel");
         assert_eq!(crop.y % 2, 0, "the cut starts on an even pixel");
         assert!(
@@ -1303,11 +1945,30 @@ mod tests {
 
     #[test]
     fn the_cut_closes_in_on_the_subject_but_never_too_far() {
-        let wide = plan_crop((9, 16), 1920, 1080, (0.5, 0.5), (1.0, 1.0), 0.0);
+        let wide = plan_crop(
+            (9, 16),
+            1920,
+            1080,
+            (0.5, 0.5),
+            (1.0, 1.0),
+            0.0,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         assert_eq!(wide.width, 608);
-        let narrow = plan_crop((9, 16), 1920, 1080, (0.5, 0.5), (0.05, 0.05), 0.0);
+        let narrow = plan_crop(
+            (9, 16),
+            1920,
+            1080,
+            (0.5, 0.5),
+            (0.05, 0.05),
+            0.0,
+            DEFAULT_TIGHTEST_SHARE,
+        );
         assert!(narrow.width < wide.width);
-        assert!(narrow.width as f64 >= 608.0 * TIGHTEST_SHARE - 1.0);
+        assert!(narrow.width as f64 >= 608.0 * DEFAULT_TIGHTEST_SHARE - 1.0);
+        // Tightest share is runtime-configurable: a tighter bound closes in further.
+        let tighter = plan_crop((9, 16), 1920, 1080, (0.5, 0.5), (0.05, 0.05), 0.0, 0.25);
+        assert!(tighter.width < narrow.width);
     }
 
     #[test]
@@ -1433,6 +2094,22 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(output_size(&settings, (1920, 1080)).unwrap(), (1920, 1080));
+        // Mismatched bounding box (9:16 inside 240x240) preserves the requested 9:16 shape.
+        let settings = Settings {
+            aspect: Aspect { width: 9, height: 16 },
+            output_width: 240,
+            output_height: 240,
+            ..Settings::default()
+        };
+        assert_eq!(output_size(&settings, (320, 240)).unwrap(), (134, 240));
+        // Dimensions above 8K have no artificial hard cap.
+        let settings = Settings {
+            aspect: Aspect { width: 16, height: 9 },
+            output_width: 15360,
+            output_height: 8640,
+            ..Settings::default()
+        };
+        assert_eq!(output_size(&settings, (1920, 1080)).unwrap(), (15360, 8640));
     }
 
     #[test]
@@ -1494,10 +2171,42 @@ mod tests {
         assert!(validate_defaults(&json!({ "aspect": "9:16" })).is_ok());
         assert!(validate_defaults(&json!({ "aspect": "wide" })).is_err());
         assert!(validate_defaults(&json!({ "fill": "stretch" })).is_err());
+        assert!(validate_defaults(&json!({ "container": "mkv" })).is_ok());
+        assert!(validate_defaults(&json!({ "container": "avi" })).is_err());
         assert!(validate_defaults(&json!({ "tracking_speed": 1.4 })).is_err());
         assert!(validate_defaults(&json!({ "smoothing": -0.1 })).is_err());
         assert!(validate_defaults(&json!({ "safe_margin": 0.6 })).is_err());
-        assert!(validate_defaults(&json!({ "output_width": 9000 })).is_err());
+        // No hard 8K dimension cap: 9000 and 15360 are valid whole dimensions.
+        assert!(validate_defaults(&json!({ "output_width": 9000, "output_height": 16000 })).is_ok());
+        // Sub-minimum positive dimensions are refused.
+        assert!(validate_defaults(&json!({ "output_width": 8 })).is_err());
+        // Detector parameters are configurable and validated.
+        assert!(validate_defaults(&json!({
+            "tightest_share": 0.35,
+            "subject_share": 0.40,
+            "grid_columns": 48,
+            "grid_cell_min": 4,
+            "grid_cell_max": 0,
+            "skin_cb_min": 70,
+            "skin_cb_max": 130,
+            "skin_cr_min": 130,
+            "skin_cr_max": 180,
+            "histogram_bins": 64,
+            "histogram_sample_limit": 0,
+            "motion_weight": 2.5,
+            "saliency_weight": 1.2,
+            "person_weight": 0.5,
+            "center_prior": 0.15,
+            "cut_distance_percent": 40,
+            "cut_change_percent": 25,
+            "cut_block_level": 18,
+            "blur_radius": 24,
+            "bitrate_kbps": 12000,
+        }))
+        .is_ok());
+        assert!(validate_defaults(&json!({ "skin_cb_min": 150, "skin_cb_max": 100 })).is_err());
+        assert!(validate_defaults(&json!({ "grid_cell_min": 32, "grid_cell_max": 16 })).is_err());
+        assert!(validate_defaults(&json!({ "motion_weight": -1.0 })).is_err());
         assert!(validate_defaults(&json!({
             "keyframes": [{ "time_ms": 0, "center_x": 0.5, "center_y": 0.5, "width": 0.5, "height": 0.5 }],
         }))
@@ -1539,10 +2248,75 @@ mod tests {
         let request = json!({
             "source": "/tmp/in.mp4",
             "output": "/tmp/out.mp4",
-            "output_width": 9000,
+            "output_width": 10,
         });
-        let error = parse_options(&request, true).expect_err("a width that is too wide is refused");
+        let error = parse_options(&request, true).expect_err("a width below 16 is refused");
         assert!(error.contains("output_width"), "{error}");
+    }
+
+    #[test]
+    fn detector_cue_weights_and_skin_thresholds_steer_the_subject() {
+        // Left side has skin-tone chroma; right side has high luma contrast.
+        let width = 320usize;
+        let height = 240usize;
+        let (mut y, mut cb, mut cr) = grey(width, height, 60);
+        for row in 60..180 {
+            for col in 240..300 {
+                y[row * width + col] = 240;
+            }
+        }
+        for row in 30..90 {
+            for col in 10..40 {
+                let idx = row * (width / 2) + col;
+                cb[idx] = 100;
+                cr[idx] = 150;
+            }
+        }
+        let skin_focused = Settings {
+            tracking_speed: 1.0,
+            smoothing: 0.0,
+            saliency_weight: 0.0,
+            motion_weight: 0.0,
+            person_weight: 4.0,
+            center_prior: 0.0,
+            ..Settings::default()
+        };
+        let mut engine_skin = Engine::new(skin_focused, (25, 1));
+        let ReframePlan::Crop { x: skin_x, .. } = engine_skin.decide(&y, &cb, &cr, width, height).unwrap() else {
+            panic!("expected crop");
+        };
+        let saliency_focused = Settings {
+            tracking_speed: 1.0,
+            smoothing: 0.0,
+            saliency_weight: 4.0,
+            motion_weight: 0.0,
+            person_weight: 0.0,
+            center_prior: 0.0,
+            ..Settings::default()
+        };
+        let mut engine_saliency = Engine::new(saliency_focused, (25, 1));
+        let ReframePlan::Crop { x: sal_x, .. } = engine_saliency.decide(&y, &cb, &cr, width, height).unwrap() else {
+            panic!("expected crop");
+        };
+        assert!(
+            skin_x + 40 < sal_x,
+            "tuning cue weights must move the chosen crop: skin_x={skin_x}, sal_x={sal_x}"
+        );
+    }
+
+    #[test]
+    fn container_resolution_accepts_mp4_mkv_and_refuses_mismatches() {
+        assert_eq!(
+            resolve_container(OutputContainer::Auto, std::path::Path::new("out.mp4")).unwrap(),
+            ResolvedContainer::Mp4
+        );
+        assert_eq!(
+            resolve_container(OutputContainer::Auto, std::path::Path::new("out.mkv")).unwrap(),
+            ResolvedContainer::Mkv
+        );
+        assert!(resolve_container(OutputContainer::Mp4, std::path::Path::new("out.mkv")).is_err());
+        assert!(resolve_container(OutputContainer::Mkv, std::path::Path::new("out.mp4")).is_err());
+        assert!(resolve_container(OutputContainer::Auto, std::path::Path::new("out.avi")).is_err());
     }
 
     #[test]

@@ -46,9 +46,7 @@ use super::analysis::{analyze_frame, find_playing_content, AudioChunk, FrameAnal
 use super::automation::{
     AutomationController, AutomationEvent, AutomationPolicy, CapturePhase, StopReason,
 };
-use super::config::{BasicSettings, EngineSettings, MonitorFocus};
-#[cfg(windows)]
-use super::config::EncoderPreference;
+use super::config::{BasicSettings, EncoderPreference, EngineSettings, MonitorFocus};
 #[cfg(windows)]
 use super::engine::EngineMode;
 #[cfg(windows)]
@@ -1349,6 +1347,10 @@ impl BasicHandle {
         self.frames.load(Ordering::Relaxed)
     }
 
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
     /// The pause controller shared with the recording loop.
     pub fn pause_controller(&self) -> Arc<Mutex<PauseController>> {
         self.pause.clone()
@@ -1382,8 +1384,9 @@ pub struct BasicSummary {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 enum BasicWriterBackend {
-    Mf(disc_os_ffi::capture_win::Mp4SinkWriter),
+    Mf(disc_os_ffi::capture_win::Mp4SinkWriter, crate::recording_recovery_prompt::Recording),
     Container(crate::container_recording::ContainerMediaSink),
 }
 
@@ -1617,8 +1620,12 @@ pub fn start_basic_capture_with_pause(
         let wasapi = win::WasapiLoopback::open();
         let mut session = BasicSession::new(&settings.basic);
         session.set_model(load_sr_model());
+        if !settings.basic.auto_start {
+            session.start_manual();
+        }
         let mut recorder: Option<BasicRecorder> = None;
         let mut last_output: Option<PathBuf> = None;
+        let mut last_backend: Option<String> = None;
         let mut last_stop_reason = None;
         let session_started = Arc::new(Instant::now());
         let frame_interval = Duration::from_nanos(1_000_000_000 / fps as u64);
@@ -1765,7 +1772,7 @@ pub fn start_basic_capture_with_pause(
                 }
                 _ => {}
             }
-            if open_new {
+            if open_new || (recorder.is_none() && result.output.is_some()) {
                 // The encoder geometry follows the first recorded frame, so
                 // the crop and any upscale planned for it are what gets
                 // encoded; later frames are fitted to it.
@@ -1778,14 +1785,14 @@ pub fn start_basic_capture_with_pause(
                 // settings, at the geometry the first recorded frame carried.
                 let video = settings::video_settings(
                     &settings,
-                    EngineMode::Basic,
+                    EngineMode::Standard,
                     geometry.0 as u32,
                     geometry.1 as u32,
                     EncodePixelFormat::Nv12,
                 );
-                let audio = settings::audio_tracks(&settings, EngineMode::Basic);
+                let audio = settings::audio_tracks(&settings, EngineMode::Standard);
                 let cfr = !settings.basic.timing.trim().eq_ignore_ascii_case("vfr");
-                recorder = Some(open_basic_recorder(
+                let opened = open_basic_recorder(
                     &out_dir,
                     session.episode_title(),
                     &video,
@@ -1794,7 +1801,14 @@ pub fn start_basic_capture_with_pause(
                     encoder,
                     &settings.basic.container,
                     &pause_c,
-                )?);
+                )?;
+                if let BasicWriterBackend::Container(ref sink) = opened.writer {
+                    last_backend = Some(format!(
+                        "Monitor region capture (GDI) + WASAPI loopback + {}",
+                        sink.video_encoder_label()
+                    ));
+                }
+                recorder = Some(opened);
             }
 
             let (paused, resume_key, recorded_hns) = {
@@ -1831,7 +1845,7 @@ pub fn start_basic_capture_with_pause(
                     if !pcm.is_empty() {
                         let sample_frames = (pcm.len() / 4) as u64;
                         match &mut rec.writer {
-                            BasicWriterBackend::Mf(mf) => {
+                            BasicWriterBackend::Mf(mf, _) => {
                                 let a_ts = (rec.audio_samples_written * 10_000_000 / 48000) as i64;
                                 let a_dur = (sample_frames * 10_000_000 / 48000) as i64;
                                 mf.write_audio(&pcm, a_ts, a_dur)?;
@@ -1864,8 +1878,9 @@ pub fn start_basic_capture_with_pause(
             output: last_output.unwrap_or_else(|| out_dir.clone()),
             frames: frames_c.load(Ordering::Relaxed),
             duration_ms,
-            backend: "Monitor region capture (GDI) + WASAPI loopback + Media Foundation H.264/AAC"
-                .into(),
+            backend: last_backend.unwrap_or_else(|| {
+                "Monitor region capture (GDI) + WASAPI loopback + H.264/AAC".into()
+            }),
             last_stop_reason,
         })
     });
@@ -1893,7 +1908,6 @@ fn open_basic_recorder(
     container: &str,
     pause: &Arc<Mutex<PauseController>>,
 ) -> R<BasicRecorder> {
-    use disc_os_ffi::capture_win as win;
     fs::create_dir_all(out_dir)
         .map_err(|e| format!("Cannot create the capture folder {}: {e}", out_dir.display()))?;
     let parsed_container = crate::container_recording::RecordingContainer::parse(container)
@@ -1905,64 +1919,29 @@ fn open_basic_recorder(
     let live_settings = live_chapter_markers::LiveSettings::from_registry(
         registry.as_ref().unwrap_or(&crate::settings_registry::SettingsRegistry::default()),
     );
-    let needs_split = !live_settings.split_mode.trim().is_empty()
-        && !live_settings.split_mode.eq_ignore_ascii_case("none");
-    let (writer, markers) = if parsed_container == crate::container_recording::RecordingContainer::Mp4
-        && !needs_split
-    {
-        let mut mf = win::Mp4SinkWriter::create()?;
-        match encoder {
-            EncoderPreference::Hardware => mf.enable_hardware_transforms()?,
-            EncoderPreference::Auto | EncoderPreference::Software => {
-                let _ = mf.enable_hardware_transforms();
-            }
-        }
-        mf.open_url(&out)?;
-        mf.configure_video(video)?;
-        mf.configure_audio_tracks(audio)?;
-        mf.begin_writing()?;
-        // Register the live marker session only after the writer succeeds so a
-        // failed open cannot leave global CURRENT populated.
-        let markers = live_chapter_markers::LiveMarkerSession::start(
-            out.clone(),
-            live_settings,
-        )?;
-        live_chapter_markers::attach_pause_controller(&markers, pause);
-        {
-            let mut held = markers
-                .lock()
-                .map_err(|_| "The marker session is busy".to_owned())?;
-            held.set_split_supported(false);
-            held.begin_segment(out.clone(), 0);
-        }
-        live_chapter_markers::register(markers.clone());
-        (
-            BasicWriterBackend::Mf(mf),
-            Some(live_chapter_markers::LiveSessionGuard::new(markers)),
-        )
-    } else {
-        let a_fmt = audio.first().map(|a| (a.sample_rate, a.channels as usize));
-        let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
-            parsed_container,
-            width,
-            height,
-            (video.fps.max(1), 1),
-            (video.bitrate_bps / 1_000).max(64) as u32,
-            a_fmt,
-        );
-        if let Some(reg) = registry.as_ref() {
-            let _ = opts.apply_registry(reg);
-        }
-        opts.container = parsed_container;
-        let mut sink = crate::container_recording::ContainerMediaSink::create(&out, opts)?;
-        let markers = live_chapter_markers::LiveMarkerSession::start(
-            out.clone(),
-            live_settings,
-        )?;
-        live_chapter_markers::attach_pause_controller(&markers, pause);
-        sink.attach_markers(markers)?;
-        (BasicWriterBackend::Container(sink), None)
-    };
+    let a_fmt = audio.first().map(|a| (a.sample_rate, a.channels as usize));
+    let opts = build_basic_container_options(
+        parsed_container,
+        width,
+        height,
+        video.fps,
+        (video.bitrate_bps / 1_000).max(64) as u32,
+        a_fmt,
+        cfr,
+        encoder,
+        video.codec.as_str(),
+        video.rate_control.as_str(),
+        video.keyframe_interval_frames,
+        registry.as_ref(),
+    )?;
+    let mut sink = crate::recording_recovery_prompt::open_container(&out, opts)?;
+    let markers = live_chapter_markers::LiveMarkerSession::start(
+        out.clone(),
+        live_settings,
+    )?;
+    live_chapter_markers::attach_pause_controller(&markers, pause);
+    sink.attach_markers(markers)?;
+    let (writer, markers) = (BasicWriterBackend::Container(sink), None);
     Ok(BasicRecorder {
         writer,
         output: out,
@@ -1977,6 +1956,60 @@ fn open_basic_recorder(
         nv12: vec![0u8; width * height * 3 / 2],
         markers,
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_basic_container_options(
+    container: crate::container_recording::RecordingContainer,
+    width: usize,
+    height: usize,
+    fps: u32,
+    video_bitrate_kbps: u32,
+    audio_format: Option<(u32, usize)>,
+    cfr: bool,
+    encoder: EncoderPreference,
+    video_codec: &str,
+    rate_control: &str,
+    keyframe_interval_frames: u32,
+    registry: Option<&crate::settings_registry::SettingsRegistry>,
+) -> R<crate::container_recording::ContainerEncodeOptions> {
+    let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+        container,
+        width,
+        height,
+        (fps.max(1), 1),
+        video_bitrate_kbps.max(64),
+        audio_format,
+    );
+    if let Some(reg) = registry {
+        let _ = opts.apply_registry(reg);
+    }
+    opts.container = container;
+    opts.cfr = cfr;
+    let mapped_encoder = map_container_encoder_preference(encoder);
+    if mapped_encoder != crate::container_recording::ContainerEncoderPreference::Auto {
+        opts.encoder_preference = mapped_encoder;
+    }
+    opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(video_codec)?;
+    opts.rate_control = rate_control.to_owned();
+    if keyframe_interval_frames > 0 {
+        opts.keyframe_interval_frames = keyframe_interval_frames;
+    }
+    Ok(opts)
+}
+
+fn map_container_encoder_preference(
+    preference: EncoderPreference,
+) -> crate::container_recording::ContainerEncoderPreference {
+    match preference {
+        EncoderPreference::Auto => crate::container_recording::ContainerEncoderPreference::Auto,
+        EncoderPreference::Software => {
+            crate::container_recording::ContainerEncoderPreference::Software
+        }
+        EncoderPreference::Hardware => {
+            crate::container_recording::ContainerEncoderPreference::Hardware
+        }
+    }
 }
 
 /// Finalise a recording, keeping the last finished file: an idle recorder
@@ -2001,12 +2034,13 @@ fn finish_basic_recorder(recorder: Option<BasicRecorder>) -> R<Option<PathBuf>> 
                 ..
             } = rec;
             match writer {
-                BasicWriterBackend::Mf(mf) => {
+                BasicWriterBackend::Mf(mf, mut journal) => {
                     // If `mf.finalize()` fails, `markers` (`LiveSessionGuard`)
                     // drops automatically, marking the session stopped and
                     // clearing global `CURRENT`.
                     mf.finalize()?;
                     tag_captured_mp4(&output);
+                    journal.finish();
                     if let Some(guard) = markers {
                         guard.finalize(&output)?;
                     }
@@ -2046,7 +2080,7 @@ fn write_basic_video(rec: &mut BasicRecorder, frame: &Frame, now_hns: i64) -> R<
     };
     let active_frame = fitted_opt.as_ref().unwrap_or(frame);
     match &mut rec.writer {
-        BasicWriterBackend::Mf(mf) => {
+        BasicWriterBackend::Mf(mf, _) => {
             crate::capture::bgra_to_nv12(&active_frame.bgra, rec.width, rec.height, &mut rec.nv12);
             let (v_ts, v_dur) = if rec.cfr {
                 (
@@ -2173,6 +2207,7 @@ pub fn start_basic_capture_with_pause(
         fps_den: u128,
         active_base: Duration,
         sink_frames: u64,
+        audio_samples_written: u64,
         vfr_pending: Option<(Vec<u8>, u64)>,
     }
 
@@ -2219,10 +2254,16 @@ pub fn start_basic_capture_with_pause(
     let inner = std::thread::spawn(move || -> R<BasicSummary> {
         let started = Instant::now();
         let interval = Duration::from_nanos(1_000_000_000 / u64::from(fps));
+        #[cfg(target_os = "linux")]
+        let loopback = disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback();
         let mut session = BasicSession::new(&settings.basic);
         session.set_model(load_sr_model());
+        if !settings.basic.auto_start {
+            session.start_manual();
+        }
         let mut sink_opt: Option<ActiveBasicSink> = None;
         let mut last_output: Option<PathBuf> = None;
+        let mut last_backend: Option<String> = None;
         let mut last_stop_reason = None;
         let mut recorded_frames = 0u64;
 
@@ -2235,10 +2276,30 @@ pub fn start_basic_capture_with_pause(
             let (gw, gh, bgra) = cd::capture_region_bgra(region)?;
             let frame = Frame::from_bgra(gw as u32, gh as u32, pts_ms, bgra)?;
 
+            #[cfg(target_os = "linux")]
+            let mut pcm = loopback
+                .as_ref()
+                .map(|cap| cap.read_stereo_48k_pcm())
+                .unwrap_or_default();
+            #[cfg(not(target_os = "linux"))]
+            let mut pcm: Vec<u8> = Vec::new();
+            let audio = if pcm.is_empty() {
+                None
+            } else {
+                Some(AudioChunk {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    samples: pcm
+                        .chunks_exact(2)
+                        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+                        .collect(),
+                })
+            };
+
             // When auto_start is off (or once recording starts), feed real screen frames directly;
             // when auto_start is on, run BasicSession's hands-free classifier AND ensure direct
             // manual Basic recording also writes frames even on a static desktop.
-            let step = session.step_owned(frame.clone(), None, None)?;
+            let step = session.step_owned(frame.clone(), audio.as_ref(), None)?;
             match step.action {
                 AutomationEvent::EpisodeChanged(_) | AutomationEvent::Stop(_) => {
                     if let AutomationEvent::Stop(reason) = step.action {
@@ -2271,26 +2332,28 @@ pub fn start_basic_capture_with_pause(
                     SystemTime::now(),
                     container.key(),
                 );
-                let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let opts = build_basic_container_options(
                     container,
                     w,
                     h,
-                    (fps, 1),
+                    fps,
                     settings.basic.video_bitrate_kbps.max(64),
-                    None,
-                );
-                if let Ok(reg) = crate::engine_cli::runtime_settings() {
-                    let _ = opts.apply_registry(&reg);
-                }
-                opts.container = container;
-                opts.cfr = cfr;
-                opts.rate_control = settings.basic.rate_control.clone();
-                opts.video_codec = crate::container_recording::RecordingVideoCodec::parse(
+                    Some((48_000, 2)),
+                    cfr,
+                    settings.studio.encoder,
                     &settings.basic.video_codec,
+                    &settings.basic.rate_control,
+                    settings.basic.keyframe_interval_frames,
+                    registry.as_ref(),
                 )?;
                 let (fps_num, fps_den) = (u128::from(opts.fps.0.max(1)), u128::from(opts.fps.1.max(1)));
                 let mut created =
-                    crate::container_recording::ContainerMediaSink::create(&out_path, opts)?;
+                    crate::recording_recovery_prompt::open_container(&out_path, opts)?;
+                last_backend = Some(format!(
+                    "X11 display capture + loopback audio + {}",
+                    created.video_encoder_label()
+                ));
                 let markers = live_chapter_markers::LiveMarkerSession::start(
                     out_path.clone(),
                     live_chapter_markers::LiveSettings::from_registry(
@@ -2308,6 +2371,7 @@ pub fn start_basic_capture_with_pause(
                     fps_den,
                     active_base: recorded_now,
                     sink_frames: 0,
+                    audio_samples_written: 0,
                     vfr_pending: None,
                 });
             }
@@ -2350,6 +2414,21 @@ pub fn start_basic_capture_with_pause(
                             frames_c.store(recorded_frames, Ordering::Relaxed);
                         }
                     }
+                    let frame_dur_ns = 1_000_000_000u128 / u128::from(fps.max(1));
+                    let target_samples = ((elapsed.as_nanos() + frame_dur_ns) * 48_000
+                        / 1_000_000_000) as u64;
+                    if pcm.is_empty() && active.audio_samples_written < target_samples {
+                        let missing =
+                            (target_samples - active.audio_samples_written).min(24_000) as usize;
+                        if missing > 0 {
+                            pcm = vec![0u8; missing * 4];
+                        }
+                    }
+                    if !pcm.is_empty() {
+                        let sample_frames = (pcm.len() / 4) as u64;
+                        active.sink.push_audio_i16_le(&pcm)?;
+                        active.audio_samples_written += sample_frames;
+                    }
                 }
             }
 
@@ -2369,7 +2448,8 @@ pub fn start_basic_capture_with_pause(
                 last_output = Some(path);
             }
         }
-        let backend_label = format!("X11 display capture + owned Rust {}", container.label());
+        let backend_label = last_backend
+            .unwrap_or_else(|| format!("X11 display capture + owned Rust {}", container.label()));
         let duration_ms = pause_c
             .lock()
             .map(|controller| controller.recorded_duration().as_millis() as u64)
@@ -3142,6 +3222,362 @@ mod tests {
         #[cfg(windows)]
         {
             assert!(recording_supported());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_basic_recorder_propagates_encoder_preference_and_preserves_crash_safety() {
+        use disc_os_ffi::encode_settings::{
+            AudioTrackSettings, EncodeAudioCodec, EncodePixelFormat, EncodeRateControl,
+            EncodeVideoCodec, VideoEncodeSettings,
+        };
+        use crate::media_pipeline::h264::EncoderPreference as H264Pref;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("basic-encoder-pref");
+        let out_dir = data.path.join("captures");
+        let video = VideoEncodeSettings {
+            width: 192,
+            height: 128,
+            fps: 30,
+            bitrate_bps: 1_500_000,
+            rate_control: EncodeRateControl::VariableBitrate,
+            lookahead_frames: 0,
+            bframes: 0,
+            keyframe_interval_frames: 30,
+            codec: EncodeVideoCodec::H264,
+            pixel_format: EncodePixelFormat::Nv12,
+        };
+        let audio = [AudioTrackSettings {
+            codec: EncodeAudioCodec::Aac,
+            sample_rate: 48_000,
+            channels: 2,
+            bitrate_bps: 192_000,
+            bits_per_sample: 16,
+        }];
+        let pause = Arc::new(Mutex::new(PauseController::new()));
+
+        // 1. Software preference MUST select pure-Rust software H.264 and preserve crash safety.
+        let mut sw_rec = open_basic_recorder(
+            &out_dir,
+            Some("basic_sw"),
+            &video,
+            &audio,
+            true,
+            EncoderPreference::Software,
+            "mp4",
+            &pause,
+        )
+        .unwrap();
+        let sw_path = sw_rec.output.clone();
+        match &sw_rec.writer {
+            BasicWriterBackend::Container(sink) => {
+                assert_eq!(
+                    sink.encoder_preference(),
+                    crate::container_recording::ContainerEncoderPreference::Software
+                );
+                assert!(!sink.video_encoder_is_hardware());
+                assert_eq!(sink.h264_encoder_preference(), Some(H264Pref::ForceSoftware));
+                assert!(sink.video_encoder_label().contains("Software H.264"));
+            }
+            BasicWriterBackend::Mf(_, _) => panic!("expected crash-safe container backend"),
+        }
+        let pcm = vec![0u8; 1600 * 4];
+        for i in 0..10u64 {
+            let bgra = vec![(40 + (i * 15) % 180) as u8; 192 * 128 * 4];
+            let frame = Frame::from_bgra(192, 128, i * 33, bgra).unwrap();
+            write_basic_video(&mut sw_rec, &frame, (i * 330_000) as i64).unwrap();
+            if let BasicWriterBackend::Container(ref mut sink) = sw_rec.writer {
+                sink.push_audio_i16_le(&pcm).unwrap();
+            }
+        }
+        // Drop without finish() to simulate abrupt termination.
+        drop(sw_rec);
+        let sw_listed = crate::recording_recovery_prompt::list().unwrap();
+        assert_eq!(sw_listed["count"], 1, "{sw_listed}");
+        assert_eq!(sw_listed["recordings"][0]["state"], "partial", "{sw_listed}");
+        assert_eq!(sw_listed["recordings"][0]["video_track"], true, "{sw_listed}");
+        assert_eq!(sw_listed["recordings"][0]["audio_tracks"], 1, "{sw_listed}");
+        let sw_recovered = crate::recording_recovery_prompt::operation(
+            &serde_json::json!({"action": "recover", "path": sw_path}),
+        )
+        .unwrap();
+        assert_eq!(sw_recovered["recovered"], true, "{sw_recovered}");
+        assert_eq!(sw_recovered["verified"], true, "{sw_recovered}");
+        assert_eq!(sw_recovered["journal_cleared"], true, "{sw_recovered}");
+        assert_eq!(crate::recording_recovery_prompt::list().unwrap()["count"], 0);
+
+        // 2. Hardware preference propagates through open_basic_recorder -> ContainerMediaSink
+        //    and preserves crash-safe fragmented MP4 recovery as well as clean finalization.
+        let mut hw_rec = open_basic_recorder(
+            &out_dir,
+            Some("basic_hw"),
+            &video,
+            &audio,
+            true,
+            EncoderPreference::Hardware,
+            "mp4",
+            &pause,
+        )
+        .unwrap();
+        let hw_path = hw_rec.output.clone();
+        match &hw_rec.writer {
+            BasicWriterBackend::Container(sink) => {
+                assert_eq!(
+                    sink.encoder_preference(),
+                    crate::container_recording::ContainerEncoderPreference::Hardware
+                );
+                assert_eq!(sink.h264_encoder_preference(), Some(H264Pref::PreferHardware));
+            }
+            BasicWriterBackend::Mf(_, _) => panic!("expected crash-safe container backend"),
+        }
+        // Write enough frames so even async hardware MFT pipelines flush durable fragments.
+        for i in 0..24u64 {
+            let bgra = vec![(80 + (i * 7) % 150) as u8; 192 * 128 * 4];
+            let frame = Frame::from_bgra(192, 128, i * 33, bgra).unwrap();
+            write_basic_video(&mut hw_rec, &frame, (i * 330_000) as i64).unwrap();
+            if let BasicWriterBackend::Container(ref mut sink) = hw_rec.writer {
+                sink.push_audio_i16_le(&pcm).unwrap();
+            }
+        }
+        drop(hw_rec);
+        let hw_bytes = fs::read(&hw_path).unwrap();
+        assert!(
+            hw_bytes.windows(4).any(|w| w == b"moof"),
+            "interrupted hardware-preferred Basic MP4 must retain durable moof fragments"
+        );
+        let hw_recovered = crate::recording_recovery_prompt::operation(
+            &serde_json::json!({"action": "recover", "path": hw_path}),
+        )
+        .unwrap();
+        assert_eq!(hw_recovered["recovered"], true, "{hw_recovered}");
+        assert_eq!(hw_recovered["verified"], true, "{hw_recovered}");
+        assert_eq!(hw_recovered["journal_cleared"], true, "{hw_recovered}");
+        assert_eq!(crate::recording_recovery_prompt::list().unwrap()["count"], 0);
+        let tracks = crate::media_pipeline::mp4::read_tracks(&hw_path).unwrap();
+        assert!(tracks.iter().any(|t| t.is_video() && !t.sizes.is_empty()));
+        assert!(tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
+    }
+
+    #[test]
+    fn basic_restores_non_default_encoder_preference_and_recovers_with_scoped_failure_isolation() {
+        use crate::container_recording::{ContainerEncoderPreference, RecordingContainer};
+        use crate::media_pipeline::h264::EncoderPreference as H264Pref;
+        use crate::settings_registry::{Mode, SettingValue, SettingsRegistry};
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("basic-restore-encoder-pref");
+        let out_dir = data.path.join("captures");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        // Keep hardware-preference tests deterministic on CPU-only hosts without probing GPUs.
+        crate::overrides::save_accelerator_setting("adv.accelerator", "cpu").unwrap();
+
+        // 1. Persisted EngineSettings restores non-default Software and Hardware preferences.
+        let mut saved_sw = EngineSettings::default();
+        saved_sw.studio.encoder = EncoderPreference::Software;
+        saved_sw.save().unwrap();
+        let loaded_sw = EngineSettings::load();
+        assert_eq!(loaded_sw.studio.encoder, EncoderPreference::Software);
+
+        let mut saved_hw = EngineSettings::default();
+        saved_hw.studio.encoder = EncoderPreference::Hardware;
+        saved_hw.save().unwrap();
+        let loaded_hw = EngineSettings::load();
+        assert_eq!(loaded_hw.studio.encoder, EncoderPreference::Hardware);
+
+        // 2. Registry `cap.pro.encoder` persisted across Professional -> Basic mode switch
+        //    and Basic-mode `enc.force_software=true` map non-default preferences cleanly.
+        let mut reg_sw = SettingsRegistry::new();
+        reg_sw.set_mode(Mode::Professional);
+        reg_sw
+            .set_user("cap.pro.encoder", SettingValue::Text("software".into()))
+            .unwrap();
+        reg_sw.set_mode(Mode::Standard);
+
+        let mut reg_hw = SettingsRegistry::new();
+        reg_hw.set_mode(Mode::Professional);
+        reg_hw
+            .set_user("cap.pro.encoder", SettingValue::Text("hardware".into()))
+            .unwrap();
+        reg_hw.set_mode(Mode::Standard);
+
+        let mut reg_force_sw = SettingsRegistry::new();
+        reg_force_sw.set_mode(Mode::Standard);
+        reg_force_sw
+            .set_user("enc.force_software", SettingValue::Bool(true))
+            .unwrap();
+        let opts_force_sw = build_basic_container_options(
+            RecordingContainer::Mp4,
+            160,
+            128,
+            30,
+            1_200,
+            Some((48_000, 2)),
+            true,
+            EncoderPreference::Auto,
+            "h264",
+            "vbr",
+            30,
+            Some(&reg_force_sw),
+        )
+        .unwrap();
+        assert_eq!(
+            opts_force_sw.encoder_preference,
+            ContainerEncoderPreference::Software
+        );
+
+        // 3. Explicit registry `enc.device=cpu` is preserved when EngineSettings encoder is Auto.
+        let mut reg_cpu = SettingsRegistry::new();
+        reg_cpu.set_mode(Mode::Standard);
+        reg_cpu
+            .set_user("enc.device", SettingValue::Text("cpu".into()))
+            .unwrap();
+        let opts_cpu = build_basic_container_options(
+            RecordingContainer::Mp4,
+            160,
+            128,
+            30,
+            1_200,
+            Some((48_000, 2)),
+            true,
+            EncoderPreference::Auto,
+            "h264",
+            "vbr",
+            30,
+            Some(&reg_cpu),
+        )
+        .unwrap();
+        assert_eq!(opts_cpu.encoder_preference, ContainerEncoderPreference::Software);
+
+        // 4. Restored non-default Software and Hardware preferences propagate through Basic
+        //    container creation, survive abrupt interruption, isolate a scoped recovery failure,
+        //    and finalize into valid playable MP4 files with cleared journals.
+        let pcm = vec![0u8; 1600 * 4];
+        for (tag, pref, reg, expected_container_pref, expected_h264_pref) in [
+            (
+                "restored_sw",
+                loaded_sw.studio.encoder,
+                &reg_sw,
+                ContainerEncoderPreference::Software,
+                H264Pref::ForceSoftware,
+            ),
+            (
+                "restored_hw",
+                loaded_hw.studio.encoder,
+                &reg_hw,
+                ContainerEncoderPreference::Hardware,
+                H264Pref::PreferHardware,
+            ),
+        ] {
+            let opts = build_basic_container_options(
+                RecordingContainer::Mp4,
+                160,
+                128,
+                30,
+                1_200,
+                Some((48_000, 2)),
+                true,
+                pref,
+                &loaded_sw.basic.video_codec,
+                &loaded_sw.basic.rate_control,
+                30,
+                Some(reg),
+            )
+            .unwrap();
+            assert_eq!(opts.encoder_preference, expected_container_pref);
+
+            let out_path = out_dir.join(format!("{tag}.mp4"));
+            let mut sink = crate::recording_recovery_prompt::open_container(&out_path, opts)
+                .expect("open Basic crash-safe container");
+            assert_eq!(sink.encoder_preference(), expected_container_pref);
+            assert_eq!(sink.h264_encoder_preference(), Some(expected_h264_pref));
+            if expected_container_pref == ContainerEncoderPreference::Software {
+                assert!(!sink.video_encoder_is_hardware());
+                assert!(sink.video_encoder_label().contains("Software H.264"));
+            }
+            for i in 0..10u64 {
+                let mut bgra = vec![0u8; 160 * 128 * 4];
+                for (px, chunk) in bgra.chunks_exact_mut(4).enumerate() {
+                    let x = (px % 160) as u8;
+                    let y = (px / 160) as u8;
+                    chunk[0] = x.wrapping_add((i * 11) as u8);
+                    chunk[1] = y.wrapping_add((i * 7) as u8);
+                    chunk[2] = ((x ^ y).wrapping_add((i * 13) as u8)).max(16);
+                    chunk[3] = 255;
+                }
+                sink.push_bgra(&bgra).unwrap();
+                sink.push_audio_i16_le(&pcm).unwrap();
+            }
+            // Simulate abrupt kill: drop without finish().
+            drop(sink);
+
+            let partial_bytes = fs::read(&out_path).unwrap();
+            assert!(
+                partial_bytes.windows(4).any(|w| w == b"moof"),
+                "{tag}: interrupted Basic MP4 must contain durable moof fragments"
+            );
+
+            // Scoped failures: recovering a missing path returns a local error, and recovering
+            // a corrupted non-MP4 file returns recovered=false/verified=false without touching
+            // its bytes or disturbing the valid interrupted Basic recording.
+            let missing_err = crate::recording_recovery_prompt::operation(&serde_json::json!({
+                "action": "recover",
+                "path": out_dir.join(format!("{tag}_missing.mp4")),
+            }));
+            assert!(
+                missing_err.is_err(),
+                "{tag}: missing target must fail locally"
+            );
+
+            let broken_path = out_dir.join(format!("{tag}_broken.mp4"));
+            fs::write(&broken_path, b"not-an-mp4-stream").unwrap();
+            let broken_res = crate::recording_recovery_prompt::operation(&serde_json::json!({
+                "action": "recover",
+                "path": broken_path,
+            }))
+            .unwrap();
+            assert_eq!(broken_res["recovered"], false, "{tag}: {broken_res}");
+            assert_eq!(broken_res["verified"], false, "{tag}: {broken_res}");
+            assert_eq!(broken_res["journal_cleared"], false, "{tag}: {broken_res}");
+            assert_eq!(fs::read(&broken_path).unwrap(), b"not-an-mp4-stream");
+            let _ = fs::remove_file(&broken_path);
+
+            let listed = crate::recording_recovery_prompt::list().unwrap();
+            assert_eq!(listed["count"], 1, "{tag}: {listed}");
+            assert_eq!(listed["recordings"][0]["state"], "partial", "{tag}: {listed}");
+            assert_eq!(listed["recordings"][0]["video_track"], true, "{tag}: {listed}");
+            assert_eq!(listed["recordings"][0]["audio_tracks"], 1, "{tag}: {listed}");
+
+            let recovered = crate::recording_recovery_prompt::operation(&serde_json::json!({
+                "action": "recover",
+                "path": out_path,
+            }))
+            .unwrap();
+            assert_eq!(recovered["recovered"], true, "{tag}: {recovered}");
+            assert_eq!(recovered["verified"], true, "{tag}: {recovered}");
+            assert_eq!(recovered["journal_cleared"], true, "{tag}: {recovered}");
+            assert_eq!(
+                crate::recording_recovery_prompt::list().unwrap()["count"],
+                0,
+                "{tag}: journal must clear after verified recovery"
+            );
+
+            let final_bytes = fs::read(&out_path).unwrap();
+            assert!(
+                !final_bytes.windows(4).any(|w| w == b"moof"),
+                "{tag}: recovered Basic MP4 must be finalized without moof boxes"
+            );
+            let tracks = crate::media_pipeline::mp4::read_tracks(&out_path).unwrap();
+            assert!(
+                tracks.iter().any(|t| t.is_video() && !t.sizes.is_empty()),
+                "{tag}: missing recovered video track"
+            );
+            assert!(
+                tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()),
+                "{tag}: missing recovered audio track"
+            );
         }
     }
 }
