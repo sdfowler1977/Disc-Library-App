@@ -1192,7 +1192,7 @@ fn the_live_room_plays_the_programme() {
             "source": source,
             "output": output,
             "hardware": false,
-            "room": "hall",
+            "room": "cathedral",
             "decay_s": 1.0,
             "mix": 0.5,
         }),
@@ -1223,12 +1223,75 @@ fn the_live_room_plays_the_programme() {
     );
     assert_eq!(
         report["latency_frames"],
-        json!((18.0 / 1000.0 * f64::from(RATE)).round() as u64),
+        json!((30.0 / 1000.0 * f64::from(RATE)).round() as u64),
         "the room holds the programme back by the pre-delay"
     );
     assert!(
         !output.exists(),
         "the live room writes no delivery"
+    );
+}
+
+#[test]
+fn the_live_room_follows_the_room_the_panel_holds() {
+    let scratch = Scratch::new("monitor-panel");
+    let root = scratch.path();
+    let source = programme_wav(root);
+
+    // The panel holds no room of its own, so the room the request names is
+    // the room that plays.
+    let asked = reverb(
+        &scratch.data(),
+        &json!({
+            "action": "monitor",
+            "source": source,
+            "hardware": false,
+            "room": "cathedral",
+        }),
+    );
+    let report = &asked["files"][0]["report"];
+    assert_eq!(report["room"], json!("cathedral"));
+    assert_eq!(
+        report["latency_frames"],
+        json!((30.0 / 1000.0 * f64::from(RATE)).round() as u64),
+        "the room the request named holds the programme back by its own pre-delay"
+    );
+
+    // A room saved in the panel is the room that plays when the request
+    // leaves the room out.
+    settings_set(&scratch.data(), r#"audio_reverb={"room":"plate"}"#);
+    let saved = reverb(
+        &scratch.data(),
+        &json!({
+            "action": "monitor",
+            "source": source,
+            "hardware": false,
+        }),
+    );
+    let report = &saved["files"][0]["report"];
+    assert_eq!(report["room"], json!("plate"));
+    assert_eq!(
+        report["latency_frames"],
+        json!((5.0 / 1000.0 * f64::from(RATE)).round() as u64),
+        "the room the panel holds holds the programme back by its own pre-delay"
+    );
+
+    // A room the request names is the request's to decide.
+    let asked_again = reverb(
+        &scratch.data(),
+        &json!({
+            "action": "monitor",
+            "source": source,
+            "hardware": false,
+            "room": "studio",
+        }),
+    );
+    let report = &asked_again["files"][0]["report"];
+    assert_eq!(report["room"], json!("studio"));
+    assert_eq!(
+        report["latency_frames"],
+        json!((6.0 / 1000.0 * f64::from(RATE)).round() as u64),
+        "the request's room stands against the panel's"
     );
 }
 

@@ -1362,6 +1362,7 @@ pub struct ReverbMonitor {
     pcm: Vec<i16>,
     _lease: BudgetLease,
     peak: f64,
+    owned: Vec<String>,
 }
 
 impl ReverbMonitor {
@@ -1381,6 +1382,7 @@ impl ReverbMonitor {
         let channels = channels.max(1);
         let chain = ReverbChain::new(rate, channels, config, impulse)?;
         let sink = AudioOutputSink::open(rate, allow_hardware);
+        let owned = named_fields(config);
         let pcm_cap = MONITOR_CHUNK_FRAMES * channels;
         let lease = BudgetLease::reserve(
             "audio_reverb:monitor_pcm_chunk",
@@ -1398,6 +1400,7 @@ impl ReverbMonitor {
             pcm,
             _lease: lease,
             peak: 0.0,
+            owned,
         })
     }
 
@@ -1985,30 +1988,92 @@ fn config_to_map(config: &ReverbConfig) -> Map<String, Value> {
     map
 }
 
+/// The room the settings panel holds, or nothing when it holds none.
+///
+/// The panel holds no room until the user saves one, so the row the program
+/// ships with is not a room the user chose and never stands against a
+/// request.
+fn saved_row() -> Map<String, Value> {
+    let Ok(settings) = crate::engine_cli::runtime_settings() else {
+        return Map::new();
+    };
+    let Ok((saved, origin)) = settings.get_with_origin("audio_reverb") else {
+        return Map::new();
+    };
+    if origin == crate::settings_registry::Origin::BuiltInDefault {
+        return Map::new();
+    }
+    let Some(text) = saved.as_text() else {
+        return Map::new();
+    };
+    crate::engine_cli::operation_defaults("audio_reverb", text).unwrap_or_default()
+}
+
+/// The room the program ships with.
+fn built_in_row() -> Map<String, Value> {
+    crate::settings_registry::OPERATIONS
+        .iter()
+        .find(|(name, _, _)| *name == "audio_reverb")
+        .and_then(|(_, _, defaults)| serde_json::from_str(defaults).ok())
+        .unwrap_or_default()
+}
+
+/// The fields the request named itself.
+///
+/// The panel's row over the row the program ships with is the room the
+/// request would have run without the caller's own words, so every field
+/// where the request's configuration differs from it was named by the
+/// caller, and the caller keeps it.
+fn named_fields(config: &ReverbConfig) -> Vec<String> {
+    let mut reference_input = built_in_row();
+    for (key, value) in saved_row() {
+        reference_input.insert(key, value);
+    }
+    let Ok(reference) = config_of(&Value::Object(reference_input)) else {
+        return Vec::new();
+    };
+    let mine = config_to_map(config);
+    let theirs = config_to_map(&reference);
+    CONFIG_FIELDS
+        .iter()
+        .filter(|field| mine.get(**field) != theirs.get(**field))
+        .map(|field| (**field).to_owned())
+        .collect()
+}
+
 /// The room the settings panel holds, read over the room the request named.
 ///
 /// The live room reads it between blocks, so a room changed in the panel
 /// while a programme plays takes effect at once and the tail keeps ringing.
-fn panel_room(base: &ReverbConfig) -> Option<ReverbConfig> {
-    let settings = crate::engine_cli::runtime_settings().ok()?;
-    let raw = settings.get_text("audio_reverb").ok()?;
-    let saved: Map<String, Value> = serde_json::from_str(&raw).ok()?;
+/// A field the request named is the request's to decide and keeps its value.
+fn panel_room(base: &ReverbConfig, owned: &[String]) -> Option<ReverbConfig> {
+    let saved = saved_row();
     if saved.is_empty() {
         return None;
     }
     let mut input = config_to_map(base);
-    let room_changed = saved
-        .get("room")
-        .and_then(Value::as_str)
-        .is_some_and(|room| room != base.room.name());
-    for (key, value) in saved {
-        if CONFIG_FIELDS.contains(&key.as_str()) {
-            input.insert(key, value);
+    let mut room = base.room;
+    for (key, value) in &saved {
+        if !CONFIG_FIELDS.contains(&key.as_str()) {
+            continue;
         }
+        if owned.iter().any(|field| field == key) {
+            continue;
+        }
+        if key == "room" {
+            if let Some(named) = value.as_str().and_then(Room::parse) {
+                room = named;
+            }
+        }
+        input.insert(key.clone(), value.clone());
     }
-    if room_changed {
-        // The new room brings its own figures, so the old room's are dropped.
+    if room != base.room {
+        // The new room brings its own figures, so the old room's are dropped
+        // unless the panel or the request named them.
         for field in ["room_size", "decay_s", "damping", "predelay_ms"] {
+            if saved.contains_key(field) || owned.iter().any(|name| name == field) {
+                continue;
+            }
             input.remove(field);
         }
     }
@@ -2483,7 +2548,7 @@ fn monitor_source(source: &Path, request: &Request, impulse: Option<&Soundtrack>
         let played = position as u64;
         if played.saturating_sub(panel_checked_at) >= u64::from(track.sample_rate) {
             panel_checked_at = played;
-            if let Some(room) = panel_room(monitor.config()) {
+            if let Some(room) = panel_room(monitor.config(), &monitor.owned) {
                 if room != *monitor.config() {
                     let _ = monitor.apply(&room);
                 }
@@ -2846,7 +2911,6 @@ mod tests {
 
         // The same programme through the chain, block after block.
         let mut chain = ReverbChain::new(rate, 2, &config, None).unwrap();
-        let frames = programme.frames();
         let mut produced = Vec::with_capacity(fed * 2);
         let mut position = 0usize;
         while position < fed {
