@@ -2309,13 +2309,12 @@ fn normalize_nal_length_size(sample: &[u8], nal_len_size: usize) -> Vec<u8> {
     }
 }
 
-/// Mux an optional video stream and one or more audio streams into a clean,
-/// playback-only Matroska file at `target`.
-pub fn write_mkv(
-    target: &Path,
+/// Mux an optional video stream and one or more audio streams into clean,
+/// playback-only Matroska bytes verified against the metadata policy.
+pub fn encode_mkv_bytes(
     video: Option<&MkvVideoTrack>,
     audio: &[MkvAudioTrack],
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     if video.is_none() && audio.is_empty() {
         return Err("Cannot write Matroska with no video or audio tracks".into());
     }
@@ -2331,18 +2330,47 @@ pub fn write_mkv(
     ebml_body.extend_from_slice(&elem_uint(0x4285, 2)); // DocTypeReadVersion
     let ebml_hdr = elem(0x1A45_DFA3, &ebml_body);
 
-    // 2. Compute total segment duration in ms (TimestampScale = 1_000_000 ns = 1 ms)
-    let mut total_dur_ms = 0u64;
+    // 2. Rebase timestamps to epoch origin 0 across all tracks (preserving A/V
+    //    sync offsets) and compute total segment duration in ms
+    //    (TimestampScale = 1_000_000 ns = 1 ms).
+    let mut origin_ms: Option<u64> = None;
     if let Some(v) = video {
         for pkt in &v.packets {
-            total_dur_ms =
-                total_dur_ms.max(pkt.timestamp_ms.saturating_add(pkt.duration_ms.max(1)));
+            origin_ms = Some(origin_ms.map_or(pkt.timestamp_ms, |m| m.min(pkt.timestamp_ms)));
         }
     }
     for a in audio {
         for pkt in &a.packets {
-            total_dur_ms =
-                total_dur_ms.max(pkt.timestamp_ms.saturating_add(pkt.duration_ms.max(1)));
+            origin_ms = Some(origin_ms.map_or(pkt.timestamp_ms, |m| m.min(pkt.timestamp_ms)));
+        }
+    }
+    let origin_ms = origin_ms.unwrap_or(0);
+
+    let mut total_dur_ms = 0u64;
+    if let Some(v) = video {
+        for (idx, pkt) in v.packets.iter().enumerate() {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = v.packets.get(idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
+        }
+    }
+    for a in audio {
+        for (idx, pkt) in a.packets.iter().enumerate() {
+            let rebased_ts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = a.packets.get(idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
+            total_dur_ms = total_dur_ms.max(rebased_ts.saturating_add(pkt_dur));
         }
     }
     let total_dur_ms = total_dur_ms.max(1);
@@ -2448,8 +2476,21 @@ pub fn write_mkv(
         let last_idx = v.packets.len().saturating_sub(1);
         // Monotonic decode clock for interleaving with audio so video packet
         // order is strictly preserved even when PTS carries B-frame reordering.
-        let mut dts_ms = 0u64;
+        let mut dts_ms = v
+            .packets
+            .iter()
+            .map(|p| p.timestamp_ms.saturating_sub(origin_ms))
+            .min()
+            .unwrap_or(0);
         for (pkt_idx, pkt) in v.packets.iter().enumerate() {
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let pkt_dur = if pkt.duration_ms > 0 {
+                pkt.duration_ms
+            } else if let Some(next) = v.packets.get(pkt_idx + 1) {
+                next.timestamp_ms.saturating_sub(pkt.timestamp_ms).max(1)
+            } else {
+                1
+            };
             let cleaned = if is_avc {
                 super::h264::strip_non_playback_sei(&pkt.data)
             } else if is_hevc {
@@ -2473,26 +2514,27 @@ pub fn write_mkv(
                 is_video: true,
                 mux_order_ms: dts_ms,
                 seq,
-                pts_ms: pkt.timestamp_ms,
+                pts_ms: rebased_pts,
                 explicit_duration_ms,
                 keyframe: pkt.keyframe,
                 data: cleaned,
             });
             seq += 1;
-            dts_ms = dts_ms.saturating_add(pkt.duration_ms.max(1));
+            dts_ms = dts_ms.saturating_add(pkt_dur);
         }
     }
     for (a, &anum) in audio.iter().zip(audio_track_nums.iter()) {
         let mut prev_ms = 0u64;
         for pkt in &a.packets {
-            let order_ms = pkt.timestamp_ms.max(prev_ms);
+            let rebased_pts = pkt.timestamp_ms.saturating_sub(origin_ms);
+            let order_ms = rebased_pts.max(prev_ms);
             prev_ms = order_ms;
             timeline.push(TaggedPacket {
                 track_num: anum,
                 is_video: false,
                 mux_order_ms: order_ms,
                 seq,
-                pts_ms: pkt.timestamp_ms,
+                pts_ms: rebased_pts,
                 explicit_duration_ms: None,
                 keyframe: pkt.keyframe,
                 data: pkt.data.clone(),
@@ -2565,6 +2607,17 @@ pub fn write_mkv(
     file_bytes.extend_from_slice(&segment);
 
     super::metadata::verify_clean_metadata(&file_bytes)?;
+    Ok(file_bytes)
+}
+
+/// Mux an optional video stream and one or more audio streams into a clean,
+/// playback-only Matroska file at `target`.
+pub fn write_mkv(
+    target: &Path,
+    video: Option<&MkvVideoTrack>,
+    audio: &[MkvAudioTrack],
+) -> Result<(), String> {
+    let file_bytes = encode_mkv_bytes(video, audio)?;
     fs::write(target, &file_bytes)
         .map_err(|e| format!("Cannot write Matroska output {}: {e}", target.display()))
 }

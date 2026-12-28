@@ -741,6 +741,14 @@ fn crash_safe_recover_rejects_unknown_fields_on_cli_and_rpc() {
 
     let rpc_recover_only = server.call("crash_safe_recover", json!({"bogus_field": 1}));
     assert_eq!(rpc_recover_only["isError"], json!(true), "{rpc_recover_only}");
+    let wrapped = server.call("crash_safe_recover", json!({"input": {"bogus_field": 1}}));
+    assert_eq!(wrapped["isError"], true);
+    assert_eq!(rpc_recover["content"][0]["text"], wrapped["content"][0]["text"]);
+    let empty = dir.join("empty");
+    fs::create_dir_all(&empty).unwrap();
+    let direct = server.structured("crash_safe_recover", json!({"path": &empty}));
+    assert_eq!(direct["files"], json!([]));
+    assert_eq!(direct, server.structured("crash_safe_recover", json!({"input":{"path": &empty}})));
 
     let rpc_replay = server.call(
         "replay_save",

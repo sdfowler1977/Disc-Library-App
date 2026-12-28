@@ -39,6 +39,9 @@ impl App {
         if self.hk_open {
             return (!self.hk_editing.is_empty()).then(|| format!("hk:{}", self.hk_editing));
         }
+        if self.midi_open {
+            return (!self.midi_editing.is_empty()).then(|| format!("midi:{}", self.midi_editing));
+        }
         match self.page {
             Page::Operations => {
                 if !self.operation.dynamic_editing.is_empty() {
@@ -265,6 +268,16 @@ impl App {
                 _ => "",
             };
         }
+        if self.midi_open {
+            return match self.midi_editing.as_str() {
+                "trigger" => &self.midi_trigger_buf,
+                "target" => &self.midi_target_buf,
+                "profile" => &self.midi_profile_buf,
+                "learn_timeout" => &self.midi_learn_timeout_buf,
+                "note_hold" => &self.midi_note_hold_buf,
+                _ => "",
+            };
+        }
         match self.page {
             Page::Settings => self
                 .settings_editing
@@ -359,7 +372,7 @@ impl App {
     /// or `stream_key`) whose contents must not be published to external IMEs.
     #[allow(dead_code)]
     fn is_sensitive_text_field(&self) -> bool {
-        if self.pb_open || self.hk_open {
+        if self.pb_open || self.hk_open || self.midi_open {
             return false;
         }
         if self.page == Page::Operations {
@@ -540,6 +553,21 @@ impl App {
                 "rule_priority" => Some(&mut self.hk_rule_priority),
                 "rule_hold" => Some(&mut self.hk_rule_hold),
                 "rule_release" => Some(&mut self.hk_rule_release),
+                _ => None,
+            };
+            if let Some(field) = target {
+                *field = value;
+                return true;
+            }
+            return false;
+        }
+        if self.midi_open {
+            let target = match self.midi_editing.as_str() {
+                "trigger" => Some(&mut self.midi_trigger_buf),
+                "target" => Some(&mut self.midi_target_buf),
+                "profile" => Some(&mut self.midi_profile_buf),
+                "learn_timeout" => Some(&mut self.midi_learn_timeout_buf),
+                "note_hold" => Some(&mut self.midi_note_hold_buf),
                 _ => None,
             };
             if let Some(field) = target {
@@ -803,7 +831,7 @@ impl App {
     }
 
     fn focused_field_filter_and_limit(&self) -> (bool, Option<usize>) {
-        if self.pb_open || self.hk_open {
+        if self.pb_open || self.hk_open || self.midi_open {
             return (false, None);
         }
         let digits_only = self.page == Page::Capture

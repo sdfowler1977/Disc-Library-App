@@ -40,6 +40,18 @@ type Video = Receiver<Result<(Vec<u32>, (u32, u32), i64), String>>;
 /// cadence keeps the UI thread free while a CLI or `--serve` switch reaches
 /// the Professional Mode dock within a second.
 const STUDIO_SETTINGS_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+/// Cooperative handle for an active GUI MIDI learn listener thread.
+struct MidiListenSession {
+    stop: Arc<AtomicBool>,
+    rx: mpsc::Receiver<R<serde_json::Value>>,
+}
+
+impl Drop for MidiListenSession {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 struct App {
     lib:Librarian,
     win: H,
@@ -204,6 +216,35 @@ struct App {
     hk_focus_policy: String,
     hk_suppress_source: bool,
     hk_note: String,
+    /// MIDI control surface panel state.
+    midi_open: bool,
+    midi_scroll: usize,
+    midi_catalog_open: bool,
+    midi_catalog_scroll: usize,
+    midi_catalog_actions: Vec<(String, String)>,
+    midi_catalog_triggers: Vec<(String, String)>,
+    midi_catalog_action_idx: usize,
+    midi_catalog_trigger_idx: usize,
+    midi_profile_idx: usize,
+    midi_profiles: Vec<String>,
+    midi_active: String,
+    midi_bindings: Vec<(String, String)>,
+    midi_inputs: Vec<(String, String)>,
+    midi_outputs: Vec<(String, String)>,
+    midi_input_device: String,
+    midi_output_device: String,
+    midi_learning: Option<String>,
+    midi_listener: Option<MidiListenSession>,
+    midi_trigger_buf: String,
+    midi_target_buf: String,
+    midi_profile_buf: String,
+    midi_editing: String,
+    midi_feedback: bool,
+    midi_learn_timeout_ms: u64,
+    midi_learn_timeout_buf: String,
+    midi_note_hold_ms: u64,
+    midi_note_hold_buf: String,
+    midi_note: String,
     audio_mastering: crate::audio_sub_widgets::AudioMasteringSurface,
     am_source_buf: String,
     am_target_buf: String,
@@ -241,6 +282,18 @@ struct App {
     remote_window: Option<crate::dvd_remote_window::RemoteSession>,
     /// Production background scheduler for persisted stream recordings and podcasts.
     stream_scheduler: Option<disc_library::stream_ingest::StreamSchedulerWorker>,
+    /// Headless system tray replay controller: tray icon/menu, feed lifecycle,
+    /// overload monitor, and `.dclip` save adapter fed continuously by real
+    /// capture packets through a byte-accounted tap drainer.
+    tray_replay: std::sync::Arc<std::sync::Mutex<crate::capture_tray_replay::TrayReplayController>>,
+    tray_drainer: Option<crate::capture_tray_replay::ReplayTapDrainer>,
+    tray_last_feed: crate::capture_tray_replay::FeedState,
+    tray_last_save_count: u64,
+    tray_last_retention_ms: u64,
+    tray_last_total_packets: u64,
+    tray_reported_error: Option<String>,
+    tray_quit_requested: bool,
+    tray_open_window_count: u64,
 }
 impl App {
     fn try_new(win: H) -> R<Self> {
@@ -304,6 +357,39 @@ impl App {
         } else {
             None
         };
+        let tray_mode = match product_mode {
+            crate::capture_studio_widgets::ProductMode::Standard => {
+                crate::replay_buffer::CaptureMode::Standard
+            }
+            crate::capture_studio_widgets::ProductMode::Professional => {
+                crate::replay_buffer::CaptureMode::Professional
+            }
+        };
+        let mut tray_replay = crate::capture_tray_replay::TrayReplayController::new(tray_mode);
+        let tray_dir = studio_settings
+            .get_text("output.replay_directory")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("replay-clips"));
+        tray_replay.set_save_directory(tray_dir);
+        if let Ok(ms) = studio_settings.get_int("replay.retention_ms") {
+            if ms > 0 {
+                let _ = tray_replay.set_retention(ms as u64);
+            }
+        }
+        if let Ok(budget) = studio_settings.get_int("replay.budget_bytes") {
+            if budget > 0 {
+                let bounded = crate::memory_budget::capture_ring_budget(
+                    &crate::memory_budget::shared_system_policy(),
+                    budget as u64,
+                );
+                let _ = tray_replay.set_budget_bytes(bounded);
+            }
+        }
+        let tray_last_retention_ms = tray_replay.retention_ms();
+        let tray_last_feed = tray_replay.feed_state();
         let mut a = Self {
             lib:Default::default(),
             win,
@@ -436,6 +522,34 @@ impl App {
             hk_focus_policy: "always".into(),
             hk_suppress_source: true,
             hk_note: String::new(),
+            midi_open: false,
+            midi_scroll: 0,
+            midi_catalog_open: false,
+            midi_catalog_scroll: 0,
+            midi_catalog_actions: Vec::new(),
+            midi_catalog_triggers: Vec::new(),
+            midi_catalog_action_idx: 0,
+            midi_catalog_trigger_idx: 0,
+            midi_profile_idx: 0,
+            midi_profiles: Vec::new(),
+            midi_active: String::new(),
+            midi_bindings: Vec::new(),
+            midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
+            midi_input_device: String::new(),
+            midi_output_device: String::new(),
+            midi_learning: None,
+            midi_listener: None,
+            midi_trigger_buf: "note:36".into(),
+            midi_target_buf: String::new(),
+            midi_profile_buf: String::new(),
+            midi_editing: String::new(),
+            midi_feedback: true,
+            midi_learn_timeout_ms: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS,
+            midi_learn_timeout_buf: disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS.to_string(),
+            midi_note_hold_ms: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS,
+            midi_note_hold_buf: disc_library::midi_control::DEFAULT_NOTE_HOLD_MS.to_string(),
+            midi_note: String::new(),
             audio_mastering,
             am_source_buf: String::new(),
             am_target_buf: String::new(),
@@ -464,6 +578,15 @@ impl App {
             text_cursor: None,
             remote_window: None,
             stream_scheduler,
+            tray_replay: std::sync::Arc::new(std::sync::Mutex::new(tray_replay)),
+            tray_drainer: None,
+            tray_last_feed,
+            tray_last_save_count: 0,
+            tray_last_retention_ms,
+            tray_last_total_packets: 0,
+            tray_reported_error: None,
+            tray_quit_requested: false,
+            tray_open_window_count: 0,
         };
         if !a.cfg.dest.is_empty() {
             a.status = "Settings loaded. Ready for a movie.".into()
@@ -473,6 +596,7 @@ impl App {
         a.connect();
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
+        a.refresh_midi_state();
         a.reload_audio_mastering_target();
         let (init_scenes, init_active, _) = a.mcp.studio_scenes_snapshot().unwrap_or_else(|error| {
             a.status = error;
@@ -587,6 +711,153 @@ impl App {
             self.hk_macro_idx = 0;
         }
         self.sync_platform_hotkeys();
+    }
+    /// Reads the saved control-surface mapping and enumerates host MIDI ports
+    /// so the panel shows the ports, profiles, bindings, learning state, and
+    /// feedback switch the product holds.
+    fn refresh_midi_state(&mut self) {
+        self.midi_inputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Input)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        self.midi_outputs = disc_os_ffi::midi::ports(disc_os_ffi::midi::Direction::Output)
+            .into_iter()
+            .map(|port| (port.id, port.name))
+            .collect();
+        let path = home().join(disc_library::midi_control::STATE_FILE);
+        let saved = disc_library::midi_control::MidiControl::load(&path).unwrap_or_default();
+        if let Ok(settings) = crate::engine_cli::runtime_settings() {
+            self.midi_input_device = settings
+                .get_text("midi.input_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            self.midi_output_device = settings
+                .get_text("midi.output_device")
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            let learn_timeout = settings
+                .get_int("midi.learn_timeout_ms")
+                .ok()
+                .and_then(|v| u64::try_from(v).ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS);
+            self.midi_learn_timeout_ms = learn_timeout;
+            if self.midi_editing != "learn_timeout" {
+                self.midi_learn_timeout_buf = learn_timeout.to_string();
+            }
+            let note_hold = match settings.get_with_origin("midi.note_hold_ms") {
+                Ok((val, origin))
+                    if origin != disc_library::settings_registry::Origin::BuiltInDefault =>
+                {
+                    val.as_int()
+                        .and_then(|v| u64::try_from(v).ok())
+                        .unwrap_or(saved.feedback.note_hold_ms)
+                }
+                _ => saved.feedback.note_hold_ms,
+            };
+            self.midi_note_hold_ms = note_hold;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = note_hold.to_string();
+            }
+        } else {
+            self.midi_note_hold_ms = saved.feedback.note_hold_ms;
+            if self.midi_editing != "note_hold" {
+                self.midi_note_hold_buf = saved.feedback.note_hold_ms.to_string();
+            }
+        }
+        self.midi_profiles = saved
+            .profiles
+            .iter()
+            .map(|profile| profile.name.clone())
+            .collect();
+        self.midi_active = saved.active.clone();
+        self.midi_feedback = saved.feedback.enabled;
+        self.midi_learning = saved
+            .learning
+            .as_ref()
+            .map(|req| format!("{} -> {}", req.profile, req.action.name()));
+        let active = saved
+            .profiles
+            .iter()
+            .find(|profile| profile.name == saved.active)
+            .or_else(|| saved.profiles.first());
+        self.midi_bindings = active
+            .map(|profile| {
+                profile
+                    .bindings
+                    .iter()
+                    .map(|binding| {
+                        (binding.trigger.text(), binding.action.name().to_owned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.midi_profile_idx >= self.midi_profiles.len() {
+            self.midi_profile_idx = 0;
+        }
+        let catalog = self
+            .mcp
+            .run_midi_control(&serde_json::json!({ "action": "actions" }))
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "actions": disc_library::midi_control::action_catalog(),
+                    "triggers": disc_library::midi_control::trigger_catalog(),
+                })
+            });
+        let (actions, triggers) = parse_midi_catalog(&catalog);
+        self.midi_catalog_actions = actions;
+        self.midi_catalog_triggers = triggers;
+        if self.midi_catalog_action_idx >= self.midi_catalog_actions.len() {
+            self.midi_catalog_action_idx = 0;
+        }
+        if self.midi_catalog_trigger_idx >= self.midi_catalog_triggers.len() {
+            self.midi_catalog_trigger_idx = 0;
+        }
+    }
+
+    /// Stops any active background MIDI learn listener cleanly.
+    fn stop_midi_listener(&mut self) {
+        self.midi_listener = None;
+    }
+
+    /// Polls a running GUI MIDI learn listener and applies its result.
+    fn poll_midi_listener(&mut self) -> bool {
+        let outcome = match self.midi_listener.as_ref() {
+            Some(session) => match session.rx.try_recv() {
+                Ok(result) => Some(Ok(result)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(())),
+            },
+            None => return false,
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        self.midi_listener = None;
+        self.refresh_midi_state();
+        match outcome {
+            Ok(Ok(value)) => {
+                if let Some(first) = value["learned"].as_array().and_then(|arr| arr.first()) {
+                    let trigger = first["trigger"].as_str().unwrap_or_default();
+                    let action = first["action"]["kind"].as_str().unwrap_or_default();
+                    if !trigger.is_empty() {
+                        self.midi_trigger_buf = trigger.to_owned();
+                    }
+                    self.midi_note = format!("Learned {trigger} -> {action}.");
+                    self.status = self.midi_note.clone();
+                } else {
+                    self.midi_note =
+                        "MIDI learn listen window closed with no incoming message.".into();
+                }
+            }
+            Ok(Err(error)) => {
+                self.midi_note = format!("MIDI listen failed: {error}");
+            }
+            Err(()) => {}
+        }
+        true
     }
     fn connect(&mut self) {
         if self.search != self.cfg.watch {
@@ -759,6 +1030,233 @@ impl App {
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
+        self.sync_tray_replay_settings();
+    }
+
+    fn replay_save_dir(&self) -> PathBuf {
+        self.studio_settings
+            .get_text("output.replay_directory")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home().join("replay-clips"))
+    }
+
+    fn sync_tray_replay_settings(&mut self) {
+        let mode = match self.studio_settings.mode() {
+            crate::settings_registry::Mode::Standard => crate::replay_buffer::CaptureMode::Standard,
+            crate::settings_registry::Mode::Professional => {
+                crate::replay_buffer::CaptureMode::Professional
+            }
+        };
+        let save_dir = self.replay_save_dir();
+        let configured_dir = self
+            .studio_settings
+            .get_text("output.replay_directory")
+            .unwrap_or_default();
+        let bounded_budget = self
+            .studio_settings
+            .get_int("replay.budget_bytes")
+            .ok()
+            .filter(|&b| b > 0)
+            .map(|b| {
+                crate::memory_budget::capture_ring_budget(
+                    &crate::memory_budget::shared_system_policy(),
+                    b as u64,
+                )
+            });
+        let retention_ms = self
+            .studio_settings
+            .get_int("replay.retention_ms")
+            .ok()
+            .filter(|&ms| ms > 0)
+            .map(|ms| ms as u64);
+        let enabled = self
+            .studio_settings
+            .get_bool("output.tray_replay_enabled")
+            .unwrap_or(true);
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = tray.set_mode(mode);
+            if let Some(ms) = retention_ms {
+                let _ = tray.set_retention(ms);
+            }
+            if let Some(bounded) = bounded_budget {
+                let _ = tray.set_budget_bytes(bounded);
+            }
+            if !configured_dir.trim().is_empty() || tray.save_directory().is_none() {
+                tray.set_save_directory(save_dir);
+            }
+            self.tray_last_retention_ms = tray.retention_ms();
+            if self.win != 0 {
+                if enabled && !tray.tray_shown() {
+                    let _ = tray.show_tray();
+                } else if !enabled && tray.tray_shown() {
+                    tray.hide_tray();
+                }
+            }
+        }
+        if let (Some(drainer), Some(bounded)) = (self.tray_drainer.as_ref(), bounded_budget) {
+            drainer.set_budget_bytes(bounded);
+        }
+    }
+
+    fn drain_tray_capture_packets(&mut self) -> bool {
+        if let Some(drainer) = self.tray_drainer.as_ref() {
+            drainer.drain_now();
+        }
+        let total = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .accounting()
+            .total_packets();
+        if total != self.tray_last_total_packets {
+            self.tray_last_total_packets = total;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reconcile_tray_replay_state(&mut self) -> bool {
+        use crate::capture_tray_replay::{FeedState, OwnerAction};
+        let mut changed = false;
+
+        // 1. Feed lifecycle toggled from tray menu (`MENU_START_STOP`).
+        let feed_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .feed_state();
+        if feed_now != self.tray_last_feed {
+            changed = true;
+            match feed_now {
+                FeedState::Running => {
+                    if self.capture.is_none() {
+                        if let Err(e) = self.start_real_studio_capture() {
+                            self.tray_replay
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .stop_feed();
+                            self.status = format!("Tray capture start failed: {e}");
+                        }
+                    }
+                }
+                FeedState::Stopped => {
+                    if self.capture.is_some() {
+                        self.stop_real_capture();
+                    }
+                }
+            }
+            self.tray_last_feed = self
+                .tray_replay
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .feed_state();
+        }
+
+        // 2. Retention preset changed from tray menu (`MENU_KEEP_SHORT/MEDIUM/LONG`).
+        let ret_now = self
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retention_ms();
+        if ret_now != self.tray_last_retention_ms {
+            changed = true;
+            self.tray_last_retention_ms = ret_now;
+            let secs = (ret_now / 1000).max(1);
+            let _ = self.apply_studio_json_setting("replay.retention_ms", &ret_now.to_string());
+            if let Ok(secs_u32) = u32::try_from(secs) {
+                if self.stream_deck.set_clip_window(secs_u32).is_ok() {
+                    self.pad_clip_window_buf = secs_u32.to_string();
+                    self.persist_capture_studio_widgets();
+                }
+            }
+            self.status = format!("Tray replay retention set to {secs} s.");
+        }
+
+        // 3. Save adapter outcome from tray menu (`MENU_SAVE_REPLAY`).
+        let (saves_now, last_save, last_error_msg, owner_actions) = {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            (
+                tray.saved_count(),
+                tray.last_save().cloned(),
+                tray.last_error().map(|e| e.to_string()),
+                tray.drain_owner_actions(),
+            )
+        };
+        if saves_now > self.tray_last_save_count {
+            changed = true;
+            self.tray_last_save_count = saves_now;
+            self.tray_reported_error = None;
+            if let Some(saved) = last_save {
+                self.status = format!(
+                    "Tray replay saved ({}, {} packets, {} bytes): {}",
+                    crate::capture_studio_widgets::format_clip_duration_ms(saved.clip.duration_ms),
+                    saved.clip.packet_count,
+                    saved.clip.byte_count,
+                    saved.path.display()
+                );
+            }
+        } else if let Some(msg) = last_error_msg {
+            if self.tray_reported_error.as_deref() != Some(msg.as_str()) {
+                self.tray_reported_error = Some(msg.clone());
+                self.status = format!("Tray replay save failed: {msg}");
+                changed = true;
+            }
+        }
+
+        // 4. Owner actions queued by tray (`OpenWindow`, `Quit`).
+        for action in owner_actions {
+            changed = true;
+            match action {
+                OwnerAction::OpenWindow => {
+                    self.tray_open_window_count += 1;
+                    focus_window(self.win);
+                    self.page = Page::Capture;
+                    self.status = "Disc Library window restored from system tray.".into();
+                }
+                OwnerAction::Quit => {
+                    self.tray_quit_requested = true;
+                    QUIT.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        changed
+    }
+
+    fn poll_tray_replay(&mut self) -> bool {
+        let mut changed = self.drain_tray_capture_packets();
+        let fallback_dir = home().join("replay-clips");
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if tray.save_directory() == Some(fallback_dir.as_path()) {
+                let _ = fs::create_dir_all(&fallback_dir);
+            }
+            tray.poll_tray();
+        }
+        changed |= self.reconcile_tray_replay_state();
+        changed
+    }
+
+    fn dispatch_tray_replay_event(&mut self, event: disc_os_ffi::tray_win::TrayEvent) -> bool {
+        let mut changed = self.drain_tray_capture_packets();
+        {
+            let mut tray = self.tray_replay.lock().unwrap_or_else(|p| p.into_inner());
+            if event == disc_os_ffi::tray_win::TrayEvent::Menu(crate::capture_tray_replay::MENU_SAVE_REPLAY) {
+                let fallback_dir = home().join("replay-clips");
+                if tray.save_directory() == Some(fallback_dir.as_path()) {
+                    let _ = fs::create_dir_all(&fallback_dir);
+                }
+                self.tray_reported_error = None;
+            }
+            tray.dispatch_tray_event(event);
+        }
+        changed |= self.reconcile_tray_replay_state();
+        changed
     }
 
     /// Force an immediate reload of `studio.json` from disk through the shared
@@ -822,6 +1320,7 @@ impl App {
             }
         }
         change |= self.poll_guided();
+        change |= self.poll_midi_listener();
         if self
             .studio_settings_checked
             .is_none_or(|checked| checked.elapsed() >= STUDIO_SETTINGS_CHECK_INTERVAL)
@@ -829,6 +1328,10 @@ impl App {
             self.studio_settings_checked = Some(Instant::now());
             change |= self.refresh_studio_settings_from_disk();
         }
+        // Poll the headless tray replay controller: drain real capture packets
+        // and frame timings into the save adapter, drain OS tray events, and
+        // reconcile feed lifecycle / retention / owner actions.
+        change |= self.poll_tray_replay();
         // Sync real encoded packet and byte counts from the live replay ring
         // into the Capture Studio and Macro Pad widgets (never estimated bytes).
         if self.capture.is_some() {
@@ -2677,6 +3180,8 @@ impl App {
             self.draw_playbook_panel(c, w, h)
         } else if self.hk_open {
             self.draw_hotkey_panel(c, w, h)
+        } else if self.midi_open {
+            self.draw_midi_panel(c, w, h)
         }
         if self.adv_open {
             self.draw_advanced(c, w, h)
@@ -3908,6 +4413,367 @@ mod ui_tests {
             App::try_new(start(true)).is_err(),
             "corrupt studio.json must fail GUI startup"
         );
+    }
+
+    #[test]
+    fn tray_replay_controller_runs_in_product_event_loop_with_real_capture_and_preserves_instant_clip() {
+        use crate::capture_tray_replay::{
+            is_compliant_clip_filename, read_clip_file, FeedState, PacketKind, KEEP_MEDIUM_MS,
+            MENU_KEEP_MEDIUM, MENU_OPEN_WINDOW, MENU_QUIT, MENU_SAVE_REPLAY, MENU_START_STOP,
+        };
+        use disc_os_ffi::tray_win::TrayEvent;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("tray-replay-event-loop");
+        let save_dir = data.path.join("tray-clips");
+        fs::create_dir_all(&save_dir).unwrap();
+
+        // Compact 64x64 scene so live H.264 capture runs rapidly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("initialize GUI app");
+        app.action("capture_page").unwrap();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+        {
+            let mut tray = app.tray_replay.lock().unwrap();
+            tray.set_save_directory(save_dir.clone());
+            assert_eq!(tray.feed_state(), FeedState::Stopped);
+        }
+        assert!(app.capture.is_none());
+
+        // 1. Start real capture through the tray menu (`MENU_START_STOP`).
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Running);
+        assert!(
+            app.capture.is_some(),
+            "tray MENU_START_STOP must start real capture: {}",
+            app.status
+        );
+        assert!(app.capture_studio.recording());
+
+        // 2. Verify continuous background draining feeds REAL encoded capture
+        //    packets into TrayReplayController EVEN WITHOUT calling app.poll().
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            let ready = {
+                let tray = app.tray_replay.lock().unwrap();
+                let acct = tray.accounting();
+                acct.config_packets >= 1
+                    && acct.key_frames >= 1
+                    && tray.status().window.packet_count >= 2
+            };
+            if ready
+                && app
+                    .mcp
+                    .replay_stats()
+                    .is_ok_and(|(packets, bytes)| packets > 0 && bytes > 0)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let (acct, retained_before_resize) = {
+            let tray = app.tray_replay.lock().unwrap();
+            (*tray.accounting(), tray.status().window.packet_count)
+        };
+        assert!(
+            acct.config_packets >= 1 && acct.key_frames >= 1 && acct.total_bytes() > 0,
+            "real capture packets must feed TrayReplayController continuously: {acct:?}"
+        );
+        assert!(retained_before_resize >= 2);
+
+        // 3. Tray retention preset updates controller + persisted settings while
+        //    preserving retained packets.
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_KEEP_MEDIUM)));
+        assert_eq!(app.tray_replay.lock().unwrap().retention_ms(), KEEP_MEDIUM_MS);
+        assert_eq!(
+            app.studio_settings.get_int("replay.retention_ms").ok(),
+            Some(KEEP_MEDIUM_MS as i64)
+        );
+        assert!(
+            app.tray_replay.lock().unwrap().status().window.packet_count >= retained_before_resize
+        );
+
+        // 4. Existing Instant clip action (`pad_instant_clip`) remains fully preserved
+        //    and produces a real decodable media file alongside tray replay.
+        app.action("pad_instant_clip").unwrap();
+        let instant_clip_path = app
+            .stream_deck
+            .last_clip()
+            .and_then(|r| r.saved_path.clone())
+            .unwrap_or_else(|| panic!("pad_instant_clip did not save a real file: {}", app.status));
+        let instant_decoded = crate::footage::read(std::path::Path::new(&instant_clip_path))
+            .expect("Instant clip must decode as valid media");
+        assert!(!instant_decoded.frames.is_empty());
+
+        // 5. Tray Save replay (`MENU_SAVE_REPLAY`) writes a compliant unique
+        //    `.dclip` without sequence numbers and round-trips real packets.
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        let first_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.last_error().is_none());
+            tray.last_save().expect("tray save produced SavedClip").clone()
+        };
+        let first_name = first_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&first_name),
+            "first tray clip must use compliant unique name: {first_name}"
+        );
+        assert!(first_saved.clip.starts_at_keyframe);
+        assert!(first_saved
+            .clip
+            .packets
+            .iter()
+            .any(|p| p.kind == PacketKind::Config));
+        assert!(first_saved
+            .clip
+            .packets
+            .iter()
+            .any(|p| p.kind == PacketKind::KeyFrame));
+        let round_trip = read_clip_file(&first_saved.path).expect("round-trip .dclip");
+        assert_eq!(round_trip, first_saved.clip.packets);
+
+        // 6. Scoped failure isolation: pointing tray save at a missing directory
+        //    reports an honest error, preserves newly captured packets, and leaves
+        //    live capture + Instant clip running.
+        let wait_more = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < wait_more {
+            if app.tray_replay.lock().unwrap().status().window.packet_count >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let retained_before_fail = app.tray_replay.lock().unwrap().status().window.packet_count;
+        assert!(retained_before_fail >= 1);
+        app.tray_replay
+            .lock()
+            .unwrap()
+            .set_save_directory(data.path.join("missing-tray-dir"));
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        {
+            let tray = app.tray_replay.lock().unwrap();
+            assert!(tray.last_error().is_some());
+            assert_eq!(tray.saved_count(), 1);
+            assert!(tray.status().window.packet_count >= retained_before_fail);
+        }
+        assert!(
+            app.status.contains("Tray replay save failed"),
+            "unexpected status: {}",
+            app.status
+        );
+        assert!(app.capture.is_some(), "scoped tray error must not stop capture");
+
+        // 7. Restore save directory and stop real capture through tray menu
+        //    (`MENU_START_STOP`); retained packets survive stop and save under
+        //    a distinct compliant unique name without overwriting the first clip.
+        app.tray_replay
+            .lock()
+            .unwrap()
+            .set_save_directory(save_dir.clone());
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_START_STOP)));
+        assert_eq!(app.tray_replay.lock().unwrap().feed_state(), FeedState::Stopped);
+        assert!(app.capture.is_none());
+        assert!(!app.capture_studio.recording());
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_SAVE_REPLAY)));
+        let second_saved = {
+            let tray = app.tray_replay.lock().unwrap();
+            assert_eq!(tray.saved_count(), 2);
+            tray.last_save().expect("post-stop tray save succeeded").clone()
+        };
+        assert_ne!(second_saved.path, first_saved.path);
+        let second_name = second_saved.path.file_name().unwrap().to_string_lossy();
+        assert!(
+            is_compliant_clip_filename(&second_name),
+            "second tray clip must use compliant unique name: {second_name}"
+        );
+        assert_eq!(read_clip_file(&first_saved.path).unwrap(), first_saved.clip.packets);
+        assert_eq!(
+            read_clip_file(&second_saved.path).expect("read second .dclip"),
+            second_saved.clip.packets
+        );
+
+        // 8. Owner actions (`OpenWindow` and `Quit`) drain cleanly into the event loop.
+        app.page = Page::Main;
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_OPEN_WINDOW)));
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Activate));
+        assert_eq!(app.tray_open_window_count, 2);
+        assert!(app.page == Page::Capture);
+
+        QUIT.store(false, Ordering::Relaxed);
+        assert!(app.dispatch_tray_replay_event(TrayEvent::Menu(MENU_QUIT)));
+        assert!(app.tray_quit_requested);
+        assert!(
+            QUIT.swap(false, Ordering::Relaxed),
+            "MENU_QUIT must signal the product event loop to quit cleanly"
+        );
+    }
+
+    #[test]
+    fn gui_replay_clip_displays_actual_saved_duration_from_duration_ms_on_real_capture() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("gui-replay-actual-duration");
+
+        // Compact 64x64 scene so live H.264 CPU capture runs rapidly without a desktop display.
+        let mut scenes = crate::screen_capture::studio::scene::SceneSet::default_set();
+        scenes.scenes[0].width = 64;
+        scenes.scenes[0].height = 64;
+        scenes.save().unwrap();
+
+        let mut app = App::try_new(start(true)).expect("initialize GUI app");
+        app.action("capture_page").unwrap();
+        while app.capture_studio.selected_source().name != "Color" {
+            app.action("cs_src_next").unwrap();
+        }
+
+        // Request a 60-second replay window while capturing only ~1.5 seconds of real video.
+        app.stream_deck.set_clip_window(60).unwrap();
+        app.pad_clip_window_buf = "60".to_owned();
+
+        // Start real studio capture through the GUI capture action on the Color source.
+        app.action("guided:details").unwrap();
+        app.action("cs_record").unwrap();
+        assert!(
+            app.capture.is_some(),
+            "live capture must start: {}",
+            app.status
+        );
+
+        let started_at = Instant::now();
+        let deadline = started_at + Duration::from_secs(8);
+        let mut saw_packets = false;
+        while Instant::now() < deadline {
+            app.poll();
+            if started_at.elapsed() >= Duration::from_millis(1_300)
+                && app
+                    .mcp
+                    .replay_stats()
+                    .is_ok_and(|(packets, bytes)| packets >= 15 && bytes > 0)
+            {
+                saw_packets = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        assert!(saw_packets, "live capture did not populate replay ring packets");
+
+        // Trigger Instant clip from the Macro Pad requesting 60 seconds.
+        app.action("pad_instant_clip").unwrap();
+        let pad_receipt = app
+            .stream_deck
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("pad_instant_clip did not record a clip: {}", app.status));
+        assert_eq!(pad_receipt.requested_seconds, 60);
+        let pad_duration_ms = pad_receipt
+            .duration_ms
+            .expect("live replay clip receipt must populate measured duration_ms");
+        assert!(
+            pad_duration_ms > 0 && pad_duration_ms < 20_000,
+            "actual saved duration must reflect short real capture, not 60s window: {pad_duration_ms} ms"
+        );
+        let pad_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(pad_duration_ms);
+        let pad_note = app.macro_pad_clip_note();
+        assert!(
+            pad_note.starts_with(&format!("Saved {pad_expected_span} (req 60 s,")),
+            "Macro Pad note must display actual saved duration and distinguish requested window: {pad_note:?}"
+        );
+        assert!(
+            !pad_note.starts_with("Saved 60 s"),
+            "Macro Pad note must never misreport requested 60 s as saved duration: {pad_note:?}"
+        );
+        let studio_note = app.capture_studio_clip_note();
+        assert!(
+            studio_note.starts_with(&format!("last clip {pad_expected_span} (req 60 s,")),
+            "Capture Studio note must display actual saved duration and distinguish requested window: {studio_note:?}"
+        );
+        assert!(
+            !studio_note.starts_with("last clip 60 s"),
+            "Capture Studio note must never misreport requested 60 s as saved duration: {studio_note:?}"
+        );
+        assert!(
+            app.status.contains(&pad_expected_span) && app.status.contains("req 60 s"),
+            "GUI status must report actual saved duration and requested window: {}",
+            app.status
+        );
+        let pad_path = pad_receipt
+            .saved_path
+            .as_deref()
+            .expect("saved MP4 path must be recorded");
+        let pad_decoded = crate::footage::read(std::path::Path::new(pad_path))
+            .expect("saved replay clip must decode as real video");
+        assert!(!pad_decoded.frames.is_empty());
+
+        // Trigger Save clip from Capture Studio as well and verify the same contract.
+        app.action("cs_clip").unwrap();
+        let cs_receipt = app
+            .capture_studio
+            .last_clip()
+            .cloned()
+            .unwrap_or_else(|| panic!("cs_clip did not record a clip: {}", app.status));
+        assert_eq!(cs_receipt.requested_seconds, 60);
+        let cs_duration_ms = cs_receipt
+            .duration_ms
+            .expect("cs_clip receipt must carry measured duration_ms");
+        assert!(
+            cs_duration_ms > 0 && cs_duration_ms < 20_000,
+            "cs_clip duration_ms must reflect actual captured span: {cs_duration_ms} ms"
+        );
+        let cs_expected_span =
+            crate::capture_studio_widgets::format_clip_duration_ms(cs_duration_ms);
+        assert!(
+            app.capture_studio_clip_note()
+                .starts_with(&format!("last clip {cs_expected_span} (req 60 s,")),
+            "Capture Studio footer mismatch: {}",
+            app.capture_studio_clip_note()
+        );
+        assert!(
+            app.macro_pad_clip_note()
+                .starts_with(&format!("Saved {cs_expected_span} (req 60 s,")),
+            "Macro Pad footer mismatch: {}",
+            app.macro_pad_clip_note()
+        );
+
+        // Render the real Capture page (both Standard capture workspace with
+        // Capture Studio + Macro Pad and Professional Macros layout) at
+        // 1200x750 and 1920x1080 without panic or clipping.
+        app.action("capmode:standard").unwrap();
+        let mut canvas_std = Canvas::new(1200, 750);
+        app.draw(&mut canvas_std);
+        let mut canvas_hd = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_hd);
+        if let Ok(png_path) = std::env::var("DISC_TEST_REPLAY_GUI_PNG") {
+            canvas_hd.save_snapshot(&png_path, "capture-replay-duration");
+        }
+        app.action("capmode:professional").unwrap();
+        app.action("pro:layout:macros").unwrap();
+        let mut canvas_pro = Canvas::new(1920, 1080);
+        app.draw(&mut canvas_pro);
+
+        // Scoped local refusal: saving a 0-second window fails locally without
+        // disturbing live capture or overwriting the last valid clip receipt.
+        app.save_real_replay_clip(0);
+        assert!(
+            app.status.contains("Replay save failed"),
+            "zero-second request must report scoped failure: {}",
+            app.status
+        );
+        assert!(app.capture.is_some(), "scoped refusal must not stop live capture");
+        assert_eq!(
+            app.stream_deck.last_clip().and_then(|r| r.duration_ms),
+            Some(cs_duration_ms),
+            "scoped refusal must preserve previous measured clip receipt"
+        );
+
+        // Stop real capture cleanly.
+        app.action("cs_record").unwrap();
+        assert!(app.capture.is_none());
     }
 
     pub(super) fn assert_clean_hit_geometry(app: &App, w: i32, h: i32, context: &str) {
@@ -6557,6 +7423,335 @@ audio_mute track=3 mute=true
         assert_eq!(
             app.mcp.endpoint_mask(),
             crate::net::ENDPOINT_ACP | crate::net::ENDPOINT_A2A
+        );
+    }
+
+    #[test]
+    fn midi_panel_lists_ports_preserves_bindings_and_starts_learn_listener() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-panel-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        for hit in [
+            "midi:input_prev",
+            "midi:input_next",
+            "midi:output_prev",
+            "midi:output_next",
+            "midi:action:midi_bind",
+            "midi:action:midi_learn",
+            "midi:action:midi_unbind",
+            "midi:action:midi_profile_save",
+            "midi:action:midi_profile_activate",
+            "midi:action:midi_feedback_toggle",
+        ] {
+            assert!(
+                app.hits.iter().any(|r| r.action == hit),
+                "MIDI panel missing hit target {hit}"
+            );
+        }
+
+        // Save profile -> bind -> save profile again: bindings must be preserved.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("create Live");
+        app.midi_trigger_buf = "note:36".into();
+        app.midi_target_buf = "toggle_recording".into();
+        app.midi_action("action:midi_bind").expect("bind note:36");
+        assert_eq!(app.midi_bindings.len(), 1);
+        app.midi_action("action:midi_profile_save").expect("resave Live");
+        assert_eq!(
+            app.midi_bindings.len(),
+            1,
+            "GUI Save profile must preserve existing bindings"
+        );
+
+        // Learn arms state and starts listening (or reports truthful no-input-port note).
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(app.midi_learning.is_some());
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:learn_cancel"),
+            "Cancel learn button must appear while learning is armed"
+        );
+        if !app.midi_inputs.is_empty() {
+            assert!(
+                app.midi_listener.is_some(),
+                "GUI Learn must spawn background MIDI listener when an input port exists"
+            );
+        } else {
+            assert!(
+                app.midi_note.contains("no MIDI input port"),
+                "Unexpected note with no input ports: {}",
+                app.midi_note
+            );
+        }
+
+        // Cancelling learn clears armed state and listener.
+        app.midi_action("learn_cancel").expect("cancel learn");
+        assert!(app.midi_learning.is_none());
+        assert!(app.midi_listener.is_none());
+
+        // Polling a completed listener updates trigger buffer and status note.
+        let (tx, rx) = mpsc::channel();
+        app.midi_listener = Some(MidiListenSession {
+            stop: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        tx.send(Ok(serde_json::json!({
+            "fired": [],
+            "learned": [{"trigger": "note:48@1", "action": {"kind": "toggle_streaming"}}],
+            "feedback": [],
+        })))
+        .unwrap();
+        assert!(app.poll());
+        assert_eq!(app.midi_trigger_buf, "note:48@1");
+        assert!(app.midi_note.contains("note:48@1"), "{}", app.midi_note);
+    }
+
+    #[test]
+    fn midi_gui_panel_and_operations_tab_expose_and_execute_actions_catalog() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-catalog-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert!(app.midi_open);
+        assert_eq!(
+            app.midi_catalog_actions.len(),
+            disc_library::midi_control::MidiAction::catalog().len()
+        );
+        assert_eq!(app.midi_catalog_triggers.len(), 6);
+
+        // Verify panel hit layout across both standard and compact sizes,
+        // in Bindings view and Catalog view, with zero overlaps and >= 24px hits.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            for catalog_open in [false, true] {
+                app.midi_catalog_open = catalog_open;
+                app.draw(&mut canvas);
+                for hit in [
+                    "midi:action:midi_actions",
+                    "midi:trigger_prev",
+                    "midi:trigger_next",
+                    "midi:catalog_action_prev",
+                    "midi:catalog_action_next",
+                ] {
+                    assert!(
+                        app.hits.iter().any(|r| r.action == hit),
+                        "MIDI panel ({width}x{height}, catalog={catalog_open}) missing {hit}"
+                    );
+                }
+                for (n, r) in app.hits.iter().enumerate() {
+                    assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                    for s in &app.hits[n + 1..] {
+                        assert!(
+                            r.x + r.w <= s.x
+                                || s.x + s.w <= r.x
+                                || r.y + r.h <= s.y
+                                || s.y + s.h <= r.y,
+                            "overlapping MIDI panel hits ({width}x{height}, catalog={catalog_open}): {} vs {}",
+                            r.action,
+                            s.action
+                        );
+                    }
+                }
+            }
+        }
+        app.midi_catalog_open = false;
+
+        // Verify text-input focus tracking (Wayland text-input / cursor integration).
+        app.action("midi:edit:target").expect("focus target field");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:target"));
+
+        // Stepper buttons cycle catalog triggers and target actions.
+        app.action("midi:trigger_next").expect("next trigger");
+        assert!(!app.midi_trigger_buf.is_empty());
+        app.action("midi:catalog_action_next").expect("next action");
+        assert!(!app.midi_target_buf.is_empty());
+
+        // Toggle Catalog browser via the declared midi_actions command.
+        app.action("midi:action:midi_actions").expect("open catalog");
+        assert!(app.midi_catalog_open);
+        let mut canvas = Canvas::new(1200, 750);
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "midi:pick_action:0"),
+            "Catalog view must expose clickable action rows"
+        );
+
+        // Pick `library_report` from the catalog and bind it in a saved profile.
+        let lib_report_idx = app
+            .midi_catalog_actions
+            .iter()
+            .position(|(kind, _)| kind == "library_report")
+            .expect("library_report in GUI catalog");
+        app.action(&format!("midi:pick_action:{lib_report_idx}"))
+            .expect("pick library_report");
+        assert!(!app.midi_catalog_open);
+        assert_eq!(app.midi_target_buf, "library_report");
+        app.midi_profile_buf = "GuiCatalog".into();
+        app.action("midi:action:midi_profile_save")
+            .expect("save profile");
+        app.midi_trigger_buf = "note:40@2".into();
+        app.action("midi:action:midi_bind").expect("bind picked action");
+        assert!(
+            app.midi_bindings
+                .iter()
+                .any(|(t, a)| t == "note:40@2" && a == "library_report"),
+            "expected picked catalog action to be bound: {:?}",
+            app.midi_bindings
+        );
+
+        // Close MIDI panel and verify Operations tab exposes and executes midi_control `actions`.
+        app.action("midi:close").expect("close midi panel");
+        assert!(!app.midi_open);
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:actions").expect("select actions");
+        app.draw(&mut canvas);
+        assert!(
+            app.hits.iter().any(|r| r.action == "op:action:actions"),
+            "Operations tab must render the midi_control actions button"
+        );
+        app.action("op:execute").expect("execute operations tab actions");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while app.operation.running {
+            assert!(Instant::now() < deadline, "{}", app.operation.result);
+            thread::sleep(Duration::from_millis(5));
+            app.draw(&mut canvas);
+        }
+        let result = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect(&app.operation.result);
+        assert_eq!(
+            result["actions"],
+            disc_library::midi_control::action_catalog()
+        );
+        assert_eq!(
+            result["triggers"],
+            disc_library::midi_control::trigger_catalog()
+        );
+    }
+
+    #[test]
+    fn midi_panel_exposes_and_persists_runtime_learn_timeout_and_note_hold() {
+        let _lock = crate::overrides::test_env_lock();
+        let _dir = crate::overrides::TestDataDir::new("midi-timings-gui");
+        let mut app = App::new(0);
+        app.action("cap_midi_open").expect("open midi panel");
+        assert_eq!(
+            app.midi_learn_timeout_ms,
+            disc_library::midi_control::DEFAULT_LEARN_TIMEOUT_MS
+        );
+        assert_eq!(
+            app.midi_note_hold_ms,
+            disc_library::midi_control::DEFAULT_NOTE_HOLD_MS
+        );
+
+        // Verify all timing controls render cleanly with zero overlaps and >= 24px hits at standard and compact sizes.
+        for (width, height) in [(1200, 750), (920, 610)] {
+            let mut canvas = Canvas::new(width, height);
+            app.draw(&mut canvas);
+            for hit in [
+                "midi:learn_timeout_dec",
+                "midi:edit:learn_timeout",
+                "midi:learn_timeout_inc",
+                "midi:note_hold_dec",
+                "midi:edit:note_hold",
+                "midi:note_hold_inc",
+                "midi:timings_apply",
+            ] {
+                assert!(
+                    app.hits.iter().any(|r| r.action == hit),
+                    "MIDI panel ({width}x{height}) missing timing hit {hit}"
+                );
+            }
+            for (n, r) in app.hits.iter().enumerate() {
+                assert!(r.w >= 24 && r.h >= 24, "tiny hit {}: {}x{}", r.action, r.w, r.h);
+                for s in &app.hits[n + 1..] {
+                    assert!(
+                        r.x + r.w <= s.x
+                            || s.x + s.w <= r.x
+                            || r.y + r.h <= s.y
+                            || s.y + s.h <= r.y,
+                        "overlapping MIDI panel hits ({width}x{height}): {} vs {}",
+                        r.action,
+                        s.action
+                    );
+                }
+            }
+        }
+
+        // Text-input focus tracking for both timing fields.
+        app.action("midi:edit:learn_timeout").expect("focus learn_timeout");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:learn_timeout"));
+        app.action("midi:edit:note_hold").expect("focus note_hold");
+        assert_eq!(app.focused_text_field().as_deref(), Some("midi:note_hold"));
+
+        // Stepper buttons persist immediately to settings and saved feedback.
+        app.midi_action("learn_timeout_dec").expect("dec learn timeout");
+        assert_eq!(app.midi_learn_timeout_ms, 25_000);
+        app.midi_action("note_hold_inc").expect("inc note hold");
+        assert_eq!(app.midi_note_hold_ms, 140);
+
+        // Direct text edits + Apply persist both timings to settings and midi-control.json.
+        app.midi_learn_timeout_buf = "4500".into();
+        app.midi_note_hold_buf = "220".into();
+        app.midi_action("timings_apply").expect("apply timings");
+        assert_eq!(app.midi_learn_timeout_ms, 4_500);
+        assert_eq!(app.midi_note_hold_ms, 220);
+        let settings = crate::engine_cli::runtime_settings().expect("runtime settings");
+        assert_eq!(settings.get_int("midi.learn_timeout_ms").unwrap(), 4_500);
+        assert_eq!(settings.get_int("midi.note_hold_ms").unwrap(), 220);
+        let saved = disc_library::midi_control::MidiControl::load(
+            &home().join(disc_library::midi_control::STATE_FILE),
+        )
+        .expect("saved mapping");
+        assert_eq!(saved.feedback.note_hold_ms, 220);
+
+        // Learn uses the configured 4500 ms timeout rather than a hardcoded 30000 ms window.
+        app.midi_profile_buf = "Live".into();
+        app.midi_action("action:midi_profile_save").expect("save Live");
+        app.midi_target_buf = "toggle_streaming".into();
+        app.midi_action("action:midi_learn").expect("start learn");
+        assert!(
+            app.midi_note.contains("4500 ms"),
+            "Learn status must reflect configured 4500 ms timeout, got: {}",
+            app.midi_note
+        );
+        app.midi_action("learn_cancel").expect("cancel learn");
+
+        // Zero learn timeout is refused with a truthful error.
+        app.midi_learn_timeout_buf = "0".into();
+        let err = app
+            .midi_action("timings_apply")
+            .expect_err("zero learn timeout must be rejected");
+        assert!(err.contains("greater than zero"), "{err}");
+
+        // Operations tab exposes learn_timeout_ms and note_hold_ms fields for midi_control actions.
+        app.action("midi:close").expect("close midi panel");
+        app.action("operations_page").expect("open operations page");
+        app.action("op:kind:midi_control").expect("select midi_control");
+        app.action("op:action:feedback").expect("select feedback");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("note_hold_ms:")),
+            "Operations tab midi_control feedback must expose note_hold_ms"
+        );
+        app.action("op:action:learn_start").expect("select learn_start");
+        assert!(
+            app.operation
+                .visible_fields()
+                .iter()
+                .any(|f| f.starts_with("learn_timeout_ms:")),
+            "Operations tab midi_control learn_start must expose learn_timeout_ms"
         );
     }
 
