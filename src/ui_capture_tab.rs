@@ -47,7 +47,7 @@ impl App {
         if editing
             && !self.pb_open
             && !self.hk_open
-            && (key != "capedit:" || (!self.is_professional() && self.capture.is_none()))
+            && (key != "capedit:" || (!self.is_professional() && !self.has_active_capture()))
         {
             self.record_text_caret(
                 c,
@@ -961,16 +961,17 @@ impl App {
             if self.cap_is_tv { 2 } else { 0 },
         );
 
-        let capture_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let active_capture = self.active_capture();
+        let capture_pause = active_capture.as_ref().and_then(|cap| cap.pause.clone());
         let capture_paused = capture_pause
             .as_ref()
             .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
-        let status_line = if let Some(ref cap) = self.capture {
+        let status_line = if let Some(ref cap) = active_capture {
             let secs = capture_pause
                 .as_ref()
                 .map(|status| status.recorded_duration.as_secs())
-                .unwrap_or_else(|| cap.elapsed().as_secs());
-            let frames = cap.frames();
+                .unwrap_or_else(|| cap.elapsed.as_secs());
+            let frames = cap.frames;
             if frames == 0 {
                 "Waiting for playback or sound".to_owned()
             } else if capture_paused {
@@ -994,7 +995,7 @@ impl App {
         let start_x = left + lw - pad - start_w;
         let pause_w = 84;
         let pause_gap = 6;
-        let pause_x = if self.capture.is_some() {
+        let pause_x = if active_capture.is_some() {
             start_x - pause_gap - pause_w
         } else {
             start_x
@@ -1008,7 +1009,7 @@ impl App {
             false,
             SOFT,
         );
-        if self.capture.is_some() {
+        if active_capture.is_some() {
             self.cap_btn(
                 c,
                 pause_x,
@@ -1027,8 +1028,8 @@ impl App {
             start_w,
             18,
             "capture_toggle",
-            if self.capture.is_some() { "Stop capture" } else { "Start capture" },
-            if self.capture.is_some() { 4 } else { 1 },
+            if active_capture.is_some() { "Stop capture" } else { "Start capture" },
+            if active_capture.is_some() { 4 } else { 1 },
         );
 
         if !self.capture_details {
@@ -1161,7 +1162,7 @@ impl App {
         let cs_track_count = self.capture_studio.audio_tracks().len();
         let cs_transition = self.capture_studio.transition();
         let cs_retention = self.capture_studio.retention_window_seconds();
-        let cs_recording = self.capture_studio.recording();
+        let cs_recording = active_capture.is_some();
         let cs_streaming = self.capture_studio.streaming();
         let cs_frame_rate = self.capture_studio.frame_rate();
         let cs_bitrate = self.capture_studio.bitrate_kbps();
@@ -1171,11 +1172,11 @@ impl App {
         } else {
             "Standard Mode"
         };
-        let cs_pause = self.capture.as_ref().and_then(|cap| cap.pause_status().ok());
+        let cs_pause = active_capture.as_ref().and_then(|cap| cap.pause.clone());
         let cs_paused = cs_pause
             .as_ref()
             .is_some_and(|status| status.state == crate::recording_pause::PauseState::Paused);
-        let cs_badge = if self.capture.as_ref().is_some_and(|cap| cap.frames() == 0) {
+        let cs_badge = if active_capture.as_ref().is_some_and(|cap| cap.frames == 0) {
             "WAITING"
         } else if cs_paused {
             "PAUSED"
