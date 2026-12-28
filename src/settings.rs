@@ -474,6 +474,7 @@ pub fn apply_studio(
             ("cap.pro.sdi_fixture_path", SettingValue::Text(v)) => studio.sdi_fixture_path = v,
             ("cap.pro.sdi_key_fixture_path", SettingValue::Text(v)) => studio.sdi_key_fixture_path = v,
             ("cap.pro.sdi_workers", SettingValue::Int(v)) => studio.sdi_workers = v.max(0) as usize,
+            ("cap.pro.sdi_yolo", SettingValue::Bool(v)) => studio.sdi_yolo = v,
             ("cap.pro.sdi_key_fill_max_skew_ms", SettingValue::Int(v)) => {
                 studio.sdi_key_fill_max_skew_ms = v.max(0) as u64;
             }

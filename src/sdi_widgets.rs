@@ -14,7 +14,8 @@ use sha2::{Digest, Sha256};
 
 use crate::layout_scaling::{FocusItem, FocusNavigator};
 use crate::sdi_config::{
-    SdiAudioChannelSelection, SdiDropFrameMode, SdiInputFormat, SdiKeyFillMode, SdiTimecodeSource,
+    SdiAudioChannelSelection, SdiDropFrameMode, SdiInputFormat, SdiKeyFillMode,
+    SdiKeyFillSyncPolicy, SdiTimecodeSource,
 };
 use crate::settings_registry::{SettingValue, SettingsRegistry};
 
@@ -23,7 +24,7 @@ pub const SDI_INPUT_DOCUMENT_PATH: &str = "design/widgets/widget.disc-library.sd
 pub const SDI_INPUT_EMBEDDED_DECLARATION: &str =
     include_str!("../design/widgets/widget.disc-library.sdi-input.dzv3");
 
-pub const SDI_INPUT_COMMANDS: [&str; 9] = [
+pub const SDI_INPUT_COMMANDS: [&str; 13] = [
     "select_sdi_device",
     "select_sdi_key_device",
     "select_sdi_input_format",
@@ -31,16 +32,22 @@ pub const SDI_INPUT_COMMANDS: [&str; 9] = [
     "select_sdi_audio_channels",
     "select_sdi_timecode_source",
     "select_sdi_timecode_drop_frame",
+    "select_sdi_key_fill_sync_policy",
+    "select_sdi_key_fill_max_skew_ms",
+    "select_sdi_workers",
+    "select_sdi_yolo",
     "probe_sdi_devices",
     "apply_sdi_settings",
 ];
 
-pub const SDI_INPUT_CONTRACTS: [&str; 13] = [
+pub const SDI_INPUT_CONTRACTS: [&str; 17] = [
     "sdi.input.audio_channels",
     "sdi.input.device",
     "sdi.input.format",
     "sdi.input.key_device",
+    "sdi.input.key_fill_max_skew_ms",
     "sdi.input.key_fill_mode",
+    "sdi.input.key_fill_sync_policy",
     "sdi.input.status",
     "sdi.input.status.audio",
     "sdi.input.status.device",
@@ -49,6 +56,8 @@ pub const SDI_INPUT_CONTRACTS: [&str; 13] = [
     "sdi.input.status.timecode",
     "sdi.input.timecode_drop_frame",
     "sdi.input.timecode_source",
+    "sdi.input.workers",
+    "sdi.input.yolo",
 ];
 
 /// Human-readable control label for each declared command in
@@ -62,6 +71,10 @@ pub fn command_label(command: &str) -> Option<&'static str> {
         "select_sdi_audio_channels" => Some("Audio Channels"),
         "select_sdi_timecode_source" => Some("Timecode Source"),
         "select_sdi_timecode_drop_frame" => Some("Timecode Drop-Frame"),
+        "select_sdi_key_fill_sync_policy" => Some("Key/Fill Sync Policy"),
+        "select_sdi_key_fill_max_skew_ms" => Some("Key/Fill Max Skew (ms)"),
+        "select_sdi_workers" => Some("Parallel Workers"),
+        "select_sdi_yolo" => Some("YOLO Uncapped Mode"),
         "probe_sdi_devices" => Some("Probe SDI"),
         "apply_sdi_settings" => Some("Apply SDI settings"),
         _ => None,
@@ -226,6 +239,10 @@ pub struct SdiInputWidgetSurface {
     pub audio_channels: SdiAudioChannelSelection,
     pub timecode_source: SdiTimecodeSource,
     pub timecode_drop_frame: SdiDropFrameMode,
+    pub key_fill_sync_policy: SdiKeyFillSyncPolicy,
+    pub key_fill_max_skew_ms: u64,
+    pub workers: usize,
+    pub yolo: bool,
     pub latest_timecode: Option<String>,
     pub signal_summary: String,
 }
@@ -270,6 +287,26 @@ impl SdiInputWidgetSurface {
             .ok()
             .and_then(|v| SdiDropFrameMode::parse(&v).ok())
             .unwrap_or_default();
+        let key_fill_sync_policy = registry
+            .get_text("cap.pro.sdi_key_fill_sync_policy")
+            .ok()
+            .and_then(|v| SdiKeyFillSyncPolicy::parse(&v).ok())
+            .unwrap_or_default();
+        let key_fill_max_skew_ms = registry
+            .get_int("cap.pro.sdi_key_fill_max_skew_ms")
+            .ok()
+            .map(|v| v.max(0) as u64)
+            .unwrap_or(0);
+        let workers = registry
+            .get_int("cap.pro.sdi_workers")
+            .ok()
+            .map(|v| v.max(0) as usize)
+            .unwrap_or(0);
+        let yolo = registry.get_bool("cap.pro.sdi_yolo").unwrap_or(false)
+            || registry
+                .get_text("memory_budget.mode")
+                .map(|m| m.eq_ignore_ascii_case("yolo"))
+                .unwrap_or(false);
         let signal_summary = if endpoints.is_empty() {
             "No SDI capture device detected on this host".into()
         } else {
@@ -284,6 +321,10 @@ impl SdiInputWidgetSurface {
             audio_channels,
             timecode_source,
             timecode_drop_frame,
+            key_fill_sync_policy,
+            key_fill_max_skew_ms,
+            workers,
+            yolo,
             latest_timecode: None,
             signal_summary,
         }
@@ -345,6 +386,24 @@ impl SdiInputWidgetSurface {
                 SettingValue::Text(self.timecode_drop_frame.key().to_owned()),
             )
             .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_key_fill_sync_policy",
+                SettingValue::Text(self.key_fill_sync_policy.key().to_owned()),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user(
+                "cap.pro.sdi_key_fill_max_skew_ms",
+                SettingValue::Int(self.key_fill_max_skew_ms as i64),
+            )
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user("cap.pro.sdi_workers", SettingValue::Int(self.workers as i64))
+            .map_err(|e| e.to_string())?;
+        registry
+            .set_user("cap.pro.sdi_yolo", SettingValue::Bool(self.yolo))
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
 
@@ -390,6 +449,47 @@ impl SdiInputWidgetSurface {
             }
             "select_sdi_timecode_drop_frame" => {
                 self.timecode_drop_frame = SdiDropFrameMode::parse(&text_arg()?)?;
+            }
+            "select_sdi_key_fill_sync_policy" => {
+                self.key_fill_sync_policy = SdiKeyFillSyncPolicy::parse(&text_arg()?)?;
+            }
+            "select_sdi_key_fill_max_skew_ms" => {
+                let parsed = match value {
+                    Some(Value::Number(n)) => n
+                        .as_u64()
+                        .ok_or("key_fill_max_skew_ms must be a non-negative integer")?,
+                    Some(Value::String(s)) => s
+                        .trim()
+                        .parse::<u64>()
+                        .map_err(|_| format!("Invalid key_fill_max_skew_ms '{s}'"))?,
+                    _ => return Err("command 'select_sdi_key_fill_max_skew_ms' requires a non-negative integer".into()),
+                };
+                self.key_fill_max_skew_ms = parsed;
+            }
+            "select_sdi_workers" => {
+                let parsed = match value {
+                    Some(Value::Number(n)) => n
+                        .as_u64()
+                        .ok_or("workers must be a non-negative integer")? as usize,
+                    Some(Value::String(s)) => s
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("Invalid workers value '{s}'"))?,
+                    _ => return Err("command 'select_sdi_workers' requires a non-negative integer".into()),
+                };
+                self.workers = parsed;
+            }
+            "select_sdi_yolo" => {
+                let parsed = match value {
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "true" | "1" | "on" | "yes" | "yolo" => true,
+                        "false" | "0" | "off" | "no" | "standard" => false,
+                        other => return Err(format!("Invalid yolo boolean value '{other}'")),
+                    },
+                    _ => return Err("command 'select_sdi_yolo' requires a boolean value".into()),
+                };
+                self.yolo = parsed;
             }
             "apply_sdi_settings" => {
                 if let Some(reg) = registry {
@@ -437,6 +537,26 @@ impl SdiInputWidgetSurface {
                     self.timecode_drop_frame = parsed;
                 }
             }
+            if let Some(v) = cfg.get("key_fill_sync_policy").and_then(Value::as_str) {
+                if let Ok(parsed) = SdiKeyFillSyncPolicy::parse(v) {
+                    self.key_fill_sync_policy = parsed;
+                }
+            }
+            if let Some(v) = cfg.get("key_fill_max_skew_ms").and_then(Value::as_u64) {
+                self.key_fill_max_skew_ms = v;
+            }
+            if let Some(v) = cfg.get("workers").and_then(Value::as_u64) {
+                self.workers = v as usize;
+            }
+            if let Some(v) = cfg.get("yolo").and_then(Value::as_bool) {
+                self.yolo = v;
+            }
+        }
+        if let Some(v) = response.get("workers_used").and_then(Value::as_u64) {
+            self.workers = v as usize;
+        }
+        if let Some(v) = response.get("yolo_mode").and_then(Value::as_bool) {
+            self.yolo = v;
         }
         if let Some(v) = response.get("device").and_then(Value::as_str).filter(|s| !s.is_empty()) {
             self.device = v.to_owned();
@@ -513,6 +633,17 @@ impl SdiInputWidgetSurface {
             state["sdi.input.status.audio"].as_str().unwrap_or("1+2"),
             state["sdi.input.status.timecode"].as_str().unwrap_or("auto (auto)"),
         ));
+        lines.push(format!(
+            "Sync: {} (skew {} ms)  ·  Workers: {}  ·  YOLO: {}",
+            self.key_fill_sync_policy.key(),
+            self.key_fill_max_skew_ms,
+            if self.workers == 0 {
+                "auto".to_owned()
+            } else {
+                self.workers.to_string()
+            },
+            if self.yolo { "on" } else { "off" },
+        ));
         lines
     }
 
@@ -534,6 +665,10 @@ impl SdiInputWidgetSurface {
             "sdi.input.audio_channels": self.audio_channels.key(),
             "sdi.input.timecode_source": self.timecode_source.key(),
             "sdi.input.timecode_drop_frame": self.timecode_drop_frame.key(),
+            "sdi.input.key_fill_sync_policy": self.key_fill_sync_policy.key(),
+            "sdi.input.key_fill_max_skew_ms": self.key_fill_max_skew_ms,
+            "sdi.input.workers": self.workers,
+            "sdi.input.yolo": self.yolo,
             "sdi.input.status": {
                 "hardware_available": !self.endpoints.is_empty(),
                 "device_count": self.endpoints.len(),
@@ -552,6 +687,7 @@ impl SdiInputWidgetSurface {
                 "audio_channels": SdiAudioChannelSelection::PRESET_KEYS,
                 "timecode_sources": SdiTimecodeSource::KEYS,
                 "timecode_drop_frames": SdiDropFrameMode::KEYS,
+                "key_fill_sync_policies": SdiKeyFillSyncPolicy::KEYS,
             }
         })
     }
@@ -565,7 +701,7 @@ mod tests {
     fn shipped_sdi_widget_declaration_validates_and_binds_all_commands() {
         diagnose_shipped_declaration().expect("shipped sdi-input.dzv3 must validate cleanly");
         let nav = focus_order();
-        assert_eq!(nav.count(), 9, "every interactive SDI control is keyboard focusable");
+        assert_eq!(nav.count(), 13, "every interactive SDI control is keyboard focusable");
 
         let mut reg = SettingsRegistry::new();
         let mut surface = SdiInputWidgetSurface::from_registry(&reg);
@@ -576,7 +712,7 @@ mod tests {
             .dispatch("select_sdi_key_device", Some(&json!("SDI Capture 2")), None)
             .unwrap();
         surface
-            .dispatch("select_sdi_input_format", Some(&json!("1080p59.94")), None)
+            .dispatch("select_sdi_input_format", Some(&json!("4320p60")), None)
             .unwrap();
         surface
             .dispatch("select_sdi_key_fill_mode", Some(&json!("premultiplied_key_fill")), None)
@@ -590,15 +726,31 @@ mod tests {
         surface
             .dispatch("select_sdi_timecode_drop_frame", Some(&json!("drop_frame")), None)
             .unwrap();
+        surface
+            .dispatch("select_sdi_key_fill_sync_policy", Some(&json!("strict")), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_key_fill_max_skew_ms", Some(&json!(12)), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_workers", Some(&json!(6)), None)
+            .unwrap();
+        surface
+            .dispatch("select_sdi_yolo", Some(&json!(true)), None)
+            .unwrap();
         let state = surface
             .dispatch("apply_sdi_settings", None, Some(&mut reg))
             .unwrap();
-        assert_eq!(state["sdi.input.format"], "1080p59.94");
+        assert_eq!(state["sdi.input.format"], "4320p60");
         assert_eq!(state["sdi.input.key_fill_mode"], "premultiplied_key_fill");
         assert_eq!(state["sdi.input.audio_channels"], "3+4");
+        assert_eq!(state["sdi.input.key_fill_sync_policy"], "strict");
+        assert_eq!(state["sdi.input.key_fill_max_skew_ms"], 12);
+        assert_eq!(state["sdi.input.workers"], 6);
+        assert_eq!(state["sdi.input.yolo"], true);
         assert_eq!(reg.get_text("cap.pro.sdi_device").unwrap(), "SDI Capture 1");
         assert_eq!(reg.get_text("cap.pro.sdi_key_device").unwrap(), "SDI Capture 2");
-        assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "1080p59.94");
+        assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "4320p60");
         assert_eq!(
             reg.get_text("cap.pro.sdi_key_fill_mode").unwrap(),
             "premultiplied_key_fill"
@@ -609,6 +761,13 @@ mod tests {
             reg.get_text("cap.pro.sdi_timecode_drop_frame").unwrap(),
             "drop_frame"
         );
+        assert_eq!(
+            reg.get_text("cap.pro.sdi_key_fill_sync_policy").unwrap(),
+            "strict"
+        );
+        assert_eq!(reg.get_int("cap.pro.sdi_key_fill_max_skew_ms").unwrap(), 12);
+        assert_eq!(reg.get_int("cap.pro.sdi_workers").unwrap(), 6);
+        assert!(reg.get_bool("cap.pro.sdi_yolo").unwrap());
 
         assert!(surface
             .dispatch("select_sdi_key_fill_mode", Some(&json!("invalid_mode")), None)

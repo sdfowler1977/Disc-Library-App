@@ -19,6 +19,7 @@ pub const fn fourcc(code: &[u8; 4]) -> u32 {
 // Standard V4L2 pixel format FourCCs for broadcast SDI and video capture.
 pub const V4L2_PIX_FMT_V210: u32 = fourcc(b"v210");
 pub const V4L2_PIX_FMT_Y210: u32 = fourcc(b"Y210");
+pub const V4L2_PIX_FMT_Y212: u32 = fourcc(b"Y212");
 pub const V4L2_PIX_FMT_R210: u32 = fourcc(b"r210");
 pub const V4L2_PIX_FMT_UYVY: u32 = fourcc(b"UYVY");
 pub const V4L2_PIX_FMT_YUYV: u32 = fourcc(b"YUYV");
@@ -64,7 +65,10 @@ pub const V4L2_TC_TYPE_60FPS: u32 = 5;
 /// Wire pixel format negotiated with a V4L2 capture node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum V4l2CapturePixelFormat {
+    Y212,
     V210,
+    Y210,
+    R210,
     Uyvy8,
     Yuyv8,
     Bgra8,
@@ -73,7 +77,10 @@ pub enum V4l2CapturePixelFormat {
 impl V4l2CapturePixelFormat {
     pub fn from_fourcc(fmt: u32) -> Option<Self> {
         match fmt {
+            V4L2_PIX_FMT_Y212 => Some(Self::Y212),
             V4L2_PIX_FMT_V210 => Some(Self::V210),
+            V4L2_PIX_FMT_Y210 => Some(Self::Y210),
+            V4L2_PIX_FMT_R210 => Some(Self::R210),
             V4L2_PIX_FMT_UYVY => Some(Self::Uyvy8),
             V4L2_PIX_FMT_YUYV => Some(Self::Yuyv8),
             V4L2_PIX_FMT_ABGR32
@@ -86,7 +93,10 @@ impl V4l2CapturePixelFormat {
 
     pub fn key(self) -> &'static str {
         match self {
+            Self::Y212 => "y212",
             Self::V210 => "v210",
+            Self::Y210 => "y210",
+            Self::R210 => "r210",
             Self::Uyvy8 => "uyvy8",
             Self::Yuyv8 => "yuyv8",
             Self::Bgra8 => "bgra8",
@@ -94,7 +104,15 @@ impl V4l2CapturePixelFormat {
     }
 
     pub fn is_10bit(self) -> bool {
-        matches!(self, Self::V210)
+        matches!(self, Self::Y212 | Self::V210 | Self::Y210 | Self::R210)
+    }
+
+    pub fn bit_depth(self) -> u8 {
+        match self {
+            Self::Y212 => 12,
+            Self::V210 | Self::Y210 | Self::R210 => 10,
+            Self::Uyvy8 | Self::Yuyv8 | Self::Bgra8 => 8,
+        }
     }
 }
 
@@ -175,6 +193,7 @@ pub struct V4l2DeviceCapabilities {
 pub fn fourcc_label(fmt: u32) -> String {
     let bytes = fmt.to_le_bytes();
     match fmt {
+        V4L2_PIX_FMT_Y212 => "y212".to_owned(),
         V4L2_PIX_FMT_V210 => "v210".to_owned(),
         V4L2_PIX_FMT_Y210 => "y210".to_owned(),
         V4L2_PIX_FMT_R210 => "r210".to_owned(),
@@ -216,7 +235,7 @@ pub fn derive_v4l2_capabilities(
     let supports_10bit = pixel_fourccs.iter().any(|&f| {
         matches!(
             f,
-            V4L2_PIX_FMT_V210 | V4L2_PIX_FMT_Y210 | V4L2_PIX_FMT_R210
+            V4L2_PIX_FMT_Y212 | V4L2_PIX_FMT_V210 | V4L2_PIX_FMT_Y210 | V4L2_PIX_FMT_R210
         )
     });
     let supports_alpha_format = pixel_fourccs
@@ -277,10 +296,14 @@ pub fn derive_v4l2_capabilities(
 }
 
 /// Ordered V4L2 pixel format preference list for broadcast SDI capture:
-/// 10-bit `v210` first to preserve full 10-bit precision end to end (R7),
-/// then 8-bit 4:2:2 `UYVY`/`YUYV`, then 32-bit `BGRA`.
-pub const PREFERRED_V4L2_FORMATS: [u32; 7] = [
+/// 12-bit `Y212` and 10-bit `v210`/`Y210`/`r210` first to preserve full
+/// high-bit-depth precision end to end (R7), then 8-bit 4:2:2 `UYVY`/`YUYV`,
+/// then 32-bit `BGRA`.
+pub const PREFERRED_V4L2_FORMATS: [u32; 10] = [
+    V4L2_PIX_FMT_Y212,
     V4L2_PIX_FMT_V210,
+    V4L2_PIX_FMT_Y210,
+    V4L2_PIX_FMT_R210,
     V4L2_PIX_FMT_UYVY,
     V4L2_PIX_FMT_YUYV,
     V4L2_PIX_FMT_ABGR32,
@@ -588,19 +611,11 @@ mod linux_impl {
     const PROT_WRITE: c_int = 2;
     const MAP_SHARED: c_int = 1;
     const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
-    const POLLIN: i16 = 0x0001;
     const EINTR: i32 = 4;
     const EAGAIN: i32 = 11;
 
-    #[repr(C)]
-    struct PollFd {
-        fd: c_int,
-        events: i16,
-        revents: i16,
-    }
-
     extern "C" {
-        fn open(path: *const c_char, oflag: c_int) -> c_int;
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
         fn close(fd: c_int) -> c_int;
         fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
         fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
@@ -613,7 +628,6 @@ mod linux_impl {
             offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
-        fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
     }
 
     fn cstr_trim(buf: &[u8]) -> String {
@@ -1061,13 +1075,7 @@ mod linux_impl {
         }
 
         pub fn read_frame(&mut self, timeout_ms: i32) -> Result<Option<V4l2CapturedFrame>, String> {
-            let mut pfd = PollFd {
-                fd: self.fd,
-                events: POLLIN,
-                revents: 0,
-            };
-            // SAFETY: `pfd` is a valid stack-allocated `pollfd` array of length 1.
-            let ready = unsafe { poll(&mut pfd, 1, timeout_ms.max(1)) };
+            let ready = crate::wayland_client::poll_fd(self.fd, timeout_ms.max(1));
             if ready < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() == Some(EINTR) {

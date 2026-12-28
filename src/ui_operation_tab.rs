@@ -10023,6 +10023,10 @@ impl OperationPanel {
                             | "timecode_drop_frame"
                             | "fixture_path"
                             | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ) => continue,
                     "capture_frame" if !matches!(
                         key,
@@ -10039,6 +10043,10 @@ impl OperationPanel {
                             | "backdrop_color"
                             | "output"
                             | "audio_output"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ) => continue,
                     "record" if !matches!(
                         key,
@@ -10058,6 +10066,10 @@ impl OperationPanel {
                             | "audio_output"
                             | "frames"
                             | "bitrate_kbps"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ) => continue,
                     "create_fixture" if !matches!(
                         key,
@@ -10072,6 +10084,8 @@ impl OperationPanel {
                             | "include_key"
                             | "embedded_audio_channels"
                             | "start_timecode"
+                            | "key_pts_offset_ms"
+                            | "key_pts_drift_ms_per_frame"
                     ) => continue,
                     "register_scene" if !matches!(
                         key,
@@ -10087,6 +10101,10 @@ impl OperationPanel {
                             | "timecode_drop_frame"
                             | "fixture_path"
                             | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
                     ) => continue,
                     _ => {}
                 }
@@ -11800,6 +11818,7 @@ impl App {
             if value == "sdi_input" {
                 self.operation.bool_defaults.insert("include_key".into(), true);
                 self.operation.bool_defaults.insert("loop_fixture".into(), false);
+                self.operation.bool_defaults.insert("yolo".into(), false);
             }
             if value == "time_remap" {
                 let cfr = self
@@ -12750,6 +12769,10 @@ impl App {
                 ("audio_channels", "select_sdi_audio_channels"),
                 ("timecode_source", "select_sdi_timecode_source"),
                 ("timecode_drop_frame", "select_sdi_timecode_drop_frame"),
+                ("key_fill_sync_policy", "select_sdi_key_fill_sync_policy"),
+                ("key_fill_max_skew_ms", "select_sdi_key_fill_max_skew_ms"),
+                ("workers", "select_sdi_workers"),
+                ("yolo", "select_sdi_yolo"),
             ] {
                 let staged = self.operation.field(field_key).trim();
                 if !staged.is_empty() && widget_cmd != cmd {
@@ -12787,6 +12810,10 @@ impl App {
                         "select_sdi_audio_channels" => "audio_channels",
                         "select_sdi_timecode_source" => "timecode_source",
                         "select_sdi_timecode_drop_frame" => "timecode_drop_frame",
+                        "select_sdi_key_fill_sync_policy" => "key_fill_sync_policy",
+                        "select_sdi_key_fill_max_skew_ms" => "key_fill_max_skew_ms",
+                        "select_sdi_workers" => "workers",
+                        "select_sdi_yolo" => "yolo",
                         _ => "",
                     };
                     let val = explicit_arg
@@ -12795,9 +12822,9 @@ impl App {
                     let arg = OperationValue::String(val.clone());
                     let _ = surface.dispatch(cmd, Some(&arg), None)?;
                     if !field_key.is_empty() {
-                        self.operation
-                            .fields
-                            .insert(field_key.to_owned(), val);
+                        if let Some(slot) = self.operation.field_mut(field_key) {
+                            *slot = val;
+                        }
                     }
                     self.operation.last_response = None;
                     self.operation.result = surface.render_lines().join("\n");
@@ -27507,6 +27534,10 @@ mod operation_tests {
         app.action("op:sdi_input:select_sdi_audio_channels:3+4").unwrap();
         app.action("op:sdi_input:select_sdi_timecode_source:rp188_vitc").unwrap();
         app.action("op:sdi_input:select_sdi_timecode_drop_frame:drop_frame").unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_sync_policy:strict").unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_max_skew_ms:12").unwrap();
+        app.action("op:sdi_input:select_sdi_workers:4").unwrap();
+        app.action("op:sdi_input:select_sdi_yolo:true").unwrap();
         app.action("op:sdi_input:apply_sdi_settings").unwrap();
 
         let persisted = crate::engine_cli::runtime_settings().unwrap();
@@ -27518,8 +27549,45 @@ mod operation_tests {
             "premultiplied_key_fill"
         );
         assert_eq!(persisted.get_text("cap.pro.sdi_audio_channels").unwrap(), "3+4");
+        assert_eq!(
+            persisted.get_text("cap.pro.sdi_key_fill_sync_policy").unwrap(),
+            "strict"
+        );
+        assert_eq!(persisted.get_int("cap.pro.sdi_key_fill_max_skew_ms").unwrap(), 12);
+        assert_eq!(persisted.get_int("cap.pro.sdi_workers").unwrap(), 4);
+        assert!(persisted.get_bool("cap.pro.sdi_yolo").unwrap());
         let eng = crate::screen_capture::config::EngineSettings::load();
         assert_eq!(eng.studio.sdi_key_fill_mode, "premultiplied_key_fill");
+        assert_eq!(eng.studio.sdi_key_fill_sync_policy, "strict");
+        assert_eq!(eng.studio.sdi_key_fill_max_skew_ms, 12);
+        assert_eq!(eng.studio.sdi_workers, 4);
+        assert!(eng.studio.sdi_yolo);
+
+        // 3b. Verify Operations panel submits per-operation workers, yolo, skew, and sync overrides
+        //     for configure, capture_frame, record, and register_scene (regression for hidden overrides).
+        for action_name in ["configure", "capture_frame", "record", "register_scene"] {
+            app.action(&format!("op:action:{action_name}")).unwrap();
+            app.operation.workers = "6".into();
+            app.operation.fields.insert("yolo".into(), "true".into());
+            app.operation
+                .fields
+                .insert("key_fill_max_skew_ms".into(), "10".into());
+            app.operation
+                .fields
+                .insert("key_fill_sync_policy".into(), "align".into());
+            let built: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(built["workers"], 6, "{action_name} must submit workers");
+            assert_eq!(built["yolo"], true, "{action_name} must submit yolo");
+            assert_eq!(
+                built["key_fill_max_skew_ms"], 10,
+                "{action_name} must submit key_fill_max_skew_ms"
+            );
+            assert_eq!(
+                built["key_fill_sync_policy"], "align",
+                "{action_name} must submit key_fill_sync_policy"
+            );
+        }
 
         // 4. Create a real SDI fixture and execute capture_frame from the GUI Operations panel.
         let fix = data.path.join("gui_sdi.sdifix");
@@ -27559,6 +27627,67 @@ mod operation_tests {
         let (lines, _) = operation_result_lines("sdi_input", Some(resp), "").unwrap();
         assert!(lines.iter().any(|l| l.contains("16x8")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("01:02:03.04")), "{lines:?}");
+
+        // 4b. Execute offset dual-link capture_frame from GUI with per-call align + workers + yolo,
+        //     then verify per-call strict override produces a clean scoped failure without degrading probe.
+        let fill_off = data.path.join("gui_off_fill.sdifix");
+        let key_off = data.path.join("gui_off_key.sdifix");
+        crate::screen_capture::studio::sdi::operation(&serde_json::json!({
+            "action": "create_fixture",
+            "output": fill_off.display().to_string(),
+            "key_output": key_off.display().to_string(),
+            "width": 32,
+            "height": 16,
+            "fps_num": 30,
+            "fps_den": 1,
+            "frames": 6,
+            "pixel_format": "v210",
+            "include_key": false,
+            "embedded_audio_channels": 4,
+            "start_timecode": "01:00:00.00",
+            "key_pts_offset_ms": 66
+        }))
+        .unwrap();
+
+        app.action("op:action:capture_frame").unwrap();
+        app.operation
+            .fields
+            .insert("fixture_path".into(), fill_off.display().to_string());
+        app.operation
+            .fields
+            .insert("key_fixture_path".into(), key_off.display().to_string());
+        app.operation.workers = "4".into();
+        app.operation.fields.insert("yolo".into(), "true".into());
+        app.operation
+            .fields
+            .insert("key_fill_max_skew_ms".into(), "10".into());
+        app.operation
+            .fields
+            .insert("key_fill_sync_policy".into(), "align".into());
+        execute(&mut app, &mut canvas);
+        let aligned = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "GUI aligned dual-link capture_frame must succeed, got: {}",
+                    app.operation.result
+                )
+            });
+        assert_eq!(aligned["workers_used"], 4);
+        assert_eq!(aligned["yolo_mode"], true);
+        assert_eq!(aligned["key_fill_dropped_fill"], 2);
+
+        app.operation
+            .fields
+            .insert("key_fill_sync_policy".into(), "strict".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none() && app.operation.result.contains("skew"),
+            "strict per-call GUI override must fail locally on 66ms skew: {}",
+            app.operation.result
+        );
 
         // 5. Scoped error formats cleanly via SdiInputWidgetSurface without degrading subsequent probe.
         let (err_lines, err_label) = operation_result_lines(

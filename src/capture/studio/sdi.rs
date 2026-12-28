@@ -461,7 +461,7 @@ fn parse_st12_2_udw_16(udw: &[u8]) -> Option<(Rp188PayloadType, Timecode)> {
     ))
 }
 
-/// Decode a Windows Media Foundation / DirectShow `TIMECODE` or `TIMECODE_SAMPLE`
+/// Decode an OS media capture `TIMECODE` or `TIMECODE_SAMPLE`
 /// binary attribute blob (`dwFrames` packed BCD `HH:MM:SS:FF`, 10-byte LTC word,
 /// or 16-byte RP 188 ATC packet).
 pub fn parse_mf_timecode_blob(bytes: &[u8]) -> Option<Timecode> {
@@ -595,7 +595,9 @@ pub fn decode_ltc_audio_pcm16(
     if expected_bit_len < 2.0 {
         return None;
     }
-    // Extract zero-crossing transition intervals.
+    // Extract zero-crossing transition intervals, including leading/trailing
+    // buffer boundaries when they span a valid half-bit or full-bit interval
+    // so both single-frame and multi-frame LTC buffers decode all 80 bits.
     let mut transitions = Vec::new();
     let mut prev_pos = samples[0] >= 0;
     for (idx, &s) in samples.iter().enumerate().skip(1) {
@@ -605,8 +607,17 @@ pub fn decode_ltc_audio_pcm16(
             prev_pos = pos;
         }
     }
-    if transitions.len() < 80 {
+    if transitions.len() < 78 {
         return None;
+    }
+    let min_half_bit = expected_bit_len * 0.35;
+    if (transitions[0] as f64) >= min_half_bit {
+        transitions.insert(0, 0);
+    }
+    if let Some(&last) = transitions.last() {
+        if ((samples.len() - last) as f64) >= min_half_bit {
+            transitions.push(samples.len());
+        }
     }
     let threshold = expected_bit_len * 0.72;
     let mut decoded_bits = Vec::with_capacity(transitions.len());
@@ -616,8 +627,13 @@ pub fn decode_ltc_audio_pcm16(
         if dt < threshold {
             // Two half-bit transitions encode a logical `1`.
             if i + 2 < transitions.len() {
-                decoded_bits.push(true);
-                i += 2;
+                let dt2 = (transitions[i + 2] - transitions[i + 1]) as f64;
+                if dt2 < threshold {
+                    decoded_bits.push(true);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             } else {
                 break;
             }
@@ -1148,6 +1164,10 @@ pub enum SdiPixelFormat {
     Bgra8 = 0,
     Uyvy8 = 1,
     V210 = 2,
+    R210 = 3,
+    Y210 = 4,
+    Y212 = 5,
+    Bgra16 = 6,
 }
 
 impl SdiPixelFormat {
@@ -1156,8 +1176,12 @@ impl SdiPixelFormat {
             "" | "bgra" | "bgra8" | "rgb32" => Ok(Self::Bgra8),
             "uyvy" | "uyvy8" | "2vuy" | "yuv422_8" => Ok(Self::Uyvy8),
             "v210" | "yuv422_10" | "10bit" => Ok(Self::V210),
+            "r210" | "rgb444_10" | "r10b" => Ok(Self::R210),
+            "y210" | "yuv422_10le" => Ok(Self::Y210),
+            "y212" | "yuv422_12" | "12bit" => Ok(Self::Y212),
+            "bgra16" | "rgba16" | "16bit" => Ok(Self::Bgra16),
             other => Err(format!(
-                "Unsupported SDI pixel format '{other}'; expected bgra8, uyvy8 or v210"
+                "Unsupported SDI pixel format '{other}'; expected bgra8, uyvy8, v210, r210, y210, y212 or bgra16"
             )),
         }
     }
@@ -1167,6 +1191,10 @@ impl SdiPixelFormat {
             0 => Ok(Self::Bgra8),
             1 => Ok(Self::Uyvy8),
             2 => Ok(Self::V210),
+            3 => Ok(Self::R210),
+            4 => Ok(Self::Y210),
+            5 => Ok(Self::Y212),
+            6 => Ok(Self::Bgra16),
             other => Err(format!("Unknown SDI fixture pixel format code {other}")),
         }
     }
@@ -1176,6 +1204,19 @@ impl SdiPixelFormat {
             Self::Bgra8 => "bgra8",
             Self::Uyvy8 => "uyvy8",
             Self::V210 => "v210",
+            Self::R210 => "r210",
+            Self::Y210 => "y210",
+            Self::Y212 => "y212",
+            Self::Bgra16 => "bgra16",
+        }
+    }
+
+    pub fn bit_depth(&self) -> u8 {
+        match self {
+            Self::Bgra8 | Self::Uyvy8 => 8,
+            Self::V210 | Self::R210 | Self::Y210 => 10,
+            Self::Y212 => 12,
+            Self::Bgra16 => 16,
         }
     }
 
@@ -1184,11 +1225,14 @@ impl SdiPixelFormat {
             Self::Bgra8 => width as usize * height as usize * 4,
             Self::Uyvy8 => width as usize * height as usize * 2,
             Self::V210 => v210_stride_bytes(width) * height as usize,
+            Self::R210 => width as usize * height as usize * 4,
+            Self::Y210 | Self::Y212 => width as usize * height as usize * 4,
+            Self::Bgra16 => width as usize * height as usize * 8,
         }
     }
 }
 
-/// SMPTE 292M / QuickTime `v210` 10-bit 4:2:2 scanline stride in bytes
+/// SMPTE 292M / broadcast `v210` 10-bit 4:2:2 scanline stride in bytes
 /// (padded to 128-byte boundaries, 4 32-bit words per 6 pixels).
 pub fn v210_stride_bytes(width: u32) -> usize {
     let groups = (width as usize).div_ceil(6);
@@ -1492,6 +1536,295 @@ pub fn bgra_to_v210(bgra: &[u8], width: u32, height: u32) -> R<Vec<u8>> {
     bgra16_to_v210_parallel(&frame16.bgra16, width, height, workers)
 }
 
+#[inline]
+fn ycbcr_bt709_12_to_bgra16(y12: f64, cb12: f64, cr12: f64) -> [u16; 4] {
+    let y = (y12 - 256.0) / 3_504.0;
+    let cb = (cb12 - 2_048.0) / 3_584.0;
+    let cr = (cr12 - 2_048.0) / 3_584.0;
+    let r = ((y + 1.5748 * cr).clamp(0.0, 1.0) * 65_535.0).round() as u16;
+    let g = ((y - 0.187324 * cb - 0.468124 * cr).clamp(0.0, 1.0) * 65_535.0).round() as u16;
+    let b = ((y + 1.8556 * cb).clamp(0.0, 1.0) * 65_535.0).round() as u16;
+    [b, g, r, 65_535]
+}
+
+#[inline]
+fn bgra16_to_ycbcr_bt709_12(px: [u16; 4]) -> (f64, f64, f64) {
+    let b = f64::from(px[0]) / 65_535.0;
+    let g = f64::from(px[1]) / 65_535.0;
+    let r = f64::from(px[2]) / 65_535.0;
+    let y = 256.0 + (0.2126 * r + 0.7152 * g + 0.0722 * b) * 3_504.0;
+    let cb = 2_048.0 + (-0.114572 * r - 0.385428 * g + 0.5 * b) * 3_584.0;
+    let cr = 2_048.0 + (0.5 * r - 0.454153 * g - 0.045847 * b) * 3_584.0;
+    (
+        y.clamp(256.0, 3_760.0),
+        cb.clamp(256.0, 3_840.0),
+        cr.clamp(256.0, 3_840.0),
+    )
+}
+
+/// Convert 10-bit 4:4:4 packed big-endian `r210` (`[00][R:10][G:10][B:10]`)
+/// to top-down BGRA16 in parallel across `workers` CPU bands (R4 + R7).
+pub fn r210_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
+    if width < 2 || height < 2 {
+        return Err(format!("r210 requires dimensions >= 2x2, got {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let row_in = w * 4;
+    let expected = row_in * h;
+    if src.len() < expected {
+        return Err(format!("r210 buffer truncated: {} bytes, expected {expected}", src.len()));
+    }
+    let scale10 = |c: u32| -> u16 { ((c * 65_535 + 511) / 1_023) as u16 };
+    let mut out = vec![0u16; w * h * 4];
+    parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &src[row * row_in..(row + 1) * row_in];
+            let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
+            for (x, word_bytes) in srow.chunks_exact(4).enumerate() {
+                let word = u32::from_be_bytes([
+                    word_bytes[0],
+                    word_bytes[1],
+                    word_bytes[2],
+                    word_bytes[3],
+                ]);
+                let r10 = (word >> 20) & 0x3FF;
+                let g10 = (word >> 10) & 0x3FF;
+                let b10 = word & 0x3FF;
+                let off = x * 4;
+                drow[off] = scale10(b10);
+                drow[off + 1] = scale10(g10);
+                drow[off + 2] = scale10(r10);
+                drow[off + 3] = 65_535;
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// Pack top-down BGRA16 into 10-bit 4:4:4 big-endian `r210` in parallel.
+pub fn bgra16_to_r210_parallel(
+    bgra16: &[u16],
+    width: u32,
+    height: u32,
+    workers: usize,
+) -> R<Vec<u8>> {
+    if width < 2 || height < 2 {
+        return Err(format!("r210 requires dimensions >= 2x2, got {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 4;
+    if bgra16.len() != expected {
+        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+    }
+    let to10 = |c: u16| -> u32 { ((u32::from(c) * 1_023 + 32_767) / 65_535).min(1_023) };
+    let mut out = vec![0u8; w * h * 4];
+    parallel_row_bands_u8(h, workers, w * 4, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &bgra16[row * w * 4..(row + 1) * w * 4];
+            let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
+            for x in 0..w {
+                let p = x * 4;
+                let b10 = to10(srow[p]);
+                let g10 = to10(srow[p + 1]);
+                let r10 = to10(srow[p + 2]);
+                let word = (r10 << 20) | (g10 << 10) | b10;
+                drow[p..p + 4].copy_from_slice(&word.to_be_bytes());
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// Convert packed 10-bit 4:2:2 `Y210` (`[Y0<<6, Cb<<6, Y1<<6, Cr<<6]` LE u16 words)
+/// to top-down BGRA16 in parallel.
+pub fn y210_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
+    if width < 2 || height < 2 || width % 2 != 0 {
+        return Err(format!("Y210 requires even width >= 2 and height >= 2, got {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let row_in = w * 4;
+    let expected = row_in * h;
+    if src.len() < expected {
+        return Err(format!("Y210 buffer truncated: {} bytes, expected {expected}", src.len()));
+    }
+    let mut out = vec![0u16; w * h * 4];
+    parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &src[row * row_in..(row + 1) * row_in];
+            let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
+            for (pair_idx, pair) in srow.chunks_exact(8).enumerate() {
+                let y_a = f64::from(u16::from_le_bytes([pair[0], pair[1]]) >> 6);
+                let cb = f64::from(u16::from_le_bytes([pair[2], pair[3]]) >> 6);
+                let y_b = f64::from(u16::from_le_bytes([pair[4], pair[5]]) >> 6);
+                let cr = f64::from(u16::from_le_bytes([pair[6], pair[7]]) >> 6);
+                let off = pair_idx * 8;
+                drow[off..off + 4].copy_from_slice(&ycbcr_bt709_10_to_bgra16(y_a, cb, cr));
+                drow[off + 4..off + 8].copy_from_slice(&ycbcr_bt709_10_to_bgra16(y_b, cb, cr));
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// Pack top-down BGRA16 into 10-bit 4:2:2 `Y210` in parallel.
+pub fn bgra16_to_y210_parallel(
+    bgra16: &[u16],
+    width: u32,
+    height: u32,
+    workers: usize,
+) -> R<Vec<u8>> {
+    if width < 2 || height < 2 || width % 2 != 0 {
+        return Err(format!("Y210 requires even width >= 2 and height >= 2, got {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 4;
+    if bgra16.len() != expected {
+        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+    }
+    let to10_hi = |v: f64| -> u16 { (v.round().clamp(64.0, 960.0) as u16) << 6 };
+    let mut out = vec![0u8; w * h * 4];
+    parallel_row_bands_u8(h, workers, w * 4, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &bgra16[row * w * 4..(row + 1) * w * 4];
+            let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
+            for (pair_idx, pair) in srow.chunks_exact(8).enumerate() {
+                let (y_a, cb0, cr0) = bgra16_to_ycbcr_bt709_10([pair[0], pair[1], pair[2], pair[3]]);
+                let (y_b, cb1, cr1) = bgra16_to_ycbcr_bt709_10([pair[4], pair[5], pair[6], pair[7]]);
+                let off = pair_idx * 8;
+                drow[off..off + 2].copy_from_slice(&to10_hi(y_a).to_le_bytes());
+                drow[off + 2..off + 4].copy_from_slice(&to10_hi((cb0 + cb1) * 0.5).to_le_bytes());
+                drow[off + 4..off + 6].copy_from_slice(&to10_hi(y_b).to_le_bytes());
+                drow[off + 6..off + 8].copy_from_slice(&to10_hi((cr0 + cr1) * 0.5).to_le_bytes());
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// Convert packed 12-bit 4:2:2 `Y212` (`[Y0<<4, Cb<<4, Y1<<4, Cr<<4]` LE u16 words)
+/// to top-down BGRA16 preserving full 12-bit dynamic range in parallel (R4 + R7).
+pub fn y212_to_bgra16_parallel(src: &[u8], width: u32, height: u32, workers: usize) -> R<Vec<u16>> {
+    if width < 2 || height < 2 || width % 2 != 0 {
+        return Err(format!("Y212 requires even width >= 2 and height >= 2, got {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let row_in = w * 4;
+    let expected = row_in * h;
+    if src.len() < expected {
+        return Err(format!("Y212 buffer truncated: {} bytes, expected {expected}", src.len()));
+    }
+    let mut out = vec![0u16; w * h * 4];
+    parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &src[row * row_in..(row + 1) * row_in];
+            let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
+            for (pair_idx, pair) in srow.chunks_exact(8).enumerate() {
+                let y_a = f64::from(u16::from_le_bytes([pair[0], pair[1]]) >> 4);
+                let cb = f64::from(u16::from_le_bytes([pair[2], pair[3]]) >> 4);
+                let y_b = f64::from(u16::from_le_bytes([pair[4], pair[5]]) >> 4);
+                let cr = f64::from(u16::from_le_bytes([pair[6], pair[7]]) >> 4);
+                let off = pair_idx * 8;
+                drow[off..off + 4].copy_from_slice(&ycbcr_bt709_12_to_bgra16(y_a, cb, cr));
+                drow[off + 4..off + 8].copy_from_slice(&ycbcr_bt709_12_to_bgra16(y_b, cb, cr));
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// Pack top-down BGRA16 into 12-bit 4:2:2 `Y212` in parallel.
+pub fn bgra16_to_y212_parallel(
+    bgra16: &[u16],
+    width: u32,
+    height: u32,
+    workers: usize,
+) -> R<Vec<u8>> {
+    if width < 2 || height < 2 || width % 2 != 0 {
+        return Err(format!("Y212 requires even width >= 2 and height >= 2, got {width}x{height}"));
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 4;
+    if bgra16.len() != expected {
+        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+    }
+    let to12_hi = |v: f64| -> u16 { (v.round().clamp(256.0, 3_840.0) as u16) << 4 };
+    let mut out = vec![0u8; w * h * 4];
+    parallel_row_bands_u8(h, workers, w * 4, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &bgra16[row * w * 4..(row + 1) * w * 4];
+            let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
+            for (pair_idx, pair) in srow.chunks_exact(8).enumerate() {
+                let (y_a, cb0, cr0) = bgra16_to_ycbcr_bt709_12([pair[0], pair[1], pair[2], pair[3]]);
+                let (y_b, cb1, cr1) = bgra16_to_ycbcr_bt709_12([pair[4], pair[5], pair[6], pair[7]]);
+                let off = pair_idx * 8;
+                drow[off..off + 2].copy_from_slice(&to12_hi(y_a).to_le_bytes());
+                drow[off + 2..off + 4].copy_from_slice(&to12_hi((cb0 + cb1) * 0.5).to_le_bytes());
+                drow[off + 4..off + 6].copy_from_slice(&to12_hi(y_b).to_le_bytes());
+                drow[off + 6..off + 8].copy_from_slice(&to12_hi((cr0 + cr1) * 0.5).to_le_bytes());
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// Convert packed little-endian 16-bit BGRA16 bytes (`[B16, G16, R16, A16]`) to BGRA16 samples.
+pub fn bgra16_bytes_to_bgra16_parallel(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    workers: usize,
+) -> R<Vec<u16>> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 8;
+    if src.len() < expected {
+        return Err(format!("BGRA16 buffer truncated: {} bytes, expected {expected}", src.len()));
+    }
+    let mut out = vec![0u16; w * h * 4];
+    parallel_row_bands_u16(h, workers, w * 4, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &src[row * w * 8..(row + 1) * w * 8];
+            let drow = &mut dst[local_y * w * 4..(local_y + 1) * w * 4];
+            for (idx, chunk) in srow.chunks_exact(2).enumerate() {
+                drow[idx] = u16::from_le_bytes([chunk[0], chunk[1]]);
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// Pack BGRA16 samples into little-endian 16-bit BGRA16 bytes.
+pub fn bgra16_to_bgra16_bytes_parallel(
+    bgra16: &[u16],
+    width: u32,
+    height: u32,
+    workers: usize,
+) -> R<Vec<u8>> {
+    let w = width as usize;
+    let h = height as usize;
+    let expected = w * h * 4;
+    if bgra16.len() != expected {
+        return Err(format!("BGRA16 buffer holds {} samples, expected {expected}", bgra16.len()));
+    }
+    let mut out = vec![0u8; w * h * 8];
+    parallel_row_bands_u8(h, workers, w * 8, &mut out, |y0, y1, dst| {
+        for (local_y, row) in (y0..y1).enumerate() {
+            let srow = &bgra16[row * w * 4..(row + 1) * w * 4];
+            let drow = &mut dst[local_y * w * 8..(local_y + 1) * w * 8];
+            for (idx, &sample) in srow.iter().enumerate() {
+                drow[idx * 2..idx * 2 + 2].copy_from_slice(&sample.to_le_bytes());
+            }
+        }
+    });
+    Ok(out)
+}
+
 fn decode_sdi_plane_16(
     pixel_format: SdiPixelFormat,
     bytes: &[u8],
@@ -1518,6 +1851,34 @@ fn decode_sdi_plane_16(
             pts_ms,
             bit_depth: 10,
             bgra16: v210_to_bgra16_parallel(bytes, width, height, workers)?,
+        }),
+        SdiPixelFormat::R210 => Ok(SdiFrame16 {
+            width,
+            height,
+            pts_ms,
+            bit_depth: 10,
+            bgra16: r210_to_bgra16_parallel(bytes, width, height, workers)?,
+        }),
+        SdiPixelFormat::Y210 => Ok(SdiFrame16 {
+            width,
+            height,
+            pts_ms,
+            bit_depth: 10,
+            bgra16: y210_to_bgra16_parallel(bytes, width, height, workers)?,
+        }),
+        SdiPixelFormat::Y212 => Ok(SdiFrame16 {
+            width,
+            height,
+            pts_ms,
+            bit_depth: 12,
+            bgra16: y212_to_bgra16_parallel(bytes, width, height, workers)?,
+        }),
+        SdiPixelFormat::Bgra16 => Ok(SdiFrame16 {
+            width,
+            height,
+            pts_ms,
+            bit_depth: 16,
+            bgra16: bgra16_bytes_to_bgra16_parallel(bytes, width, height, workers)?,
         }),
     }
 }
@@ -1967,7 +2328,7 @@ impl SdiSourceConfig {
                 .then(|| PathBuf::from(studio.sdi_key_fixture_path.trim())),
             loop_fixture: false,
             workers: studio.sdi_workers,
-            yolo: crate::memory_budget::shared_mode().is_yolo(),
+            yolo: studio.sdi_yolo || crate::memory_budget::shared_mode().is_yolo(),
             key_fill_max_skew_ms: studio.sdi_key_fill_max_skew_ms,
             key_fill_sync_policy: SdiKeyFillSyncPolicy::parse(&studio.sdi_key_fill_sync_policy)?,
         };
@@ -2060,6 +2421,11 @@ impl SdiSourceConfig {
             if let Ok((SettingValue::Int(v), origin)) = reg.get_with_origin("cap.pro.sdi_workers") {
                 if is_explicit(origin) || v > 0 {
                     cfg.workers = v.max(0) as usize;
+                }
+            }
+            if let Ok((SettingValue::Bool(v), origin)) = reg.get_with_origin("cap.pro.sdi_yolo") {
+                if is_explicit(origin) || v {
+                    cfg.yolo = v || crate::memory_budget::shared_mode().is_yolo();
                 }
             }
             if let Ok((SettingValue::Int(v), origin)) =
@@ -2590,9 +2956,9 @@ pub fn select_endpoint<'a>(endpoints: &'a [SdiEndpoint], preferred: &str) -> Opt
         })
 }
 
-/// Live OS hardware SDI transport (Windows Media Foundation SDI video+audio
-/// capture and Linux V4L2 live SDI capture). Both platforms preserve 10-bit
-/// `v210` when advertised by the hardware, read real hardware timecode from
+/// Live OS hardware SDI transport (OS media capture SDI video+audio
+/// capture and Linux V4L2 live SDI capture). Both platforms preserve 10-bit/12-bit
+/// wire formats when advertised by the hardware, read real hardware timecode from
 /// sample metadata / V4L2 timecode / VANC, and synchronize paired fill + key
 /// inputs by timestamp via [`KeyFillSynchronizer`].
 pub struct OsSdiHardwareTransport {
@@ -2669,12 +3035,15 @@ fn negotiate_mf_sdi_format(
     use disc_os_ffi::media_mf::{g, kind, RATE, SIZE, V, VID};
     const MF_MT_DEFAULT_STRIDE: disc_os_ffi::media_mf::G =
         g(0x644b4e48_1e02_4516_b0eb_c01ca9d49ac6);
-    // Prefer native 10-bit v210 -> 8-bit 4:2:2 UYVY -> RGB32 so 10-bit hardware
-    // preserves full precision end to end (R7).
-    let candidates: [(u32, SdiPixelFormat); 3] = [
+    // Prefer native 12-bit Y212 -> 10-bit v210/Y210/r210 -> 8-bit 4:2:2 UYVY -> RGB32
+    // so high-bit-depth hardware preserves full precision end to end (R7).
+    let candidates: [(u32, SdiPixelFormat); 6] = [
+        (u32::from_le_bytes(*b"Y212"), SdiPixelFormat::Y212),
         (u32::from_le_bytes(*b"v210"), SdiPixelFormat::V210),
+        (u32::from_le_bytes(*b"Y210"), SdiPixelFormat::Y210),
+        (u32::from_le_bytes(*b"r210"), SdiPixelFormat::R210),
         (u32::from_le_bytes(*b"UYVY"), SdiPixelFormat::Uyvy8),
-        (22, SdiPixelFormat::Bgra8), // MFVideoFormat_RGB32
+        (22, SdiPixelFormat::Bgra8), // RGB32
     ];
     let mut last_err = String::new();
     for (sub_id, fmt) in candidates {
@@ -2702,7 +3071,7 @@ fn negotiate_mf_sdi_format(
         }
     }
     Err(if last_err.is_empty() {
-        "Unable to negotiate a supported Media Foundation SDI video format".into()
+        "Unable to negotiate a supported OS media capture SDI video format".into()
     } else {
         last_err
     })
@@ -2713,7 +3082,7 @@ fn extract_mf_sample_timecode(
     sample: &disc_os_ffi::media_mf::C,
 ) -> (Option<[u8; 10]>, Option<[u8; 16]>) {
     use disc_os_ffi::media_mf::g;
-    // Standard Media Foundation sample timecode / ancillary extension GUIDs:
+    // Standard OS media capture sample timecode / ancillary extension GUIDs:
     // - MFSampleExtension_SMPTE_Timecode / TIMECODE_SAMPLE blob
     // - MFSampleExtension_CaptureMetadata
     // - MFSampleExtension_PacketCrossOffsets / VANC ancillary extension
@@ -2776,17 +3145,18 @@ fn read_mf_plane(
     let (ltc_word, rp188_atc) = extract_mf_sample_timecode(&sample);
     let bytes = sample.pixels(|p| match fmt {
         SdiPixelFormat::Bgra8 => unpack_mf_rgb32(p, size, stride),
-        SdiPixelFormat::Uyvy8 => {
+        SdiPixelFormat::Uyvy8
+        | SdiPixelFormat::V210
+        | SdiPixelFormat::R210
+        | SdiPixelFormat::Y210
+        | SdiPixelFormat::Y212
+        | SdiPixelFormat::Bgra16 => {
             let expected = fmt.frame_bytes(size.0, size.1);
             if p.len() < expected {
-                return Err(format!("Incomplete UYVY frame from SDI {stream_label} hardware"));
-            }
-            Ok(p[..expected].to_vec())
-        }
-        SdiPixelFormat::V210 => {
-            let expected = fmt.frame_bytes(size.0, size.1);
-            if p.len() < expected {
-                return Err(format!("Incomplete V210 frame from SDI {stream_label} hardware"));
+                return Err(format!(
+                    "Incomplete {} frame from SDI {stream_label} hardware",
+                    fmt.key()
+                ));
             }
             Ok(p[..expected].to_vec())
         }
@@ -2804,7 +3174,10 @@ fn read_mf_plane(
 #[cfg(target_os = "linux")]
 fn v4l2_fmt_to_sdi(fmt: disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat) -> SdiPixelFormat {
     match fmt {
+        disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat::Y212 => SdiPixelFormat::Y212,
         disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat::V210 => SdiPixelFormat::V210,
+        disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat::Y210 => SdiPixelFormat::Y210,
+        disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat::R210 => SdiPixelFormat::R210,
         disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat::Uyvy8
         | disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat::Yuyv8 => SdiPixelFormat::Uyvy8,
         disc_os_ffi::v4l2_sdi::V4l2CapturePixelFormat::Bgra8 => SdiPixelFormat::Bgra8,
@@ -3253,8 +3626,8 @@ impl SdiTransport for OsSdiHardwareTransport {
 }
 
 /// Real in-house broadcast SDI [`FrameSource`] supporting live OS SDI hardware
-/// (Windows Media Foundation and Linux V4L2) and recorded SDI frame/key/timecode/audio
-/// fixtures through one shared multicore 10-bit/16-bit pipeline.
+/// (OS media capture and Linux V4L2) and recorded SDI frame/key/timecode/audio
+/// fixtures through one shared multicore 10-bit/12-bit/16-bit pipeline.
 pub struct SdiFrameSource {
     transport: Box<dyn SdiTransport>,
     config: SdiSourceConfig,
@@ -3620,6 +3993,7 @@ fn config_to_json(cfg: &SdiSourceConfig) -> Value {
         "device": cfg.device,
         "key_device": cfg.key_device,
         "input_format": cfg.input_format.key(),
+        "link_standard": cfg.input_format.link_standard(),
         "key_fill_mode": cfg.key_fill_mode.key(),
         "audio_channels": cfg.audio_channels.key(),
         "timecode_source": cfg.timecode_source.key(),
@@ -3849,6 +4223,10 @@ pub fn operation(request: &Value) -> R<Value> {
                 reg.set_user("cap.pro.sdi_workers", SettingValue::Int(w as i64))
                     .map_err(|e| e.to_string())?;
             }
+            if let Some(yolo) = request.get("yolo").and_then(Value::as_bool) {
+                reg.set_user("cap.pro.sdi_yolo", SettingValue::Bool(yolo))
+                    .map_err(|e| e.to_string())?;
+            }
             if let Some(skew) = request.get("key_fill_max_skew_ms").and_then(Value::as_u64) {
                 reg.set_user(
                     "cap.pro.sdi_key_fill_max_skew_ms",
@@ -4009,11 +4387,28 @@ pub fn operation(request: &Value) -> R<Value> {
                         key_bgra.set_pixel(x, y, [matte, matte, matte, 255]);
                     }
                 }
+                let (enc_workers, _, _, _) = sdi_effective_workers(height as usize, 0, false);
                 let encode_plane = |frame: &Frame| -> R<Vec<u8>> {
                     match pixel_format {
                         SdiPixelFormat::Bgra8 => Ok(frame.bgra.clone()),
                         SdiPixelFormat::Uyvy8 => bgra_to_uyvy(&frame.bgra, width, height),
                         SdiPixelFormat::V210 => bgra_to_v210(&frame.bgra, width, height),
+                        SdiPixelFormat::R210 => {
+                            let f16 = SdiFrame16::from_frame8(frame, enc_workers);
+                            bgra16_to_r210_parallel(&f16.bgra16, width, height, enc_workers)
+                        }
+                        SdiPixelFormat::Y210 => {
+                            let f16 = SdiFrame16::from_frame8(frame, enc_workers);
+                            bgra16_to_y210_parallel(&f16.bgra16, width, height, enc_workers)
+                        }
+                        SdiPixelFormat::Y212 => {
+                            let f16 = SdiFrame16::from_frame8(frame, enc_workers);
+                            bgra16_to_y212_parallel(&f16.bgra16, width, height, enc_workers)
+                        }
+                        SdiPixelFormat::Bgra16 => {
+                            let f16 = SdiFrame16::from_frame8(frame, enc_workers);
+                            bgra16_to_bgra16_bytes_parallel(&f16.bgra16, width, height, enc_workers)
+                        }
                     }
                 };
                 let fill_bytes = encode_plane(&fill_bgra)?;
@@ -4192,7 +4587,7 @@ pub fn operation(request: &Value) -> R<Value> {
             };
 
             if is_mov {
-                // Full 10-bit/12-bit end-to-end QuickTime ProRes 4444 recording
+                // Full 10-bit/12-bit end-to-end MOV ProRes 4444 recording
                 // directly from SdiFrame16 with zero intermediate 8-bit truncation (R7).
                 let first_16 = sdi_source
                     .read_frame_16()?
@@ -4328,7 +4723,7 @@ pub fn operation(request: &Value) -> R<Value> {
                     "fps_den": fps_den,
                     "frames_recorded": frames_16.len(),
                     "processing_bit_depth": tel.processing_bit_depth,
-                    "output_bit_depth": 10,
+                    "output_bit_depth": tel.processing_bit_depth.clamp(10, 12),
                     "video_codec": "prores_4444",
                     "key_fill_mode": cfg.key_fill_mode.key(),
                     "key_fill_sync_delta_us": tel.key_fill_sync_delta_us,
@@ -5471,7 +5866,7 @@ mod tests {
         assert_eq!(kind, Rp188PayloadType::Vitc1);
         assert_eq!(decoded_anc, tc);
 
-        // 2. Windows Media Foundation 8-byte TIMECODE blob (dwFrames packed BCD + DF flag).
+        // 2. OS media capture 8-byte TIMECODE blob (dwFrames packed BCD + DF flag).
         let dw_frames: u32 =
             (0x11u32 << 24) | (0x22u32 << 16) | (0x33u32 << 8) | 0x14u32 | 0x4000_0000;
         let mut mf_blob = [0u8; 8];
@@ -5497,5 +5892,42 @@ mod tests {
         assert_eq!(yolo_w, 16);
         assert_eq!(mode_lbl, "yolo");
         assert!(is_yolo);
+    }
+
+    #[test]
+    fn high_bit_depth_r210_y210_y212_and_bgra16_preserve_precision() {
+        let w = 8u32;
+        let h = 4u32;
+        // Build a 16-bit ramp with distinct fine sub-8-bit values across pixels.
+        let mut ramp = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let idx = (y * w + x) as u16;
+                let base = 20_000u16 + idx * 96; // 96/65535 < 0.4 of an 8-bit step, distinct in 10/12-bit!
+                ramp.extend_from_slice(&[base, base + 128, base + 256, 65_535]);
+            }
+        }
+
+        // 1. 10-bit RGB 4:4:4 r210 preserves distinct sub-8-bit steps.
+        let r210 = bgra16_to_r210_parallel(&ramp, w, h, 2).unwrap();
+        let r210_back = r210_to_bgra16_parallel(&r210, w, h, 2).unwrap();
+        assert_ne!(r210_back[0], r210_back[4], "r210 must distinguish sub-8-bit steps");
+        assert!((i32::from(r210_back[0]) - i32::from(ramp[0])).abs() <= 80);
+
+        // 2. 10-bit 4:2:2 Y210 preserves 10-bit precision.
+        let y210 = bgra16_to_y210_parallel(&ramp, w, h, 2).unwrap();
+        let y210_back = y210_to_bgra16_parallel(&y210, w, h, 2).unwrap();
+        assert_ne!(y210_back[1], y210_back[5], "Y210 must distinguish 10-bit luma steps");
+
+        // 3. 12-bit 4:2:2 Y212 preserves fine 12-bit steps across adjacent pixels.
+        let y212 = bgra16_to_y212_parallel(&ramp, w, h, 2).unwrap();
+        let y212_back = y212_to_bgra16_parallel(&y212, w, h, 2).unwrap();
+        assert_ne!(y212_back[1], y212_back[5], "Y212 must distinguish 12-bit luma steps");
+        assert!((i32::from(y212_back[1]) - i32::from(ramp[1])).abs() <= 200);
+
+        // 4. 16-bit BGRA16 round-trips bit-for-bit losslessly.
+        let b16_bytes = bgra16_to_bgra16_bytes_parallel(&ramp, w, h, 2).unwrap();
+        let b16_back = bgra16_bytes_to_bgra16_parallel(&b16_bytes, w, h, 2).unwrap();
+        assert_eq!(b16_back, ramp);
     }
 }

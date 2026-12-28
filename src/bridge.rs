@@ -9257,7 +9257,7 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "bitrate_kbps": {"type": "integer", "minimum": 1},
                     "pixel_format": {
                         "type": "string",
-                        "enum": ["bgra8", "uyvy8", "v210"]
+                        "enum": ["bgra8", "uyvy8", "v210", "r210", "y210", "y212", "bgra16"]
                     },
                     "include_key": {"type": "boolean"},
                     "embedded_audio_channels": {"type": "integer", "minimum": 1, "maximum": 16},

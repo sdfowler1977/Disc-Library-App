@@ -2,11 +2,11 @@
   "acceptance_scenarios": [
     {
       "expected": [
-        "Device selection, key device pairing, input format, key/fill mode, embedded audio channel selection, and timecode controls appear and bind directly to the SDI input engine.",
+        "Device selection, key device pairing, input format, key/fill mode, embedded audio channel selection, timecode controls, key/fill timestamp sync policy and skew, and multicore/YOLO resource overrides appear and bind directly to the SDI input engine.",
         "Probing hardware reports available SDI devices honestly and reports a clear scoped status when no SDI device is present."
       ],
       "id": "acceptance.widget.sdi-input.controls",
-      "statement": "The SDI Input widget exposes runtime SDI device, format, key/fill, audio channel, and timecode controls."
+      "statement": "The SDI Input widget exposes runtime SDI device, format, key/fill, sync policy, resource/YOLO, audio channel, and timecode controls."
     }
   ],
   "accessibility": {
@@ -69,7 +69,9 @@
       "sdi.input.device",
       "sdi.input.format",
       "sdi.input.key_device",
+      "sdi.input.key_fill_max_skew_ms",
       "sdi.input.key_fill_mode",
+      "sdi.input.key_fill_sync_policy",
       "sdi.input.status",
       "sdi.input.status.audio",
       "sdi.input.status.device",
@@ -77,7 +79,9 @@
       "sdi.input.status.signal",
       "sdi.input.status.timecode",
       "sdi.input.timecode_drop_frame",
-      "sdi.input.timecode_source"
+      "sdi.input.timecode_source",
+      "sdi.input.workers",
+      "sdi.input.yolo"
     ],
     "prohibited": [
       "external_ui_toolkit",
@@ -101,7 +105,7 @@
   },
   "consumer_pack": "disc-library",
   "consumer_policy_authorizes_web": false,
-  "content_digest": "sha256:5071e7a80eb8d93debe6303deca578d65e02709318715cdf0f48922fb3ac909e",
+  "content_digest": "sha256:6d510884d084244a1f8baada4c3c6ebb95552284e5b3e100707aaac40d6bbe3a",
   "declaration_kind": "widget",
   "description": "Broadcast SDI input configuration surface: fill and key device selection, input format, key/fill matte compositing mode, embedded audio channel selection, SMPTE timecode options, and live signal status.",
   "evidence_contract": {
@@ -485,6 +489,159 @@
             "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102008",
             "type": "component.v3.control.choice_list",
             "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.key-fill-sync-policy",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 7,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_key_fill_sync_policy",
+              "control": "choice_list",
+              "data_contract": "sdi.input.key_fill_sync_policy",
+              "empty_state": "Align key/fill timestamps.",
+              "label": "Key/Fill Sync Policy",
+              "title": "Key/Fill Sync Policy"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select dual-link key/fill timestamp synchronization policy (align, strict, or nearest).",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Key/Fill Sync Policy",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102018",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.key-fill-max-skew-ms",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 8,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_key_fill_max_skew_ms",
+              "control": "choice_list",
+              "data_contract": "sdi.input.key_fill_max_skew_ms",
+              "empty_state": "Auto half-frame skew tolerance (0 ms).",
+              "label": "Key/Fill Max Skew (ms)",
+              "title": "Key/Fill Max Skew (ms)"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Configure maximum permitted key/fill timestamp skew in milliseconds (0 for automatic half-frame period).",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Key/Fill Max Skew (ms)",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102019",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.workers",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 9,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "choice_gap_dip": 4,
+              "choice_height_dip": 24,
+              "command": "select_sdi_workers",
+              "control": "choice_list",
+              "data_contract": "sdi.input.workers",
+              "empty_state": "Automatic multicore workers (0).",
+              "label": "Parallel Workers",
+              "title": "Parallel Workers"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Select multicore CPU worker thread count for SDI decode and compositing (0 for automatic policy scaling).",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Parallel Workers",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102020",
+            "type": "component.v3.control.choice_list",
+            "widget_class": "choice_list"
+          },
+          {
+            "children": [],
+            "id": "widget.disc-library.sdi-input.content.yolo",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 34,
+              "minimum_width_dip": 220,
+              "order": 10,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "command": "select_sdi_yolo",
+              "control": "toggle",
+              "data_contract": "sdi.input.yolo",
+              "label": "YOLO Uncapped Mode",
+              "title": "YOLO Uncapped Mode"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Lift software thread and resource caps for SDI processing while preserving clean cancellation and recovery.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "YOLO Uncapped Mode",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "2c5f93a8-19d0-5a12-8a45-4c87ef102021",
+            "type": "component.v3.control.toggle",
+            "widget_class": "toggle"
           }
         ],
         "id": "widget.disc-library.sdi-input.content",

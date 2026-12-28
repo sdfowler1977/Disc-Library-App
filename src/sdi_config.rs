@@ -8,8 +8,10 @@ pub type R<T> = Result<T, String>;
 
 /// Broadcast SDI raster and frame-rate format selection.
 ///
-/// Supports `"auto"`, all standard SMPTE HD/3G/6G/12G-SDI formats, and any
-/// custom `WIDTHxHEIGHT@FPS[i|p]` geometry without artificial caps.
+/// Supports `"auto"`, all standard SMPTE HD/3G/6G/12G/Quad-Link 12G/24G/48G-SDI
+/// formats through 4K DCI and 8K UHD-2/DCI (`4320p60`, SMPTE ST 2082-12), and
+/// any custom `WIDTHxHEIGHT@FPS[i|p]` geometry (including fractional broadcast
+/// rates) without artificial caps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum SdiInputFormat {
     #[default]
@@ -35,10 +37,30 @@ pub enum SdiInputFormat {
     Uhd2160p50,
     Uhd2160p5994,
     Uhd2160p60,
+    Dci4k2160p2398,
+    Dci4k2160p24,
+    Dci4k2160p25,
+    Dci4k2160p2997,
+    Dci4k2160p30,
+    Dci4k2160p50,
+    Dci4k2160p5994,
+    Dci4k2160p60,
+    Uhd4320p2398,
+    Uhd4320p24,
+    Uhd4320p25,
+    Uhd4320p2997,
+    Uhd4320p30,
+    Uhd4320p50,
+    Uhd4320p5994,
+    Uhd4320p60,
+    Dci8k4320p24,
+    Dci8k4320p50,
+    Dci8k4320p60,
     Custom {
         width: u32,
         height: u32,
-        fps: u32,
+        fps_num: u32,
+        fps_den: u32,
         interlaced: bool,
     },
 }
@@ -67,6 +89,25 @@ impl SdiInputFormat {
         "2160p50",
         "2160p59.94",
         "2160p60",
+        "4k_dci_2160p23.98",
+        "4k_dci_2160p24",
+        "4k_dci_2160p25",
+        "4k_dci_2160p29.97",
+        "4k_dci_2160p30",
+        "4k_dci_2160p50",
+        "4k_dci_2160p59.94",
+        "4k_dci_2160p60",
+        "4320p23.98",
+        "4320p24",
+        "4320p25",
+        "4320p29.97",
+        "4320p30",
+        "4320p50",
+        "4320p59.94",
+        "4320p60",
+        "8k_dci_4320p24",
+        "8k_dci_4320p50",
+        "8k_dci_4320p60",
     ];
 
     pub fn parse(raw: &str) -> R<Self> {
@@ -98,11 +139,31 @@ impl SdiInputFormat {
             "2160p50" => Ok(Self::Uhd2160p50),
             "2160p59.94" | "2160p5994" => Ok(Self::Uhd2160p5994),
             "2160p60" => Ok(Self::Uhd2160p60),
+            "4k_dci_2160p23.98" | "4k_dci_2160p23.976" | "4kdci23.98" => Ok(Self::Dci4k2160p2398),
+            "4k_dci_2160p24" | "4kdci24" => Ok(Self::Dci4k2160p24),
+            "4k_dci_2160p25" | "4kdci25" => Ok(Self::Dci4k2160p25),
+            "4k_dci_2160p29.97" | "4kdci29.97" => Ok(Self::Dci4k2160p2997),
+            "4k_dci_2160p30" | "4kdci30" => Ok(Self::Dci4k2160p30),
+            "4k_dci_2160p50" | "4kdci50" => Ok(Self::Dci4k2160p50),
+            "4k_dci_2160p59.94" | "4kdci59.94" => Ok(Self::Dci4k2160p5994),
+            "4k_dci_2160p60" | "4kdci60" => Ok(Self::Dci4k2160p60),
+            "4320p23.98" | "4320p23.976" | "4320p2398" | "8kp23.98" => Ok(Self::Uhd4320p2398),
+            "4320p24" | "8kp24" => Ok(Self::Uhd4320p24),
+            "4320p25" | "8kp25" => Ok(Self::Uhd4320p25),
+            "4320p29.97" | "4320p2997" | "8kp29.97" => Ok(Self::Uhd4320p2997),
+            "4320p30" | "8kp30" => Ok(Self::Uhd4320p30),
+            "4320p50" | "8kp50" => Ok(Self::Uhd4320p50),
+            "4320p59.94" | "4320p5994" | "8kp59.94" => Ok(Self::Uhd4320p5994),
+            "4320p60" | "8kp60" => Ok(Self::Uhd4320p60),
+            "8k_dci_4320p24" | "8kdci24" => Ok(Self::Dci8k4320p24),
+            "8k_dci_4320p50" | "8kdci50" => Ok(Self::Dci8k4320p50),
+            "8k_dci_4320p60" | "8kdci60" => Ok(Self::Dci8k4320p60),
             other => {
                 // Custom format: WIDTHxHEIGHT@FPS or WIDTHxHEIGHT@FPSi / WIDTHxHEIGHT@FPSp
+                // Supports both integer rates (e.g. 120) and fractional NTSC rates (e.g. 59.94, 119.88).
                 let Some((dims, rate_part)) = other.split_once('@') else {
                     return Err(format!(
-                        "Unsupported SDI input format '{trimmed}'; use auto, a broadcast format such as 1080p59.94 or 2160p30, or WIDTHxHEIGHT@FPS"
+                        "Unsupported SDI input format '{trimmed}'; use auto, a broadcast format such as 1080p59.94, 2160p60 or 4320p60, or WIDTHxHEIGHT@FPS"
                     ));
                 };
                 let Some((w_str, h_str)) = dims.split_once('x') else {
@@ -126,16 +187,27 @@ impl SdiInputFormat {
                 } else {
                     (rate_part, false)
                 };
-                let fps: u32 = fps_str
-                    .parse()
-                    .map_err(|_| format!("Invalid SDI frame rate '{fps_str}'"))?;
-                if fps == 0 {
-                    return Err("SDI custom frame rate must be at least 1 fps".into());
-                }
+                let (fps_num, fps_den) = match fps_str {
+                    "23.98" | "23.976" => (24_000, 1_001),
+                    "29.97" => (30_000, 1_001),
+                    "47.95" | "47.952" => (48_000, 1_001),
+                    "59.94" => (60_000, 1_001),
+                    "119.88" => (120_000, 1_001),
+                    _ => {
+                        let fps: u32 = fps_str
+                            .parse()
+                            .map_err(|_| format!("Invalid SDI frame rate '{fps_str}'"))?;
+                        if fps == 0 {
+                            return Err("SDI custom frame rate must be at least 1 fps".into());
+                        }
+                        (fps, 1)
+                    }
+                };
                 Ok(Self::Custom {
                     width,
                     height,
-                    fps,
+                    fps_num,
+                    fps_den,
                     interlaced,
                 })
             }
@@ -166,12 +238,43 @@ impl SdiInputFormat {
             Self::Uhd2160p50 => "2160p50".into(),
             Self::Uhd2160p5994 => "2160p59.94".into(),
             Self::Uhd2160p60 => "2160p60".into(),
+            Self::Dci4k2160p2398 => "4k_dci_2160p23.98".into(),
+            Self::Dci4k2160p24 => "4k_dci_2160p24".into(),
+            Self::Dci4k2160p25 => "4k_dci_2160p25".into(),
+            Self::Dci4k2160p2997 => "4k_dci_2160p29.97".into(),
+            Self::Dci4k2160p30 => "4k_dci_2160p30".into(),
+            Self::Dci4k2160p50 => "4k_dci_2160p50".into(),
+            Self::Dci4k2160p5994 => "4k_dci_2160p59.94".into(),
+            Self::Dci4k2160p60 => "4k_dci_2160p60".into(),
+            Self::Uhd4320p2398 => "4320p23.98".into(),
+            Self::Uhd4320p24 => "4320p24".into(),
+            Self::Uhd4320p25 => "4320p25".into(),
+            Self::Uhd4320p2997 => "4320p29.97".into(),
+            Self::Uhd4320p30 => "4320p30".into(),
+            Self::Uhd4320p50 => "4320p50".into(),
+            Self::Uhd4320p5994 => "4320p59.94".into(),
+            Self::Uhd4320p60 => "4320p60".into(),
+            Self::Dci8k4320p24 => "8k_dci_4320p24".into(),
+            Self::Dci8k4320p50 => "8k_dci_4320p50".into(),
+            Self::Dci8k4320p60 => "8k_dci_4320p60".into(),
             Self::Custom {
                 width,
                 height,
-                fps,
+                fps_num,
+                fps_den,
                 interlaced,
-            } => format!("{width}x{height}@{fps}{}", if interlaced { "i" } else { "p" }),
+            } => {
+                let rate = match (fps_num, fps_den) {
+                    (24_000, 1_001) => "23.98".to_owned(),
+                    (30_000, 1_001) => "29.97".to_owned(),
+                    (48_000, 1_001) => "47.95".to_owned(),
+                    (60_000, 1_001) => "59.94".to_owned(),
+                    (120_000, 1_001) => "119.88".to_owned(),
+                    (n, 1) => n.to_string(),
+                    (n, d) => format!("{:.2}", f64::from(n) / f64::from(d.max(1))),
+                };
+                format!("{width}x{height}@{rate}{}", if interlaced { "i" } else { "p" })
+            }
         }
     }
 
@@ -197,6 +300,23 @@ impl SdiInputFormat {
             | Self::Uhd2160p50
             | Self::Uhd2160p5994
             | Self::Uhd2160p60 => Some((3_840, 2_160)),
+            Self::Dci4k2160p2398
+            | Self::Dci4k2160p24
+            | Self::Dci4k2160p25
+            | Self::Dci4k2160p2997
+            | Self::Dci4k2160p30
+            | Self::Dci4k2160p50
+            | Self::Dci4k2160p5994
+            | Self::Dci4k2160p60 => Some((4_096, 2_160)),
+            Self::Uhd4320p2398
+            | Self::Uhd4320p24
+            | Self::Uhd4320p25
+            | Self::Uhd4320p2997
+            | Self::Uhd4320p30
+            | Self::Uhd4320p50
+            | Self::Uhd4320p5994
+            | Self::Uhd4320p60 => Some((7_680, 4_320)),
+            Self::Dci8k4320p24 | Self::Dci8k4320p50 | Self::Dci8k4320p60 => Some((8_192, 4_320)),
             Self::Custom { width, height, .. } => Some((width, height)),
         }
     }
@@ -204,15 +324,48 @@ impl SdiInputFormat {
     pub fn frame_rate_ratio(&self) -> Option<(u32, u32)> {
         match *self {
             Self::Auto => None,
-            Self::Hd1080p2398 | Self::Uhd2160p2398 => Some((24_000, 1_001)),
-            Self::Hd1080p24 | Self::Uhd2160p24 => Some((24, 1)),
-            Self::Hd1080i50 | Self::Hd1080p25 | Self::Uhd2160p25 => Some((25, 1)),
-            Self::Hd1080i5994 | Self::Hd1080p2997 | Self::Uhd2160p2997 => Some((30_000, 1_001)),
-            Self::Hd1080p30 | Self::Uhd2160p30 => Some((30, 1)),
-            Self::Hd720p50 | Self::Hd1080p50 | Self::Uhd2160p50 => Some((50, 1)),
-            Self::Hd720p5994 | Self::Hd1080p5994 | Self::Uhd2160p5994 => Some((60_000, 1_001)),
-            Self::Hd720p60 | Self::Hd1080p60 | Self::Uhd2160p60 => Some((60, 1)),
-            Self::Custom { fps, .. } => Some((fps, 1)),
+            Self::Hd1080p2398
+            | Self::Uhd2160p2398
+            | Self::Dci4k2160p2398
+            | Self::Uhd4320p2398 => Some((24_000, 1_001)),
+            Self::Hd1080p24
+            | Self::Uhd2160p24
+            | Self::Dci4k2160p24
+            | Self::Uhd4320p24
+            | Self::Dci8k4320p24 => Some((24, 1)),
+            Self::Hd1080i50
+            | Self::Hd1080p25
+            | Self::Uhd2160p25
+            | Self::Dci4k2160p25
+            | Self::Uhd4320p25 => Some((25, 1)),
+            Self::Hd1080i5994
+            | Self::Hd1080p2997
+            | Self::Uhd2160p2997
+            | Self::Dci4k2160p2997
+            | Self::Uhd4320p2997 => Some((30_000, 1_001)),
+            Self::Hd1080p30 | Self::Uhd2160p30 | Self::Dci4k2160p30 | Self::Uhd4320p30 => {
+                Some((30, 1))
+            }
+            Self::Hd720p50
+            | Self::Hd1080p50
+            | Self::Uhd2160p50
+            | Self::Dci4k2160p50
+            | Self::Uhd4320p50
+            | Self::Dci8k4320p50 => Some((50, 1)),
+            Self::Hd720p5994
+            | Self::Hd1080p5994
+            | Self::Uhd2160p5994
+            | Self::Dci4k2160p5994
+            | Self::Uhd4320p5994 => Some((60_000, 1_001)),
+            Self::Hd720p60
+            | Self::Hd1080p60
+            | Self::Uhd2160p60
+            | Self::Dci4k2160p60
+            | Self::Uhd4320p60
+            | Self::Dci8k4320p60 => Some((60, 1)),
+            Self::Custom {
+                fps_num, fps_den, ..
+            } => Some((fps_num, fps_den)),
         }
     }
 
@@ -222,15 +375,22 @@ impl SdiInputFormat {
     }
 
     pub fn is_drop_frame_family(&self) -> bool {
-        matches!(
-            self,
+        match *self {
             Self::Hd720p5994
-                | Self::Hd1080i5994
-                | Self::Hd1080p2997
-                | Self::Hd1080p5994
-                | Self::Uhd2160p2997
-                | Self::Uhd2160p5994
-        )
+            | Self::Hd1080i5994
+            | Self::Hd1080p2997
+            | Self::Hd1080p5994
+            | Self::Uhd2160p2997
+            | Self::Uhd2160p5994
+            | Self::Dci4k2160p2997
+            | Self::Dci4k2160p5994
+            | Self::Uhd4320p2997
+            | Self::Uhd4320p5994 => true,
+            Self::Custom {
+                fps_num, fps_den, ..
+            } => fps_den == 1_001 && (fps_num == 30_000 || fps_num == 60_000),
+            _ => false,
+        }
     }
 
     pub fn is_interlaced(&self) -> bool {
@@ -243,6 +403,30 @@ impl SdiInputFormat {
                     ..
                 }
         )
+    }
+
+    /// Broadcast SMPTE SDI link standard corresponding to this raster and frame rate.
+    pub fn link_standard(&self) -> &'static str {
+        let Some((w, h)) = self.dimensions() else {
+            return "auto";
+        };
+        let fps = self.nominal_fps().unwrap_or(30);
+        let pixels_per_sec = u64::from(w) * u64::from(h) * u64::from(fps);
+        if self.is_interlaced() || pixels_per_sec <= 1_920 * 1_080 * 30 {
+            "HD-SDI (1.5G, ST 292-1)"
+        } else if pixels_per_sec <= 1_920 * 1_080 * 60 {
+            "3G-SDI (ST 424 / ST 425-1)"
+        } else if pixels_per_sec <= 4_096 * 2_160 * 30 {
+            "6G-SDI (ST 2081-10)"
+        } else if pixels_per_sec <= 4_096 * 2_160 * 60 {
+            "12G-SDI (ST 2082-10)"
+        } else if pixels_per_sec <= 8_192 * 4_320 * 30 {
+            "Dual-Link 12G-SDI / 24G-SDI (ST 2082-11 / EG 2111-2)"
+        } else if pixels_per_sec <= 8_192 * 4_320 * 60 {
+            "Quad-Link 12G-SDI / 24G-SDI / 48G-SDI (ST 2082-12)"
+        } else {
+            "Multi-Link 12G-SDI / 48G-SDI"
+        }
     }
 }
 
@@ -561,6 +745,16 @@ mod tests {
         assert_eq!(custom.dimensions(), Some((4_096, 2_160)));
         assert_eq!(custom.nominal_fps(), Some(120));
         assert_eq!(custom.key(), "4096x2160@120p");
+        let uhd8k = SdiInputFormat::parse("4320p60").unwrap();
+        assert_eq!(uhd8k.dimensions(), Some((7_680, 4_320)));
+        assert_eq!(uhd8k.nominal_fps(), Some(60));
+        assert!(uhd8k.link_standard().contains("ST 2082-12"));
+        let uhd8k_df = SdiInputFormat::parse("4320p59.94").unwrap();
+        assert!(uhd8k_df.is_drop_frame_family());
+        assert_eq!(uhd8k_df.frame_rate_ratio(), Some((60_000, 1_001)));
+        let custom_frac = SdiInputFormat::parse("7680x4320@59.94p").unwrap();
+        assert_eq!(custom_frac.frame_rate_ratio(), Some((60_000, 1_001)));
+        assert_eq!(custom_frac.key(), "7680x4320@59.94p");
         assert!(SdiInputFormat::parse("1921x1080@30").is_err());
         assert!(SdiInputFormat::parse("bogus").is_err());
     }

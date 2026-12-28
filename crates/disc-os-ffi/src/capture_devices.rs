@@ -1262,7 +1262,7 @@ mod platform {
         })
     }
 
-    /// Probe Windows Media Foundation capture devices that advertise broadcast
+    /// Probe OS media capture devices that advertise broadcast
     /// SDI support via neutral SDI naming or native 10-bit SDI pixel formats.
     pub fn probe_sdi_devices() -> Vec<SdiDevice> {
         super::probe_sdi_endpoints()
@@ -1271,7 +1271,7 @@ mod platform {
             .collect()
     }
 
-    /// Queried Media Foundation capabilities for one Windows video capture device.
+    /// Queried OS media capture capabilities for one video capture device.
     #[derive(Clone, Debug, Default)]
     pub struct MfDeviceQuery {
         pub supported_pixel_formats: Vec<String>,
@@ -1281,7 +1281,7 @@ mod platform {
         pub timecode_in: bool,
     }
 
-    /// Inspect actual native Media Foundation media types on one capture device
+    /// Inspect actual OS media capture types on one capture device
     /// so reported pixel formats, 10-bit support, alpha support, and timecode
     /// capability reflect real hardware support rather than hardcoded claims.
     pub fn query_mf_sdi_capabilities(device: &super::CameraInfo) -> Option<MfDeviceQuery> {
@@ -1392,7 +1392,7 @@ mod platform {
         mut visit: impl FnMut(&super::CameraInfo, P),
     ) -> Vec<super::CameraInfo> {
         let mut found = Vec::new();
-        // SAFETY: the session starts one COM apartment and Media Foundation for
+        // SAFETY: the session starts one COM apartment and OS media capture session for
         // this call and shuts both down on drop.
         let session = match crate::media_mf::Session::new() {
             Ok(s) => s,
@@ -1459,7 +1459,7 @@ mod platform {
         found
     }
 
-    /// Enumerate cameras and microphones through Media Foundation.
+    /// Enumerate cameras and microphones through the OS media capture API.
     pub fn list_cameras() -> Vec<super::CameraInfo> {
         let mut found = enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID, |_, _| {});
         found.extend(enumerate_mf(super::DeviceKind::Microphone, AUDCAP_GUID, |_, _| {}));
@@ -2847,7 +2847,7 @@ pub fn finalize_sdi_endpoint_key_fill(endpoints: &mut [SdiEndpoint], alpha_flags
     }
 }
 
-/// Probe OS-level SDI capture endpoints (live Media Foundation / V4L2 handles
+/// Probe OS-level SDI capture endpoints (live OS media capture / V4L2 handles
 /// paired with embedded audio endpoints) and query real device capabilities
 /// rather than hardcoding capability flags.
 pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
@@ -2865,7 +2865,7 @@ pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
         for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
             let name_match = classify_sdi_vendor(&cam.name).is_some();
             // Skip probing virtual cameras; for real cameras, inspect native
-            // Media Foundation media types when name matches SDI or when
+            // OS media capture types when name matches SDI or when
             // checking for broadcast v210/HDYC SDI hardware.
             let lower = cam.name.to_ascii_lowercase();
             if lower.contains("virtual") || lower.contains("loopback") {

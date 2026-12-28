@@ -392,6 +392,8 @@ pub struct StudioSettings {
     pub sdi_key_fixture_path: String,
     /// Multicore worker threads for SDI decode/compositing (`0` = automatic per resource mode; uncapped in YOLO mode).
     pub sdi_workers: usize,
+    /// Uncapped YOLO resource override for SDI decode/compositing.
+    pub sdi_yolo: bool,
     /// Maximum allowed key/fill timestamp skew in milliseconds (`0` = auto half-frame period).
     pub sdi_key_fill_max_skew_ms: u64,
     /// Key/fill timestamp synchronization policy (`align`, `strict`, `nearest`).
@@ -433,6 +435,7 @@ impl Default for StudioSettings {
             sdi_fixture_path: String::new(),
             sdi_key_fixture_path: String::new(),
             sdi_workers: 0,
+            sdi_yolo: false,
             sdi_key_fill_max_skew_ms: 0,
             sdi_key_fill_sync_policy: "align".to_owned(),
             audio_tracks: Vec::new(),
@@ -613,6 +616,9 @@ impl EngineSettings {
         if a.sdi_workers > 0 {
             out.push_str(&format!("cap.adv.sdi_workers={}\n", a.sdi_workers));
         }
+        if a.sdi_yolo {
+            out.push_str("cap.adv.sdi_yolo=true\n");
+        }
         if a.sdi_key_fill_max_skew_ms > 0 {
             out.push_str(&format!(
                 "cap.adv.sdi_key_fill_max_skew_ms={}\n",
@@ -740,6 +746,7 @@ impl EngineSettings {
                 "cap.adv.sdi_workers" => {
                     self.studio.sdi_workers = v.parse().unwrap_or(self.studio.sdi_workers)
                 }
+                "cap.adv.sdi_yolo" => self.studio.sdi_yolo = parse_truthy(v),
                 "cap.adv.sdi_key_fill_max_skew_ms" => {
                     self.studio.sdi_key_fill_max_skew_ms =
                         v.parse().unwrap_or(self.studio.sdi_key_fill_max_skew_ms)

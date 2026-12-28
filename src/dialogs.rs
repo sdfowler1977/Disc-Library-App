@@ -4179,6 +4179,7 @@ fn capture_engine_settings_from(
             "cap.adv.sdi_workers" => {
                 out.studio.sdi_workers = v.parse().unwrap_or(out.studio.sdi_workers)
             }
+            "cap.adv.sdi_yolo" => out.studio.sdi_yolo = capture_row_truthy(v),
             "cap.adv.sdi_key_fill_max_skew_ms" => {
                 out.studio.sdi_key_fill_max_skew_ms =
                     v.parse().unwrap_or(out.studio.sdi_key_fill_max_skew_ms)

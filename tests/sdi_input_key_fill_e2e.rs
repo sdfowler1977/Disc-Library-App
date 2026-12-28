@@ -570,7 +570,7 @@ fn sdi_mcp_rpc_schema_execution_and_scoped_failure_isolation_e2e() {
 fn sdi_gui_widget_binding_and_operations_declaration_e2e() {
     disc_library::sdi_widgets::diagnose_shipped_declaration()
         .expect("shipped widget.disc-library.sdi-input.dzv3 must validate");
-    assert_eq!(disc_library::sdi_widgets::focus_order().count(), 9);
+    assert_eq!(disc_library::sdi_widgets::focus_order().count(), 13);
 
     let mut reg = disc_library::settings_registry::SettingsRegistry::new();
     let mut surface = disc_library::sdi_widgets::SdiInputWidgetSurface::from_registry(&reg);
@@ -592,14 +592,37 @@ fn sdi_gui_widget_binding_and_operations_declaration_e2e() {
     surface
         .dispatch("select_sdi_timecode_drop_frame", Some(&json!("drop_frame")), None)
         .unwrap();
+    surface
+        .dispatch("select_sdi_key_fill_sync_policy", Some(&json!("nearest")), None)
+        .unwrap();
+    surface
+        .dispatch("select_sdi_key_fill_max_skew_ms", Some(&json!(15)), None)
+        .unwrap();
+    surface
+        .dispatch("select_sdi_workers", Some(&json!(8)), None)
+        .unwrap();
+    surface
+        .dispatch("select_sdi_yolo", Some(&json!(true)), None)
+        .unwrap();
     let applied = surface
         .dispatch("apply_sdi_settings", None, Some(&mut reg))
         .unwrap();
     assert_eq!(applied["sdi.input.format"], "2160p59.94");
     assert_eq!(applied["sdi.input.key_fill_mode"], "external_key_inverted");
     assert_eq!(applied["sdi.input.audio_channels"], "5+6");
+    assert_eq!(applied["sdi.input.key_fill_sync_policy"], "nearest");
+    assert_eq!(applied["sdi.input.key_fill_max_skew_ms"], 15);
+    assert_eq!(applied["sdi.input.workers"], 8);
+    assert_eq!(applied["sdi.input.yolo"], true);
     assert_eq!(reg.get_text("cap.pro.sdi_input_format").unwrap(), "2160p59.94");
     assert_eq!(reg.get_text("cap.pro.sdi_audio_channels").unwrap(), "5+6");
+    assert_eq!(
+        reg.get_text("cap.pro.sdi_key_fill_sync_policy").unwrap(),
+        "nearest"
+    );
+    assert_eq!(reg.get_int("cap.pro.sdi_key_fill_max_skew_ms").unwrap(), 15);
+    assert_eq!(reg.get_int("cap.pro.sdi_workers").unwrap(), 8);
+    assert!(reg.get_bool("cap.pro.sdi_yolo").unwrap());
 }
 
 #[test]
@@ -846,7 +869,7 @@ fn sdi_10bit_mov_16bit_png_key_fill_timestamp_sync_and_yolo_parallelism_e2e() {
     assert!(!strict_ok, "strict sync mode must reject 66 ms offset");
     assert!(strict_err.contains("skew") && strict_err.contains("strict"), "{strict_err}");
 
-    // 3. Record 10-bit V210 end-to-end into a QuickTime ProRes 4444 (.mov) container!
+    // 3. Record 10-bit V210 end-to-end into a MOV ProRes 4444 (.mov) container!
     let mov_out = dir.join("sdi_10bit_master.mov");
     let rec_mov = cli_json(
         &dir,
@@ -872,6 +895,139 @@ fn sdi_10bit_mov_16bit_png_key_fill_timestamp_sync_and_yolo_parallelism_e2e() {
     assert_eq!(rec_mov["video_codec"], "prores_4444");
     assert_eq!(rec_mov["metadata_clean"], true);
     assert!(rec_mov["frames_recorded"].as_u64().unwrap() >= 4);
+    assert!(fs::metadata(&mov_out).unwrap().len() > 512);
+    assert_no_forbidden_metadata(&mov_out);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sdi_12bit_y212_r210_8k_4320p60_and_yolo_persistence_e2e() {
+    let dir = scratch("12bit-8k-yolo");
+
+    // 1. Configure 8K UHD-2 (4320p60, SMPTE ST 2082-12) and YOLO persistence through CLI.
+    let cfg = cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "configure",
+                "input_format": "4320p60",
+                "workers": 4,
+                "yolo": true,
+                "key_fill_max_skew_ms": 12,
+                "key_fill_sync_policy": "align"
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(cfg["config"]["input_format"], "4320p60");
+    assert!(
+        cfg["config"]["link_standard"]
+            .as_str()
+            .unwrap_or("")
+            .contains("ST 2082-12"),
+        "{cfg}"
+    );
+    assert_eq!(cfg["config"]["workers"], 4);
+    assert_eq!(cfg["config"]["yolo"], true);
+
+    let status = cli_json(&dir, &["--sdi-input", r#"{"action":"status"}"#]);
+    assert_eq!(status["config"]["input_format"], "4320p60");
+    assert_eq!(status["config"]["yolo"], true);
+
+    // 2. 12-bit Y212 fill + 10-bit R210 key dual-link capture preserves 12-bit depth into 16-bit PNG
+    //    and records a clean 12-bit ProRes 4444 MOV container.
+    let fill_y212 = dir.join("fill_y212.sdifix");
+    let key_r210 = dir.join("key_r210.sdifix");
+    cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "create_fixture",
+                "output": fill_y212.display().to_string(),
+                "width": 64,
+                "height": 32,
+                "fps_num": 60,
+                "fps_den": 1,
+                "frames": 4,
+                "pixel_format": "y212",
+                "include_key": false,
+                "embedded_audio_channels": 4,
+                "start_timecode": "02:00:00.00"
+            })
+            .to_string(),
+        ],
+    );
+    cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "create_fixture",
+                "output": key_r210.display().to_string(),
+                "width": 64,
+                "height": 32,
+                "fps_num": 60,
+                "fps_den": 1,
+                "frames": 4,
+                "pixel_format": "r210",
+                "include_key": true,
+                "embedded_audio_channels": 2,
+                "start_timecode": "02:00:00.00"
+            })
+            .to_string(),
+        ],
+    );
+
+    let snap16 = dir.join("y212_12bit.png");
+    let cap = cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "capture_frame",
+                "input_format": "auto",
+                "key_fill_mode": "external_key_fill",
+                "fixture_path": fill_y212.display().to_string(),
+                "key_fixture_path": key_r210.display().to_string(),
+                "backdrop_color": "#00FF00",
+                "output": snap16.display().to_string()
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(cap["processing_bit_depth"], 12);
+    assert_eq!(cap["output_bit_depth"], 12);
+    assert_eq!(cap["workers_used"], 4);
+    assert_eq!(cap["yolo_mode"], true);
+    let png_bytes = fs::read(&snap16).unwrap();
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(png_bytes[24], 16, "12-bit Y212 capture must emit 16-bit PNG");
+
+    let mov_out = dir.join("y212_12bit_master.mov");
+    let rec = cli_json(
+        &dir,
+        &[
+            "--sdi-input",
+            &json!({
+                "action": "record",
+                "input_format": "auto",
+                "output": mov_out.display().to_string(),
+                "frames": 4,
+                "key_fill_mode": "external_key_fill",
+                "fixture_path": fill_y212.display().to_string(),
+                "key_fixture_path": key_r210.display().to_string()
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(rec["processing_bit_depth"], 12);
+    assert_eq!(rec["output_bit_depth"], 12);
+    assert_eq!(rec["video_codec"], "prores_4444");
+    assert_eq!(rec["metadata_clean"], true);
+    assert_eq!(rec["frames_recorded"], 4);
     assert!(fs::metadata(&mov_out).unwrap().len() > 512);
     assert_no_forbidden_metadata(&mov_out);
 
