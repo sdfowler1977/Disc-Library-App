@@ -15,6 +15,8 @@ use super::audio_codecs::{alac, resample_f32, PcmTrack};
 use super::stream::R;
 use super::tags::TrackTags;
 
+use crate::cover_art::CoverArt;
+
 /// The codec an M4A output carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum M4aCodec {
@@ -818,9 +820,10 @@ fn ilst_picture(fourcc: &[u8; 4], mime: &str, picture: &[u8]) -> Vec<u8> {
     box_wrap(fourcc, &full_box(b"data", 0, flags, &data_body))
 }
 
-/// The playback tags as the MP4 item list, or `None` when no tag is set.
-fn build_udta(tags: &TrackTags) -> Option<Vec<u8>> {
-    if tags.is_empty() {
+/// The playback tags and, when one is given, the picture as the MP4 item
+/// list, or `None` when neither is set.
+fn build_udta(tags: &TrackTags, cover: Option<&CoverArt>) -> Option<Vec<u8>> {
+    if tags.is_empty() && cover.is_none() {
         return None;
     }
     let mut items: Vec<Vec<u8>> = Vec::new();
@@ -845,9 +848,11 @@ fn build_udta(tags: &TrackTags) -> Option<Vec<u8>> {
     push_text(&mut items, b"\xa9gen", tags.genre.as_deref());
     push_text(&mut items, b"\xa9cmt", tags.comment.as_deref());
     push_text(&mut items, b"\xa9lyr", tags.lyrics.as_deref());
-    if let Some(cover) = &tags.cover {
-        if !cover.data.is_empty() {
-            items.push(ilst_picture(b"covr", &cover.mime, &cover.data));
+    if let Some(art) = cover {
+        items.push(crate::cover_art::mp4_covr_item(art));
+    } else if let Some(tag_cover) = &tags.cover {
+        if !tag_cover.data.is_empty() {
+            items.push(ilst_picture(b"covr", &tag_cover.mime, &tag_cover.data));
         }
     }
     if items.is_empty() {
@@ -1069,11 +1074,22 @@ pub fn build_ilst_body(tags: &TrackTags) -> Vec<u8> {
 /// Patch an existing `udta` body (if present) with updated `tags`, preserving
 /// non-managed `ilst` atoms (such as `covr` artwork), extra `meta` children,
 /// and non-`meta` `udta` children (such as `chpl` chapters).
-fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Option<Vec<u8>>> {
+/// Patch an existing `udta` body (if present) with updated `tags` and, when
+/// one is given, a new picture.
+///
+/// A picture replaces the picture the file already carries. A file with no
+/// picture keeps the picture it already has.
+fn patch_udta_box(
+    existing_udta_body: Option<&[u8]>,
+    tags: &TrackTags,
+    cover: Option<&CoverArt>,
+) -> R<Option<Vec<u8>>> {
     let mut preserved_udta_children: Vec<u8> = Vec::new();
     let mut preserved_meta_children: Vec<u8> = Vec::new();
     let mut existing_hdlr: Option<Vec<u8>> = None;
     let mut preserved_ilst_items: Vec<u8> = Vec::new();
+    let has_new_cover = cover.is_some()
+        || tags.cover.as_ref().is_some_and(|c| !c.data.is_empty());
 
     if let Some(udta_body) = existing_udta_body {
         // Legacy QuickTime `.mov` files may terminate `udta` with four trailing
@@ -1102,6 +1118,9 @@ fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Opti
                         }
                     } else if mspan.fourcc == *b"ilst" {
                         for ispan in parse_boxes_strict(mbody)? {
+                            if has_new_cover && ispan.fourcc == *b"covr" {
+                                continue;
+                            }
                             if !is_managed_ilst_atom(&ispan.fourcc) {
                                 preserved_ilst_items
                                     .extend_from_slice(&mbody[ispan.start..ispan.end]);
@@ -1113,6 +1132,10 @@ fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Opti
                 }
             } else if span.fourcc == *b"ilst" {
                 for ispan in parse_boxes_strict(body)? {
+                    // A new picture replaces the one the file already carries.
+                    if has_new_cover && ispan.fourcc == *b"covr" {
+                        continue;
+                    }
                     if !is_managed_ilst_atom(&ispan.fourcc) {
                         preserved_ilst_items.extend_from_slice(&body[ispan.start..ispan.end]);
                     }
@@ -1126,7 +1149,13 @@ fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Opti
     let managed_items = build_managed_ilst_items(tags);
     let mut ilst_body = preserved_ilst_items;
     for item in &managed_items {
+        if cover.is_some() && item.len() >= 8 && &item[4..8] == b"covr" {
+            continue;
+        }
         ilst_body.extend_from_slice(item);
+    }
+    if let Some(art) = cover {
+        ilst_body.extend_from_slice(&crate::cover_art::mp4_covr_item(art));
     }
 
     let mut udta_body = preserved_udta_children;
@@ -1395,6 +1424,19 @@ fn build_patched_moov(
 /// across every track in `moov` are rebased cleanly, upgrading `stco` to
 /// `co64` if shifting crosses the 4 GiB boundary.
 pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
+    patch_mp4_tags_with_cover(bytes, tags, None)
+}
+
+/// Losslessly patch playback tags, and optionally a picture, in an MP4, M4A,
+/// or MOV container without decoding or re-encoding any media stream.
+///
+/// A picture replaces the picture the file already carries; a file with no
+/// picture keeps the one it already has.
+pub fn patch_mp4_tags_with_cover(
+    bytes: &[u8],
+    tags: &TrackTags,
+    cover: Option<&CoverArt>,
+) -> R<Vec<u8>> {
     let top = parse_boxes_strict(bytes)?;
     let moov_idx = top
         .iter()
@@ -1402,8 +1444,13 @@ pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
         .ok_or("MP4 file carries no moov box")?;
     let moov_span = top[moov_idx];
     let moov_body = &bytes[moov_span.body_start..moov_span.end];
-    let (patched_moov, delta) = patched_movie_header(
-        moov_body, tags, bytes.len() as u64, moov_span.start as u64, moov_span.end as u64,
+    let (patched_moov, delta) = patched_movie_header_with_cover(
+        moov_body,
+        tags,
+        cover,
+        bytes.len() as u64,
+        moov_span.start as u64,
+        moov_span.end as u64,
     )?;
 
     let final_len = (bytes.len() as i128 + i128::from(delta))
@@ -1439,12 +1486,23 @@ pub(crate) fn patched_movie_header(
     start: u64,
     end: u64,
 ) -> R<(Vec<u8>, i64)> {
+    patched_movie_header_with_cover(moov_body, tags, None, input_len, start, end)
+}
+
+fn patched_movie_header_with_cover(
+    moov_body: &[u8],
+    tags: &TrackTags,
+    cover: Option<&CoverArt>,
+    input_len: u64,
+    start: u64,
+    end: u64,
+) -> R<(Vec<u8>, i64)> {
     let old_moov_len = i64::try_from(end - start).map_err(|_| "MP4 movie header too large")?;
     let existing_udta_body = parse_boxes_strict(moov_body)?
         .into_iter()
         .find(|b| b.fourcc == *b"udta")
         .map(|b| &moov_body[b.body_start..b.end]);
-    let new_udta = patch_udta_box(existing_udta_body, tags)?;
+    let new_udta = patch_udta_box(existing_udta_body, tags, cover)?;
 
     // Iterate to a fixed point so any stco -> co64 promotion that widens moov
     // updates all chunk offsets consistently.
@@ -1497,13 +1555,25 @@ pub fn write_m4a(
     codec: M4aCodec,
     bitrate_kbps: u32,
 ) -> R<Vec<u8>> {
-    write_mp4_audio_with_ftyp(track, tags, codec, bitrate_kbps, build_ftyp())
+    write_mp4_audio_with_ftyp(track, tags, codec, bitrate_kbps, build_ftyp(), None)
+}
+
+/// Encode one PCM track into the bytes of one M4A file, with the picture the
+/// track carries written into the item list.
+pub fn write_m4a_with_cover(
+    track: &PcmTrack,
+    tags: &TrackTags,
+    codec: M4aCodec,
+    bitrate_kbps: u32,
+    cover: Option<&CoverArt>,
+) -> R<Vec<u8>> {
+    write_mp4_audio_with_ftyp(track, tags, codec, bitrate_kbps, build_ftyp(), cover)
 }
 
 /// Encode one PCM track into the bytes of an M4B audiobook / podcast file
 /// carrying AAC-LC audio, an `M4B ` `ftyp` major brand, and playback tags.
 pub fn write_m4b(track: &PcmTrack, tags: &TrackTags, bitrate_kbps: u32) -> R<Vec<u8>> {
-    write_mp4_audio_with_ftyp(track, tags, M4aCodec::Aac, bitrate_kbps, build_ftyp_m4b())
+    write_mp4_audio_with_ftyp(track, tags, M4aCodec::Aac, bitrate_kbps, build_ftyp_m4b(), None)
 }
 
 fn write_mp4_audio_with_ftyp(
@@ -1512,6 +1582,7 @@ fn write_mp4_audio_with_ftyp(
     codec: M4aCodec,
     bitrate_kbps: u32,
     ftyp: Vec<u8>,
+    cover: Option<&CoverArt>,
 ) -> R<Vec<u8>> {
     if track.frames() == 0 || track.channels == 0 {
         return Err("M4A track has no audio frames".into());
@@ -1526,7 +1597,7 @@ fn write_mp4_audio_with_ftyp(
         u32::try_from((encoded.media_duration.saturating_mul(1000)) / u64::from(media_timescale.max(1)))
             .map_err(|_| "M4A duration overflow")?;
 
-    let udta = build_udta(tags);
+    let udta = build_udta(tags, cover);
 
     let mut mvhd_body = Vec::with_capacity(96);
     mvhd_body.extend_from_slice(&0u32.to_be_bytes());
