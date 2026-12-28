@@ -3850,6 +3850,57 @@ fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> 
     lines
 }
 
+/// The playback gain analysis answers with one document per run, so the panel
+/// reads the summary first and then one line per track and per album.
+fn format_playback_gain_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let summary = &response["summary"];
+    let sources = summary["sources"].as_u64().unwrap_or(0);
+    let tagged = summary["tagged"].as_u64().unwrap_or(0);
+    let converted = summary["converted"].as_u64().unwrap_or(0);
+    let albums = summary["albums"].as_u64().unwrap_or(0);
+    let mode = if summary["preview_only"].as_bool().unwrap_or(false) {
+        "preview only"
+    } else {
+        "tags written"
+    };
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Playback gain: {sources} file(s) measured  ·  {tagged} tagged  ·  {converted} converted  ·  {albums} album(s)  ·  {mode}"
+        ),
+    );
+    if let Some(files) = response["files"].as_array() {
+        for file in files {
+            let source = file["source"].as_str().unwrap_or("");
+            let track = file["track"].as_u64().unwrap_or(0);
+            let peak = file["true_peak_db"].as_f64().unwrap_or(0.0);
+            let reading = match (file["integrated_lufs"].as_f64(), file["track_gain_db"].as_f64()) {
+                (Some(lufs), Some(gain)) => {
+                    format!("{lufs:.2} LUFS  ·  {gain:+.2} dB  ·  {peak:.2} dBTP")
+                }
+                _ => format!("{peak:.2} dBTP"),
+            };
+            push_wrapped(&mut lines, format!("Track {track}  ·  {source}  ·  {reading}"));
+            if let Some(output) = file["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Converted: {output}"));
+            }
+        }
+    }
+    if let Some(albums) = response["albums"].as_array() {
+        for album in albums {
+            let name = album["album"].as_str().unwrap_or("");
+            let lufs = album["loudness_lufs"].as_f64().unwrap_or(0.0);
+            let gain = album["album_gain_db"].as_f64().unwrap_or(0.0);
+            push_wrapped(
+                &mut lines,
+                format!("Album {name}  ·  {lufs:.2} LUFS  ·  {gain:+.2} dB"),
+            );
+        }
+    }
+    lines
+}
+
 /// The loudness normalizer answers with one document per request, so the panel
 /// reads the summary first and then one block per file.
 fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
@@ -8107,6 +8158,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "playback_gain" {
+            let lines = format_playback_gain_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "loudness_normalizer" {
             let lines = format_loudness_normalizer_lines(resp);
             if !lines.is_empty() {
@@ -11689,6 +11746,39 @@ impl App {
                         && configured.get(key).is_some();
                     let dotted_key = format!("audio_track_splitter.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "playback_gain" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("group_album", true),
+                    ("preview_only", false),
+                    ("remove_existing", true),
+                    ("apply_gain", false),
+                    ("strip_tracking", true),
+                ] {
+                    let mut effective = configured[key].as_bool().unwrap_or(default_on);
+                    let mut configured_any =
+                        origin != crate::settings_registry::Origin::BuiltInDefault
+                            && configured.get(key).is_some();
+                    let dotted_key = format!("playback_gain.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key)
+                    {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {
                                 effective = flag;

@@ -253,6 +253,97 @@ pub fn prepend_id3v2(mpeg: Vec<u8>, tags: &TrackTags) -> Vec<u8> {
     out
 }
 
+/// Append one user-defined text frame: the encoding byte, the null-terminated
+/// description, then the value.
+fn push_txxx_frame(out: &mut Vec<u8>, description: &str, value: &str) {
+    let mut payload = Vec::with_capacity(2 + description.len() + value.len());
+    payload.push(0x03);
+    payload.extend_from_slice(description.as_bytes());
+    payload.push(0x00);
+    payload.extend_from_slice(value.as_bytes());
+    push_frame(out, b"TXXX", &payload);
+}
+
+/// Build an ID3v2.4 tag block carrying the record's fields and every extra
+/// user-defined field, or `None` when neither carries anything.
+pub fn build_id3v2_with_extra(
+    tags: &TrackTags,
+    extra: &[(String, String)],
+) -> Option<Vec<u8>> {
+    let mut frames: Vec<u8> = Vec::new();
+    push_text_frame(&mut frames, b"TIT2", tags.title.as_deref());
+    push_text_frame(&mut frames, b"TPE1", tags.artist.as_deref());
+    push_text_frame(&mut frames, b"TPE2", tags.album_artist.as_deref());
+    push_text_frame(&mut frames, b"TALB", tags.album.as_deref());
+    if let Some(number) = tags.track_number {
+        let mut value = number.to_string();
+        if let Some(total) = tags.track_total {
+            value.push('/');
+            value.push_str(&total.to_string());
+        }
+        push_text_frame(&mut frames, b"TRCK", Some(&value));
+    }
+    if let Some(number) = tags.disc_number {
+        let mut value = number.to_string();
+        if let Some(total) = tags.disc_total {
+            value.push('/');
+            value.push_str(&total.to_string());
+        }
+        push_text_frame(&mut frames, b"TPOS", Some(&value));
+    }
+    if let Some(year) = tags.year {
+        push_text_frame(&mut frames, b"TDRC", Some(&format!("{year:04}")));
+    }
+    push_text_frame(&mut frames, b"TCON", tags.genre.as_deref());
+    if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        let mut payload = Vec::with_capacity(5 + comment.len());
+        payload.push(0x03);
+        payload.extend_from_slice(b"eng");
+        payload.push(0x00);
+        payload.extend_from_slice(comment.as_bytes());
+        push_frame(&mut frames, b"COMM", &payload);
+    }
+    for (key, value) in extra {
+        let description = key.trim();
+        let value = value.trim();
+        if description.is_empty() || value.is_empty() {
+            continue;
+        }
+        push_txxx_frame(&mut frames, description, value);
+    }
+    if frames.is_empty() {
+        return None;
+    }
+    let (body, unsynchronised) = unsynchronise_encode(&frames);
+    let mut out = Vec::with_capacity(10 + body.len());
+    out.extend_from_slice(b"ID3");
+    out.push(0x04);
+    out.push(0x00);
+    out.push(if unsynchronised { 0x80 } else { 0x00 });
+    out.extend_from_slice(&synchsafe(body.len() as u32));
+    out.extend_from_slice(&body);
+    Some(out)
+}
+
+/// Prepend an ID3v2.4 tag carrying the record's fields and every extra
+/// user-defined field to the MPEG frames of one MP3.
+///
+/// The frames are returned untouched when neither the record nor the extra
+/// fields carry anything.
+pub fn prepend_id3v2_with_extra(
+    mpeg: Vec<u8>,
+    tags: &TrackTags,
+    extra: &[(String, String)],
+) -> Vec<u8> {
+    let Some(tag) = build_id3v2_with_extra(tags, extra) else {
+        return mpeg;
+    };
+    let mut out = Vec::with_capacity(tag.len() + mpeg.len());
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(&mpeg);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Reading tags back out of an input file
 // ---------------------------------------------------------------------------

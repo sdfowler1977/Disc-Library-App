@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:929ac68f6d15ee226eacf8aa513aa8a8f2d3d4a3d0b451a64544eef2c72e6483",
+  "content_digest": "sha256:694d340d5d5e8c394e28809ad154d9fa7d6e548b578db6eb813b692ac9bd649d",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -1464,6 +1464,25 @@
         "padding_ms:uint",
         "manual_splits:list:seconds.float",
         "tags:object"
+      ]
+    },
+    "playback_gain": {
+      "label": "Playback Gain",
+      "fields": [
+        "source:path",
+        "output:path",
+        "report:path",
+        "album:text",
+        "reference_lufs:float",
+        "peak_ceiling_db:float",
+        "track:uint",
+        "format:choice:source|auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "group_album:bool",
+        "preview_only:bool",
+        "remove_existing:bool",
+        "apply_gain:bool",
+        "strip_tracking:bool"
       ]
     },
     "vhs_calibration": {

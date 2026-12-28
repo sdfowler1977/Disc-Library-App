@@ -5202,6 +5202,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"silence_threshold_db":-54.0,"min_silence_seconds":0.3,"detect_fades":true,"padding_ms":0,"output_format":"source","name_template":"{index:02} - {title}","write_tags":true}"#,
     ),
     (
+        "playback_gain",
+        "Track and album playback gain measurement and tagging (source, output, report, album, reference_lufs, peak_ceiling_db, track, format, bitrate_kbps, group_album, preview_only, remove_existing, apply_gain, strip_tracking)",
+        r#"{"reference_lufs":-23.0,"peak_ceiling_db":-1.0,"track":0,"group_album":true,"remove_existing":true,"strip_tracking":true,"apply_gain":false,"preview_only":false}"#,
+    ),
+    (
         "desktop_audio_loopback",
         "Desktop audio loopback capture (list, select, start, stop, status; device, device_name, kind, enabled, output, native_format, sample_rate, channels, bit_depth, sync_offset_ms, duration_ms, queue_limit_ms, chunk_frames, write_buffer_bytes, poll_interval_ms, resource_mode, wav_format, label)",
         r#"{"sample_rate":48000,"channels":2,"bit_depth":16,"sync_offset_ms":0,"native_format":false,"poll_interval_ms":10,"resource_mode":"auto","wav_format":"auto"}"#,
@@ -6703,6 +6708,109 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "audio_track_splitter.write_tags",
         "Split files carry playback tags",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    // The playback gain measurement: the loudness every track is brought to,
+    // the true-peak ceiling it is held under, and the container, track and tag
+    // policy a converted copy carries.
+    entries.push(descriptor(
+        "playback_gain.reference_lufs",
+        "Reference loudness the playback gain is worked out against",
+        ValueType::Float,
+        Unit::Level,
+        SettingValue::Float(-23.0),
+        Rule::AnyFloat,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.peak_ceiling_db",
+        "True-peak ceiling a gained track is held under",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-1.0),
+        Rule::AnyFloat,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.track",
+        "Audio track of a file that is measured",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.format",
+        "Container of a converted copy",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("source".into()),
+        Rule::Choice(crate::audio_track_splitter::audio_codecs::FORMAT_CHOICES),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.bitrate_kbps",
+        "Bitrate of a converted lossy copy (automatic when zero)",
+        ValueType::Int,
+        Unit::KilobitsPerSecond,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.group_album",
+        "Group the measured tracks into albums by the folder they sit in",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.preview_only",
+        "Measure and report without writing any tag",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.remove_existing",
+        "Remove the gain tags a file already carries",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.apply_gain",
+        "Apply the gain to the samples of a converted copy",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "playback_gain.strip_tracking",
+        "Remove the tags that record where a file came from",
         ValueType::Bool,
         Unit::None,
         SettingValue::Bool(true),

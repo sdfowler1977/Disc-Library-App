@@ -764,6 +764,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_operations_declaration_digest_is_the_digest_of_its_document() {
+        let text = std::fs::read_to_string("design/widgets/widget.disc-library.operations.dzv3")
+            .expect("the operations declaration reads");
+        let document: Value = serde_json::from_str(&text).expect("the declaration parses");
+        let mut body = document.clone();
+        body.as_object_mut()
+            .expect("the declaration is an object")
+            .remove("content_digest");
+        let canonical = serde_json::to_string(&body).expect("the document canonicalises");
+        let computed = format!("sha256:{}", hex(&Sha256::digest(canonical.as_bytes())));
+        let declared = document["content_digest"].as_str().unwrap_or_default();
+        assert_eq!(computed, declared, "regenerate the declared digest");
+    }
+
+    #[test]
     fn the_preview_declaration_conforms_to_the_viewport_catalog() {
         let declaration = viewport();
         assert_eq!(declaration.id, "widget.disc-library.preview.viewport");

@@ -7529,7 +7529,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
         | "multicam_sync" | "scene_transitions" | "timeline_edl" | "nested_sequences"
-        | "spherical_video")
+        | "playback_gain" | "spherical_video")
     {
         if let Some(source) = explicit.remove("source_path") {
             if explicit.get("source").is_some_and(|other| other != &source) {
@@ -7891,6 +7891,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
         "nested_sequences" => Some("nested_sequences."),
+        "playback_gain" => Some("playback_gain."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -8648,6 +8649,7 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "playback_gain" => crate::playback_gain::operation(&x),
         "loudness_normalizer" => {
             sync_memory_budget_settings()?;
             crate::loudness_normalizer::operation(&x)

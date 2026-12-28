@@ -112,6 +112,7 @@ mod projector_window;
 #[allow(dead_code)] mod accel_kernels;
 mod quality;
 mod recipe_history;
+mod playback_gain;
 mod restoration;
 mod vhs_calibration;
 mod grain_dither;

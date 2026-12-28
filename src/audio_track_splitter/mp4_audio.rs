@@ -1006,10 +1006,102 @@ fn build_managed_ilst_items(tags: &TrackTags) -> Vec<Vec<u8>> {
     items
 }
 
+/// The namespace every free-form item of the item list is written under.
+const FREE_FORM_NAMESPACE: &[u8] = b"com.apple.iTunes";
+
+/// The key one free-form item carries, when the item body is one.
+///
+/// The body opens with four zero bytes, then the null-terminated namespace and
+/// the null-terminated key the value is stored under.
+fn free_form_key(body: &[u8]) -> Option<String> {
+    if body.len() < 5 {
+        return None;
+    }
+    let mut pos = 4usize;
+    while pos < body.len() && body[pos] != 0 {
+        pos += 1;
+    }
+    if pos >= body.len() {
+        return None;
+    }
+    pos += 1;
+    let start = pos;
+    while pos < body.len() && body[pos] != 0 {
+        pos += 1;
+    }
+    if pos <= start {
+        return None;
+    }
+    String::from_utf8(body[start..pos].to_vec()).ok()
+}
+
+/// One free-form item of the item list: a `----` atom holding a namespace, a
+/// key and a UTF-8 value.
+fn ilst_free_item(key: &str, value: &str) -> R<Vec<u8>> {
+    let mut hdlr_body = Vec::with_capacity(21);
+    hdlr_body.extend_from_slice(&0u32.to_be_bytes());
+    hdlr_body.extend_from_slice(b"mdir");
+    hdlr_body.extend_from_slice(&[0u8; 12]);
+    hdlr_body.push(0);
+    let hdlr = full_box(b"hdlr", 0, 0, &hdlr_body);
+    let meta_body = hdlr;
+    let meta = full_box(b"meta", 0, 0, &meta_body);
+
+    let mut head = Vec::with_capacity(5 + FREE_FORM_NAMESPACE.len() + key.len());
+    head.extend_from_slice(&[0u8; 4]);
+    head.extend_from_slice(FREE_FORM_NAMESPACE);
+    head.push(0);
+    head.extend_from_slice(key.as_bytes());
+    head.push(0);
+
+    let mut data_body = Vec::with_capacity(4 + value.len());
+    data_body.extend_from_slice(&0u32.to_be_bytes());
+    data_body.extend_from_slice(value.as_bytes());
+
+    let mut body = head;
+    body.extend_from_slice(&meta);
+    body.extend_from_slice(&full_box(b"data", 0, 1, &data_body));
+    wrap_box_auto(b"----", &body)
+}
+
+/// Whether one existing item-list atom survives a patch.
+///
+/// A free-form atom survives unless its key is one being replaced. A managed
+/// atom survives only when the patch does not rebuild the managed set, so the
+/// atoms a caller did not ask about are left byte-for-byte where they are.
+fn keep_ilst_item(
+    fourcc: &[u8; 4],
+    ilst: &[u8],
+    span: &BoxSpan,
+    managed: bool,
+    dropped_keys: &[String],
+) -> bool {
+    if fourcc == b"----" {
+        return match free_form_key(&ilst[span.body_start..span.end]) {
+            Some(key) => !dropped_keys.iter().any(|dropped| dropped == &key),
+            None => true,
+        };
+    }
+    if managed {
+        return !is_managed_ilst_atom(fourcc);
+    }
+    true
+}
+
 /// Patch an existing `udta` body (if present) with updated `tags`, preserving
 /// non-managed `ilst` atoms (such as `covr` artwork), extra `meta` children,
 /// and non-`meta` `udta` children (such as `chpl` chapters).
-fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Option<Vec<u8>>> {
+///
+/// `managed` says whether the managed atoms are rebuilt from `tags`; when it
+/// is false every atom the caller did not name in `dropped_keys` is kept and
+/// the free-form items of `free_items` are appended.
+fn patch_udta_box(
+    existing_udta_body: Option<&[u8]>,
+    tags: &TrackTags,
+    managed: bool,
+    free_items: &[(String, String)],
+    dropped_keys: &[String],
+) -> R<Option<Vec<u8>>> {
     let mut preserved_udta_children: Vec<u8> = Vec::new();
     let mut preserved_meta_children: Vec<u8> = Vec::new();
     let mut existing_hdlr: Option<Vec<u8>> = None;
@@ -1042,7 +1134,8 @@ fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Opti
                         }
                     } else if mspan.fourcc == *b"ilst" {
                         for ispan in parse_boxes_strict(mbody)? {
-                            if !is_managed_ilst_atom(&ispan.fourcc) {
+                            if keep_ilst_item(&ispan.fourcc, mbody, &ispan, managed, dropped_keys)
+                            {
                                 preserved_ilst_items
                                     .extend_from_slice(&mbody[ispan.start..ispan.end]);
                             }
@@ -1053,7 +1146,7 @@ fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Opti
                 }
             } else if span.fourcc == *b"ilst" {
                 for ispan in parse_boxes_strict(body)? {
-                    if !is_managed_ilst_atom(&ispan.fourcc) {
+                    if keep_ilst_item(&ispan.fourcc, body, &ispan, managed, dropped_keys) {
                         preserved_ilst_items.extend_from_slice(&body[ispan.start..ispan.end]);
                     }
                 }
@@ -1063,10 +1156,14 @@ fn patch_udta_box(existing_udta_body: Option<&[u8]>, tags: &TrackTags) -> R<Opti
         }
     }
 
-    let managed_items = build_managed_ilst_items(tags);
     let mut ilst_body = preserved_ilst_items;
-    for item in &managed_items {
-        ilst_body.extend_from_slice(item);
+    if managed {
+        for item in build_managed_ilst_items(tags) {
+            ilst_body.extend_from_slice(&item);
+        }
+    }
+    for (key, value) in free_items {
+        ilst_body.extend_from_slice(&ilst_free_item(key, value)?);
     }
 
     let mut udta_body = preserved_udta_children;
@@ -1326,32 +1423,21 @@ fn build_patched_moov(
     wrap_box_auto(b"moov", &new_body)
 }
 
-/// Losslessly patch playback tags in an MP4, M4A, or MOV container without
-/// decoding or re-encoding any media stream.
+/// Fold one replacement `udta` into a container and rebase every chunk offset
+/// the wider `moov` moves, then verify the result structurally.
 ///
-/// Every `mdat` payload, `ftyp` header, video track, audio track, subtitle
-/// track, chapter track, and non-managed `ilst` atom (such as embedded cover
-/// artwork) is preserved byte-for-byte. All `stco` and `co64` chunk offsets
-/// across every track in `moov` are rebased cleanly, upgrading `stco` to
-/// `co64` if shifting crosses the 4 GiB boundary.
-pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
+/// The offset table is iterated to a fixed point so any `stco` to `co64`
+/// promotion that widens `moov` updates all chunk offsets consistently.
+fn assemble_with_udta(
+    bytes: &[u8],
+    moov_idx: usize,
+    moov_span: &BoxSpan,
+    moov_body: &[u8],
+    new_udta: Option<Vec<u8>>,
+) -> R<Vec<u8>> {
     let top = parse_boxes_strict(bytes)?;
-    let moov_idx = top
-        .iter()
-        .position(|b| b.fourcc == *b"moov")
-        .ok_or("MP4 file carries no moov box")?;
-    let moov_span = top[moov_idx];
-    let moov_body = &bytes[moov_span.body_start..moov_span.end];
     let old_moov_len = moov_span.end - moov_span.start;
 
-    let existing_udta_body = parse_boxes_strict(moov_body)?
-        .into_iter()
-        .find(|b| b.fourcc == *b"udta")
-        .map(|b| &moov_body[b.body_start..b.end]);
-    let new_udta = patch_udta_box(existing_udta_body, tags)?;
-
-    // Iterate to a fixed point so any stco -> co64 promotion that widens moov
-    // updates all chunk offsets consistently.
     let mut delta: i64 = 0;
     let mut patched_moov = Vec::new();
     let mut converged = false;
@@ -1417,6 +1503,60 @@ pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
         ));
     }
     Ok(out)
+}
+
+/// The `moov` box of one container, or the reason there is none.
+fn locate_moov<'a>(bytes: &'a [u8]) -> R<(usize, BoxSpan)> {
+    let top = parse_boxes_strict(bytes)?;
+    let moov_idx = top
+        .iter()
+        .position(|b| b.fourcc == *b"moov")
+        .ok_or("MP4 file carries no moov box")?;
+    Ok((moov_idx, top[moov_idx]))
+}
+
+/// The `udta` body of one `moov` body, when it carries one.
+fn udta_body_of(moov_body: &[u8]) -> R<Option<&[u8]>> {
+    Ok(parse_boxes_strict(moov_body)?
+        .into_iter()
+        .find(|b| b.fourcc == *b"udta")
+        .map(|b| &moov_body[b.body_start..b.end]))
+}
+
+/// Losslessly patch playback tags in an MP4, M4A, or MOV container without
+/// decoding or re-encoding any media stream.
+///
+/// Every `mdat` payload, `ftyp` header, video track, audio track, subtitle
+/// track, chapter track, and non-managed `ilst` atom (such as embedded cover
+/// artwork) is preserved byte-for-byte. All `stco` and `co64` chunk offsets
+/// across every track in `moov` are rebased cleanly, upgrading `stco` to
+/// `co64` if shifting crosses the 4 GiB boundary.
+pub fn patch_mp4_tags(bytes: &[u8], tags: &TrackTags) -> R<Vec<u8>> {
+    let (moov_idx, moov_span) = locate_moov(bytes)?;
+    let moov_body = &bytes[moov_span.body_start..moov_span.end];
+    let new_udta = patch_udta_box(udta_body_of(moov_body)?, tags, true, &[], &[])?;
+    assemble_with_udta(bytes, moov_idx, &moov_span, moov_body, new_udta)
+}
+
+/// Losslessly patch free-form items in an MP4, M4A, or MOV container without
+/// decoding or re-encoding any media stream.
+///
+/// Every item the caller does not name in `dropped` is kept byte-for-byte, so
+/// artwork, chapter markers and the playback tags of a file survive the patch.
+/// Each `(key, value)` of `set` is written as a `----` atom under the iTunes
+/// namespace. All `stco` and `co64` chunk offsets across every track in `moov`
+/// are rebased cleanly, upgrading `stco` to `co64` if shifting crosses the
+/// 4 GiB boundary.
+pub fn patch_mp4_free_items(
+    bytes: &[u8],
+    set: &[(String, String)],
+    dropped: &[String],
+) -> R<Vec<u8>> {
+    let (moov_idx, moov_span) = locate_moov(bytes)?;
+    let moov_body = &bytes[moov_span.body_start..moov_span.end];
+    let new_udta =
+        patch_udta_box(udta_body_of(moov_body)?, &TrackTags::default(), false, set, dropped)?;
+    assemble_with_udta(bytes, moov_idx, &moov_span, moov_body, new_udta)
 }
 
 /// Encode one PCM track into the bytes of one M4A file.

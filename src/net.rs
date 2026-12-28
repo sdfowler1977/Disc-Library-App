@@ -551,6 +551,15 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 props["sources"] = json!({"type":["object","array"]});
                 props["text"] = json!({"type":"string","format":"multiline"});
             }
+            "playback_gain" => {
+                props["reference_lufs"] =
+                    json!({"type":"number","minimum":-60.0,"maximum":6.0});
+                props["peak_ceiling_db"] =
+                    json!({"type":"number","minimum":-24.0,"maximum":0.0});
+                props["bitrate_kbps"] = json!({"type":"integer","minimum":0,"maximum":2304});
+                props["track"]["description"] =
+                    json!("Audio track of the file that is measured; zero takes the stereo track");
+            }
             "nested_sequences" => {
                 props["source_path"] = json!({"type":"string"});
                 props["sources"] = json!({"type":["object","array"]});
