@@ -16,6 +16,14 @@ fn properties(name: &str, props: &mut Value) {
     let uint = json!({"type":"integer","minimum":0});
     let text = json!({"type":"string"});
     match name {
+        "webp_sequence" => {
+            props["prefix"]["description"] = json!("Filename prefix without a path, drive or stream");
+            props["quality"] = json!({"type":"integer","minimum":0,"maximum":100});
+            for key in ["frame_start", "frame_count", "start_number", "digits"] {
+                let min = u32::from(matches!(key, "start_number" | "digits"));
+                props[key] = json!({"type":"integer","minimum":min,"maximum":u32::MAX});
+            }
+        }
         "vhs_restore" => {
             props["field_order"]["enum"] = json!([
                 "auto",
@@ -75,6 +83,10 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
         }
+        "qoi_sequence" => {
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+                "items":record(json!({"reel":text,"path":text}))});
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
@@ -99,6 +111,11 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "watch_folder_auto_convert" => {
+            props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
+            props["queue"] = text.clone();
+            props["stream"] = json!({"type":"boolean"});
+        }
         "midi_control" => {
             let color = json!({"type":"array","items":{"type":"integer","minimum":0,"maximum":127},"minItems":3,"maxItems":3});
             let action = json!({"type":"object","properties":{

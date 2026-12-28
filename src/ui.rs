@@ -88,6 +88,8 @@ struct App {
     preview_source: Option<PathBuf>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
+    /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
+    spectral_dragging: bool,
     /// The crop a peer proposed for the picture on the surface.
     crop: Option<Receiver<crate::smart_crop::CaptureBounds>>,
     paused: bool,
@@ -424,6 +426,7 @@ impl App {
             preview_current: None,
             preview_source: None,
             preview_dragging: None,
+            spectral_dragging: false,
             crop: None,
             paused: false,
             ms: 0,
@@ -1029,6 +1032,7 @@ impl App {
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
+        self.sync_ab_compare_bool_defaults();
         self.sync_tray_replay_settings();
     }
 
@@ -2268,6 +2272,94 @@ impl App {
         true
     }
 
+    /// Synchronize a spectrogram selection into the Operations panel's typed fields.
+    pub(crate) fn sync_spectral_selection_fields(
+        &mut self,
+        sel: crate::spectral_audio_editor::SpectralSelection,
+    ) {
+        self.operation
+            .fields
+            .insert("start_ms".into(), format!("{:.1}", sel.start_ms));
+        self.operation
+            .fields
+            .insert("end_ms".into(), format!("{:.1}", sel.end_ms));
+        self.operation
+            .fields
+            .insert("low_hz".into(), format!("{:.1}", sel.low_hz));
+        match sel.high_hz {
+            Some(high) => {
+                self.operation
+                    .fields
+                    .insert("high_hz".into(), format!("{:.1}", high));
+            }
+            None => {
+                self.operation.fields.remove("high_hz");
+            }
+        }
+        match sel.channel {
+            Some(ch) => {
+                self.operation
+                    .fields
+                    .insert("channel".into(), ch.to_string());
+            }
+            None => {
+                self.operation.fields.remove("channel");
+            }
+        }
+    }
+
+    /// Forward a pointer press to the interactive spectral audio editor spectrogram.
+    pub(crate) fn spectral_pointer_press(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if self.page != Page::Operations || self.operation.kind != "spectral_audio_editor" {
+            return false;
+        }
+        if let Some(view) = self.operation.spectral_view.as_mut() {
+            if view.press(x, y) {
+                self.spectral_dragging = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer drag while selecting a time–frequency region on the spectrogram.
+    pub(crate) fn spectral_pointer_drag(&mut self, _c: &Canvas, x: i32, y: i32) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.drag(x, y));
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Forward a pointer release to commit the dragged spectrogram time–frequency selection.
+    pub(crate) fn spectral_pointer_release(&mut self) -> bool {
+        if !self.spectral_dragging {
+            return false;
+        }
+        self.spectral_dragging = false;
+        if self.page == Page::Operations && self.operation.kind == "spectral_audio_editor" {
+            let sel = self
+                .operation
+                .spectral_view
+                .as_mut()
+                .and_then(|view| view.release());
+            if let Some(sel) = sel {
+                self.sync_spectral_selection_fields(sel);
+            }
+        }
+        true
+    }
+
     /// Keyboard / button command dispatch for the active `PreviewView` transport.
     fn preview_view_command(&mut self, cmd: &str) -> bool {
         let on_ops = self.page == Page::Operations
@@ -2352,7 +2444,7 @@ impl App {
             || key == "lib:resync"
             || key.starts_with("lib:resync-")
             || (self.lib.convert_view
-                && matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out"))
+                && (matches!(key, "lib:edit:convert-src" | "lib:edit:convert-out") || key.starts_with("lib:edit:profile-")))
             || (self.lib.stream_view
                 && matches!(
                     key,
@@ -8223,4 +8315,5 @@ audio_mute track=3 mute=true
     }
 }
 
+include!("conversion_controls.rs");
 include!("library_ui.rs");

@@ -1050,7 +1050,7 @@ impl App {
                 top,
                 rw,
                 top_h,
-                "RECORDING SETTINGS · BASIC MODE",
+                "RECORDING SETTINGS · STANDARD MODE",
                 &basic_badge,
                 CYAN,
             );
