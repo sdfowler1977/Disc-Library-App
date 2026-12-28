@@ -472,13 +472,13 @@ impl Settings {
         if let Some(raw) = whole_u32(value, "histogram_sample_limit", 0)? {
             settings.histogram_sample_limit = raw;
         }
-        if let Some(raw) = non_negative_number(value, "motion_weight")? {
+        if let Some(raw) = cue_weight(value, "motion_weight")? {
             settings.motion_weight = raw;
         }
-        if let Some(raw) = non_negative_number(value, "saliency_weight")? {
+        if let Some(raw) = cue_weight(value, "saliency_weight")? {
             settings.saliency_weight = raw;
         }
-        if let Some(raw) = non_negative_number(value, "person_weight")? {
+        if let Some(raw) = cue_weight(value, "person_weight")? {
             settings.person_weight = raw;
         }
         if let Some(raw) = number(value, "center_prior", 0.0, 1.0)? {
@@ -540,6 +540,86 @@ impl Settings {
             "cut_distance_percent": self.cut_distance_percent,
             "cut_change_percent": self.cut_change_percent,
             "cut_block_level": self.cut_block_level,
+        })
+    }
+
+    /// The cue weights as shares that cannot overflow.
+    ///
+    /// The three cue weights are read as the user wrote them, and they are
+    /// turned into shares before they are used, so that a weight of any size
+    /// keeps the same meaning and the same safety.
+    pub fn cue_weights(&self) -> R<CueWeights> {
+        CueWeights::new(self.motion_weight, self.saliency_weight, self.person_weight)
+    }
+}
+
+/// The three cue weights, held as shares of the largest of them.
+///
+/// The cues are added together, so a weight written as `1e308` would carry
+/// the sum past the largest number a double can hold: the total would stop
+/// being a number, and the cut would be planned from a place that is not a
+/// place. The weights are therefore read as shares of the largest of the
+/// three. The share each cue carries is exactly the share the user asked
+/// for, and the scoring stays inside the range of a double however large the
+/// weights are. Ordinary weights are unchanged in what they mean: the
+/// subject, the box around it and the cut that follows are the same before
+/// and after the weights are read as shares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CueWeights {
+    /// The share of the motion cue.
+    pub motion: f64,
+    /// The share of the saliency cue.
+    pub saliency: f64,
+    /// The share of the person cue.
+    pub person: f64,
+    /// The largest of the three weights the shares were taken from.
+    pub peak: f64,
+}
+
+impl CueWeights {
+    /// The shares of three cue weights.
+    ///
+    /// A weight that is not a finite number, or that is below zero, is
+    /// refused by name. The refusal stops that one reframe and leaves every
+    /// other operation alone.
+    pub fn new(motion: f64, saliency: f64, person: f64) -> R<Self> {
+        for (name, weight) in [
+            ("motion_weight", motion),
+            ("saliency_weight", saliency),
+            ("person_weight", person),
+        ] {
+            if !weight.is_finite() {
+                return Err(format!("The {name} must be a finite number").into());
+            }
+            if weight < 0.0 {
+                return Err(format!("The {name} must be a non-negative number").into());
+            }
+        }
+        let peak = motion.max(saliency).max(person);
+        if peak == 0.0 {
+            // Every cue is switched off, so every share is zero.
+            return Ok(Self {
+                motion: 0.0,
+                saliency: 0.0,
+                person: 0.0,
+                peak: 0.0,
+            });
+        }
+        Ok(Self {
+            motion: motion / peak,
+            saliency: saliency / peak,
+            person: person / peak,
+            peak,
+        })
+    }
+
+    /// The shares as the plain form carries them.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "motion": self.motion,
+            "saliency": self.saliency,
+            "person": self.person,
+            "peak": self.peak,
         })
     }
 }
@@ -748,7 +828,14 @@ struct Subject {
 ///
 /// The motion cue, the saliency cue and the person cue are added together
 /// using the runtime-configured cue weights and center composition prior.
-fn cell_weights(grid: &Grid, previous: Option<&Grid>, settings: &Settings) -> Vec<f64> {
+/// The cue weights are read as shares of the largest of them, so the score
+/// of a cell is always a number however large the weights are.
+fn cell_weights(
+    grid: &Grid,
+    previous: Option<&Grid>,
+    settings: &Settings,
+) -> R<Vec<f64>> {
+    let cues = settings.cue_weights()?;
     let mut weights = vec![0.0f64; grid.cells()];
     let columns = grid.width as f64;
     let rows = grid.height as f64;
@@ -794,13 +881,13 @@ fn cell_weights(grid: &Grid, previous: Option<&Grid>, settings: &Settings) -> Ve
             let dx = (column as f64 + 0.5) / columns - 0.5;
             let dy = (row as f64 + 0.5) / rows - 0.5;
             let prior = prior_base + prior_strength * (-(dx * dx + dy * dy) * 4.0).exp();
-            weights[index] = (motion * settings.motion_weight
-                + saliency * settings.saliency_weight
-                + person * settings.person_weight)
+            weights[index] = (motion * cues.motion
+                + saliency * cues.saliency
+                + person * cues.person)
                 * prior;
         }
     }
-    weights
+    Ok(weights)
 }
 
 /// The subject the weights point at.
@@ -1136,7 +1223,7 @@ impl Engine {
         if cut {
             self.report.cuts += 1;
         }
-        let weights = cell_weights(&grid, self.grid.as_ref(), &self.settings);
+        let weights = cell_weights(&grid, self.grid.as_ref(), &self.settings)?;
         let subject = subject_of(&weights, &grid, self.settings.subject_share);
         let center = self.tracker.update(
             subject.center,
@@ -1407,15 +1494,23 @@ fn number(value: &Value, name: &str, low: f64, high: f64) -> R<Option<f64>> {
     }
 }
 
-/// Read a finite non-negative number with no upper cap.
-fn non_negative_number(value: &Value, name: &str) -> R<Option<f64>> {
+/// Read a cue weight the operation holds.
+///
+/// A weight may be any finite number of zero or more. There is no ceiling on
+/// how strongly a cue may be weighted: the weight is read as the share of the
+/// cue it carries, and the shares are taken from the largest of the three, so
+/// no weight can carry the scoring past the largest number a double holds.
+fn cue_weight(value: &Value, name: &str) -> R<Option<f64>> {
     match value.get(name) {
         None | Some(Value::Null) => Ok(None),
         Some(raw) => {
             let number = raw
                 .as_f64()
                 .ok_or_else(|| format!("The {name} must be a number"))?;
-            if !number.is_finite() || number < 0.0 {
+            if !number.is_finite() {
+                return Err(format!("The {name} must be a finite number").into());
+            }
+            if number < 0.0 {
                 return Err(format!("The {name} must be a non-negative number").into());
             }
             Ok(Some(number))
@@ -1693,6 +1788,9 @@ fn reframe(options: &Options) -> R<Value> {
         return Err("The source carries no picture".into());
     }
     let settings = options.settings.clone();
+    // The cue weights are read as shares before any picture is touched, so a
+    // weight that cannot be used stops the reframe before it writes a file.
+    let cues = settings.cue_weights()?;
     let (out_width, out_height) = output_size(&settings, source_size)?;
     let frame_rate = if probe.fps.0 == 0 {
         (25, 1)
@@ -1795,6 +1893,7 @@ fn reframe(options: &Options) -> R<Value> {
         "chapters": verified.chapters,
         "frame_rate": format!("{}:{}", frame_rate.0, frame_rate.1),
         "settings": settings.to_json(),
+        "cue_weights": cues.to_json(),
         "summary": summary,
     }))
 }
@@ -2325,5 +2424,158 @@ mod tests {
         assert!(error.contains("unknown field"), "{error}");
         let error = validate_defaults(&json!({ "smoothing": "quick" })).expect_err("a wrong kind is refused");
         assert!(error.contains("smoothing"), "{error}");
+    }
+
+    /// A picture with a bright block and a skin-toned patch, so the saliency
+    /// cue and the person cue both carry weight.
+    fn bright_picture() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+        let width = 320usize;
+        let height = 240usize;
+        let (mut y, mut cb, mut cr) = grey(width, height, 60);
+        for row in 60..180 {
+            for column in 240..300 {
+                y[row * width + column] = 240;
+            }
+        }
+        // The skin patch, on the chroma planes.
+        for row in 20..100 {
+            for column in 10..50 {
+                let index = row * (width / 2) + column;
+                cb[index] = 98;
+                cr[index] = 154;
+            }
+        }
+        (y, cb, cr)
+    }
+
+    #[test]
+    fn the_cue_weights_are_read_as_shares_that_cannot_overflow() {
+        let cues = CueWeights::new(1e308, 0.7, 1.8).unwrap();
+        assert!(cues.motion.is_finite());
+        assert!(cues.saliency.is_finite());
+        assert!(cues.person.is_finite());
+        assert_eq!(cues.peak, 1e308);
+        assert_eq!(cues.motion, 1.0);
+        // The share each cue carries is the relation the user wrote.
+        assert!((cues.saliency / cues.person - 0.7 / 1.8).abs() < 1e-12);
+        // Every cue switched off leaves every share at zero.
+        let off = CueWeights::new(0.0, 0.0, 0.0).unwrap();
+        assert_eq!((off.motion, off.saliency, off.person), (0.0, 0.0, 0.0));
+        // A weight that cannot be used is refused by name.
+        assert!(CueWeights::new(f64::NAN, 1.0, 1.0).is_err());
+        assert!(CueWeights::new(f64::INFINITY, 1.0, 1.0).is_err());
+        assert!(CueWeights::new(-1.0, 1.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn an_ordinary_weight_set_leaves_the_subject_and_the_cut_where_they_were() {
+        // The weights are read as shares of the largest of them, and the
+        // shares keep the relation between the cues. The subject and the cut
+        // are therefore the same as they were when the weights were added at
+        // the size the user wrote them.
+        let width = 320usize;
+        let height = 240usize;
+        let (y, cb, cr) = bright_picture();
+        let settings = Settings {
+            motion_weight: 1.0,
+            saliency_weight: 0.7,
+            person_weight: 1.8,
+            ..Settings::default()
+        };
+        let grid = build_grid(&y, &cb, &cr, width, height, &settings).unwrap();
+        let shares = cell_weights(&grid, None, &settings).unwrap();
+        let peak = settings.cue_weights().unwrap().peak;
+        let written: Vec<f64> = shares.iter().map(|weight| weight * peak).collect();
+        let after = subject_of(&shares, &grid, settings.subject_share);
+        let before = subject_of(&written, &grid, settings.subject_share);
+        assert!(
+            (after.center.0 - before.center.0).abs() < 1e-12
+                && (after.center.1 - before.center.1).abs() < 1e-12,
+            "the subject must not move: {:?} against {:?}",
+            after.center,
+            before.center
+        );
+        let shape = (9u32, 16u32);
+        let after_crop = plan_crop(
+            shape,
+            width,
+            height,
+            after.center,
+            after.size,
+            settings.safe_margin,
+            settings.tightest_share,
+        );
+        let before_crop = plan_crop(
+            shape,
+            width,
+            height,
+            before.center,
+            before.size,
+            settings.safe_margin,
+            settings.tightest_share,
+        );
+        assert_eq!(after_crop, before_crop, "the cut must not move");
+    }
+
+    #[test]
+    fn a_huge_weight_cannot_overflow_the_scoring() {
+        let width = 320usize;
+        let height = 240usize;
+        let (y, cb, cr) = bright_picture();
+        let settings = Settings {
+            motion_weight: 1e308,
+            saliency_weight: 1e308,
+            person_weight: 1e308,
+            ..Settings::default()
+        };
+        let grid = build_grid(&y, &cb, &cr, width, height, &settings).unwrap();
+        let shares = cell_weights(&grid, None, &settings).unwrap();
+        assert!(shares.iter().all(|weight| weight.is_finite()));
+        let total: f64 = shares.iter().sum();
+        assert!(total.is_finite() && total > 0.0, "the score must be a number");
+        // The weights written at their own size would have carried the sum
+        // past the largest number a double holds.
+        let written: Vec<f64> = shares.iter().map(|weight| weight * 1e308).collect();
+        assert!(
+            written.iter().sum::<f64>().is_infinite(),
+            "the weights at their written size must have overflowed"
+        );
+        let subject = subject_of(&shares, &grid, settings.subject_share);
+        assert!(subject.center.0.is_finite() && subject.center.1.is_finite());
+        // The engine still answers with a cut.
+        let mut engine = Engine::new(settings.clone(), (25, 1));
+        let ReframePlan::Crop { width: cut, .. } = engine.decide(&y, &cb, &cr, width, height).unwrap()
+        else {
+            panic!("the engine must cut the picture");
+        };
+        assert!(cut > 0, "the cut must have a width");
+    }
+
+    #[test]
+    fn an_unusable_cue_weight_is_refused_by_name() {
+        let error = validate_defaults(&json!({ "motion_weight": -1.0 }))
+            .expect_err("a negative weight is refused");
+        assert!(error.contains("motion_weight"), "{error}");
+        let error = validate_defaults(&json!({ "saliency_weight": "heavy" }))
+            .expect_err("a weight that is not a number is refused");
+        assert!(error.contains("saliency_weight"), "{error}");
+        // A weight of any size is accepted, and it is kept as it was written.
+        assert!(validate_defaults(&json!({ "person_weight": 1e308 })).is_ok());
+        let settings = Settings::from_json(&json!({ "person_weight": 1e308 })).unwrap();
+        assert_eq!(settings.person_weight, 1e308);
+    }
+
+    #[test]
+    fn the_engine_refuses_a_weight_it_cannot_use() {
+        let settings = Settings {
+            motion_weight: f64::NAN,
+            ..Settings::default()
+        };
+        let mut engine = Engine::new(settings, (25, 1));
+        let (y, cb, cr) = grey(320, 240, 90);
+        let error = engine
+            .decide(&y, &cb, &cr, 320, 240)
+            .expect_err("a weight that is not a number stops the reframe");
+        assert!(error.contains("motion_weight"), "{error}");
     }
 }
