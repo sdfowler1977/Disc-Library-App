@@ -282,7 +282,11 @@ fn the_command_line_writes_a_pcx_sequence() {
     assert_eq!(answer["alpha"], json!("keep"));
     assert_eq!(answer["source_has_alpha"], json!(true));
     assert_eq!(answer["alpha_written"], json!(true));
-    assert_eq!(answer["exact"], json!(true));
+    assert_eq!(
+        answer["exact"],
+        json!(false),
+        "16-bit fixture samples (0xE000 / 32768) narrow to 8-bit and must not claim exact"
+    );
     assert_eq!(answer["frames"], json!(FRAMES));
     assert_eq!(answer["width"], json!(WIDTH as usize));
     assert_eq!(answer["height"], json!(HEIGHT as usize));
@@ -352,12 +356,23 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
             assert_eq!(answer["pixel_format"], json!(format));
             assert_eq!(answer["compression"], json!(compression));
             assert_eq!(answer["frames"], json!(FRAMES));
-            assert_eq!(answer["exact"], json!(true), "{answer}");
+            assert_eq!(answer["exact"], json!(false), "{answer}");
 
             let name = &written_names(&answer)[0];
             let path = output.join(name);
             let bytes = fs::read(&path).expect("the picture is there");
             assert_eq!(bytes[0], pcx::MANUFACTURER, "the picture carries the PCX byte");
+            assert_eq!(
+                bytes[1], 5,
+                "every exported PCX (including palette8 with appended palette) writes version 5"
+            );
+            if format == "palette8" {
+                assert_eq!(
+                    bytes[bytes.len() - pcx::PALETTE_BYTES - 1],
+                    pcx::PALETTE_MARKER,
+                    "palette8 carries the 0x0C palette marker"
+                );
+            }
             assert_eq!(
                 bytes[2],
                 u8::from(compression == "rle"),
@@ -1506,4 +1521,479 @@ fn the_widget_control_declares_only_fields_the_served_surface_accepts() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for every audit finding on real material.
+// ---------------------------------------------------------------------------
+
+fn build_test_pcx(
+    version: u8,
+    compression: Compression,
+    bits: u8,
+    planes: u8,
+    width: u16,
+    height: u16,
+    bytes_per_line: u16,
+    palette: Option<&[[u8; 3]]>,
+    raw_lines: &[u8],
+) -> Vec<u8> {
+    let mut header = [0u8; pcx::HEADER_BYTES];
+    header[0] = pcx::MANUFACTURER;
+    header[1] = version;
+    header[2] = u8::from(compression == Compression::Rle);
+    header[3] = bits;
+    header[8..10].copy_from_slice(&(width - 1).to_le_bytes());
+    header[10..12].copy_from_slice(&(height - 1).to_le_bytes());
+    if let Some(pal) = palette {
+        for (i, c) in pal.iter().take(16).enumerate() {
+            header[16 + i * 3..16 + i * 3 + 3].copy_from_slice(c);
+        }
+    }
+    header[65] = planes;
+    header[66..68].copy_from_slice(&bytes_per_line.to_le_bytes());
+    header[68..70].copy_from_slice(&1u16.to_le_bytes());
+    let mut out = header.to_vec();
+    match compression {
+        Compression::None => out.extend_from_slice(raw_lines),
+        Compression::Rle => {
+            for line in raw_lines.chunks_exact(usize::from(bytes_per_line)) {
+                let mut at = 0;
+                while at < line.len() {
+                    let v = line[at];
+                    let mut run = 1;
+                    while at + run < line.len() && line[at + run] == v && run < 63 {
+                        run += 1;
+                    }
+                    if run > 1 || v >= 0xC0 {
+                        out.push(0xC0 | run as u8);
+                        out.push(v);
+                    } else {
+                        out.push(v);
+                    }
+                    at += run;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn finding1_cli_import_and_preview_decode_one_two_and_four_bit_pcx() {
+    let scratch = Scratch::new("low-bit-pcx");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let pal = [
+        [10, 20, 30],
+        [40, 50, 60],
+        [70, 80, 90],
+        [100, 110, 120],
+        [130, 140, 150],
+        [160, 170, 180],
+        [190, 200, 210],
+        [220, 230, 240],
+        [15, 25, 35],
+        [45, 55, 65],
+        [75, 85, 95],
+        [105, 115, 125],
+        [135, 145, 155],
+        [165, 175, 185],
+        [195, 205, 215],
+        [225, 235, 245],
+    ];
+
+    let one_bit = build_test_pcx(5, Compression::Rle, 1, 1, 8, 2, 2, None, &[0b1010_0101, 0, 0b0101_1010, 0]);
+    let two_bit = build_test_pcx(5, Compression::Rle, 2, 1, 4, 2, 2, Some(&pal), &[0x1B, 0, 0xE4, 0]);
+    let four_bit = build_test_pcx(5, Compression::Rle, 4, 1, 4, 2, 2, Some(&pal), &[0x19, 0xEF, 0x23, 0x45]);
+
+    for (label, bytes, expected_w, expected_h, first_rgb) in [
+        ("one-bit", one_bit, 8u32, 2u32, [255u8, 255, 255]),
+        ("two-bit", two_bit, 4u32, 2u32, pal[0]),
+        ("four-bit", four_bit, 4u32, 2u32, pal[1]),
+    ] {
+        let src = root.join(format!("{label}.pcx"));
+        let dst = root.join(format!("{label}.mov"));
+        fs::write(&src, &bytes).expect("write low-bit pcx");
+
+        let answer = run(
+            &data,
+            json!({
+                "action": "import",
+                "source": src.to_string_lossy(),
+                "output": dst.to_string_lossy(),
+            }),
+        );
+        assert_eq!(answer["frames"], json!(1), "{label}: {answer}");
+        assert_eq!(answer["width"], json!(expected_w), "{label}: {answer}");
+        assert_eq!(answer["height"], json!(expected_h), "{label}: {answer}");
+        assert!(dst.is_file(), "{label}: imported movie created");
+
+        let preview = disc_library::preview_stills::decode_pcx_bytes(&bytes, 0)
+            .unwrap_or_else(|e| panic!("{label}: preview decode failed: {e}"));
+        assert_eq!((preview.width, preview.height), (expected_w, expected_h));
+        assert_eq!(
+            [preview.rgba16[0], preview.rgba16[1], preview.rgba16[2]],
+            [
+                u16::from(first_rgb[0]) * 257,
+                u16::from(first_rgb[1]) * 257,
+                u16::from(first_rgb[2]) * 257,
+            ],
+            "{label}: preview decoded pixel 0 matches"
+        );
+    }
+}
+
+#[test]
+fn finding3_oversized_pcx_header_is_refused_in_cli_and_preview() {
+    let scratch = Scratch::new("oversized-pcx");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let mut bad = [0u8; 200];
+    bad[0] = pcx::MANUFACTURER;
+    bad[1] = 5;
+    bad[2] = 1;
+    bad[3] = 8;
+    bad[8..10].copy_from_slice(&u16::MAX.to_le_bytes());
+    bad[10..12].copy_from_slice(&u16::MAX.to_le_bytes());
+    bad[65] = 4;
+    bad[66..68].copy_from_slice(&u16::MAX.to_le_bytes());
+
+    let src = root.join("giant.pcx");
+    let dst = root.join("giant.mov");
+    fs::write(&src, &bad).unwrap();
+
+    let err = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "import",
+                "source": src.to_string_lossy(),
+                "output": dst.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(!err.is_empty());
+    assert!(!dst.exists());
+
+    assert!(
+        disc_library::preview_stills::decode_pcx_bytes(&bad, 0).is_err(),
+        "preview decoder must refuse giant untrusted PCX header"
+    );
+
+    // Also verify preview_stills accounts for `resident` before allocating.
+    let valid = pcx::encode(&flat_picture(8, 8, [10, 20, 30]), PixelFormat::Rgb24, Compression::Rle)
+        .unwrap()
+        .bytes;
+    assert!(
+        disc_library::preview_stills::decode_pcx_bytes(&valid, usize::MAX).is_err(),
+        "preview decoder must refuse when resident exceeds configured budget"
+    );
+}
+
+#[test]
+fn finding4_malformed_sidecar_does_not_block_absent_output_or_source_folder() {
+    let scratch = Scratch::new("malformed-sidecar");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    let src_dir = root.join("frames");
+    fs::create_dir_all(&src_dir).unwrap();
+    let frame = src_dir.join("frame0001.pcx");
+    write_pcx(&frame, &flat_picture(8, 4, [10, 20, 30]), PixelFormat::Rgb24, Compression::Rle);
+    // Corrupt the source folder bookkeeping manifest as well.
+    fs::write(src_dir.join(".pcx-sequence.json"), "{corrupt-source-manifest").unwrap();
+
+    // Corrupt the destination sidecar while the destination itself is absent.
+    let dst = root.join("blocked.mov");
+    fs::write(root.join(".blocked.mov.pcx-sequence.json"), "{not-valid-json").unwrap();
+    assert!(!dst.exists());
+
+    let answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": src_dir.to_string_lossy(),
+            "output": dst.to_string_lossy(),
+        }),
+    );
+    assert_eq!(answer["frames"], json!(1), "{answer}");
+    assert!(dst.is_file(), "absent output must be created despite malformed sidecar");
+    let manifest_text = fs::read_to_string(root.join(".blocked.mov.pcx-sequence.json")).unwrap();
+    let manifest: Value = serde_json::from_str(&manifest_text).expect("rewritten sidecar is valid JSON");
+    assert!(manifest["files"]["blocked.mov"].is_string());
+}
+
+#[test]
+fn finding5_exported_rle_pcx_never_crosses_scanline_boundaries() {
+    let scratch = Scratch::new("rle-scanline");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    for format in ["palette8", "rgb24", "rgba32"] {
+        let out_dir = root.join(format!("seq-{format}"));
+        export(
+            &data,
+            &source,
+            &out_dir,
+            json!({ "pixel_format": format, "compression": "rle", "frame_count": 1 }),
+        );
+        let bytes = fs::read(out_dir.join("frame0001.pcx")).unwrap();
+        let info = pcx::probe_header(&bytes).unwrap();
+        let data_end = if format == "palette8" {
+            bytes.len() - pcx::PALETTE_BYTES - 1
+        } else {
+            bytes.len()
+        };
+        let rle = &bytes[pcx::HEADER_BYTES..data_end];
+        let mut at = 0usize;
+        let scanline_bytes = usize::from(info.planes) * info.bytes_per_line;
+        for row in 0..info.height as usize {
+            let mut produced = 0usize;
+            while produced < scanline_bytes {
+                let b = rle[at];
+                at += 1;
+                if b & 0xC0 == 0xC0 {
+                    let count = usize::from(b & 0x3F);
+                    at += 1;
+                    assert!(
+                        produced + count <= scanline_bytes,
+                        "{format} row {row}: RLE run crossed scanline boundary"
+                    );
+                    produced += count;
+                } else {
+                    produced += 1;
+                }
+            }
+        }
+        assert_eq!(at, rle.len(), "{format}: RLE stream ended cleanly");
+    }
+}
+
+#[test]
+fn finding6_shorter_overwrite_cleans_stale_frames_and_mid_failure_persists_manifest() {
+    let scratch = Scratch::new("shorter-and-retry");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // Part A: shorter overwrite removes previously owned trailing frames so import matches.
+    let seq_dir = root.join("shorter");
+    export(
+        &data,
+        &source,
+        &seq_dir,
+        json!({ "pixel_format": "rgba32", "alpha": "keep" }),
+    );
+    assert!(seq_dir.join("frame0001.pcx").is_file());
+    assert!(seq_dir.join("frame0002.pcx").is_file());
+    assert!(seq_dir.join("frame0003.pcx").is_file());
+
+    let shorter = export(
+        &data,
+        &source,
+        &seq_dir,
+        json!({
+            "pixel_format": "rgba32",
+            "alpha": "keep",
+            "frame_count": 1,
+            "overwrite": true,
+        }),
+    );
+    assert_eq!(shorter["frames"], json!(1));
+    assert!(seq_dir.join("frame0001.pcx").is_file());
+    assert!(!seq_dir.join("frame0002.pcx").exists(), "stale frame0002.pcx must be removed");
+    assert!(!seq_dir.join("frame0003.pcx").exists(), "stale frame0003.pcx must be removed");
+
+    let imported = root.join("reimported.mov");
+    let import_answer = run(
+        &data,
+        json!({
+            "action": "import",
+            "source": seq_dir.to_string_lossy(),
+            "output": imported.to_string_lossy(),
+        }),
+    );
+    assert_eq!(import_answer["frames"], json!(1), "import sees only the 1 current frame");
+
+    // Part B: mid-export failure persists manifest for already-written files so overwrite retry works.
+    let retry_dir = root.join("retry");
+    fs::create_dir_all(&retry_dir).unwrap();
+    let blocker = retry_dir.join("frame0002.pcx");
+    fs::write(&blocker, b"unowned-user-file").unwrap();
+
+    let failure = cli_fails(
+        &data,
+        &[
+            "--pcx-sequence",
+            &json!({
+                "action": "export",
+                "source": source.to_string_lossy(),
+                "output": retry_dir.to_string_lossy(),
+                "pixel_format": "rgba32",
+                "overwrite": true,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        failure.contains("it is not a file this operation wrote"),
+        "blocker caused mid-export refusal: {failure}"
+    );
+    assert!(retry_dir.join("frame0001.pcx").is_file(), "frame 1 was written before failure");
+    assert!(
+        retry_dir.join(".pcx-sequence.json").is_file(),
+        "manifest must be persisted even after a mid-export failure"
+    );
+
+    // User removes the unowned blocker and retries with overwrite: true.
+    fs::remove_file(&blocker).unwrap();
+    let recovered = export(
+        &data,
+        &source,
+        &retry_dir,
+        json!({ "pixel_format": "rgba32", "overwrite": true }),
+    );
+    assert_eq!(recovered["frames"], json!(FRAMES));
+}
+
+#[test]
+fn finding7_start_number_300_works_and_excessive_digits_is_refused() {
+    let scratch = Scratch::new("naming-bounds");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    let out_dir = root.join("start-300");
+    let answer = export(
+        &data,
+        &source,
+        &out_dir,
+        json!({
+            "prefix": "frame",
+            "start_number": 300,
+            "digits": 4,
+        }),
+    );
+    assert_eq!(
+        written_names(&answer),
+        vec!["frame0300.pcx", "frame0301.pcx", "frame0302.pcx"]
+    );
+
+    for bad_digits in [247u32, 300, u32::MAX] {
+        let bad_dir = root.join(format!("bad-{bad_digits}"));
+        let refusal = cli_fails(
+            &data,
+            &[
+                "--pcx-sequence",
+                &json!({
+                    "action": "export",
+                    "source": source.to_string_lossy(),
+                    "output": bad_dir.to_string_lossy(),
+                    "prefix": "frame",
+                    "digits": bad_digits,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(!refusal.is_empty());
+        assert!(!bad_dir.exists());
+    }
+}
+
+#[test]
+fn finding8_exact_is_truthful_for_8bit_exact_and_16bit_lossy_sources() {
+    let scratch = Scratch::new("exact-truthful");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1) Truly 8-bit-exact RGBA source (every u16 channel is v * 257).
+    let exact_rgba_pic = Picture::with_alpha(
+        8,
+        4,
+        vec![Colour::new(200 * 257, 100 * 257, 50 * 257); 32],
+        Some(vec![128 * 257; 32]),
+    )
+    .unwrap();
+    let exact_rgba_mov = root.join("exact-rgba.mov");
+    write_uncompressed_rgba(&exact_rgba_mov, &[exact_rgba_pic]);
+
+    let kept = export(
+        &data,
+        &exact_rgba_mov,
+        &root.join("out-exact-rgba32"),
+        json!({ "pixel_format": "rgba32", "alpha": "keep" }),
+    );
+    assert_eq!(kept["exact"], json!(true), "8-bit-exact RGBA -> rgba32 keep is truly exact");
+
+    let dropped_by_fmt = export(
+        &data,
+        &exact_rgba_mov,
+        &root.join("out-drop-rgb24"),
+        json!({ "pixel_format": "rgb24", "alpha": "keep" }),
+    );
+    assert_eq!(
+        dropped_by_fmt["exact"],
+        json!(false),
+        "dropping non-opaque alpha via rgb24 must report exact: false"
+    );
+
+    let dropped_by_choice = export(
+        &data,
+        &exact_rgba_mov,
+        &root.join("out-drop-alpha"),
+        json!({ "pixel_format": "rgba32", "alpha": "discard" }),
+    );
+    assert_eq!(
+        dropped_by_choice["exact"],
+        json!(false),
+        "discarding non-opaque alpha must report exact: false"
+    );
+
+    // 2) Truly 8-bit-exact opaque source -> rgb24 and palette8 are exact.
+    let exact_opaque_pic = Picture::with_alpha(
+        8,
+        4,
+        vec![Colour::new(200 * 257, 100 * 257, 50 * 257); 32],
+        Some(vec![65_535; 32]),
+    )
+    .unwrap();
+    let exact_opaque_mov = root.join("exact-opaque.mov");
+    write_uncompressed_rgba(&exact_opaque_mov, &[exact_opaque_pic]);
+
+    for fmt in ["rgb24", "palette8"] {
+        let res = export(
+            &data,
+            &exact_opaque_mov,
+            &root.join(format!("out-opaque-{fmt}")),
+            json!({ "pixel_format": fmt, "alpha": "keep" }),
+        );
+        assert_eq!(res["exact"], json!(true), "opaque 8-bit-exact -> {fmt} is exact");
+    }
+
+    // 3) 16-bit source with non-8-bit alpha (32768) -> truncated -> exact: false.
+    let lossy_alpha_pic = Picture::with_alpha(
+        8,
+        4,
+        vec![Colour::new(200 * 257, 100 * 257, 50 * 257); 32],
+        Some(vec![32_768; 32]),
+    )
+    .unwrap();
+    let lossy_alpha_mov = root.join("lossy-alpha.mov");
+    write_uncompressed_rgba(&lossy_alpha_mov, &[lossy_alpha_pic]);
+    let res = export(
+        &data,
+        &lossy_alpha_mov,
+        &root.join("out-lossy-alpha"),
+        json!({ "pixel_format": "rgba32", "alpha": "keep" }),
+    );
+    assert_eq!(res["exact"], json!(false), "16-bit alpha truncation must report exact: false");
 }

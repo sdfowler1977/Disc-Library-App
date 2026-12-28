@@ -10,7 +10,7 @@
 //! The pictures are written by the product's own codec in
 //! [`disc_library::pcx`]; no third-party library takes part in it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -57,6 +57,12 @@ const DEFAULT_RATE: (u32, u32) = (25, 1);
 
 /// The name of the manifest that names the files the operation wrote.
 const MANIFEST_NAME: &str = ".pcx-sequence.json";
+
+/// Maximum filename length in path units.
+const MAX_FILENAME_UNITS: u64 = 255;
+
+/// Maximum zero-padding width for frame numbers (at least 1 prefix char + 4 for `.pcx`).
+const MAX_DIGITS: u32 = 250;
 
 /// What the operation does with the source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -288,6 +294,22 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// Read the manifest when present and valid; return an empty manifest if
+    /// missing or malformed so stale/corrupt bookkeeping never blocks creating
+    /// an absent output while still refusing to overwrite unverified existing
+    /// files.
+    fn load_lenient(manifest: Manifest) -> Manifest {
+        let path = manifest.path.clone();
+        match Manifest::load(manifest) {
+            Ok(loaded) => loaded,
+            Err(_) => Manifest {
+                path,
+                files: BTreeMap::new(),
+                rate: None,
+            },
+        }
+    }
+
     /// Whether the file is one the operation wrote and still holds what it
     /// wrote.
     fn owns(&self, name: &str, digest: &str) -> bool {
@@ -404,14 +426,24 @@ fn write_file(
     Ok(())
 }
 
+/// The number of decimal digits needed to format `number`.
+fn decimal_digits(number: u64) -> u64 {
+    if number == 0 {
+        1
+    } else {
+        u64::from(number.ilog10()) + 1
+    }
+}
+
 /// The name a written picture carries.
-fn file_name(options: &Options, number: u64) -> String {
-    format!(
+fn file_name(options: &Options, number: u64) -> Result<String, String> {
+    validate_name(&options.prefix, options.digits, number)?;
+    Ok(format!(
         "{}{:0width$}.pcx",
         options.prefix,
         number,
         width = options.digits as usize
-    )
+    ))
 }
 
 /// The pictures a sequence holds when it runs at another rate than its source.
@@ -484,27 +516,58 @@ fn reduce_rate(rate: (u32, u32)) -> (u32, u32) {
     (rate.0 / divisor, rate.1 / divisor)
 }
 
-/// The picture of a source frame as the exporter writes it.
-fn frame_to_image(frame: &PrecisionFrame, alpha: AlphaChoice) -> Result<Image, String> {
+/// The picture of a source frame as the exporter writes it, along with
+/// whether converting the source frame into 8-bit samples preserved every
+/// sample without loss.
+fn frame_to_image(frame: &PrecisionFrame, alpha: AlphaChoice) -> Result<(Image, bool), String> {
     let converted;
-    let picture: &Picture = match frame {
-        PrecisionFrame::Rgb16(picture) => picture,
+    let (picture, mut exact): (&Picture, bool) = match frame {
+        PrecisionFrame::Rgb16(picture) => (picture, true),
         PrecisionFrame::Yuv(picture) => {
             converted = picture.to_picture16();
-            &converted
+            (&converted, false)
         }
     };
     let rgb = picture.to_rgb24();
+    if exact {
+        for (pixel, colour) in picture.pixels().iter().enumerate() {
+            let r8 = rgb[pixel * 3];
+            let g8 = rgb[pixel * 3 + 1];
+            let b8 = rgb[pixel * 3 + 2];
+            if u16::from(r8) * 257 != colour.r
+                || u16::from(g8) * 257 != colour.g
+                || u16::from(b8) * 257 != colour.b
+            {
+                exact = false;
+                break;
+            }
+        }
+    }
     let plane = match alpha {
-        AlphaChoice::Discard => None,
+        AlphaChoice::Discard => {
+            if exact
+                && picture
+                    .alpha()
+                    .is_some_and(|plane| plane.iter().any(|&sample| sample != u16::MAX))
+            {
+                exact = false;
+            }
+            None
+        }
         AlphaChoice::Keep => picture.alpha().map(|plane| {
-            plane
-                .iter()
-                .map(|&sample| (sample >> 8) as u8)
-                .collect::<Vec<_>>()
+            let mut out = Vec::with_capacity(plane.len());
+            for &sample in plane {
+                let a8 = (sample >> 8) as u8;
+                if u16::from(a8) * 257 != sample {
+                    exact = false;
+                }
+                out.push(a8);
+            }
+            out
         }),
     };
-    Image::new(picture.width(), picture.height(), rgb, plane)
+    let image = Image::new(picture.width(), picture.height(), rgb, plane)?;
+    Ok((image, exact))
 }
 
 /// The clip reader retains packet indexes and may decode a whole legacy clip
@@ -537,8 +600,9 @@ fn bytes(value: u128) -> Result<u64, String> {
     u64::try_from(value).map_err(|_| format!("{OPERATION_NAME}: working size overflow"))
 }
 
-/// The pictures the exporter reads and writes.
-fn validate_name(prefix: &str, digits: u32, width: u64) -> Result<(), String> {
+/// Validate the prefix, padding width, and highest formatted frame number so
+/// the resulting filename stays bounded and legal.
+fn validate_name(prefix: &str, digits: u32, last_number: u64) -> Result<(), String> {
     if prefix.is_empty()
         || prefix.contains('/')
         || prefix.contains('\\')
@@ -554,9 +618,13 @@ fn validate_name(prefix: &str, digits: u32, width: u64) -> Result<(), String> {
     let units = prefix.encode_utf16().count();
     #[cfg(not(windows))]
     let units = prefix.len();
-    if digits == 0 || units as u64 + u64::from(width) + ".pcx".len() as u64 > 255 {
+    let formatted_digits = u64::from(digits).max(decimal_digits(last_number));
+    let total = (units as u64)
+        .saturating_add(formatted_digits)
+        .saturating_add(".pcx".len() as u64);
+    if digits == 0 || digits > MAX_DIGITS || total > MAX_FILENAME_UNITS {
         return Err(format!(
-            "{OPERATION_NAME}: prefix and digits must fit a filename (1 or more digits)"
+            "{OPERATION_NAME}: prefix and digits must fit a filename (1 to {MAX_DIGITS} digits)"
         ));
     }
     Ok(())
@@ -632,8 +700,7 @@ pub fn export(options: &Options) -> Result<Report, String> {
             options.output.display()
         )
     })?;
-    let mut manifest = Manifest::load(Manifest::folder(&options.output))?;
-    manifest.rate = Some(fps);
+    let mut manifest = Manifest::load_lenient(Manifest::folder(&options.output));
 
     let mut reader = reader.with_cache_capacity(topology.resolve_workers(0, rate.len));
     let mut files = Vec::new();
@@ -645,51 +712,119 @@ pub fn export(options: &Options) -> Result<Report, String> {
         .try_reserve_exact(topology.resolve_workers(0, rate.len))
         .map_err(|e| format!("{OPERATION_NAME}: the picture batch: {e}"))?;
 
+    let mut written_names = BTreeSet::new();
+    let mut manifest_dirty = false;
     let mut bytes_written = 0u64;
     let mut alpha_written = false;
     let mut exact = true;
-    while files.len() < rate.len {
-        let start = files.len();
-        let batch_len = topology
-            .resolve_workers(0, rate.len)
-            .min(rate.len - start);
-        batch.clear();
-        for step in start..start + batch_len {
-            let index = options.frame_start as usize + rate.offset(step);
-            batch.push(
-                reader
-                    .load_frame(index)
-                    .map_err(|e| format!("{OPERATION_NAME}: cannot read picture {index}: {e}"))?,
+
+    let loop_result: Result<(), String> = (|| {
+        while files.len() < rate.len {
+            let start = files.len();
+            let batch_len = topology
+                .resolve_workers(0, rate.len)
+                .min(rate.len - start);
+            batch.clear();
+            for step in start..start + batch_len {
+                let index = options.frame_start as usize + rate.offset(step);
+                batch.push(
+                    reader
+                        .load_frame(index)
+                        .map_err(|e| format!("{OPERATION_NAME}: cannot read picture {index}: {e}"))?,
+                );
+            }
+            let (encoded, _receipt) = compute::parallel_map(
+                &topology,
+                OPERATION_NAME,
+                &batch,
+                |frame| -> Result<(Vec<u8>, bool, bool), String> {
+                    let (image, conversion_exact) = frame_to_image(frame, options.alpha)?;
+                    let encoded = pcx::encode(&image, options.pixel_format, options.compression)?;
+                    // The paletted and the true colour formats carry no alpha
+                    // plane, so a picture written with one of them keeps no
+                    // alpha channel even when the caller asked for one.
+                    let carries_alpha = image.alpha.is_some()
+                        && matches!(options.pixel_format, PixelFormat::Rgba32);
+                    let frame_exact = conversion_exact && encoded.exact;
+                    Ok((encoded.bytes, frame_exact, carries_alpha))
+                },
             );
+            for result in encoded {
+                let (bytes, frame_exact, frame_alpha) = result?;
+                let number = u64::from(options.start_number) + files.len() as u64;
+                let name = file_name(options, number)?;
+                let path = options.output.join(&name);
+                write_file(&path, &bytes, options.overwrite, &mut manifest)?;
+                written_names.insert(name);
+                manifest_dirty = true;
+                bytes_written = bytes_written
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
+                alpha_written |= frame_alpha;
+                exact &= frame_exact;
+                files.push(path);
+            }
+            if manifest_dirty {
+                manifest.save()?;
+                manifest_dirty = false;
+            }
         }
-        let (encoded, _receipt) = compute::parallel_map(
-            &topology,
-            OPERATION_NAME,
-            &batch,
-            |frame| -> Result<(Vec<u8>, bool, bool), String> {
-                let image = frame_to_image(frame, options.alpha)?;
-                let encoded = pcx::encode(&image, options.pixel_format, options.compression)?;
-                // The paletted and the true colour formats carry no alpha
-                // plane, so a picture written with one of them keeps no
-                // alpha channel even when the caller asked for one.
-                let carries_alpha = image.alpha.is_some()
-                    && matches!(options.pixel_format, PixelFormat::Rgba32);
-                Ok((encoded.bytes, encoded.exact, carries_alpha))
-            },
-        );
-        for result in encoded {
-            let (bytes, frame_exact, frame_alpha) = result?;
-            let number = u64::from(options.start_number) + files.len() as u64;
-            let path = options.output.join(file_name(options, number));
-            write_file(&path, &bytes, options.overwrite, &mut manifest)?;
-            bytes_written = bytes_written
-                .checked_add(bytes.len() as u64)
-                .ok_or_else(|| format!("{OPERATION_NAME}: the byte count overflows"))?;
-            alpha_written |= frame_alpha;
-            exact &= frame_exact;
-            files.push(path);
+        Ok(())
+    })();
+
+    if let Err(err) = loop_result {
+        if manifest_dirty {
+            let _ = manifest.save();
+        }
+        return Err(err);
+    }
+
+    // When overwriting an existing sequence with a shorter one, clean up any
+    // previously owned trailing `.pcx` files that are still unmodified on disk
+    // so folder import does not treat stale frames as current.
+    if options.overwrite {
+        let stale_names: Vec<String> = manifest
+            .files
+            .keys()
+            .filter(|name| !written_names.contains(*name))
+            .cloned()
+            .collect();
+        for name in stale_names {
+            let is_plain_pcx = !name.contains('/')
+                && !name.contains('\\')
+                && Path::new(&name)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pcx"));
+            if !is_plain_pcx {
+                continue;
+            }
+            let stale_path = options.output.join(&name);
+            match fs::symlink_metadata(&stale_path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    manifest.files.remove(&name);
+                }
+                Ok(meta) if meta.is_file() => {
+                    if let Ok(existing) = fs::read(&stale_path) {
+                        if manifest.owns(&name, &digest(&existing)) {
+                            fs::remove_file(&stale_path).map_err(|error| {
+                                format!(
+                                    "{OPERATION_NAME}: cannot remove stale {}: {error}",
+                                    stale_path.display()
+                                )
+                            })?;
+                        }
+                    }
+                    manifest.files.remove(&name);
+                }
+                _ => {
+                    manifest.files.remove(&name);
+                }
+            }
         }
     }
+
+    manifest.rate = Some(fps);
     manifest.save()?;
     drop(reader_lease);
     Ok(Report {
@@ -736,8 +871,13 @@ fn collect_pcx_files(source: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
-/// The pictures of one PCX file.
+/// The pictures of one PCX file, bounded by the configured memory budget.
 fn read_pcx(path: &Path) -> Result<pcx::Decoded, String> {
+    let file_len = fs::metadata(path)
+        .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", path.display()))?
+        .len();
+    let _file_lease = reserve_host_memory(file_len, 0)
+        .map_err(|e| format!("{OPERATION_NAME}: {}: {e}", path.display()))?;
     let bytes = fs::read(path)
         .map_err(|e| format!("{OPERATION_NAME}: cannot read {}: {e}", path.display()))?;
     pcx::decode(&bytes).map_err(|e| format!("{OPERATION_NAME}: {}: {e}", path.display()))
@@ -757,6 +897,17 @@ fn source_sample(image: &Image) -> Vec<u8> {
     sample
 }
 
+/// Removes a staging file automatically if the import returns early on error.
+struct StagingGuard(Option<PathBuf>);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 /// Read a PCX sequence back as a source the product can use.
 pub fn import(options: &Options) -> Result<Report, String> {
     let paths = collect_pcx_files(&options.source)?;
@@ -766,11 +917,28 @@ pub fn import(options: &Options) -> Result<Report, String> {
             options.source.display()
         ));
     }
-    let mut manifest = Manifest::load(Manifest::file(&options.output))?;
+    // Load bookkeeping manifests leniently so a malformed sidecar never blocks
+    // creating a new absent destination or reading valid PCX files, while still
+    // refusing to overwrite any unverified pre-existing destination file.
+    let output_exists = match fs::symlink_metadata(&options.output) {
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => {
+            return Err(format!(
+                "{OPERATION_NAME}: cannot read {}: {error}",
+                options.output.display()
+            ))
+        }
+    };
+    let mut manifest = if output_exists {
+        Manifest::load_lenient(Manifest::file(&options.output))
+    } else {
+        Manifest::file(&options.output)
+    };
     // A folder of written pictures carries the rate the sequence runs at in
     // its own manifest; a caller who names another rate still wins.
     let written = if options.source.is_dir() {
-        Some(Manifest::load(Manifest::folder(&options.source))?)
+        Some(Manifest::load_lenient(Manifest::folder(&options.source)))
     } else {
         None
     };
@@ -788,6 +956,7 @@ pub fn import(options: &Options) -> Result<Report, String> {
     let alpha_written = first.image.alpha.is_some();
 
     let staging = staging_path(&options.output)?;
+    let mut staging_guard = StagingGuard(Some(staging.clone()));
     let mut writer = Mp4Writer::create_exclusive(
         &staging,
         width,
@@ -841,7 +1010,6 @@ pub fn import(options: &Options) -> Result<Report, String> {
     match fs::symlink_metadata(&options.output) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
-            let _ = fs::remove_file(&staging);
             return Err(format!(
                 "{OPERATION_NAME}: cannot read {}: {error}",
                 options.output.display()
@@ -849,14 +1017,12 @@ pub fn import(options: &Options) -> Result<Report, String> {
         }
         Ok(metadata) => {
             if !metadata.is_file() {
-                let _ = fs::remove_file(&staging);
                 return Err(format!(
                     "{OPERATION_NAME}: refuses to replace {}: it is not a regular file",
                     options.output.display()
                 ));
             }
             if !options.overwrite {
-                let _ = fs::remove_file(&staging);
                 return Err(format!(
                     "{OPERATION_NAME}: refuses to replace {}: the file is already there",
                     options.output.display()
@@ -869,7 +1035,6 @@ pub fn import(options: &Options) -> Result<Report, String> {
                 )
             })?;
             if !manifest.owns(&name, &digest(&existing)) {
-                let _ = fs::remove_file(&staging);
                 return Err(format!(
                     "{OPERATION_NAME}: refuses to destroy {}: it is not a file this operation wrote",
                     options.output.display()
@@ -878,12 +1043,12 @@ pub fn import(options: &Options) -> Result<Report, String> {
         }
     }
     fs::rename(&staging, &options.output).map_err(|error| {
-        let _ = fs::remove_file(&staging);
         format!(
             "{OPERATION_NAME}: cannot write {}: {error}",
             options.output.display()
         )
     })?;
+    staging_guard.0 = None;
     let written = fs::read(&options.output).map_err(|error| {
         format!(
             "{OPERATION_NAME}: cannot read {}: {error}",
@@ -1098,6 +1263,26 @@ mod tests {
         assert!(validate_name("", 4, 1).is_err());
         assert!(validate_name("frame", 0, 1).is_err());
         assert!(validate_name("frame", 4, 1).is_ok());
+    }
+
+    #[test]
+    fn validate_name_accepts_normal_start_numbers_and_bounds_digits() {
+        assert!(validate_name("frame", 4, 300).is_ok());
+        assert!(validate_name("frame", 4, 1_000_000).is_ok());
+        assert!(validate_name("frame", 246, 1).is_ok());
+        assert!(validate_name("frame", 247, 1).is_err());
+        assert!(validate_name("frame", u32::MAX, 1).is_err());
+
+        let mut opts = Options::default();
+        opts.prefix = "frame".to_owned();
+        opts.digits = 4;
+        assert_eq!(file_name(&opts, 300).unwrap(), "frame0300.pcx");
+
+        opts.digits = u32::MAX;
+        assert!(
+            file_name(&opts, 1).is_err(),
+            "extreme digits width must be refused before formatting"
+        );
     }
 
     #[test]
