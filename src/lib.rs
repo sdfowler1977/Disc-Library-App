@@ -48,6 +48,7 @@ pub mod media_hub;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
+pub mod live_voice_chain;
 pub mod tape_audio;
 pub mod audio_track_splitter;
 pub mod radio_recorder;

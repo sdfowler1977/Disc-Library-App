@@ -2398,6 +2398,18 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 }
             }
         }
+        "live_voice_chain" => {
+            const MEDIA: &[&str] = &["source", "output", "format", "track", "downmix", "bitrate_kbps"];
+            for (key, value) in fields {
+                if key == "action" {
+                    return Err(format!("Unknown live_voice_chain action {value}"));
+                }
+                if !MEDIA.contains(&key.as_str())
+                    && !disc_library::live_voice_chain::FIELD_NAMES.contains(&key.as_str()) {
+                    return Err(format!("Unknown live_voice_chain field {key:?}"));
+                }
+            }
+        }
         "audio_mastering" => {
             const ALLOWED: &[&str] = &[
                 "source",
@@ -6711,7 +6723,7 @@ fn operation_defaults_inner(
             ));
         }
     }
-    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+    if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
         if values.is_empty() {
             return Err(format!(
                 "The {name} saved default must set at least one field"
@@ -7156,7 +7168,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             _ => Ok(()),
         },
         "audio_track_splitter" => crate::audio_track_splitter::validate_policy(request),
-        "audio_loudness" | "audio_mastering" | "audio_route" =>
+        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" =>
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
@@ -7224,6 +7236,15 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
 }
 
 pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Value> {
+    merged_operation_fields(name, request, gui, false)
+}
+
+/// Resolve the same defaults as execution before the operator has selected media.
+pub(crate) fn voice_panel_defaults() -> R<Value> {
+    merged_operation_fields("live_voice_chain", &serde_json::json!({}), true, true)
+}
+
+fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: bool) -> R<Value> {
     use crate::*;
     use settings_registry::{Origin, OPERATIONS};
     let settings = runtime_settings()?;
@@ -7329,6 +7350,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_mastering"
             | "audio_route"
             | "video_stabilizer"
+            | "live_voice_chain"
             | "midi_control"
             | "premiere_ingest"
     ) {
@@ -7339,7 +7361,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             explicit.clone(),
         ))?;
     }
-    crate::operation_contract::check(name, request, false)
+    crate::operation_contract::check(name, request, defaults)
         .map_err(|error| operation_error(name, request, error))?;
     if matches!(name, "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms"
         | "studio_audio_mixer" | "mixer_widgets" | "audio_restoration" | "time_remap"
@@ -7465,7 +7487,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     if gui
         && !matches!(
             name,
-            "library_export" | "dvd_nav"
+            "library_export" | "live_voice_chain"
+                | "dvd_nav"
                 | "dvd_remote"
                 | "color_scopes"
                 | "clip_color_match"
@@ -7565,7 +7588,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             if name == "cd_rip" {
                 crate::cd_rip::validate_defaults(&saved_map)?;
             }
-        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
+        } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain") {
             validate_strict_operation_fields(name, &saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         } else if name == "premiere_ingest" {
@@ -7655,7 +7678,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
-        "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
+        "audio_loudness" | "audio_mastering" | "audio_route" | "live_voice_chain" => Some("audio."),
         "disc_mastering" => Some("burn."),
         "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
@@ -7694,6 +7717,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                         "target_lufs",
                         "ceiling_db",
                     ],
+                    "live_voice_chain" if matches!(field, "format" | "bitrate_kbps") => &["format", "bitrate_kbps"],
+                    "live_voice_chain" => disc_library::live_voice_chain::FIELD_NAMES,
                     _ => &["format", "stem_format", "bitrate_kbps"],
                 };
                 if !consumed.contains(&field) {
@@ -7766,6 +7791,17 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 }
                 None if prefix == "audio."
                     && field == "bitrate_kbps"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    continue
+                }
+                // The voice chain takes its preset as the base, so a voice
+                // setting that still carries a built-in value must not
+                // flatten the preset that was chosen. Only a setting the user
+                // has chosen rides over the preset.
+                None if name == "live_voice_chain"
+                    && field.starts_with("voice_")
+                    && field != "voice_preset"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
                     continue
@@ -8315,7 +8351,7 @@ pub(crate) fn run_operation(
         "per_app_audio" => per_app_audio::operation(&x),
         "studio_audio_mixer" | "scene_transitions" | "mixer_widgets" | "audio_restoration"
         | "time_remap" | "multicam_sync" | "audio_loudness" | "audio_mastering"
-        | "audio_route" => sound::operation(name, &x),
+        | "audio_route" | "live_voice_chain" => sound::operation(name, &x),
         "ab_compare" => comparison::operation(&x),
         "scene_collections" => scene_collections_operation(&x),
         // One-shot CLI runs operate on persisted widget configuration only;

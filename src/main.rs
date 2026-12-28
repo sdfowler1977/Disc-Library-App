@@ -38,6 +38,7 @@ mod container_recording;
 mod recording_recovery_prompt;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
+#[allow(dead_code)] mod live_voice_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
 use disc_library::{legacy_intake, radio_podcast, tape_media, vhs_restore, vhs_tbc};

@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:659a4949b58fa832effc3d60f728fd42d1ce5d6ae47c5a29d23036ebb3233078",
+  "content_digest": "sha256:d850fcc557a6e4ed6555161dc12d576c488bd075c15ee055be750f6bcd4ca3ae",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -732,6 +732,41 @@
         "downmix:bool",
         "stems_dir:path",
         "stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint"
+      ]
+    },
+    "live_voice_chain": {
+      "label": "Live voice chain",
+      "fields": [
+        "source:path",
+        "output:path",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "track:uint",
+        "downmix:bool",
+        "voice_preset:choice:off|podcast|streaming|broadcast",
+        "voice_suppression_enabled:bool",
+        "voice_suppression_strength:float",
+        "voice_suppression_adaptation:float",
+        "voice_suppression_quality:choice:low_latency|balanced|high_quality",
+        "voice_suppression_speech_presence:bool",
+        "voice_de_esser_enabled:bool",
+        "voice_de_esser_split_hz:float",
+        "voice_de_esser_amount_db:float",
+        "voice_de_esser_threshold_db:float",
+        "voice_de_esser_max_reduction_db:float",
+        "voice_de_esser_quality:float",
+        "voice_de_esser_attack_ms:float",
+        "voice_de_esser_release_ms:float",
+        "voice_de_esser_mix:float",
+        "voice_loudness_enabled:bool",
+        "voice_target_lufs:float",
+        "voice_ceiling_dbtp:float",
+        "voice_limiter_release_ms:float",
+        "voice_limiter_lookahead_ms:float",
+        "voice_ride_ms:float",
+        "voice_max_boost_db:float",
+        "voice_max_cut_db:float",
+        "voice_limiter_attack_ms:float",
         "bitrate_kbps:uint"
       ]
     },
