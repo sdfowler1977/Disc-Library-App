@@ -565,7 +565,11 @@ pub fn read_mp4_tags(bytes: &[u8]) -> Option<TrackTags> {
 }
 
 /// Store the items of one item list into the playback tags.
-fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
+///
+/// The item list is the part of the metadata of a movie that holds the
+/// name, the artist, the words and the picture, so a caller that has read
+/// that part on its own can hand it over to be read.
+pub fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
     for (fourcc, item_body) in boxes(ilst) {
         let item_slice = &ilst[item_body.0..item_body.1];
         let Some((_, (data_start, data_end))) = boxes(item_slice)
@@ -583,6 +587,7 @@ fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
         if matches!(
             &fourcc,
             b"\xa9nam" | b"\xa9ART" | b"aART" | b"\xa9alb" | b"\xa9day" | b"\xa9gen" | b"\xa9cmt"
+                | b"\xa9lyr"
         ) {
             if ver_flags != 1 {
                 continue;
@@ -598,8 +603,22 @@ fn read_mp4_items(tags: &mut TrackTags, ilst: &[u8]) {
                 x if x == b"\xa9alb" => tags.album = Some(text),
                 x if x == b"\xa9day" => tags.year = super::tags::extract_year(&text),
                 x if x == b"\xa9gen" => tags.genre = Some(text),
+                x if x == b"\xa9lyr" => tags.lyrics = Some(text),
                 _ => tags.comment = Some(text),
             }
+        } else if fourcc == *b"covr" {
+            if payload.is_empty() || tags.cover.is_some() {
+                continue;
+            }
+            let mime = if ver_flags == 14 {
+                "image/png"
+            } else {
+                "image/jpeg"
+            };
+            tags.cover = Some(super::tags::CoverImage {
+                mime: mime.to_owned(),
+                data: payload.to_vec(),
+            });
         } else if fourcc == *b"trkn" || fourcc == *b"disk" {
             if payload.len() < 4 {
                 continue;
@@ -785,6 +804,22 @@ fn ilst_number(fourcc: &[u8; 4], number: u16, total: u16) -> Vec<u8> {
     box_wrap(fourcc, &full_box(b"data", 0, 0, &data_body))
 }
 
+/// One picture item: the cover art a player shows beside the track.
+///
+/// The data box names the kind of the picture in its flags, so a player
+/// knows whether the bytes are a JPEG or a PNG.
+fn ilst_picture(fourcc: &[u8; 4], mime: &str, picture: &[u8]) -> Vec<u8> {
+    let mut data_body = Vec::with_capacity(4 + picture.len());
+    data_body.extend_from_slice(&0u32.to_be_bytes());
+    data_body.extend_from_slice(picture);
+    let flags = if mime.eq_ignore_ascii_case("image/png") {
+        14
+    } else {
+        13
+    };
+    box_wrap(fourcc, &full_box(b"data", 0, flags, &data_body))
+}
+
 /// The playback tags and, when one is given, the picture as the MP4 item
 /// list, or `None` when neither is set.
 fn build_udta(tags: &TrackTags, cover: Option<&CoverArt>) -> Option<Vec<u8>> {
@@ -812,8 +847,13 @@ fn build_udta(tags: &TrackTags, cover: Option<&CoverArt>) -> Option<Vec<u8>> {
     }
     push_text(&mut items, b"\xa9gen", tags.genre.as_deref());
     push_text(&mut items, b"\xa9cmt", tags.comment.as_deref());
+    push_text(&mut items, b"\xa9lyr", tags.lyrics.as_deref());
     if let Some(art) = cover {
         items.push(crate::cover_art::mp4_covr_item(art));
+    } else if let Some(tag_cover) = &tags.cover {
+        if !tag_cover.data.is_empty() {
+            items.push(ilst_picture(b"covr", &tag_cover.mime, &tag_cover.data));
+        }
     }
     if items.is_empty() {
         return None;
@@ -983,6 +1023,8 @@ fn is_managed_ilst_atom(fourcc: &[u8; 4]) -> bool {
             | b"\xa9day"
             | b"\xa9gen"
             | b"\xa9cmt"
+            | b"\xa9lyr"
+            | b"covr"
     )
 }
 
@@ -1009,7 +1051,24 @@ fn build_managed_ilst_items(tags: &TrackTags) -> Vec<Vec<u8>> {
     }
     push_text(&mut items, b"\xa9gen", tags.genre.as_deref());
     push_text(&mut items, b"\xa9cmt", tags.comment.as_deref());
+    push_text(&mut items, b"\xa9lyr", tags.lyrics.as_deref());
+    if let Some(cover) = &tags.cover {
+        if !cover.data.is_empty() {
+            items.push(ilst_picture(b"covr", &cover.mime, &cover.data));
+        }
+    }
     items
+}
+
+/// Build the raw `ilst` body bytes for a [`TrackTags`] record so streaming
+/// MP4 writers can embed tags and cover art directly in one pass without
+/// re-reading the finished file.
+pub fn build_ilst_body(tags: &TrackTags) -> Vec<u8> {
+    let mut body = Vec::new();
+    for item in build_managed_ilst_items(tags) {
+        body.extend_from_slice(&item);
+    }
+    body
 }
 
 /// Patch an existing `udta` body (if present) with updated `tags`, preserving
@@ -1029,6 +1088,8 @@ fn patch_udta_box(
     let mut preserved_meta_children: Vec<u8> = Vec::new();
     let mut existing_hdlr: Option<Vec<u8>> = None;
     let mut preserved_ilst_items: Vec<u8> = Vec::new();
+    let has_new_cover = cover.is_some()
+        || tags.cover.as_ref().is_some_and(|c| !c.data.is_empty());
 
     if let Some(udta_body) = existing_udta_body {
         // Legacy QuickTime `.mov` files may terminate `udta` with four trailing
@@ -1057,6 +1118,9 @@ fn patch_udta_box(
                         }
                     } else if mspan.fourcc == *b"ilst" {
                         for ispan in parse_boxes_strict(mbody)? {
+                            if has_new_cover && ispan.fourcc == *b"covr" {
+                                continue;
+                            }
                             if !is_managed_ilst_atom(&ispan.fourcc) {
                                 preserved_ilst_items
                                     .extend_from_slice(&mbody[ispan.start..ispan.end]);
@@ -1069,7 +1133,7 @@ fn patch_udta_box(
             } else if span.fourcc == *b"ilst" {
                 for ispan in parse_boxes_strict(body)? {
                     // A new picture replaces the one the file already carries.
-                    if cover.is_some() && ispan.fourcc == *b"covr" {
+                    if has_new_cover && ispan.fourcc == *b"covr" {
                         continue;
                     }
                     if !is_managed_ilst_atom(&ispan.fourcc) {
@@ -1085,6 +1149,9 @@ fn patch_udta_box(
     let managed_items = build_managed_ilst_items(tags);
     let mut ilst_body = preserved_ilst_items;
     for item in &managed_items {
+        if cover.is_some() && item.len() >= 8 && &item[4..8] == b"covr" {
+            continue;
+        }
         ilst_body.extend_from_slice(item);
     }
     if let Some(art) = cover {
@@ -1260,7 +1327,7 @@ fn rebase_container_box(
 
 /// Shift explicit `tfhd` `base_data_offset` entries inside a fragmented MP4
 /// `moof` box when `moof` follows `moov`.
-fn rebase_moof_box(
+pub(crate) fn rebase_moof_box(
     raw_moof: &[u8],
     body: &[u8],
     input_len: u64,
@@ -1377,38 +1444,14 @@ pub fn patch_mp4_tags_with_cover(
         .ok_or("MP4 file carries no moov box")?;
     let moov_span = top[moov_idx];
     let moov_body = &bytes[moov_span.body_start..moov_span.end];
-    let old_moov_len = moov_span.end - moov_span.start;
-
-    let existing_udta_body = parse_boxes_strict(moov_body)?
-        .into_iter()
-        .find(|b| b.fourcc == *b"udta")
-        .map(|b| &moov_body[b.body_start..b.end]);
-    let new_udta = patch_udta_box(existing_udta_body, tags, cover)?;
-
-    // Iterate to a fixed point so any stco -> co64 promotion that widens moov
-    // updates all chunk offsets consistently.
-    let mut delta: i64 = 0;
-    let mut patched_moov = Vec::new();
-    let mut converged = false;
-    for _ in 0..8 {
-        patched_moov = build_patched_moov(
-            moov_body,
-            &new_udta,
-            bytes.len() as u64,
-            moov_span.start as u64,
-            moov_span.end as u64,
-            delta,
-        )?;
-        let next_delta = (patched_moov.len() as i64) - (old_moov_len as i64);
-        if next_delta == delta {
-            converged = true;
-            break;
-        }
-        delta = next_delta;
-    }
-    if !converged {
-        return Err("MP4 chunk offset rebase did not converge".into());
-    }
+    let (patched_moov, delta) = patched_movie_header_with_cover(
+        moov_body,
+        tags,
+        cover,
+        bytes.len() as u64,
+        moov_span.start as u64,
+        moov_span.end as u64,
+    )?;
 
     let final_len = (bytes.len() as i128 + i128::from(delta))
         .try_into()
@@ -1431,14 +1474,59 @@ pub fn patch_mp4_tags_with_cover(
             out.extend_from_slice(&bytes[span.start..span.end]);
         }
     }
+    parse_boxes_strict(&out)?;
+    Ok(out)
+}
 
-    // Structurally verify the patched container before returning it.
-    let verified_top = parse_boxes_strict(&out)?;
+/// Patch just the movie header so file-backed callers can stream the media data.
+pub(crate) fn patched_movie_header(
+    moov_body: &[u8],
+    tags: &TrackTags,
+    input_len: u64,
+    start: u64,
+    end: u64,
+) -> R<(Vec<u8>, i64)> {
+    patched_movie_header_with_cover(moov_body, tags, None, input_len, start, end)
+}
+
+fn patched_movie_header_with_cover(
+    moov_body: &[u8],
+    tags: &TrackTags,
+    cover: Option<&CoverArt>,
+    input_len: u64,
+    start: u64,
+    end: u64,
+) -> R<(Vec<u8>, i64)> {
+    let old_moov_len = i64::try_from(end - start).map_err(|_| "MP4 movie header too large")?;
+    let existing_udta_body = parse_boxes_strict(moov_body)?
+        .into_iter()
+        .find(|b| b.fourcc == *b"udta")
+        .map(|b| &moov_body[b.body_start..b.end]);
+    let new_udta = patch_udta_box(existing_udta_body, tags, cover)?;
+
+    // Iterate to a fixed point so any stco -> co64 promotion that widens moov
+    // updates all chunk offsets consistently.
+    let mut delta: i64 = 0;
+    let patched_moov = loop {
+        let header = build_patched_moov(moov_body, &new_udta, input_len, start, end, delta)?;
+        let next_delta = header.len() as i64 - old_moov_len;
+        if next_delta == delta {
+            break header;
+        }
+        // After the initial tag edit the only possible further growth is
+        // promotion of a finite number of offset tables to 64-bit offsets.
+        if delta != 0 && next_delta < delta {
+            return Err("MP4 chunk offset rebase did not converge".into());
+        }
+        delta = next_delta;
+    };
+
+    let verified_top = parse_boxes_strict(&patched_moov)?;
     let verified_moov = verified_top
         .iter()
         .find(|b| b.fourcc == *b"moov")
         .ok_or("Patched MP4 verification failed: missing moov box")?;
-    let out_traks = parse_boxes_strict(&out[verified_moov.body_start..verified_moov.end])?
+    let out_traks = parse_boxes_strict(&patched_moov[verified_moov.body_start..verified_moov.end])?
         .into_iter()
         .filter(|b| b.fourcc == *b"trak")
         .count();
@@ -1451,7 +1539,7 @@ pub fn patch_mp4_tags_with_cover(
             "Patched MP4 verification failed: expected {in_traks} track(s), found {out_traks}"
         ));
     }
-    Ok(out)
+    Ok((patched_moov, delta))
 }
 
 /// Encode one PCM track into the bytes of one M4A file.
