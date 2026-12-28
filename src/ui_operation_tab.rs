@@ -4364,19 +4364,18 @@ fn format_color_scopes_lines(response: &OperationValue) -> Vec<String> {
 /// One measurement as a labeled line: the level, the spread, the colour and
 /// the cast the samples carry.
 fn clip_color_match_signature_line(signature: &OperationValue) -> String {
-    let exposure = signature["exposure"].as_f64().unwrap_or(0.0);
-    let contrast = signature["contrast"].as_f64().unwrap_or(0.0);
-    let saturation = signature["saturation"].as_f64().unwrap_or(0.0);
-    let balance = signature["white_balance"]
-        .as_array()
-        .map(|rows| rows.as_slice())
-        .unwrap_or(&[]);
-    let red = balance.first().and_then(OperationValue::as_f64).unwrap_or(0.0);
-    let green = balance.get(1).and_then(OperationValue::as_f64).unwrap_or(0.0);
-    let blue = balance.get(2).and_then(OperationValue::as_f64).unwrap_or(0.0);
+    let reading = |value: &OperationValue| {
+        value.as_f64().map_or_else(|| "—".to_owned(), |v| format!("{v:.3}"))
+    };
+    let balance = &signature["white_balance"];
     format!(
-        "Exposure {exposure:.3}  ·  Contrast {contrast:.3}  ·  Saturation {saturation:.3}  ·  \
-         Balance R {red:.3} G {green:.3} B {blue:.3}"
+        "Exposure {}  ·  Contrast {}  ·  Saturation {}  ·  Balance R {} G {} B {}",
+        reading(&signature["exposure"]),
+        reading(&signature["contrast"]),
+        reading(&signature["saturation"]),
+        reading(&balance["red"]),
+        reading(&balance["green"]),
+        reading(&balance["blue"]),
     )
 }
 
@@ -4425,6 +4424,9 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
     for shot in shots {
         let target = shot["target"].as_str().unwrap_or_default();
         push_wrapped(&mut lines, format!("Target: {target}"));
+        if let (Some(frame), Some(ms)) = (shot["frame"].as_u64(), shot["timestamp_ms"].as_u64()) {
+            push_wrapped(&mut lines, format!("  Frame {frame}  ·  {ms} ms"));
+        }
         push_wrapped(
             &mut lines,
             format!("  Before  {}", clip_color_match_signature_line(&shot["before"])),
@@ -4463,6 +4465,9 @@ fn format_clip_color_match_lines(response: &OperationValue) -> Vec<String> {
     }
     if let Some(path) = response["report"].as_str() {
         push_wrapped(&mut lines, format!("Report: {path}"));
+    }
+    if let Some(error) = response["report_error"].as_str() {
+        push_wrapped(&mut lines, format!("Report unavailable · {error}"));
     }
     lines
 }
@@ -19446,10 +19451,25 @@ mod operation_tests {
             "{lines:?}"
         );
         assert!(lines.iter().any(|l| l.contains("Exposure")), "{lines:?}");
+        let balance = &response["reference"]["signature"]["white_balance"];
+        let expected = format!(
+            "Balance R {:.3} G {:.3} B {:.3}",
+            balance["red"].as_f64().unwrap(),
+            balance["green"].as_f64().unwrap(),
+            balance["blue"].as_f64().unwrap(),
+        );
+        assert!(lines.join(" ").contains(&expected), "{lines:?}");
         assert!(
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "must never render raw JSON: {lines:?}"
         );
+
+        app.action("op:action:preview").unwrap();
+        app.action("op:field:frame").unwrap();
+        app.input("0");
+        execute(&mut app, &mut canvas);
+        let lines = format_clip_color_match_lines(app.operation.last_response.as_ref().unwrap());
+        assert!(lines.iter().any(|l| l.contains("Frame 0") && l.contains("0 ms")), "{lines:?}");
 
         // The match action carries the output the user named and writes the picture.
         app.action("op:action:match").unwrap();

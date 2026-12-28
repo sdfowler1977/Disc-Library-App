@@ -3004,6 +3004,11 @@ pub(crate) fn refuse_existing_destination(path: &Path, key: &str) -> R<()> {
 fn validate_grade_destination(input: &Value, path: &Path) -> R<&'static str> {
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mov")) {
         refuse_parent_traversal(path, "output")?;
+        if let Some(source) = path_of(input, "source")? {
+            if still_source(&source)? {
+                return validate_picture_output_path(path);
+            }
+        }
         if validate_video_selection(input)? != VideoSelection::Default {
             return Err(
                 "A movie grade requires the whole timeline, without a frame or timestamp selector"
@@ -3107,7 +3112,7 @@ pub(crate) fn count_of(input: &Value, key: &str) -> R<Option<usize>> {
     }
 }
 
-fn validate_video_selection(input: &Value) -> R<VideoSelection> {
+pub(crate) fn validate_video_selection(input: &Value) -> R<VideoSelection> {
     let frame = count_of(input, "frame")?;
     let ts_ms = count_of(input, "timestamp_ms")?;
     let ts_sec = number_of(input, "timestamp_seconds")?;
@@ -3117,7 +3122,7 @@ fn validate_video_selection(input: &Value) -> R<VideoSelection> {
                 "timestamp_seconds carries {sec}, which cannot be negative"
             ));
         }
-        if sec * 1_000_000_000.0 > u64::MAX as f64 {
+        if sec * 1_000_000_000.0 >= u64::MAX as f64 {
             return Err(format!(
                 "timestamp_seconds carries {sec}, which exceeds supported timestamp range"
             ));
@@ -3523,7 +3528,7 @@ fn pipeline_of(input: &Value) -> R<GradingPipeline> {
     Ok(pipeline)
 }
 
-fn delivery_options(input: &Value) -> R<(bool, Option<u8>)> {
+pub(crate) fn delivery_options(input: &Value) -> R<(bool, Option<u8>)> {
     let preserve = match input.get("alpha") {
         None => false,
         Some(Value::String(mode)) if mode == "black" => false,
@@ -3693,34 +3698,9 @@ pub(crate) fn decode_still_picture(
     ))
 }
 
-/// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
-/// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
-pub(crate) fn read_source(
-    path: &Path,
-    selection: VideoSelection,
-    preserve: bool,
-) -> R<VideoSourceFrame> {
+/// Share the same content probe between destination validation and decoding.
+fn still_source(path: &Path) -> R<bool> {
     use std::io::Read;
-    let meta = std::fs::metadata(path).map_err(|error| {
-        format!(
-            "The picture at {} could not be read: {error}",
-            path.display()
-        )
-    })?;
-    if meta.is_dir() {
-        return Err(format!(
-            "The source at {} names a directory rather than a picture or video file",
-            path.display()
-        ));
-    }
-    let file_len = meta.len();
-    if file_len == 0 {
-        return Err(format!(
-            "The source at {} is empty (0 bytes)",
-            path.display()
-        ));
-    }
-
     let mut head = [0u8; 64];
     let head_len = {
         let mut f = std::fs::File::open(path).map_err(|error| {
@@ -3751,7 +3731,37 @@ pub(crate) fn read_source(
             && probe[1].is_ascii_digit()
             && probe[2].is_ascii_whitespace());
 
-    if is_still_header {
+    Ok(is_still_header)
+}
+
+/// Reads a still picture (PNG, JPEG, BMP, or P6 PPM) or a selected frame from
+/// a real video container (MP4, MOV, MKV, AVI, MPEG-2) in pure Rust.
+pub(crate) fn read_source(
+    path: &Path,
+    selection: VideoSelection,
+    preserve: bool,
+) -> R<VideoSourceFrame> {
+    let meta = std::fs::metadata(path).map_err(|error| {
+        format!(
+            "The picture at {} could not be read: {error}",
+            path.display()
+        )
+    })?;
+    if meta.is_dir() {
+        return Err(format!(
+            "The source at {} names a directory rather than a picture or video file",
+            path.display()
+        ));
+    }
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err(format!(
+            "The source at {} is empty (0 bytes)",
+            path.display()
+        ));
+    }
+
+    if still_source(path)? {
         let _file_lease = reserve_budget(file_len)?;
         let bytes = std::fs::read(path).map_err(|error| {
             format!(

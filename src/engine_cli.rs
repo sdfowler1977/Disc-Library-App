@@ -7939,7 +7939,7 @@ fn scope_container(path: &std::path::Path) -> R<&'static str> {
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("mov") || e.eq_ignore_ascii_case("qt"));
 
-    if looks_iso_bmff || ext_mov {
+    if looks_iso_bmff {
         let format = if (probe.len() >= 12 && &probe[4..8] == b"ftyp" && &probe[8..12] == b"qt  ")
             || (probe.len() >= 8 && matches!(&probe[4..8], b"wide" | b"pnot"))
             || ext_mov
@@ -7957,6 +7957,9 @@ fn scope_container(path: &std::path::Path) -> R<&'static str> {
         Ok(crate::media_pipeline::source::SourceKind::ProgramStream) => "mpeg_ps",
         Ok(crate::media_pipeline::source::SourceKind::TransportStream) => "mpeg_ts",
         Ok(crate::media_pipeline::source::SourceKind::Mpeg2Elementary) => "mpeg2",
+        // Preserve the QuickTime fallback for unrecognised leading atoms,
+        // without overriding a recognised container with its file suffix.
+        Err(_) if ext_mov => "mov",
         _ => "video",
     };
 

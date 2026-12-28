@@ -172,7 +172,10 @@ fn read_picture(path: &Path) -> (usize, usize, Vec<(u8, u8, u8)>) {
     );
     let width: usize = tokens[1].parse().unwrap();
     let height: usize = tokens[2].parse().unwrap();
-    assert_eq!(tokens[3], "255", "the operation wrote a picture at another peak");
+    assert_eq!(
+        tokens[3], "255",
+        "the operation wrote a picture at another peak"
+    );
     at += 1;
     let need = width * height;
     assert_eq!(
@@ -248,11 +251,16 @@ fn the_operation_measures_the_reference_and_the_target() {
 
     assert_eq!(result["action"], json!("analyze"));
     assert_eq!(result["operation"], json!("clip_color_match"));
-    assert_eq!(result["reference"]["path"], json!(reference.to_str().unwrap()));
+    assert_eq!(
+        result["reference"]["path"],
+        json!(reference.to_str().unwrap())
+    );
     assert_eq!(result["attributes"].as_array().unwrap().len(), 5);
 
     // The exposure the operation reports is the mean luma of the samples.
-    let reported = result["reference"]["signature"]["exposure"].as_f64().unwrap();
+    let reported = result["reference"]["signature"]["exposure"]
+        .as_f64()
+        .unwrap();
     let expected = mean_luma(&REFERENCE);
     assert!(
         (reported - expected).abs() < 1e-3,
@@ -343,11 +351,9 @@ fn the_match_carries_the_target_onto_the_reference() {
         }),
     );
     assert_eq!(reported["report"], json!(report.to_str().unwrap()));
-    let written: Value =
-        serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
+    let written: Value = serde_json::from_str(&fs::read_to_string(&report).unwrap()).unwrap();
     assert_eq!(
-        written["shots"][0]["before"]["exposure"],
-        reported["shots"][0]["before"]["exposure"],
+        written["shots"][0]["before"]["exposure"], reported["shots"][0]["before"]["exposure"],
         "the written report must carry the measurement the receipt carries"
     );
     assert_eq!(
@@ -397,7 +403,8 @@ fn the_match_strength_scales_the_correction() {
     );
     let (_, _, pixels) = read_picture(&full);
     assert_ne!(
-        pixels, TARGET.to_vec(),
+        pixels,
+        TARGET.to_vec(),
         "a match of full strength must move the picture"
     );
 }
@@ -465,8 +472,10 @@ fn the_preview_reports_the_frame_before_and_after() {
     );
 
     assert_eq!(result["action"], json!("preview"));
-    let shots = result["shots"].as_array().unwrap();
+    let shots = result["preview"].as_array().unwrap();
     assert_eq!(shots.len(), 1);
+    assert_eq!(shots[0]["frame"], 0);
+    assert_eq!(shots[0]["timestamp_ms"], 0);
     let before = shots[0]["before"]["exposure"].as_f64().unwrap();
     let after = shots[0]["after"]["exposure"].as_f64().unwrap();
     assert!(
@@ -557,10 +566,7 @@ fn the_operation_refuses_what_it_cannot_do() {
             json!({"zzz_bogus": true}),
             "zzz_bogus",
         ),
-        (
-            json!({"action": "analyze"}),
-            "reference",
-        ),
+        (json!({"action": "analyze"}), "reference"),
         (
             json!({
                 "action": "match",
@@ -644,7 +650,7 @@ fn the_settings_registry_carries_the_runtime_controls() {
     let set = process(&dir)
         .args([
             "--settings-set",
-            r#"clip_color_match={"match_strength":0.0,"consistency":"off","consistency_window":2,"distribution_bins":513,"analysis_frames":300,"iterations":72,"damping":0.8,"contrast_damping":0.55,"lut_edge":5,"workers":1}"#,
+            r#"clip_color_match={"match_strength":0.0,"consistency":"off","consistency_window":2,"distribution_bins":513,"analysis_frames":300,"iterations":72,"damping":0.8,"contrast_damping":0.55,"lut_edge":5,"workers":1,"output_depth":16,"alpha":"black"}"#,
         ])
         .output()
         .unwrap();
@@ -660,10 +666,12 @@ fn the_settings_registry_carries_the_runtime_controls() {
             "action": "match",
             "reference": reference.to_str().unwrap(),
             "targets": [target.to_str().unwrap()],
-            "output": dir.join("saved.ppm").to_str().unwrap(),
+            "output": dir.join("saved.png").to_str().unwrap(),
         }),
     );
     assert_eq!(saved["match_strength"], json!(0.0));
+    assert_eq!(saved["outputs"][0]["output_depth"], 16);
+    assert_eq!(fs::read(dir.join("saved.png")).unwrap()[24], 16);
     assert_eq!(saved["consistency"], json!("off"));
     assert_eq!(saved["distribution_bins"], 513);
     assert_eq!(saved["analysis_frames"], 300);
@@ -672,9 +680,12 @@ fn the_settings_registry_carries_the_runtime_controls() {
     assert_eq!(saved["contrast_damping"], 0.55);
     assert_eq!(saved["shots"][0]["before"]["frames"], 1);
     let table = dir.join("saved.cube");
-    let exported = operation(&dir, json!({
-        "action":"export_lut", "reference":reference, "targets":[target], "output":table
-    }));
+    let exported = operation(
+        &dir,
+        json!({
+            "action":"export_lut", "reference":reference, "targets":[target], "output":table
+        }),
+    );
     assert_eq!(exported["lut_edge"], 5);
     assert!(fs::read_to_string(table).unwrap().contains("LUT_3D_SIZE 5"));
 
@@ -687,9 +698,11 @@ fn the_settings_registry_carries_the_runtime_controls() {
             "targets": [target.to_str().unwrap()],
             "output": dir.join("explicit.ppm").to_str().unwrap(),
             "match_strength": 1.0,
+            "output_depth": 8,
         }),
     );
     assert_eq!(explicit["match_strength"], json!(1.0));
+    assert_eq!(explicit["outputs"][0]["output_depth"], 8);
 
     // Invalid saved settings are refused and never poison the store.
     let before = fs::read_to_string(dir.join("studio.json")).unwrap();
@@ -709,11 +722,19 @@ fn the_settings_registry_carries_the_runtime_controls() {
         r#"clip_color_match={"damping":0}"#,
         r#"clip_color_match={"contrast_damping":1.1}"#,
         r#"clip_color_match={"lut_edge":1}"#,
+        r#"clip_color_match={"output_depth":12}"#,
+        r#"clip_color_match={"alpha":"unknown"}"#,
         r#"clip_color_match={"attributes":null}"#,
         r#"clip_color_match={"attributes":["no_such_attribute"]}"#,
     ] {
-        let out = process(&dir).args(["--settings-set", bad]).output().unwrap();
-        assert!(!out.status.success(), "CLI --settings-set must refuse {bad}");
+        let out = process(&dir)
+            .args(["--settings-set", bad])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "CLI --settings-set must refuse {bad}"
+        );
     }
     assert_eq!(
         fs::read_to_string(dir.join("studio.json")).unwrap(),
@@ -739,6 +760,7 @@ fn the_operation_form_carries_the_controls() {
         "reference:path",
         "targets:list:path.path",
         "output:path",
+        "output_dir:path",
         "match_strength:float",
         "attributes:text",
         "consistency:choice:off|sequence|smoothed",
@@ -746,6 +768,10 @@ fn the_operation_form_carries_the_controls() {
         "distribution_bins:uint",
         "analysis_frames:uint",
         "iterations:uint",
+        "damping:float",
+        "contrast_damping:float",
+        "lut_edge:uint",
+        "output_depth:choice:8|16",
         "workers:uint",
     ] {
         assert!(
@@ -896,7 +922,13 @@ fn the_operation_is_served_over_rpc() {
         "the served tool must bound the match strength: {tool}"
     );
 
-    for key in ["distribution_bins", "analysis_frames", "iterations", "workers", "lut_edge"] {
+    for key in [
+        "distribution_bins",
+        "analysis_frames",
+        "iterations",
+        "workers",
+        "lut_edge",
+    ] {
         let schema = &tool["inputSchema"]["properties"][key];
         assert_eq!(schema["type"], "integer");
         assert!(schema.get("maximum").is_none(), "{key}: {schema}");
@@ -960,43 +992,103 @@ fn the_operation_is_served_over_rpc() {
         "the served surface must refuse an unknown field: {reply}"
     );
     assert!(reply.to_string().contains("no_such_setting"));
-    let next = server.structured("clip_color_match", json!({
-        "action":"analyze", "reference":reference, "targets":[target]
-    }));
+    let next = server.structured(
+        "clip_color_match",
+        json!({
+            "action":"analyze", "reference":reference, "targets":[target]
+        }),
+    );
     assert_eq!(next["shots"][0]["before"]["frames"], 1);
-    let scopes = server.structured("color_scopes", json!({
-        "action":"measure", "source":served_picture, "scopes":"parade"
-    }));
+    let scopes = server.structured(
+        "color_scopes",
+        json!({
+            "action":"measure", "source":served_picture, "scopes":"parade"
+        }),
+    );
     assert_eq!(scopes["width"], WIDTH);
     assert_eq!(scopes["height"], HEIGHT);
 }
 
+#[test]
+fn black_endpoints_and_high_contrast_follow_the_requested_strength() {
+    let dir = scratch("clip-endpoints");
+    let black = write_picture(&dir, "black.ppm", &[(0, 0, 0); 8]);
+    let colour = write_picture(&dir, "colour.ppm", &[(210, 120, 40); 8]);
+    for (name, reference, target) in [("fade.ppm", &black, &colour), ("lift.ppm", &colour, &black)]
+    {
+        let output = dir.join(name);
+        operation(
+            &dir,
+            json!({
+                "action":"match", "reference":reference, "targets":[target], "output":output,
+                "attributes":"exposure,white_balance", "match_strength":0.5, "workers":1
+            }),
+        );
+        let (_, _, pixels) = read_picture(&output);
+        assert_eq!(pixels, vec![(105, 60, 20); 8]);
+    }
+    let steps = |low, high| {
+        std::array::from_fn::<_, 8, _>(|i| {
+            let v = if i % 2 == 0 { low } else { high };
+            (v, v, v)
+        })
+    };
+    let wide = write_picture(&dir, "wide.ppm", &steps(110, 120));
+    let narrow = write_picture(&dir, "narrow.ppm", &steps(126, 127));
+    let result = operation(
+        &dir,
+        json!({
+            "action":"analyze","reference":wide,"targets":[narrow],
+            "attributes":"contrast","workers":1
+        }),
+    );
+    let shot = &result["shots"][0];
+    assert!(
+        shot["grading"]["exponent"]["red"].as_f64().unwrap() > 5.0,
+        "{shot}"
+    );
+    assert!(
+        shot["residual"]["contrast"].as_f64().unwrap() < 0.001,
+        "{shot}"
+    );
+}
 
 #[test]
 fn high_gain_and_saturation_refinements_follow_measured_pixels() {
     let dir = scratch("clip-correction");
-    let dark = write_picture(&dir, "dark.ppm", &[(1,1,1); 8]);
-    let light = write_picture(&dir, "light.ppm", &[(160,160,160); 8]);
-    for (reference, target, expected) in [(&light, &dark, 160.0), (&dark, &light, 1.0/160.0)] {
-        let result = operation(&dir, json!({
-            "action":"analyze", "reference":reference, "targets":[target],
-            "attributes":"exposure", "iterations":80, "workers":1
-        }));
+    let dark = write_picture(&dir, "dark.ppm", &[(1, 1, 1); 8]);
+    let light = write_picture(&dir, "light.ppm", &[(160, 160, 160); 8]);
+    for (reference, target, expected) in [(&light, &dark, 160.0), (&dark, &light, 1.0 / 160.0)] {
+        let result = operation(
+            &dir,
+            json!({
+                "action":"analyze", "reference":reference, "targets":[target],
+                "attributes":"exposure", "iterations":80, "workers":1
+            }),
+        );
         let shot = &result["shots"][0];
-        assert!((shot["grading"]["gain"]["red"].as_f64().unwrap()-expected).abs()<1e-9);
-        assert!(shot["residual"]["exposure"].as_f64().unwrap()<1e-9);
+        assert!((shot["grading"]["gain"]["red"].as_f64().unwrap() - expected).abs() < 1e-9);
+        assert!(shot["residual"]["exposure"].as_f64().unwrap() < 1e-9);
     }
-    let weak = write_picture(&dir, "weak.ppm", &[(129,127,127); 8]);
-    let strong = write_picture(&dir, "strong.ppm", &[(228,28,28); 8]);
-    let solve = |passes| operation(&dir,json!({
-        "action":"analyze", "reference":strong, "targets":[weak],
-        "attributes":"saturation", "iterations":passes, "workers":1
-    }));
+    let weak = write_picture(&dir, "weak.ppm", &[(129, 127, 127); 8]);
+    let strong = write_picture(&dir, "strong.ppm", &[(228, 28, 28); 8]);
+    let solve = |passes| {
+        operation(
+            &dir,
+            json!({
+                "action":"analyze", "reference":strong, "targets":[weak],
+                "attributes":"saturation", "iterations":passes, "workers":1
+            }),
+        )
+    };
     let first = solve(1);
     let refined = solve(70);
     let error = |r: &Value| r["shots"][0]["residual"]["saturation"].as_f64().unwrap();
     assert!(first["shots"][0]["grading"]["saturation"].as_f64().unwrap() > 8.0);
-    assert!(error(&refined)<error(&first) && error(&refined)<0.001, "{refined}");
+    assert!(
+        error(&refined) < error(&first) && error(&refined) < 0.001,
+        "{refined}"
+    );
 }
 
 #[test]
@@ -1006,35 +1098,166 @@ fn mpeg_timeline_survives_automatic_match_and_explicit_movie_output() {
     let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
     let video = dir.join("scene.m2v");
     let count = 260;
-    fs::write(&video, generate_mpeg2_clip(&Mpeg2ClipSpec {
-        width: 32, height: 32, aspect: VideoAspect::Ratio4x3,
-        frame_count: count, telecined: false, letterboxed: false, luma_level: 90
-    })).unwrap();
+    fs::write(
+        &video,
+        generate_mpeg2_clip(&Mpeg2ClipSpec {
+            width: 32,
+            height: 32,
+            aspect: VideoAspect::Ratio4x3,
+            frame_count: count,
+            telecined: false,
+            letterboxed: false,
+            luma_level: 90,
+        }),
+    )
+    .unwrap();
     let matched = dir.join("scene.matched.mov");
-    let result = operation(&dir, json!({
-        "action":"match", "reference":reference, "targets":[video], "output_dir":dir.path(),
-        "attributes":"exposure", "analysis_frames": 258, "iterations":1, "workers":1
-    }));
-    assert_eq!(result["shots"][0]["before"]["frames"],258);
-    assert_eq!(result["outputs"][0]["frames"],count);
-    assert_eq!(result["outputs"][0]["output"],json!(matched));
-    let read = |path: &Path, frame: u32| cli(&dir, &["--color-scopes", &json!({
-        "action":"measure", "source":path, "scopes":"parade", "frame":frame
-    }).to_string()]);
+    let result = operation(
+        &dir,
+        json!({
+            "action":"match", "reference":reference, "targets":[video], "output_dir":dir.path(),
+            "attributes":"exposure", "analysis_frames": 258, "iterations":1, "workers":1
+        }),
+    );
+    assert_eq!(result["shots"][0]["before"]["frames"], 258);
+    assert_eq!(result["outputs"][0]["frames"], count);
+    assert_eq!(result["outputs"][0]["output"], json!(matched));
+    let read = |path: &Path, frame: u32| {
+        cli(
+            &dir,
+            &[
+                "--color-scopes",
+                &json!({
+                    "action":"measure", "source":path, "scopes":"parade", "frame":frame
+                })
+                .to_string(),
+            ],
+        )
+    };
     for frame in [0, 129, count - 1] {
-        let source = read(&video,frame);
-        let graded = read(&matched,frame);
-        assert_eq!(graded["source_format"],"mov");
-        assert_eq!(graded["frames"],count);
-        assert_eq!(graded["timestamp_ms"],source["timestamp_ms"]);
-        assert_ne!(graded["scopes"],source["scopes"]);
+        let source = read(&video, frame);
+        let graded = read(&matched, frame);
+        assert_eq!(graded["source_format"], "mov");
+        assert_eq!(graded["frames"], count);
+        assert_eq!(graded["timestamp_ms"], source["timestamp_ms"]);
+        assert_ne!(graded["scopes"], source["scopes"]);
     }
     let explicit = dir.join("explicit.mov");
-    let server = Serve::start_in(&dir,None);
-    let result = server.structured("clip_color_match",json!({
-        "action":"match", "reference":reference, "targets":[{"path":video}], "output":explicit,
-        "match_strength":0, "analysis_frames":1, "iterations":1, "workers":1
-    }));
-    assert_eq!(result["outputs"][0]["frames"],count);
-    assert_eq!(read(&explicit,count-1)["scopes"],read(&video,count-1)["scopes"]);
+    let server = Serve::start_in(&dir, None);
+    let result = server.structured(
+        "clip_color_match",
+        json!({
+            "action":"match", "reference":reference, "targets":[{"path":video}], "output":explicit,
+            "match_strength":0, "analysis_frames":1, "iterations":1, "workers":1
+        }),
+    );
+    assert_eq!(result["outputs"][0]["frames"], count);
+    assert_eq!(
+        read(&explicit, count - 1)["scopes"],
+        read(&video, count - 1)["scopes"]
+    );
+    let preview = server.structured(
+        "clip_color_match",
+        json!({
+            "action":"preview", "reference":reference, "targets":[explicit],
+            "frame":count - 1, "match_strength":0, "analysis_frames":1
+        }),
+    );
+    assert_eq!(preview["preview"][0]["frame"], count - 1);
+    assert_eq!(
+        preview["preview"][0]["timestamp_ms"],
+        read(&video, count - 1)["timestamp_ms"]
+    );
+}
+
+#[test]
+fn automatic_avi_match_retains_pcm_timing_and_samples() {
+    use disc_library::media_pipeline::mp4::read_tracks;
+
+    fn chunk(id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut out = id.to_vec();
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() % 2 == 1 {
+            out.push(0);
+        }
+        out
+    }
+    fn stream(kind: &[u8; 4], rate: u32, len: u32, format: &[u8]) -> Vec<u8> {
+        let mut header = [0u8; 56];
+        header[..4].copy_from_slice(kind);
+        if kind == b"vids" {
+            header[4..8].copy_from_slice(b"DIB ");
+        } else {
+            header[44..48].copy_from_slice(&2u32.to_le_bytes());
+        }
+        header[20..24].copy_from_slice(&1u32.to_le_bytes());
+        header[24..28].copy_from_slice(&rate.to_le_bytes());
+        header[32..36].copy_from_slice(&len.to_le_bytes());
+        chunk(
+            b"LIST",
+            &[
+                b"strl".to_vec(),
+                chunk(b"strh", &header),
+                chunk(b"strf", format),
+            ]
+            .concat(),
+        )
+    }
+
+    let dir = scratch("clip-sound");
+    let reference = write_picture(&dir, "reference.ppm", &REFERENCE);
+    let source = dir.join("sound.avi");
+    let mut dib = [0u8; 40];
+    for (i, value) in [40u32, 16, 16, 1 | (24 << 16)].into_iter().enumerate() {
+        dib[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let wave: Vec<u8> = [1u16, 1, 8000, 0, 16000, 0, 2, 16]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let header = chunk(
+        b"LIST",
+        &[
+            b"hdrl".to_vec(),
+            stream(b"vids", 25, 2, &dib),
+            stream(b"auds", 8000, 640, &wave),
+        ]
+        .concat(),
+    );
+    let mut payload = b"movi".to_vec();
+    let samples: Vec<i16> = (0..640).map(|n| ((n % 37) - 18) * 512).collect();
+    for (n, packet) in samples.chunks(320).enumerate() {
+        payload.extend(chunk(b"00db", &vec![60 + 30 * n as u8; 16 * 16 * 3]));
+        let bytes: Vec<_> = packet.iter().flat_map(|s| s.to_le_bytes()).collect();
+        payload.extend(chunk(b"01wb", &bytes));
+    }
+    fs::write(
+        &source,
+        chunk(
+            b"RIFF",
+            &[b"AVI ".to_vec(), header, chunk(b"LIST", &payload)].concat(),
+        ),
+    )
+    .unwrap();
+    let response = operation(
+        &dir,
+        json!({
+            "action":"match","reference":reference,"targets":[source],"output_dir":dir.path(),
+            "attributes":"exposure","workers":1
+        }),
+    );
+    assert_eq!(response["outputs"][0]["frames"], 2);
+    let path = dir.join("sound.matched.mov");
+    let tracks = read_tracks(&path).unwrap();
+    let audio = tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(audio.timescale, 8000);
+    assert_eq!(audio.sample_durations.iter().sum::<u32>(), 640);
+    let decoded = audio
+        .read_pcm_samples(&mut fs::File::open(path).unwrap())
+        .unwrap();
+    assert_eq!(decoded.len(), samples.len());
+    for (value, original) in decoded.iter().zip(samples) {
+        assert!((value * 32768.0 - f32::from(original)).abs() <= 1.0);
+    }
 }

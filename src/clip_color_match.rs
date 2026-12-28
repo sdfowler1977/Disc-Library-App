@@ -283,36 +283,36 @@ impl MatchParameters {
         solved: &MatchParameters,
         strength: f64,
     ) -> MatchParameters {
-        let share = strength.clamp(0.0, 1.0);
-        let geometric = |solved: f64| solved.powf(share);
+        let share = strength;
+        // Zero has no logarithm. A fade to black or to monochrome must
+        // still respond continuously to the strength control.
+        let blend = |base: f64, factor: f64| {
+            if base == 0.0 || factor == 0.0 {
+                base * (1.0 - share) + factor * share
+            } else {
+                base.powf(1.0 - share) * factor.powf(share)
+            }
+        };
         let mut band_saturation = Vec::with_capacity(solved.band_saturation.len());
         for (index, factor) in solved.band_saturation.iter().enumerate() {
             let base = neutral.band_saturation.get(index).copied().unwrap_or(1.0);
-            band_saturation.push(base.powf(1.0 - share) * factor.powf(share));
+            band_saturation.push(blend(base, *factor));
         }
         let mut band_luminance = Vec::with_capacity(solved.band_luminance.len());
         for (index, factor) in solved.band_luminance.iter().enumerate() {
             let base = neutral.band_luminance.get(index).copied().unwrap_or(1.0);
-            band_luminance.push(base.powf(1.0 - share) * factor.powf(share));
+            band_luminance.push(blend(base, *factor));
         }
         MatchParameters {
-            gain: [
-                geometric(solved.gain[0]),
-                geometric(solved.gain[1]),
-                geometric(solved.gain[2]),
-            ],
-            exponent: [
-                geometric(solved.exponent[0]),
-                geometric(solved.exponent[1]),
-                geometric(solved.exponent[2]),
-            ],
+            gain: std::array::from_fn(|i| blend(neutral.gain[i], solved.gain[i])),
+            exponent: std::array::from_fn(|i| blend(neutral.exponent[i], solved.exponent[i])),
             lift: [
                 neutral.lift[0] + (solved.lift[0] - neutral.lift[0]) * share,
                 neutral.lift[1] + (solved.lift[1] - neutral.lift[1]) * share,
                 neutral.lift[2] + (solved.lift[2] - neutral.lift[2]) * share,
             ],
             pivot: solved.pivot,
-            saturation: geometric(solved.saturation),
+            saturation: blend(neutral.saturation, solved.saturation),
             hue_turn: neutral.hue_turn + (solved.hue_turn - neutral.hue_turn) * share,
             band_saturation,
             band_luminance,
@@ -653,10 +653,23 @@ fn solve<'a>(
         parameters
             .gain
             .fill(ratio(reference.exposure, target.exposure));
+        if target.exposure == 0.0 {
+            parameters.lift.fill(reference.exposure);
+        }
     }
     if options.carries("white_balance") {
         for i in 0..3 {
-            parameters.gain[i] *= ratio(reference.white_balance[i], target.white_balance[i]);
+            if target.mean_rgb[i] == 0.0 {
+                // A multiplicative correction cannot restore a missing channel.
+                parameters.gain[i] = 1.0;
+                parameters.lift[i] = if options.carries("exposure") {
+                    reference.mean_rgb[i]
+                } else {
+                    target.exposure * reference.white_balance[i]
+                };
+            } else {
+                parameters.gain[i] *= ratio(reference.white_balance[i], target.white_balance[i]);
+            }
         }
     }
     if options.carries("contrast") && reference.contrast > 0.0 {
@@ -1095,7 +1108,9 @@ fn all_fields() -> Vec<&'static str> {
 }
 
 /// The fields a saved default may carry: the runtime controls only.
-const DEFAULT_FIELDS: [&str; 11] = [
+const DEFAULT_FIELDS: [&str; 13] = [
+    "alpha",
+    "output_depth",
     "damping",
     "contrast_damping",
     "lut_edge",
@@ -1152,6 +1167,7 @@ pub fn validate_defaults(input: &Value) -> R<()> {
     }
     let _ = options_of(input)?;
     color_scopes::validate_lut_edge(input)?;
+    color_scopes::delivery_options(input)?;
     Ok(())
 }
 
@@ -1311,40 +1327,6 @@ fn targets_of(input: &Value) -> R<Vec<PathBuf>> {
     Ok(targets)
 }
 
-/// The frame or timestamp a request selects.
-fn selection_of(input: &Value) -> R<VideoSelection> {
-    let frame = color_scopes::count_of(input, "frame")?;
-    let timestamp_ms = color_scopes::count_of(input, "timestamp_ms")?;
-    let timestamp_seconds = color_scopes::number_of(input, "timestamp_seconds")?;
-    match (frame, timestamp_ms, timestamp_seconds) {
-        (Some(_), Some(_), _) => Err("The request selects a frame and a timestamp at once".into()),
-        (Some(_), None, Some(_)) => {
-            Err("The request selects a frame and a timestamp at once".into())
-        }
-        (None, Some(_), Some(_)) => {
-            Err("The request selects a timestamp in milliseconds and in seconds at once".into())
-        }
-        (Some(frame), None, None) => Ok(VideoSelection::Frame(frame)),
-        (None, Some(milliseconds), None) => Ok(VideoSelection::TimestampNs(
-            u64::try_from(milliseconds)
-                .ok()
-                .and_then(|value| value.checked_mul(1_000_000))
-                .ok_or("timestamp_ms carries a time the container cannot hold")?,
-        )),
-        (None, None, Some(seconds)) => {
-            if seconds < 0.0 {
-                return Err(format!(
-                    "timestamp_seconds carries {seconds}, which is negative"
-                ));
-            }
-            Ok(VideoSelection::TimestampNs(
-                (seconds * 1_000_000_000.0) as u64,
-            ))
-        }
-        (None, None, None) => Ok(VideoSelection::Default),
-    }
-}
-
 struct Samples {
     frames: Vec<Frame>,
     movie: bool,
@@ -1375,11 +1357,6 @@ fn sample_frames(path: &Path, count: usize, preserve: bool) -> R<Samples> {
     })
 }
 
-/// Reads the frame a request selects out of a clip.
-fn selected_frame(path: &Path, selection: VideoSelection, preserve: bool) -> R<Frame> {
-    Ok(color_scopes::read_source(path, selection, preserve)?.frame)
-}
-
 // ---------------------------------------------------------------------------
 // The operation
 // ---------------------------------------------------------------------------
@@ -1390,16 +1367,7 @@ pub fn operation(input: &Value) -> R<Value> {
     let options = options_of(input)?;
     let reference_path = color_scopes::required_path(input, "reference")?;
     let targets = targets_of(input)?;
-    let preserve = match input.get("alpha") {
-        None => false,
-        Some(Value::String(mode)) if mode == "black" => false,
-        Some(Value::String(mode)) if mode == "preserve" => true,
-        Some(value) => {
-            return Err(format!(
-                "alpha carries {value}, which is not black or preserve"
-            ))
-        }
-    };
+    let (preserve, _) = color_scopes::delivery_options(input)?;
     let report = color_scopes::write_path_of(input, "report")?;
     if let Some(path) = &report {
         color_scopes::validate_report_output_path(path)?;
@@ -1555,16 +1523,22 @@ fn preview_result(
     reference: &ColorSignature,
     shots: &[Shot],
 ) -> R<Value> {
-    let selection = selection_of(input)?;
+    let selection = color_scopes::validate_video_selection(input)?;
     let mut entries = Vec::with_capacity(shots.len());
     for shot in shots.iter() {
-        let frame = selected_frame(&shot.path, selection, false)?;
+        let source = color_scopes::read_source(&shot.path, selection, false)?;
+        let frame = source.frame;
+        let _lease = color_scopes::reserve_budget(
+            color_scopes::frame_resident_bytes(&frame).saturating_mul(2),
+        )?;
         let before = measure_frames(std::slice::from_ref(&frame), options.bins)?;
         let pipeline = shot.parameters.to_pipeline();
         let graded = pipeline.apply(&frame, options.workers)?;
         let after = measure_frames(&[graded], options.bins)?;
         entries.push(json!({
             "target": shot.path,
+            "frame": source.selected_frame,
+            "timestamp_ms": source.timestamp_ms,
             "before": before.to_json(),
             "after": after.to_json(),
             "residual": Residual::between(reference, &after).to_json(),
