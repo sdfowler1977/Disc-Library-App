@@ -6050,9 +6050,9 @@ fn operation_result_lines(
             let mut lines = vec![match resp["action"].as_str()? {
                 "scan" => format!("{} media items", count("count")),
                 "read" => format!("{} metadata documents", count("count")),
-                "export" if resp["dry_run"] == true => format!("Dry run ? {} planned ? {} skipped", count("planned"), count("skipped")),
-                "export" | "extract_art" => format!("{} written ? {} skipped", count("written"), count("skipped")),
-                "embed_art" => format!("Embedded {} ? {} bytes", resp["format"].as_str()?, count("bytes")),
+                "export" if resp["dry_run"] == true => format!("Dry run \u{b7} {} planned \u{b7} {} skipped", count("planned"), count("skipped")),
+                "export" | "extract_art" => format!("{} written \u{b7} {} skipped", count("written"), count("skipped")),
+                "embed_art" => format!("Embedded {} \u{b7} {} bytes", resp["format"].as_str()?, count("bytes")),
                 _ => return None,
             }];
             for error in resp["errors"].as_array().into_iter().flatten().filter_map(OperationValue::as_str) {
@@ -6070,12 +6070,12 @@ fn operation_result_lines(
                     }
                     for write in row["writes"].as_array().into_iter().flatten() {
                         if let Some(path) = write["path"].as_str() {
-                            push_wrapped(&mut lines, format!("{} ? {path}", write["action"].as_str().unwrap_or("")));
+                            push_wrapped(&mut lines, format!("{} \u{b7} {path}", write["action"].as_str().unwrap_or("")));
                         }
                     }
                     for field in row["document"]["children"].as_array().into_iter().flatten() {
                         if let (Some(name), Some(text)) = (field["name"].as_str(), field["text"].as_str()) {
-                            if !text.trim().is_empty() { push_wrapped(&mut lines, format!("{name} ? {text}")); }
+                            if !text.trim().is_empty() { push_wrapped(&mut lines, format!("{name} \u{b7} {text}")); }
                         }
                     }
                 }
@@ -7117,6 +7117,9 @@ impl OperationPanel {
                 continue;
             }
             let value = match kind {
+                "choice" if self.kind == "library_export" && key == "kinds" => {
+                    OperationValue::String(raw.to_owned())
+                }
                 "choice" if self.kind == "color_scopes" && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
@@ -8340,6 +8343,14 @@ impl App {
                 for (key, fallback) in [("dry_run", false), ("embed", false), ("xml_indent", true)] {
                     self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(fallback));
                 }
+                if let Some(kinds) = configured.get("kinds") {
+                    let selected = if let Some(list) = kinds.as_array() {
+                        list.iter().filter_map(OperationValue::as_str).collect::<Vec<_>>().join(",")
+                    } else {
+                        kinds.as_str().unwrap_or_default().to_owned()
+                    };
+                    self.operation.fields.insert("kinds".into(), selected);
+                }
                 for (key, fallback) in [("target", "kodi"), ("collision", "rename")] {
                     self.operation.fields.insert(key.into(), configured[key].as_str().unwrap_or(fallback).into());
                 }
@@ -8530,6 +8541,18 @@ impl App {
                 self.operation
                     .fields
                     .insert(field.to_owned(), choice.to_owned());
+                return Ok(());
+            }
+            if self.operation.kind == "library_export" && field == "kinds" {
+                if !crate::library_export::KINDS.contains(&choice) {
+                    return Err("Unknown media kind".into());
+                }
+                let current = self.operation.field(field);
+                let mut selected: Vec<_> = current.split(',').map(str::trim).filter(|v| !v.is_empty()).collect();
+                if selected.contains(&choice) { selected.retain(|v| *v != choice); }
+                else { selected.push(choice); }
+                let next = if selected.is_empty() { crate::library_export::KINDS.join(",") } else { selected.join(",") };
+                self.operation.fields.insert(field.into(), next);
                 return Ok(());
             }
             let spec = widget_list(self.operation.kind, "fields")
@@ -9802,6 +9825,11 @@ impl App {
                 ("per_app_audio", "status") => "Enter a recording label or leave it blank to show all tracks.",
                 ("per_app_audio", "stop") => "Enter one recording label. Leaving the label blank stops every recording.",
                 ("per_app_audio", "list_sessions") => "Run the operation to find applications playing audio. Selecting a session prepares a recording.",
+                ("library_export", "embed_art") => "Choose a media file and artwork. Leave output blank to replace the source in place.",
+                ("library_export", "export") => "Choose a library root and output folder. Dry run previews the files. Embed updates the source media.",
+                ("library_export", "extract_art") => "Choose a folder or a media file. Leave output blank to save artwork beside each source.",
+                ("library_export", "read") => "Choose a metadata file or a folder of NFO documents.",
+                ("library_export", _) => "Choose a library folder or a single media file. Select a kind to narrow the scan.",
                 ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
                 _ => "Choose an operation. Run it now or add a step for the next render or recording.",
             },
@@ -10335,7 +10363,9 @@ impl App {
                         35,
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
-                        if self.operation.field(key) == *choice
+                        if (self.operation.kind == "library_export" && key == "kinds"
+                            && self.operation.field(key).split(',').any(|v| v.trim() == *choice))
+                            || self.operation.field(key) == *choice
                             || (self.operation.kind == "time_remap"
                                 && self.operation.field(key).is_empty()
                                 && self.operation.remap_defaults[key] == *choice)
@@ -18361,7 +18391,16 @@ mod operation_tests {
         let root = data.path.join("films");
         let output = data.path.join("metadata");
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("Film (2025).avi"), b"RIFF\x04\x00\x00\x00AVI ").unwrap();
+        use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+        let spec = MkvTrackSpec {
+            track_number: 1, codec_id: "A_PCM/INT/LIT".into(), codec_private: vec![],
+            language: *b"und", name: "Sound".into(), default_track: true,
+            kind: MkvTrackKind::Audio { sample_rate: 48000, channels: 1 },
+        };
+        let media = root.join("Film (2025).mkv");
+        let mut mux = MkvWriter::create(&media, "Film", &[spec]).unwrap();
+        mux.write_block(1, 0, true, &[0; 960]).unwrap();
+        mux.finish(Some(10)).unwrap();
         fs::write(data.path.join("studio.json"),
             r#"{"overrides":{"library_export":"{\"target\":\"plex\",\"dry_run\":true,\"xml_indent\":false}"}}"#).unwrap();
         let mut app = App::new(start(true));
@@ -18408,6 +18447,17 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         assert!(app.operation.last_response.is_none());
         assert!(!app.operation.result.is_empty());
+        let png = disc_library::snapshot_png::encode(3, 2, &[0x446688; 6], &[]);
+        let art = data.path.join("cover.png");
+        fs::write(&art, &png).unwrap();
+        app.operation.source = media.to_string_lossy().into_owned();
+        app.action("op:field:art").unwrap();
+        app.input(art.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["width"], 3);
+        app.action("op:action:extract_art").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(fs::read(root.join("Film (2025)-poster.png")).unwrap(), png);
         app.action("op:action:scan").unwrap();
         app.operation.source.clear();
         execute(&mut app, &mut canvas);

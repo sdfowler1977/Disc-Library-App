@@ -51,10 +51,7 @@ impl ScratchDir {
             ));
         let library = dir.join("library");
         fs::create_dir_all(&library).unwrap();
-        Self {
-            root: dir,
-            library,
-        }
+        Self { root: dir, library }
     }
 
     fn library(&self) -> &Path {
@@ -205,7 +202,10 @@ impl ServeHarness {
             "method": "tools/call",
             "params": {"name": name, "arguments": arguments},
         }));
-        assert!(reply.get("error").is_none(), "unexpected RPC protocol error: {reply}");
+        assert!(
+            reply.get("error").is_none(),
+            "unexpected RPC protocol error: {reply}"
+        );
         reply["result"].clone()
     }
 
@@ -216,7 +216,10 @@ impl ServeHarness {
             "method": "tools/list",
             "params": {},
         }));
-        assert!(reply.get("error").is_none(), "unexpected RPC protocol error: {reply}");
+        assert!(
+            reply.get("error").is_none(),
+            "unexpected RPC protocol error: {reply}"
+        );
         reply["result"]["tools"].clone()
     }
 }
@@ -246,7 +249,11 @@ fn crc32(data: &[u8]) -> u32 {
     for index in 0..256u32 {
         let mut value = index;
         for _ in 0..8 {
-            value = if value & 1 != 0 { 0xEDB8_8320 ^ (value >> 1) } else { value >> 1 };
+            value = if value & 1 != 0 {
+                0xEDB8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
         }
         table[index as usize] = value;
     }
@@ -386,7 +393,10 @@ fn mp4_fixture(cover: Option<(&str, &[u8])>) -> Vec<u8> {
     let mut moov = iso_box(b"moov", &moov_body);
     let mdat_offset = (ftyp.len() + moov.len() + 8) as u32;
 
-    let stco_at = moov.windows(4).position(|w| w == b"stco").expect("an stco box");
+    let stco_at = moov
+        .windows(4)
+        .position(|w| w == b"stco")
+        .expect("an stco box");
     let entry_at = stco_at + 4 + 4 + 4;
     moov[entry_at..entry_at + 4].copy_from_slice(&mdat_offset.to_be_bytes());
 
@@ -398,7 +408,10 @@ fn mp4_fixture(cover: Option<(&str, &[u8])>) -> Vec<u8> {
 }
 
 fn mp4_stco_offset(data: &[u8]) -> u32 {
-    let stco_at = data.windows(4).position(|w| w == b"stco").expect("an stco box");
+    let stco_at = data
+        .windows(4)
+        .position(|w| w == b"stco")
+        .expect("an stco box");
     let entry_at = stco_at + 4 + 4 + 4;
     u32::from_be_bytes([
         data[entry_at],
@@ -467,7 +480,10 @@ fn ebml_master(out: &mut Vec<u8>, id: u64, body: &[u8]) {
 
 fn ebml_uint(out: &mut Vec<u8>, id: u64, value: u64) {
     let raw = value.to_be_bytes();
-    let first = raw.iter().position(|byte| *byte != 0).unwrap_or(raw.len() - 1);
+    let first = raw
+        .iter()
+        .position(|byte| *byte != 0)
+        .unwrap_or(raw.len() - 1);
     ebml_master(out, id, &raw[first..]);
 }
 
@@ -622,7 +638,11 @@ fn mkv_fixture(
 
     let mut cue_track_positions = Vec::new();
     ebml_uint(&mut cue_track_positions, CUE_TRACK_ID, 1);
-    ebml_uint(&mut cue_track_positions, CUE_CLUSTER_POSITION_ID, cue_position);
+    ebml_uint(
+        &mut cue_track_positions,
+        CUE_CLUSTER_POSITION_ID,
+        cue_position,
+    );
     let mut cue_point_body = Vec::new();
     ebml_uint(&mut cue_point_body, CUE_TIME_ID, 0);
     let mut cue_tp = Vec::new();
@@ -765,12 +785,10 @@ fn read_text(path: &Path) -> String {
 }
 
 fn find_plan<'a>(report: &'a Value, needle: &str) -> Option<&'a Value> {
-    report["plans"].as_array()?.iter().find(|plan| {
-        plan["path"]
-            .as_str()
-            .unwrap_or("")
-            .contains(needle)
-    })
+    report["plans"]
+        .as_array()?
+        .iter()
+        .find(|plan| plan["path"].as_str().unwrap_or("").contains(needle))
 }
 
 fn doc_find<'a>(document: &'a Value, name: &str) -> Option<&'a Value> {
@@ -797,7 +815,10 @@ fn scan_classifies_movies_episodes_and_discs() {
     let library = scratch.library();
     build_export_library(library);
 
-    let report = cli_ok(library, &json!({"action": "scan", "root": library.to_string_lossy()}));
+    let report = cli_ok(
+        library,
+        &json!({"action": "scan", "root": library.to_string_lossy()}),
+    );
     assert_eq!(report["operation"], json!("library_export"));
     assert_eq!(report["action"], json!("scan"));
     assert_eq!(report["count"], json!(3));
@@ -810,7 +831,10 @@ fn scan_classifies_movies_episodes_and_discs() {
         .expect("a movie item");
     assert_eq!(movie["title"], json!("alpha movie"));
     assert_eq!(movie["year"], json!(2020));
-    assert!(movie["nfo"].as_str().unwrap().ends_with("alpha movie (2020).nfo"));
+    assert!(movie["nfo"]
+        .as_str()
+        .unwrap()
+        .ends_with("alpha movie (2020).nfo"));
     let art = movie["art"].as_array().expect("folder art");
     assert_eq!(art.len(), 1);
     assert_eq!(art[0]["role"], json!("poster"));
@@ -838,12 +862,14 @@ fn scan_classifies_movies_episodes_and_discs() {
     }
 
     // The action-then-body CLI spelling carries the same report.
-    let shorthand =
-        cli_shorthand_ok(library, "scan", &json!({"root": library.to_string_lossy()}));
+    let shorthand = cli_shorthand_ok(library, "scan", &json!({"root": library.to_string_lossy()}));
     assert_eq!(shorthand["count"], json!(3));
 
     // A kind filter narrows the catalog and reports the selection.
-    let filtered = cli_ok(library, &json!({"action": "scan", "root": library.to_string_lossy(), "kinds": ["episode"]}));
+    let filtered = cli_ok(
+        library,
+        &json!({"action": "scan", "root": library.to_string_lossy(), "kinds": ["episode"]}),
+    );
     assert_eq!(filtered["kinds"], json!(["episode"]));
     assert_eq!(filtered["count"], json!(1));
     assert_eq!(filtered["items"][0]["kind"], json!("episode"));
@@ -874,7 +900,10 @@ fn read_decodes_entities_cdata_comments_and_attributes() {
     fs::create_dir_all(&folder).unwrap();
     fs::write(folder.join("rich.nfo"), rich_nfo()).unwrap();
 
-    let report = cli_ok(library, &json!({"action": "read", "root": library.to_string_lossy()}));
+    let report = cli_ok(
+        library,
+        &json!({"action": "read", "root": library.to_string_lossy()}),
+    );
     assert_eq!(report["action"], json!("read"));
     assert_eq!(report["count"], json!(1));
     let document = &report["documents"][0]["document"];
@@ -928,7 +957,10 @@ fn extract_art_writes_sidecars_and_honors_collision_policies() {
     )
     .unwrap();
 
-    let report = cli_ok(library, &json!({"action": "extract_art", "root": library.to_string_lossy()}));
+    let report = cli_ok(
+        library,
+        &json!({"action": "extract_art", "root": library.to_string_lossy()}),
+    );
     assert_eq!(report["action"], json!("extract_art"));
     assert_eq!(report["written"], json!(1));
     let files = report["files"].as_array().unwrap();
@@ -941,13 +973,16 @@ fn extract_art_writes_sidecars_and_honors_collision_policies() {
     assert_eq!(fs::read(&sidecar).unwrap(), cover);
 
     // A second run collides and renames by default.
-    let renamed = cli_ok(library, &json!({"action": "extract_art", "root": library.to_string_lossy()}));
-    assert_eq!(renamed["written"], json!(1));
-    let renamed_sidecar = PathBuf::from(
-        renamed["files"][0]["written"].as_str().unwrap(),
+    let renamed = cli_ok(
+        library,
+        &json!({"action": "extract_art", "root": library.to_string_lossy()}),
     );
+    assert_eq!(renamed["written"], json!(1));
+    let renamed_sidecar = PathBuf::from(renamed["files"][0]["written"].as_str().unwrap());
     assert!(
-        renamed_sidecar.to_string_lossy().ends_with("art movie (2022)-poster (1).png"),
+        renamed_sidecar
+            .to_string_lossy()
+            .ends_with("art movie (2022)-poster (1).png"),
         "unexpected rename target: {}",
         renamed_sidecar.display()
     );
@@ -973,7 +1008,10 @@ fn extract_art_writes_sidecars_and_honors_collision_policies() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|error| error.as_str().unwrap_or("").contains("collision policy is fail")),
+            .any(|error| error
+                .as_str()
+                .unwrap_or("")
+                .contains("collision policy is fail")),
         "{failed}"
     );
 
@@ -986,7 +1024,10 @@ fn extract_art_writes_sidecars_and_honors_collision_policies() {
         flac_fixture(Some(("image/jpeg", &flac_cover)), &[0x11; 32]),
     )
     .unwrap();
-    let music = cli_ok(library, &json!({"action": "extract_art", "source": flac.to_string_lossy()}));
+    let music = cli_ok(
+        library,
+        &json!({"action": "extract_art", "source": flac.to_string_lossy()}),
+    );
     assert_eq!(music["written"], json!(1));
     let music_sidecar = PathBuf::from(music["files"][0]["written"].as_str().unwrap());
     assert_eq!(fs::read(&music_sidecar).unwrap(), flac_cover);
@@ -1025,7 +1066,10 @@ fn embed_art_round_trips_an_mp4_cover_and_shifts_chunk_offsets() {
     );
 
     // The embedded cover reads back byte-identical.
-    let extracted = cli_ok(library, &json!({"action": "extract_art", "source": source.to_string_lossy()}));
+    let extracted = cli_ok(
+        library,
+        &json!({"action": "extract_art", "source": source.to_string_lossy()}),
+    );
     assert_eq!(extracted["written"], json!(1));
     let sidecar = PathBuf::from(extracted["files"][0]["written"].as_str().unwrap());
     assert_eq!(fs::read(&sidecar).unwrap(), cover);
@@ -1051,7 +1095,10 @@ fn embed_art_round_trips_an_mp4_cover_and_shifts_chunk_offsets() {
     // A container with no embedded cover and no art file is refused.
     let bare = library.join("bare.mp4");
     fs::write(&bare, mp4_fixture(None)).unwrap();
-    let refused = cli_err(library, &json!({"action": "embed_art", "source": bare.to_string_lossy()}));
+    let refused = cli_err(
+        library,
+        &json!({"action": "embed_art", "source": bare.to_string_lossy()}),
+    );
     assert!(refused.contains("holds no embedded cover"), "{refused}");
 }
 
@@ -1083,13 +1130,19 @@ fn embed_art_converges_matroska_index_positions() {
         "the segment size must grow by the inserted attachment"
     );
     let seek_a = ebml_find(&append_rewritten, SEEK_POSITION_ID);
-    assert_eq!(ebml_payload_u64(&append_rewritten, seek_a[0].0, seek_a[0].1), 50);
+    assert_eq!(
+        ebml_payload_u64(&append_rewritten, seek_a[0].0, seek_a[0].1),
+        50
+    );
     let cue_a = ebml_find(&append_rewritten, CUE_CLUSTER_POSITION_ID);
     assert_eq!(
         ebml_payload_u64(&append_rewritten, cue_a[0].0, cue_a[0].1),
         60
     );
-    let extracted_a = cli_ok(library, &json!({"action": "extract_art", "source": append.to_string_lossy()}));
+    let extracted_a = cli_ok(
+        library,
+        &json!({"action": "extract_art", "source": append.to_string_lossy()}),
+    );
     assert_eq!(extracted_a["written"], json!(1));
     let sidecar_a = PathBuf::from(extracted_a["files"][0]["written"].as_str().unwrap());
     assert_eq!(fs::read(&sidecar_a).unwrap(), cover_a);
@@ -1133,7 +1186,10 @@ fn embed_art_converges_matroska_index_positions() {
         60 + delta as u64,
         "the cue position must converge past the grown attachment"
     );
-    let extracted_b = cli_ok(library, &json!({"action": "extract_art", "source": replace.to_string_lossy()}));
+    let extracted_b = cli_ok(
+        library,
+        &json!({"action": "extract_art", "source": replace.to_string_lossy()}),
+    );
     assert_eq!(extracted_b["written"], json!(1));
     let sidecar_b = PathBuf::from(extracted_b["files"][0]["written"].as_str().unwrap());
     assert_eq!(fs::read(&sidecar_b).unwrap(), cover_b);
@@ -1164,11 +1220,21 @@ fn embed_art_replaces_a_flac_picture_block() {
 
     let rewritten = fs::read(&source).unwrap();
     assert!(rewritten.starts_with(b"fLaC"));
-    assert_eq!(&rewritten[rewritten.len() - audio.len()..], audio.as_slice(),
-        "the audio stream must survive the embed untouched");
-    assert_eq!(flac_picture_count(&rewritten), 1, "exactly one picture block");
+    assert_eq!(
+        &rewritten[rewritten.len() - audio.len()..],
+        audio.as_slice(),
+        "the audio stream must survive the embed untouched"
+    );
+    assert_eq!(
+        flac_picture_count(&rewritten),
+        1,
+        "exactly one picture block"
+    );
 
-    let extracted = cli_ok(library, &json!({"action": "extract_art", "source": source.to_string_lossy()}));
+    let extracted = cli_ok(
+        library,
+        &json!({"action": "extract_art", "source": source.to_string_lossy()}),
+    );
     assert_eq!(extracted["written"], json!(1));
     let sidecar = PathBuf::from(extracted["files"][0]["written"].as_str().unwrap());
     assert_eq!(fs::read(&sidecar).unwrap(), cover);
@@ -1200,20 +1266,30 @@ fn export_renders_kodi_jellyfin_and_plex_layouts() {
     let text = read_text(&movie_nfo);
     assert!(text.contains("<title>Alpha Movie</title>"), "{text}");
     assert!(text.contains("<year>2020</year>"), "{text}");
-    assert!(text.contains("<plot>A plot with &amp; entities.</plot>"), "{text}");
+    assert!(
+        text.contains("<plot>A plot with &amp; entities.</plot>"),
+        "{text}"
+    );
     assert!(text.contains("<genre>Drama</genre>"), "{text}");
-    assert!(text.contains("<director>Some Director</director>"), "{text}");
+    assert!(
+        text.contains("<director>Some Director</director>"),
+        "{text}"
+    );
     assert!(text.contains("<name>Some Actor</name>"), "{text}");
     let movie_plan = find_plan(&report, "alpha movie (2020)").expect("a movie plan");
     assert_eq!(movie_plan["kind"], json!("movie"));
     assert_eq!(movie_plan["title"], json!("Alpha Movie"));
     let writes = movie_plan["writes"].as_array().unwrap();
     assert!(
-        writes.iter().any(|write| write["kind"] == json!("nfo")
-            && write["action"] == json!("write")),
+        writes
+            .iter()
+            .any(|write| write["kind"] == json!("nfo") && write["action"] == json!("write")),
         "{writes:?}"
     );
-    assert!(kodi_root.join("Alpha Movie (2020)").join("poster.png").is_file());
+    assert!(kodi_root
+        .join("Alpha Movie (2020)")
+        .join("poster.png")
+        .is_file());
 
     let show_nfo = kodi_root.join("Beta Show").join("tvshow.nfo");
     let text = read_text(&show_nfo);
@@ -1233,7 +1309,9 @@ fn export_renders_kodi_jellyfin_and_plex_layouts() {
     let disc_plan = find_plan(&report, "gamma disc").expect("a disc plan");
     let writes = disc_plan["writes"].as_array().unwrap();
     assert!(
-        writes.iter().any(|write| write["note"] == json!("disc metadata")),
+        writes
+            .iter()
+            .any(|write| write["note"] == json!("disc metadata")),
         "{writes:?}"
     );
 
@@ -1253,7 +1331,10 @@ fn export_renders_kodi_jellyfin_and_plex_layouts() {
     let text = read_text(&plex_nfo);
     assert!(text.contains("<Movie>"), "{text}");
     assert!(text.contains("<title>Alpha Movie</title>"), "{text}");
-    assert!(text.contains("<summary>A plot with &amp; entities.</summary>"), "{text}");
+    assert!(
+        text.contains("<summary>A plot with &amp; entities.</summary>"),
+        "{text}"
+    );
 
     let jellyfin_root = scratch.join("export-jellyfin");
     let jellyfin = cli_ok(
@@ -1266,11 +1347,15 @@ fn export_renders_kodi_jellyfin_and_plex_layouts() {
         }),
     );
     assert_eq!(jellyfin["target"], json!("jellyfin"));
-    let jellyfin_nfo =
-        jellyfin_root.join("Alpha Movie (2020)").join("Alpha Movie.nfo");
+    let jellyfin_nfo = jellyfin_root
+        .join("Alpha Movie (2020)")
+        .join("Alpha Movie.nfo");
     let text = read_text(&jellyfin_nfo);
     assert!(text.contains("<movie>"), "{text}");
-    assert!(text.contains("<plot>A plot with &amp; entities.</plot>"), "{text}");
+    assert!(
+        text.contains("<plot>A plot with &amp; entities.</plot>"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1292,9 +1377,15 @@ fn export_dry_run_and_collision_policies() {
         }),
     );
     assert_eq!(dry["dry_run"], json!(true));
-    assert!(dry["written"].as_u64().unwrap() > 0, "{dry}");
+    assert_eq!(dry["written"], 0, "{dry}");
+    assert!(dry["planned"].as_u64().unwrap() > 0, "{dry}");
+    assert!(!dry_root.exists(), "dry run created the output root");
     assert!(
-        dry_root.join("Alpha Movie (2020)").join("movie.nfo").is_file() == false,
+        dry_root
+            .join("Alpha Movie (2020)")
+            .join("movie.nfo")
+            .is_file()
+            == false,
         "a dry run must not write files"
     );
     let embed_plans: Vec<&Value> = dry["plans"]
@@ -1306,7 +1397,9 @@ fn export_dry_run_and_collision_policies() {
         .collect();
     assert!(!embed_plans.is_empty(), "{dry}");
     assert!(
-        embed_plans.iter().all(|write| write["action"] == json!("plan")),
+        embed_plans
+            .iter()
+            .all(|write| write["action"] == json!("plan")),
         "{embed_plans:?}"
     );
 
@@ -1332,16 +1425,18 @@ fn export_dry_run_and_collision_policies() {
         read_text(&rename_root.join("Alpha Movie (2020)").join("movie.nfo")),
         "OLD"
     );
-    let collision_nfo = rename_root
-        .join("Alpha Movie (2020)")
-        .join("movie (1).nfo");
+    let collision_nfo = rename_root.join("Alpha Movie (2020)").join("movie (1).nfo");
     assert!(collision_nfo.is_file(), "{renamed}");
     assert!(read_text(&collision_nfo).contains("<title>Alpha Movie</title>"));
 
     // Skip leaves the existing file in place and counts the skip.
     let skip_root = scratch.join("export-skip");
     fs::create_dir_all(skip_root.join("Alpha Movie (2020)")).unwrap();
-    fs::write(skip_root.join("Alpha Movie (2020)").join("movie.nfo"), b"OLD").unwrap();
+    fs::write(
+        skip_root.join("Alpha Movie (2020)").join("movie.nfo"),
+        b"OLD",
+    )
+    .unwrap();
     let skipped = cli_ok(
         library,
         &json!({
@@ -1353,12 +1448,19 @@ fn export_dry_run_and_collision_policies() {
         }),
     );
     assert_eq!(skipped["skipped"], json!(1), "{skipped}");
-    assert_eq!(read_text(&skip_root.join("Alpha Movie (2020)").join("movie.nfo")), "OLD");
+    assert_eq!(
+        read_text(&skip_root.join("Alpha Movie (2020)").join("movie.nfo")),
+        "OLD"
+    );
 
     // Overwrite replaces the existing file.
     let overwrite_root = scratch.join("export-overwrite");
     fs::create_dir_all(overwrite_root.join("Alpha Movie (2020)")).unwrap();
-    fs::write(overwrite_root.join("Alpha Movie (2020)").join("movie.nfo"), b"OLD").unwrap();
+    fs::write(
+        overwrite_root.join("Alpha Movie (2020)").join("movie.nfo"),
+        b"OLD",
+    )
+    .unwrap();
     let overwritten = cli_ok(
         library,
         &json!({
@@ -1378,7 +1480,11 @@ fn export_dry_run_and_collision_policies() {
     // Fail records the collision and leaves the file untouched.
     let fail_root = scratch.join("export-fail");
     fs::create_dir_all(fail_root.join("Alpha Movie (2020)")).unwrap();
-    fs::write(fail_root.join("Alpha Movie (2020)").join("movie.nfo"), b"OLD").unwrap();
+    fs::write(
+        fail_root.join("Alpha Movie (2020)").join("movie.nfo"),
+        b"OLD",
+    )
+    .unwrap();
     let failed = cli_ok(
         library,
         &json!({
@@ -1394,13 +1500,20 @@ fn export_dry_run_and_collision_policies() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|error| error.as_str().unwrap_or("").contains("collision policy is fail")),
+            .any(|error| error
+                .as_str()
+                .unwrap_or("")
+                .contains("collision policy is fail")),
         "{failed}"
     );
-    assert_eq!(read_text(&fail_root.join("Alpha Movie (2020)").join("movie.nfo")), "OLD");
-    assert!(
-        !fail_root.join("Alpha Movie (2020)").join("movie (1).nfo").exists()
+    assert_eq!(
+        read_text(&fail_root.join("Alpha Movie (2020)").join("movie.nfo")),
+        "OLD"
     );
+    assert!(!fail_root
+        .join("Alpha Movie (2020)")
+        .join("movie (1).nfo")
+        .exists());
 
     // An embed export writes the cover into the container in place.
     let embed_library = library.join("embed case");
@@ -1438,7 +1551,10 @@ fn export_rejects_escaping_templates_and_empty_selections() {
     let library = scratch.library();
     build_export_library(library);
     let movie = library.join("movies").join("alpha movie (2020)");
-    let source = movie.join("alpha movie (2020).mkv").to_string_lossy().to_string();
+    let source = movie
+        .join("alpha movie (2020).mkv")
+        .to_string_lossy()
+        .to_string();
 
     // A folder template that walks out of the export root is refused.
     let escape_root = scratch.join("export-escape");
@@ -1523,16 +1639,43 @@ fn field_validation_rejects_bad_requests() {
     let root = library.to_string_lossy().to_string();
 
     let cases: Vec<(Value, &str)> = vec![
-        (json!({"action": "bogus", "root": root}), "Unknown library export action"),
-        (json!({"action": "scan", "root": root, "bogus": 1}), "Unknown library export field"),
+        (
+            json!({"action": "bogus", "root": root}),
+            "Unknown library export action",
+        ),
+        (
+            json!({"action": "scan", "root": root, "bogus": 1}),
+            "Unknown library export field",
+        ),
         (json!({"action": "scan", "root": 7}), "must be text"),
-        (json!({"action": "export", "root": root, "target": "vortex"}), "must be one of"),
-        (json!({"action": "export", "root": root, "collision": "merge"}), "must be one of"),
-        (json!({"action": "export", "root": root, "dry_run": "yes"}), "must be a boolean"),
-        (json!({"action": "export", "root": root, "workers": "four"}), "must be a whole number"),
-        (json!({"action": "export", "root": root, "rating": "eight"}), "must be a number"),
-        (json!({"action": "scan", "root": root, "kinds": ["film"]}), "must be listed from"),
-        (json!({"action": "scan", "root": root, "kinds": 5}), "must be listed from"),
+        (
+            json!({"action": "export", "root": root, "target": "vortex"}),
+            "must be one of",
+        ),
+        (
+            json!({"action": "export", "root": root, "collision": "merge"}),
+            "must be one of",
+        ),
+        (
+            json!({"action": "export", "root": root, "dry_run": "yes"}),
+            "must be a boolean",
+        ),
+        (
+            json!({"action": "export", "root": root, "workers": "four"}),
+            "must be a whole number",
+        ),
+        (
+            json!({"action": "export", "root": root, "rating": "eight"}),
+            "must be a number",
+        ),
+        (
+            json!({"action": "scan", "root": root, "kinds": ["film"]}),
+            "must be listed from",
+        ),
+        (
+            json!({"action": "scan", "root": root, "kinds": 5}),
+            "must be listed from",
+        ),
         (json!({"action": "extract_art"}), "needs a source or a root"),
         (json!({"action": "embed_art"}), "field is required"),
     ];
@@ -1546,10 +1689,16 @@ fn field_validation_rejects_bad_requests() {
 
     // A non-object request is refused.
     let not_an_object = cli_err(library, &json!(["scan"]));
-    assert!(not_an_object.contains("must be an object"), "{not_an_object}");
+    assert!(
+        not_an_object.contains("must be an object"),
+        "{not_an_object}"
+    );
 
     // The kinds field also accepts one comma-separated string.
-    let string_kinds = cli_ok(library, &json!({"action": "scan", "root": root, "kinds": "movie"}));
+    let string_kinds = cli_ok(
+        library,
+        &json!({"action": "scan", "root": root, "kinds": "movie"}),
+    );
     assert_eq!(string_kinds["count"], json!(1));
 }
 
@@ -1572,11 +1721,7 @@ fn served_rpc_exposes_a_closed_schema_and_runs_operations() {
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
     let properties = &schema["properties"];
-    assert_eq!(
-        properties["action"]["enum"],
-        json!(ACTIONS),
-        "{properties}"
-    );
+    assert_eq!(properties["action"]["enum"], json!(ACTIONS), "{properties}");
     assert_eq!(properties["target"]["enum"], json!(TARGETS));
     assert_eq!(properties["collision"]["enum"], json!(COLLISIONS));
     assert_eq!(properties["kinds"]["items"]["enum"], json!(KINDS));
@@ -1593,14 +1738,22 @@ fn served_rpc_exposes_a_closed_schema_and_runs_operations() {
     assert_eq!(result["count"], json!(3));
 
     // The direct argument spelling is schema-checked and also runs.
-    let direct = harness.call_tool(
-        "library_export",
-        json!({"action": "scan", "root": root}),
-    );
+    let direct = harness.call_tool("library_export", json!({"action": "scan", "root": root}));
     assert_eq!(direct["isError"], json!(false), "{direct}");
 
-    // An enum the schema knows but the engine refuses comes back as a tool
-    // error carrying the engine message.
+    let missing = harness.call_tool(
+        "library_export",
+        json!({"action":"read","source":library.join("missing.nfo")}),
+    );
+    assert_eq!(missing["isError"], true, "{missing}");
+    let after = harness.call_tool("library_export",json!({"input":json!({"action":"export","root":root,"output":scratch.join("published")}).to_string()}));
+    assert_eq!(after["isError"], false, "{after}");
+    assert!(scratch
+        .join("published/Alpha Movie (2020)/movie.nfo")
+        .is_file());
+    let unrelated = harness.call_tool("settings_get", json!({"key":"library_export"}));
+    assert_eq!(unrelated["isError"], false, "{unrelated}");
+    // Schema and operation errors are confined to the request.
     let bad_target = harness.call_tool(
         "library_export",
         json!({"input": {"action": "export", "root": root, "target": "vortex"}}),
@@ -1663,6 +1816,213 @@ fn operations_widget_declares_the_library_export_controls() {
         "banner_name:text",
     ];
     for field in required {
-        assert!(fields.contains(&field), "the widget is missing {field:?}: {fields:?}");
+        assert!(
+            fields.contains(&field),
+            "the widget is missing {field:?}: {fields:?}"
+        );
     }
+}
+#[test]
+fn encoded_tracks_and_metadata_survive_embedding_and_folder_extraction() {
+    use disc_library::{
+        audio_codecs::{alac, flac, PcmTrack},
+        media_pipeline::{mkv, mp4, types::MediaTags},
+    };
+    let scratch = ScratchDir::new("tracks");
+    let library = scratch.library();
+    let samples: Vec<_> = (0..4800).map(|i| ((i % 153) as f32 - 76.) / 128.).collect();
+    let pcm = PcmTrack::new(48000, 1, samples);
+    let audio = library.join("Track.flac");
+    let original = flac::encode_flac(&pcm).unwrap();
+    let decoded = flac::decode_flac(&original).unwrap();
+    fs::write(&audio, original).unwrap();
+
+    let mp4_path = library.join("Sound.m4a");
+    let tags = MediaTags {
+        title: "Preserved title".into(),
+        ..Default::default()
+    };
+    let (cookie, packets) = alac::encode_alac_packets(&pcm).unwrap();
+    let mut writer = mp4::Mp4Writer::create(&mp4_path, 0, 0, 1, &tags, &[]).unwrap();
+    let track = writer.add_audio(mp4::AudioTrackSpec::alac(
+        "Sound",
+        *b"und",
+        48000,
+        1,
+        cookie.clone(),
+    ));
+    for (packet, frames) in &packets {
+        writer
+            .write_audio_sample_with_duration(track, packet, *frames)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+
+    let mkv_path = library.join("Film.mkv");
+    let spec = mkv::MkvTrackSpec {
+        track_number: 1,
+        codec_id: "A_PCM/INT/LIT".into(),
+        codec_private: vec![],
+        language: *b"und",
+        name: "Audio".into(),
+        default_track: true,
+        kind: mkv::MkvTrackKind::Audio {
+            sample_rate: 48000,
+            channels: 1,
+        },
+    };
+    let mut writer = mkv::MkvWriter::create(&mkv_path, "Film", &[spec]).unwrap();
+    let block: Vec<_> = pcm
+        .samples
+        .iter()
+        .flat_map(|s| ((*s * 32767.) as i16).to_le_bytes())
+        .collect();
+    writer.write_block(1, 0, true, &block).unwrap();
+    writer.finish(Some(100)).unwrap();
+
+    let art = scratch.join("input.png");
+    let png = png_fixture(42, 31);
+    fs::write(&art, &png).unwrap();
+    for file in [&mp4_path, &audio, &mkv_path] {
+        let result = cli_ok(
+            library,
+            &json!({"action":"embed_art","source":file,"art":art}),
+        );
+        assert_eq!(result["width"], 42);
+    }
+    let destination = scratch.join("extract").join("covers");
+    let extracted = cli_ok(
+        library,
+        &json!({"action":"extract_art","root":library,"output":destination}),
+    );
+    assert_eq!(extracted["written"], 3, "{extracted}");
+    for stem in ["Film", "Sound", "Track"] {
+        assert_eq!(
+            fs::read(destination.join(format!("{stem}-poster.png"))).unwrap(),
+            png
+        );
+    }
+    assert_eq!(
+        flac::decode_flac(&fs::read(&audio).unwrap()).unwrap(),
+        decoded
+    );
+    assert_eq!(
+        mkv::read_mkv_media(&mkv_path).unwrap().blocks[0].data,
+        block
+    );
+    assert_eq!(
+        mp4::read_mp4_title(&mp4_path).unwrap().as_deref(),
+        Some("Preserved title")
+    );
+    let tracks = mp4::read_tracks(&mp4_path).unwrap();
+    let track = tracks.iter().find(|t| t.is_audio()).unwrap();
+    let mut f = fs::File::open(&mp4_path).unwrap();
+    let restored: Vec<_> = (0..track.sizes.len())
+        .map(|i| mp4::read_sample(&mut f, track, i).unwrap())
+        .collect();
+    let (expected, durations): (Vec<_>, Vec<_>) = packets.into_iter().unzip();
+    assert_eq!(track.sample_durations, durations);
+    assert_eq!(
+        alac::decode_alac_packets(&track.alac_cookie, &restored)
+            .unwrap()
+            .samples,
+        alac::decode_alac_packets(&cookie, &expected)
+            .unwrap()
+            .samples
+    );
+    let bytes = fs::read(mp4_path).unwrap();
+    let start = bytes.windows(4).position(|w| w == b"covr").unwrap();
+    assert_eq!(&bytes[start + 12..start + 20], &[0, 0, 0, 14, 0, 0, 0, 0]);
+}
+
+#[test]
+fn library_settings_references_unicode_and_shared_show_metadata() {
+    let scratch = ScratchDir::new("preferences");
+    let library = scratch.library();
+    let art = png_fixture(8, 6);
+    let movie = library.join("Caf\u{e9}.2021.1080p.mkv");
+    fs::write(
+        &movie,
+        mkv_fixture(Some(("cover.png", "image/png", &art)), 50, 60),
+    )
+    .unwrap();
+    for episode in ["S01E01", "S01E02"] {
+        fs::write(library.join(format!("Show.{episode}.mkv")), minimal_mkv()).unwrap();
+    }
+    let settings=bin_cmd(scratch.path()).args(["--settings-set",r#"library_export={"dry_run":true,"xml_indent":false,"poster_name":"{title}-art","target":"jellyfin"}"#]).output().unwrap();
+    assert!(
+        settings.status.success(),
+        "{}",
+        String::from_utf8_lossy(&settings.stderr)
+    );
+    let invalid = bin_cmd(scratch.path())
+        .args(["--settings-set", r#"library_export={"root":"elsewhere"}"#])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+    let output = scratch.join("out");
+    let scan = cli_ok(scratch.path(), &json!({"source":movie}));
+    assert_eq!(scan["items"][0]["title"], "Caf\u{e9}");
+    assert_eq!(scan["items"][0]["kind"], "movie");
+    let mut request = json!({"action":"export","root":library,"output":output,"workers":2});
+    let dry = cli_ok(scratch.path(), &request);
+    assert_eq!(dry["target"], "jellyfin");
+    assert_eq!(dry["written"], 0);
+    assert_eq!(dry["planned"], 5, "{dry}");
+    assert!(!output.exists());
+    let folder = output.join("Caf\u{e9} (2021)");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("Caf\u{e9}-art.png"), b"keep").unwrap();
+    request["dry_run"] = json!(false);
+    request["target"] = json!("kodi");
+    let report = cli_ok(scratch.path(), &request);
+    assert_eq!(report["errors"], json!([]), "{report}");
+    assert_eq!(report["written"], 5);
+    let doc = read_text(&folder.join("movie.nfo"));
+    assert!(doc.contains("Caf\u{e9}-art (1).png"), "{doc}");
+    assert_eq!(fs::read(folder.join("Caf\u{e9}-art (1).png")).unwrap(), art);
+    assert_eq!(fs::read(folder.join("Caf\u{e9}-art.png")).unwrap(), b"keep");
+    assert!(!output.join("Show/tvshow (1).nfo").exists());
+    for episode in ["S01E01", "S01E02"] {
+        assert!(output
+            .join(format!("Show/Season 01/Show - {episode}.nfo"))
+            .is_file());
+    }
+}
+
+#[test]
+fn malformed_metadata_and_failed_publication_leave_sources_intact() {
+    let scratch = ScratchDir::new("integrity");
+    let library = scratch.library();
+    let art = scratch.join("art.png");
+    fs::write(&art, png_fixture(16, 16)).unwrap();
+    for (name, data) in [
+        ("broken.mp4", iso_box(b"moov", b"\0\0\0\x40udta")),
+        ("broken.mkv", vec![0x18, 0x53, 0x80, 0x67, 0xfe, 0xff]),
+        ("broken.flac", b"fLaC\x80\0\0\x22".to_vec()),
+    ] {
+        let source = library.join(name);
+        fs::write(&source, &data).unwrap();
+        cli_err(
+            library,
+            &json!({"action":"embed_art","source":source,"art":art}),
+        );
+        assert_eq!(fs::read(&source).unwrap(), data);
+    }
+    let ok = library.join("good.mkv");
+    fs::write(&ok, minimal_mkv()).unwrap();
+    let scan = cli_ok(library, &json!({"root":library}));
+    assert_eq!(scan["count"], 1, "{scan}");
+    assert_eq!(scan["errors"].as_array().unwrap().len(), 2, "{scan}");
+    assert_eq!(scan["success"], false);
+    let output = scratch.join("export");
+    let sentinel = output.join("good/movie.nfo.tmp");
+    fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+    fs::write(&sentinel, b"user data").unwrap();
+    let mut request = json!({"action":"export","root":library,"source":ok,"output":output});
+    assert_eq!(cli_ok(library, &request)["written"], 1);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"user data");
+    request["movie_nfo_template"] = json!("../outside.nfo");
+    assert_eq!(cli_ok(library, &request)["success"], false);
+    assert!(!output.join("outside.nfo").exists());
 }

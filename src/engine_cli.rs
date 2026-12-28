@@ -5446,6 +5446,7 @@ pub fn help() -> String {
          --macro-run NAME [--hotkey-profile FILE]                   Run a named studio macro\n\
          --photo-slideshow FOLDER OUTPUT [--soundtrack FILE]       Make a photo movie\n\
          --organize DIR [--extensions LIST] [--catalog FILE] [--apply]  Organize media files\n\
+         --library-export [scan|read|export|extract_art|embed_art] JSON    Library metadata and artwork\n\
          --catalog-scan DIR [--extensions LIST] [--catalog FILE]    Scan directory into media-catalog\n\
          --vhs-calibrate INPUT OUTPUT [options]                     Calibrate tape levels, border, and chroma\n\
          --vhs-restore INPUT OUTPUT [options]                       Restore interlaced tape video and audio\n\
@@ -6405,7 +6406,7 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             crate::sound::validate_saved_audio_operation_defaults(name, fields),
         "restore_presets" => validate_strict_operation_fields(name, fields)
             .and_then(|_| crate::restore_presets::validate_options(request)),
-        "captions" | "streaming_outputs" | "recording_pause" =>
+        "captions" | "streaming_outputs" | "recording_pause" | "library_export" =>
             validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
