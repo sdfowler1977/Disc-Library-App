@@ -365,13 +365,15 @@ pub struct LiveProgramAudioFrame {
 
 #[derive(Default)]
 pub struct LiveCaptureControl {
+    program_recorders: usize,
+    program_producers: usize,
     pub recording_labels: Vec<String>,
     listeners: Vec<std::sync::Weak<SceneMailbox>>,
     pub transition_error: Option<String>,
     pub tracks: std::collections::BTreeMap<u64, (bool, f64)>,
     pub solo_tracks: std::collections::BTreeSet<u64>,
     pub track_levels: std::collections::BTreeMap<u64, (f32, f32)>,
-    pub latest_program_frame: Option<Frame>,
+    pub latest_program_frame: Option<Arc<Frame>>,
     pub latest_program_audio: std::collections::VecDeque<LiveProgramAudioFrame>,
     pub latest_metrics: Option<LiveCaptureMetrics>,
     pub auto_switcher: Option<(disc_library::hotkey_macros::SceneSwitcher,
@@ -383,8 +385,7 @@ pub struct LiveCaptureControl {
     pub ads_skipped_frames: u64,
     pub window_title: String,
     pub window_process: String,
-    pub virtual_camera_frames: u64,
-    pub virtual_camera_status: String,
+    pub camera: super::program_camera::Camera,
     pub replay_error: Option<String>,
     pub replay_dropped_packets: u64,
     pub replay_taps: Vec<disc_library::capture_tray_replay::ReplayTapChannel>,
@@ -606,6 +607,7 @@ impl LiveCaptureControl {
     }
 
     pub fn publish_scenes(&mut self, scenes: &super::scene::SceneSet, effect: Option<super::PreparedTransition>) {
+        self.camera.scene(effect.clone());
         self.automatic_job = Default::default();
         self.listeners.retain(|weak| {
             let Some(mailbox) = weak.upgrade() else { return false };
@@ -644,8 +646,10 @@ pub(super) fn scene_audio_inputs(scene: Option<&super::scene::Scene>) -> Vec<Str
                     layer.source.kind,
                     SourceKind::MediaFile
                         | SourceKind::Srt
+                        | SourceKind::Sdi
                         | SourceKind::AudioOutput
                         | SourceKind::ApplicationAudio
+                        | SourceKind::WebPage
                 )
         })
         .filter(|layer| seen.insert(&layer.source.id))
@@ -928,14 +932,23 @@ pub struct StudioHandle {
     worker: Option<JoinHandle<R<StudioSummary>>>,
 }
 
+/// Read-only counters for the desktop while the control bridge owns stop.
+pub struct Monitor {
+    pub started: Instant,
+    pub frames: Arc<AtomicU64>,
+    pub pause: Arc<Mutex<PauseController>>,
+}
+
 impl StudioHandle {
+    pub fn monitor(&self) -> Monitor {
+        Monitor { started: self.started, frames: self.frames.clone(), pause: self.pause.clone() }
+    }
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
     /// How long the capture has been running.
     pub fn elapsed(&self) -> Duration {
         self.started.elapsed()
-    }
-
-    pub fn finished(&self) -> bool {
-        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// The number of picture packets sent to the recorder so far.
@@ -996,12 +1009,30 @@ pub fn start_studio_capture_with_pause(
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
     pause: Option<Arc<Mutex<PauseController>>>,
 ) -> R<StudioHandle> {
+    start_outputs(settings, out_dir, name, replay, control, pause, Output::Combined, None)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Output {
+    Combined,
+    Recording,
+    Stream,
+}
+
+pub fn start_outputs(
+    settings: &EngineSettings,
+    out_dir: PathBuf,
+    name: &str,
+    replay: Option<Arc<Mutex<ReplayBuffer>>>,
+    control: Option<Arc<Mutex<LiveCaptureControl>>>,
+    pause: Option<Arc<Mutex<PauseController>>>,
+    output: Output,
+    cancel: Option<Arc<AtomicBool>>,
+) -> R<StudioHandle> {
     settings.validate()?;
     let registry = crate::engine_cli::runtime_settings()?;
     let inputs = application_inputs(&registry.get_text("capture.app_audio_inputs").map_err(|e| e.to_string())?)?;
-    let wait_for_inputs = !inputs.is_empty();
-    let (opened, ready) = std::sync::mpsc::sync_channel(1);
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let frames = Arc::new(AtomicU64::new(0));
     let pause = pause.unwrap_or_else(|| Arc::new(Mutex::new(PauseController::new())));
     let stop_c = stop.clone();
@@ -1010,7 +1041,7 @@ pub fn start_studio_capture_with_pause(
     let is_guided = settings.guided.is_some();
     let settings = settings.clone();
     let name = name.to_string();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let (ready, startup) = std::sync::mpsc::sync_channel::<()>(1);
     let worker = thread::spawn(move || {
         run(
             &settings,
@@ -1021,44 +1052,43 @@ pub fn start_studio_capture_with_pause(
             replay,
             control,
             pause_c,
+            output,
+            ready,
             registry,
             inputs,
-            opened,
-            Some(ready_tx),
         )
     });
-    if wait_for_inputs && ready.recv().is_err() {
-        return Err(worker
-            .join()
-            .map_err(|_| "Studio source initialization failed")?
-            .err()
-            .unwrap_or_else(|| "Studio stopped before opening application audio".to_owned()));
-    }
     // Guided live launches start asynchronously ("state": "starting") so
     // playback-waiting or an unreadable source transitions to "finished" in
     // studio_status and can be reaped by the next start.
     // Standard Studio captures wait until one-time source/encoder/audio
-    // initialization completes (or fails early) so a successful start means
-    // the worker is genuinely running and `studio_status` immediately reports
-    // `capture.running == true`.
+    // initialization completes (or fails early); stream-only outputs wait for
+    // actual video delivery (or cancellation).
     if !is_guided {
-        match ready_rx.recv_timeout(Duration::from_secs(10)) {
-            Ok(()) => {}
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+        if output == Output::Stream {
+            if startup.recv().is_err() {
+                worker.join().map_err(|_| "Studio worker panicked")??;
+                return Err("Studio output ended before startup".into());
+            }
+        } else {
+            match startup.recv_timeout(Duration::from_secs(10)) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return match worker.join() {
+                        Ok(Err(err)) => Err(err),
+                        Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
+                        Err(_) => Err("The studio capture worker panicked".into()),
+                    };
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if worker.is_finished() {
                 return match worker.join() {
                     Ok(Err(err)) => Err(err),
                     Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
                     Err(_) => Err("The studio capture worker panicked".into()),
                 };
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
-        if worker.is_finished() {
-            return match worker.join() {
-                Ok(Err(err)) => Err(err),
-                Ok(Ok(_)) => Err("Studio capture exited before becoming ready".into()),
-                Err(_) => Err("The studio capture worker panicked".into()),
-            };
         }
     }
     Ok(StudioHandle {
@@ -1126,10 +1156,10 @@ fn run(
     replay: Option<Arc<Mutex<ReplayBuffer>>>,
     control: Option<Arc<Mutex<LiveCaptureControl>>>,
     pause: Arc<Mutex<PauseController>>,
+    role: Output,
+    ready: std::sync::mpsc::SyncSender<()>,
     registry: disc_library::settings_registry::SettingsRegistry,
     inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
-    opened: std::sync::mpsc::SyncSender<()>,
-    mut ready_tx: Option<std::sync::mpsc::SyncSender<()>>,
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
@@ -1150,12 +1180,6 @@ fn run(
                 layer.visible && matches!(layer.source.kind, SourceKind::Srt | SourceKind::Rist)
             })
     });
-    if has_blocking_srt_source {
-        // Release the caller before waiting for a remote SRT peer to connect.
-        if let Some(tx) = ready_tx.take() {
-            let _ = tx.try_send(());
-        }
-    }
     let mut media: Option<(String, Box<dyn FrameSource>)> = None;
     #[cfg(windows)]
     if let Some(GuidedInput::Deck { video, sound }) = &settings.guided {
@@ -1210,6 +1234,10 @@ fn run(
     let embedded_sound = media.is_some();
     if let Some((id, source)) = media {
         session.registry_mut().register(&id, source);
+    }
+    if has_blocking_srt_source && role != Output::Stream {
+        // Let the owner cancel while a listener waits for its first peer.
+        let _ = ready.try_send(());
     }
     let mut scene_notes = register_scene_sources(
         &mut session,
@@ -1313,8 +1341,8 @@ fn run(
     if settings.automation.start || settings.automation.crop {
         // Sources and display bounds have already been validated; release
         // callers before entering the unbounded playback/audio probe wait.
-        if let Some(tx) = ready_tx.take() {
-            let _ = tx.try_send(());
+        if role != Output::Stream {
+            let _ = ready.try_send(());
         }
         let mut probe = guidance::Probe::default();
         let armed = Instant::now();
@@ -1351,36 +1379,56 @@ fn run(
 
     // The recording file: the platform encoder writes the composited
     // picture into a real media file, optionally gated by automatic ad auto-skip.
-    let recording = open_recording(
-        &mut session, settings, &out_dir, name, &pause, labels.as_deref(), &audio_dsp,
-    )?;
+    let ad_skip_gate = Arc::new(AtomicBool::new(false));
+    let (output, mut backend, trailing_markers, extra_track_bus) = if role == Output::Stream {
+        (PathBuf::new(), "Studio".to_owned(), None, None)
+    } else {
+        let recording = open_recording(
+            &mut session,
+            settings,
+            &out_dir,
+            name,
+            &pause,
+            labels.as_deref(),
+            &audio_dsp,
+        )?;
+        let rec_enc_cfg = *session.encoder_config();
+        let caption_recording_sink = crate::caption_burn_in::CaptionBurnInPacketSink::live(
+            recording.sink,
+            rec_enc_cfg.width,
+            rec_enc_cfg.height,
+            Some(recording.output.clone()),
+        );
+        session.add_sink(Box::new(AdGateSink {
+            inner: Box::new(PausingSink {
+                inner: Box::new(caption_recording_sink),
+                pause: pause.clone(),
+            }),
+            paused: ad_skip_gate.clone(),
+        }));
+        (
+            recording.output,
+            recording.backend,
+            recording.markers,
+            recording.extra_track_bus,
+        )
+    };
     if let Some(control) = &control {
         let mut ctrl = control.lock().map_err(|_| "Capture control lock failed")?;
-        ctrl.recording_labels.clear();
-        if let Some(labels) = &labels {
-            ctrl.recording_labels.push("Program Mix".into());
-            ctrl.recording_labels.extend_from_slice(labels);
-            for (&id, &state) in &initial_tracks {
-                if let std::collections::btree_map::Entry::Vacant(entry) = ctrl.tracks.entry(id) {
-                    entry.insert(state);
-                    if initial_solo.contains(&id) { ctrl.solo_tracks.insert(id); }
+        if role != Output::Stream || ctrl.program_recorders == 0 {
+            ctrl.recording_labels.clear();
+            if let Some(labels) = &labels {
+                ctrl.recording_labels.push("Program Mix".into());
+                ctrl.recording_labels.extend_from_slice(labels);
+                for (&id, &state) in &initial_tracks {
+                    if let std::collections::btree_map::Entry::Vacant(entry) = ctrl.tracks.entry(id) {
+                        entry.insert(state);
+                        if initial_solo.contains(&id) { ctrl.solo_tracks.insert(id); }
+                    }
                 }
             }
         }
     }
-    let _ = opened.send(());
-    let output = recording.output.clone();
-    let mut backend = recording.backend.clone();
-    let ad_skip_gate = Arc::new(AtomicBool::new(false));
-    let trailing_markers = recording.markers;
-    let extra_track_bus = recording.extra_track_bus;
-    session.add_sink(Box::new(AdGateSink {
-        inner: Box::new(PausingSink {
-            inner: recording.sink,
-            pause: pause.clone(),
-        }),
-        paused: ad_skip_gate.clone(),
-    }));
     let mut program = ProgramOutputs(Vec::new());
     let has_replay = replay.is_some();
     let replay_aux = replay.clone();
@@ -1439,9 +1487,12 @@ fn run(
     // `stream.audio_bitrate_kbps`, `stream.keyframe_interval_sec`) decoupled from
     // local `output.*` recording settings.
     let endpoint_text = settings.studio.stream_endpoint.trim().to_string();
-    // A guided local recording never starts a configured broadcast.
-    let endpoints = if settings.guided.is_some() { Vec::new() }
-        else { collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw) };
+    // A guided local recording or recording-only worker never starts a configured broadcast.
+    let endpoints = if role == Output::Recording || settings.guided.is_some() {
+        Vec::new()
+    } else {
+        collect_stream_endpoints(&endpoint_text, &extra_endpoints_raw)
+    };
     let mut destination_failures: Vec<(String, Arc<Mutex<Option<String>>>)> = Vec::new();
     let enc_cfg = *session.encoder_config();
     let stream_video_codec_name = if stream_cfg.video_encoder == "auto" {
@@ -1450,25 +1501,28 @@ fn run(
         stream_cfg.video_encoder.as_str()
     };
     let requested_stream_codec = parse_live_video_codec(stream_video_codec_name);
-    let stream_video_bitrate_kbps = if stream_cfg.video_bitrate_explicit {
-        stream_cfg.video_bitrate_kbps.max(128)
-    } else if endpoints.is_empty() {
-        settings.studio.video_bitrate_kbps.max(128)
+    let stream_video_bitrate_kbps = if !stream_cfg.video_bitrate_explicit && endpoints.is_empty() {
+        settings.studio.video_bitrate_kbps
     } else {
-        stream_cfg.video_bitrate_kbps.max(128)
+        stream_cfg.video_bitrate_kbps
     };
     let stream_max_bitrate_kbps = stream_cfg.effective_max_bitrate_kbps(stream_video_bitrate_kbps);
-    let stream_audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps.clamp(32, 512);
+    let stream_audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps;
     let stream_kf_sec = if stream_cfg.keyframe_interval_sec > 0 {
         stream_cfg.keyframe_interval_sec
     } else {
         2
     };
-    let stream_gop = settings.studio.fps.max(1).saturating_mul(stream_kf_sec);
+    let stream_gop = if endpoints.is_empty() {
+        settings.studio.fps.saturating_mul(2)
+    } else {
+        settings.studio.fps.checked_mul(stream_kf_sec)
+            .ok_or("Stream keyframe interval exceeds the encoder frame counter")?
+    };
     let separate_replay_and_stream = has_replay
         && !endpoints.is_empty()
         && (requested_stream_codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264
-            || stream_video_bitrate_kbps != settings.studio.video_bitrate_kbps.max(128)
+            || stream_video_bitrate_kbps != settings.studio.video_bitrate_kbps
             || !stream_cfg
                 .rate_control
                 .eq_ignore_ascii_case(&settings.studio.rate_control)
@@ -1492,7 +1546,7 @@ fn run(
             enc_cfg.width as usize,
             enc_cfg.height as usize,
             settings.studio.fps,
-            settings.studio.video_bitrate_kbps.max(128),
+            settings.studio.video_bitrate_kbps,
             None,
             &settings.studio.rate_control,
             settings.studio.fps.max(1).saturating_mul(2),
@@ -1559,7 +1613,12 @@ fn run(
             })
             .unwrap_or_default();
     let mut live_dests = 0usize;
+    let delivered = Arc::new(AtomicBool::new(false));
+    let mut awaiting_picture = role == Output::Stream;
     for (dest_idx, target_url) in endpoints.iter().enumerate() {
+        if role == Output::Stream && stop.load(Ordering::Acquire) {
+            return Err("Stream start cancelled".into());
+        }
         let dest_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let matched_record = configured_failover_targets.iter().find(|t| {
             let norm = t.url.trim();
@@ -1626,15 +1685,18 @@ fn run(
                     } else {
                         backup_passphrase_for_dest.as_str()
                     };
-                    Box::new(SrtStreamSink::connect_with_failover(
-                        &endpoint,
-                        &primary_pass,
-                        backup_ep.as_ref().map(|b| (b, backup_pass)),
-                        dest_policy,
-                        dest_record,
-                        StreamTracks::BOTH,
-                        Duration::from_secs(20),
-                    )?)
+                    Box::new(
+                        SrtStreamSink::connect_with_failover(
+                            &endpoint,
+                            &primary_pass,
+                            backup_ep.as_ref().map(|b| (b, backup_pass)),
+                            dest_policy,
+                            dest_record,
+                            StreamTracks::BOTH,
+                            Duration::from_secs(20),
+                        )?
+                        .with_studio_pcm(),
+                    )
                 }
                 Endpoint::Rist { .. } => Box::new(RistStreamSink::connect(
                     &endpoint,
@@ -1671,6 +1733,7 @@ fn run(
                 let wrapped: Box<dyn PacketSink> = Box::new(ResilientSink {
                     inner: sink,
                     failure: dest_failure.clone(),
+                    first_picture: Some(delivered.clone()),
                 });
                 if separate_replay_and_stream {
                     stream_outputs.0.push(wrapped);
@@ -1687,6 +1750,9 @@ fn run(
         }
         destination_failures.push((redact_stream_url(target_url), dest_failure));
     }
+    if role == Output::Stream && live_dests == 0 {
+        return Err("No streaming destination accepted the connection".into());
+    }
     let mut live_encoder_label: Option<String> = None;
     if separate_replay_and_stream {
         let video = *session.encoder_config();
@@ -1695,7 +1761,7 @@ fn run(
                 video.width as usize,
                 video.height as usize,
                 settings.studio.fps,
-                settings.studio.video_bitrate_kbps.max(128),
+                settings.studio.video_bitrate_kbps,
                 None,
                 &settings.studio.rate_control,
                 settings.studio.fps.max(1).saturating_mul(2),
@@ -1850,32 +1916,48 @@ fn run(
         .as_ref()
         .and_then(|r| r.get_bool("output.virtual_camera_enabled").ok())
         .unwrap_or(false);
-    let mut vcam_ring = disc_library::streaming_outputs::CameraConfig::new(
-        session.encoder_config().width,
-        session.encoder_config().height,
-        settings.studio.fps.max(1),
-        4,
-        disc_library::streaming_outputs::PixelFormat::Rgba,
-        vec![disc_library::streaming_outputs::PixelFormat::Rgba],
-    )
-    .and_then(disc_library::streaming_outputs::VirtualCamera::new)
-    .ok();
-    if vcam_enabled {
-        if let Some(ref mut vc) = vcam_ring {
-            let _ = vc.start();
+    let vcam_source_setting = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("output.virtual_camera_source").ok())
+        .unwrap_or_else(|| "program".to_owned());
+    let vcam_scene_setting = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("output.virtual_camera_scene").ok())
+        .unwrap_or_default();
+    let initial_vcam_feed = super::program_camera::FeedSource::from_settings(
+        &vcam_source_setting,
+        &vcam_scene_setting,
+    );
+    // A camera failure must never unwind the recorder. One feed is shared
+    // by simultaneous recording and streaming workers and detached on errors.
+    let control = control.or_else(|| vcam_enabled.then(|| Arc::new(Mutex::new(LiveCaptureControl::default()))));
+    struct Attachment(Arc<Mutex<LiveCaptureControl>>, bool);
+    impl Drop for Attachment {
+        fn drop(&mut self) {
+            let mut ctrl = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.program_recorders -= usize::from(self.1);
+            ctrl.program_producers -= 1;
+            if ctrl.program_producers == 0 {
+                ctrl.track_levels.clear();
+                ctrl.latest_metrics = None;
+                ctrl.latest_program_frame = None;
+                ctrl.latest_program_audio.clear();
+            }
+            ctrl.camera.detach();
         }
     }
-    let vcam_loopback_dev = detect_linux_v4l2_loopback();
-    #[cfg(windows)]
-    let mut win_vcam = if vcam_enabled {
-        disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-            session.encoder_config().width,
-            session.encoder_config().height,
-        )
-        .ok()
-    } else {
-        None
-    };
+    let _attachment = control.as_ref().map(|ctrl| {
+        let mut held = ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        held.program_recorders += usize::from(role != Output::Stream);
+        held.program_producers += 1;
+        let (_, existing_preview, _) = held.camera.feed_source();
+        if let Some(settings) = runtime_reg.as_ref() {
+            held.camera.set_ring_capacity(settings);
+        }
+        held.camera.set_feed_source(initial_vcam_feed.clone(), existing_preview);
+        held.camera.attach(vcam_enabled, settings);
+        Attachment(ctrl.clone(), role != Output::Stream)
+    });
 
     let fps = settings.studio.fps;
     let interval = Duration::from_nanos(1_000_000_000 / fps as u64);
@@ -1886,18 +1968,31 @@ fn run(
     }
     // Discard any audio buffered while sinks, encoders, or live stream handshakes
     // were initializing so Frame 1 starts aligned with `pts = 0` and never dumps
-    // seconds of pre-start PCM into the first live packet.
-    if let Some(input) = audio.as_mut() {
-        let _ = input.read_inputs()?;
+    // seconds of pre-start PCM into the first live packet. If a slow stream
+    // handshake filled the loopback queue before Frame 1 began, reopen the
+    // capture fresh so active recording starts with a clean queue.
+    if audio.as_mut().is_some_and(|input| input.read_inputs().is_err()) {
+        drop(audio.take());
+        let mut fresh = AudioSource::open_selected_with_mic(
+            if enable_loopback {
+                &studio_desktop_selectors
+            } else {
+                &[]
+            },
+            !audio_dsp.mic_1_disabled,
+            enable_loopback,
+            mic_device.as_deref(),
+            audio_dsp.channel_count,
+            audio_dsp.desktop_sync_offset_ms,
+        )?;
+        let _ = fresh.read_inputs();
+        audio = Some(fresh);
     }
     if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
         backend.push_str(&note);
     }
-    if let Some(tx) = ready_tx.take() {
-        let _ = tx.try_send(());
-    }
-    let mut prev_canvas: Option<Frame> = None;
+    let mut prev_canvas: Option<Arc<Frame>> = None;
     let mut idle_since_ms: Option<u64> = None;
     let mut last_window_probe_ms: Option<u64> = None;
     let mut os_window_title = String::new();
@@ -1911,6 +2006,9 @@ fn run(
     let mut step_iters = 0u64;
     let mut delay_applied: Option<(u64, usize)> = None;
     while !stop.load(Ordering::Relaxed) || (count == 0 && step_iters < 4) {
+        if role == Output::Stream && count == 0 && stop.load(Ordering::Acquire) {
+            return Err("Stream start cancelled".into());
+        }
         step_iters += 1;
         let tick = Instant::now();
         let pts = start.elapsed().as_millis() as u64;
@@ -2182,54 +2280,7 @@ fn run(
                 );
             }
         }
-        if vcam_enabled {
-            if let Some(ref mut vc) = vcam_ring {
-                let mut rgba = Vec::with_capacity(frame.canvas.bgra.len());
-                for px in frame.canvas.bgra.chunks_exact(4) {
-                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-                }
-                let vc_frame = disc_library::streaming_outputs::Frame::new(
-                    count,
-                    frame.canvas.width,
-                    frame.canvas.height,
-                    disc_library::streaming_outputs::PixelFormat::Rgba,
-                    rgba,
-                );
-                let _ = vc.publish(&vc_frame, pts);
-            }
-            if let Err(vcam_err) = crate::streaming_backend::publish_live_recorder_vcam_frame(
-                count,
-                frame.canvas.width,
-                frame.canvas.height,
-                settings.studio.fps.max(1),
-                pts,
-                &frame.canvas.bgra,
-            ) {
-                if let Some(ref ctrl_arc) = control {
-                    if let Ok(mut c) = ctrl_arc.lock() {
-                        c.virtual_camera_status =
-                            format!("Virtual camera publish refused: {vcam_err}");
-                    }
-                }
-            }
-            if let Some(ref dev_path) = vcam_loopback_dev {
-                let _ = std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(dev_path)
-                    .and_then(|mut f| std::io::Write::write_all(&mut f, &frame.canvas.bgra));
-            }
-            #[cfg(windows)]
-            if let Some(ref mut wvc) = win_vcam {
-                let _ = wvc.publish_bgra(
-                    frame.canvas.width,
-                    frame.canvas.height,
-                    settings.studio.fps.max(1),
-                    pts,
-                    &frame.canvas.bgra,
-                );
-            }
-        }
-        let analysis = analyze_frame(&frame.canvas, prev_canvas.as_ref(), chunk.as_ref());
+        let analysis = analyze_frame(&frame.canvas, prev_canvas.as_deref(), chunk.as_ref());
         // Debounced commercial ad auto-skip & chapter boundary detection.
         if analysis.visual == VisualKind::CommercialAd {
             ad_streak = ad_streak.saturating_add(1);
@@ -2297,12 +2348,60 @@ fn run(
             Some(&frame.canvas),
             chunk.as_ref(),
         );
+        // One clock drives the monitor, camera and live meters when a stream
+        // and recording coexist. The remaining worker takes over on detach.
+        let program = Arc::new(frame.canvas);
+        let vcam_feed = control.as_ref().and_then(|control| {
+            let ctrl = control.lock().ok()
+                .filter(|c| role != Output::Stream || c.program_recorders == 0)?;
+            ctrl.camera.is_running().then(|| ctrl.camera.feed_source())
+        });
+        let vcam_output = vcam_feed.map(|(feed_source, preview_scene, revision)| {
+            use super::program_camera::Picture;
+            let picture = match feed_source {
+                super::program_camera::FeedSource::Program => {
+                    let scene_name = session
+                        .scenes()
+                        .active_scene()
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    Ok(Picture::Composed(program.clone(), scene_name))
+                }
+                super::program_camera::FeedSource::Preview
+                | super::program_camera::FeedSource::Scene(_) => {
+                    feed_source
+                        .resolve_scene_index(session.scenes(), preview_scene.as_deref())
+                        .and_then(|idx| {
+                            let scene = &session.scenes().scenes[idx];
+                            let scene_name = scene.name.clone();
+                            if idx == session.scenes().active && !session.in_transition() {
+                                Ok(Picture::Composed(program.clone(), scene_name))
+                            } else if idx != session.scenes().active && scene.layers.iter().any(|layer| {
+                                layer.visible && matches!(layer.source.kind, SourceKind::MediaFile |
+                                    SourceKind::Image | SourceKind::ImageSlideshow | SourceKind::Browser | SourceKind::Srt |
+                                    SourceKind::Rist | SourceKind::NetworkStream | SourceKind::WhepStream)
+                            }) {
+                                Ok(Picture::Separate(scene.clone()))
+                            } else {
+                                session
+                                    .render_scene_frame(idx, pts)
+                                    .map(|rendered| Picture::Composed(Arc::new(rendered), scene_name))
+                            }
+                        })
+                }
+            };
+            (picture, revision)
+        });
         if let Some(control) = &control {
             let mut automatic = None;
-            if let Ok(mut ctrl) = control.lock() {
+            if let Some(mut ctrl) = control.lock().ok()
+                .filter(|c| role != Output::Stream || c.program_recorders == 0) {
                 ctrl.latest_metrics = Some(metrics.clone());
                 ctrl.track_levels = held_levels.clone();
-                ctrl.latest_program_frame = Some(frame.canvas.clone());
+                if let Some((picture, revision)) = vcam_output {
+                    ctrl.camera.publish(picture, fps, revision);
+                }
+                ctrl.latest_program_frame = Some(program.clone());
                 let mut live_audio_tracks: Vec<Vec<i16>> = Vec::new();
                 if let (Some(app), Some(signals), Some(stream)) = (&applications, &app_frame, &app_stream_override) {
                     // The separate live delivery backend consumes these buses.
@@ -2362,23 +2461,6 @@ fn run(
                 }
                 ctrl.chapter_markers = chapter_markers.clone();
                 ctrl.ads_skipped_frames = ads_skipped_frames;
-                if vcam_enabled {
-                    ctrl.virtual_camera_frames += 1;
-                    #[cfg(windows)]
-                    {
-                        ctrl.virtual_camera_status = match &win_vcam {
-                            Some(wvc) => wvc.status_label(),
-                            None => "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)".into(),
-                        };
-                    }
-                    #[cfg(not(windows))]
-                    {
-                        ctrl.virtual_camera_status = match &vcam_loopback_dev {
-                            Some(dev) => format!("Streaming to OS V4L2 loopback {}", dev.display()),
-                            None => "Internal virtual camera ring active (no OS v4l2loopback kernel device present)".into(),
-                        };
-                    }
-                }
                 if !os_window_title.is_empty() || !os_window_process.is_empty() {
                     ctrl.window_title = os_window_title.clone();
                     ctrl.window_process = os_window_process.clone();
@@ -2436,22 +2518,31 @@ fn run(
                 }
             }
         }
-        prev_canvas = Some(frame.canvas);
+        prev_canvas = Some(program);
         if frame.video_kind != super::encoder::PacketKind::Config {
             count += 1;
             frames.store(count, Ordering::Relaxed);
+            if count == 1 && role != Output::Stream {
+                let _ = ready.try_send(());
+            }
+            if awaiting_picture {
+                if destination_failures.iter().all(|(_, e)| e.lock().map_or(true, |e| e.is_some())) {
+                    let reason = destination_failures.iter().find_map(|(_, slot)| {
+                        slot.lock().ok()?.as_deref()?.strip_prefix("SRT_RETRYABLE: ").map(str::to_owned)
+                    }).unwrap_or_else(|| "output rejected the stream".into());
+                    return Err(format!("No streaming destination accepted the first frame. {reason}"));
+                }
+                // A hardware encoder can buffer several input pictures.
+                // Report startup only after a destination has taken video.
+                if delivered.load(Ordering::Acquire) {
+                    awaiting_picture = false;
+                    let _ = ready.send(());
+                }
+            }
         }
         let spent = tick.elapsed();
         if spent < interval {
             thread::sleep(interval - spent);
-        }
-    }
-    if let Some(control) = &control {
-        if let Ok(mut ctrl) = control.lock() {
-            ctrl.track_levels.clear();
-            ctrl.latest_metrics = None;
-            ctrl.latest_program_frame = None;
-            ctrl.latest_program_audio.clear();
         }
     }
     let gated_at_stop = ad_skip_gate.load(Ordering::Acquire)
@@ -2577,7 +2668,7 @@ fn run(
     }
     let mut chapters_sidecar = None;
     let mut warnings = Vec::new();
-    if auto_chapter_markers && !chapter_markers.is_empty() {
+    if role != Output::Stream && auto_chapter_markers && !chapter_markers.is_empty() {
         let sidecar = output.with_extension("chapters.json");
         let entries: Vec<serde_json::Value> = chapter_markers
             .iter()
@@ -5390,7 +5481,32 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
-            SourceKind::Image => {
+            SourceKind::Sdi => {
+                let reg = crate::engine_cli::runtime_settings().ok();
+                if let Ok(mut cfg) = super::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                ) {
+                    if cfg.apply_source_id(&id).is_ok() {
+                        if let Ok(tel) = session.registry_mut().register_sdi(&id, &cfg) {
+                            session.track_sdi_telemetry(tel);
+                        }
+                    }
+                }
+            }
+            SourceKind::WebPage => {
+                let registry = crate::engine_cli::runtime_settings().ok();
+                if let Ok(request) =
+                    crate::web_page::scene_source_request(&id, w, h, registry.as_ref())
+                {
+                    if let Ok(src) =
+                        super::sources::WebPageFrameSource::open(request, clock.clone())
+                    {
+                        session.registry_mut().register(&id, Box::new(src));
+                    }
+                }
+            }
+            SourceKind::Image | SourceKind::ImageSlideshow => {
                 let _ = session.registry_mut().register_image(&id, &id);
             }
             SourceKind::Text => {
@@ -5453,7 +5569,7 @@ fn apply_render_delay(
     }
 }
 
-fn register_scene_sources(
+pub(crate) fn register_scene_sources(
     session: &mut StudioSession,
     settings: &EngineSettings,
     clock: &Clock,
@@ -5525,7 +5641,7 @@ fn register_scene_sources(
                     }),
                 );
             }
-            SourceKind::MediaFile => {
+            SourceKind::MediaFile if is_active => {
                 if !session.registry_mut().contains(&id) {
                     // `source_switch` without an explicit `id` creates an unbound
                     // placeholder slot whose id equals `SourceKind::MediaFile.name()`
@@ -5551,7 +5667,7 @@ fn register_scene_sources(
                     }
                 }
             }
-            SourceKind::Image => {
+            SourceKind::Image | SourceKind::ImageSlideshow if is_active => {
                 if !session.registry_mut().contains(&id) {
                     session.registry_mut().register_image(&id, &id)?;
                 }
@@ -5562,10 +5678,12 @@ fn register_scene_sources(
                 }
             }
             SourceKind::Browser if is_active => {
+                // These sources signal their own worker on drop. A layer
+                // change must never set the recorder or camera stop flag.
                 if !session.registry_mut().contains(&id) {
                     session
                         .registry_mut()
-                        .register_browser(&id, &id, width, height, stop.clone())?;
+                        .register_browser(&id, &id, width, height, Arc::default())?;
                 }
             }
             SourceKind::GameCapture if !session.registry_mut().contains(&id) => {
@@ -5628,7 +5746,7 @@ fn register_scene_sources(
                 }
                 session
                     .registry_mut()
-                    .register_network_stream(&id, &id, stop.clone())?;
+                    .register_network_stream(&id, &id, Arc::default())?;
             }
             SourceKind::WhepStream if is_active => {
                 if session.registry_mut().contains(&id) {
@@ -5638,14 +5756,39 @@ fn register_scene_sources(
                     super::whep::WhepSourceTarget::Local { endpoint, resource } => {
                         session
                             .registry_mut()
-                            .register_whep(&id, &endpoint, &resource, stop.clone())?;
+                            .register_whep(&id, &endpoint, &resource, Arc::default())?;
                     }
                     super::whep::WhepSourceTarget::RemoteUrl(url) => {
                         session
                             .registry_mut()
-                            .register_whep_url(&id, &url, None, stop.clone())?;
+                            .register_whep_url(&id, &url, None, Arc::default())?;
                     }
                 }
+            }
+            SourceKind::Sdi if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let reg = crate::engine_cli::runtime_settings().ok();
+                let mut cfg = super::sdi::SdiSourceConfig::from_settings_and_registry(
+                    &settings.studio,
+                    reg.as_ref(),
+                )?;
+                cfg.apply_source_id(&id)?;
+                let tel = session.registry_mut().register_sdi(&id, &cfg)?;
+                session.track_sdi_telemetry(tel);
+            }
+            SourceKind::WebPage if is_active => {
+                if session.registry_mut().contains(&id) {
+                    continue;
+                }
+                let registry = crate::engine_cli::runtime_settings().ok();
+                let request =
+                    crate::web_page::scene_source_request(&id, width, height, registry.as_ref())?;
+                session.registry_mut().register(
+                    &id,
+                    Box::new(super::sources::WebPageFrameSource::open(request, clock.clone())?),
+                );
             }
             SourceKind::AudioOutput | SourceKind::ApplicationAudio if is_active => {
                 if session.registry_mut().contains(&id) {
@@ -6578,7 +6721,7 @@ impl EncodedStreamSink {
         dynamic_bitrate: bool,
         audio_override: Arc<Mutex<Option<Vec<u8>>>>,
     ) -> Self {
-        let safe_br = bitrate.max(128);
+        let safe_br = bitrate.max(1);
         let encoder = LiveVideoEncoder::open(width, height, fps, safe_br, preference);
         Self::with_encoder(
             inner,
@@ -6659,7 +6802,7 @@ impl EncodedStreamSink {
         audio_override: Arc<Mutex<Option<Vec<u8>>>>,
         whip_feedback: Option<Arc<Mutex<super::whip::WhipEncoderFeedback>>>,
     ) -> Self {
-        let safe_br = bitrate.max(128);
+        let safe_br = bitrate.max(1);
         let encoder_label = encoder.label();
         let buf_len = if encoder.is_p010() {
             width * height * 3
@@ -6668,7 +6811,7 @@ impl EncodedStreamSink {
         };
         let safe_fps = fps.max(1);
         let budget_ms = (1_000.0 / f64::from(safe_fps)).max(4.0);
-        let floor = (safe_br / 3).max(128);
+        let floor = (safe_br / 3).max(1);
         let mut rungs = vec![
             floor,
             ((u64::from(safe_br) * 55) / 100).max(u64::from(floor)) as u32,
@@ -7195,6 +7338,7 @@ impl PacketSink for ReplaySink {
 struct ResilientSink {
     inner: Box<dyn PacketSink>,
     failure: Arc<Mutex<Option<String>>>,
+    first_picture: Option<Arc<AtomicBool>>,
 }
 
 fn is_retryable_stream_error(error: &str) -> bool {
@@ -7223,6 +7367,11 @@ impl PacketSink for ResilientSink {
                 self.keep(&e);
             }
         } else if let Ok(mut failure) = self.failure.lock() {
+            if matches!(packet.kind, super::encoder::PacketKind::KeyFrame | super::encoder::PacketKind::DeltaFrame) {
+                if let Some(first) = self.first_picture.take() {
+                    first.store(true, Ordering::Release);
+                }
+            }
             if failure.as_deref().is_some_and(is_retryable_stream_error) {
                 *failure = None;
             }
@@ -9121,6 +9270,7 @@ mod tests {
         let failure = Arc::new(Mutex::new(None));
         let mut sink = ResilientSink {
             inner: Box::new(Failing),
+            first_picture: None,
             failure: failure.clone(),
         };
         // The error is kept, but the session keeps running.
@@ -9180,8 +9330,10 @@ mod tests {
             }
         }
         let failure = Arc::new(Mutex::new(None));
+        let delivered = Arc::new(AtomicBool::new(false));
         let mut sink = ResilientSink {
             inner: Box::new(Flaky(0)),
+            first_picture: Some(delivered.clone()),
             failure: failure.clone(),
         };
         let pkt = Packet {
@@ -9195,7 +9347,11 @@ mod tests {
             .unwrap()
             .as_deref()
             .is_some_and(|e| e.starts_with("RTMP_RETRYABLE:")));
+        assert!(!delivered.load(Ordering::Acquire));
+        sink.write_packet(&Packet { kind: PacketKind::Config, ..pkt.clone() }).unwrap();
+        assert!(!delivered.load(Ordering::Acquire), "configuration is not a picture");
         sink.write_packet(&pkt).unwrap();
+        assert!(delivered.load(Ordering::Acquire));
         assert!(
             failure.lock().unwrap().is_none(),
             "recovery must clear transient RTMP_RETRYABLE error"
