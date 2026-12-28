@@ -779,9 +779,12 @@ impl EngineSettings {
         if !endpoint.is_empty()
             && !(endpoint.starts_with("rtmp://")
                 || endpoint.starts_with("rtmps://")
-                || endpoint.starts_with("srt://"))
+                || endpoint.starts_with("srt://")
+                || endpoint.starts_with("rist://"))
         {
-            return Err("The stream endpoint must be an rtmp, rtmps or srt address".into());
+            return Err(
+                "The stream endpoint must be an rtmp, rtmps, srt or rist address".into(),
+            );
         }
         Ok(())
     }
