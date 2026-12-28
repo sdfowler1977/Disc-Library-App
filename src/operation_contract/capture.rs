@@ -1,6 +1,6 @@
 use crate::capture_studio_widgets::{
-    CAPTURE_STUDIO_WIDGET as STUDIO, MACRO_PAD_WIDGET, PAD_KEY_COMMANDS,
-    STREAM_DECK_PAD_WIDGET as PAD,
+    legacy_compat::LEGACY_MACRO_PAD_WIDGET as LEGACY_PAD, CAPTURE_STUDIO_WIDGET as STUDIO,
+    MACRO_PAD_WIDGET, PAD_KEY_COMMANDS,
 };
 use serde_json::{json, Value};
 
@@ -60,7 +60,7 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
             json!({"type":"string","enum":["cut","fade","swipe","luma_wipe"]}),
         ),
     ];
-    if !matches!(widget, Some(PAD | MACRO_PAD_WIDGET)) {
+    if !matches!(widget, Some(LEGACY_PAD | MACRO_PAD_WIDGET)) {
         for (name, parameter) in required_text {
             result.push(command(
                 widget,
@@ -174,7 +174,7 @@ fn variants(widget: Option<&str>) -> Vec<Value> {
 /// snapshot only; the server derives authoritative values from its runtime.
 pub(super) fn properties(props: &mut Value) {
     let source = closed(
-        json!({"kind":{"type":"string","enum":["screen","window","camera","microphone","media","sdi","color"]},"name":{"type":"string"}}),
+        json!({"kind":{"type":"string","enum":["screen","window","game_capture","camera","microphone","media","image","text","browser","sdi","color"]},"name":{"type":"string"}}),
         &["kind", "name"],
     );
     let studio = closed(
@@ -210,14 +210,14 @@ pub(super) fn properties(props: &mut Value) {
     );
     let mut state_props = serde_json::Map::new();
     state_props.insert(STUDIO.into(), json!({"anyOf":[{"type":"null"},studio]}));
-    for id in [PAD, MACRO_PAD_WIDGET] {
+    for id in [MACRO_PAD_WIDGET, LEGACY_PAD] {
         state_props.insert(id.into(), json!({"anyOf":[{"type":"null"},pad]}));
     }
     let state = closed(Value::Object(state_props), &[]);
     let mut commands = variants(None);
     commands.extend(variants(Some(STUDIO)));
-    commands.extend(variants(Some(PAD)));
     commands.extend(variants(Some(MACRO_PAD_WIDGET)));
+    commands.extend(variants(Some(LEGACY_PAD)));
     let object = props
         .as_object_mut()
         .expect("operation properties must be an object");
@@ -254,7 +254,7 @@ mod tests {
             false
         );
         assert_eq!(
-            state["properties"][PAD]["anyOf"][1]["properties"]["keys"]["items"]
+            state["properties"][MACRO_PAD_WIDGET]["anyOf"][1]["properties"]["keys"]["items"]
                 ["additionalProperties"],
             false
         );
@@ -270,7 +270,7 @@ mod tests {
             assert!(
                 commands
                     .iter()
-                    .any(|v| v["properties"]["widget"]["const"] == PAD
+                    .any(|v| v["properties"]["widget"]["const"] == MACRO_PAD_WIDGET
                         && v["properties"]["command"]["const"] == name),
                 "{name}"
             );
@@ -286,7 +286,7 @@ mod tests {
         assert!(commands
             .iter()
             .any(|v| v["properties"]["command"]["const"] == "press_key"
-                && v["properties"]["widget"]["const"] == PAD));
+                && v["properties"]["widget"]["const"] == MACRO_PAD_WIDGET));
         assert_eq!(props["state"]["anyOf"][0]["type"], "null");
     }
 }

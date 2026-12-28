@@ -28,9 +28,9 @@ use sha2::{Digest, Sha256};
 // The contracts the declarations are written against
 // ---------------------------------------------------------------------------
 
-/// Active neutral, versionless declaration format.
+/// Current widget declaration format.
 pub const WIDGET_FORMAT: &str = "dazzle.source.v3";
-/// Active neutral, versionless host contract format.
+/// Current host contract format.
 pub const HOST_FORMAT: &str = "dazzle.universal-host.v1";
 /// Active neutral universal host identifier.
 pub const HOST_ID: &str = "host.dazzle.universal";
@@ -81,18 +81,13 @@ pub const CAPTURE_STUDIO_SOURCE: &str = include_str!(concat!(
 /// The macro pad widget identity (neutral active identifier).
 pub const MACRO_PAD_WIDGET: &str = "widget.disc-library.macro-pad";
 /// Backwards-compatible constant alias for the macro pad widget identity.
-pub const STREAM_DECK_PAD_WIDGET: &str = "widget.disc-library.stream-deck-pad";
+pub const STREAM_DECK_PAD_WIDGET: &str = MACRO_PAD_WIDGET;
 /// The macro pad declaration's path in the work tree.
-pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str = concat!(
-    "design",
-    "/widgets/widget.disc-library.stream-deck-pad.dzv3"
-);
+pub const STREAM_DECK_PAD_DOCUMENT_PATH: &str =
+    concat!("design", "/widgets/widget.disc-library.macro-pad.dzv3");
 /// The macro pad declaration, embedded at build time.
-pub const STREAM_DECK_PAD_SOURCE: &str = include_str!(concat!(
-    "../",
-    "design",
-    "/widgets/widget.disc-library.stream-deck-pad.dzv3"
-));
+pub const STREAM_DECK_PAD_SOURCE: &str =
+    include_str!(concat!("../", "design", "/widgets/widget.disc-library.macro-pad.dzv3"));
 
 /// The commands the capture studio binding answers.
 pub const CAPTURE_STUDIO_COMMANDS: [&str; 13] = [
@@ -600,14 +595,15 @@ fn sorted_str_array(value: Option<&Value>) -> Vec<String> {
 /// format, the host, the identity and the catalog claim.
 fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), BindingError> {
     let fmt = expect_str(document, "format")?;
-    let is_legacy = fmt == legacy_compat::LEGACY_WIDGET_FORMAT;
+    let is_v3 = fmt == WIDGET_FORMAT;
     if fmt != WIDGET_FORMAT && fmt != "widget.declaration" {
         return Err(BindingError::Field {
             field: "format".to_owned(),
             message: format!("expected {WIDGET_FORMAT:?}"),
         });
     }
-    if expect_str(document, "id")? != widget {
+    let id = expect_str(document, "id")?;
+    if id != widget && !(widget == MACRO_PAD_WIDGET && id == legacy_compat::LEGACY_MACRO_PAD_WIDGET) {
         return Err(BindingError::Field {
             field: "id".to_owned(),
             message: format!("expected {widget:?}"),
@@ -638,14 +634,14 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             field: "host_contract".to_owned(),
             message: "missing".to_owned(),
         })?;
-    let expected_host_id = if is_legacy { HOST_ID } else { "host.widget" };
+    let expected_host_id = if is_v3 { HOST_ID } else { "host.widget" };
     if expect_str(host, "host_id")? != expected_host_id {
         return Err(BindingError::Field {
             field: "host_contract.host_id".to_owned(),
             message: format!("expected {expected_host_id:?}"),
         });
     }
-    let expected_host_fmt = if is_legacy {
+    let expected_host_fmt = if is_v3 {
         HOST_FORMAT
     } else {
         "widget.host"
@@ -656,7 +652,7 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {expected_host_fmt:?}"),
         });
     }
-    if is_legacy {
+    if is_v3 {
         if expect_str(host, "host_version")? != legacy_compat::LEGACY_HOST_VERSION {
             return Err(BindingError::Field {
                 field: "host_contract.host_version".to_owned(),
@@ -681,7 +677,7 @@ fn validate_format_and_identity(document: &Value, widget: &str) -> Result<(), Bi
             message: format!("expected {SLOT_CATALOG_ID:?}"),
         });
     }
-    if is_legacy {
+    if is_v3 {
         if catalog.get("schema_version").and_then(|v| v.as_u64())
             != Some(legacy_compat::LEGACY_SLOT_CATALOG_SCHEMA_VERSION)
         {
@@ -1003,9 +999,11 @@ fn find_mode_node<'a>(node: &'a Value) -> Option<&'a Value> {
         .and_then(|properties| properties.get("modes"))
         .and_then(|modes| modes.as_array());
     if let Some(modes) = modes {
-        let has_basic = modes.iter().any(|mode| mode == "basic");
+        let has_standard = modes
+            .iter()
+            .any(|mode| mode == "standard" || mode == "basic");
         let has_professional = modes.iter().any(|mode| mode == "professional");
-        if has_basic && has_professional {
+        if has_standard && has_professional {
             return Some(node);
         }
     }
@@ -1017,7 +1015,7 @@ fn find_mode_node<'a>(node: &'a Value) -> Option<&'a Value> {
 }
 
 /// The rules the mode states must satisfy: the state matrix carries the
-/// Basic and Professional states, a node declares both modes, and a toggle
+/// Standard and Professional states, a node declares both modes, and a toggle
 /// answers to each of them.
 fn check_mode_state(document: &Value) -> Result<(), BindingError> {
     let matrix = document
@@ -1027,7 +1025,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
             message: "the document carries no state matrix".to_owned(),
         })?;
     let states: Vec<&str> = matrix.iter().filter_map(|state| state.as_str()).collect();
-    for mode in ["basic", "professional"] {
+    for mode in ["standard", "professional"] {
         if !states.contains(&mode) {
             return Err(BindingError::Node {
                 message: format!("the state matrix does not carry the {mode:?} mode state"),
@@ -1040,7 +1038,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
             message: "the document carries no object tree".to_owned(),
         })?;
     let mode_node = find_mode_node(tree).ok_or_else(|| BindingError::Node {
-        message: "the declaration carries no Basic and Professional mode state".to_owned(),
+        message: "the declaration carries no Standard and Professional mode state".to_owned(),
     })?;
     let children = mode_node
         .get("children")
@@ -1048,7 +1046,7 @@ fn check_mode_state(document: &Value) -> Result<(), BindingError> {
         .ok_or_else(|| BindingError::Node {
             message: "the mode state carries no children".to_owned(),
         })?;
-    for mode in ["basic", "professional"] {
+    for mode in ["standard", "professional"] {
         let carried = children.iter().any(|child| {
             child
                 .get("properties")
@@ -1204,20 +1202,26 @@ pub fn resolve_widget_document_path(relative: &str) -> Option<std::path::PathBuf
     resolve_widget_document_path_in(&candidate_widget_roots(), relative)
 }
 
-/// Inspect an optional on-disk declaration for diagnostics. This must not be
-/// called on the startup or operation path: the embedded declaration is the
-/// binding's runtime contract.
+/// Inspect an optional on-disk declaration. `verify_digest` is enabled only by
+/// explicit diagnostics (`diagnose_shipped_declarations`); runtime loading
+/// accepts structurally valid overrides and falls back to the embedded binding
+/// when a local copy is missing or invalid.
 fn load_shipped(
     document_path: &str,
     widget: &str,
     commands: &[&str],
+    verify_digest: bool,
 ) -> Result<Option<Value>, BindingError> {
     match resolve_widget_document_path(document_path) {
         Some(path) => {
             let text = std::fs::read_to_string(&path).map_err(|error| {
                 BindingError::Parse(format!("{} could not be read: {error}", path.display()))
             })?;
-            validate_declaration(&text, widget, commands).map(Some)
+            if verify_digest {
+                validate_declaration(&text, widget, commands).map(Some)
+            } else {
+                validate_declaration_runtime(&text, widget, commands).map(Some)
+            }
         }
         None => Ok(None),
     }
@@ -1232,11 +1236,13 @@ pub fn diagnose_shipped_declarations() -> Result<(), BindingError> {
         CAPTURE_STUDIO_DOCUMENT_PATH,
         CAPTURE_STUDIO_WIDGET,
         &CAPTURE_STUDIO_COMMANDS,
+        true,
     )?;
     load_shipped(
         STREAM_DECK_PAD_DOCUMENT_PATH,
         STREAM_DECK_PAD_WIDGET,
         &STREAM_DECK_PAD_COMMANDS,
+        true,
     )?;
     Ok(())
 }
@@ -1248,6 +1254,7 @@ pub fn validate_shipped_declarations() -> Result<(), BindingError> {
         CAPTURE_STUDIO_DOCUMENT_PATH,
         CAPTURE_STUDIO_WIDGET,
         &CAPTURE_STUDIO_COMMANDS,
+        false,
     )
     .ok()
     .flatten()
@@ -1256,6 +1263,7 @@ pub fn validate_shipped_declarations() -> Result<(), BindingError> {
         STREAM_DECK_PAD_DOCUMENT_PATH,
         STREAM_DECK_PAD_WIDGET,
         &STREAM_DECK_PAD_COMMANDS,
+        false,
     )
     .ok()
     .flatten()
@@ -1270,9 +1278,9 @@ pub fn validate_shipped_declarations() -> Result<(), BindingError> {
 /// The two product modes the widgets carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProductMode {
-    /// Hands-free automatic capture; the engine holds the controls.
-    Basic,
-    /// The operator holds the controls; the workspace is live.
+    /// Automated professional capture; the engine manages the studio controls.
+    Standard,
+    /// The operator holds every manual control; the studio workspace is live.
     Professional,
 }
 
@@ -1280,16 +1288,17 @@ impl ProductMode {
     /// The label the mode carries.
     pub fn label(self) -> &'static str {
         match self {
-            ProductMode::Basic => "Basic",
+            ProductMode::Standard => "Standard",
             ProductMode::Professional => "Professional",
         }
     }
 
-    /// The mode a declaration string names.
+    /// The mode a declaration string names. Accepts legacy `"basic"` as
+    /// Standard mode for migration compatibility.
     pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "basic" => Some(ProductMode::Basic),
-            "professional" => Some(ProductMode::Professional),
+        match text.trim().to_ascii_lowercase().as_str() {
+            "standard" | "basic" => Some(ProductMode::Standard),
+            "professional" | "advanced" => Some(ProductMode::Professional),
             _ => None,
         }
     }
@@ -1302,12 +1311,20 @@ pub enum SourceKind {
     Screen,
     /// An application window.
     Window,
+    /// Dedicated fullscreen or windowed game capture.
+    GameCapture,
     /// A camera.
     Camera,
     /// A microphone.
     Microphone,
     /// A media file.
     Media,
+    /// An image or image slideshow source.
+    Image,
+    /// A text overlay / file-backed text source.
+    Text,
+    /// A pure-Rust HTML/CSS/SVG browser scene source.
+    Browser,
     /// An SDI input.
     Sdi,
     /// A color source.
@@ -1320,9 +1337,13 @@ impl SourceKind {
         match self {
             SourceKind::Screen => "screen",
             SourceKind::Window => "window",
+            SourceKind::GameCapture => "game_capture",
             SourceKind::Camera => "camera",
             SourceKind::Microphone => "microphone",
             SourceKind::Media => "media",
+            SourceKind::Image => "image",
+            SourceKind::Text => "text",
+            SourceKind::Browser => "browser",
             SourceKind::Sdi => "sdi",
             SourceKind::Color => "color",
         }
@@ -1330,12 +1351,16 @@ impl SourceKind {
 
     /// The source family a declaration string names.
     pub fn parse(text: &str) -> Option<Self> {
-        match text {
+        match text.trim().to_ascii_lowercase().as_str() {
             "screen" => Some(SourceKind::Screen),
             "window" => Some(SourceKind::Window),
+            "game_capture" | "game" | "game_hook" => Some(SourceKind::GameCapture),
             "camera" => Some(SourceKind::Camera),
             "microphone" => Some(SourceKind::Microphone),
             "media" => Some(SourceKind::Media),
+            "image" | "picture" => Some(SourceKind::Image),
+            "text" | "label" => Some(SourceKind::Text),
+            "browser" | "web" | "html" => Some(SourceKind::Browser),
             "sdi" => Some(SourceKind::Sdi),
             "color" => Some(SourceKind::Color),
             _ => None,
@@ -1384,6 +1409,9 @@ pub enum SceneTransition {
     Fade,
     /// A swipe between the two scenes.
     Swipe,
+    FadeToColor,
+    Slide,
+    Stinger,
     /// A luma wipe between the two scenes.
     LumaWipe,
 }
@@ -1396,6 +1424,9 @@ impl SceneTransition {
             SceneTransition::Fade => "fade",
             SceneTransition::Swipe => "swipe",
             SceneTransition::LumaWipe => "luma_wipe",
+            SceneTransition::FadeToColor => "fade_to_color",
+            SceneTransition::Slide => "slide",
+            SceneTransition::Stinger => "stinger",
         }
     }
 
@@ -1403,7 +1434,10 @@ impl SceneTransition {
     pub fn parse(text: &str) -> Option<Self> {
         match text {
             "cut" => Some(SceneTransition::Cut),
-            "fade" => Some(SceneTransition::Fade),
+            "fade" | "cross_fade" => Some(SceneTransition::Fade),
+            "fade_to_color" => Some(SceneTransition::FadeToColor),
+            "slide" => Some(SceneTransition::Slide),
+            "stinger" => Some(SceneTransition::Stinger),
             "swipe" => Some(SceneTransition::Swipe),
             "luma_wipe" => Some(SceneTransition::LumaWipe),
             _ => None,
@@ -1470,6 +1504,9 @@ pub struct CaptureReceipt {
 pub struct ClipReceipt {
     /// The window the clip was asked for, in seconds.
     pub requested_seconds: u32,
+    /// The actual saved clip span in milliseconds, when measured by the live
+    /// studio writer.
+    pub duration_ms: Option<u64>,
     /// Whether the retention window grew to hold the request.
     pub retention_grown: bool,
     /// The packets the ring held at the save.
@@ -1480,6 +1517,62 @@ pub struct ClipReceipt {
     pub empty: bool,
     /// The media file path written on disk, when produced by the live studio.
     pub saved_path: Option<String>,
+}
+
+/// Format a measured clip span in milliseconds for human display.
+///
+/// Sub-second spans stay in milliseconds so short clips never appear as zero
+/// seconds; exact whole seconds omit the decimal, and longer fractional spans
+/// use deterministic integer rounding to tenths of a second with no upper cap.
+pub fn format_clip_duration_ms(duration_ms: u64) -> String {
+    if duration_ms == 0 {
+        "0.0 s".to_owned()
+    } else if duration_ms < 1_000 {
+        format!("{duration_ms} ms")
+    } else if duration_ms % 1_000 == 0 {
+        format!("{} s", duration_ms / 1_000)
+    } else {
+        let tenths = duration_ms.saturating_add(50) / 100;
+        format!("{}.{} s", tenths / 10, tenths % 10)
+    }
+}
+
+impl ClipReceipt {
+    /// Short Macro Pad summary distinguishing actual saved duration from the
+    /// requested window.
+    pub fn pad_summary(&self) -> String {
+        match self.duration_ms {
+            Some(ms) => format!(
+                "Saved {} (req {} s, {} pkts)",
+                format_clip_duration_ms(ms),
+                self.requested_seconds,
+                self.packet_count
+            ),
+            None => format!(
+                "Requested {} s ({} pkts)",
+                self.requested_seconds,
+                self.packet_count
+            ),
+        }
+    }
+
+    /// Short Capture Studio summary distinguishing actual saved duration from
+    /// the requested window.
+    pub fn studio_summary(&self) -> String {
+        match self.duration_ms {
+            Some(ms) => format!(
+                "last clip {} (req {} s, {} pkts)",
+                format_clip_duration_ms(ms),
+                self.requested_seconds,
+                self.packet_count
+            ),
+            None => format!(
+                "last clip req {} s ({} pkts)",
+                self.requested_seconds,
+                self.packet_count
+            ),
+        }
+    }
 }
 
 /// What a playbook run executed.
@@ -1514,9 +1607,13 @@ fn default_sources() -> Vec<SourceEntry> {
     [
         (SourceKind::Screen, "Screen"),
         (SourceKind::Window, "Window"),
+        (SourceKind::GameCapture, "Game Capture"),
         (SourceKind::Camera, "Camera"),
         (SourceKind::Microphone, "Microphone"),
         (SourceKind::Media, "Media"),
+        (SourceKind::Image, "Image"),
+        (SourceKind::Text, "Text"),
+        (SourceKind::Browser, "Browser"),
         (SourceKind::Sdi, "SDI"),
         (SourceKind::Color, "Color"),
     ]
@@ -1528,9 +1625,10 @@ fn default_sources() -> Vec<SourceEntry> {
     .collect()
 }
 
-/// The message a Basic-mode control edit is refused with.
+/// Informational description of Standard Mode automation defaults.
+#[allow(dead_code)]
 const ENGINE_HELD_MESSAGE: &str =
-    "Basic Mode holds the capture controls; Professional Mode carries them";
+    "Standard Mode provides automated defaults while keeping all capture controls tunable";
 
 /// The capture studio's live state.
 pub struct CaptureStudioState {
@@ -1612,11 +1710,6 @@ impl CaptureStudioState {
 
     /// Take the source at a position.
     pub fn select_source(&mut self, index: usize) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         if index >= self.sources.len() {
             return Err(BindingError::Engine {
                 message: format!("the studio holds no source at index {index}"),
@@ -1628,11 +1721,6 @@ impl CaptureStudioState {
 
     /// Take the source a name answers to.
     pub fn select_source_named(&mut self, name: &str) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         match self.sources.iter().position(|source| source.name == name) {
             Some(index) => {
                 self.selected = index;
@@ -1646,22 +1734,12 @@ impl CaptureStudioState {
 
     /// Take the source before the selected one.
     pub fn select_previous_source(&mut self) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.selected = (self.selected + self.sources.len() - 1) % self.sources.len();
         Ok(())
     }
 
     /// Take the source after the selected one.
     pub fn select_next_source(&mut self) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.selected = (self.selected + 1) % self.sources.len();
         Ok(())
     }
@@ -1703,11 +1781,6 @@ impl CaptureStudioState {
     /// Set the frame rate. The control carries no ceiling: any rate of one
     /// frame per second or more is accepted.
     pub fn set_frame_rate(&mut self, fps: u32) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         if fps == 0 {
             return Err(BindingError::Engine {
                 message: "the frame rate must be at least one frame per second".to_owned(),
@@ -1725,11 +1798,6 @@ impl CaptureStudioState {
     /// Set the bitrate. The control carries no ceiling: any rate of one
     /// kilobit per second or more is accepted.
     pub fn set_bitrate_kbps(&mut self, kbps: u64) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         if kbps == 0 {
             return Err(BindingError::Engine {
                 message: "the bitrate must be at least one kilobit per second".to_owned(),
@@ -1746,11 +1814,6 @@ impl CaptureStudioState {
 
     /// Encode with another codec.
     pub fn set_codec(&mut self, codec: VideoCodec) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.codec = codec;
         Ok(())
     }
@@ -1762,11 +1825,6 @@ impl CaptureStudioState {
 
     /// Hold every frame to a constant rate, or let the encoder drop frames.
     pub fn set_constant_frame_rate(&mut self, on: bool) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.constant_frame_rate = on;
         Ok(())
     }
@@ -1778,11 +1836,6 @@ impl CaptureStudioState {
 
     /// Carry each audio track on its own channel, or mix them together.
     pub fn set_multi_track_audio(&mut self, on: bool) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.multi_track_audio = on;
         self.audio_tracks = if on {
             vec![
@@ -1819,11 +1872,6 @@ impl CaptureStudioState {
 
     /// Switch between two scenes with another transition.
     pub fn set_transition(&mut self, transition: SceneTransition) -> Result<(), BindingError> {
-        if self.mode == ProductMode::Basic {
-            return Err(BindingError::Engine {
-                message: ENGINE_HELD_MESSAGE.to_owned(),
-            });
-        }
         self.transition = transition;
         Ok(())
     }
@@ -1948,6 +1996,7 @@ impl CaptureStudioState {
         }
         let receipt = ClipReceipt {
             requested_seconds: window_seconds,
+            duration_ms: None,
             retention_grown,
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
@@ -2437,6 +2486,7 @@ impl StreamDeckPadState {
         }
         let receipt = ClipReceipt {
             requested_seconds: window,
+            duration_ms: None,
             retention_grown,
             packet_count: self.retained_packets,
             byte_count: self.retained_bytes,
@@ -2502,6 +2552,7 @@ impl StreamDeckPadState {
                     }
                     ClipReceipt {
                         requested_seconds: window,
+                        duration_ms: None,
                         retention_grown,
                         packet_count: self.retained_packets,
                         byte_count: self.retained_bytes,
@@ -2572,7 +2623,7 @@ fn state_map<'a>(
             for key in map.keys() {
                 if key != CAPTURE_STUDIO_WIDGET
                     && key != STREAM_DECK_PAD_WIDGET
-                    && key != MACRO_PAD_WIDGET
+                    && key != legacy_compat::LEGACY_MACRO_PAD_WIDGET
                 {
                     return Err(format!(
                         "the saved widget state names unknown widget {key:?}"
@@ -2598,7 +2649,7 @@ pub fn states_from_document(
     let pad_doc = map
         .and_then(|m| {
             m.get(STREAM_DECK_PAD_WIDGET)
-                .or_else(|| m.get(MACRO_PAD_WIDGET))
+                .or_else(|| m.get(legacy_compat::LEGACY_MACRO_PAD_WIDGET))
         })
         .unwrap_or(&Value::Null);
     let studio = CaptureStudioState::from_state(studio_doc)?;
@@ -2660,6 +2711,9 @@ fn clip_receipt_json(receipt: &ClipReceipt) -> Value {
         "byte_count": receipt.byte_count,
         "empty": receipt.empty,
     });
+    if let Some(duration_ms) = receipt.duration_ms {
+        value["duration_ms"] = json!(duration_ms);
+    }
     if let Some(path) = &receipt.saved_path {
         value["saved_path"] = json!(path);
     }
@@ -2878,7 +2932,7 @@ fn run_widget_command(
                     })?,
             }
         }
-        STREAM_DECK_PAD_WIDGET | MACRO_PAD_WIDGET => {
+        STREAM_DECK_PAD_WIDGET | legacy_compat::LEGACY_MACRO_PAD_WIDGET => {
             if !allow_live && is_live_only_command(name) {
                 return Err(live_only_cli_error(name));
             }

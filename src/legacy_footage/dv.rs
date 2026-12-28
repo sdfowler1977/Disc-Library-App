@@ -484,6 +484,63 @@ pub(super) fn decode(bytes: &[u8]) -> Result<Clip, String> {
     Ok(Clip { width: g.width, height: g.height, fps: g.fps, frames, audio: soundtrack })
 }
 
+/// Inspect a raw DV file's fixed-size DIF frame geometry without reading the
+/// full file. Returns `(width, height, frame_size_bytes, frame_count)`.
+pub(crate) fn probe_dv_stream(path: &std::path::Path) -> Result<(usize, usize, usize, usize), String> {
+    use std::io::Read;
+
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
+    let mut header = [0u8; BLOCK];
+    file.read_exact(&mut header)
+        .map_err(|_| "DV file is shorter than one DIF block".to_owned())?;
+    if header[0] >> 5 != 0 || header[1] & 0x0f != 0x07 || header[1] >> 4 != 0 {
+        return Err("DV file has no valid DIF sequence header".into());
+    }
+    let pal = header[3] & 0x80 != 0;
+    let frame_size = if pal { FRAME_625 } else { FRAME_525 };
+    if file_len < frame_size || file_len % frame_size != 0 {
+        return Err("DV file length is not a whole number of DIF frames".into());
+    }
+    let width = 720;
+    let height = if pal { 576 } else { 480 };
+    Ok((width, height, frame_size, file_len / frame_size))
+}
+
+/// Seek directly to `frame_index` in a raw DV file and decode ONLY that single
+/// intra-only DIF frame into RGB24 without reading any other frames.
+pub(crate) fn decode_dv_frame_at(
+    file: &mut std::fs::File,
+    frame_size: usize,
+    frame_index: usize,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let offset = (frame_index as u64)
+        .checked_mul(frame_size as u64)
+        .ok_or("DV frame offset overflow")?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; frame_size];
+    file.read_exact(&mut buf)
+        .map_err(|_| "DV frame is truncated".to_owned())?;
+    let g = geometry(&buf)?;
+    let rgb = picture(&buf, g)?;
+    Ok((g.width, g.height, rgb))
+}
+
+pub(crate) fn decode_picture(frame: &[u8]) -> Result<(usize, usize, (u32, u32), Vec<u8>), String> {
+    let g = geometry(frame)?;
+    Ok((g.width, g.height, g.fps, picture(frame, g)?))
+}
+
+pub(crate) fn frame_size(prefix: &[u8]) -> Result<usize, String> {
+    if prefix.len() < BLOCK || prefix[0] >> 5 != 0 {
+        return Err("DV input does not begin with a DIF frame".into());
+    }
+    Ok(if prefix[3] & 0x80 != 0 { FRAME_625 } else { FRAME_525 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +586,19 @@ mod tests {
             }
         }
         bytes
+    }
+
+    #[test]
+    fn single_picture_api_preserves_dif_geometry_and_rate() {
+        for pal in [false, true] {
+            let bytes = frame(pal);
+            assert_eq!(frame_size(&bytes[..BLOCK]).unwrap(), bytes.len());
+            let (width, height, fps, rgb) = decode_picture(&bytes).unwrap();
+            assert_eq!((width, height), (720, if pal { 576 } else { 480 }));
+            assert_eq!(fps, if pal { (25, 1) } else { (30_000, 1_001) });
+            assert_eq!(rgb.len(), width * height * 3);
+            assert!(decode_picture(&bytes[..bytes.len() - BLOCK]).is_err());
+        }
     }
 
     #[test]

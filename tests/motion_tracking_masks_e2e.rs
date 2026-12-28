@@ -7,7 +7,12 @@
 //! follows the square, frame after frame, and leaves the rest of the picture
 //! alone.
 
-use disc_library::media_pipeline::{color, h264::BaselineH264Decoder, mp4};
+use disc_library::media_pipeline::{
+    color,
+    h264::BaselineH264Decoder,
+    mp4::{self, Mp4Brand, Mp4Writer},
+    MediaTags,
+};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -1000,4 +1005,616 @@ fn the_cli_refuses_bad_actions_fields_and_missing_inputs() {
         &json!({"action": "load_masks", "path": dir.join("missing.json").to_str().unwrap()}),
     );
     assert!(err.contains("could not be read"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// 8. High-precision (10-bit v210 and 16-bit RGBA b64a) preservation
+// ---------------------------------------------------------------------------
+
+fn pack_v210_frame(width: usize, height: usize, y: &[u16], cb: &[u16], cr: &[u16]) -> Vec<u8> {
+    let cw = width / 2;
+    let row_bytes = width.div_ceil(48) * 128;
+    let groups = width.div_ceil(6);
+    let mut out = vec![0u8; row_bytes * height];
+    for row in 0..height {
+        let y_row = &y[row * width..(row + 1) * width];
+        let cb_row = &cb[row * cw..(row + 1) * cw];
+        let cr_row = &cr[row * cw..(row + 1) * cw];
+        let dst = &mut out[row * row_bytes..(row + 1) * row_bytes];
+        for g in 0..groups {
+            let x = g * 6;
+            let cx = g * 3;
+            let y_at = |i: usize| u32::from(y_row[i.min(width - 1)] & 0x3FF);
+            let cb_at = |i: usize| u32::from(cb_row[i.min(cw - 1)] & 0x3FF);
+            let cr_at = |i: usize| u32::from(cr_row[i.min(cw - 1)] & 0x3FF);
+            let w0 = cb_at(cx) | (y_at(x) << 10) | (cr_at(cx) << 20);
+            let w1 = y_at(x + 1) | (cb_at(cx + 1) << 10) | (y_at(x + 2) << 20);
+            let w2 = cr_at(cx + 1) | (y_at(x + 3) << 10) | (cb_at(cx + 2) << 20);
+            let w3 = y_at(x + 4) | (cr_at(cx + 2) << 10) | (y_at(x + 5) << 20);
+            let off = g * 16;
+            dst[off..off + 4].copy_from_slice(&w0.to_le_bytes());
+            dst[off + 4..off + 8].copy_from_slice(&w1.to_le_bytes());
+            dst[off + 8..off + 12].copy_from_slice(&w2.to_le_bytes());
+            dst[off + 12..off + 16].copy_from_slice(&w3.to_le_bytes());
+        }
+    }
+    out
+}
+
+fn unpack_v210_y(sample: &[u8], width: usize, height: usize) -> Vec<u16> {
+    let row_bytes = width.div_ceil(48) * 128;
+    let groups = width.div_ceil(6);
+    let mut y = vec![0u16; width * height];
+    for row in 0..height {
+        let src = &sample[row * row_bytes..(row + 1) * row_bytes];
+        let y_row = &mut y[row * width..(row + 1) * width];
+        for g in 0..groups {
+            let off = g * 16;
+            let w0 = u32::from_le_bytes(src[off..off + 4].try_into().unwrap());
+            let w1 = u32::from_le_bytes(src[off + 4..off + 8].try_into().unwrap());
+            let w2 = u32::from_le_bytes(src[off + 8..off + 12].try_into().unwrap());
+            let w3 = u32::from_le_bytes(src[off + 12..off + 16].try_into().unwrap());
+            let x = g * 6;
+            let vals = [
+                ((w0 >> 10) & 0x3FF) as u16,
+                (w1 & 0x3FF) as u16,
+                ((w1 >> 20) & 0x3FF) as u16,
+                ((w2 >> 10) & 0x3FF) as u16,
+                (w3 & 0x3FF) as u16,
+                ((w3 >> 20) & 0x3FF) as u16,
+            ];
+            for (k, &v) in vals.iter().enumerate() {
+                if x + k < width {
+                    y_row[x + k] = v;
+                }
+            }
+        }
+    }
+    y
+}
+
+fn pack_b64a_frame(pixels: &[[u16; 4]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pixels.len() * 8);
+    for &[a, r, g, b] in pixels {
+        out.extend_from_slice(&a.to_be_bytes());
+        out.extend_from_slice(&r.to_be_bytes());
+        out.extend_from_slice(&g.to_be_bytes());
+        out.extend_from_slice(&b.to_be_bytes());
+    }
+    out
+}
+
+fn unpack_b64a_frame(sample: &[u8]) -> Vec<[u16; 4]> {
+    sample
+        .chunks_exact(8)
+        .map(|c| {
+            [
+                u16::from_be_bytes([c[0], c[1]]),
+                u16::from_be_bytes([c[2], c[3]]),
+                u16::from_be_bytes([c[4], c[5]]),
+                u16::from_be_bytes([c[6], c[7]]),
+            ]
+        })
+        .collect()
+}
+
+/// Builds a real 10-bit 4:2:2 `v210` QuickTime MOV carrying fine 10-bit luma
+/// codes (non-multiples of 4) that 8-bit RGB24/H.264 quantization would erase,
+/// plus a moving textured bright square.
+fn build_v210_mov(dir: &Path) -> PathBuf {
+    let path = dir.join("fixture-10bit-v210.mov");
+    let mut writer =
+        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, 25, &MediaTags::default(), &[])
+            .unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(25, 1).unwrap();
+    writer.set_color_info(1, 1, 1, false);
+    writer.set_video_codec(*b"v210", [0; 4], Vec::new());
+
+    for frame in 0..FRAME_COUNT {
+        let mut y = vec![0u16; WIDTH * HEIGHT];
+        let mut cb = vec![512u16; (WIDTH / 2) * HEIGHT];
+        let mut cr = vec![512u16; (WIDTH / 2) * HEIGHT];
+        for py in 0..HEIGHT {
+            for px in 0..WIDTH {
+                let light = (px / 4 + py / 4) % 2 == 0;
+                // Distinct 10-bit values (301, 303, 417, 419) that are NOT
+                // multiples of 4 and survive only in >=10-bit precision.
+                let base = if light { 417u16 } else { 221u16 };
+                let fine = ((px + py * 3) % 4) as u16;
+                y[py * WIDTH + px] = base + fine;
+            }
+        }
+        // Plant exact fine 10-bit luma codes in the untouched control corner.
+        y[48 * WIDTH + 72] = 301;
+        y[48 * WIDTH + 73] = 302;
+        y[48 * WIDTH + 74] = 303;
+        cb[48 * (WIDTH / 2) + 36] = 515;
+        cr[48 * (WIDTH / 2) + 36] = 509;
+
+        let ox = square_x(frame);
+        for py in SQUARE_Y0..SQUARE_Y0 + SQUARE {
+            for px in ox..ox + SQUARE {
+                y[py as usize * WIDTH + px as usize] = 921;
+            }
+        }
+        let sample = pack_v210_frame(WIDTH, HEIGHT, &y, &cb, &cr);
+        writer.write_video_sample(&sample, true).unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+/// Builds a real 16-bit RGBA `b64a` QuickTime MOV carrying non-8-bit 16-bit
+/// RGB values and a 16-bit semi-transparent alpha channel.
+fn build_b64a_mov(dir: &Path) -> PathBuf {
+    let path = dir.join("fixture-16bit-b64a.mov");
+    let mut writer =
+        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, 25, &MediaTags::default(), &[])
+            .unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(25, 1).unwrap();
+    writer.set_color_info(1, 1, 1, true);
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+
+    for frame in 0..4 {
+        let mut pixels = vec![[41_234u16, 12_345u16, 23_456u16, 34_567u16]; WIDTH * HEIGHT];
+        let ox = square_x(frame);
+        for py in SQUARE_Y0..SQUARE_Y0 + SQUARE {
+            for px in ox..ox + SQUARE {
+                pixels[py as usize * WIDTH + px as usize] = [54_321, 60_111, 60_222, 60_333];
+            }
+        }
+        let sample = pack_b64a_frame(&pixels);
+        writer.write_video_sample(&sample, true).unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+#[test]
+fn high_precision_v210_and_b64a_media_preserve_bit_depth_and_alpha() {
+    let dir = ScratchDir::new("precision");
+
+    // --- 1. 10-bit 4:2:2 v210 MOV -> track + apply -> 10-bit v210 MOV & 10-bit HEVC MP4 ---
+    let v210_src = build_v210_mov(dir.path());
+    let track_path = dir.join("v210-track.json");
+    let tracked = cli_ok(
+        dir.path(),
+        &json!({
+            "action": "track",
+            "source": v210_src.to_str().unwrap(),
+            "points": [{"id": "corner", "x": ANCHOR_X, "y": ANCHOR_Y}],
+            "frame": ANCHOR_FRAME,
+            "direction": "both",
+            "workers": 1,
+            "report": track_path.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(tracked["bit_depth"], 10);
+    assert_eq!(tracked["streaming"], true);
+    let samples = tracked["points"][0]["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), FRAME_COUNT);
+
+    let out_v210 = dir.join("out-10bit.mov");
+    let applied = cli_ok(
+        dir.path(),
+        &json!({
+            "action": "apply",
+            "source": v210_src.to_str().unwrap(),
+            "output": out_v210.to_str().unwrap(),
+            "masks": [{
+                "id": "spot",
+                "shape": "rectangle",
+                "rect": {"x": 28, "y": 24, "width": 10, "height": 10},
+                "track": "corner",
+                "effect": {"kind": "composite", "color": {"red": 255, "green": 0, "blue": 0}}
+            }],
+            "track_file": track_path.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(applied["source_bit_depth"], 10);
+    assert_eq!(applied["bit_depth"], 10);
+    assert_eq!(applied["codec"], "v210");
+    assert_eq!(applied["chroma"], "422");
+
+    // Inspect the written MOV directly from disk: codec must be v210 and
+    // untouched 10-bit luma codes (301, 302, 303) must survive bit-exactly!
+    let tracks = mp4::read_tracks(&out_v210).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.codec, "v210", "output must stay 10-bit v210, not H.264");
+    assert_eq!(video.sizes.len(), FRAME_COUNT);
+    let mut file = fs::File::open(&out_v210).unwrap();
+    let raw0 = mp4::read_sample(&mut file, video, 0).unwrap();
+    let y0 = unpack_v210_y(&raw0, WIDTH, HEIGHT);
+    assert_eq!(
+        [y0[48 * WIDTH + 72], y0[48 * WIDTH + 73], y0[48 * WIDTH + 74]],
+        [301, 302, 303],
+        "fine 10-bit luma values outside mask must not be quantized to 8-bit"
+    );
+    // Inside the red composite mask on frame 0 (around x=20, y=28), luma drops
+    // far below the bright 921 square.
+    assert!(
+        y0[28 * WIDTH + 20] < 400,
+        "tracked composite mask must modify the moving square in 10-bit v210 (got Y={})",
+        y0[28 * WIDTH + 20]
+    );
+
+    // 10-bit v210 into .mp4 must choose lossless 10-bit HEVC (hvc1), NOT 8-bit H.264!
+    let out_hevc = dir.join("out-10bit.mp4");
+    let applied_hevc = cli_ok(
+        dir.path(),
+        &json!({
+            "action": "apply",
+            "source": v210_src.to_str().unwrap(),
+            "output": out_hevc.to_str().unwrap(),
+            "masks": [{
+                "id": "spot",
+                "shape": "rectangle",
+                "rect": {"x": 28, "y": 24, "width": 10, "height": 10},
+                "effect": {"kind": "composite", "color": {"red": 255, "green": 0, "blue": 0}}
+            }],
+        }),
+    );
+    assert_eq!(applied_hevc["bit_depth"], 10);
+    assert_eq!(applied_hevc["codec"], "hevc_intra");
+    let hevc_tracks = mp4::read_tracks(&out_hevc).unwrap();
+    let hevc_video = hevc_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(hevc_video.codec, "hvc1", "10-bit MP4 output must encode 10-bit HEVC, not H.264");
+
+    // --- 2. 16-bit RGBA b64a MOV -> apply -> 16-bit RGBA b64a MOV preserving 16-bit RGB + alpha ---
+    let b64a_src = build_b64a_mov(dir.path());
+    let out_b64a = dir.join("out-16bit.mov");
+    let applied_16 = cli_ok(
+        dir.path(),
+        &json!({
+            "action": "apply",
+            "source": b64a_src.to_str().unwrap(),
+            "output": out_b64a.to_str().unwrap(),
+            "masks": [{
+                "id": "box16",
+                "shape": "rectangle",
+                "rect": {"x": 16, "y": 24, "width": 12, "height": 12},
+                "effect": {"kind": "composite", "color": {"red": 200, "green": 100, "blue": 50}}
+            }],
+        }),
+    );
+    assert_eq!(applied_16["source_bit_depth"], 16);
+    assert_eq!(applied_16["bit_depth"], 16);
+    assert_eq!(applied_16["codec"], "b64a");
+    assert_eq!(applied_16["has_alpha"], true);
+
+    let b64a_tracks = mp4::read_tracks(&out_b64a).unwrap();
+    let b64a_video = b64a_tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(b64a_video.codec, "b64a");
+    let mut b64a_file = fs::File::open(&out_b64a).unwrap();
+    let raw_b64a = mp4::read_sample(&mut b64a_file, b64a_video, 0).unwrap();
+    let decoded = unpack_b64a_frame(&raw_b64a);
+    // Untouched background pixel retains exact 16-bit RGB AND 16-bit alpha.
+    assert_eq!(
+        decoded[2 * WIDTH + 2],
+        [41_234, 12_345, 23_456, 34_567],
+        "16-bit RGB and alpha outside mask must remain bit-exact"
+    );
+    // Masked pixel is composited at 16-bit precision while preserving its 16-bit alpha.
+    assert_eq!(
+        decoded[28 * WIDTH + 20],
+        [54_321, 200 * 257, 100 * 257, 50 * 257],
+        "masked pixel must composite at 16-bit precision and keep source 16-bit alpha"
+    );
+
+    // Writing a 16-bit alpha source to .mp4 must refuse cleanly rather than silently downgrading.
+    let bad_mp4 = dir.join("refused-downgrade.mp4");
+    let err = cli_err(
+        dir.path(),
+        &json!({
+            "action": "apply",
+            "source": b64a_src.to_str().unwrap(),
+            "output": bad_mp4.to_str().unwrap(),
+            "masks": [{
+                "id": "box16",
+                "shape": "rectangle",
+                "rect": {"x": 16, "y": 24, "width": 12, "height": 12},
+                "effect": {"kind": "composite", "color": {"red": 255, "green": 0, "blue": 0}}
+            }],
+        }),
+    );
+    assert!(
+        err.contains("alpha") || err.contains(".mov"),
+        "expected precision/alpha refusal for .mp4, got: {err}"
+    );
+    assert!(!bad_mp4.exists(), "refused output must not be created");
+}
+
+// ---------------------------------------------------------------------------
+// 9. Rotated rectangle & ellipse masks through tracking, generation, and export
+// ---------------------------------------------------------------------------
+
+/// Builds a 6-frame 16-bit MOV where a textured bright 20x20 square centered at
+/// (48, 32) rotates from 0 deg to 45 deg in 9-degree increments.
+fn build_rotating_square_mov(dir: &Path) -> PathBuf {
+    let path = dir.join("rotating-square.mov");
+    let mut writer =
+        Mp4Writer::create(&path, WIDTH as u32, HEIGHT as u32, 25, &MediaTags::default(), &[])
+            .unwrap();
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_picture_rate(25, 1).unwrap();
+    writer.set_color_info(1, 1, 1, true);
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+
+    let cx = 48.0f64;
+    let cy = 32.0f64;
+    let half = 10.0f64;
+
+    for frame in 0..6 {
+        let angle = (frame as f64 * 9.0).to_radians();
+        let (cos_a, sin_a) = (angle.cos(), angle.sin());
+        let mut pixels = vec![[65535u16, 0, 0, 0]; WIDTH * HEIGHT];
+        for py in 0..HEIGHT {
+            for px in 0..WIDTH {
+                let dx = px as f64 + 0.5 - cx;
+                let dy = py as f64 + 0.5 - cy;
+                // Inverse-rotate into the square's local frame
+                let lx = dx * cos_a + dy * sin_a;
+                let ly = -dx * sin_a + dy * cos_a;
+                let inside = lx.abs() <= half && ly.abs() <= half;
+                let bg = 24u16 * 257;
+                if inside {
+                    // Four distinct quadrant luminances plus crisp corner fiducial dots
+                    // so every corner of the rotating card is uniquely identifiable.
+                    let quad_base: u16 = match (lx >= 0.0, ly >= 0.0) {
+                        (false, false) => 245,
+                        (true, false) => 190,
+                        (true, true) => 140,
+                        (false, true) => 215,
+                    };
+                    let near_corner = (lx.abs() - 7.0).abs() <= 1.5 && (ly.abs() - 7.0).abs() <= 1.5;
+                    let fg = if near_corner { 35u16 * 257 } else { quad_base * 257 };
+                    pixels[py * WIDTH + px] = [65535, fg, fg, fg];
+                } else {
+                    pixels[py * WIDTH + px] = [65535, bg, bg, bg];
+                }
+            }
+        }
+        writer
+            .write_video_sample(&pack_b64a_frame(&pixels), true)
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    path
+}
+
+#[test]
+fn rotated_rectangle_and_ellipse_masks_survive_tracking_generation_and_export() {
+    let dir = ScratchDir::new("rotation");
+    let src = build_rotating_square_mov(dir.path());
+
+    // Track the 4 corners of the rotating square at frame 0 (center 48, 32; half=10).
+    let track_path = dir.join("rot-track.json");
+    let tracked = cli_ok(
+        dir.path(),
+        &json!({
+            "action": "track",
+            "source": src.to_str().unwrap(),
+            "regions": [{
+                "id": "rot_plate",
+                "points": [[41.0, 25.0], [55.0, 25.0], [55.0, 39.0], [41.0, 39.0]]
+            }],
+            "frame": 0,
+            "direction": "forward",
+            "window": 7,
+            "search_radius": 8,
+            "workers": 1,
+            "report": track_path.to_str().unwrap(),
+        }),
+    );
+    let region_samples = tracked["regions"][0]["samples"].as_array().unwrap();
+    assert_eq!(region_samples.len(), 6, "all 6 rotating frames should be tracked");
+    let final_rot = region_samples[5]["rotation_deg"].as_f64().unwrap();
+    assert!(
+        (final_rot - 45.0).abs() < 12.0,
+        "tracked region should recover ~45 deg rotation on frame 5, got {final_rot:.2}; samples={region_samples:?}"
+    );
+
+    // Export and reload rotated rectangle + rotated ellipse mask definitions.
+    let masks_path = dir.join("rotated-masks.json");
+    let masks_def = json!([
+        {
+            "id": "tracked_rect",
+            "shape": "rectangle",
+            "rect": {"x": 38.0, "y": 22.0, "width": 20.0, "height": 20.0},
+            "track": {"region": "rot_plate"},
+            "effect": {"kind": "composite", "color": {"red": 255, "green": 0, "blue": 0}}
+        },
+        {
+            "id": "rotated_ellipse",
+            "shape": "ellipse",
+            "ellipse": {"cx": 16.0, "cy": 32.0, "rx": 14.0, "ry": 4.0, "rotation": 90.0},
+            "effect": {"kind": "composite", "color": {"red": 0, "green": 0, "blue": 255}}
+        }
+    ]);
+    cli_ok(
+        dir.path(),
+        &json!({
+            "action": "save_masks",
+            "path": masks_path.to_str().unwrap(),
+            "masks": masks_def,
+        }),
+    );
+    let loaded = cli_ok(
+        dir.path(),
+        &json!({"action": "load_masks", "path": masks_path.to_str().unwrap()}),
+    );
+    let loaded_masks = loaded["masks"].as_array().unwrap();
+    assert_eq!(loaded_masks.len(), 2);
+    assert_eq!(loaded_masks[1]["rotation"], 90.0);
+    assert_eq!(loaded_masks[1]["ellipse"]["rotation"], 90.0);
+
+    // Apply the reloaded rotated masks onto the real rotating clip.
+    let rendered = dir.join("rotated-out.mov");
+    let applied = cli_ok(
+        dir.path(),
+        &json!({
+            "action": "apply",
+            "source": src.to_str().unwrap(),
+            "output": rendered.to_str().unwrap(),
+            "masks_file": masks_path.to_str().unwrap(),
+            "track_file": track_path.to_str().unwrap(),
+        }),
+    );
+    let rect_report = &applied["masks"][0];
+    // A 20x20 square covers ~400 px on every frame; if it had collapsed to zero
+    // width at 45 deg its area would plummet.
+    assert!(
+        rect_report["covered_mean"].as_f64().unwrap() > 300.0,
+        "rotated tracked rectangle must keep full area across rotation: {rect_report}"
+    );
+    let ell_report = &applied["masks"][1];
+    assert!(
+        (ell_report["rotation_deg"].as_f64().unwrap() - 90.0).abs() < 1e-6,
+        "rotated ellipse must report 90 deg rotation: {ell_report}"
+    );
+
+    // Decode frame 5 (45-degree rotated square + 90-degree rotated ellipse) directly!
+    let tracks = mp4::read_tracks(&rendered).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    let mut file = fs::File::open(&rendered).unwrap();
+    let raw5 = mp4::read_sample(&mut file, video, 5).unwrap();
+    let px5 = unpack_b64a_frame(&raw5);
+
+    // 1. Tracked rectangle rotated ~45 deg around (48, 32):
+    //    - Top diamond tip at (48, 20) (distance 12 from center, outside axis-aligned
+    //      [38..58]x[22..42]!) MUST be red!
+    //    - Old axis-aligned corner at (39, 23) (outside rotated diamond) MUST NOT be red!
+    let tip = px5[20 * WIDTH + 48];
+    assert!(
+        tip[1] > 50_000 && tip[2] < 10_000 && tip[3] < 10_000,
+        "45-deg rotated rectangle tip (48,20) must be composited red, got {tip:?}"
+    );
+    let old_corner = px5[23 * WIDTH + 39];
+    assert!(
+        old_corner[1] < 35_000,
+        "old axis-aligned corner (39,23) should be outside 45-deg diamond, got {old_corner:?}"
+    );
+
+    // 2. Elongated ellipse (cx=16, cy=32, rx=14, ry=4) rotated 90 deg:
+    //    - Vertical major tip at (16, 43) MUST be blue!
+    //    - Old horizontal tip at (27, 32) MUST NOT be blue!
+    let v_tip = px5[43 * WIDTH + 16];
+    assert!(
+        v_tip[3] > 50_000 && v_tip[1] < 10_000 && v_tip[2] < 10_000,
+        "90-deg rotated ellipse vertical tip (16,43) must be blue, got {v_tip:?}"
+    );
+    let old_h_tip = px5[32 * WIDTH + 27];
+    assert!(
+        old_h_tip[3] < 35_000,
+        "90-deg rotated ellipse old horizontal tip (27,32) must stay unmasked, got {old_h_tip:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 10. Memory budget accounting, checked worker allocation, and YOLO mode
+// ---------------------------------------------------------------------------
+
+fn set_setting(data_dir: &Path, key: &str, value: &str) {
+    let out = bin_cmd(data_dir)
+        .args(["--settings-set", &format!("{key}={value}")])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "failed to set {key}={value}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn memory_budget_is_enforced_in_standard_mode_and_lifted_in_yolo_mode() {
+    let dir = ScratchDir::new("budget");
+    let fixture = fixture(dir.path());
+
+    // 1. An absurd worker request (1B workers) in Standard mode must be cleanly
+    //    refused by the memory budget before allocating or spawning threads.
+    let err = cli_err(
+        dir.path(),
+        &json!({
+            "action": "track",
+            "source": fixture.avi.to_str().unwrap(),
+            "points": [{"id": "corner", "x": ANCHOR_X, "y": ANCHOR_Y}],
+            "workers": 1_000_000_000u64,
+        }),
+    );
+    assert!(
+        err.contains("memory") || err.contains("budget") || err.contains("overflow"),
+        "expected memory budget refusal for 1B workers, got: {err}"
+    );
+
+    // 2. Configure a tight runtime ceiling (64 KiB) in Standard mode: both
+    //    track and apply must refuse truthfully and leave no partial output.
+    set_setting(dir.path(), "memory_budget.mode", "standard");
+    set_setting(dir.path(), "memory_budget.ceiling_bytes", "65536");
+
+    let track_err = cli_err(
+        dir.path(),
+        &json!({
+            "action": "track",
+            "source": fixture.avi.to_str().unwrap(),
+            "points": [{"id": "corner", "x": ANCHOR_X, "y": ANCHOR_Y}],
+            "workers": 1,
+        }),
+    );
+    assert!(
+        track_err.contains("memory") || track_err.contains("budget"),
+        "tight ceiling must refuse track truthfully: {track_err}"
+    );
+
+    let blocked_out = dir.join("blocked-by-budget.mp4");
+    let apply_err = cli_err(
+        dir.path(),
+        &json!({
+            "action": "apply",
+            "source": fixture.avi.to_str().unwrap(),
+            "output": blocked_out.to_str().unwrap(),
+            "masks": [{
+                "id": "spot",
+                "shape": "rectangle",
+                "rect": {"x": 28, "y": 24, "width": 10, "height": 10},
+                "effect": {"kind": "composite", "color": {"red": 255, "green": 0, "blue": 0}}
+            }],
+            "workers": 1,
+        }),
+    );
+    assert!(
+        apply_err.contains("memory") || apply_err.contains("budget"),
+        "tight ceiling must refuse apply truthfully: {apply_err}"
+    );
+    assert!(
+        !blocked_out.exists(),
+        "budget-refused apply must not create a partial output file"
+    );
+
+    // 3. Switching to YOLO mode lifts software memory budget ceilings while
+    //    honoring an explicitly requested worker count (no arbitrary hard cap).
+    set_setting(dir.path(), "memory_budget.mode", "yolo");
+    let yolo_out = dir.join("yolo-ok.mp4");
+    let applied = cli_ok(
+        dir.path(),
+        &json!({
+            "action": "apply",
+            "source": fixture.avi.to_str().unwrap(),
+            "output": yolo_out.to_str().unwrap(),
+            "masks": [{
+                "id": "spot",
+                "shape": "rectangle",
+                "rect": {"x": 28, "y": 24, "width": 10, "height": 10},
+                "effect": {"kind": "composite", "color": {"red": 255, "green": 0, "blue": 0}}
+            }],
+            "workers": 4,
+        }),
+    );
+    assert_eq!(applied["resource_mode"], "yolo");
+    assert_eq!(applied["workers"], 4);
+    assert_eq!(applied["streaming"], true);
+    assert!(applied["reserved_bytes"].as_u64().unwrap() > 0);
+    assert!(yolo_out.is_file());
 }

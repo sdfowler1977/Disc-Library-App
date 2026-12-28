@@ -218,6 +218,17 @@ impl Drop for Server {
     }
 }
 #[test]
+fn served_audio_measurements_keep_cli_precision() {
+    // A result may pass through both the operation and the RPC envelope.
+    let peak = -15.405027966107253_f64;
+    let measurement = json!({"tracks": [{"true_peak_after_dbtp": peak}]});
+    let operation: Value = serde_json::from_str(&measurement.to_string()).unwrap();
+    let envelope = json!({"structuredContent": operation});
+    let reply: Value = serde_json::from_str(&envelope.to_string()).unwrap();
+    assert_eq!(reply["structuredContent"], measurement);
+}
+
+#[test]
 fn commands_and_served_operations_share_settings_and_results() {
     let dir = Path::new("bloat/tmp").join(format!(
         "disc-studio-{}-{}",
@@ -492,6 +503,20 @@ fn commands_and_served_operations_share_settings_and_results() {
             }
         }
         assert_eq!(actual, expected, "{name}: {served}");
+        if name == "audio_loudness" {
+            // The output meter must describe the exact floating-point WAV
+            // samples that a subsequent operation reads back.
+            let measured = cli(&dir, &[
+                "--audio-loudness",
+                &json!({"source": served_path, "output": dir.join("measured.wav"),
+                    "dialogue": false, "limit": false}).to_string(),
+            ]);
+            let detail = &measured["detail"];
+            assert!(detail["true_peak_before_dbtp"].is_number());
+            assert!(detail["measured_lufs"].is_number());
+            assert_eq!(detail["true_peak_before_dbtp"], output["detail"]["true_peak_after_dbtp"]);
+            assert_eq!(detail["measured_lufs"], output["detail"]["output_lufs"]);
+        }
     }
     for track in [9, 10, 12, i64::MAX] {
         assert_eq!(call("audio_mute", json!({"track":track}))["isError"], false);

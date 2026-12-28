@@ -83,9 +83,16 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         } else if screen == "operations" || screen.starts_with("operations-") {
             a.page = Page::Operations;
             if let Some(operation) = screen.strip_prefix("operations-") {
-                let kind = if operation == "render" { "render_queue" } else { operation };
+                let kind = match operation {
+                    "render" => "render_queue",
+                    "autopilot-plan" => "autopilot",
+                    _ => operation,
+                };
                 if let Some(index) = operation_names().iter().position(|name| *name == kind) {
                     let _ = a.operation_action(&format!("op:kind:{kind}"));
+                    if operation == "autopilot-plan" {
+                        a.operation_action("op:action:plan")?;
+                    }
                     a.operation.choices_page = index / 4;
                 }
             }
@@ -161,8 +168,31 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
         c.save_snapshot(p, screen);
         return Ok(());
     }
+    if let Err(error) = a.offer_recording_recovery() {
+        a.status = format!("Recording recovery: {error}");
+    }
     disc_os_ffi::fs::install_shutdown_handler();
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     crate::output_projector::restore_saved_layouts();
+    let _schedule_worker = crate::radio_podcast::ScheduleWorker::start(
+        "native_ui",
+        crate::radio_podcast::default_schedule_poll_interval(),
+    );
+    if a.studio_settings
+        .get_bool("output.tray_replay_enabled")
+        .unwrap_or(true)
+    {
+        let _ = a
+            .tray_replay
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .show_tray();
+    }
+    let _radio_podcast_scheduler = crate::radio_podcast::SchedulerGuard::start(
+        crate::queue::home(),
+        crate::radio_podcast::DEFAULT_SCHEDULER_POLL_MS,
+    );
+    let _radio_recorder_scheduler = crate::radio_recorder::attach_global_scheduler_default();
     {
         let poll_ms = crate::bridge::configured_broadcast_schedule_poll_ms();
         let mode = crate::engine_cli::effective_memory_budget_policy()
@@ -205,12 +235,40 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         dirty = true
                     }
                     cursor(ix.is_some());
+                    if msg.id == 0x200
+                        && (a.preview_pointer_drag(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_drag(&c, a.hover.0, a.hover.1))
+                    {
+                        dirty = true;
+                    }
                     if msg.id == 0x201 {
-                        down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
-                        down_pt = a.hover;
+                        if a.preview_pointer_press(&c, a.hover.0, a.hover.1)
+                            || a.spectral_pointer_press(&c, a.hover.0, a.hover.1)
+                        {
+                            down = None;
+                            dirty = true;
+                        } else {
+                            down = ix.and_then(|i| a.hits.get(i)).map(|h| h.action.clone());
+                            down_pt = a.hover;
+                        }
+                    }
+                    if msg.id == 0x200 && down.as_deref() == Some("op:ab:split") {
+                        if let Some(view) = a.operation.ab_view.as_mut() {
+                            let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                            a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            dirty = true;
+                        }
                     }
                     if msg.id == 0x202 {
-                        if down.as_deref() == Some("cap_overlay_preview")
+                        if a.preview_pointer_release() || a.spectral_pointer_release() {
+                            dirty = true;
+                        } else if down.as_deref() == Some("op:ab:split") {
+                            if let Some(view) = a.operation.ab_view.as_mut() {
+                                let ratio = view.comparison.drag_to(a.hover.0, view.viewport.place(&c).rect);
+                                a.operation.fields.insert("split_ratio".into(), ratio.to_string());
+                            }
+                            dirty = true;
+                        } else if down.as_deref() == Some("cap_overlay_preview")
                             && ((a.hover.0 - down_pt.0).abs() >= 4
                                 || (a.hover.1 - down_pt.1).abs() >= 4)
                         {
@@ -318,6 +376,8 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                                 13 if a.page == Page::Settings && a.accelerator_editing.is_some() => {
                                     if let Err(error) = a.commit_accelerator_edit() { a.status = error; }
                                 }
+                                37 if a.preview_view_command("pv:step_back") => {}
+                                39 if a.preview_view_command("pv:step_forward") => {}
                                 9 | 13 | 32 if msg.wp == 9 || a.focus < a.hits.len() => {
                                     hit = keyboard_target(&mut a, msg.wp, shift);
                                 }
@@ -365,7 +425,7 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
                         } else if a.page == Page::Operations {
                             a.operation.preview = None;
                             a.operation.last_response = None;
-                            a.operation.menu_frame = None;
+                            a.operation.picture_frame = None;
                             a.operation.job_page = 0;
                             a.operation.result = format!("Error: {}", a.status);
                         } else if !matches!(
@@ -487,13 +547,21 @@ pub fn run(mut skip_disc: Option<&str>, snapshot: Option<&str>, screen: &str) ->
             16
         }));
     }
+    if a.has_active_capture() {
+        a.stop_real_capture();
+    }
+    a.tray_replay
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .hide_tray();
     crate::broadcast_capture::stop_all_schedule_runners();
     if crate::output_projector::has_session_activity() {
         crate::output_projector::save_layouts_on_exit();
         crate::output_projector::close_all_native_windows_on_exit();
     }
     crate::dvd_remote_window::close_active_window();
-    Ok(())
+    crate::desktop_audio_loopback::shutdown();
+    crate::per_app_audio::shutdown()
 }
 #[cfg(target_os = "linux")]
 fn sync_wayland_text_input(win: H, app: &App) -> bool {

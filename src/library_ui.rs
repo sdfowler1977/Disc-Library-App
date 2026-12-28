@@ -124,8 +124,10 @@ struct Librarian {
     formats_view: bool,
     library_view: bool,
     convert_view: bool,
+    profiles: ProfilePanel,
     convert_src: String,
     convert_out: String,
+    convert_suggestion: String,
     convert_format: usize,
     convert_lossless: bool,
     convert_height: u32,
@@ -178,25 +180,29 @@ impl App {
         let src = PathBuf::from(src_str);
         let fmt = crate::file_convert::TargetFormat::ALL
             [self.lib.convert_format.min(crate::file_convert::TargetFormat::ALL.len() - 1)];
+        let extension = if self.lib.profiles.open {
+            self.lib.profiles.preset.container.as_str()
+        } else { fmt.extension() };
         let out = if src.is_dir() {
             let name = src
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("batch");
-            src.with_file_name(format!("{name}-{}", fmt.extension()))
+            src.with_file_name(format!("{name}-{extension}"))
         } else {
-            let candidate = src.with_extension(fmt.extension());
+            let candidate = src.with_extension(extension);
             if candidate == src {
                 let stem = src
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("converted");
-                src.with_file_name(format!("{stem}-converted.{}", fmt.extension()))
+                src.with_file_name(format!("{stem}-converted.{extension}"))
             } else {
                 candidate
             }
         };
         self.lib.convert_out = out.display().to_string();
+        self.lib.convert_suggestion.clone_from(&self.lib.convert_out);
     }
 
     fn open_converter_with(&mut self, source: Option<PathBuf>) {
@@ -669,6 +675,9 @@ impl App {
             };
             return self.library_worker("scan");
         }
+        if self.lib.convert_view && k.starts_with("convert-profile:") {
+            return self.profile_action(&k["convert-profile:".len()..]);
+        }
         if k == "convert" || k.starts_with("convert-") {
             match k {
                 "convert" => {
@@ -711,6 +720,9 @@ impl App {
                     self.lib.convert_audio_track = (self.lib.convert_audio_track + 1).min(15);
                 }
                 "convert-run" => {
+                    if self.lib.profiles.open {
+                        return self.start_profile_job(false);
+                    }
                     if self.lib.convert_job.is_some() {
                         return Err("A conversion is already running.".into());
                     }
@@ -836,7 +848,8 @@ impl App {
             }
             return Ok(());
         }
-        if self.lib.convert_view && matches!(k, "edit:convert-src" | "edit:convert-out") {
+        if self.lib.convert_view && (matches!(k, "edit:convert-src" | "edit:convert-out")
+            || k.strip_prefix("edit:").is_some_and(|key| self.lib.profiles.fields.contains_key(key))) {
             self.lib.field = k[5..].into();
             self.all = true;
             return Ok(());
@@ -1780,13 +1793,16 @@ impl App {
                 true,
                 WHITE,
             );
+            self.btn(c, right - 378, t + 17, 132, 34, "lib:convert-profile:toggle",
+                if self.lib.profiles.open { "File formats" } else { "Batch profiles" }, 0);
             self.btn(c, right - 236, t + 17, 130, 34, "lib:resync", "Audio Resync", 2);
             self.btn(c, right - 96, t + 17, 96, 34, "lib:convert-back", "Back", 0);
             c.txt(
                 x,
                 t + 58,
                 span,
-                "Pure-Rust lossless remux, AI 1080p/2K/4K/8K upscale, 24-bit compressed FLAC/WAV & EBU R128 mastering.",
+                if self.lib.profiles.open { "Choose a goal for one movie or a folder. Professional controls keep the same automatic options." }
+                else { "Pure-Rust lossless remux, AI 1080p/2K/4K/8K upscale, 24-bit compressed FLAC/WAV & EBU R128 mastering." },
                 14,
                 false,
                 SOFT,
@@ -1836,6 +1852,10 @@ impl App {
                 "Output path updates automatically when you pick a target format",
             );
 
+            if self.lib.profiles.open {
+                self.profile_panel(c, x, t, span, bottom);
+                return;
+            }
             c.txt(x, t + 232, span, "Target format", 13, true, CYAN);
             let fmt_count = crate::file_convert::TargetFormat::ALL.len() as i32;
             let gap = 8;
@@ -2515,7 +2535,7 @@ impl App {
                 x,
                 t + 19,
                 span - 120,
-                "Lossless Audio Resync (Premiere-Style)",
+                "Lossless Audio Resync",
                 24,
                 true,
                 WHITE,
@@ -3959,7 +3979,7 @@ fn dialog_and_advanced_controls_stay_inside_the_window() {
     for (name, page, adv) in screens {
         a.page = page;
         a.adv_open = adv;
-        a.edit.extra.capture_mode = if name == "capture-professional" { "professional" } else { "basic" }.into();
+        a.edit.extra.capture_mode = if name == "capture-professional" { "professional" } else { "standard" }.into();
         for (label, w, h) in sizes {
             let mut c = Canvas::new(w, h);
             a.draw(&mut c);

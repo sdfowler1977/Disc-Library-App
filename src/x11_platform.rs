@@ -37,6 +37,22 @@ thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
 pub(crate) fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
+pub(crate) fn ensure_display() -> Option<P> {
+    let d = state(|s| s.d);
+    if !d.is_null() {
+        return Some(d);
+    }
+    let opened = ffi::safe_XOpenDisplay(null_mut());
+    if opened.is_null() {
+        None
+    } else {
+        state(|s| s.d = opened);
+        Some(opened)
+    }
+}
+pub(crate) fn display_and_window(win: H) -> (P, H) {
+    state(|s| (s.d, if win > 1 { win } else { s.window }))
+}
 pub(crate) fn create(
     title: &str,
     hidden: bool,
@@ -257,6 +273,17 @@ pub(crate) fn GetClientRect(w: H, r: &mut Rect) {
         }
     })
 }
+pub(crate) fn focus_window(w: H) {
+    if w == 0 {
+        return;
+    }
+    state(|s| {
+        if !s.d.is_null() {
+            ffi::safe_XMapWindow(s.d, w);
+            ffi::safe_XFlush(s.d);
+        }
+    });
+}
 pub(crate) fn cursor(hand: bool) {
     state(|s| {
         let c = if hand { s.hand } else { s.arrow };
@@ -292,7 +319,7 @@ pub(crate) fn TranslateMessage(_m: &Msg) {
 pub(crate) fn DispatchMessageW(_m: &Msg) {
     state(|s| s.text = None)
 }
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key(hwnd: H, wp: usize) {
     state(|s| {
         s.pending.push_back(Msg {
@@ -303,7 +330,7 @@ pub(crate) fn test_key(hwnd: H, wp: usize) {
         })
     })
 }
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_key_chord(
     hwnd: H,
     wp: usize,
@@ -617,12 +644,12 @@ pub(crate) fn sync_global_hotkeys(
     })
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_set_window_focused(focused: bool) {
     state(|s| s.focused = focused)
 }
 
-#[cfg(test)]
+#[doc(hidden)]
 pub(crate) fn test_global_hotkey(
     hwnd: H,
     wp: usize,

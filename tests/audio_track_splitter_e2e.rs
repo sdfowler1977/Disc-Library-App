@@ -211,8 +211,58 @@ fn operation_envs() -> [&'static str; 8] {
     ]
 }
 
+#[cfg(windows)]
+fn normalize_windows_json_arg(arg: &str) -> String {
+    let trimmed = arg.trim_start();
+    if !trimmed.starts_with('{') || serde_json::from_str::<Value>(arg).is_ok() {
+        return arg.to_owned();
+    }
+    // Several test calls interpolate `Path::display()` directly into raw JSON
+    // templates. On Windows those paths contain unescaped `\` separators.
+    let mut out = String::with_capacity(arg.len() + 32);
+    let mut chars = arg.chars().peekable();
+    let mut in_str = false;
+    while let Some(ch) = chars.next() {
+        if ch == '"' {
+            in_str = !in_str;
+            out.push(ch);
+        } else if in_str && ch == '\\' {
+            match chars.peek().copied() {
+                Some('"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') => {
+                    // Only treat as an already-valid escape when it is not a
+                    // Windows path segment like `\target` or `\build` or `\files`.
+                    // A Windows drive path contains `:\` earlier in the string;
+                    // escaping every lone `\` inside JSON strings that failed
+                    // initial JSON parsing restores the exact literal path.
+                    out.push('\\');
+                    out.push('\\');
+                }
+                _ => {
+                    out.push('\\');
+                    out.push('\\');
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    if serde_json::from_str::<Value>(&out).is_ok() {
+        out
+    } else {
+        arg.to_owned()
+    }
+}
+
 fn command(data: &Path, args: &[&str], envs: &[(&str, &str)]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
+    #[cfg(windows)]
+    let normalized: Vec<String> = args
+        .iter()
+        .map(|a| normalize_windows_json_arg(a))
+        .collect();
+    #[cfg(windows)]
+    command.args(&normalized).env("DISC_LIBRARY_DATA", data);
+    #[cfg(not(windows))]
     command.args(args).env("DISC_LIBRARY_DATA", data);
     for name in operation_envs() {
         command.env_remove(name);
@@ -405,7 +455,11 @@ fn analyze_pins_silence_and_fade_boundaries() {
     let faded_pair = faded_pair_wav(root);
     let input = live_set.display().to_string();
 
-    let answer = split_request(root, &[&format!(r#"{{"action":"analyze","input":"{input}"}}"#)], &[]);
+    let answer = split_request(
+        root,
+        &[&json!({"action": "analyze", "input": input}).to_string()],
+        &[],
+    );
     assert_eq!(answer["action"], json!("analyze"));
     assert_eq!(answer["input"], json!(input));
     assert_eq!(answer["format"], json!("wav"));
@@ -447,7 +501,7 @@ fn analyze_pins_silence_and_fade_boundaries() {
     let faded_input = faded_pair.display().to_string();
     let faded = split_request(
         root,
-        &[&format!(r#"{{"action":"analyze","input":"{faded_input}"}}"#)],
+        &[&json!({"action": "analyze", "input": faded_input}).to_string()],
         &[],
     );
     assert_eq!(faded["track_count"], json!(2));
@@ -460,9 +514,7 @@ fn analyze_pins_silence_and_fade_boundaries() {
 
     let faded_off = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"analyze","input":"{faded_input}","detect_fades":false}}"#
-        )],
+        &[&json!({"action": "analyze", "input": faded_input, "detect_fades": false}).to_string()],
         &[],
     );
     assert_eq!(faded_off["track_count"], json!(1));
@@ -482,10 +534,14 @@ fn split_writes_files_track_sheet_and_round_trips() {
     // FLAC delivery: three numbered files plus a track sheet.
     let answer = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"flac","track_sheet":true}}"#,
-            root.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": root.display().to_string(),
+            "output_format": "flac",
+            "track_sheet": true
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(answer["action"], json!("split"));
@@ -520,7 +576,7 @@ fn split_writes_files_track_sheet_and_round_trips() {
         let path = written.display().to_string();
         let round = split_request(
             root,
-            &[&format!(r#"{{"action":"analyze","input":"{path}"}}"#)],
+            &[&json!({"action": "analyze", "input": path}).to_string()],
             &[],
         );
         assert_eq!(round["format"], json!("flac"));
@@ -550,10 +606,13 @@ fn split_writes_files_track_sheet_and_round_trips() {
     let ogg_dir = root.join("ogg");
     let ogg = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{faded_input}","output_dir":"{}","output_format":"ogg"}}"#,
-            ogg_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": faded_input,
+            "output_dir": ogg_dir.display().to_string(),
+            "output_format": "ogg"
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(ogg["track_count"], json!(2));
@@ -571,7 +630,7 @@ fn split_writes_files_track_sheet_and_round_trips() {
         let path = file["path"].as_str().expect("the path is reported").to_owned();
         let round = split_request(
             root,
-            &[&format!(r#"{{"action":"analyze","input":"{path}"}}"#)],
+            &[&json!({"action": "analyze", "input": path}).to_string()],
             &[],
         );
         assert_eq!(round["format"], json!("ogg"));
@@ -586,10 +645,13 @@ fn split_writes_files_track_sheet_and_round_trips() {
     let wav_dir = root.join("source");
     let source = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"source"}}"#,
-            wav_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": wav_dir.display().to_string(),
+            "output_format": "source"
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(source["output_format"], json!("wav"));
@@ -603,17 +665,19 @@ fn split_writes_files_track_sheet_and_round_trips() {
     let fresh = root.join("fresh-dir");
     let created = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}"}}"#,
-            fresh.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": fresh.display().to_string()
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(created["track_count"], json!(3));
     assert!(fresh.is_dir(), "the output directory is created");
 
     // The action-then-body command line form reaches the same operation.
-    let body = format!(r#"{{"input":"{input}"}}"#);
+    let body = json!({"input": input}).to_string();
     let staged = cli_ok(root, &["--audio-track-splitter", "analyze", &body], &[]);
     assert_eq!(staged["track_count"], json!(3));
 }
@@ -627,10 +691,13 @@ fn tag_round_trip_writes_merges_and_strips() {
     let flac_dir = root.join("tagged");
     let split = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"flac"}}"#,
-            flac_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": flac_dir.display().to_string(),
+            "output_format": "flac"
+        })
+        .to_string()],
         &[],
     );
     let first = Path::new(split["files"][0]["path"].as_str().expect("the first file"));
@@ -646,10 +713,12 @@ fn tag_round_trip_writes_merges_and_strips() {
     // the new title and artist are written.
     let tagged = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","tags":{{"title":"Song One","artist":"Performer"}}}}"#,
-            first.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": first.display().to_string(),
+            "tags": {"title": "Song One", "artist": "Performer"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(tagged["tagged"], json!(true));
@@ -670,10 +739,12 @@ fn tag_round_trip_writes_merges_and_strips() {
     // would otherwise persist as TITLE no longer survives.
     let stripped = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","write_tags":false}}"#,
-            first.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": first.display().to_string(),
+            "write_tags": false
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(stripped["tagged"], json!(true));
@@ -683,10 +754,12 @@ fn tag_round_trip_writes_merges_and_strips() {
     // Re-tagging after the strip writes only the requested fields.
     let retagged = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","tags":{{"title":"Song One"}}}}"#,
-            first.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": first.display().to_string(),
+            "tags": {"title": "Song One"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(retagged["fields_written"], json!(1));
@@ -697,11 +770,13 @@ fn tag_round_trip_writes_merges_and_strips() {
     let copy = root.join("tagged-copy.flac");
     let copied = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"album":"Live Set"}}}}"#,
-            first.display(),
-            copy.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": first.display().to_string(),
+            "output": copy.display().to_string(),
+            "tags": {"album": "Live Set"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(copied["tagged"], json!(true));
@@ -714,9 +789,12 @@ fn tag_round_trip_writes_merges_and_strips() {
     // success.
     let wav = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{input}","tags":{{"title":"x"}}}}"#
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": input,
+            "tags": {"title": "x"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(wav["tagged"], json!(false));
@@ -729,19 +807,24 @@ fn tag_round_trip_writes_merges_and_strips() {
     // The OGG delivery strips just as cleanly.
     let ogg = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"ogg"}}"#,
-            root.join("ogg-tags").display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": root.join("ogg-tags").display().to_string(),
+            "output_format": "ogg"
+        })
+        .to_string()],
         &[],
     );
     let ogg_first = Path::new(ogg["files"][0]["path"].as_str().expect("the first ogg"));
     let ogg_tagged = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","tags":{{"title":"T1"}}}}"#,
-            ogg_first.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": ogg_first.display().to_string(),
+            "tags": {"title": "T1"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(ogg_tagged["tagged"], json!(true));
@@ -749,10 +832,12 @@ fn tag_round_trip_writes_merges_and_strips() {
     assert_eq!(ogg_tagged["fields_written"], json!(3));
     let ogg_stripped = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","write_tags":false}}"#,
-            ogg_first.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": ogg_first.display().to_string(),
+            "write_tags": false
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(ogg_stripped["fields_written"], json!(0));
@@ -761,7 +846,7 @@ fn tag_round_trip_writes_merges_and_strips() {
     let ogg_path = ogg_first.display().to_string();
     let round = split_request(
         root,
-        &[&format!(r#"{{"action":"analyze","input":"{ogg_path}"}}"#)],
+        &[&json!({"action": "analyze", "input": ogg_path}).to_string()],
         &[],
     );
     assert_eq!(round["format"], json!("ogg"));
@@ -784,7 +869,7 @@ fn strict_json_refuses_unknown_fields_and_actions() {
         root,
         &[
             "--audio-track-splitter",
-            &format!(r#"{{"action":"analyze","input":"{input}","bogus":1}}"#),
+            &json!({"action": "analyze", "input": input, "bogus": 1}).to_string(),
         ],
         &[],
     );
@@ -807,7 +892,7 @@ fn strict_json_refuses_unknown_fields_and_actions() {
         root,
         &[
             "--audio-track-splitter",
-            &format!(r#"{{"action":"tag","input":"{input}","title":"x"}}"#),
+            &json!({"action": "tag", "input": input, "title": "x"}).to_string(),
         ],
         &[],
     );
@@ -832,7 +917,7 @@ fn strict_json_refuses_unknown_fields_and_actions() {
         root,
         &[
             "--audio-track-splitter",
-            &format!(r#"{{"action":"analyze","input":"{input}","manual_splits":[-1]}}"#),
+            &json!({"action": "analyze", "input": input, "manual_splits": [-1]}).to_string(),
         ],
         &[],
     );
@@ -849,7 +934,7 @@ fn strict_json_refuses_unknown_fields_and_actions() {
     ] {
         let missing = cli_fails(
             root,
-            &["--audio-track-splitter", &format!(r#"{{"action":"{action}"}}"#)],
+            &["--audio-track-splitter", &json!({"action": action}).to_string()],
             &[],
         );
         assert!(
@@ -863,7 +948,8 @@ fn strict_json_refuses_unknown_fields_and_actions() {
         root,
         &[
             "--audio-track-splitter",
-            &format!(r#"{{"action":"analyze","input":"{}"}}"#, root.join("absent.wav").display()),
+            &json!({"action": "analyze", "input": root.join("absent.wav").display().to_string()})
+                .to_string(),
         ],
         &[],
     );
@@ -886,8 +972,9 @@ fn saved_settings_and_requests_merge_in_order() {
     let root = scratch.path();
     let faded_pair = faded_pair_wav(root);
     let faded_input = faded_pair.display().to_string();
+    let faded_json = serde_json::to_string(&faded_input).unwrap();
     let analyze = |extra: &str| {
-        format!(r#"{{"action":"analyze","input":"{faded_input}"{extra}}}"#)
+        format!(r#"{{"action":"analyze","input":{faded_json}{extra}}}"#)
     };
 
     // A saved setting replaces the built-in default.
@@ -977,8 +1064,9 @@ fn manual_points_move_the_boundary_they_land_on() {
     let root = scratch.path();
     let live_set = live_set_wav(root);
     let input = live_set.display().to_string();
+    let input_json = serde_json::to_string(&input).unwrap();
     let analyze = |points: &str| {
-        format!(r#"{{"action":"analyze","input":"{input}","manual_splits":{points}}}"#)
+        format!(r#"{{"action":"analyze","input":{input_json},"manual_splits":{points}}}"#)
     };
 
     // A point inside a detected gap moves that cut to the point and labels
@@ -1230,10 +1318,13 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     let opus_dir = root.join("opus-out");
     let opus_split = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"opus"}}"#,
-            opus_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": opus_dir.display().to_string(),
+            "output_format": "opus"
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(opus_split["output_format"], json!("opus"));
@@ -1254,11 +1345,13 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     let opus_tagged_path = root.join("retagged.opus");
     let opus_tagged = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Opus Track","artist":"Studio Band"}}}}"#,
-            opus_first.display(),
-            opus_tagged_path.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": opus_first.display().to_string(),
+            "output": opus_tagged_path.display().to_string(),
+            "tags": {"title": "Opus Track", "artist": "Studio Band"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(opus_tagged["tagged"], json!(true));
@@ -1280,11 +1373,13 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     let opus_source_dir = root.join("opus-source-split");
     let opus_resplit = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"source"}}"#,
-            opus_tagged_path.display(),
-            opus_source_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": opus_tagged_path.display().to_string(),
+            "output_dir": opus_source_dir.display().to_string(),
+            "output_format": "source"
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(opus_resplit["output_format"], json!("opus"));
@@ -1298,10 +1393,13 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     let m4a_dir = root.join("m4a-out");
     let m4a_split = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}","output_format":"m4a"}}"#,
-            m4a_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": m4a_dir.display().to_string(),
+            "output_format": "m4a"
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(m4a_split["output_format"], json!("m4a"));
@@ -1309,11 +1407,13 @@ fn opus_and_m4a_preserve_codec_and_existing_tags_on_split_and_tag() {
     let m4a_tagged_path = root.join("retagged.m4a");
     let m4a_tagged = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"M4A Cut","album":"Sessions"}}}}"#,
-            m4a_first.display(),
-            m4a_tagged_path.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": m4a_first.display().to_string(),
+            "output": m4a_tagged_path.display().to_string(),
+            "tags": {"title": "M4A Cut", "album": "Sessions"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(m4a_tagged["tagged"], json!(true));
@@ -1417,7 +1517,7 @@ fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
 
     let analyzed = split_request(
         root,
-        &[&format!(r#"{{"action":"analyze","input":"{mkv_input}"}}"#)],
+        &[&json!({"action": "analyze", "input": mkv_input}).to_string()],
         &[],
     );
     assert_eq!(analyzed["format"], json!("mkv"));
@@ -1433,10 +1533,13 @@ fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
     let split_dir = root.join("pcm24-split");
     let split = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"split","input":"{mkv_input}","output_dir":"{}","output_format":"source"}}"#,
-            split_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": mkv_input,
+            "output_dir": split_dir.display().to_string(),
+            "output_format": "source"
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(split["output_format"], json!("wav"));
@@ -1446,7 +1549,7 @@ fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
         let p = file["path"].as_str().unwrap();
         let re = split_request(
             root,
-            &[&format!(r#"{{"action":"analyze","input":"{p}"}}"#)],
+            &[&json!({"action": "analyze", "input": p}).to_string()],
             &[],
         );
         assert_eq!(re["format"], json!("wav"));
@@ -1491,11 +1594,13 @@ fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
 
     let vorbis_tagged = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"NewVorbisTitle"}}}}"#,
-            vorbis_in.display(),
-            vorbis_out.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": vorbis_in.display().to_string(),
+            "output": vorbis_out.display().to_string(),
+            "tags": {"title": "NewVorbisTitle"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(vorbis_tagged["tagged"], json!(true));
@@ -1525,11 +1630,13 @@ fn mkv_pcm_24bit_analyze_split_and_ogg_description_comment_e2e() {
 
     let opus_tagged = split_request(
         root,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"NewOpusTitle"}}}}"#,
-            opus_in.display(),
-            opus_out.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": opus_in.display().to_string(),
+            "output": opus_out.display().to_string(),
+            "tags": {"title": "NewOpusTitle"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(opus_tagged["tagged"], json!(true));
@@ -1602,7 +1709,7 @@ fn settings_set_refuses_request_only_fields_without_poisoning_studio_json() {
     assert_eq!(status_after["defaults"]["detect_fades"], json!(false));
     let analyzed = split_request(
         &data,
-        &[&format!(r#"{{"action":"analyze","input":"{input}"}}"#)],
+        &[&json!({"action": "analyze", "input": input}).to_string()],
         &[],
     );
     assert_eq!(analyzed["track_count"], json!(3));
@@ -1697,11 +1804,13 @@ fn vorbis_totals_survive_tag_operation_regardless_of_comment_order_e2e() {
         fs::write(&flac_in, &flac_bytes).expect("write flac");
         let flac_resp = split_request(
             &data,
-            &[&format!(
-                r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Retagged FLAC"}}}}"#,
-                flac_in.display(),
-                flac_out.display()
-            )],
+            &[&json!({
+                "action": "tag",
+                "input": flac_in.display().to_string(),
+                "output": flac_out.display().to_string(),
+                "tags": {"title": "Retagged FLAC"}
+            })
+            .to_string()],
             &[],
         );
         assert_eq!(flac_resp["tagged"], json!(true));
@@ -1728,11 +1837,13 @@ fn vorbis_totals_survive_tag_operation_regardless_of_comment_order_e2e() {
         fs::write(&ogg_in, &ogg_bytes).expect("write vorbis");
         let ogg_resp = split_request(
             &data,
-            &[&format!(
-                r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Retagged OGG"}}}}"#,
-                ogg_in.display(),
-                ogg_out.display()
-            )],
+            &[&json!({
+                "action": "tag",
+                "input": ogg_in.display().to_string(),
+                "output": ogg_out.display().to_string(),
+                "tags": {"title": "Retagged OGG"}
+            })
+            .to_string()],
             &[],
         );
         assert_eq!(ogg_resp["tagged"], json!(true));
@@ -1758,11 +1869,13 @@ fn vorbis_totals_survive_tag_operation_regardless_of_comment_order_e2e() {
         fs::write(&opus_in, &opus_bytes).expect("write opus");
         let opus_resp = split_request(
             &data,
-            &[&format!(
-                r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"title":"Retagged Opus"}}}}"#,
-                opus_in.display(),
-                opus_out.display()
-            )],
+            &[&json!({
+                "action": "tag",
+                "input": opus_in.display().to_string(),
+                "output": opus_out.display().to_string(),
+                "tags": {"title": "Retagged Opus"}
+            })
+            .to_string()],
             &[],
         );
         assert_eq!(opus_resp["tagged"], json!(true));
@@ -1930,10 +2043,12 @@ fn dotted_settings_reject_invalid_values_and_preserve_studio_json_across_cli_and
     let split_dir = root.join("dotted-valid-split");
     let split_res = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"split","input":"{input}","output_dir":"{}"}}"#,
-            split_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": input,
+            "output_dir": split_dir.display().to_string()
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(split_res["output_format"], json!("flac"));
@@ -2047,7 +2162,7 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
             &data,
             &[
                 "--audio-track-splitter",
-                &format!(r#"{{"action":"analyze","input":"{}"}}"#, bad.display()),
+                &json!({"action": "analyze", "input": bad.display().to_string()}).to_string(),
             ],
             &[],
         );
@@ -2063,10 +2178,12 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
     // 1-frame WAV with manual_splits succeeds cleanly on CLI.
     let one_frame_cli = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"analyze","input":"{}","manual_splits":[0.5]}}"#,
-            wav_1frame.display()
-        )],
+        &[&json!({
+            "action": "analyze",
+            "input": wav_1frame.display().to_string(),
+            "manual_splits": [0.5]
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(one_frame_cli["track_count"], json!(1));
@@ -2100,10 +2217,12 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
     // 1b. Closed schema enforcement for manual_splits named objects across CLI, direct MCP, and wrapped MCP.
     let valid_named_cli = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"analyze","input":"{}","manual_splits":[{{"seconds":1.0}}]}}"#,
-            live_set.display()
-        )],
+        &[&json!({
+            "action": "analyze",
+            "input": live_set.display().to_string(),
+            "manual_splits": [{"seconds": 1.0}]
+        })
+        .to_string()],
         &[],
     );
     assert!(valid_named_cli["track_count"].as_u64().unwrap_or(0) >= 2);
@@ -2111,10 +2230,12 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
         &data,
         &[
             "--audio-track-splitter",
-            &format!(
-                r#"{{"action":"analyze","input":"{}","manual_splits":[{{"seconds":1.0,"bogus":999}}]}}"#,
-                live_set.display()
-            ),
+            &json!({
+                "action": "analyze",
+                "input": live_set.display().to_string(),
+                "manual_splits": [{"seconds": 1.0, "bogus": 999}]
+            })
+            .to_string(),
         ],
         &[],
     );
@@ -2167,11 +2288,13 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
     let m4a_dir = root.join("e2e-m4a");
     let m4a_split = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"m4a"}}"#,
-            live_set.display(),
-            m4a_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": live_set.display().to_string(),
+            "output_dir": m4a_dir.display().to_string(),
+            "output_format": "m4a"
+        })
+        .to_string()],
         &[],
     );
     let m4a_track = Path::new(m4a_split["files"][0]["path"].as_str().unwrap());
@@ -2189,10 +2312,12 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
     let mdat_before = find_mdat(&fs::read(m4a_track).unwrap());
     let m4a_tag_res = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","tags":{{"title":"Exact Mdat"}}}}"#,
-            m4a_track.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": m4a_track.display().to_string(),
+            "tags": {"title": "Exact Mdat"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(m4a_tag_res["tagged"], json!(true));
@@ -2206,31 +2331,37 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
     let mp2_dir = root.join("e2e-mp2");
     let mp2_split = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"mp2"}}"#,
-            live_set.display(),
-            mp2_dir.display()
-        )],
+        &[&json!({
+            "action": "split",
+            "input": live_set.display().to_string(),
+            "output_dir": mp2_dir.display().to_string(),
+            "output_format": "mp2"
+        })
+        .to_string()],
         &[],
     );
     let mp2_track = Path::new(mp2_split["files"][0]["path"].as_str().unwrap());
     let mp2_tag = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","tags":{{"title":"Layer Two Track"}}}}"#,
-            mp2_track.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": mp2_track.display().to_string(),
+            "tags": {"title": "Layer Two Track"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(mp2_tag["tagged"], json!(true));
     let mp2_copy = root.join("copy.mp2");
     let mp2_copy_res = split_request(
         &data,
-        &[&format!(
-            r#"{{"action":"tag","input":"{}","output":"{}","tags":{{"artist":"MPEG2"}}}}"#,
-            mp2_track.display(),
-            mp2_copy.display()
-        )],
+        &[&json!({
+            "action": "tag",
+            "input": mp2_track.display().to_string(),
+            "output": mp2_copy.display().to_string(),
+            "tags": {"artist": "MPEG2"}
+        })
+        .to_string()],
         &[],
     );
     assert_eq!(mp2_copy_res["tagged"], json!(true));
@@ -2248,11 +2379,13 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
         &data,
         &[
             "--audio-track-splitter",
-            &format!(
-                r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"wav"}}"#,
-                live_set.display(),
-                tiny_std_dir.display()
-            ),
+            &json!({
+                "action": "split",
+                "input": live_set.display().to_string(),
+                "output_dir": tiny_std_dir.display().to_string(),
+                "output_format": "wav"
+            })
+            .to_string(),
         ],
         &[],
     );
@@ -2268,11 +2401,13 @@ fn remediation_p0_p1_p2_cli_and_live_mcp_e2e() {
         &[
             "--yolo",
             "--audio-track-splitter",
-            &format!(
-                r#"{{"action":"split","input":"{}","output_dir":"{}","output_format":"wav"}}"#,
-                live_set.display(),
-                yolo_dir.display()
-            ),
+            &json!({
+                "action": "split",
+                "input": live_set.display().to_string(),
+                "output_dir": yolo_dir.display().to_string(),
+                "output_format": "wav"
+            })
+            .to_string(),
         ],
         &[],
     );

@@ -23,7 +23,7 @@ fn active_topology() -> ComputeTopology {
         crate::memory_budget::ResourceMode::Performance => MemoryPolicy::Performance,
         crate::memory_budget::ResourceMode::Yolo => MemoryPolicy::Yolo,
     };
-    ComputeTopology::discover(policy, false)
+    ComputeTopology::discover(policy, crate::overrides::accelerators_enabled())
 }
 use std::collections::VecDeque;
 use std::io::Read;
@@ -1768,26 +1768,43 @@ fn channel_mask(channels: usize) -> u32 {
     }
 }
 
-/// Read a wave file.
+/// Read a wave file (standard 32-bit RIFF WAVE or EBU Tech 3306 RF64 WAVE).
 pub fn read_wave(path: &Path) -> R<Soundtrack> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let mut reader = std::io::Cursor::new(bytes.as_slice());
     let mut header = [0u8; 12];
     take(&mut reader, &mut header)?;
-    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+    let is_rf64 = &header[0..4] == b"RF64";
+    if (!is_rf64 && &header[0..4] != b"RIFF") || &header[8..12] != b"WAVE" {
         return Err("The file is not a wave file".into());
     }
     let mut format: Option<(u16, usize, u32, u16)> = None;
     let mut sound: Option<Vec<u8>> = None;
+    let mut ds64_data_size: Option<u64> = None;
     loop {
         let mut chunk = [0u8; 8];
         if reader.read_exact(&mut chunk).is_err() {
             break;
         }
-        let size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as usize;
-        let mut body = vec![0u8; size];
+        let raw_size = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let size_u64 = if is_rf64 && &chunk[0..4] == b"data" && raw_size == u32::MAX {
+            ds64_data_size.ok_or("The RF64 wave file carries no ds64 size for its data chunk")?
+        } else {
+            u64::from(raw_size)
+        };
+        let size = usize::try_from(size_u64)
+            .map_err(|_| "The wave chunk size exceeds host addressable memory")?;
+        let mut body = Vec::new();
+        body.try_reserve_exact(size)
+            .map_err(|e| format!("Could not allocate wave chunk: {e}"))?;
+        body.resize(size, 0);
         take(&mut reader, &mut body)?;
         match &chunk[0..4] {
+            b"ds64" if body.len() >= 28 => {
+                ds64_data_size = Some(u64::from_le_bytes([
+                    body[8], body[9], body[10], body[11], body[12], body[13], body[14], body[15],
+                ]));
+            }
             b"fmt " => format = Some(parse_format(&body)?),
             b"data" => sound = Some(body),
             _ => {}
@@ -1800,6 +1817,167 @@ pub fn read_wave(path: &Path) -> R<Soundtrack> {
     let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
     let body = sound.ok_or("The wave file carries no sound")?;
     decode_samples(&body, channels, rate, bits, code)
+}
+
+/// Stream at most `max_frames` frames from a WAV file without reading the full
+/// file or allocating decoded samples for the full `data` chunk.
+/// Returns `(soundtrack, total_bytes_read_from_disk)`.
+pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)> {
+    use std::io::{Seek, SeekFrom};
+
+    if max_frames == 0 {
+        return Err("Bounded wave read requires max_frames > 0".into());
+    }
+    let mut file =
+        std::fs::File::open(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mut bytes_read = 0u64;
+    let mut header = [0u8; 12];
+    take(&mut file, &mut header)?;
+    bytes_read += 12;
+    if &header[0..4] != b"RIFF" || &header[8..12] != b"WAVE" {
+        return Err("The file is not a wave file".into());
+    }
+    let mut format: Option<(u16, usize, u32, u16)> = None;
+    let mut data_span: Option<(u64, u64)> = None;
+    loop {
+        let mut chunk = [0u8; 8];
+        if file.read_exact(&mut chunk).is_err() {
+            break;
+        }
+        bytes_read += 8;
+        let size = u64::from(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+        let pad = size & 1;
+        match &chunk[0..4] {
+            b"fmt " => {
+                if size > 64 * 1024 {
+                    return Err("The wave format chunk is unexpectedly large".into());
+                }
+                let mut body = vec![0u8; size as usize];
+                take(&mut file, &mut body)?;
+                bytes_read += size;
+                format = Some(parse_format(&body)?);
+                if pad == 1 {
+                    let _ = file.seek(SeekFrom::Current(1));
+                }
+            }
+            b"data" => {
+                let offset = file
+                    .stream_position()
+                    .map_err(|e| format!("Failed to locate wave data chunk: {e}"))?;
+                data_span = Some((offset, size));
+                if format.is_some() {
+                    break;
+                }
+                file.seek(SeekFrom::Current((size + pad) as i64))
+                    .map_err(|e| format!("The wave file is truncated: {e}"))?;
+            }
+            _ => {
+                file.seek(SeekFrom::Current((size + pad) as i64))
+                    .map_err(|e| format!("The wave file is truncated: {e}"))?;
+            }
+        }
+        if format.is_some() && data_span.is_some() {
+            break;
+        }
+    }
+    let (code, channels, rate, bits) = format.ok_or("The wave file carries no format")?;
+    let (data_offset, data_size) = data_span.ok_or("The wave file carries no sound")?;
+    if channels == 0 {
+        return Err("The wave file carries no channels".into());
+    }
+    let stride = wave_sample_stride(code, bits)?;
+    let frame_bytes = stride
+        .checked_mul(channels)
+        .ok_or("Wave frame size overflow")?;
+    let available_frames = (data_size / frame_bytes as u64) as usize;
+    let target_frames = available_frames.min(max_frames);
+    if target_frames == 0 {
+        return Err("The wave file carries no sound".into());
+    }
+    file.seek(SeekFrom::Start(data_offset))
+        .map_err(|e| format!("Failed to seek wave data: {e}"))?;
+    let mut samples = Vec::with_capacity(
+        target_frames
+            .checked_mul(channels)
+            .ok_or("Wave sample buffer overflow")?,
+    );
+    let chunk_frames = (65_536 / frame_bytes).max(1).min(4096);
+    let mut buf = vec![0u8; chunk_frames * frame_bytes];
+    let mut remaining = target_frames;
+    while remaining > 0 {
+        let take_frames = remaining.min(chunk_frames);
+        let need_bytes = take_frames * frame_bytes;
+        take(&mut file, &mut buf[..need_bytes])?;
+        bytes_read += need_bytes as u64;
+        decode_samples_into(&buf[..need_bytes], channels, bits, code, stride, &mut samples);
+        remaining -= take_frames;
+    }
+    Ok((Soundtrack::new(rate, channels, samples), bytes_read))
+}
+
+fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
+    match (code, bits) {
+        (1, 8) => Ok(1),
+        (1, 16) => Ok(2),
+        (1, 24) => Ok(3),
+        (1, 32) => Ok(4),
+        (3, 32) => Ok(4),
+        (3, 64) => Ok(8),
+        _ => Err(format!(
+            "The wave file holds an encoding this module does not read: {code}/{bits}"
+        )),
+    }
+}
+
+fn decode_samples_into(
+    body: &[u8],
+    channels: usize,
+    bits: u16,
+    code: u16,
+    stride: usize,
+    out: &mut Vec<f32>,
+) {
+    let frames = body.len() / (stride * channels);
+    for frame in 0..frames {
+        for channel in 0..channels {
+            let at = (frame * channels + channel) * stride;
+            let sample = match (code, bits) {
+                (1, 8) => (f32::from(body[at]) - 128.0) / 128.0,
+                (1, 16) => f32::from(i16::from_le_bytes([body[at], body[at + 1]])) / 32768.0,
+                (1, 24) => {
+                    let raw = u32::from_le_bytes([body[at], body[at + 1], body[at + 2], 0]);
+                    let value = if raw & 0x80_0000 != 0 {
+                        (raw | 0xFF00_0000) as i32
+                    } else {
+                        raw as i32
+                    };
+                    value as f32 / 8388608.0
+                }
+                (1, 32) => i32::from_le_bytes([
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                ]) as f32
+                    / 2147483648.0,
+                (3, 32) => {
+                    f32::from_le_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]])
+                }
+                (3, 64) => f64::from_le_bytes([
+                    body[at],
+                    body[at + 1],
+                    body[at + 2],
+                    body[at + 3],
+                    body[at + 4],
+                    body[at + 5],
+                    body[at + 6],
+                    body[at + 7],
+                ]) as f32,
+                _ => 0.0,
+            };
+            out.push(sample);
+        }
+    }
 }
 
 fn take(reader: &mut impl Read, buffer: &mut [u8]) -> R<()> {

@@ -178,7 +178,7 @@ fn block(
     Ok(out)
 }
 
-pub(super) fn decode(mut data: &[u8]) -> R<Picture> {
+pub(crate) fn decode(mut data: &[u8]) -> R<Picture> {
     if marker(&mut data)? != 0xd8 {
         return Err("Invalid JPEG start".into());
     }

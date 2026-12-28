@@ -959,6 +959,40 @@ pub fn sound_regions(
     Ok(parts)
 }
 
+/// The parts of a region that carry silence of at least `minimum_silence_ms`.
+///
+/// A frame is silent when every channel stays below the configured threshold.
+/// Short dips below `minimum_silence_ms` are omitted because they are
+/// momentary drops or breaths rather than silent passages.
+pub fn silence_regions(
+    buffer: &AudioBuffer,
+    region: Region,
+    settings: &SilenceSettings,
+) -> R<Vec<Region>> {
+    let levels = frame_levels(buffer, region)?;
+    let threshold = threshold_of(settings);
+    let minimum = frames_for(settings.minimum_silence_ms, buffer.sample_rate).max(1);
+    let mut parts: Vec<Region> = Vec::new();
+    let mut position = 0usize;
+    while position < levels.len() {
+        if levels[position] >= threshold {
+            position += 1;
+            continue;
+        }
+        let start = position;
+        while position < levels.len() && levels[position] < threshold {
+            position += 1;
+        }
+        if (position - start) as u64 >= minimum {
+            parts.push(Region::new(
+                region.start + start as u64,
+                region.start + position as u64,
+            )?);
+        }
+    }
+    Ok(parts)
+}
+
 /// The parts of a region that a silence trim keeps.
 ///
 /// The sound is kept. A silence too short to be worth removing is kept as

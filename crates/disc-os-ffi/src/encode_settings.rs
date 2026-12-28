@@ -27,11 +27,11 @@ pub enum EncodeRateControl {
     /// Two-pass variable bitrate: Pass 1 analyzes complexity and Pass 2 allocates
     /// bits globally against target and maximum bitrate.
     VariableBitrate2Pass,
-    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
-    ConstantRateFactor,
     /// The encoder is given a quantizer target and spends what the picture
     /// needs.
     ConstantQuantizer,
+    /// Psychovisual complexity-adaptive constant rate factor (distinct from fixed-QP CQP).
+    ConstantRateFactor,
     /// The encoder spends what the picture needs with no rate held.
     Lossless,
 }
@@ -43,8 +43,8 @@ impl EncodeRateControl {
             Self::ConstantBitrate => "cbr",
             Self::VariableBitrate => "vbr",
             Self::VariableBitrate2Pass => "vbr_2pass",
-            Self::ConstantRateFactor => "crf",
             Self::ConstantQuantizer => "cqp",
+            Self::ConstantRateFactor => "crf",
             Self::Lossless => "lossless",
         }
     }
@@ -55,8 +55,8 @@ impl EncodeRateControl {
             Self::ConstantBitrate => "CBR",
             Self::VariableBitrate => "VBR 1-Pass",
             Self::VariableBitrate2Pass => "VBR 2-Pass",
-            Self::ConstantRateFactor => "CRF",
             Self::ConstantQuantizer => "CQP",
+            Self::ConstantRateFactor => "CRF",
             Self::Lossless => "Lossless",
         }
     }
@@ -65,13 +65,12 @@ impl EncodeRateControl {
     pub fn parse(v: &str) -> Option<Self> {
         match v.trim().to_ascii_lowercase().as_str() {
             "cbr" | "constant" | "constantbitrate" => Some(Self::ConstantBitrate),
-            "vbr" | "vbr_1pass" | "vbr1pass" | "vbr-1pass" | "1pass" | "variable"
+            "vbr" | "vbr_1pass" | "vbr-1pass" | "vbr1pass" | "1pass" | "abr" | "variable"
             | "variablebitrate" => Some(Self::VariableBitrate),
-            "vbr_2pass" | "vbr2pass" | "vbr-2pass" | "2pass" | "two_pass" | "twopass" => {
-                Some(Self::VariableBitrate2Pass)
-            }
-            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
+            "vbr_2pass" | "vbr-2pass" | "vbr2" | "vbr2pass" | "2pass" | "two_pass" | "twopass"
+            | "variablebitratetwopass" => Some(Self::VariableBitrate2Pass),
             "cqp" | "constantquantizer" | "cq" => Some(Self::ConstantQuantizer),
+            "crf" | "constantratefactor" => Some(Self::ConstantRateFactor),
             "lossless" => Some(Self::Lossless),
             _ => None,
         }
@@ -82,8 +81,8 @@ impl EncodeRateControl {
         Self::ConstantBitrate,
         Self::VariableBitrate,
         Self::VariableBitrate2Pass,
-        Self::ConstantRateFactor,
         Self::ConstantQuantizer,
+        Self::ConstantRateFactor,
         Self::Lossless,
     ];
 }
@@ -91,7 +90,7 @@ impl EncodeRateControl {
 /// The compressed picture codec the writer is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum EncodeVideoCodec {
-    /// The baseline codec, the one Premiere edits without transcode.
+    /// The baseline codec edited natively by non-linear editors without transcode.
     H264,
     /// Edit-ready all-intra H.264 (every frame is an IDR keyframe).
     H264Intra,
@@ -107,6 +106,10 @@ pub enum EncodeVideoCodec {
     ProRes422,
     /// SMPTE RDD 36 422 HQ (10-bit 4:2:2 intraframe mezzanine, `apch`).
     ProRes422Hq,
+    /// SMPTE RDD 36 4444 (10-bit 4:4:4 intraframe mezzanine, `ap4h`).
+    ProRes4444,
+    /// SMPTE RDD 36 4444 XQ (10-bit 4:4:4 intraframe mezzanine, `ap4x`).
+    ProRes4444Xq,
 }
 
 impl EncodeVideoCodec {
@@ -120,6 +123,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => u32::from_le_bytes(*b"apcs"),
             Self::ProRes422 => u32::from_le_bytes(*b"apcn"),
             Self::ProRes422Hq => u32::from_le_bytes(*b"apch"),
+            Self::ProRes4444 => u32::from_le_bytes(*b"ap4h"),
+            Self::ProRes4444Xq => u32::from_le_bytes(*b"ap4x"),
         }
     }
 
@@ -134,6 +139,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => "SMPTE RDD 36 422 LT",
             Self::ProRes422 => "SMPTE RDD 36 422",
             Self::ProRes422Hq => "SMPTE RDD 36 422 HQ",
+            Self::ProRes4444 => "SMPTE RDD 36 4444",
+            Self::ProRes4444Xq => "SMPTE RDD 36 4444 XQ",
         }
     }
 
@@ -148,6 +155,8 @@ impl EncodeVideoCodec {
             Self::ProResLt => "prores_lt",
             Self::ProRes422 => "prores_422",
             Self::ProRes422Hq => "prores_422_hq",
+            Self::ProRes4444 => "prores_4444",
+            Self::ProRes4444Xq => "prores_4444_xq",
         }
     }
 
@@ -166,16 +175,22 @@ impl EncodeVideoCodec {
             "prores_422_hq" | "prores-422-hq" | "prores_hq" | "prores-hq" | "apch" => {
                 Some(Self::ProRes422Hq)
             }
+            "prores_4444" | "prores-4444" | "prores4444" | "ap4h" => Some(Self::ProRes4444),
+            "prores_4444_xq" | "prores-4444-xq" | "prores4444xq" | "ap4x" => {
+                Some(Self::ProRes4444Xq)
+            }
             _ => None,
         }
     }
 
     /// Every codec, in the order the product prefers them.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Hevc,
         Self::Av1,
         Self::H264,
         Self::H264Intra,
+        Self::ProRes4444Xq,
+        Self::ProRes4444,
         Self::ProRes422Hq,
         Self::ProRes422,
         Self::ProResLt,
@@ -345,6 +360,45 @@ impl VideoEncodeSettings {
     }
 }
 
+/// Normalize a live hardware CBR bitrate request in kilobits per second.
+///
+/// Hardware encoders honor runtime bitrates down to 1 kbps with no artificial
+/// 128 kbps floor; zero is raised only to 1 kbps so rate-control fields stay
+/// strictly positive.
+pub const fn normalize_live_bitrate_kbps(bitrate_kbps: u32) -> u32 {
+    if bitrate_kbps == 0 {
+        1
+    } else {
+        bitrate_kbps
+    }
+}
+
+/// Convert a live hardware CBR bitrate request (kbps) into bits per second for
+/// 32-bit driver fields (NVENC, VA-API, Media Foundation) without an artificial
+/// 128 kbps floor.
+pub const fn live_bitrate_bps_u32(bitrate_kbps: u32) -> u32 {
+    normalize_live_bitrate_kbps(bitrate_kbps).saturating_mul(1_000)
+}
+
+/// Convert a live hardware CBR bitrate request (kbps) into bits per second for
+/// 64-bit driver fields (Vulkan Video) without an artificial 128 kbps floor.
+pub const fn live_bitrate_bps_u64(bitrate_kbps: u32) -> u64 {
+    (normalize_live_bitrate_kbps(bitrate_kbps) as u64) * 1_000
+}
+
+/// Convert an applied hardware bitrate in bits per second back to kilobits per
+/// second for truthful receipt reporting.
+pub const fn applied_bitrate_kbps_from_bps(bitrate_bps: u64) -> u32 {
+    let kbps = bitrate_bps / 1_000;
+    if kbps == 0 {
+        1
+    } else if kbps > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        kbps as u32
+    }
+}
+
 /// The start of picture `frame_index` of a constant frame rate recording, in
 /// hundred-nanosecond units.
 ///
@@ -460,5 +514,19 @@ mod tests {
             bitrate_bps: 0,
         };
         assert_eq!(pcm.bytes_per_second(), 48_000 * 2 * 16 / 8);
+    }
+
+    #[test]
+    fn live_hardware_bitrate_honors_sub_128_kbps_without_floor() {
+        for kbps in [1u32, 16, 32, 64, 96, 127, 128, 2_500] {
+            assert_eq!(normalize_live_bitrate_kbps(kbps), kbps);
+            assert_eq!(live_bitrate_bps_u32(kbps), kbps * 1_000);
+            assert_eq!(live_bitrate_bps_u64(kbps), u64::from(kbps) * 1_000);
+            assert_eq!(applied_bitrate_kbps_from_bps(u64::from(kbps) * 1_000), kbps);
+        }
+        assert_eq!(normalize_live_bitrate_kbps(0), 1);
+        assert_eq!(live_bitrate_bps_u32(0), 1_000);
+        assert_eq!(live_bitrate_bps_u64(0), 1_000);
+        assert_eq!(applied_bitrate_kbps_from_bps(0), 1);
     }
 }
