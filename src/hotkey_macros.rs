@@ -77,6 +77,14 @@ pub struct KeyStroke {
     key: String,
 }
 
+/// Settings shared by platform registration and live dispatch. Explicit
+/// profile bindings take precedence over the matching setting only.
+pub const STUDIO_BINDINGS: &[&str] = &[
+    "start_record", "stop_record", "pause_record", "resume_record",
+    "toggle_record_pause", "start_stream", "stop_stream", "save_replay",
+    "studio_transition", "studio_status", "mute_master",
+];
+
 impl KeyStroke {
     /// Build a stroke from any modifier list and a key token. The modifiers
     /// are sorted into the canonical order and deduplicated; the key is

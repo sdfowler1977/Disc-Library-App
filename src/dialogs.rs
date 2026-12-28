@@ -1560,6 +1560,23 @@ impl App {
             return;
         }
         if self.page == Page::Capture && !self.has_active_capture() {
+            if self.cap_editing == "cs_web_page_url" {
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        self.cs_web_page_url_buf.pop();
+                        continue;
+                    }
+                    if ch == '\r' || ch == '\n' {
+                        let _ = self.action("cs_web_page_apply");
+                        continue;
+                    }
+                    if ch.is_control() {
+                        continue;
+                    }
+                    self.cs_web_page_url_buf.push(ch);
+                }
+                return;
+            }
             // The Capture Studio's two text controls carry digits with no artificial
             // digit cap and write each parsed value straight through to the widget
             // state, the live capture engine settings, and the persisted store.
@@ -2036,7 +2053,7 @@ impl App {
          self.edit.device = self.peer_devices[next].0.clone();
      }
  },
- "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired harnesses will need the new token."){self.mcp.set_endpoints([false; 3]);crate::bridge::rotate_server_key(&home())?;self.connect()}},
+ "rekey"=>{if confirm(self.win,"Replace this server's token? All previously paired clients will need the new token."){self.mcp.set_endpoints([false; 3]);self.mcp.rotate_pairing_key(&self.studio_settings)?;self.connect()}},
  "pause_job"=>{let j=&self.jobs[ii];if j.active(){j.control(false,!j.paused.load(Ordering::Relaxed))?;}},
             "unwatch" => self.edit.watch.clear(),
             "unai" => {
@@ -2080,6 +2097,7 @@ impl App {
                             pad.sync_playbooks(&self.mcp.studio_playbooks());
                             self.cs_frame_rate_buf = studio.frame_rate().to_string();
                             self.cs_bitrate_buf = studio.bitrate_kbps().to_string();
+                            self.cs_web_page_url_buf = studio.web_page_url().to_owned();
                             self.pad_clip_window_buf = pad.clip_window_seconds().to_string();
                             self.capture_studio = studio;
                             self.stream_deck = pad;
@@ -2804,6 +2822,23 @@ impl App {
                     Err(e) => self.status = format!("Capture error: {e}"),
                 }
             }
+            "cs_web_page_apply" => {
+                let url = self.cs_web_page_url_buf.trim().to_owned();
+                if self.capture_studio.mode()
+                    == crate::capture_studio_widgets::ProductMode::Standard
+                {
+                    self.capture_studio
+                        .set_mode(crate::capture_studio_widgets::ProductMode::Professional);
+                }
+                match self.capture_studio.configure_web_page(&url, None) {
+                    Ok(_) => {
+                        self.cs_web_page_url_buf = self.capture_studio.web_page_url().to_owned();
+                        self.sync_selected_widget_source();
+                        self.status = format!("Web page source set: {}", self.cs_web_page_url_buf);
+                    }
+                    Err(e) => self.status = format!("Web page source error: {e}"),
+                }
+            }
             "cs_rescan" => {
                 self.cap_sources = crate::capture::list_sources();
                 let mut discovered: Vec<crate::capture_studio_widgets::SourceEntry> = self
@@ -2821,6 +2856,12 @@ impl App {
                     discovered.push(crate::capture_studio_widgets::SourceEntry {
                         kind: crate::capture_studio_widgets::SourceKind::Color,
                         name: "Color".into(),
+                    });
+                }
+                if !discovered.iter().any(|s| s.kind == crate::capture_studio_widgets::SourceKind::WebPage) {
+                    discovered.push(crate::capture_studio_widgets::SourceEntry {
+                        kind: crate::capture_studio_widgets::SourceKind::WebPage,
+                        name: "Web Page".into(),
                     });
                 }
                 match self.capture_studio.rescan_sources(discovered) {
@@ -3661,9 +3702,14 @@ impl App {
         if let Some(pos) = self.cap_sources.iter().position(|s| s.label == src.name) {
             self.cap_idx = pos;
         }
-        let _ = self
-            .mcp
-            .studio_select_widget_source(src.kind.label(), &src.name);
+        let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
+            .then(|| self.capture_studio.web_page_url())
+            .filter(|s| !s.trim().is_empty());
+        let _ = self.mcp.studio_select_widget_source_with_target(
+            src.kind.label(),
+            &src.name,
+            target,
+        );
         self.persist_capture_studio_widgets();
         self.status = format!("Capture source: {}.", src.name);
     }
@@ -3792,8 +3838,14 @@ impl App {
         }
         self.mcp.studio_apply_widget_settings(&self.capture_studio)?;
         let src = self.capture_studio.selected_source().clone();
-        self.mcp
-            .studio_select_widget_source(src.kind.label(), &src.name)?;
+        let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
+            .then(|| self.capture_studio.web_page_url())
+            .filter(|s| !s.trim().is_empty());
+        self.mcp.studio_select_widget_source_with_target(
+            src.kind.label(),
+            &src.name,
+            target,
+        )?;
         self.start_real_engine_capture(
             crate::screen_capture::engine::EngineMode::Studio,
             "Studio",
@@ -3905,10 +3957,14 @@ impl App {
             return;
         }
         let src = self.capture_studio.selected_source().clone();
-        if let Err(e) = self
-            .mcp
-            .studio_select_widget_source(src.kind.label(), &src.name)
-        {
+        let target = (src.kind == crate::capture_studio_widgets::SourceKind::WebPage)
+            .then(|| self.capture_studio.web_page_url())
+            .filter(|s| !s.trim().is_empty());
+        if let Err(e) = self.mcp.studio_select_widget_source_with_target(
+            src.kind.label(),
+            &src.name,
+            target,
+        ) {
             self.status = format!("Stream error: {e}");
             return;
         }
@@ -4166,8 +4222,27 @@ fn capture_engine_settings_from(
             "cap.adv.camera_effects" => out.studio.camera_effects = capture_row_truthy(v),
             "cap.adv.mic_effects" => out.studio.mic_effects = capture_row_truthy(v),
             "cap.adv.sdi_device" => out.studio.sdi_device = v.to_owned(),
+            "cap.adv.sdi_key_device" => out.studio.sdi_key_device = v.to_owned(),
+            "cap.adv.sdi_input_format" => out.studio.sdi_input_format = v.to_owned(),
             "cap.adv.sdi_timecode" => out.studio.sdi_timecode = capture_row_truthy(v),
+            "cap.adv.sdi_timecode_source" => out.studio.sdi_timecode_source = v.to_owned(),
+            "cap.adv.sdi_timecode_drop_frame" => out.studio.sdi_timecode_drop_frame = v.to_owned(),
             "cap.adv.sdi_key_fill" => out.studio.sdi_key_fill = capture_row_truthy(v),
+            "cap.adv.sdi_key_fill_mode" => out.studio.sdi_key_fill_mode = v.to_owned(),
+            "cap.adv.sdi_audio_channels" => out.studio.sdi_audio_channels = v.to_owned(),
+            "cap.adv.sdi_fixture_path" => out.studio.sdi_fixture_path = v.to_owned(),
+            "cap.adv.sdi_key_fixture_path" => out.studio.sdi_key_fixture_path = v.to_owned(),
+            "cap.adv.sdi_workers" => {
+                out.studio.sdi_workers = v.parse().unwrap_or(out.studio.sdi_workers)
+            }
+            "cap.adv.sdi_yolo" => out.studio.sdi_yolo = capture_row_truthy(v),
+            "cap.adv.sdi_key_fill_max_skew_ms" => {
+                out.studio.sdi_key_fill_max_skew_ms =
+                    v.parse().unwrap_or(out.studio.sdi_key_fill_max_skew_ms)
+            }
+            "cap.adv.sdi_key_fill_sync_policy" => {
+                out.studio.sdi_key_fill_sync_policy = v.to_owned()
+            }
             _ => {}
         }
     }

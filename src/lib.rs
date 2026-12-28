@@ -12,11 +12,14 @@ pub mod layout_scaling;
 pub mod memory_budget;
 pub mod parse_budget;
 pub mod settings_registry;
+pub mod sdi_config;
+pub mod sdi_widgets;
 pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod simulcast_failover;
 pub mod stream_health;
+pub mod jpeg;
 pub mod jpeg2000;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
@@ -26,6 +29,7 @@ pub mod studio_mixer_widgets;
 pub mod studio_shell;
 pub mod scene_transitions;
 pub mod timeline_edl;
+pub mod nested_sequences;
 pub mod multicam_sync;
 pub mod quality_guard;
 pub mod video_filters;
@@ -46,6 +50,8 @@ pub mod midi_file;
 pub mod media_organizer;
 pub mod library_export;
 pub mod media_hub;
+pub mod cover_art;
+pub mod audials_autotag;
 pub mod motion_graphics;
 pub mod audio_codecs;
 pub mod audio_restoration;
@@ -147,6 +153,8 @@ pub mod media_pipeline {
     pub mod ps;
     #[path = "quality.rs"]
     pub mod quality;
+    #[path = "reframe.rs"]
+    pub mod reframe;
     #[path = "scale.rs"]
     pub mod scale;
     #[path = "source.rs"]
@@ -204,6 +212,7 @@ pub mod preview_av_codecs;
 pub mod preview_media_io;
 pub mod preview_stills;
 pub mod preview_viewport;
+pub mod tiff;
 pub mod bdmv_reader;
 pub mod disc_optical;
 pub mod dvd_remote;
@@ -211,6 +220,7 @@ pub mod stream_ingest;
 #[path = "dvd_nav/title_set.rs"]
 pub mod title_set;
 pub mod scene_collections;
+pub mod web_page;
 pub mod text_input;
 
 /// Resolve shortcut profiles identically for live controls and media edits.

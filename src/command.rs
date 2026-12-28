@@ -117,10 +117,13 @@ pub fn cli(a: &[String]) -> R<String> {
             .map_err(|e| format!("the shipped restore declarations drifted: {e}"))?;
         crate::scaling_widgets::validate_shipped_scaling_declarations()
             .map_err(|e| format!("display scale declaration: {e}"))?;
+        disc_library::sdi_widgets::diagnose_shipped_declaration()
+            .map_err(|e| format!("the shipped SDI input widget declaration drifted: {e}"))?;
         return Ok("Widget declarations verified".to_owned());
     }
     let _ = disc_os_ffi::capture_devices::set_dpi_awareness();
     let mut a = crate::engine_cli::configure_and_strip_memory_budget_cli(a)?;
+    a = crate::engine_cli::configure_and_strip_streaming_limits_cli(&a)?;
     a = crate::engine_cli::configure_and_strip_hardware_decode_cli(&a)?;
     a = capture_cli_overrides(&a)?;
     if a.iter().any(|v| v == "--accel-probe") { return crate::engine_cli::accelerator_probe(&a); }
@@ -151,6 +154,9 @@ pub fn cli(a: &[String]) -> R<String> {
             let resolved = crate::engine_cli::operation_input(name, &input, false)?;
             let summary = crate::watch_folder_convert_live::watch_cli_stream(&resolved)?;
             return Ok(summary.to_string());
+        }
+        if name == "tiff_sequence_export" {
+            disc_os_ffi::fs::install_shutdown_handler();
         }
         let run = || crate::engine_cli::operation(name, &input);
         // The GNU startup thread on x86 Windows uses extended x87 precision.
@@ -220,6 +226,8 @@ pub fn cli(a: &[String]) -> R<String> {
             | "studio_transition" | "studio_transition_override" | "studio_transition_frame"
             | "source_switch" | "audio_gain" | "audio_mute" | "capture_start" | "capture_stop"
             | "capture_pause" | "capture_resume"
+            | "studio_camera" | "studio_hotkey" | "stream_start" | "stream_stop"
+            | "scene_collections" | "settings_get" | "settings_set"
             | "replay_save" | "tray_replay" | "hotkey_macros" | "encode_profile" | "playbook_run" | "playbook_list"
             | "hotkey_profile_load" | "macro_run" | "scene_observe" | "organizer_scan"
             | "organizer_organize" | "organizer_undo" | "organizer_ingest" | "render_queue" | "dvd_nav" | "dvd_remote" | "photo_slideshow"
@@ -227,7 +235,7 @@ pub fn cli(a: &[String]) -> R<String> {
             | "preview_viewport" | "autopilot"
             | "vhs_calibration" | "vhs_restore" | "guided_start"
             | "legacy_intake" | "restore_presets" | "color_scopes" | "radio_podcast" | "clip_color_match" | "timecode_slate"
-            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles") {
+            | "streaming_outputs" | "disc_mastering" | "video_stabilizer" | "broadcast_capture" | "library_export" | "conversion_profiles" | "sdi_input") {
             return Err("Unknown studio action".into());
         }
         let arguments: serde_json::Value = serde_json::from_str(a.get(4).map_or("{}",String::as_str)).map_err(|e|e.to_string())?;
