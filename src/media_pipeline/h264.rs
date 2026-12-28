@@ -3650,7 +3650,49 @@ fn sps_hrd_params(config: &H264EncoderConfig) -> Option<(u64, u64, bool)> {
     }
 }
 
+// Keep the estimate and the actual CABAC partition identical, including
+// partial macroblock rows and machines exposing just one usable core.
+fn cabac_slices(topo: &ComputeTopology, mb_h: usize) -> usize {
+    topo.active_workers(mb_h).min(mb_h / 8).max(1)
+}
+
 impl RealH264Encoder {
+    /// Peak workspace for the single-reference VBR streaming path, including
+    /// the caller's planar conversion. Reserve before constructing the encoder.
+    pub fn streaming_working_bytes(
+        config: &H264EncoderConfig,
+        topo: &ComputeTopology,
+    ) -> Result<u64, String> {
+        let w = (config.width & !1).max(16);
+        let h = (config.height & !1).max(16);
+        let pixels = w.checked_mul(h).ok_or("H.264 picture size overflow")? as u128;
+        let mb_h = h.div_ceil(16);
+        let blocks = (w.div_ceil(16) * mb_h) as u128;
+        let slices = cabac_slices(topo, mb_h) as u128;
+        let yuv = pixels + pixels / 2;
+        // Current, previous and next reconstructions, plus input YUV.
+        let pictures = 4 * yuv;
+        // HpelRef keeps four base planes, all interpolated phases and i16
+        // horizontal filter intermediates even while coding the next IDR.
+        let interpolation = pixels * (4 + HPEL_PHASE_PLANES.len() as u128 + size_of::<i16>() as u128)
+            + 16 * size_of::<Vec<u8>>() as u128;
+        // SliceScratch has 24 NZ flags, two MV arrays and four MB fields.
+        // CabacSliceState adds 24 coded-block flags, 11 scalar fields and MVD.
+        let motion = size_of::<(i32, i32)>() as u128;
+        let per_slice = yuv + blocks * (24 + 2 * motion + 4 + 24 + 11 + motion)
+            + (size_of::<SliceScratch>() + size_of::<(usize, usize)>()) as u128;
+        let maps = blocks * (1 + size_of::<f64>() + size_of::<MbDeblockInfo>()) as u128
+            + (mb_h * size_of::<f64>()) as u128;
+        // The slices partition the coded data (unlike reconstruction). Allow
+        // four bytes per transformed sample plus motion/syntax and headers,
+        // including vector growth, escaping, retained NAL and assembled AVCC.
+        let coded = blocks * (384 * 4 + 512) + slices * 2048;
+        let bitstreams = 8 * coded;
+        let windows = 2 * (u128::from(config.fps) + 1) * size_of::<u64>() as u128;
+        u64::try_from(pictures + interpolation + slices * per_slice + maps + bitstreams + windows)
+            .map_err(|_| "H.264 streaming workspace overflows memory accounting".into())
+    }
+
     pub fn new(width: usize, height: usize, fps: u32, bitrate_kbps: u32) -> Self {
         Self::with_config(H264EncoderConfig::new(width, height, fps, bitrate_kbps))
     }
@@ -3802,6 +3844,8 @@ impl RealH264Encoder {
         self.rate_ctrl.set_frame_rate(fps_num, fps_den);
         if fps_num > 0 && fps_den > 0 {
             self.fps = self.rate_ctrl.fps;
+            self.config.set_frame_rate(fps_num, fps_den);
+            (self.fps_num, self.fps_den) = self.config.resolved_frame_rate();
             let sps_refs = if self.config.b_frames > 0 {
                 2
             } else {
@@ -5805,7 +5849,7 @@ impl RealH264Encoder {
         // prediction, motion-vector prediction, and CABAC probability adaptation
         // stay intact while still saturating CPU cores on 1080p (8 slices) and
         // 4K (10-12 slices).
-        let num_slices = topo.active_workers(mb_h).min(mb_h / 8).max(1);
+        let num_slices = cabac_slices(topo, mb_h);
         let base_rows = mb_h / num_slices;
         let extra_rows = mb_h % num_slices;
         let mut ranges = Vec::with_capacity(num_slices);
@@ -18290,6 +18334,44 @@ pub fn compute_psnr_db(orig: &[u8], recon: &[u8]) -> f64 {
 mod tests {
     use super::*;
     use crate::media_pipeline::types::MemoryPolicy;
+
+    #[test]
+    fn streaming_workspace_tracks_real_slice_buffers_and_fractional_timing() {
+        let mut topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        topo.cpu_cores = 8;
+        topo.default_workers = 1;
+        let config = H264EncoderConfig::new_rational(64, 258, 30000, 1001, 4000);
+        let single = RealH264Encoder::streaming_working_bytes(&config, &topo).unwrap();
+        topo.default_workers = 8;
+        let parallel = RealH264Encoder::streaming_working_bytes(&config, &topo).unwrap();
+        let mut enc = RealH264Encoder::with_config(config);
+        let y = vec![96; 64 * 258];
+        let c = vec![128; y.len() / 4];
+        let mut dec = BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap();
+        for index in 0..2 {
+            let (sample, receipt) = enc.try_encode_yuv420p(
+                &topo, &y, &c, &c, index * 33367, index == 0,
+            ).unwrap();
+            assert_eq!(receipt.threads, 2);
+            let frame = dec.decode_avcc_sample(&sample.avcc_sample).unwrap();
+            assert_eq!((frame.width, frame.height), (64, 258));
+        }
+        assert_eq!(enc.slice_scratch.len(), 2);
+        let second = &enc.slice_scratch[1];
+        let planes = second.recon_y.capacity() + second.recon_u.capacity() + second.recon_v.capacity();
+        assert!(parallel - single >= (planes + second.nz_luma.capacity()) as u64);
+        assert!(single >= (18 * y.len() + 5 * planes) as u64);
+        enc.set_frame_rate(24000, 1001);
+        assert_eq!(enc.frame_rate(), (24000, 1001));
+        assert_eq!(enc.config.resolved_frame_rate(), enc.frame_rate());
+        assert_eq!(BaselineH264Decoder::from_avcc(&enc.avcc_record()).unwrap().vui_fps(), Some(enc.frame_rate()));
+
+        let hd = H264EncoderConfig::new(1920, 1080, 30, 8000);
+        let eight = RealH264Encoder::streaming_working_bytes(&hd, &topo).unwrap();
+        topo.default_workers = 1;
+        let one = RealH264Encoder::streaming_working_bytes(&hd, &topo).unwrap();
+        assert!(eight - one >= 7 * 1920 * 1080 * 3 / 2);
+    }
 
     /// Build one SEI NAL unit that carries a single message.
     fn build_sei_nal(payload_type: u8, payload: &[u8]) -> Vec<u8> {

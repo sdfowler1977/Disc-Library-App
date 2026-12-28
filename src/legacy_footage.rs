@@ -10,6 +10,7 @@ mod asf;
 mod bink;
 mod dv;
 mod smacker;
+pub(crate) mod matroska_stream;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -828,6 +829,7 @@ fn ebml_integer(file: &mut File, span: MediaSpan) -> Result<u64, String> {
 }
 
 struct MatroskaHeader {
+    segment: MediaSpan,
     tracks: Vec<MkvTrack>,
     clusters: Vec<MediaSpan>,
     scale: u64,
@@ -837,8 +839,17 @@ struct MatroskaHeader {
 fn scan_matroska_header_and_clusters(
     file: &mut File, budget: &mut ParseBudget,
 ) -> Result<MatroskaHeader, String> {
+    matroska_header(file, budget, None)
+}
+
+fn matroska_header(
+    file: &mut File,
+    budget: &mut ParseBudget,
+    mut streaming_lease: Option<(&mut disc_library::memory_budget::BudgetLease, bool)>,
+) -> Result<MatroskaHeader, String> {
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     let mut header = MatroskaHeader {
+        segment: MediaSpan { start: 0, end: 0 },
         tracks: Vec::new(), clusters: Vec::new(), scale: 1_000_000, duration_ticks: None,
     };
     let mut top = 0;
@@ -848,6 +859,7 @@ fn scan_matroska_header_and_clusters(
         if id != 0x1853_8067 {
             continue;
         }
+        header.segment = segment;
         let mut pos = segment.start;
         while pos < segment.end {
             let (id, mut body, unknown) = ebml_field(file, pos, segment.end)?;
@@ -875,6 +887,15 @@ fn scan_matroska_header_and_clusters(
                 })?,
                 0x1654_AE6B => ebml_fields(file, body, |file, key, entry| {
                     if key == 0xAE {
+                        if let Some((lease, yolo)) = &mut streaming_lease {
+                            // Track fields may be live alongside their decoded strings.
+                            // Include geometric Vec growth, but never charge media spans.
+                            let bytes = (entry.len()? as u64).checked_mul(2)
+                                .and_then(|n| n.checked_add(2 * size_of::<MkvTrack>() as u64))
+                                .and_then(|n| n.checked_add(lease.reserved_bytes()))
+                                .ok_or("Matroska track storage overflow")?;
+                            lease.resize("video_stabilizer:mkv_tracks", bytes, *yolo)?;
+                        }
                         let track = read_mkv_track(file, entry, budget)?;
                         if track.number == 0 || header.tracks.iter().any(|t| t.number == track.number) {
                             return Err("Invalid or duplicate Matroska track number".into());
@@ -885,21 +906,11 @@ fn scan_matroska_header_and_clusters(
                 })?,
                 0x1F43_B675 => {
                     if unknown {
-                        // Unknown-sized clusters end at a sibling, never at a
-                        // byte pattern inside the compressed payload.
-                        let mut cursor = body.start;
-                        while cursor < body.end {
-                            let (key, child, _) = ebml_field(file, cursor, body.end)?;
-                            if matches!(key, 0x1A45_DFA3 | 0x1853_8067 | 0x114D_9B74 | 0x1549_A966
-                                | 0x1654_AE6B | 0x1F43_B675 | 0x1C53_BB6B | 0x1941_A469
-                                | 0x1043_A770 | 0x1254_C367) {
-                                body.end = cursor;
-                                break;
-                            }
-                            cursor = child.end;
-                        }
+                        body = cluster_extent(file, body)?;
                     }
-                    budget.push(&mut header.clusters, body)?;
+                    if streaming_lease.is_none() {
+                        budget.push(&mut header.clusters, body)?;
+                    }
                 }
                 _ => {}
             }
@@ -911,6 +922,23 @@ fn scan_matroska_header_and_clusters(
         return Ok(header);
     }
     Err("Matroska has no Segment".into())
+}
+
+fn cluster_extent(file: &mut File, mut body: MediaSpan) -> Result<MediaSpan, String> {
+    // Unknown-sized clusters end at a sibling, never at a
+    // byte pattern inside the compressed payload.
+    let mut cursor = body.start;
+    while cursor < body.end {
+        let (key, child, _) = ebml_field(file, cursor, body.end)?;
+        if matches!(key, 0x1A45_DFA3 | 0x1853_8067 | 0x114D_9B74 | 0x1549_A966
+            | 0x1654_AE6B | 0x1F43_B675 | 0x1C53_BB6B | 0x1941_A469
+            | 0x1043_A770 | 0x1254_C367) {
+            body.end = cursor;
+            break;
+        }
+        cursor = child.end;
+    }
+    Ok(body)
 }
 
 // Lacing has a one-byte count minus one. Read only its length table, even
@@ -1043,53 +1071,10 @@ fn matroska_packets(
                 base = ebml_integer(file, body)?;
                 return Ok(());
             }
-            let mut duration = None;
-            let mut referenced = false;
-            let block = match id {
-                0xA3 => body,
-                0xA0 => {
-                    let mut found = None;
-                    ebml_fields(file, body, |file, key, value| {
-                        match key {
-                            0xA1 => {
-                                if found.replace(value).is_some() {
-                                    return Err("BlockGroup contains multiple Blocks".into());
-                                }
-                            }
-                            0x9B => {
-                                let ticks = ebml_integer(file, value)?;
-                                let ns = ticks.checked_mul(header.scale).ok_or("Matroska duration overflow")?;
-                                if duration.replace(ns).is_some() {
-                                    return Err("BlockGroup contains multiple durations".into());
-                                }
-                            }
-                            0xFB => referenced = true,
-                            _ => {}
-                        }
-                        Ok(())
-                    })?;
-                    found.ok_or("BlockGroup has no Block")?
+            if let Some(block) = matroska_block(file, id, body, base, header.scale)? {
+                for packet in block {
+                    visit(file, packet)?;
                 }
-                _ => return Ok(()),
-            };
-            let mut reader = block.reader(file)?;
-            let layout = block_layout(&mut reader)?;
-            let mut pos = block.end - reader.remaining() as u64;
-            let start = (i128::from(base) + i128::from(layout.relative))
-                .checked_mul(i128::from(header.scale)).ok_or("Matroska timestamp overflow")?;
-            let keyframe = if id == 0xA3 { layout.flags & 0x80 != 0 } else { !referenced };
-            for (lace, &size) in layout.lengths[..layout.count].iter().enumerate() {
-                let end = pos.checked_add(size as u64).ok_or("Matroska packet offset overflow")?;
-                visit(file, MkvPacket {
-                    track: layout.track,
-                    span: MediaSpan { start: pos, end },
-                    keyframe: keyframe && lace == 0,
-                    block_start_ns: start,
-                    block_duration_ns: duration,
-                    lace,
-                    count: layout.count,
-                })?;
-                pos = end;
             }
             Ok(())
         })?;
@@ -1097,27 +1082,103 @@ fn matroska_packets(
     Ok(())
 }
 
+// One block's fixed-size lace table is enough to resume between packets.
+struct BlockPackets {
+    layout: BlockLayout,
+    pos: u64,
+    start: i128,
+    duration: Option<u64>,
+    keyframe: bool,
+    lace: usize,
+}
+
+impl Iterator for BlockPackets {
+    type Item = MkvPacket;
+
+    fn next(&mut self) -> Option<MkvPacket> {
+        let lace = self.lace;
+        if lace == self.layout.count {
+            return None;
+        }
+        // block_layout has verified that the sum is exactly the remaining span.
+        let end = self.pos + self.layout.lengths[lace] as u64;
+        let packet = MkvPacket {
+            track: self.layout.track,
+            span: MediaSpan { start: self.pos, end },
+            keyframe: self.keyframe && lace == 0,
+            block_start_ns: self.start,
+            block_duration_ns: self.duration,
+            lace,
+            count: self.layout.count,
+        };
+        self.lace += 1;
+        self.pos = end;
+        Some(packet)
+    }
+}
+
+fn matroska_block(
+    file: &mut File, id: u64, body: MediaSpan, base: u64, scale: u64,
+) -> Result<Option<BlockPackets>, String> {
+    let mut duration = None;
+    let mut referenced = false;
+    let block = match id {
+        0xA3 => body,
+        0xA0 => {
+            let mut found = None;
+            ebml_fields(file, body, |file, key, value| {
+                match key {
+                    0xA1 => {
+                        if found.replace(value).is_some() {
+                            return Err("BlockGroup contains multiple Blocks".into());
+                        }
+                    }
+                    0x9B => {
+                        let ticks = ebml_integer(file, value)?;
+                        let ns = ticks.checked_mul(scale).ok_or("Matroska duration overflow")?;
+                        if duration.replace(ns).is_some() {
+                            return Err("BlockGroup contains multiple durations".into());
+                        }
+                    }
+                    0xFB => referenced = true,
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            found.ok_or("BlockGroup has no Block")?
+        }
+        _ => return Ok(None),
+    };
+    let mut reader = block.reader(file)?;
+    let layout = block_layout(&mut reader)?;
+    let pos = block.end - reader.remaining() as u64;
+    let start = (i128::from(base) + i128::from(layout.relative))
+        .checked_mul(i128::from(scale)).ok_or("Matroska timestamp overflow")?;
+    let keyframe = if id == 0xA3 { layout.flags & 0x80 != 0 } else { !referenced };
+    Ok(Some(BlockPackets { layout, pos, start, duration, keyframe, lace: 0 }))
+}
+
 #[derive(Default)]
-struct MkvTrack {
-    number: u64,
+pub(crate) struct MkvTrack {
+    pub(crate) number: u64,
     kind: u64,
-    codec: String,
-    private: Vec<u8>,
-    width: usize,
-    height: usize,
-    channels: usize,
-    rate: u32,
+    pub(crate) codec: String,
+    pub(crate) private: Vec<u8>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) channels: usize,
+    pub(crate) rate: u32,
     output_rate: u32,
     depth: u64,
-    default_duration: u64,
+    pub(crate) default_duration: u64,
     codec_delay: u64,
-    language: [u8; 3],
-    name: String,
-    default_track: bool,
+    pub(crate) language: [u8; 3],
+    pub(crate) name: String,
+    pub(crate) default_track: bool,
     uncompressed_fourcc: [u8; 4],
-    color: Option<disc_library::time_remap::ColorMetadata>,
+    pub(crate) color: Option<disc_library::time_remap::ColorMetadata>,
     video_bits_per_channel: u8,
-    colour: MatroskaColour,
+    pub(crate) colour: MatroskaColour,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1414,7 +1475,7 @@ fn matroska_timeline(
 }
 
 impl MkvTrack {
-    fn fourcc(&self) -> [u8; 4] {
+    pub(crate) fn fourcc(&self) -> [u8; 4] {
         if self.uncompressed_fourcc != [0; 4] {
             self.uncompressed_fourcc
         } else {
@@ -1591,7 +1652,7 @@ fn mkv_aac_format(config: [u8; 2]) -> Result<(u32, u16), String> {
     }
     Ok((rate, channels))
 }
-fn mkv_avc_colour(
+pub(crate) fn mkv_avc_colour(
     decoder: &crate::media_pipeline::h264::BaselineH264Decoder,
     colour: MatroskaColour,
     width: usize,

@@ -6318,7 +6318,7 @@ struct OperationPanel {
     height: String,
     timeout: String,
     fields: BTreeMap<String, String>,
-    remap_defaults: OperationValue,
+    field_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -6386,7 +6386,7 @@ impl Default for OperationPanel {
             height: String::new(),
             timeout: String::new(),
             fields: BTreeMap::new(),
-            remap_defaults: OperationValue::Null,
+            field_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -8095,7 +8095,7 @@ impl App {
             self.operation.fields.clear();
             // Defaults are hints only. Leaving a field untouched lets the
             // engine resolve current settings again at execution time.
-            self.operation.remap_defaults = if value == "time_remap" {
+            self.operation.field_defaults = if value == "time_remap" {
                 crate::engine_cli::operation_input(value, "{}", true)?
             } else {
                 OperationValue::Null
@@ -8105,13 +8105,13 @@ impl App {
             if value == "time_remap" {
                 let cfr = self
                     .operation
-                    .remap_defaults
+                    .field_defaults
                     .get("cfr")
                     .and_then(OperationValue::as_bool)
                     .unwrap_or(true);
                 let preserve_alpha = self
                     .operation
-                    .remap_defaults
+                    .field_defaults
                     .get("preserve_alpha")
                     .and_then(OperationValue::as_bool)
                     .unwrap_or(true);
@@ -8308,17 +8308,19 @@ impl App {
                 let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
                 let configured: OperationValue =
                     serde_json::from_str(&saved).map_err(|e| e.to_string())?;
-                for (key, default_on) in [("rolling_shutter", false)] {
-                    if origin != crate::settings_registry::Origin::BuiltInDefault
-                        && configured.get(key).is_some()
-                    {
-                        self.operation.configured_bools.insert(key.into());
-                    }
-                    self.operation.bool_defaults.insert(
-                        key.into(),
-                        configured[key].as_bool().unwrap_or(default_on),
-                    );
+                let built_in = crate::settings_registry::OPERATIONS.iter()
+                    .find(|row| row.0 == value).ok_or("Missing stabilisation settings")?.2;
+                let mut defaults: OperationValue = serde_json::from_str(built_in)
+                    .map_err(|e| e.to_string())?;
+                if let (Some(fields), Some(saved)) = (defaults.as_object_mut(), configured.as_object()) {
+                    fields.extend(saved.clone());
                 }
+                let key = "rolling_shutter";
+                if origin != crate::settings_registry::Origin::BuiltInDefault && configured.get(key).is_some() {
+                    self.operation.configured_bools.insert(key.into());
+                }
+                self.operation.bool_defaults.insert(key.into(), defaults[key].as_bool().unwrap_or(false));
+                self.operation.field_defaults = defaults;
             }
             if value == "restore_presets" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -8751,7 +8753,7 @@ impl App {
             }
             let color_report = self.operation.kind == "color_scopes" && field == "report";
             let timecode_report = self.operation.kind == "timecode_slate" && field == "report";
-            let movie = self.operation.kind == "photo_slideshow" && field == "output";
+            let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
                 "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
@@ -8768,7 +8770,11 @@ impl App {
                 format!("Choose {field}")
             };
             if let Some(mut path) = pick(self.win, folder, &title) {
-                if movie {
+                if self.operation.kind == "video_stabilizer" && movie {
+                    let stem = std::path::Path::new(&self.operation.source).file_stem()
+                        .and_then(|s| s.to_str()).unwrap_or("Video");
+                    path.push(format!("{stem}-stabilised.mp4"));
+                } else if movie {
                     let mov = self.operation.field("container") == "mov"
                         || self.operation.field("codec") == "prores";
                     path.push(if mov { "Slideshow.mov" } else { "Slideshow.mp4" });
@@ -9039,8 +9045,18 @@ impl App {
         c.txt(x, y, w, label, 14, true, SOFT);
         let active = self.operation.editing == key || self.operation.dynamic_editing == key;
         let value = self.operation.field(key).to_string();
-        let hint = if self.operation.kind == "time_remap" {
-            let defaults = &self.operation.remap_defaults;
+        let hint = if self.operation.kind == "video_stabilizer" {
+            let default = &self.operation.field_defaults[key];
+            match key {
+                "source" => "MP4, MOV, MKV or AVI".into(),
+                "output" => "New MP4, MOV or MKV path".into(),
+                "workers" if default == 0 => "Automatic (0)".into(),
+                "audio_bitrate_kbps" if default == 0 => "Automatic (0)".into(),
+                _ if default.is_number() => format!("Default   {default}"),
+                _ => "Click to enter".into(),
+            }
+        } else if self.operation.kind == "time_remap" {
+            let defaults = &self.operation.field_defaults;
             match key {
                 "speed" if defaults["speed_points"].is_array() || defaults["segments"].is_array() => {
                     "Saved curve".to_owned()
@@ -9068,7 +9084,7 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
+        let browse = path_field && (key != "output" || matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
@@ -10313,9 +10329,9 @@ impl App {
                         &format!("op:choice:{key}:{choice}"),
                         choice_label,
                         if self.operation.field(key) == *choice
-                            || (self.operation.kind == "time_remap"
+                            || (matches!(self.operation.kind, "time_remap" | "video_stabilizer")
                                 && self.operation.field(key).is_empty()
-                                && self.operation.remap_defaults[key] == *choice)
+                                && self.operation.field_defaults[key] == *choice)
                         {
                             2
                         } else {
@@ -13211,9 +13227,9 @@ mod operation_tests {
             "op:choice:interpolation:motion", "op:choice:interpolation:blend", "op:execute"] {
             assert!(app.hits.iter().any(|hit| hit.action == action), "{action}");
         }
-        assert_eq!(app.operation.remap_defaults["refinements"], 8);
-        assert_eq!(app.operation.remap_defaults["search_radius"], 7);
-        assert!(app.operation.remap_defaults.get("window_radius").is_none());
+        assert_eq!(app.operation.field_defaults["refinements"], 8);
+        assert_eq!(app.operation.field_defaults["search_radius"], 7);
+        assert!(app.operation.field_defaults.get("window_radius").is_none());
         for (key, value) in [
             ("source", source.to_str().unwrap()), ("output", output.to_str().unwrap()),
             ("speed", "1.5"), ("refinements", "2"), ("bitrate_kbps", "600"),
@@ -13528,6 +13544,79 @@ mod operation_tests {
             seg_high_frames > seg_low_frames,
             "expected higher bezier control speeds on play segment to produce more frames ({seg_high_frames} vs {seg_low_frames})"
         );
+    }
+
+    #[test]
+    fn video_stabilizer_panel_applies_live_defaults_and_publishes_a_movie() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("stabilisation-panel");
+        let source = data.path.join("input.mp4");
+        let output = data.path.join("output.mkv");
+        let mut movie = crate::footage::MovieSink::create(&source, 64, 48, (25, 1), 2000, None).unwrap();
+        for shift in [0, 2, 0, 2] {
+            let mut pixels = Vec::new();
+            for y in 0..48 {
+                for x in 0..64 {
+                    let v = ((x + shift) * 19 + y * 13 + x * y) as u8;
+                    pixels.extend_from_slice(&[v, v, v, 255]);
+                }
+            }
+            movie.push_bgra(&pixels).unwrap();
+        }
+        movie.finish().unwrap();
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action(r#"cfg:set:video_stabilizer:{"smoothing_window":5,"border":"zoom","rolling_shutter":true,"workers":2}"#).unwrap();
+        assert!(app.action(r#"cfg:set:video_stabilizer:{"output":"elsewhere.mkv"}"#).is_err());
+        app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|k| *k == "video_stabilizer").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:video_stabilizer"));
+        app.action("op:kind:video_stabilizer").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.field_defaults["border"], "zoom");
+        assert_eq!(app.operation.field_defaults["estimator"], "both");
+        for key in ["op:field:source", "op:field:output", "op:choice:border:mirror",
+                    "op:toggle:rolling_shutter", "op:choice:estimator:block", "op:fields:1"] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
+        }
+        for (key, path) in [("source", &source), ("output", &output)] {
+            app.action(&format!("op:field:{key}")).unwrap();
+            app.input(path.to_str().unwrap());
+        }
+        app.action("op:choice:border:mirror").unwrap();
+        app.action("op:toggle:rolling_shutter").unwrap();
+        app.action("op:choice:estimator:block").unwrap();
+        app.draw(&mut canvas);
+        let snapshot = |canvas: &mut Canvas, name: &str| {
+            if let Some(dir) = std::env::var_os("DISC_STABILIZER_SNAPSHOTS") {
+                let path = PathBuf::from(dir).join(format!("{name}.png"));
+                canvas.save_snapshot(path.to_str().unwrap(), name);
+            }
+        };
+        snapshot(&mut canvas, "stabilisation-controls");
+        app.action("op:fields:1").unwrap();
+        app.draw(&mut canvas);
+        for key in ["block_size", "search_range", "estimator_scale", "workers", "bitrate_kbps", "audio_bitrate_kbps"] {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:field:{key}")), "{key}");
+        }
+        app.action("op:field:block_size").unwrap();
+        app.input("8");
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().expect(&app.operation.result);
+        assert_eq!(response["frames"], 4, "{response}");
+        assert_eq!(response["border"], "mirror");
+        assert_eq!(response["estimator"], "block");
+        assert_eq!(response["block_size"], 8);
+        assert_eq!(response["rolling_shutter"], false);
+        assert_eq!(response["workers"], 2);
+        assert_eq!(response["smoothing_window"], 5);
+        let lines = format_video_stabilizer_lines(response);
+        assert!(lines.iter().any(|line| line.contains("4 pictures")));
+        assert_eq!(crate::footage::read(&output).unwrap().frames.len(), 4);
+        app.draw(&mut canvas);
+        snapshot(&mut canvas, "stabilisation-output");
     }
 
     #[test]

@@ -385,12 +385,12 @@ fn validate_tuning_fields(input: &Value) -> R<()> {
         }
     }
     let _ = validate_workers(input)?;
-    if let Some(bitrate) = count_of(input, "bitrate_kbps")? {
+    if let Some(bitrate) = count_of_u32(input, "bitrate_kbps")? {
         if bitrate == 0 {
             return Err("The video bitrate needs at least one kilobit per second".into());
         }
     }
-    let _ = count_of(input, "audio_bitrate_kbps")?;
+    let _ = count_of_u32(input, "audio_bitrate_kbps")?;
     Ok(())
 }
 
@@ -683,7 +683,8 @@ fn pass1_working_bytes(
         let grid = ((working_width / bs) as u64)
             .checked_mul((working_height / bs) as u64)
             .ok_or("Block grid overflows memory accounting")?;
-        grid.checked_mul(std::mem::size_of::<BlockSample>() as u64)
+        // All samples stay alive while the median reuses one coordinate array.
+        grid.checked_mul((std::mem::size_of::<BlockSample>() + std::mem::size_of::<f64>()) as u64)
             .ok_or("Block sample buffer overflows memory accounting")?
     } else {
         0
@@ -693,8 +694,16 @@ fn pass1_working_bytes(
         .and_then(|per| per.checked_mul(active_workers.max(1) as u64))
         .ok_or("Worker scratch byte count overflows memory accounting")?;
 
+    // The workers write disjoint slices of one result buffer. The caller's
+    // growing motion table has its own lease and overlaps these results.
+    let batch_tables = (batch_pairs as u64)
+        .checked_mul(std::mem::size_of::<PairMotion>() as u64)
+        .and_then(|n| n.checked_add((batch_pairs as u64 + 1)
+            .checked_mul(std::mem::size_of::<Vec<f64>>() as u64)?))
+        .ok_or("Pass-1 batch table byte count overflows memory accounting")?;
     convert_scratch
-        .checked_add(live_planes)
+        .checked_add(batch_tables)
+        .and_then(|n| n.checked_add(live_planes))
         .and_then(|n| n.checked_add(worker_scratch))
         .ok_or_else(|| "Pass-1 memory reservation overflows".to_owned())
 }
@@ -750,7 +759,8 @@ fn acquire_pass2_batch(
     let mut batch_frames = desired_workers.max(1).min(total_frames.max(1));
     loop {
         let bytes = frame_bytes
-            .checked_mul(batch_frames as u64)
+            .checked_add(size_of::<Vec<u8>>() as u64)
+            .and_then(|n| n.checked_mul(batch_frames as u64))
             .and_then(|n| n.checked_mul(2))
             .ok_or("Pass-2 batch memory reservation overflows")?;
         match reserve_scoped("video_stabilizer:pass2_batch", bytes) {
@@ -1082,7 +1092,7 @@ fn block_matching(
     // The block size never exceeds the smaller picture edge, so the grid
     // always carries at least one full block.
     let bs = block_size.min(width.min(height)).max(1);
-    let mut samples: Vec<BlockSample> = Vec::new();
+    let mut samples = Vec::with_capacity((width / bs) * (height / bs));
     let mut y0 = 0;
     while y0 + bs <= height {
         let mut x0 = 0;
@@ -1104,19 +1114,19 @@ fn block_matching(
     if usable == 0 {
         return None;
     }
-    let mut median = median_of(&samples);
+    let mut coordinates = Vec::with_capacity(samples.len());
+    let mut median = median_of(&samples, &mut coordinates, |_| true)?;
     for _ in 0..2 {
-        let inliers: Vec<BlockSample> = samples
-            .iter()
-            .filter(|sample| {
-                sample.confidence > 0.01 && (sample.x - median.0).abs() <= 1.5 && (sample.y - median.1).abs() <= 1.5
-            })
-            .copied()
-            .collect();
-        if inliers.is_empty() {
+        // Re-evaluate against all original samples on both passes. An outlier
+        // on the first pass may be inside the refined window on the second.
+        let Some(next) = median_of(&samples, &mut coordinates, |sample| {
+            sample.confidence > 0.01
+                && (sample.x - median.0).abs() <= 1.5
+                && (sample.y - median.1).abs() <= 1.5
+        }) else {
             break;
-        }
-        median = median_of(&inliers);
+        };
+        median = next;
     }
     let inliers = samples
         .iter()
@@ -1134,20 +1144,26 @@ fn block_matching(
     })
 }
 
-fn median_of(samples: &[BlockSample]) -> (f64, f64) {
-    let mut xs: Vec<f64> = samples.iter().map(|sample| sample.x).collect();
-    let mut ys: Vec<f64> = samples.iter().map(|sample| sample.y).collect();
-    xs.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
-    ys.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
-    let middle = xs.len() / 2;
-    if xs.len() % 2 == 0 {
-        (
-            (xs[middle - 1] + xs[middle]) / 2.0,
-            (ys[middle - 1] + ys[middle]) / 2.0,
-        )
-    } else {
-        (xs[middle], ys[middle])
-    }
+fn median_of(
+    samples: &[BlockSample],
+    coordinates: &mut Vec<f64>,
+    include: impl Fn(&BlockSample) -> bool,
+) -> Option<(f64, f64)> {
+    let mut axis = |coordinate: fn(&BlockSample) -> f64| {
+        coordinates.clear();
+        coordinates.extend(samples.iter().filter(|s| include(s)).map(coordinate));
+        if coordinates.is_empty() {
+            return None;
+        }
+        coordinates.sort_unstable_by(f64::total_cmp);
+        let middle = coordinates.len() / 2;
+        Some(if coordinates.len() % 2 == 0 {
+            (coordinates[middle - 1] + coordinates[middle]) / 2.0
+        } else {
+            coordinates[middle]
+        })
+    };
+    Some((axis(|s| s.x)?, axis(|s| s.y)?))
 }
 
 /// One block of the block-matching grid, scored over a fixed pixel set.
@@ -1180,7 +1196,9 @@ fn match_block(
     let texture = (variance / 64.0).min(1.0);
     // The search window stays inside the picture for every candidate, so
     // every candidate scores the same fixed pixel set.
-    let limit = search_range.min(width / 2).min(height / 2) as i64;
+    // The candidate bounds below already enforce the usable picture
+    // rectangle on each axis, including very wide or very tall footage.
+    let limit = search_range.min(width.max(height)) as i64;
     let low_x = (-(x0 as i64)).max(-limit);
     let high_x = (width as i64 - x0 as i64 - bs as i64).min(limit);
     let low_y = (-(y0 as i64)).max(-limit);
@@ -1247,7 +1265,7 @@ fn match_block(
 // ---------------------------------------------------------------------------
 
 /// The motion of one picture pair, in working-plane pixels.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct PairMotion {
     x: f64,
     y: f64,
@@ -1342,7 +1360,7 @@ fn smooth_path(path: &[(f64, f64)], window: usize) -> Vec<(f64, f64)> {
     (0..count)
         .map(|index| {
             let low = index.saturating_sub(half);
-            let high = (index + half).min(count - 1);
+            let high = index.saturating_add(half).min(count - 1);
             let span = (high - low + 1) as f64;
             (
                 (prefix_x[high + 1] - prefix_x[low]) / span,
@@ -1419,16 +1437,21 @@ fn border_plan(
     match border {
         Border::Crop => BorderPlan {
             crop: Some((
-                (max_abs_x.ceil() as usize).min(((width as f64) * 0.49).floor() as usize),
-                (max_abs_y.ceil() as usize).min(((height as f64) * 0.49).floor() as usize),
+                (max_abs_x.ceil() as usize).min(width.saturating_sub(1) / 2),
+                (max_abs_y.ceil() as usize).min(height.saturating_sub(1) / 2),
             )),
             zoom: None,
         },
         Border::Zoom => {
-            let margin_x = max_abs_x.ceil().min((width as f64) * 0.49);
-            let margin_y = max_abs_y.ceil().min((height as f64) * 0.49);
-            let inner_x = (width as f64) - 2.0 * margin_x;
-            let inner_y = (height as f64) - 2.0 * margin_y;
+            // A single magnification keeps circles round. Retain at least
+            // one sample across the shorter edge even on extreme motion.
+            let inset = (max_abs_x / width as f64)
+                .max(max_abs_y / height as f64)
+                .min(0.5 - 0.5 / width.min(height) as f64);
+            let margin_x = width as f64 * inset;
+            let margin_y = height as f64 * inset;
+            let inner_x = width as f64 - 2.0 * margin_x;
+            let inner_y = height as f64 - 2.0 * margin_y;
             BorderPlan {
                 crop: None,
                 zoom: Some((margin_x, margin_y, inner_x, inner_y)),
@@ -1611,21 +1634,18 @@ fn measure_batch(
     working_width: usize,
     working_height: usize,
     active_workers: usize,
-) -> Vec<PairMotion> {
+) -> R<Vec<PairMotion>> {
     let pairs = planes.len().saturating_sub(1);
     if pairs == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let workers = active_workers.max(1).min(pairs);
-    let chunk = pairs.div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut start = 0;
-        while start < pairs {
-            let end = (start + chunk).min(pairs);
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(end - start);
-                for pair in start..end {
+    let chunk = pairs.div_ceil(active_workers.max(1));
+    let mut measured = vec![PairMotion::default(); pairs];
+    std::thread::scope(|scope| -> R<()> {
+        for (index, output) in measured.chunks_mut(chunk).enumerate() {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                for (offset, result) in output.iter_mut().enumerate() {
+                    let pair = index * chunk + offset;
                     let a = &planes[pair];
                     let b = &planes[pair + 1];
                     let phase = if params.estimator != Estimator::Block {
@@ -1645,23 +1665,18 @@ fn measure_batch(
                     } else {
                         None
                     };
-                    local.push(fuse_pair(
+                    *result = fuse_pair(
                         params.estimator,
                         phase,
                         block,
                         params.estimator_scale,
-                    ));
+                    );
                 }
-                local
-            }));
-            start = end;
+            }).map_err(|e| format!("Cannot start motion measurement: {e}"))?;
         }
-        let mut measured = Vec::with_capacity(pairs);
-        for handle in handles {
-            measured.extend(handle.join().expect("a measurement thread panicked"));
-        }
-        measured
-    })
+        Ok(())
+    })?;
+    Ok(measured)
 }
 
 fn compute_rolls(
@@ -1692,47 +1707,33 @@ fn warp_batch_parallel(
     border: Border,
     plan: &BorderPlan,
     workers: usize,
-) -> Vec<Vec<u8>> {
-    let frame_len = width * height * 3;
+) -> R<Vec<Vec<u8>>> {
     if frames.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let workers = workers.max(1).min(frames.len());
-    let chunk = frames.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        let mut start = 0;
-        while start < frames.len() {
-            let end = (start + chunk).min(frames.len());
-            let frames_ref = &frames[start..end];
-            let corr_ref = &corr[start..end];
-            let rolls_ref = &rolls[start..end];
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(frames_ref.len());
-                for index in 0..frames_ref.len() {
-                    let mut dest = vec![0u8; frame_len];
+    let frame_len = width * height * 3;
+    let chunk = frames.len().div_ceil(workers.max(1));
+    let mut output = Vec::with_capacity(frames.len());
+    for _ in frames {
+        let mut dest = Vec::new();
+        dest.try_reserve_exact(frame_len).map_err(|e| format!("Cannot allocate warped picture: {e}"))?;
+        dest.resize(frame_len, 0);
+        output.push(dest);
+    }
+    std::thread::scope(|scope| -> R<()> {
+        for (group, targets) in output.chunks_mut(chunk).enumerate() {
+            std::thread::Builder::new().spawn_scoped(scope, move || {
+                for (offset, dest) in targets.iter_mut().enumerate() {
+                    let index = group * chunk + offset;
                     warp_frame(
-                        &frames_ref[index],
-                        width,
-                        height,
-                        &mut dest,
-                        corr_ref[index],
-                        rolls_ref[index],
-                        border,
-                        plan,
+                        &frames[index], width, height, dest, corr[index], rolls[index], border, plan,
                     );
-                    local.push(dest);
                 }
-                local
-            }));
-            start = end;
+            }).map_err(|e| format!("Cannot start picture warp: {e}"))?;
         }
-        let mut output = Vec::with_capacity(frames.len());
-        for handle in handles {
-            output.extend(handle.join().expect("a warp thread panicked"));
-        }
-        output
-    })
+        Ok(())
+    })?;
+    Ok(output)
 }
 
 fn stabilize_core(
@@ -1755,7 +1756,8 @@ fn stabilize_core(
         .and_then(|p| p.checked_mul(3))
         .ok_or("Picture byte count overflows memory accounting")?;
     let input_total_bytes = frame_bytes
-        .checked_mul(frames.len() as u64)
+        .checked_add(size_of::<Vec<u8>>() as u64)
+        .and_then(|n| n.checked_mul(frames.len() as u64))
         .ok_or("Input frame collection overflows memory accounting")?;
     // Account for the caller's live input frames for the full duration of the run.
     let _input_lease = reserve_scoped("video_stabilizer:input_frames", input_total_bytes)?;
@@ -1802,7 +1804,7 @@ fn stabilize_core(
             }
             next_frame += take;
             let batch_motions =
-                measure_batch(params, &planes, working_width, working_height, active_workers);
+                measure_batch(params, &planes, working_width, working_height, active_workers)?;
             for m in batch_motions {
                 motions.push(m)?;
             }
@@ -1841,15 +1843,15 @@ fn stabilize_core(
         params.border,
         &plan,
         desired_workers,
-    );
+    )?;
     drop(rolls);
-    drop(trajectory_lease);
-
     let summary = EvidenceSummary::from_parts(motions.as_slice(), &corr);
+    let (motions, _motion_lease) = motions.into_parts();
+    drop(trajectory_lease);
     Ok((
         output,
         StabilizationEvidence {
-            motions: motions.as_slice().to_vec(),
+            motions,
             corrections: corr,
             estimator_mix: summary.estimator_mix,
         },
@@ -1930,6 +1932,10 @@ fn run_streaming(
     started: Instant,
 ) -> R<Value> {
     let info = host.probe(&request.source)?;
+    let _timing = reserve_scoped(
+        "video_stabilizer:source_timing",
+        (info.sample_durations.capacity() * size_of::<u32>()) as u64,
+    )?;
     let width = info.width;
     let height = info.height;
     if width < MIN_PICTURE_EDGE
@@ -1967,7 +1973,6 @@ fn run_streaming(
     let mut motions: AccountedVec<PairMotion> =
         AccountedVec::new("video_stabilizer:motions", yolo);
     let mut frame_count = 0usize;
-    let pass1_active_workers;
     {
         let mut reader = host.open_reader(&request.source)?;
         let (batch_pairs, active_workers, _pass1_lease) = acquire_pass1_plan(
@@ -1979,7 +1984,6 @@ fn run_streaming(
             desired_workers,
             None,
         )?;
-        pass1_active_workers = active_workers;
         let mut planes: Vec<Vec<f64>> = Vec::with_capacity(batch_pairs + 1);
         loop {
             let Some(rgb) = reader.next_frame()? else {
@@ -2004,7 +2008,7 @@ fn run_streaming(
                     working_width,
                     working_height,
                     active_workers,
-                );
+                )?;
                 for m in batch_motions {
                     motions.push(m)?;
                 }
@@ -2021,7 +2025,7 @@ fn run_streaming(
                 working_width,
                 working_height,
                 active_workers,
-            );
+            )?;
             for m in batch_motions {
                 motions.push(m)?;
             }
@@ -2066,7 +2070,7 @@ fn run_streaming(
         frame_count,
         request.bitrate_kbps,
         request.audio_bitrate_kbps,
-        pass1_active_workers.max(desired_workers),
+        desired_workers,
     )?;
     {
         let mut reader = host.open_reader(&request.source)?;
@@ -2101,7 +2105,7 @@ fn run_streaming(
                 request.params.border,
                 &plan,
                 desired_workers,
-            );
+            )?;
             input_batch.clear();
             for frame in &warped {
                 sink.write_frame(frame)?;
@@ -2578,8 +2582,9 @@ mod tests {
         assert_eq!(crop.crop.unwrap(), (3, 3));
         let zoom = border_plan(Border::Zoom, 100, 80, &corrections);
         let (margin_x, margin_y, inner_x, inner_y) = zoom.zoom.unwrap();
-        assert_eq!((margin_x, margin_y), (3.0, 3.0));
-        assert_eq!((inner_x, inner_y), (94.0, 74.0));
+        assert_eq!((margin_x, margin_y), (3.75, 3.0));
+        assert_eq!((inner_x, inner_y), (92.5, 74.0));
+        assert_eq!(inner_x / 100.0, inner_y / 80.0);
         let mirror = border_plan(Border::Mirror, 100, 80, &corrections);
         assert!(mirror.crop.is_none() && mirror.zoom.is_none());
     }
@@ -3037,6 +3042,32 @@ mod tests {
 
         assert_eq!(resolve_workers(0).unwrap(), crate::memory_budget::host_cpu_cores());
         assert_eq!(resolve_workers(12).unwrap(), 12);
+    }
+
+    #[test]
+    fn block_budget_covers_each_grid_and_the_shared_batch() {
+        let params = StabilizationParams {
+            estimator: Estimator::Block,
+            estimator_scale: 1,
+            block_size: 8,
+            ..StabilizationParams::default()
+        };
+        let (w, h) = (104, 72);
+        let grid = (w / 8) * (h / 8);
+        let bytes = pass1_working_bytes(w, h, w, h, &params, 5, 3).unwrap();
+        let expected = w * h * (4 + 6 * size_of::<f64>())
+            + 3 * grid * (size_of::<BlockSample>() + size_of::<f64>())
+            + 6 * size_of::<Vec<f64>>() + 5 * size_of::<PairMotion>();
+        assert_eq!(bytes, expected as u64);
+        let planes: Vec<_> = (0..6).map(|i| {
+            (0..w * h).map(|p| ((p + i) % 71) as f64).collect()
+        }).collect();
+        let serial = measure_batch(&params, &planes, w, h, 1).unwrap();
+        let parallel = measure_batch(&params, &planes, w, h, 3).unwrap();
+        assert_eq!(parallel.len(), 5);
+        for (a, b) in serial.iter().zip(&parallel) {
+            assert_eq!((a.x, a.y, a.measured), (b.x, b.y, b.measured));
+        }
     }
 
     #[test]
