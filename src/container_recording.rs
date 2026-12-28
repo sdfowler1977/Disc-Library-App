@@ -6597,6 +6597,15 @@ impl ContainerMediaSink {
         self.extra_audio.len()
     }
 
+    /// Number of caller-fed secondary audio tracks carried by this container,
+    /// excluding tracks derived internally from the primary audio (such as the
+    /// speech-boost track).
+    pub fn external_extra_audio_tracks_carried(&self) -> usize {
+        self.extra_audio
+            .len()
+            .saturating_sub(usize::from(self.speech_boost_extra_index.is_some()))
+    }
+
     /// Number of subtitle tracks carried by this container.
     pub fn subtitles_carried(&self) -> usize {
         match self.options.container {
@@ -8258,6 +8267,15 @@ impl ContainerMediaSink {
         encode_audio_coder_packets(coder, self.audio_channels, samples, finish)
     }
 
+    fn reject_derived_extra_index(&self, extra_index: usize) -> R<()> {
+        if self.speech_boost_extra_index == Some(extra_index) {
+            return Err(format!(
+                "Secondary audio track {extra_index} is derived from the primary audio"
+            ));
+        }
+        Ok(())
+    }
+
     /// Encode and mux interleaved `i16` PCM audio bytes for a secondary audio track.
     pub fn push_extra_audio_i16_le(&mut self, extra_index: usize, bytes: &[u8]) -> R<()> {
         let v_us = self.current_video_pts_us();
@@ -8272,6 +8290,7 @@ impl ContainerMediaSink {
         bytes: &[u8],
         reference_video_us: u64,
     ) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
         let Some(track) = self.extra_audio.get(extra_index) else {
             return Err(format!("No recording track for audio input {extra_index}"));
         };
@@ -8295,6 +8314,7 @@ impl ContainerMediaSink {
     }
 
     pub fn push_extra_audio(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
         let v_us = self.current_video_pts_us();
         self.push_extra_audio_internal(extra_index, samples, (v_us > 0).then_some(v_us))
     }
@@ -8302,6 +8322,7 @@ impl ContainerMediaSink {
     /// Encode and mux pre-aligned offline interleaved `f32` audio samples on a
     /// secondary track without live capture drift resync warping.
     pub fn push_extra_audio_exact(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
         self.push_extra_audio_internal(extra_index, samples, None)
     }
 
@@ -8380,6 +8401,11 @@ impl ContainerMediaSink {
     /// Emit `frames` input-rate silence frames onto secondary audio track `extra_index`
     /// so muted or inactive intervals keep exact timeline alignment with Track 1.
     pub fn push_extra_audio_silence(&mut self, extra_index: usize, frames: usize) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
+        self.push_extra_audio_silence_internal(extra_index, frames)
+    }
+
+    fn push_extra_audio_silence_internal(&mut self, extra_index: usize, frames: usize) -> R<()> {
         let Some(in_ch) = self
             .extra_audio
             .get(extra_index)
@@ -8396,7 +8422,12 @@ impl ContainerMediaSink {
         let zero_chunk = vec![0.0f32; remaining.min(CHUNK_FRAMES) * in_ch];
         while remaining > 0 {
             let step = remaining.min(CHUNK_FRAMES);
-            self.push_extra_audio(extra_index, &zero_chunk[..step * in_ch])?;
+            let v_us = self.current_video_pts_us();
+            self.push_extra_audio_internal(
+                extra_index,
+                &zero_chunk[..step * in_ch],
+                (v_us > 0).then_some(v_us),
+            )?;
             remaining -= step;
         }
         Ok(())
@@ -8405,6 +8436,11 @@ impl ContainerMediaSink {
     /// Pad secondary audio track `extra_index` with silence frames until its
     /// pushed sample position matches the primary audio timeline in the current segment.
     pub fn pad_extra_audio_to_primary(&mut self, extra_index: usize) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
+        self.pad_extra_audio_to_primary_internal(extra_index)
+    }
+
+    fn pad_extra_audio_to_primary_internal(&mut self, extra_index: usize) -> R<()> {
         let Some((ex_rate, ex_in_rate, ex_pushed)) = self
             .extra_audio
             .get(extra_index)
@@ -8422,7 +8458,7 @@ impl ContainerMediaSink {
         let missing_in = ((u128::from(missing_out) * u128::from(ex_in_rate))
             / u128::from(ex_rate))
             .max(1) as usize;
-        self.push_extra_audio_silence(extra_index, missing_in)
+        self.push_extra_audio_silence_internal(extra_index, missing_in)
     }
 
     /// Total output-rate audio frames pushed to the primary track in the current segment.
@@ -8772,7 +8808,7 @@ impl ContainerMediaSink {
                 && self.primary_audio_frames_pushed > 0
                 && self.extra_audio[idx].samples_pushed == 0
             {
-                self.pad_extra_audio_to_primary(idx)?;
+                self.pad_extra_audio_to_primary_internal(idx)?;
             }
             let extra_channels = self.extra_audio[idx].audio_channels;
             let tail = encode_audio_coder_packets(
@@ -15928,6 +15964,66 @@ mod tests {
         let hw_tracks = disc_library::media_pipeline::mp4::read_tracks(&hw_path).unwrap();
         assert!(hw_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 12));
         assert!(hw_tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_extra_audio_count_excludes_derived_speech_boost_and_rejects_direct_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-external-extra-count-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("derived_guard.mp4");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
+            name: "Mic".into(),
+            language: *b"eng",
+            sample_rate: 48_000,
+            channels: 2,
+            source: AudioTrackSource::Microphone,
+        });
+        opts.speech_boost = Some(crate::speech_boost::SpeechBoostSettings::default());
+        let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+        assert_eq!(sink.extra_audio_tracks_carried(), 2);
+        assert_eq!(sink.external_extra_audio_tracks_carried(), 1);
+
+        let samples = test_tone_f32(1600, 2);
+        let pcm_bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|&s| ((s * 32767.0) as i16).to_le_bytes())
+            .collect();
+        // External writes to the derived speech-boost slot (index 1) must be rejected.
+        assert!(sink.push_extra_audio(1, &samples).is_err());
+        assert!(sink.push_extra_audio_exact(1, &samples).is_err());
+        assert!(sink.push_extra_audio_i16_le(1, &pcm_bytes).is_err());
+        assert!(sink.push_extra_audio_silence(1, 64).is_err());
+        assert!(sink.pad_extra_audio_to_primary(1).is_err());
+
+        // Ordinary primary + caller extra track writes still finish cleanly with all 3 audio tracks.
+        for f in 0..6 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&samples).unwrap();
+            sink.push_extra_audio(0, &samples).unwrap();
+        }
+        sink.finish().unwrap();
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&path).unwrap();
+        let audio_names: Vec<&str> = tracks
+            .iter()
+            .filter(|t| t.is_audio())
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(audio_names, vec!["Sound", "Mic", "Speech Boost"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
