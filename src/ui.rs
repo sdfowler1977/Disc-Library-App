@@ -169,6 +169,7 @@ struct App {
     /// the Macro Pad's clip-window control.
     cs_frame_rate_buf: String,
     cs_bitrate_buf: String,
+    cs_web_page_url_buf: String,
     pad_clip_window_buf: String,
     /// Macro Pad key pagination, selected key index for assignment, and
     /// selected command index into `PAD_KEY_COMMANDS`.
@@ -336,6 +337,7 @@ impl App {
         stream_deck.sync_playbooks(&mcp.studio_playbooks());
         let cs_frame_rate_buf = capture_studio.frame_rate().to_string();
         let cs_bitrate_buf = capture_studio.bitrate_kbps().to_string();
+        let cs_web_page_url_buf = capture_studio.web_page_url().to_owned();
         let pad_clip_window_buf = stream_deck.clip_window_seconds().to_string();
         let cap_displays = crate::capture_select::list_displays();
         let cap_picks = vec![false; cap_displays.len()];
@@ -485,6 +487,7 @@ impl App {
             stream_deck,
             cs_frame_rate_buf,
             cs_bitrate_buf,
+            cs_web_page_url_buf,
             pad_clip_window_buf,
             pad_key_page: 0,
             pad_selected_key: 0,
@@ -4593,6 +4596,299 @@ mod ui_tests {
             App::try_new(start(true)).is_err(),
             "corrupt studio.json must fail GUI startup"
         );
+    }
+
+    #[test]
+    fn capture_studio_gui_configures_live_web_page_source() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("capture-studio-gui-web-page");
+        let page = data.path.join("overlay.html");
+        let page2 = data.path.join("scoreboard.html");
+        let page3 = data.path.join("pro-lower-third.html");
+        fs::write(
+            &page,
+            "<!DOCTYPE html><html><body style=\"background:#00ff00\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page2,
+            "<!DOCTYPE html><html><body style=\"background:#0000ff\"></body></html>",
+        )
+        .unwrap();
+        fs::write(
+            &page3,
+            "<!DOCTYPE html><html><body style=\"background:#ff00ff\"></body></html>",
+        )
+        .unwrap();
+        let page_url = page.display().to_string();
+        let page2_url = page2.display().to_string();
+        let page3_url = page3.display().to_string();
+
+        let assert_web_controls = |app: &App, context: &str| {
+            let url_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "capedit:cs_web_page_url")
+                .unwrap_or_else(|| panic!("{context}: missing capedit:cs_web_page_url"));
+            let apply_hit = app
+                .hits
+                .iter()
+                .find(|h| h.action == "cs_web_page_apply")
+                .unwrap_or_else(|| panic!("{context}: missing cs_web_page_apply"));
+            for hit in [url_hit, apply_hit] {
+                assert!(
+                    hit.w >= 24
+                        && hit.h >= 24
+                        && hit.x >= 0
+                        && hit.y >= 0
+                        && hit.x + hit.w <= 1200
+                        && hit.y + hit.h <= 750,
+                    "{context}: invalid hit geometry for {:?}: ({},{},{}x{})",
+                    hit.action,
+                    hit.x,
+                    hit.y,
+                    hit.w,
+                    hit.h
+                );
+                for other in &app.hits {
+                    if other.action == hit.action {
+                        continue;
+                    }
+                    let overlap = hit.x < other.x + other.w
+                        && other.x < hit.x + hit.w
+                        && hit.y < other.y + other.h
+                        && other.y < hit.y + hit.h;
+                    assert!(
+                        !overlap,
+                        "{context}: hit {:?} overlaps {:?}",
+                        hit.action,
+                        other.action
+                    );
+                }
+            }
+        };
+
+        // Path 1: Normal user opens Capture page (capture_details starts false), clicks
+        // the rendered "Manual setup" (`guided:details`) button to reveal the Capture Studio
+        // details controls, types a URL, and presses Set.
+        let mut app = App::try_new(start(true)).expect("load fresh GUI app");
+        let mut canvas = Canvas::new(1200, 750);
+        assert!(!app.capture_details, "capture_details starts false");
+        app.action("capture_page").unwrap();
+        app.draw(&mut canvas);
+        let manual_hit = app
+            .hits
+            .iter()
+            .find(|h| h.action == "guided:details")
+            .expect("Manual setup (guided:details) button must be rendered on initial Capture page");
+        assert!(manual_hit.w >= 24 && manual_hit.h >= 24);
+        app.action("guided:details").unwrap();
+        assert!(app.capture_details, "clicking guided:details must open Capture Studio details");
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode after clicking Manual setup (guided:details)");
+
+        app.action("capedit:cs_web_page_url").unwrap();
+        app.input(&page_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(app.capture_studio.web_page_url(), page_url);
+
+        let (_, _, layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            layers.iter().any(|(_, id, visible)| id == &page_url && *visible),
+            "live Studio scene must carry visible web_page layer for {page_url}: {layers:?}"
+        );
+
+        // Path 2: Return to Standard Auto (`capture_details == false`) via `guided:details`,
+        // cycle Capture Studio sources with `cs_src_next` until Web Page is selected, and verify
+        // the Web Page URL control is directly reachable without enabling Manual setup.
+        app.action("guided:details").unwrap();
+        assert!(!app.capture_details);
+        app.action("cs_src_next").unwrap();
+        assert_ne!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        for _ in 0..app.capture_studio.source_count() {
+            if app.capture_studio.selected_source().kind
+                == crate::capture_studio_widgets::SourceKind::WebPage
+            {
+                break;
+            }
+            app.action("cs_src_next").unwrap();
+        }
+        assert_eq!(
+            app.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Basic mode with Web Page source selected directly");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page2_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page2_url);
+
+        // Path 3: Switch to Professional Mode via the top-bar toggle (`capmode:professional`)
+        // and verify the Sources & Layers dock exposes the Web Page URL control with clean
+        // non-overlapping geometry and updates the live scene.
+        app.action("capmode:professional").unwrap();
+        app.draw(&mut canvas);
+        assert_web_controls(&app, "Professional mode Sources & Layers dock");
+        app.action("capedit:cs_web_page_url").unwrap();
+        for _ in 0..app.cs_web_page_url_buf.len() {
+            app.input("\u{8}");
+        }
+        app.input(&page3_url);
+        app.action("cs_web_page_apply").unwrap();
+        assert_eq!(app.capture_studio.web_page_url(), page3_url);
+        let (_, _, pro_layers) = app.mcp.studio_scenes_snapshot().unwrap();
+        assert!(
+            pro_layers
+                .iter()
+                .any(|(_, id, visible)| id == &page3_url && *visible),
+            "Professional mode must wire live web_page layer for {page3_url}: {pro_layers:?}"
+        );
+
+        drop(app);
+        let relaunched = App::try_new(start(true)).expect("relaunch GUI with saved web page");
+        assert_eq!(
+            relaunched.capture_studio.selected_source().kind,
+            crate::capture_studio_widgets::SourceKind::WebPage
+        );
+        assert_eq!(relaunched.capture_studio.web_page_url(), page3_url);
+        assert_eq!(relaunched.cs_web_page_url_buf, page3_url);
+    }
+
+    #[test]
+    fn operations_tab_gui_wires_web_page_javascript_controls() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-tab-web-page-js");
+        let page = data.path.join("script_overlay.html");
+        std::fs::write(
+            &page,
+            r##"<!DOCTYPE html><html><body style="margin:0;background:#ff0000">
+                <div id="box" style="width:32px;height:32px;background:#ff0000"></div>
+                <script>document.getElementById("box").style.backgroundColor = "#00ff00";</script>
+            </body></html>"##,
+        )
+        .unwrap();
+        let page_url = page.to_str().unwrap().to_owned();
+        let out_ppm = data.path.join("gui_js.ppm");
+
+        let mut app = App::try_new(start(true)).expect("open GUI");
+        app.action("operations_page").unwrap();
+        app.action("op:kind:web_page").unwrap();
+        assert_eq!(app.operation.bool_defaults.get("javascript"), Some(&true));
+        assert_eq!(app.operation.bool_defaults.get("transparent"), Some(&true));
+
+        let visible = app.operation.visible_fields();
+        for expected in [
+            "javascript:bool",
+            "max_js_ops:uint",
+            "js_timeout_ms:uint",
+            "js_time_advance_ms:uint",
+            "max_js_string_bytes:uint",
+            "max_js_iterable_items:uint",
+        ] {
+            assert!(
+                visible.iter().any(|spec| *spec == expected),
+                "web_page operation panel missing GUI field {expected}: {visible:?}"
+            );
+        }
+
+        // Fill fields through real GUI actions and render the script-driven page.
+        app.action("op:action:render").unwrap();
+        app.action("op:field:url").unwrap();
+        app.input(&page_url);
+        app.action("op:field:width").unwrap();
+        app.input("32");
+        app.action("op:field:height").unwrap();
+        app.input("32");
+        app.action("op:field:output").unwrap();
+        app.input(out_ppm.to_str().unwrap());
+
+        let req_json = app.operation.payload().expect("build web_page JSON from GUI");
+        let resp = crate::engine_cli::gui_operation("web_page", &req_json)
+            .expect("GUI-built web_page request renders");
+        assert_eq!(resp["scripts"], 1);
+        assert_eq!(resp["scripts_executed"], 1);
+        let ppm = std::fs::read(&out_ppm).expect("GUI render wrote ppm");
+        let off = 13 + (16 * 32 + 16) * 3;
+        assert_eq!(&ppm[off..off + 3], &[0, 255, 0], "JS-mutated box must be green");
+
+        // Exercise runtime-configurable JS string & iterable limits directly via GUI fields.
+        let repeat_page = data.path.join("repeat_limit.html");
+        std::fs::write(
+            &repeat_page,
+            r##"<!DOCTYPE html><html><head><title>init</title></head><body><script>
+                document.title = "x".repeat(100001).length + "," + Array.from({ length: 100001 }).length;
+            </script></body></html>"##,
+        )
+        .unwrap();
+        let repeat_url = repeat_page.to_str().unwrap().to_owned();
+
+        let mut app_lim = App::try_new(start(true)).expect("open GUI for JS limits");
+        app_lim.action("operations_page").unwrap();
+        app_lim.action("op:kind:web_page").unwrap();
+        app_lim.action("op:action:inspect").unwrap();
+        app_lim.action("op:field:url").unwrap();
+        app_lim.input(&repeat_url);
+        app_lim.action("op:field:max_js_string_bytes").unwrap();
+        app_lim.input("100000");
+        app_lim.action("op:field:max_js_iterable_items").unwrap();
+        app_lim.input("100000");
+        let capped_json = app_lim
+            .operation
+            .payload()
+            .expect("build capped web_page JSON from GUI");
+        let capped_resp = crate::engine_cli::gui_operation("web_page", &capped_json)
+            .expect("GUI-built capped inspect succeeds with scoped error");
+        assert_eq!(capped_resp["title"], "init", "must never silently truncate");
+        assert!(
+            capped_resp["script_errors"].as_array().is_some_and(|arr| {
+                arr.iter().any(|e| {
+                    e.as_str()
+                        .is_some_and(|s| s.contains("RangeError") && s.contains("max_js_string_bytes"))
+                })
+            }),
+            "expected scoped max_js_string_bytes RangeError: {capped_resp}"
+        );
+
+        let mut app_ok = App::try_new(start(true)).expect("open GUI for raised JS limits");
+        app_ok.action("operations_page").unwrap();
+        app_ok.action("op:kind:web_page").unwrap();
+        app_ok.action("op:action:inspect").unwrap();
+        app_ok.action("op:field:url").unwrap();
+        app_ok.input(&repeat_url);
+        app_ok.action("op:field:max_js_string_bytes").unwrap();
+        app_ok.input("100001");
+        app_ok.action("op:field:max_js_iterable_items").unwrap();
+        app_ok.input("100001");
+        let raised_json = app_ok
+            .operation
+            .payload()
+            .expect("build raised web_page JSON from GUI");
+        let raised_resp = crate::engine_cli::gui_operation("web_page", &raised_json)
+            .expect("GUI-built raised inspect succeeds");
+        assert_eq!(raised_resp["title"], "100001,100001");
+        assert_eq!(raised_resp["script_errors"], serde_json::json!([]));
+
+        // Persisted web_page.javascript=false overrides the GUI default on reload.
+        crate::engine_cli::settings_command(&[
+            "--settings-set".into(),
+            "web_page.javascript=false".into(),
+        ])
+        .unwrap();
+        let mut app2 = App::try_new(start(true)).expect("reopen GUI");
+        app2.action("operations_page").unwrap();
+        app2.action("op:kind:web_page").unwrap();
+        assert_eq!(app2.operation.bool_defaults.get("javascript"), Some(&false));
     }
 
     #[test]
