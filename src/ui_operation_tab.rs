@@ -4869,7 +4869,87 @@ fn streaming_target_line(target: &OperationValue) -> String {
     } else {
         "  ·  no stream key"
     };
-    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}")
+    let endpoint = match target["failover"]["active"].as_str() {
+        Some("backup") => "  ·  on backup endpoint",
+        _ => "",
+    };
+    let dropped = target["dropped_frames"].as_u64().unwrap_or(0);
+    let dropped = if dropped > 0 {
+        format!("  ·  {dropped} frames dropped")
+    } else {
+        String::new()
+    };
+    let rtt = target["rtt_ms"].as_u64().unwrap_or(0);
+    let rtt = if rtt > 0 {
+        format!("  ·  {rtt} ms round trip")
+    } else {
+        String::new()
+    };
+    format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}{endpoint}{dropped}{rtt}")
+}
+
+/// The encoder-sharing plan as one or two lines.
+fn encoder_sharing_lines(plan: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let destinations = plan["destinations"].as_u64().unwrap_or(0);
+    let encoders = plan["encoders"].as_u64().unwrap_or(0);
+    let saved = plan["saved_encoders"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Encoder sharing: {encoders} encoder{} for {destinations} destination{} {}",
+            if encoders == 1 { "" } else { "s" },
+            if destinations == 1 { "" } else { "s" },
+            saved_note(saved),
+        ),
+    );
+    if let Some(opened) = plan["actual_encoders_opened"].as_u64() {
+        let actual_saved = plan["actual_saved_encoders"].as_u64().unwrap_or(0);
+        let calls = plan["actual_encode_calls"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!(
+                "  Measured encoders: {opened} opened{}  ·  {calls} encode call{}",
+                saved_note(actual_saved),
+                if calls == 1 { "" } else { "s" },
+            ),
+        );
+    }
+    if let Some(groups) = plan["groups"].as_array() {
+        for group in groups {
+            let members = group["members"]
+                .as_array()
+                .map(|members| {
+                    members
+                        .iter()
+                        .filter_map(|member| member.as_str())
+                        .collect::<Vec<&str>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| "?".to_string());
+            let signature = &group["signature"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "  Shared picture {}x{} at {} fps {} {} kbps: {members}",
+                    signature["width"].as_u64().unwrap_or(0),
+                    signature["height"].as_u64().unwrap_or(0),
+                    signature["frame_rate"].as_u64().unwrap_or(0),
+                    signature["codec"].as_str().unwrap_or("?"),
+                    signature["bitrate_kbps"].as_u64().unwrap_or(0),
+                ),
+            );
+        }
+    }
+    lines
+}
+
+fn saved_note(saved: u64) -> String {
+    if saved > 0 {
+        format!("  ·  {saved} encoder{} saved", if saved == 1 { "" } else { "s" })
+    } else {
+        String::new()
+    }
 }
 
 fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
@@ -5049,6 +5129,11 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                         format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
                     ),
                 );
+                if let Some(reason) =
+                    target["failover"]["last_reason"].as_str().filter(|s| !s.is_empty())
+                {
+                    push_wrapped(&mut lines, format!("Failover reason: {reason}"));
+                }
                 return lines;
             }
             push_wrapped(
@@ -5127,6 +5212,62 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                     format_byte_count(fanout["wire_bytes_published"].as_u64().unwrap_or(0))
                 ),
             );
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
+            }
+        }
+        "failover" => {
+            let endpoint = response["endpoint_label"]
+                .as_str()
+                .or_else(|| response["endpoint"].as_str())
+                .unwrap_or("?");
+            let changed = response["changed"].as_bool().unwrap_or(false);
+            let mut head = format!(
+                "Failover {}: now on the {endpoint} endpoint",
+                response["id"].as_str().unwrap_or("?")
+            );
+            if let Some(event) = response["event"].as_str().filter(|s| !s.is_empty()) {
+                head.push_str(&format!("  ·  {event}"));
+            } else if changed {
+                head.push_str("  ·  the endpoint moved");
+            } else {
+                head.push_str("  ·  no move");
+            }
+            push_wrapped(&mut lines, head);
+            if let Some(reason) = response["last_reason"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Reason: {reason}"));
+            }
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Failovers: {}  ·  failbacks: {}  ·  primary refusals in a row: {}",
+                    response["failovers"].as_u64().unwrap_or(0),
+                    response["failbacks"].as_u64().unwrap_or(0),
+                    response["primary_failures"].as_u64().unwrap_or(0)
+                ),
+            );
+            let policy = &response["policy"];
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Policy: promote after {} refusal{}  ·  failback {}  ·  hold {} ms",
+                    policy["promote_after_failures"].as_u64().unwrap_or(0),
+                    if policy["promote_after_failures"].as_u64().unwrap_or(0) == 1 {
+                        ""
+                    } else {
+                        "s"
+                    },
+                    policy["failback"].as_str().unwrap_or("?"),
+                    policy["hold_ms"].as_u64().unwrap_or(0)
+                ),
+            );
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
+            }
         }
         "fanout" => {
             push_wrapped(
@@ -5146,18 +5287,44 @@ fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
                     format_byte_count(response["wire_bytes"].as_u64().unwrap_or(0))
                 ),
             );
+            if let Some(source) = response["video_source"].as_str().filter(|s| !s.is_empty()) {
+                let audio = response["audio_source"].as_str().unwrap_or("disabled");
+                push_wrapped(
+                    &mut lines,
+                    format!("Media source: video {source}  ·  audio {audio}"),
+                );
+            }
             for target in targets {
-                lines.push(format!(
-                    "  {}  ·  {}  ·  {} frames  ·  {}  ·  {} on the wire",
-                    target["name"].as_str().unwrap_or("?"),
-                    target["state_label"]
-                        .as_str()
-                        .or_else(|| target["state"].as_str())
-                        .unwrap_or("?"),
-                    target["frames_sent"].as_u64().unwrap_or(0),
-                    format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0)),
-                    format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
-                ));
+                let endpoint = match target["endpoint"].as_str() {
+                    Some("backup") => "  ·  on backup",
+                    Some(_) => "  ·  on primary",
+                    None => "",
+                };
+                let rtt = target["rtt_ms"].as_u64().unwrap_or(0);
+                let rtt = if rtt > 0 {
+                    format!("  ·  {rtt} ms round trip")
+                } else {
+                    String::new()
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "  {}  ·  {}  ·  {} frames  ·  {}  ·  {} on the wire{endpoint}{rtt}",
+                        target["name"].as_str().unwrap_or("?"),
+                        target["state_label"]
+                            .as_str()
+                            .or_else(|| target["state"].as_str())
+                            .unwrap_or("?"),
+                        target["frames_sent"].as_u64().unwrap_or(0),
+                        format_byte_count(target["bytes_sent"].as_u64().unwrap_or(0)),
+                        format_byte_count(target["wire_bytes"].as_u64().unwrap_or(0))
+                    ),
+                );
+            }
+            if let Some(plan) = response["encoder_sharing"].as_object() {
+                lines.extend(encoder_sharing_lines(&OperationValue::Object(
+                    plan.clone(),
+                )));
             }
             let refused = response["refused"]
                 .as_array()
@@ -13218,6 +13385,16 @@ impl App {
                             "prores" => "ProRes", "h264" => "H.264",
                             "mp4" => "MP4", "mov" => "MOV", other => other,
                         }
+                    } else if self.operation.kind == "timecode_slate" && key == "codec" {
+                        match *choice {
+                            "auto" => "Auto",
+                            "h264" => "H.264",
+                            "prores" => "ProRes 422 HQ",
+                            "prores_4444" => "ProRes 4444",
+                            "prores_4444_xq" => "ProRes 4444 XQ",
+                            "png" => "PNG",
+                            other => other,
+                        }
                     } else if self.operation.kind == "scene_collections"
                         && matches!(key, "format" | "export_format")
                     {
@@ -21194,17 +21371,23 @@ mod operation_tests {
         assert!(add_lines.iter().all(|l| !l.contains(secret)));
         assert!(!app.operation.result.contains(secret));
 
-        // 4. Fan-out 2 frames over the real loopback WHIP socket.
+        // 4. Fan-out 2 frames over the real loopback WHIP socket with explicit
+        //    test_pattern toggle (no silent synthetic substitution).
         app.action("op:action:fanout").unwrap();
         app.draw(&mut canvas);
         app.action("op:field:frames").unwrap();
         app.input("2");
+        app.action("op:toggle:test_pattern").unwrap();
         execute(&mut app, &mut canvas);
         let fanout_lines = assert_clean_lines(&app, "fanout");
         assert!(
             fanout_lines[0].starts_with("Fan-out: 2 pictures  ·  2 delivered"),
             "fan-out lines {fanout_lines:?} from {}",
             app.operation.result
+        );
+        assert!(
+            fanout_lines.iter().any(|l| l.contains("video test_pattern")),
+            "fan-out lines must identify actual media source: {fanout_lines:?}"
         );
         let (whip_auth, whip_rtp_count, whip_deleted) = server_thread.join().unwrap();
         assert_eq!(whip_auth, format!("Bearer {secret}"));
@@ -21251,6 +21434,40 @@ mod operation_tests {
         );
         let err_lines = assert_clean_lines(&app, "invalid rtt_ms");
         assert_eq!(err_lines[0], "Error: rtt_ms must be a non-negative integer");
+
+        // 7. Regression for Finding #6: long fan-out target lines carrying
+        //    backup endpoint and round-trip time wrap cleanly inside the panel.
+        let long_fanout = serde_json::json!({
+            "action": "fanout",
+            "frames": 120,
+            "published": 120,
+            "bytes": 12_345_678,
+            "wire_bytes": 4_567_890,
+            "coverage_percent": 100.0,
+            "video_source": "media_file",
+            "audio_source": "media_file",
+            "frames_published": 120,
+            "targets": [{
+                "name": "primary-regional-broadcast-simulcast-destination-with-long-name",
+                "state": "live",
+                "state_label": "Live",
+                "frames_sent": 120,
+                "bytes_sent": 12_345_678,
+                "wire_bytes": 4_567_890,
+                "endpoint": "backup",
+                "rtt_ms": 187
+            }],
+            "refused": []
+        });
+        let wrapped_lines = format_streaming_outputs_lines(&long_fanout);
+        assert!(
+            wrapped_lines.iter().all(|l| l.chars().count() <= 108),
+            "long fan-out target line must wrap cleanly: {wrapped_lines:?}"
+        );
+        let joined = wrapped_lines.join(" ");
+        assert!(joined.contains("on backup"), "{wrapped_lines:?}");
+        assert!(joined.contains("187 ms round trip"), "{wrapped_lines:?}");
+        assert!(joined.contains("video media_file"), "{wrapped_lines:?}");
     }
 
     #[test]

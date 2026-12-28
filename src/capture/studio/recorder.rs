@@ -1463,28 +1463,141 @@ fn run(
         video_codec: active_rtmp_codec,
     };
     let whip_feedback = Arc::new(Mutex::new(super::whip::WhipEncoderFeedback::default()));
+    let backup_endpoint_text = runtime_reg
+        .as_ref()
+        .and_then(|r| r.get_text("stream.backup_endpoint").ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let default_failover_policy = {
+        let mut policy = disc_library::simulcast_failover::FailoverPolicy::default();
+        if let Some(reg) = runtime_reg.as_ref() {
+            if let Ok(promote) = reg.get_int("stream.failover_promote_after_failures") {
+                if let Ok(v) = u32::try_from(promote) {
+                    if v >= 1 {
+                        policy.promote_after_failures = v;
+                    }
+                }
+            }
+            if let Ok(hold) = reg.get_int("stream.failover_hold_ms") {
+                if let Ok(v) = u64::try_from(hold) {
+                    policy.hold_ms = v;
+                }
+            }
+            if let Ok(fb) = reg.get_text("stream.failover_failback") {
+                if let Some(parsed) =
+                    disc_library::simulcast_failover::FailbackPolicy::parse(&fb.trim().to_ascii_lowercase())
+                {
+                    policy.failback = parsed;
+                }
+            }
+        }
+        policy
+    };
+    let configured_failover_targets: Vec<disc_library::streaming_outputs::TargetRecord> =
+        runtime_reg
+            .as_ref()
+            .and_then(|r| r.get_text("streaming_outputs").ok())
+            .and_then(|raw| disc_library::streaming_outputs::OperationState::from_text(&raw).ok())
+            .map(|mut state| {
+                if let Ok(secrets) = crate::engine_cli::load_streaming_outputs_secrets_snapshot() {
+                    state.hydrate_secrets(&secrets);
+                }
+                state.targets
+            })
+            .unwrap_or_default();
     let mut live_dests = 0usize;
-    for target_url in &endpoints {
+    for (dest_idx, target_url) in endpoints.iter().enumerate() {
         let dest_failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let matched_record = configured_failover_targets.iter().find(|t| {
+            let norm = t.url.trim();
+            !norm.is_empty()
+                && (target_url.trim().eq_ignore_ascii_case(norm)
+                    || target_url.trim().starts_with(norm))
+        });
+        let backup_url_for_dest = matched_record
+            .filter(|t| t.has_backup())
+            .map(|t| {
+                let base = t.backup_url.trim().to_string();
+                let key = if t.backup_stream_key.is_empty() {
+                    t.stream_key.as_str()
+                } else {
+                    t.backup_stream_key.as_str()
+                };
+                if matches!(
+                    t.protocol,
+                    disc_library::streaming_outputs::StreamProtocol::Rtmp
+                        | disc_library::streaming_outputs::StreamProtocol::Rtmps
+                ) && !key.is_empty()
+                    && !base.ends_with(key)
+                {
+                    format!("{}/{}", base.trim_end_matches('/'), key)
+                } else {
+                    base
+                }
+            })
+            .or_else(|| {
+                (dest_idx == 0 && !backup_endpoint_text.is_empty())
+                    .then(|| backup_endpoint_text.clone())
+            });
+        let backup_passphrase_for_dest = matched_record
+            .filter(|t| t.has_backup())
+            .map(|t| {
+                if t.backup_stream_key.is_empty() {
+                    t.stream_key.clone()
+                } else {
+                    t.backup_stream_key.clone()
+                }
+            })
+            .unwrap_or_default();
+        let dest_policy = matched_record
+            .map(|t| t.failover_policy.clone())
+            .unwrap_or_else(|| default_failover_policy.clone());
+        let dest_record = matched_record
+            .map(|t| t.failover.clone())
+            .unwrap_or_default();
         let connected = (|| -> R<Box<dyn PacketSink>> {
             let endpoint = Endpoint::parse(target_url)?;
+            let backup_ep = match backup_url_for_dest.as_deref() {
+                Some(b_url) => Some(Endpoint::parse(b_url)?),
+                None => None,
+            };
             let sink: Box<dyn PacketSink> = match &endpoint {
-                Endpoint::Srt { .. } => Box::new(SrtStreamSink::connect(
-                    &endpoint,
-                    StreamTracks::BOTH,
-                    Duration::from_secs(20),
-                )?),
+                Endpoint::Srt { .. } => {
+                    let primary_pass = matched_record
+                        .map(|t| t.stream_key.clone())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| crate::engine_cli::stream_passphrase().ok().flatten())
+                        .unwrap_or_default();
+                    let backup_pass = if backup_passphrase_for_dest.is_empty() {
+                        primary_pass.as_str()
+                    } else {
+                        backup_passphrase_for_dest.as_str()
+                    };
+                    Box::new(SrtStreamSink::connect_with_failover(
+                        &endpoint,
+                        &primary_pass,
+                        backup_ep.as_ref().map(|b| (b, backup_pass)),
+                        dest_policy,
+                        dest_record,
+                        StreamTracks::BOTH,
+                        Duration::from_secs(20),
+                    )?)
+                }
                 Endpoint::Rist { .. } => Box::new(RistStreamSink::connect(
                     &endpoint,
                     StreamTracks::BOTH,
                     Duration::from_secs(20),
                 )?),
                 Endpoint::Rtmp { .. } | Endpoint::Rtmps { .. } => {
-                    Box::new(RtmpStreamSink::connect_with_metadata(
+                    Box::new(RtmpStreamSink::connect_with_failover(
                         &endpoint,
+                        backup_ep.as_ref(),
+                        dest_policy,
+                        dest_record,
                         StreamTracks::BOTH,
                         rtmp_meta,
                         RtmpAudioMode::AacLc,
+                        1,
                         Duration::from_secs(10),
                     )?)
                 }
@@ -5404,6 +5517,9 @@ impl PacketSink for ProgramOutputs {
             None => Ok(()),
         }
     }
+    fn wants_keyframe(&self) -> bool {
+        self.0.iter().any(|sink| sink.wants_keyframe())
+    }
 }
 
 fn parse_live_video_codec(label: &str) -> disc_os_ffi::h264_annexb::LiveVideoCodec {
@@ -6417,7 +6533,8 @@ impl PacketSink for EncodedStreamSink {
                 if packet.bytes.len() != self.width * self.height * 4 {
                     return Err("Stream picture size differs from canvas".into());
                 }
-                let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame);
+                let mut force_key = matches!(packet.kind, super::encoder::PacketKind::KeyFrame)
+                    || self.inner.wants_keyframe();
                 if let Some(ref fb_arc) = self.whip_feedback {
                     if let Ok(mut fb) = fb_arc.lock() {
                         if fb.take_keyframe_request() {
@@ -6861,6 +6978,10 @@ impl PacketSink for ResilientSink {
 
     fn telemetry_counters(&self) -> Option<disc_library::stream_health::ProtocolCounters> {
         self.inner.telemetry_counters()
+    }
+
+    fn wants_keyframe(&self) -> bool {
+        self.inner.wants_keyframe()
     }
 }
 

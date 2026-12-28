@@ -3737,6 +3737,11 @@ mod engine_cli {
         }
     }
 
+    pub(crate) fn load_streaming_outputs_secrets_snapshot(
+    ) -> Result<std::collections::BTreeMap<String, String>, String> {
+        Ok(std::collections::BTreeMap::new())
+    }
+
     #[cfg(windows)]
     pub fn settings_command(args: &[String]) -> Result<String, String> {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_disc-library"))
