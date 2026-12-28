@@ -18,7 +18,7 @@ use crate::disc::R;
 use crate::screen_capture::frame::Frame;
 use crate::screen_capture::studio::sources::FrameSource;
 
-use super::{choose, grab, resolve, targets, Preferences};
+use super::{choose_route, grab_with_observer, resolve, targets, Preferences};
 
 /// The presentation clock the source stamps its frames with, shared with the
 /// rest of the session so every layer counts from the same instant.
@@ -49,11 +49,34 @@ impl GameCaptureSource {
     pub fn open(preferences: Preferences, clock: Clock) -> R<Self> {
         let found = targets();
         let target = resolve(&found, &preferences)?;
-        let (method, note) = choose(&preferences, &target);
-        // The in-house observer is what lets a capture follow a window that
-        // moves or resizes mid-recording. Where the desktop refuses one the
-        // source still works; it reads the window state on its own interval.
-        let observer = devices::observe_window(&target.id).ok();
+        let (mut method, _fallback_used, mut note) = choose_route(&preferences, &target)?;
+        // Attach the in-house observer when the hook route is selected or when
+        // window following is enabled. If the hook route itself cannot attach
+        // an observer, fall back to window truthfully or refuse when fallback
+        // is disabled.
+        let observer = if method == CaptureMethod::Hook {
+            match devices::observe_window(&target.id) {
+                Ok(obs) => Some(obs),
+                Err(reason) => {
+                    if !preferences.fallback {
+                        return Err(format!("The hook route failed: {reason}"));
+                    }
+                    method = CaptureMethod::Window;
+                    let fb = format!(
+                        "The hook route failed ({reason}); captured through window"
+                    );
+                    note = Some(match note {
+                        Some(prev) => format!("{prev}; {fb}"),
+                        None => fb,
+                    });
+                    None
+                }
+            }
+        } else if preferences.follow {
+            devices::observe_window(&target.id).ok()
+        } else {
+            None
+        };
         let interval = Duration::from_millis(preferences.poll_ms.max(1));
         Ok(Self {
             preferences,
@@ -68,6 +91,11 @@ impl GameCaptureSource {
                 .checked_sub(FIRST_READ_WARMUP)
                 .unwrap_or_else(Instant::now),
         })
+    }
+
+    /// The active capture preferences driving this source.
+    pub fn preferences(&self) -> &Preferences {
+        &self.preferences
     }
 
     /// The window this source follows.
@@ -94,6 +122,7 @@ impl GameCaptureSource {
             "title": self.target().title,
             "method": self.method().label(),
             "cursor": self.preferences.cursor,
+            "fallback": self.preferences.fallback,
             "follow": self.preferences.follow,
             "poll_ms": self.preferences.poll_ms,
             "note": self.note(),
@@ -102,9 +131,37 @@ impl GameCaptureSource {
 
     /// Re-decide the route after the target changed.
     fn rechoose(&mut self) {
-        let (method, note) = choose(&self.preferences, &self.target);
-        self.method = method;
-        self.note = note;
+        match choose_route(&self.preferences, &self.target) {
+            Ok((mut method, _fallback_used, mut note)) => {
+                if method == CaptureMethod::Hook && self.observer.is_none() {
+                    match devices::observe_window(&self.target.id) {
+                        Ok(obs) => self.observer = Some(obs),
+                        Err(reason) => {
+                            if self.preferences.fallback {
+                                method = CaptureMethod::Window;
+                                let fb = format!(
+                                    "The hook route failed ({reason}); captured through window"
+                                );
+                                note = Some(match note {
+                                    Some(prev) => format!("{prev}; {fb}"),
+                                    None => fb,
+                                });
+                            } else {
+                                self.note = Some(format!("The hook route failed: {reason}"));
+                                self.lost = true;
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.method = method;
+                self.note = note;
+            }
+            Err(reason) => {
+                self.note = Some(reason);
+                self.lost = true;
+            }
+        }
     }
 
     /// Follow the target: report what the observer saw, read the window fresh,
@@ -120,11 +177,11 @@ impl GameCaptureSource {
                 .as_ref()
                 .is_some_and(|target| target.bounds != self.target.bounds);
         if let Some(target) = fresh {
+            self.lost = false;
             if moved {
                 self.target = target;
                 self.rechoose();
             }
-            self.lost = false;
             return;
         }
         // The window is gone. A follow that cannot find it again reports the
@@ -133,11 +190,12 @@ impl GameCaptureSource {
         match resolve(&found, &self.preferences) {
             Ok(target) => {
                 self.target = target;
-                self.rechoose();
                 self.observer = devices::observe_window(&self.target.id).ok();
                 self.lost = false;
+                self.rechoose();
             }
             Err(reason) => {
+                self.observer = None;
                 self.note = Some(reason);
                 self.lost = true;
             }
@@ -158,7 +216,12 @@ impl FrameSource for GameCaptureSource {
         if region.width < 2 || region.height < 2 {
             return Ok(None);
         }
-        let (mut frame, method, note) = grab(&self.preferences, &self.target, self.method)?;
+        let (mut frame, method, note) = grab_with_observer(
+            &self.preferences,
+            &self.target,
+            self.method,
+            self.observer.is_some(),
+        )?;
         self.method = method;
         if let Some(note) = note {
             self.note = Some(note);
@@ -197,23 +260,23 @@ mod tests {
 
     #[test]
     fn a_studio_layer_identity_becomes_the_preferences_the_source_follows() {
-        // A bare identity takes the window the settings name, and the engine
-        // picks the largest window it can see.
-        let bare = super::super::Preferences::from_spec("game_capture");
+        // A bare identity with no registry overrides takes built-in defaults.
+        let bare = super::super::Preferences::from_spec_with_settings("game_capture", None);
         assert_eq!(bare.target, "");
-        assert!(bare.poll_ms >= 1);
+        assert_eq!(bare.poll_ms, 33);
 
         // A layer that names a window follows that window, and the switches
         // the studio has always accepted for a game layer are honoured.
-        let named = super::super::Preferences::from_spec(
+        let named = super::super::Preferences::from_spec_with_settings(
             "game_capture:mode=specific|window=Strata Monitor|cursor=1|fps=25",
+            None,
         );
         assert_eq!(named.target, "Strata Monitor");
         assert!(named.cursor, "the identity asked for the pointer");
         assert_eq!(named.poll_ms, 40, "25 frames a second is 40 ms apart");
 
         // A plain window name is an identity too.
-        let plain = super::super::Preferences::from_spec("Strata Monitor");
+        let plain = super::super::Preferences::from_spec_with_settings("Strata Monitor", None);
         assert_eq!(plain.target, "Strata Monitor");
     }
 }

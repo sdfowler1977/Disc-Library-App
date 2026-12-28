@@ -48,6 +48,37 @@ const SCENE_FRAME_LIMIT: usize = 600;
 // ---------------------------------------------------------------------------
 
 /// Reject non-object inputs and any keys outside an operation's declared schema.
+fn targets_radio_recorder_store(fields: &serde_json::Map<String, Value>) -> bool {
+    let action = fields.get("action").and_then(Value::as_str).unwrap_or("status");
+    if matches!(
+        action,
+        "record" | "schedule_due" | "scheduler_status" | "scheduler_start" | "scheduler_stop"
+    ) {
+        return true;
+    }
+    if [
+        "store_path",
+        "stream_url",
+        "station_name",
+        "duration_secs",
+        "max_tracks",
+        "split_songs",
+        "wishlist_only",
+        "max_concurrent",
+        "poll_interval_ms",
+        "start_epoch_secs",
+        "now_epoch_secs",
+        "repeat",
+        "stations",
+    ]
+    .iter()
+    .any(|k| fields.contains_key(*k))
+    {
+        return true;
+    }
+    fields.get("id").is_some_and(Value::is_number)
+}
+
 fn reject_unknown_fields(input: &Value, operation: &str, allowed: &[&str]) -> R<()> {
     let map = input
         .as_object()
@@ -951,6 +982,141 @@ pub fn configure_and_strip_memory_budget_cli(args: &[String]) -> R<Vec<String>> 
     Ok(clean)
 }
 
+/// Strip global hardware-decode CLI flags (`--hw-decode`, `--no-hw-decode`,
+/// `--hw-decode-av1`, `--no-hw-decode-av1`, `--av1-verify-frames N`,
+/// `--av1-verify-max-mae F`) from `args`, validate them strictly, and apply
+/// them as CLI overrides synced into the active hardware decode config.
+pub fn configure_and_strip_hardware_decode_cli(args: &[String]) -> R<Vec<String>> {
+    let mut clean = Vec::with_capacity(args.len());
+    if let Some(first) = args.first() {
+        clean.push(first.clone());
+    }
+    let parse_bool = |flag: &str, raw: &str| -> R<bool> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(format!("Invalid boolean value {raw:?} for {flag}")),
+        }
+    };
+    let mut changed = false;
+    let mut i = 1usize;
+    while i < args.len() {
+        let token = &args[i];
+        if token == "--hw-decode" {
+            crate::overrides::set_cli_override("hardware_decode_enabled", "--hw-decode", "true");
+            changed = true;
+            i += 1;
+        } else if token == "--no-hw-decode" {
+            crate::overrides::set_cli_override("hardware_decode_enabled", "--no-hw-decode", "false");
+            changed = true;
+            i += 1;
+        } else if let Some(v) = token.strip_prefix("--hw-decode=") {
+            let b = parse_bool("--hw-decode", v)?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_enabled",
+                "--hw-decode",
+                if b { "true" } else { "false" },
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--hw-decode-av1" {
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_enabled",
+                "--hw-decode-av1",
+                "true",
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--no-hw-decode-av1" {
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_enabled",
+                "--no-hw-decode-av1",
+                "false",
+            );
+            changed = true;
+            i += 1;
+        } else if let Some(v) = token.strip_prefix("--hw-decode-av1=") {
+            let b = parse_bool("--hw-decode-av1", v)?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_enabled",
+                "--hw-decode-av1",
+                if b { "true" } else { "false" },
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--av1-verify-frames" {
+            let raw = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --av1-verify-frames value (expected non-negative integer)")?;
+            let n: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-frames value {raw:?}"))?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_window_frames",
+                "--av1-verify-frames",
+                &n.to_string(),
+            );
+            changed = true;
+            i += 2;
+        } else if let Some(raw) = token.strip_prefix("--av1-verify-frames=") {
+            let n: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-frames value {raw:?}"))?;
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_window_frames",
+                "--av1-verify-frames",
+                &n.to_string(),
+            );
+            changed = true;
+            i += 1;
+        } else if token == "--av1-verify-max-mae" {
+            let raw = args
+                .get(i + 1)
+                .filter(|v| !v.starts_with("--"))
+                .ok_or("Missing --av1-verify-max-mae value (expected non-negative number)")?;
+            let v: f64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-max-mae value {raw:?}"))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("Invalid --av1-verify-max-mae value {raw:?}"));
+            }
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_max_plane_mae",
+                "--av1-verify-max-mae",
+                &v.to_string(),
+            );
+            changed = true;
+            i += 2;
+        } else if let Some(raw) = token.strip_prefix("--av1-verify-max-mae=") {
+            let v: f64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("Invalid --av1-verify-max-mae value {raw:?}"))?;
+            if !v.is_finite() || v < 0.0 {
+                return Err(format!("Invalid --av1-verify-max-mae value {raw:?}"));
+            }
+            crate::overrides::set_cli_override(
+                "hardware_decode_av1_verify_max_plane_mae",
+                "--av1-verify-max-mae",
+                &v.to_string(),
+            );
+            changed = true;
+            i += 1;
+        } else {
+            clean.push(token.clone());
+            i += 1;
+        }
+    }
+    if changed {
+        let _ = sync_hardware_decode_settings();
+    }
+    Ok(clean)
+}
+
 /// Strip the window-surface backend CLI flag (`--window-backend MODE`,
 /// `--window-backend=MODE`) from `args`, validate it strictly, and record the
 /// chosen backend as a CLI override. `auto` defers to desktop detection and
@@ -1325,6 +1491,64 @@ fn validate_strict_operation_fields(
         "scene_collections" => {
             crate::scene_collections::validate_request_object(fields)?;
         }
+        "midi_control" => {
+            // The list below is the mapping module's own per-action field
+            // set: a field the operation reads but this list refuses would be
+            // unreachable from the command line, and one listed here but not
+            // read would pass the gate and then be refused deeper in.
+            let action = match fields.get("action") {
+                None => "state",
+                Some(v) => v
+                    .as_str()
+                    .ok_or("The MIDI control action must be text")?,
+            };
+            let allowed: &[&str] = match action {
+                "devices" | "state" | "profiles" | "actions" => &["action"],
+                "learn_cancel" => &["action", "output_device", "feedback_enabled", "active_profile"],
+                "profile_save" => &["action", "name", "profile", "bindings", "active_profile"],
+                "profile_delete" | "profile_activate" => &["action", "name", "active_profile"],
+                "profile_export" => &["action", "name", "path"],
+                "profile_import" => &["action", "path", "active_profile"],
+                "bind" => &["action", "profile", "trigger", "target", "active_profile"],
+                "unbind" => &["action", "profile", "trigger", "active_profile"],
+                "learn_start" => &[
+                    "action",
+                    "profile",
+                    "target",
+                    "learn_timeout_ms",
+                    "output_device",
+                    "feedback_enabled",
+                    "active_profile",
+                ],
+                "feedback" => &["action", "enabled", "lights", "note_hold_ms", "colors"],
+                "run" => &[
+                    "action",
+                    "bytes",
+                    "message",
+                    "path",
+                    "output_device",
+                    "feedback_enabled",
+                    "note_hold_ms",
+                    "active_profile",
+                ],
+                "listen" => &[
+                    "action",
+                    "duration_ms",
+                    "learn_timeout_ms",
+                    "input_device",
+                    "output_device",
+                    "feedback_enabled",
+                    "note_hold_ms",
+                    "active_profile",
+                ],
+                other => return Err(format!("Unknown midi_control action {other}")),
+            };
+            for key in fields.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    return Err(format!("Unknown midi_control field {key:?}"));
+                }
+            }
+        }
         "memory_budget" => {
             const ALL_FIELDS: &[&str] = &[
                 "action",
@@ -1474,6 +1698,7 @@ fn validate_strict_operation_fields(
                 }
             }
         }
+        "premiere_ingest" => crate::premiere_ingest::IngestRequest::validate_fields(fields)?,
         "restore_presets" => {
             if let Some(action_value) = fields.get("action") {
                 let action = action_value
@@ -1773,6 +1998,18 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                 .ok_or("The stream_health action must be text")?;
             crate::stream_health::validate_request(action, fields)?;
         }
+        "jpeg2000" => {
+            crate::operation_contract::check(
+                "jpeg2000",
+                &Value::Object(fields.clone()),
+                false,
+            )?;
+            let action = fields
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status");
+            crate::jpeg2000::validate_request(action, fields)?;
+        }
         "whep_studio" => {
             let action = match fields.get("action") {
                 None | Some(Value::Null) => "status".to_string(),
@@ -1958,78 +2195,120 @@ list, show, plan, apply, status, save, duplicate, delete, import, export and pre
                     .as_str()
                     .ok_or("The radio_recorder action must be text")?,
             };
-            let allowed: &[&str] = match action {
-                "status" => &["action", "store_path", "now_epoch_secs"],
-                "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
-                    &["action", "store_path"]
-                }
-                "scheduler_start" => &[
+            if targets_radio_recorder_store(fields) {
+                let allowed: &[&str] = match action {
+                    "status" => &["action", "store_path", "now_epoch_secs"],
+                    "scheduler_status" | "scheduler_stop" | "wishlist_list" | "schedule_list" => {
+                        &["action", "store_path"]
+                    }
+                    "scheduler_start" => &[
+                        "action",
+                        "store_path",
+                        "poll_interval_ms",
+                        "max_concurrent",
+                    ],
+                    "wishlist_add" => &[
+                        "action",
+                        "store_path",
+                        "artist",
+                        "title",
+                        "genre",
+                        "enabled",
+                    ],
+                    "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
+                    "schedule_add" => &[
+                        "action",
+                        "store_path",
+                        "station_name",
+                        "stream_url",
+                        "start_epoch_secs",
+                        "duration_secs",
+                        "repeat",
+                        "output_dir",
+                        "output_format",
+                        "split_songs",
+                        "wishlist_only",
+                        "enabled",
+                    ],
+                    "schedule_due" => &["action", "store_path", "now_epoch_secs"],
+                    "schedule_run_due" => &[
+                        "action",
+                        "store_path",
+                        "now_epoch_secs",
+                        "max_concurrent",
+                    ],
+                    "record" => &[
+                        "action",
+                        "store_path",
+                        "stream_url",
+                        "station_name",
+                        "output_dir",
+                        "output_format",
+                        "duration_secs",
+                        "max_bytes",
+                        "max_tracks",
+                        "split_songs",
+                        "wishlist_only",
+                        "write_tags",
+                        "bitrate_kbps",
+                    ],
+                    "record_multi" => &[
+                        "action",
+                        "store_path",
+                        "stations",
+                        "output_dir",
+                        "output_format",
+                        "duration_secs",
+                        "split_songs",
+                        "wishlist_only",
+                        "write_tags",
+                        "bitrate_kbps",
+                        "max_concurrent",
+                    ],
+                    other => return Err(format!("Unknown radio_recorder action {other}")),
+                };
+                reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+            } else if !crate::radio_podcast::RADIO_ALL_ACTIONS.contains(&action) {
+                return Err(format!("radio_recorder: unknown action {action:?}"));
+            } else {
+                const ALLOWED_PODCAST_RADIO: &[&str] = &[
                     "action",
-                    "store_path",
-                    "poll_interval_ms",
-                    "max_concurrent",
-                ],
-                "wishlist_add" => &[
-                    "action",
-                    "store_path",
+                    "id",
+                    "station_id",
+                    "station_ids",
+                    "name",
+                    "url",
+                    "genre",
+                    "country",
+                    "language",
+                    "bitrate_kbps",
+                    "codec",
+                    "notes",
+                    "query",
                     "artist",
                     "title",
-                    "genre",
-                    "enabled",
-                ],
-                "wishlist_remove" | "schedule_remove" => &["action", "store_path", "id"],
-                "schedule_add" => &[
-                    "action",
-                    "store_path",
-                    "station_name",
-                    "stream_url",
-                    "start_epoch_secs",
-                    "duration_secs",
-                    "repeat",
                     "output_dir",
                     "output_format",
-                    "split_songs",
-                    "wishlist_only",
-                    "enabled",
-                ],
-                "schedule_due" => &["action", "store_path", "now_epoch_secs"],
-                "schedule_run_due" => &[
-                    "action",
-                    "store_path",
-                    "now_epoch_secs",
-                    "max_concurrent",
-                ],
-                "record" => &[
-                    "action",
-                    "store_path",
-                    "stream_url",
-                    "station_name",
-                    "output_dir",
-                    "output_format",
-                    "duration_secs",
+                    "duration_seconds",
                     "max_bytes",
-                    "max_tracks",
-                    "split_songs",
-                    "wishlist_only",
+                    "split_on_metadata",
+                    "split_on_silence",
                     "write_tags",
-                    "bitrate_kbps",
-                ],
-                "record_multi" => &[
-                    "action",
-                    "store_path",
-                    "stations",
-                    "output_dir",
-                    "output_format",
-                    "duration_secs",
-                    "split_songs",
-                    "wishlist_only",
-                    "write_tags",
-                    "bitrate_kbps",
-                    "max_concurrent",
-                ],
-                other => return Err(format!("Unknown radio_recorder action {other}")),
-            };
-            reject_unknown_fields(&Value::Object(fields.clone()), "radio_recorder", allowed)?;
+                    "max_parallel_stations",
+                    "start_utc",
+                    "now_utc",
+                    "recurrence",
+                    "days_of_week",
+                    "enabled",
+                    "limit",
+                    "resource_mode",
+                ];
+                reject_unknown_fields(
+                    &Value::Object(fields.clone()),
+                    "radio_recorder",
+                    ALLOWED_PODCAST_RADIO,
+                )?;
+            }
         }
         "per_app_audio" => {
             let action = match fields.get("action") {
@@ -2273,6 +2552,76 @@ pub(crate) fn sync_memory_budget_settings() -> R<()> {
         return Ok(());
     }
     crate::memory_budget::apply_shared_config(parsed.to_config());
+    Ok(())
+}
+
+/// Apply saved, environment, and CLI `hardware_decode.*` preferences to the
+/// active runtime [`crate::media_pipeline::hardware_decode::HardwareDecodeConfig`].
+pub(crate) fn sync_hardware_decode_settings() -> R<()> {
+    use crate::media_pipeline::hardware_decode::{set_hardware_decode_config, HardwareDecodeConfig};
+    use crate::settings_registry::parse_text_value;
+    let settings = runtime_settings()?;
+    let mut cfg = HardwareDecodeConfig::default();
+    let specs: [(&str, &str); 4] = [
+        ("hardware_decode.enabled", "hardware_decode_enabled"),
+        ("hardware_decode.av1_enabled", "hardware_decode_av1_enabled"),
+        (
+            "hardware_decode.av1_verify_window_frames",
+            "hardware_decode_av1_verify_window_frames",
+        ),
+        (
+            "hardware_decode.av1_verify_max_plane_mae",
+            "hardware_decode_av1_verify_max_plane_mae",
+        ),
+    ];
+    for (key, cli_key) in specs {
+        let descriptor = settings
+            .descriptor(key)
+            .ok_or_else(|| format!("Unknown setting {key}"))?;
+        let value = if let Some((flag, raw)) = crate::overrides::get_cli_override(cli_key) {
+            let v = parse_text_value(descriptor.kind, &raw)
+                .map_err(|e| format!("{flag}: {e}"))?;
+            descriptor
+                .rule
+                .check(descriptor.kind, &v)
+                .map_err(|e| format!("{flag}: {e}"))?;
+            v
+        } else if let Some((var, raw)) = crate::overrides::studio_environment(key)? {
+            let v = parse_text_value(descriptor.kind, &raw)
+                .map_err(|e| format!("{var}: {e}"))?;
+            descriptor
+                .rule
+                .check(descriptor.kind, &v)
+                .map_err(|e| format!("{var}: {e}"))?;
+            v
+        } else {
+            settings.get_with_origin(key).map_err(|e| e.to_string())?.0
+        };
+        match key {
+            "hardware_decode.enabled" => {
+                if let Some(b) = value.as_bool() {
+                    cfg.enabled = b;
+                }
+            }
+            "hardware_decode.av1_enabled" => {
+                if let Some(b) = value.as_bool() {
+                    cfg.av1_enabled = b;
+                }
+            }
+            "hardware_decode.av1_verify_window_frames" => {
+                if let Some(n) = value.as_int() {
+                    cfg.av1_verify_window_frames = n.max(0) as u64;
+                }
+            }
+            "hardware_decode.av1_verify_max_plane_mae" => {
+                if let Some(f) = value.as_float() {
+                    cfg.av1_verify_max_plane_mae = f.max(0.0);
+                }
+            }
+            _ => {}
+        }
+    }
+    set_hardware_decode_config(cfg);
     Ok(())
 }
 
@@ -5239,6 +5588,9 @@ pub fn help() -> String {
 --transport-srt listen  '{"bind":"127.0.0.1:9000","output":"received.m2v"}'
 --transport-srt send    '{"peer":"127.0.0.1:9000","source":"source.m2v"}'
 --transport-srt receive '{"role":"rendezvous","bind":"127.0.0.1:9001","peer":"127.0.0.1:9000","output":"received.m2v"}'
+--transport-rist listen '{"profile":"main","bind":"127.0.0.1:1968","output":"received.ts","buffer_ms":200}'
+--transport-rist send   '{"profile":"main","peer":"127.0.0.1:1968","source":"source.ts","encryption":"aes256","passphrase":"secret"}'
+--transport-rist inspect '{"url":"rist://127.0.0.1:1968?profile=main&buffer=200&encryption=aes256"}'
 --time-remap '{"source":"movie.mp4","output":"retimed.mp4","speed_points":[{"at_seconds":0,"speed":1},{"at_seconds":2,"speed":0.5}],"interpolation":"motion"}'
 --time-remap '{"source":"track.wav","output":"short.wav","speed":0.5}'
 Time remap settings include time_remap.speed, time_remap.direction, time_remap.ramp_shape, time_remap.interpolation, time_remap.refinements, time_remap.search_radius, time_remap.window_radius, time_remap.container, time_remap.video_codec, time_remap.audio_codec, time_remap.rate_control, time_remap.bitrate_kbps, time_remap.max_bitrate_kbps, time_remap.qp, time_remap.crf, time_remap.passes, time_remap.target_fps, time_remap.cfr, time_remap.bit_depth, time_remap.chroma, time_remap.preserve_alpha, time_remap.audio_mode, time_remap.audio_resync, time_remap.audio_sync_offset_ms, time_remap.audio_sync_max_offset_ms, time_remap.audio_resync_horizon_ms, time_remap.audio_bitrate_kbps, time_remap.audio_bit_depth and time_remap.accelerator.
@@ -5257,6 +5609,21 @@ Time remap settings include time_remap.speed, time_remap.direction, time_remap.r
 --preview-viewport scopes '{"source":"clip.mp4","frame":0}'
 Preview settings: preview_viewport.default_fit_mode, preview_viewport.show_safe_guides, preview_viewport.split_compare_ratio, preview_viewport.zoom_step_percent, preview_viewport.checkerboard_alpha, preview_viewport.resampler, preview_viewport.tone_map, preview_viewport.accelerator, preview_viewport.cache_max_frames, preview_viewport.cache_max_bytes, preview_viewport.decode_chunk_bytes.
 --render-queue cancel   '{"id":1}'
+--recording-recovery-prompt list
+--recording-recovery-prompt recover '{"path":"recording.mp4"}'
+--recording-recovery-prompt keep_partial '{"path":"recording.mp4"}'
+--recording-recovery-prompt discard '{"path":"recording.mp4"}'
+--recording-recovery-prompt restore '{"path":"review/recording.mp4"}'
+Recovery settings: recording.recovery_prompt_enabled, recording.recovery_scan_dirs, recording.recovery_review_dir.
+--radio-recorder status
+--radio-recorder station_add '{"name":"Jazz FM","url":"http://stream.example/jazz","genre":"Jazz"}'
+--radio-recorder record_station '{"station_id":"jazz-fm","duration_seconds":30,"output_format":"flac"}'
+--radio-recorder schedule_add '{"name":"Morning Jazz","station_id":"jazz-fm","start_utc":"2026-12-27T08:00:00Z","duration_seconds":1800,"recurrence":"daily"}'
+--radio-recorder schedule_run_due '{"now_utc":"2026-12-27T08:00:00Z"}'
+--podcast-manager status
+--podcast-manager subscribe '{"feed_url":"https://feeds.example/show.xml"}'
+--podcast-manager download_episode '{"subscription_id":"show","episode_index":0,"output_format":"source"}'
+--podcast-manager schedule_run_due '{"now_utc":"2026-12-27T09:00:00Z"}'
 --captions report       '{"source":"captions.srt"}'
 --captions convert      '{"source":"captions.srt","output":"captions.vtt","format":"vtt"}'
 --captions conform      '{"source":"captions.srt","output":"captions-25.srt","format":"srt","source_frame_rate":"29.97","target_frame_rate":"25"}'
@@ -5286,7 +5653,7 @@ Enter stop to end the watch console.
 Transport roles are caller, listener and rendezvous.
 Audio formats (input and output): WAV, FLAC, ALAC, M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC, OGG, Opus, MP4, MKV, MOV (plus legacy container inputs).
 Remote settings: dvd_remote.default_audio_language, dvd_remote.default_subtitle_language, dvd_remote.auto_skip_warnings, dvd_remote.resume_last_position, dvd_remote.repeat_delay_ms.
-Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
+Settings: pipeline.steps, time_remap.refinements, render.workers, render.height, render.bitrate_kbps, render.settle_ms, audio.format, audio.stem_format, audio.bitrate_kbps, audio.target_lufs, audio.ceiling_db, audio.attack_ms, audio.release_ms, audio.lookahead_ms, srt.role, srt.bind, srt.peer, srt.timeout_ms, srt.latency_ms, srt.mtu, srt.window_packets, srt.passphrase_file, network_delivery.chunk_bytes, network_delivery.max_attempts, network_delivery.retry_backoff_ms, network_delivery.reserve_bytes, memory_budget.mode, memory_budget.ceiling_bytes, memory_budget.reserve_bytes, hardware_decode.enabled, hardware_decode.av1_enabled, hardware_decode.av1_verify_window_frames, hardware_decode.av1_verify_max_plane_mae, layout.scale_preference, layout.display_dpi, layout.window_width, layout.window_height, layout.margin, captions.format, captions.source_frame_rate, captions.target_frame_rate, captions.timing_offset_ms, captions.overlap_policy, captions.max_chars_per_line, captions.max_lines, captions.cea_channel, burn.write_speed, burn.verify_after_burn, burn.filesystem, burn.finalize_disc, burn.output_dir, burn.mp3_bitrate_kbps, restore_presets.default_preset, restore_presets.target_height, restore_presets.ai_refine, radio.max_parallel_stations.
 Explicit requests override DISC_LIBRARY_<UPPERCASE_KEY_WITH_UNDERSCORES>, studio.json and GUI preferences."#);
     lines
 }
@@ -5321,6 +5688,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
     if !matches!(
         name,
         "transport_srt"
+            | "transport_rist"
             | "render_queue"
             | "dvd_remote"
             | "network_delivery"
@@ -5330,21 +5698,27 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "preview_viewport"
             | "output_projector"
             | "audio_track_splitter"
+            | "cd_rip"
             | "radio_recorder"
             | "radio_hub"
             | "podcast_hub"
             | "audiobook_hub"
             | "restore_presets"
             | "recording_pause"
+            | "recording_recovery_prompt"
+            | "podcast_manager"
             | "color_scopes"
             | "captions"
             | "timecode_slate"
             | "streaming_outputs"
             | "stream_health"
+            | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
+            | "midi_control"
+            | "premiere_ingest"
             | "per_app_audio"
             | "game_capture"
             | "broadcast_capture"
@@ -5646,6 +6020,26 @@ pub fn runtime_settings() -> R<crate::settings_registry::SettingsRegistry> {
         reg.set_session("memory_budget.mode", SettingValue::Text(raw))
             .map_err(|e| e.to_string())?;
     }
+    for (setting_key, cli_key) in [
+        ("hardware_decode.enabled", "hardware_decode_enabled"),
+        ("hardware_decode.av1_enabled", "hardware_decode_av1_enabled"),
+        (
+            "hardware_decode.av1_verify_window_frames",
+            "hardware_decode_av1_verify_window_frames",
+        ),
+        (
+            "hardware_decode.av1_verify_max_plane_mae",
+            "hardware_decode_av1_verify_max_plane_mae",
+        ),
+    ] {
+        if let Some((_, raw)) = crate::overrides::get_cli_override(cli_key) {
+            if let Some(desc) = reg.descriptor(setting_key) {
+                if let Ok(parsed) = crate::settings_registry::parse_text_value(desc.kind, &raw) {
+                    let _ = reg.set_session(setting_key, parsed);
+                }
+            }
+        }
+    }
     Ok(reg)
 }
 
@@ -5793,6 +6187,9 @@ fn operation_defaults_inner(
     if name == "audio_track_splitter" {
         crate::audio_track_splitter::validate_defaults(&values)?;
     }
+    if name == "cd_rip" {
+        crate::cd_rip::validate_defaults(&values)?;
+    }
     if name == "disc_identify" {
         validate_disc_identify_input(&Value::Object(values.clone()))?;
     }
@@ -5803,6 +6200,16 @@ fn operation_defaults_inner(
             &["path"],
         )?;
         let _ = operation_path(&Value::Object(values.clone()), "path")?;
+    }
+    if name == "recording_recovery_prompt" {
+        reject_unknown_fields(
+            &Value::Object(values.clone()),
+            "recording_recovery_prompt",
+            &["path"],
+        )?;
+        if values.get("path").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())) {
+            return Err("recording_recovery_prompt: path must be nonempty text".into());
+        }
     }
     if name == "network_delivery" {
         for key in values.keys() {
@@ -5887,9 +6294,13 @@ fn operation_defaults_inner(
     if name == "disc_mastering" {
         crate::disc_mastering::validate_disc_mastering_defaults(&values)?;
     }
+    if name == "premiere_ingest" {
+        crate::premiere_ingest::validate_defaults(&values)?;
+    }
     if !matches!(name, "restore_presets" | "scene_collections" | "disc_mastering"
         | "audio_track_splitter" | "output_projector" | "layout_scaling" | "vhs_calibration"
-        | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels")
+        | "vhs_restore" | "legacy_intake" | "workload_scheduler" | "accel_kernels"
+        | "premiere_ingest")
     {
         crate::operation_contract::check(name, &Value::Object(values.clone()), true)?;
     }
@@ -5912,6 +6323,12 @@ pub(crate) fn validate_dotted_operation_setting(
 ) -> R<()> {
     if let Some(field) = key.strip_prefix("audio_track_splitter.") {
         crate::audio_track_splitter::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("cd_rip.") {
+        crate::cd_rip::validate_default_field(field, value.to_json())?;
+    }
+    if let Some(field) = key.strip_prefix("premiere_ingest.") {
+        crate::premiere_ingest::validate_default_field(field, value.to_json())?;
     }
     if let Some(field) = key.strip_prefix("timecode_slate.") {
         let mut map = serde_json::Map::new();
@@ -5976,6 +6393,43 @@ pub(crate) fn stream_passphrase() -> R<Option<String>> {
     }
     let mut text = String::new();
     input.read_to_string(&mut text).map_err(|_| "Unable to read the stream passphrase")?;
+    Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
+}
+
+/// Resolve only the local RIST passphrase source (`DISC_LIBRARY_RIST_PASSPHRASE`
+/// or `rist.passphrase_file`).
+pub(crate) fn rist_passphrase() -> R<Option<String>> {
+    if let Some((_, value)) = crate::overrides::studio_environment("rist.passphrase")? {
+        return Ok(Some(value));
+    }
+    let file = match crate::overrides::studio_environment("rist.passphrase_file")? {
+        Some((_, value)) => value,
+        None => runtime_settings()?
+            .get_text("rist.passphrase_file")
+            .unwrap_or_default(),
+    };
+    if file.is_empty() {
+        return Ok(None);
+    }
+    let mut input =
+        File::open(file).map_err(|_| "Unable to open the RIST passphrase file")?;
+    let meta = input
+        .metadata()
+        .map_err(|_| "Unable to inspect the RIST passphrase file")?;
+    if !meta.is_file() {
+        return Err("Expected a regular RIST passphrase file".into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err("RIST passphrase file must be private to its owner".into());
+        }
+    }
+    let mut text = String::new();
+    input
+        .read_to_string(&mut text)
+        .map_err(|_| "Unable to read the RIST passphrase")?;
     Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
 }
 
@@ -6204,6 +6658,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "timecode_slate"
             | "streaming_outputs"
             | "stream_health"
+            | "jpeg2000"
             | "live_chapter_markers"
             | "scene_collections"
             | "whep_studio"
@@ -6212,6 +6667,8 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             | "audio_mastering"
             | "audio_route"
             | "game_capture"
+            | "midi_control"
+            | "premiere_ingest"
     ) {
         validate_strict_operation_fields(name, &explicit)?;
     }
@@ -6280,11 +6737,28 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     // the request map before the settings merge: for an operation whose
     // saved settings are defaults rather than redirects, a field the panel
     // names itself must survive the merge.
-    let named_request_keys: Vec<String> = if gui && name == "restore_presets" {
+    let midi_control_action = if name == "midi_control" {
+        explicit
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("state")
+            .to_owned()
+    } else {
+        String::new()
+    };
+    let named_request_keys: Vec<String> =
+        if gui && matches!(name, "restore_presets" | "midi_control" | "premiere_ingest") {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()
     };
+    // The preset the caller named, kept for the same reason: a named preset
+    // fills the fields the caller left unset, and the GUI path consumes the
+    // request map before the settings merge.
+    let caller_preset: Option<String> = explicit
+        .get("preset")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let restore_presets_geometry_or_omitted = name == "restore_presets"
         && (explicit.get("action").is_none()
             || (explicit.get("action").and_then(Value::as_str) == Some("plan")
@@ -6304,7 +6778,22 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         None
     };
-    if gui && !matches!(name, "dvd_nav" | "dvd_remote" | "color_scopes" | "timecode_slate" | "disc_mastering" | "legacy_intake" | "preview_viewport" | "photo_slideshow" | "time_remap" | "interchange_atoms") {
+    if gui
+        && !matches!(
+            name,
+            "dvd_nav"
+                | "dvd_remote"
+                | "color_scopes"
+                | "timecode_slate"
+                | "disc_mastering"
+                | "legacy_intake"
+                | "preview_viewport"
+                | "photo_slideshow"
+                | "recording_recovery_prompt"
+                | "time_remap"
+                | "interchange_atoms"
+        )
+    {
         if name == "capture_studio_widgets" {
             merge_widget_state_layer(&mut fields, explicit.clone());
         } else if name == "captions" {
@@ -6314,7 +6803,11 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             // panel left out and the panel's own values are re-applied over
             // them at the end of the merge.
             fields.extend(explicit.clone());
-        } else if name == "scene_collections" || name == "audio_track_splitter" {
+        } else if name == "scene_collections"
+            || name == "audio_track_splitter"
+            || name == "radio_recorder"
+            || name == "podcast_manager"
+        {
             fields.append(&mut explicit.clone());
         } else {
             fields.append(&mut explicit);
@@ -6346,6 +6839,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 | "restore_presets"
                 | "per_app_audio"
                 | "audio_track_splitter"
+                | "cd_rip"
         ) {
             let allowed_saved: &[&str] = match name {
                 "network_delivery" => {
@@ -6363,6 +6857,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     "ask",
                 ],
                 "audio_track_splitter" => crate::audio_track_splitter::SAVED_DEFAULT_FIELDS,
+                "cd_rip" => crate::cd_rip::SAVED_DEFAULT_FIELDS,
                 "per_app_audio" => &[],
                 _ => &["directory"],
             };
@@ -6374,8 +6869,14 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             if name == "audio_track_splitter" {
                 crate::audio_track_splitter::validate_defaults(&saved_map)?;
             }
+            if name == "cd_rip" {
+                crate::cd_rip::validate_defaults(&saved_map)?;
+            }
         } else if matches!(name, "audio_loudness" | "audio_mastering" | "audio_route") {
             validate_strict_operation_fields(name, &saved_map)
+                .map_err(|e| format!("studio.json: {name}: {e}"))?;
+        } else if name == "premiere_ingest" {
+            crate::premiere_ingest::validate_defaults(&saved_map)
                 .map_err(|e| format!("studio.json: {name}: {e}"))?;
         }
         if let Some(allowed) = color_scopes_allowed {
@@ -6411,12 +6912,35 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
             fields.extend(saved_map);
         }
     }
+    // The Premiere ingest presets are named combinations: a preset fills the
+    // fields the caller left unset, so the preset the caller named decides
+    // the codec and the rate control rather than a saved preference or a
+    // panel default for one of those fields.
+    if name == "premiere_ingest" {
+        if let Some(preset) = caller_preset.as_deref() {
+            if let Some(preset_fields) =
+                crate::premiere_ingest::presets::preset_request_fields(preset)
+            {
+                for (field, value) in preset_fields {
+                    if explicit.contains_key(field)
+                        || named_request_keys.iter().any(|named| named == field)
+                    {
+                        continue;
+                    }
+                    fields.insert(field.to_owned(), value);
+                }
+            }
+        }
+    }
     if let Some(prefix) = match name {
         "render_queue" => Some("render."),
         "photo_slideshow" => Some("slideshow."),
         "transport_srt" => Some("srt."),
+        "transport_rist" => Some("rist."),
         "time_remap" => Some("time_remap."),
+        "alpha_channel_export" => Some("alpha_channel_export."),
         "audio_track_splitter" => Some("audio_track_splitter."),
+        "cd_rip" => Some("cd_rip."),
         "layout_scaling" => Some("layout."),
         "network_delivery" if delivery_action != "verify" => Some("network_delivery."),
         "legacy_intake" => Some("legacy_intake."),
@@ -6427,12 +6951,19 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         "timecode_slate" => Some("timecode_slate."),
         "restore_presets" => Some("restore_presets."),
         "scene_collections" => Some("scene_collections."),
+        // The control-surface settings carry the ports the surface sends
+        // from and receives on, the feedback switch and the profile the
+        // surface starts on.
+        "midi_control" => Some("midi."),
         "broadcast_capture" => Some("broadcast_capture."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
+        "podcast_manager" => Some("podcast."),
+        "premiere_ingest" => Some("premiere_ingest."),
         _ => None,
     } {
         for descriptor in settings.descriptors() {
@@ -6472,6 +7003,30 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     continue;
                 }
             }
+            if prefix == "radio." && name == "radio_recorder" {
+                const CONSUMED: &[&str] = &[
+                    "output_dir",
+                    "output_format",
+                    "split_on_metadata",
+                    "max_parallel_stations",
+                    "write_tags",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
+            if prefix == "podcast." && name == "podcast_manager" {
+                const CONSUMED: &[&str] = &[
+                    "output_dir",
+                    "output_format",
+                    "poll_interval_minutes",
+                    "auto_download",
+                    "max_episodes_retained",
+                ];
+                if !CONSUMED.contains(&field) {
+                    continue;
+                }
+            }
             // A field the request names itself is left alone. On the GUI path
             // the request has already been merged into `fields`, so a field the
             // panel carries is recognised there instead.
@@ -6479,6 +7034,12 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                 || named_request_keys.iter().any(|named| named == field)
                 || field == "passphrase_file"
                 || (name == "output_projector" && fields.contains_key(field))
+            {
+                continue;
+            }
+            if name == "midi_control"
+                && midi_control_action == "feedback"
+                && field == "note_hold_ms"
             {
                 continue;
             }
@@ -6510,6 +7071,15 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                     && field == "bitrate_kbps"
                     && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
                 {
+                    continue
+                }
+                None if name == "premiere_ingest"
+                    && matches!(origin, Origin::BuiltInDefault | Origin::ModePreset) =>
+                {
+                    // The Premiere ingest panel sends the values its own
+                    // dropdowns hold. The built-in defaults of those settings
+                    // are where the panel starts, not a choice the caller
+                    // made, so they do not ride into a request.
                     continue
                 }
                 None if origin == Origin::BuiltInDefault
@@ -6546,9 +7116,12 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
                             ))
                         || saved.to_json() == ""
                         || name == "output_projector"
+                        || name == "transport_rist"
                         || name == "broadcast_capture"
                         || (name == "network_delivery" && field == "chunk_bytes")
                         || (name == "timecode_slate" && field == "quality")
+                        || (name == "midi_control"
+                            && matches!(field, "note_hold_ms" | "learn_timeout_ms"))
                         || (restore_presets_geometry_or_omitted && field == "default_preset")) =>
                 {
                     continue
@@ -6651,6 +7224,11 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     }
     if name == "transport_srt" && !fields.contains_key("passphrase") {
         if let Some(secret) = stream_passphrase()? {
+            fields.insert("passphrase".into(), Value::String(secret));
+        }
+    }
+    if name == "transport_rist" && !fields.contains_key("passphrase") {
+        if let Some(secret) = rist_passphrase()? {
             fields.insert("passphrase".into(), Value::String(secret));
         }
     }
@@ -6999,9 +7577,11 @@ pub(crate) fn run_operation(
         "photo_slideshow" => photo_slideshow::operation(&x, movie.unwrap_or(&Default::default())),
         "disc_mastering" => disc_mastering::operation(&x),
         "transport_srt" => stream::operation(&x),
+        "transport_rist" => transport_rist::operation(&x),
         "video_filters" | "keyframe_motion" | "motion_graphics" | "interchange_atoms" => {
             picture::operation(name, &x)
         }
+        "alpha_channel_export" => crate::alpha_channel::operation(&x),
         "capture_playbooks" => {
             let limits = playbook_limits(&x)?;
             capture_playbooks::with_limits(&limits, || edit::operation(name, &x))
@@ -7038,13 +7618,22 @@ pub(crate) fn run_operation(
             sync_memory_budget_settings()?;
             crate::audio_track_splitter::operation(&x)
         }
+        "cd_rip" => crate::cd_rip::operation(&x),
         "radio_recorder" => {
             sync_memory_budget_settings()?;
-            crate::radio_recorder::operation(&x)
+            if x.as_object().is_some_and(targets_radio_recorder_store) {
+                crate::radio_recorder::operation(&x)
+            } else {
+                radio_podcast::radio_operation(&x)
+            }
         }
         "radio_hub" => crate::media_hub::radio_operation(&x),
         "podcast_hub" => crate::media_hub::podcast_operation(&x),
         "audiobook_hub" => crate::media_hub::audiobook_operation(&x),
+        "premiere_ingest" => {
+            sync_memory_budget_settings()?;
+            crate::premiere_ingest::operation(&x)
+        }
         "recording_pause" => recording_pause_operation(&x),
         "whep_studio" => crate::screen_capture::studio::whep::operation(&x),
         "broadcast_capture" => {
@@ -7052,7 +7641,16 @@ pub(crate) fn run_operation(
             let mode = effective_memory_budget_policy()?.mode;
             crate::broadcast_capture::operation_in(&x, &crate::queue::home(), mode)
         }
-        "crash_safe_recover" => crash_safe_mp4::operation(&x),
+        "crash_safe_recover" => crash_safe_mp4::operation_with_reconciler(
+            &x,
+            recording_recovery_prompt::is_active_recording,
+            recording_recovery_prompt::verify_and_reconcile_iso_recovery,
+        ),
+        "recording_recovery_prompt" => recording_recovery_prompt::operation(&x),
+        "podcast_manager" => {
+            sync_memory_budget_settings()?;
+            radio_podcast::podcast_operation(&x)
+        }
         "hw_encoder_tuning" => {
             crate::hw_encoder_tuning::operation(&x, &saved_delivery()?, &crate::media::encoder_families())
         }
@@ -7061,6 +7659,7 @@ pub(crate) fn run_operation(
         }
         "streaming_outputs" => streaming_outputs_operation(&x),
         "stream_health" => stream_health_operation(&x),
+        "jpeg2000" => jpeg2000_operation(&x),
         "workload_scheduler" => crate::npu_scheduler::operation(&x),
         "accel_kernels" => crate::accel_kernels::operation(&x),
         "preview_viewport" => {
@@ -7081,6 +7680,7 @@ pub(crate) fn run_operation(
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
+        "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the
         // offline actions work on a finished file and need no session.
@@ -7092,6 +7692,7 @@ pub(crate) fn run_operation(
                     return Ok(None);
                 }
                 let recovered = crate::crash_safe_mp4::recover(path)?;
+                let _ = crate::recording_recovery_prompt::verify_and_reconcile_iso_recovery(path);
                 let duration_ms = recovered
                     .tracks
                     .iter()
@@ -7674,6 +8275,26 @@ fn streaming_outputs_operation(input: &Value) -> R<Value> {
     streaming_outputs_operation_with_studio(input, None)
 }
 
+/// Run one control-surface action.
+///
+/// The mapping lives in the library crate; the host's settings reach it
+/// here. No studio is running in this path, so a studio action is reported
+/// rather than carried out.
+pub(crate) fn midi_control_operation(input: &Value) -> R<Value> {
+    crate::midi_control_operation::operation(input)
+}
+
+/// Run one control-surface action against the live studio.
+///
+/// A pad that fires a studio action reaches the same scene switch, mute and
+/// recording controls a keystroke reaches.
+pub(crate) fn midi_control_operation_with_studio(
+    input: &Value,
+    live_studio: Option<&dyn disc_library::midi_control::StudioActions>,
+) -> R<Value> {
+    crate::midi_control_operation::operation_with_studio(input, live_studio)
+}
+
 pub(crate) fn streaming_outputs_operation_with_studio(
     input: &Value,
     live_studio: Option<&dyn crate::streaming_backend::LiveStudioBridge>,
@@ -7848,6 +8469,114 @@ fn stream_health_operation(input: &Value) -> R<Value> {
         persist_stream_health_state_unlocked(&output.state)?;
     }
     Ok(output.response)
+}
+
+/// Load runtime-configured JPEG 2000 operational settings from `studio.json`
+/// and execute a `jpeg2000` operation (CLI, RPC/MCP, or Operations UI).
+fn jpeg2000_operation(input: &Value) -> R<Value> {
+    sync_memory_budget_settings()?;
+    let settings = runtime_settings()?;
+    let mut cfg = crate::jpeg2000::Jpeg2000Config::default();
+    if let Ok(mode) = settings.get_text("jpeg2000.mode") {
+        cfg.encode.lossless = mode != "lossy";
+    }
+    if let Ok(container) = settings.get_text("jpeg2000.container") {
+        if !container.is_empty() {
+            cfg.container = container;
+        }
+    }
+    if let Ok(po) = settings.get_text("jpeg2000.progression_order") {
+        if let Ok(order) = crate::jpeg2000::ProgressionOrder::from_str_name(&po) {
+            cfg.encode.progression_order = order;
+        }
+    }
+    if let Ok(ct) = settings.get_text("jpeg2000.color_transform") {
+        if let Ok(mode) = crate::jpeg2000::ColorTransformMode::from_str_name(&ct) {
+            cfg.encode.color_transform = mode;
+        }
+    }
+    if let Ok(fmt) = settings.get_text("jpeg2000.output_format") {
+        if !fmt.is_empty() {
+            cfg.output_format = fmt;
+        }
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.decomposition_levels") {
+        cfg.encode.decomposition_levels = v.clamp(0, 32) as u8;
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.codeblock_width") {
+        if v >= 4 {
+            cfg.encode.codeblock_width = v as usize;
+        }
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.codeblock_height") {
+        if v >= 4 {
+            cfg.encode.codeblock_height = v as usize;
+        }
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.tile_width") {
+        cfg.encode.tile_width = v.max(0) as usize;
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.tile_height") {
+        cfg.encode.tile_height = v.max(0) as usize;
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.quality_layers") {
+        cfg.encode.quality_layers = v.max(1) as usize;
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.guard_bits") {
+        cfg.encode.guard_bits = v.clamp(0, 7) as u8;
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.workers") {
+        cfg.encode.workers = v.max(0) as usize;
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.fps_num") {
+        if v > 0 {
+            cfg.fps_num = v as u32;
+        }
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.fps_den") {
+        if v > 0 {
+            cfg.fps_den = v as u32;
+        }
+    }
+    if let Ok(v) = settings.get_int("jpeg2000.bit_depth") {
+        cfg.bit_depth = v.clamp(0, 38) as u8;
+    }
+    if let Ok(v) = settings.get_float("jpeg2000.quantization_step") {
+        if v.is_finite() && v > 0.0 {
+            cfg.encode.quantization_step = v;
+        }
+    }
+    if let Ok(v) = settings.get_float("jpeg2000.compression_ratio") {
+        if v.is_finite() && v >= 0.0 {
+            cfg.encode.compression_ratio = v;
+        }
+    }
+    if let Ok(v) = settings.get_bool("jpeg2000.signed_components") {
+        cfg.signed_components = v;
+    }
+    if let Ok(v) = settings.get_bool("jpeg2000.yolo") {
+        cfg.encode.yolo = v;
+    }
+    // Honor global R16 resource mode (Standard / Performance / YOLO) and memory
+    // ceiling from CLI overrides, environment variables, and persisted studio
+    // settings (CPU-only policy resolution — never probes GPUs).
+    let shared_budget = crate::memory_budget::shared_config();
+    let parsed_budget = read_memory_budget_settings()?;
+    let effective_mode = parsed_budget.mode.unwrap_or(shared_budget.mode);
+    cfg.encode.resource_mode = Some(effective_mode);
+    if effective_mode.is_yolo() {
+        cfg.encode.yolo = true;
+    }
+    let effective_ceiling = parsed_budget
+        .ceiling
+        .and_then(|c| c.bytes())
+        .or_else(|| shared_budget.ceiling.bytes());
+    if let Some(bytes) = effective_ceiling {
+        if bytes > 0 {
+            cfg.encode.memory_ceiling_bytes = Some(bytes);
+        }
+    }
+    crate::jpeg2000::operation(input, &cfg)
 }
 
 /// Read the persisted health record (caller holds `studio.lock`).
@@ -9297,8 +10026,23 @@ pub fn settings_command(args: &[String]) -> R<String> {
             if row.key == "memory_budget.mode" {
                 crate::overrides::remove_cli_override("memory_budget_mode");
             }
-            if row.key == "ui.window_backend" {
-                crate::overrides::remove_cli_override("window_backend");
+            match row.key {
+                "hardware_decode.enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_enabled");
+                }
+                "hardware_decode.av1_enabled" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_enabled");
+                }
+                "hardware_decode.av1_verify_window_frames" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_window_frames");
+                }
+                "hardware_decode.av1_verify_max_plane_mae" => {
+                    crate::overrides::remove_cli_override("hardware_decode_av1_verify_max_plane_mae");
+                }
+                "ui.window_backend" => {
+                    crate::overrides::remove_cli_override("window_backend");
+                }
+                _ => {}
             }
             let final_row = if crate::capture_select::is_capture_setting_key(row.key) {
                 let raw = args
@@ -9338,6 +10082,9 @@ pub fn settings_command(args: &[String]) -> R<String> {
             }
             if final_row.key.starts_with("memory_budget.") {
                 sync_memory_budget_settings()?;
+            }
+            if final_row.key.starts_with("hardware_decode.") {
+                sync_hardware_decode_settings()?;
             }
             view_to_json(&final_row)
         }

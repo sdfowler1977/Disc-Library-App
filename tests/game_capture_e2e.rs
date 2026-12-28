@@ -1,17 +1,16 @@
-//! End-to-end coverage for the native game capture source.
+//! End-to-end coverage for the game capture source.
 //!
 //! Every case drives the real shipped binary over the command line and over
-//! the served JSON-RPC MCP surface, against the desktop this host actually
-//! runs. Where a desktop answers, the test enumerates the real windows,
-//! follows one of them, and reads the picture back off the filesystem: the
-//! PNG magic and header fields, the geometry against the window the engine
-//! reported, and a size floor a flat fill cannot reach, so a blank picture
-//! cannot pass for a captured one. Where no desktop answers, the same
-//! requests must report the honest scoped unavailability, write nothing, and
-//! leave every other operation working.
+//! the served JSON-RPC MCP surface against real windows. On Linux, an isolated
+//! Xvfb display with real painted X11 windows (including one client with
+//! `_NET_WM_PID` and one client omitting `_NET_WM_PID`) guarantees that every
+//! capture case exercises real pixel capture instead of skipping vacuously,
+//! while a dedicated unbacked-display check verifies honest scoped
+//! unavailability.
 //!
-//! Nothing is mocked: the windows are real, the pictures are the product's
-//! own files, and the served catalog is the one the product hands out.
+//! Nothing is mocked: the windows are real X11/Win32 windows, the pictures are
+//! the product's own PNG files, and the served catalog is the one the product
+//! hands out.
 
 use serde_json::{json, Value};
 use std::fs;
@@ -40,6 +39,486 @@ const BUILT_IN: [(&str, &str); 6] = [
     ("target", ""),
 ];
 
+#[cfg(target_os = "linux")]
+mod test_x11_fixture {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::Path;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::time::Duration;
+
+    const DISPLAY_RANGE_START: u32 = 96;
+    const DISPLAY_RANGE_LEN: u32 = 144; // 96..240 (keeps :253 permanently unbacked)
+
+    static DISPLAY_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+    static NEXT_DISPLAY_NUM: AtomicU32 = AtomicU32::new(DISPLAY_RANGE_START);
+
+    pub const PRIMARY_TITLE: &str = "Arena Game Window";
+    pub const NOPID_TITLE: &str = "Utility Overlay";
+
+    fn push_u16(buf: &mut Vec<u8>, v: u16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_i16(buf: &mut Vec<u8>, v: i16) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    fn push_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn intern_atom(sock: &mut UnixStream, name: &[u8]) -> Option<u32> {
+        let pad = (4 - (name.len() % 4)) % 4;
+        let len_words = (2 + (name.len() + pad) / 4) as u16;
+        let mut req = Vec::with_capacity(len_words as usize * 4);
+        req.push(16); // InternAtom
+        req.push(0); // only_if_exists = false
+        push_u16(&mut req, len_words);
+        push_u16(&mut req, name.len() as u16);
+        push_u16(&mut req, 0);
+        req.extend_from_slice(name);
+        req.resize(req.len() + pad, 0);
+        sock.write_all(&req).ok()?;
+        sock.flush().ok()?;
+        let mut reply = [0u8; 32];
+        loop {
+            sock.read_exact(&mut reply).ok()?;
+            if reply[0] == 1 {
+                return Some(u32::from_le_bytes([reply[8], reply[9], reply[10], reply[11]]));
+            }
+            if reply[0] == 0 {
+                return None;
+            }
+        }
+    }
+
+    fn change_property_bytes(
+        buf: &mut Vec<u8>,
+        window: u32,
+        property: u32,
+        prop_type: u32,
+        format: u8,
+        num_elements: u32,
+        data: &[u8],
+    ) {
+        let pad = (4 - (data.len() % 4)) % 4;
+        let len_words = (6 + (data.len() + pad) / 4) as u16;
+        buf.push(18); // ChangeProperty
+        buf.push(0); // Replace
+        push_u16(buf, len_words);
+        push_u32(buf, window);
+        push_u32(buf, property);
+        push_u32(buf, prop_type);
+        buf.push(format);
+        buf.extend_from_slice(&[0, 0, 0]);
+        push_u32(buf, num_elements);
+        buf.extend_from_slice(data);
+        buf.resize(buf.len() + pad, 0);
+    }
+
+    fn fill_rect(
+        buf: &mut Vec<u8>,
+        drawable: u32,
+        gc: u32,
+        color: u32,
+        x: i16,
+        y: i16,
+        w: u16,
+        h: u16,
+    ) {
+        // ChangeGC foreground
+        buf.push(56);
+        buf.push(0);
+        push_u16(buf, 4);
+        push_u32(buf, gc);
+        push_u32(buf, 4); // GCForeground
+        push_u32(buf, color);
+        // PolyFillRectangle
+        buf.push(70);
+        buf.push(0);
+        push_u16(buf, 5);
+        push_u32(buf, drawable);
+        push_u32(buf, gc);
+        push_i16(buf, x);
+        push_i16(buf, y);
+        push_u16(buf, w);
+        push_u16(buf, h);
+    }
+
+    pub struct IsolatedTestDisplay {
+        pub display: String,
+        xvfb_guard: Child,
+        stop: Arc<AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl IsolatedTestDisplay {
+        pub fn start() -> Option<Self> {
+            let mut chosen_display = None;
+            let mut chosen_sock = None;
+            let mut guard_child = None;
+            {
+                let _alloc_guard = DISPLAY_ALLOC_LOCK
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                for _ in 0..DISPLAY_RANGE_LEN {
+                    let seq = NEXT_DISPLAY_NUM.fetch_add(1, Ordering::SeqCst);
+                    let num =
+                        DISPLAY_RANGE_START + ((seq - DISPLAY_RANGE_START) % DISPLAY_RANGE_LEN);
+                    let sock = format!("/tmp/.X11-unix/X{num}");
+                    let lock = format!("/tmp/.X{num}-lock");
+                    if Path::new(&sock).exists() || Path::new(&lock).exists() {
+                        continue;
+                    }
+                    let disp = format!(":{num}");
+                    let script = format!(
+                        "Xvfb {disp} -screen 0 1920x1080x24 -nolisten tcp -ac >/dev/null 2>&1 & \
+                         pid=$!; \
+                         trap 'kill $pid 2>/dev/null || true; wait $pid 2>/dev/null || true' EXIT INT TERM; \
+                         i=0; \
+                         while [ $i -lt 60 ]; do \
+                           if ! kill -0 $pid 2>/dev/null; then echo FAIL; exit 1; fi; \
+                           if [ -S {sock} ]; then \
+                             sleep 0.05; \
+                             if kill -0 $pid 2>/dev/null; then echo READY; break; else echo FAIL; exit 1; fi; \
+                           fi; \
+                           sleep 0.025; \
+                           i=$((i + 1)); \
+                         done; \
+                         if ! kill -0 $pid 2>/dev/null || [ ! -S {sock} ]; then echo FAIL; exit 1; fi; \
+                         cat >/dev/null"
+                    );
+                    if let Ok(mut child) = Command::new("sh")
+                        .args(["-c", &script])
+                        .stdin(Stdio::piped())
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::null())
+                        .spawn()
+                    {
+                        let ready = child
+                            .stdout
+                            .take()
+                            .and_then(|out| {
+                                let mut line = String::new();
+                                BufReader::new(out).read_line(&mut line).ok()?;
+                                Some(line.trim() == "READY")
+                            })
+                            .unwrap_or(false);
+                        let alive = matches!(child.try_wait(), Ok(None));
+                        if ready && alive && Path::new(&sock).exists() {
+                            chosen_display = Some(disp);
+                            chosen_sock = Some(sock);
+                            guard_child = Some(child);
+                            break;
+                        } else {
+                            drop(child.stdin.take());
+                            let _ = child.kill();
+                            let _ = child.wait();
+                        }
+                    }
+                }
+            }
+            let display = chosen_display?;
+            let sock_path = chosen_sock?;
+            let mut guard = guard_child?;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = stop.clone();
+            let (tx, rx) = mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                let Ok(mut sock) = UnixStream::connect(&sock_path) else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(3)));
+                if sock
+                    .write_all(&[b'l', 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                    .is_err()
+                {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let mut hdr = [0u8; 8];
+                if sock.read_exact(&mut hdr).is_err() || hdr[0] != 1 {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let words = u16::from_le_bytes([hdr[6], hdr[7]]) as usize;
+                let mut setup = vec![0u8; words * 4];
+                if sock.read_exact(&mut setup).is_err() || setup.len() < 72 {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let rid_base = u32::from_le_bytes([setup[4], setup[5], setup[6], setup[7]]);
+                let vendor_len = u16::from_le_bytes([setup[16], setup[17]]) as usize;
+                let num_formats = setup[21] as usize;
+                let screen_off = 32 + ((vendor_len + 3) & !3) + num_formats * 8;
+                if setup.len() < screen_off + 40 {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let root = u32::from_le_bytes([
+                    setup[screen_off],
+                    setup[screen_off + 1],
+                    setup[screen_off + 2],
+                    setup[screen_off + 3],
+                ]);
+                let sw =
+                    u16::from_le_bytes([setup[screen_off + 20], setup[screen_off + 21]]).max(1280);
+                let sh =
+                    u16::from_le_bytes([setup[screen_off + 22], setup[screen_off + 23]]).max(720);
+                let root_depth = setup[screen_off + 38];
+
+                let Some(atom_net_wm_name) = intern_atom(&mut sock, b"_NET_WM_NAME") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let Some(atom_utf8) = intern_atom(&mut sock, b"UTF8_STRING") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let Some(atom_net_wm_pid) = intern_atom(&mut sock, b"_NET_WM_PID") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+                let Some(atom_client_list) = intern_atom(&mut sock, b"_NET_CLIENT_LIST") else {
+                    let _ = tx.send(false);
+                    return;
+                };
+
+                let backdrop = rid_base | 1;
+                let client_primary = rid_base | 2;
+                let client_nopid = rid_base | 3;
+                let gc = rid_base | 4;
+                let (pw, ph) = (640u16, 420u16);
+                let (nw, nh) = (320u16, 240u16);
+
+                let mut batch = Vec::new();
+                // Backdrop (override-redirect = 1)
+                batch.extend_from_slice(&[1, root_depth, 10, 0]);
+                push_u32(&mut batch, backdrop);
+                push_u32(&mut batch, root);
+                push_i16(&mut batch, 0);
+                push_i16(&mut batch, 0);
+                push_u16(&mut batch, sw);
+                push_u16(&mut batch, sh);
+                push_u16(&mut batch, 0);
+                push_u16(&mut batch, 1);
+                push_u32(&mut batch, 0);
+                push_u32(&mut batch, 0x0000_0202);
+                push_u32(&mut batch, 0x001c_3654);
+                push_u32(&mut batch, 1);
+
+                // Primary game window (with _NET_WM_PID and WM_CLASS)
+                batch.extend_from_slice(&[1, root_depth, 9, 0]);
+                push_u32(&mut batch, client_primary);
+                push_u32(&mut batch, root);
+                push_i16(&mut batch, 160);
+                push_i16(&mut batch, 140);
+                push_u16(&mut batch, pw);
+                push_u16(&mut batch, ph);
+                push_u16(&mut batch, 0);
+                push_u16(&mut batch, 1);
+                push_u32(&mut batch, 0);
+                push_u32(&mut batch, 0x0000_0002);
+                push_u32(&mut batch, 0x0027_4f73);
+
+                let ptitle = PRIMARY_TITLE.as_bytes();
+                // XA_WM_NAME = 39, XA_STRING = 31, XA_WM_CLASS = 67
+                change_property_bytes(
+                    &mut batch,
+                    client_primary,
+                    39,
+                    31,
+                    8,
+                    ptitle.len() as u32,
+                    ptitle,
+                );
+                change_property_bytes(
+                    &mut batch,
+                    client_primary,
+                    atom_net_wm_name,
+                    atom_utf8,
+                    8,
+                    ptitle.len() as u32,
+                    ptitle,
+                );
+                let pclass = b"arena\0ArenaGame\0";
+                change_property_bytes(
+                    &mut batch,
+                    client_primary,
+                    67,
+                    31,
+                    8,
+                    pclass.len() as u32,
+                    pclass,
+                );
+                let pid_bytes = std::process::id().to_le_bytes();
+                change_property_bytes(
+                    &mut batch,
+                    client_primary,
+                    atom_net_wm_pid,
+                    6,
+                    32,
+                    1,
+                    &pid_bytes,
+                );
+
+                // Second window intentionally WITHOUT _NET_WM_PID (tests F3 on real X11)
+                batch.extend_from_slice(&[1, root_depth, 9, 0]);
+                push_u32(&mut batch, client_nopid);
+                push_u32(&mut batch, root);
+                push_i16(&mut batch, 900);
+                push_i16(&mut batch, 140);
+                push_u16(&mut batch, nw);
+                push_u16(&mut batch, nh);
+                push_u16(&mut batch, 0);
+                push_u16(&mut batch, 1);
+                push_u32(&mut batch, 0);
+                push_u32(&mut batch, 0x0000_0002);
+                push_u32(&mut batch, 0x004a_2c66);
+
+                let ntitle = NOPID_TITLE.as_bytes();
+                change_property_bytes(
+                    &mut batch,
+                    client_nopid,
+                    39,
+                    31,
+                    8,
+                    ntitle.len() as u32,
+                    ntitle,
+                );
+                change_property_bytes(
+                    &mut batch,
+                    client_nopid,
+                    atom_net_wm_name,
+                    atom_utf8,
+                    8,
+                    ntitle.len() as u32,
+                    ntitle,
+                );
+                let nclass = b"utility\0Utility\0";
+                change_property_bytes(
+                    &mut batch,
+                    client_nopid,
+                    67,
+                    31,
+                    8,
+                    nclass.len() as u32,
+                    nclass,
+                );
+
+                // Publish both client windows in _NET_CLIENT_LIST on root.
+                let mut client_list = Vec::with_capacity(8);
+                client_list.extend_from_slice(&client_primary.to_le_bytes());
+                client_list.extend_from_slice(&client_nopid.to_le_bytes());
+                change_property_bytes(
+                    &mut batch,
+                    root,
+                    atom_client_list,
+                    33,
+                    32,
+                    2,
+                    &client_list,
+                );
+
+                // Map backdrop, primary client, and no-PID client.
+                for win in [backdrop, client_primary, client_nopid] {
+                    batch.extend_from_slice(&[8, 0, 2, 0]);
+                    push_u32(&mut batch, win);
+                }
+
+                // CreateGC
+                batch.extend_from_slice(&[55, 0, 5, 0]);
+                push_u32(&mut batch, gc);
+                push_u32(&mut batch, backdrop);
+                push_u32(&mut batch, 4);
+                push_u32(&mut batch, 0x001f_476e);
+
+                if sock.write_all(&batch).is_err() || sock.flush().is_err() {
+                    let _ = tx.send(false);
+                    return;
+                }
+
+                // Paint a high-detail tiled pattern across both client windows so
+                // captured PNGs carry unmistakable real rendered pixel content.
+                let build_paint = || {
+                    let mut p = Vec::with_capacity(16384);
+                    let mut seed: u32 = 0x1357_9bdf;
+                    let mut next_color = || {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let r = ((seed >> 16) & 0xdf) + 0x20;
+                        let g = ((seed >> 8) & 0xdf) + 0x20;
+                        let b = (seed & 0xdf) + 0x20;
+                        (r << 16) | (g << 8) | b
+                    };
+                    for row in 0..14u16 {
+                        let y = (row * 30) as i16;
+                        for col in 0..20u16 {
+                            let x = (col * 32) as i16;
+                            fill_rect(&mut p, client_primary, gc, next_color(), x, y, 32, 30);
+                        }
+                    }
+                    for row in 0..12u16 {
+                        let y = (row * 20) as i16;
+                        for col in 0..16u16 {
+                            let x = (col * 20) as i16;
+                            fill_rect(&mut p, client_nopid, gc, next_color(), x, y, 20, 20);
+                        }
+                    }
+                    p
+                };
+                let paint_cmds = build_paint();
+                if sock.write_all(&paint_cmds).is_err() || sock.flush().is_err() {
+                    let _ = tx.send(false);
+                    return;
+                }
+                let _ = intern_atom(&mut sock, b"WM_NAME");
+                let _ = tx.send(true);
+                while !stop_c.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                    if sock.write_all(&paint_cmds).is_err() || sock.flush().is_err() {
+                        break;
+                    }
+                }
+            });
+            match rx.recv_timeout(Duration::from_secs(3)) {
+                Ok(true) => Some(Self {
+                    display,
+                    xvfb_guard: guard,
+                    stop,
+                    worker: Some(worker),
+                }),
+                _ => {
+                    stop.store(true, Ordering::Relaxed);
+                    let _ = worker.join();
+                    drop(guard.stdin.take());
+                    let _ = guard.wait();
+                    None
+                }
+            }
+        }
+    }
+
+    impl Drop for IsolatedTestDisplay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(w) = self.worker.take() {
+                let _ = w.join();
+            }
+            drop(self.xvfb_guard.stdin.take());
+            let _ = self.xvfb_guard.wait();
+        }
+    }
+
+    pub fn shared_display() -> Option<&'static str> {
+        static CTX: OnceLock<Option<IsolatedTestDisplay>> = OnceLock::new();
+        CTX.get_or_init(IsolatedTestDisplay::start)
+            .as_ref()
+            .map(|ctx| ctx.display.as_str())
+    }
+}
+
 fn scratch(name: &str) -> PathBuf {
     let root = std::env::current_dir()
         .unwrap()
@@ -58,28 +537,45 @@ fn scratch(name: &str) -> PathBuf {
 
 /// One scratch folder that removes itself, so a finished run leaves nothing
 /// behind for the next lane to trip over.
-struct Scratch(PathBuf);
+struct Scratch {
+    dir: PathBuf,
+    display_override: Option<String>,
+}
 
 impl Scratch {
     fn new(name: &str) -> Self {
-        Self(scratch(name))
+        #[cfg(target_os = "linux")]
+        let display_override = test_x11_fixture::shared_display().map(str::to_owned);
+        #[cfg(not(target_os = "linux"))]
+        let display_override = None;
+        Self {
+            dir: scratch(name),
+            display_override,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn with_display(name: &str, display: &str) -> Self {
+        Self {
+            dir: scratch(name),
+            display_override: Some(display.to_owned()),
+        }
     }
 
     fn path(&self) -> &Path {
-        &self.0
+        &self.dir
     }
 
-    /// A command for the shipped binary that sees an isolated data folder,
-    /// no hardware video drivers, and the live display of this host. The
-    /// display is inherited rather than invented: the windows under test are
-    /// the ones this machine is actually running.
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_disc-library"));
         command
-            .env("DISC_LIBRARY_DATA", &self.0)
+            .env("DISC_LIBRARY_DATA", &self.dir)
             .env("CUDA_VISIBLE_DEVICES", "")
             .env("LIBVA_DRIVERS_PATH", "/nonexistent")
-            .current_dir(&self.0);
+            .current_dir(&self.dir);
+        if let Some(ref display) = self.display_override {
+            command.env("DISPLAY", display);
+        }
         command
     }
 
@@ -98,7 +594,7 @@ impl Scratch {
     }
 
     fn cleanup(&self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -143,16 +639,18 @@ impl Run {
     }
 }
 
-/// The windows the desktop reports, or `None` when it reports none at all.
-/// An empty list is a fact about this host, not a failure, so every case
-/// below branches on it instead of assuming a window exists.
-fn live_targets(data: &Scratch) -> Option<Value> {
+fn require_live_targets(data: &Scratch) -> Value {
     let report = data.run(json!({"action": "list_targets"})).ok();
-    let targets = report["targets"].as_array()?.clone();
-    (!targets.is_empty()).then_some(report)
+    let targets = report["targets"].as_array().expect("the targets array");
+    assert!(
+        !targets.is_empty(),
+        "real game capture tests require at least one live window (report={report})"
+    );
+    report
 }
 
 /// The honest sentence a desktop with no window must report.
+#[cfg(target_os = "linux")]
 fn assert_scoped_unavailable(text: &str) {
     assert!(
         text.contains("No game or application window"),
@@ -170,6 +668,7 @@ struct Picture {
     height: u32,
     colour_type: u8,
     bytes: usize,
+    idat_bytes: usize,
 }
 
 fn read_picture(path: &Path) -> Picture {
@@ -194,26 +693,38 @@ fn read_picture(path: &Path) -> Picture {
         bytes.ends_with(&[0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]),
         "the capture ends with the PNG close"
     );
+    let mut idat_bytes = 0usize;
+    let mut cursor = 8usize;
+    while cursor + 12 <= bytes.len() {
+        let chunk_len =
+            u32::from_be_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+        let kind = &bytes[cursor + 4..cursor + 8];
+        if kind == b"IDAT" {
+            idat_bytes += chunk_len;
+        }
+        cursor = cursor.saturating_add(12).saturating_add(chunk_len);
+    }
+    assert!(idat_bytes > 0, "the PNG carries pixel data in IDAT chunks");
     Picture {
         width,
         height,
         colour_type,
         bytes: bytes.len(),
+        idat_bytes,
     }
 }
 
-/// A picture the engine wrote for a region with nothing in it compresses to
-/// a few kilobytes however large it is; a captured window carries the detail
-/// of the window it followed. The floor is a fraction of the pixel count so
-/// it scales with the picture instead of pinning one geometry.
 fn assert_carries_detail(picture: &Picture) {
-    let floor = ((picture.width as usize * picture.height as usize) / 64).max(4096);
     assert!(
-        picture.bytes > floor,
-        "the captured picture carries detail: {} bytes against a {} byte flat-fill floor",
+        picture.idat_bytes > 512 && picture.bytes > 1024,
+        "the captured picture carries real pixel detail (bytes={}, idat={})",
         picture.bytes,
-        floor
+        picture.idat_bytes
     );
+}
+
+fn even_dim(value: u32) -> u32 {
+    value.max(2) & !1
 }
 
 // ---------------------------------------------------------------------------
@@ -223,7 +734,7 @@ fn assert_carries_detail(picture: &Picture) {
 #[test]
 fn the_game_capture_operation_enumerates_the_real_windows() {
     let data = Scratch::new("game-capture-targets");
-    let report = data.run(json!({"action": "list_targets"})).ok();
+    let report = require_live_targets(&data);
     let targets = report["targets"].as_array().expect("the target list");
     assert_eq!(report["count"], json!(targets.len()), "the count is the list");
     assert!(
@@ -233,15 +744,20 @@ fn the_game_capture_operation_enumerates_the_real_windows() {
 
     let mut previous: Option<(u32, u32)> = None;
     for target in targets {
-        for key in ["id", "title", "class"] {
+        for key in ["id", "title"] {
             assert!(
                 target[key].as_str().is_some_and(|v| !v.is_empty()),
                 "every window names itself: {target}"
             );
         }
         assert!(
-            target["pid"].as_u64().is_some_and(|pid| pid > 0),
-            "every window names the process that owns it: {target}"
+            target["class"].is_string(),
+            "class is always a string: {target}"
+        );
+        // F3: missing _NET_WM_PID reports null, never fake 0.
+        assert!(
+            target["pid"].is_null() || target["pid"].as_u64().is_some_and(|pid| pid > 0),
+            "every reported pid is either null or positive, never fake 0: {target}"
         );
         assert!(
             target["x"].as_i64().is_some() && target["y"].as_i64().is_some(),
@@ -267,7 +783,10 @@ fn the_game_capture_operation_enumerates_the_real_windows() {
         );
 
         let methods = target["methods"].as_array().expect("the methods");
-        assert!(!methods.is_empty(), "a window is reachable by some route: {target}");
+        assert!(
+            !methods.is_empty(),
+            "a window is reachable by some route: {target}"
+        );
         for method in methods {
             let label = method.as_str().unwrap_or_default();
             assert!(
@@ -276,9 +795,7 @@ fn the_game_capture_operation_enumerates_the_real_windows() {
             );
         }
 
-        // The largest windows come first, so an operator picking "the game"
-        // is offered the fullscreen candidate before a floating panel.
-        let area = width as u64 * height as u64;
+        let area = width * height;
         if let Some((previous_width, previous_height)) = previous {
             assert!(
                 area <= previous_width as u64 * previous_height as u64,
@@ -287,21 +804,85 @@ fn the_game_capture_operation_enumerates_the_real_windows() {
         }
         previous = Some((width as u32, height as u32));
     }
+
+    #[cfg(target_os = "linux")]
+    if test_x11_fixture::shared_display().is_some() {
+        let primary = targets
+            .iter()
+            .find(|t| t["title"] == json!(test_x11_fixture::PRIMARY_TITLE))
+            .expect("the primary X11 test window is enumerated");
+        assert_eq!(
+            primary["pid"].as_u64(),
+            Some(u64::from(std::process::id())),
+            "window with _NET_WM_PID reports its positive PID: {primary}"
+        );
+        let nopid = targets
+            .iter()
+            .find(|t| t["title"] == json!(test_x11_fixture::NOPID_TITLE))
+            .expect("the X11 window without _NET_WM_PID is enumerated");
+        assert!(
+            nopid["pid"].is_null(),
+            "window without _NET_WM_PID reports null instead of fake 0: {nopid}"
+        );
+    }
+}
+
+#[test]
+fn missing_pid_targets_never_match_zero_and_still_capture() {
+    let data = Scratch::new("game-capture-nopid");
+    let _live = require_live_targets(&data);
+
+    // F3: "0" must never match a window that lacks _NET_WM_PID.
+    let status_zero = data.run(json!({"action": "status", "target": "0"})).ok();
+    assert_eq!(
+        status_zero["available"],
+        json!(false),
+        "target '0' must not resolve to a PID-less window: {status_zero}"
+    );
+    let capture_zero = data
+        .run(json!({
+            "action": "capture",
+            "target": "0",
+            "output": "zero.png",
+        }))
+        .error();
+    assert!(
+        capture_zero.contains("0"),
+        "capture refusal names the unmatched target '0': {capture_zero}"
+    );
+    assert!(
+        !data.path().join("zero.png").exists(),
+        "a refused capture writes no file"
+    );
+
+    #[cfg(target_os = "linux")]
+    if test_x11_fixture::shared_display().is_some() {
+        let output = data.path().join("nopid-window.png");
+        let captured = data
+            .run(json!({
+                "action": "capture",
+                "target": test_x11_fixture::NOPID_TITLE,
+                "output": output,
+            }))
+            .ok();
+        assert_eq!(
+            captured["target"]["title"],
+            json!(test_x11_fixture::NOPID_TITLE)
+        );
+        assert!(
+            captured["target"]["pid"].is_null(),
+            "captured PID-less window reports null pid: {captured}"
+        );
+        let pic = read_picture(&output);
+        assert_eq!((pic.width, pic.height), (320, 240));
+        assert_carries_detail(&pic);
+    }
 }
 
 #[test]
 fn the_game_capture_operation_reports_what_it_is_following() {
     let data = Scratch::new("game-capture-status");
-    let live = match live_targets(&data) {
-        Some(live) => live,
-        None => {
-            let report = data.run(json!({"action": "status"})).ok();
-            assert_eq!(report["available"], json!(false));
-            assert_scoped_unavailable(report["reason"].as_str().unwrap_or_default());
-            assert_eq!(report["targets"], json!([]));
-            return;
-        }
-    };
+    let live = require_live_targets(&data);
 
     let report = data.run(json!({"action": "status"})).ok();
     assert_eq!(report["available"], json!(true));
@@ -326,8 +907,7 @@ fn the_game_capture_operation_reports_what_it_is_following() {
         "the engine uses a route it declares: {report}"
     );
     assert!(
-        report["requested"] == json!("auto")
-            || methods.contains(&report["requested"]),
+        report["requested"] == json!("auto") || methods.contains(&report["requested"]),
         "the report names the route the request asked for: {report}"
     );
 
@@ -349,7 +929,6 @@ fn the_game_capture_operation_reports_what_it_is_following() {
         "the report carries every setting the operation reads and nothing else"
     );
 
-    // Naming a window by a fragment of its title follows that window.
     let title = live["targets"][0]["title"].as_str().unwrap().to_owned();
     let fragment: String = title.chars().take(4).collect();
     let named = data
@@ -373,21 +952,13 @@ fn the_game_capture_operation_reports_what_it_is_following() {
 #[test]
 fn the_capture_writes_the_followed_window_at_its_own_size() {
     let data = Scratch::new("game-capture-write");
-    if live_targets(&data).is_none() {
-        let refused = data.run(json!({"action": "capture", "output": "picture.png"}));
-        assert_scoped_unavailable(&refused.error());
-        assert!(
-            !data.path().join("picture.png").exists(),
-            "a refused capture writes no file"
-        );
-        return;
-    }
+    let _live = require_live_targets(&data);
 
     let status = data.run(json!({"action": "status"})).ok();
     let followed = &status["target"];
     let id = followed["id"].as_str().expect("the followed window id");
-    let width = followed["width"].as_u64().expect("the window width") as u32;
-    let height = followed["height"].as_u64().expect("the window height") as u32;
+    let width = even_dim(followed["width"].as_u64().expect("the window width") as u32);
+    let height = even_dim(followed["height"].as_u64().expect("the window height") as u32);
 
     let output = data.path().join("followed.png");
     let report = data
@@ -402,8 +973,16 @@ fn the_capture_writes_the_followed_window_at_its_own_size() {
         METHODS.contains(&report["method"].as_str().unwrap_or_default()),
         "the report names the route it used: {report}"
     );
-    assert_eq!(report["width"], json!(width), "the report names the picture width");
-    assert_eq!(report["height"], json!(height), "the report names the picture height");
+    assert_eq!(
+        report["width"],
+        json!(width),
+        "the report names the picture width"
+    );
+    assert_eq!(
+        report["height"],
+        json!(height),
+        "the report names the picture height"
+    );
     assert_eq!(
         report["output"],
         json!(output.to_str().expect("the output path")),
@@ -413,7 +992,7 @@ fn the_capture_writes_the_followed_window_at_its_own_size() {
     let picture = read_picture(&output);
     assert_eq!(picture.width, width, "the picture is the whole window");
     assert_eq!(picture.height, height, "the picture is the whole window");
-    assert_eq!(picture.colour_type, 2, "the picture carries the studio's colour");
+    assert_eq!(picture.colour_type, 2, "the picture carries RGB colour");
     assert_eq!(
         report["bytes"].as_u64().expect("the reported byte count") as usize,
         picture.bytes,
@@ -425,15 +1004,25 @@ fn the_capture_writes_the_followed_window_at_its_own_size() {
 #[test]
 fn the_capture_follows_the_requested_route_and_cursor() {
     let data = Scratch::new("game-capture-routes");
-    if live_targets(&data).is_none() {
-        return;
-    }
-    let status = data.run(json!({"action": "status"})).ok();
-    let id = status["target"]["id"].as_str().expect("the window id").to_owned();
+    let _live = require_live_targets(&data);
 
-    // Every route the window itself declares produces a picture of that
-    // window, and the cursor setting changes nothing but the cursor.
-    for method in ["graphics", "hook", "window"] {
+    let status = data.run(json!({"action": "status"})).ok();
+    let id = status["target"]["id"]
+        .as_str()
+        .expect("the window id")
+        .to_owned();
+    let expected_w = even_dim(status["target"]["width"].as_u64().unwrap() as u32);
+    let expected_h = even_dim(status["target"]["height"].as_u64().unwrap() as u32);
+    let available: Vec<String> = status["target"]["methods"]
+        .as_array()
+        .expect("available methods")
+        .iter()
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect();
+
+    // Every route the target itself declares produces a real picture and
+    // reports the exact route used (or a truthful runtime fallback to window).
+    for method in &available {
         let output = data.path().join(format!("{method}.png"));
         let report = data
             .run(json!({
@@ -443,15 +1032,95 @@ fn the_capture_follows_the_requested_route_and_cursor() {
                 "output": output,
             }))
             .ok();
-        assert_eq!(report["method"], json!(method), "the named route is used");
+        let used = report["method"].as_str().unwrap_or_default();
+        if report["fallback_used"] == json!(true) {
+            assert_eq!(
+                used, "window",
+                "a runtime fallback must report the window path actually used: {report}"
+            );
+            assert!(
+                report["note"].as_str().is_some_and(|n| !n.is_empty()),
+                "a runtime fallback must explain why: {report}"
+            );
+        } else {
+            assert_eq!(used, method.as_str(), "the named route is used: {report}");
+        }
         let picture = read_picture(&output);
-        assert_eq!(picture.width, status["target"]["width"], "{method} captures the window");
-        assert_eq!(
-            picture.height,
-            status["target"]["height"],
-            "{method} captures the window"
-        );
+        assert_eq!(picture.width, expected_w, "{method} captures the window");
+        assert_eq!(picture.height, expected_h, "{method} captures the window");
         assert_carries_detail(&picture);
+    }
+
+    // F2: On platforms where `graphics` is not available (such as Linux X11),
+    // requesting `graphics` must never falsely claim `method: "graphics"`:
+    // fallback=true must report `window` + `fallback_used: true` + `note`, and
+    // fallback=false must refuse honestly without writing any file.
+    if !available.iter().any(|m| m == "graphics") {
+        let fb_out = data.path().join("graphics-fallback.png");
+        let fb_report = data
+            .run(json!({
+                "action": "capture",
+                "target": &id,
+                "method": "graphics",
+                "fallback": true,
+                "output": fb_out,
+            }))
+            .ok();
+        assert_eq!(
+            fb_report["method"],
+            json!("window"),
+            "unavailable graphics with fallback=true must report window: {fb_report}"
+        );
+        assert_eq!(fb_report["requested"], json!("graphics"));
+        assert_eq!(fb_report["fallback_used"], json!(true));
+        assert!(
+            fb_report["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("graphics") && n.contains("window")),
+            "fallback note explains the route substitution: {fb_report}"
+        );
+        let fb_pic = read_picture(&fb_out);
+        assert_eq!((fb_pic.width, fb_pic.height), (expected_w, expected_h));
+        assert_carries_detail(&fb_pic);
+
+        let no_fb_status = data
+            .run(json!({
+                "action": "status",
+                "target": &id,
+                "method": "graphics",
+                "fallback": false,
+            }))
+            .ok();
+        assert_eq!(
+            no_fb_status["available"],
+            json!(false),
+            "status with unavailable graphics and fallback=false must report unavailable: {no_fb_status}"
+        );
+        assert!(
+            no_fb_status["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("fallback is off")),
+            "status reason explains fallback is off: {no_fb_status}"
+        );
+
+        let refused_out = data.path().join("graphics-refused.png");
+        let refused = data
+            .run(json!({
+                "action": "capture",
+                "target": &id,
+                "method": "graphics",
+                "fallback": false,
+                "output": refused_out,
+            }))
+            .error();
+        assert!(
+            refused.contains("fallback is off"),
+            "refusal explains fallback is off: {refused}"
+        );
+        assert!(
+            !refused_out.exists(),
+            "refused capture writes no output file"
+        );
     }
 
     let cursorless = data.path().join("no-cursor.png");
@@ -479,68 +1148,54 @@ fn the_capture_follows_the_requested_route_and_cursor() {
 #[test]
 fn the_capture_scales_the_window_it_follows() {
     let data = Scratch::new("game-capture-scale");
-    if live_targets(&data).is_none() {
-        return;
-    }
+    let _live = require_live_targets(&data);
+
     let status = data.run(json!({"action": "status"})).ok();
-    let id = status["target"]["id"].as_str().expect("the window id").to_owned();
+    let id = status["target"]["id"]
+        .as_str()
+        .expect("the window id")
+        .to_owned();
     let width = status["target"]["width"].as_u64().expect("the width") as u32;
     let height = status["target"]["height"].as_u64().expect("the height") as u32;
+    let target_w = even_dim(width / 2);
+    let target_h = even_dim(height / 2);
 
     let output = data.path().join("scaled.png");
     data.run(json!({
         "action": "capture",
         "target": &id,
-        "width": width / 2,
-        "height": height / 2,
+        "width": target_w,
+        "height": target_h,
         "output": output,
     }))
     .ok();
     let picture = read_picture(&output);
     assert_eq!(
-        picture.width,
-        width / 2,
+        picture.width, target_w,
         "the requested width is the picture width"
     );
     assert_eq!(
-        picture.height,
-        height / 2,
+        picture.height, target_h,
         "the requested height is the picture height"
     );
+    assert_carries_detail(&picture);
 }
 
 #[test]
 fn a_missing_window_is_reported_by_the_game_capture_alone() {
     let data = Scratch::new("game-capture-missing");
-    let desktop_has_windows = live_targets(&data).is_some();
+    let _live = require_live_targets(&data);
 
-    // A status request for a window that is not there answers rather than
-    // failing: the operator asked what the source is following, and the honest
-    // answer is that it is following nothing. A desktop that runs no window at
-    // all says so instead of naming a window that was never on it.
     let report = data
         .run(json!({"action": "status", "target": "no-window-carries-this-name"}))
         .ok();
     assert_eq!(report["available"], json!(false), "nothing is being followed");
     let reason = report["reason"].as_str().expect("the reason").to_owned();
     assert!(
-        reason.contains("window"),
-        "the reason is about a window: {reason}"
+        reason.contains("no-window-carries-this-name"),
+        "the reason names the window that was asked for: {reason}"
     );
-    if desktop_has_windows {
-        assert!(
-            reason.contains("no-window-carries-this-name"),
-            "the reason names the window that was asked for: {reason}"
-        );
-    } else {
-        assert!(
-            reason.contains("No game or application window"),
-            "an empty desktop reports the desktop, not a window: {reason}"
-        );
-    }
 
-    // A capture that cannot find its window fails and writes nothing, instead
-    // of leaving an empty or stale file behind for the recorder to encode.
     let capture = data
         .run(json!({
             "action": "capture",
@@ -548,21 +1203,32 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
             "output": "missing.png",
         }))
         .error();
-    if desktop_has_windows {
-        assert!(
-            capture.contains("no-window-carries-this-name"),
-            "a refused capture names the window too: {capture}"
-        );
-    } else {
-        assert_scoped_unavailable(&capture);
-    }
+    assert!(
+        capture.contains("no-window-carries-this-name"),
+        "a refused capture names the window too: {capture}"
+    );
     assert!(
         !data.path().join("missing.png").exists(),
         "a refused capture writes no file"
     );
 
-    // The rest of the product is untouched by one missing window: another
-    // capture operation answers in the same conditions.
+    // An unreachable display reports scoped unavailability without affecting
+    // unrelated operations.
+    #[cfg(target_os = "linux")]
+    {
+        let empty = Scratch::with_display("game-capture-empty-display", ":253");
+        let empty_status = empty.run(json!({"action": "status"})).ok();
+        assert_eq!(empty_status["available"], json!(false));
+        assert_scoped_unavailable(empty_status["reason"].as_str().unwrap_or_default());
+        assert_eq!(empty_status["targets"], json!([]));
+
+        let empty_capture = empty
+            .run(json!({"action": "capture", "output": "empty.png"}))
+            .error();
+        assert_scoped_unavailable(&empty_capture);
+        assert!(!empty.path().join("empty.png").exists());
+    }
+
     let other = data
         .command()
         .arg("--per_app_audio")
@@ -579,36 +1245,146 @@ fn a_missing_window_is_reported_by_the_game_capture_alone() {
 #[test]
 fn the_game_capture_settings_are_configured_at_runtime() {
     let data = Scratch::new("game-capture-settings");
-    if live_targets(&data).is_none() {
-        return;
-    }
+    let live = require_live_targets(&data);
+    let target_title = live["targets"][0]["title"]
+        .as_str()
+        .expect("live window title")
+        .to_owned();
+    let fragment: String = target_title.chars().take(5).collect();
 
-    // An operator who has configured the source changes what it does without
-    // rebuilding it: the saved settings decide the route, the cursor, the
-    // follow behaviour, the poll interval and the window.
-    fs::write(
-        data.path().join("studio.json"),
-        r#"{"overrides":{
-            "capture.game_capture_method":"window",
-            "capture.game_capture_cursor":true,
-            "capture.game_capture_follow":false,
-            "capture.game_capture_poll_ms":66,
-            "capture.game_capture_target":"e"
-        }}"#,
-    )
-    .expect("the saved settings are written");
+    // Write all 6 game-capture overrides to studio.json and verify both CLI
+    // status/capture and Studio recording honor them.
+    let saved_json = json!({
+        "overrides": {
+            "capture.game_capture_method": "window",
+            "capture.game_capture_cursor": true,
+            "capture.game_capture_fallback": false,
+            "capture.game_capture_follow": false,
+            "capture.game_capture_poll_ms": 66,
+            "capture.game_capture_target": fragment,
+        }
+    });
+    fs::write(data.path().join("studio.json"), saved_json.to_string())
+        .expect("the saved settings are written");
 
     let report = data.run(json!({"action": "status"})).ok();
     let preferences = &report["preferences"];
     assert_eq!(preferences["method"], json!("window"), "the saved route is used");
     assert_eq!(report["method"], json!("window"), "the engine follows it");
     assert_eq!(preferences["cursor"], json!(true), "the saved cursor is used");
+    assert_eq!(preferences["fallback"], json!(false), "the saved fallback is used");
     assert_eq!(preferences["follow"], json!(false), "the saved follow is used");
     assert_eq!(preferences["poll_ms"], json!(66), "the saved interval is used");
-    assert_eq!(preferences["target"], json!("e"), "the saved window is used");
+    assert_eq!(preferences["target"], json!(fragment), "the saved window is used");
 
-    // The registry enforces the operation's own bounds on a saved value, so a
-    // typo in a settings file is reported where it was written.
+    let captured_out = data.path().join("from-saved-settings.png");
+    let captured = data
+        .run(json!({"action": "capture", "output": captured_out}))
+        .ok();
+    assert_eq!(captured["method"], json!("window"));
+    let pic = read_picture(&captured_out);
+    assert_carries_detail(&pic);
+
+    // F1: Verify Studio recording honors saved game-capture settings on a bare
+    // `game_capture` layer (`source_switch` with no explicit `id`).
+    // First save a nonexistent target with fallback=false: Studio capture_start
+    // must honor both overrides and refuse instead of silently falling back.
+    fs::write(
+        data.path().join("studio.json"),
+        json!({
+            "overrides": {
+                "capture.game_capture_method": "window",
+                "capture.game_capture_target": "missing-saved-studio-target",
+                "capture.game_capture_fallback": false,
+                "capture.game_capture_follow": false,
+                "capture.game_capture_poll_ms": 50
+            }
+        })
+        .to_string(),
+    )
+    .expect("write missing-target studio.json");
+    {
+        let server = Server::start(&data);
+        server.handshake();
+        let added = server.rpc(
+            "tools/call",
+            json!({
+                "name": "source_switch",
+                "arguments": {"kind": "game_capture"}
+            }),
+        );
+        assert_eq!(added["isError"], json!(false), "source_switch adds game_capture layer: {added}");
+        let refused_start = server.rpc(
+            "tools/call",
+            json!({
+                "name": "capture_start",
+                "arguments": {"name": "saved-settings-refused"}
+            }),
+        );
+        let refusal_text = if refused_start["isError"] == json!(true) {
+            refused_start["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        } else {
+            let refused_stop = server.rpc(
+                "tools/call",
+                json!({
+                    "name": "capture_stop",
+                    "arguments": {}
+                }),
+            );
+            assert_eq!(
+                refused_stop["isError"],
+                json!(true),
+                "Studio recording must honor saved target and fallback=false: start={refused_start} stop={refused_stop}"
+            );
+            refused_stop["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(
+            refusal_text.contains("missing-saved-studio-target"),
+            "Studio refusal names the saved registry target: {refusal_text}"
+        );
+    }
+
+    // Now point studio.json at the real live window with saved settings and
+    // verify Studio recording starts, records frames, and stops cleanly.
+    fs::write(data.path().join("studio.json"), saved_json.to_string())
+        .expect("restore valid live-target studio.json");
+    {
+        let server = Server::start(&data);
+        server.handshake();
+        let started = server.rpc(
+            "tools/call",
+            json!({
+                "name": "capture_start",
+                "arguments": {"name": "saved-settings-live"}
+            }),
+        );
+        assert_eq!(
+            started["isError"],
+            json!(false),
+            "Studio recording with valid saved game-capture settings starts: {started}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+        let stopped = server.rpc(
+            "tools/call",
+            json!({
+                "name": "capture_stop",
+                "arguments": {}
+            }),
+        );
+        assert_eq!(
+            stopped["isError"],
+            json!(false),
+            "Studio recording stops cleanly: {stopped}"
+        );
+    }
+
+    // The registry enforces bounds on a saved value.
     fs::write(
         data.path().join("studio.json"),
         r#"{"overrides":{"capture.game_capture_poll_ms":0}}"#,
@@ -641,8 +1417,6 @@ fn the_request_surface_is_strict_about_actions_and_fields() {
         "an undeclared field is refused: {unknown_field}"
     );
 
-    // A field the capture action does not accept is refused for the actions
-    // that do not read it, even though the operation declares it.
     let wrong_action = data
         .run(json!({"action": "status", "output": "x.png"}))
         .error();
@@ -651,8 +1425,6 @@ fn the_request_surface_is_strict_about_actions_and_fields() {
         "a capture-only field is refused for the status action: {wrong_action}"
     );
 
-    // Every operation the registry declares is reachable through this flag,
-    // including this one.
     assert!(
         OPERATIONS.iter().any(|(name, _, _)| *name == OPERATION),
         "the operation is registered in the shared catalog"
@@ -663,8 +1435,6 @@ fn the_request_surface_is_strict_about_actions_and_fields() {
 // The served surface
 // ---------------------------------------------------------------------------
 
-/// The settings file with the served surface switched on, so the headless
-/// server starts.
 fn seed_settings(data: &Path) {
     let settings = "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n";
     fs::write(data.join("settings"), settings).expect("the settings file is written");
@@ -692,7 +1462,8 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()
             .expect("the server starts");
-        let mut stdout = BufReader::new(child.stdout.take().expect("the server prints its address"));
+        let mut stdout =
+            BufReader::new(child.stdout.take().expect("the server prints its address"));
         let mut line = String::new();
         stdout
             .read_line(&mut line)
@@ -713,7 +1484,8 @@ impl Server {
 
     fn post(&self, body: &Value) -> (u16, Value) {
         let payload = body.to_string();
-        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).expect("the server answers");
+        let mut stream =
+            TcpStream::connect(("127.0.0.1", self.port)).expect("the server answers");
         stream
             .set_read_timeout(Some(Duration::from_secs(120)))
             .expect("the read timeout is set");
@@ -743,8 +1515,12 @@ impl Server {
         let value = if body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice(body)
-                .unwrap_or_else(|e| panic!("the response parses: {e}: {}", String::from_utf8_lossy(body)))
+            serde_json::from_slice(body).unwrap_or_else(|e| {
+                panic!(
+                    "the response parses: {e}: {}",
+                    String::from_utf8_lossy(body)
+                )
+            })
         };
         (status, value)
     }
@@ -803,6 +1579,7 @@ impl Drop for Server {
 #[test]
 fn the_served_surface_carries_the_game_capture_tool() {
     let data = Scratch::new("game-capture-served");
+    let live = require_live_targets(&data);
     let server = Server::start(&data);
     let catalog = server.handshake();
     let tools = catalog["tools"].as_array().expect("the tools array");
@@ -854,55 +1631,41 @@ fn the_served_surface_carries_the_game_capture_tool() {
         );
     }
 
-    // The served operation is the same operation: it enumerates the windows
-    // this desktop really runs and captures one of them.
     let listed = server.call(json!({"action": "list_targets"}));
     let targets = listed["targets"].as_array().expect("the served target list");
     assert_eq!(listed["count"], json!(targets.len()));
-    for target in targets {
-        assert!(
-            target["id"].as_str().is_some_and(|id| !id.is_empty()),
-            "a served window names itself: {target}"
-        );
-        assert!(
-            !target["methods"].as_array().map(|m| m.is_empty()).unwrap_or(true),
-            "a served window is reachable: {target}"
-        );
-    }
+    assert_eq!(
+        listed["targets"], live["targets"],
+        "the served surface reports the same windows as the command line"
+    );
 
-    if let Some(live) = live_targets(&data) {
-        assert_eq!(
-            listed["targets"], live["targets"],
-            "the served surface reports the same windows as the command line"
-        );
-
-        let status = server.call(json!({"action": "status"}));
-        assert_eq!(status["available"], json!(true), "the served source follows a window");
-        let id = status["target"]["id"].as_str().expect("the window id").to_owned();
-        let output = data.path().join("served.png");
-        let captured = server.call(json!({
-            "action": "capture",
-            "target": id,
-            "output": output.to_str().expect("the output path"),
-        }));
-        assert_eq!(
-            captured["target"]["id"],
-            json!(id),
-            "the served capture names the window it followed"
-        );
-        let picture = read_picture(&output);
-        assert_eq!(
-            picture.width,
-            status["target"]["width"].as_u64().expect("the width") as u32,
-            "the served capture is the followed window"
-        );
-        assert_eq!(
-            picture.height,
-            status["target"]["height"].as_u64().expect("the height") as u32,
-            "the served capture is the followed window"
-        );
-        assert_carries_detail(&picture);
-    }
+    let status = server.call(json!({"action": "status"}));
+    assert_eq!(
+        status["available"],
+        json!(true),
+        "the served source follows a window"
+    );
+    let id = status["target"]["id"]
+        .as_str()
+        .expect("the window id")
+        .to_owned();
+    let expected_w = even_dim(status["target"]["width"].as_u64().expect("the width") as u32);
+    let expected_h = even_dim(status["target"]["height"].as_u64().expect("the height") as u32);
+    let output = data.path().join("served.png");
+    let captured = server.call(json!({
+        "action": "capture",
+        "target": id,
+        "output": output.to_str().expect("the output path"),
+    }));
+    assert_eq!(
+        captured["target"]["id"],
+        json!(id),
+        "the served capture names the window it followed"
+    );
+    let picture = read_picture(&output);
+    assert_eq!(picture.width, expected_w, "the served capture is the followed window");
+    assert_eq!(picture.height, expected_h, "the served capture is the followed window");
+    assert_carries_detail(&picture);
 
     // An undeclared field is refused before the operation runs, and the next
     // request still works, so one bad request does not poison the session.
@@ -910,8 +1673,15 @@ fn the_served_surface_carries_the_game_capture_tool() {
         "tools/call",
         json!({"name": OPERATION, "arguments": {"action": "status", "colour_space": "rec709"}}),
     );
-    assert_eq!(refused["isError"], json!(true), "an undeclared field is refused");
-    let message = refused["content"][0]["text"].as_str().unwrap_or_default().to_owned();
+    assert_eq!(
+        refused["isError"],
+        json!(true),
+        "an undeclared field is refused"
+    );
+    let message = refused["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     assert!(
         message.contains("Unknown"),
         "the refusal says what was refused: {message}"

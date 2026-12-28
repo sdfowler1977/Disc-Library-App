@@ -22,7 +22,7 @@ mod capture_studio_widgets;
 // parts still only run on the platforms that offer the hardware they drive.
 #[allow(dead_code)]
 mod screen_capture;
-mod replay_buffer;
+use disc_library::{capture_tray_replay, replay_buffer};
 #[cfg(test)]
 #[path = "../tests/support/live_replay.rs"]
 mod live_replay;
@@ -33,12 +33,14 @@ mod command;
 mod content_match;
 mod crash_safe_mp4;
 mod container_recording;
+mod recording_recovery_prompt;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
 use disc_library::{legacy_intake, radio_podcast, tape_media, vhs_restore, vhs_tbc};
 mod drive_watcher;
+pub use disc_library::mezzanine_codecs;
 pub use disc_library::overrides;
 mod css;
 #[allow(dead_code)] mod aacs;
@@ -67,6 +69,7 @@ mod timecode_slate;
 #[allow(dead_code)]
 mod delivery_profiles;
 mod codec_widgets;
+mod jpeg2000_widgets;
 mod detail;
 mod detail_reconstruct;
 mod engine_cli;
@@ -105,7 +108,9 @@ mod vhs_calibration;
 mod grain_dither;
 mod footage;
 mod legacy_footage;
+mod alpha_channel;
 mod captions_operation;
+mod midi_control_operation;
 mod edit;
 mod sound;
 mod picture;
@@ -122,10 +127,10 @@ mod studio_viewport;
 mod queue;
 mod queue_device;
 mod serve_controls;
-use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_srt};
+use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
-use disc_library::{streaming_outputs, stream_health, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio};
+use disc_library::{streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
+use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, cd_rip, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
@@ -139,6 +144,10 @@ fn main() {
     overrides::apply_env_aliases();
     let mut a: Vec<_> = std::env::args().collect();
     a = match engine_cli::configure_and_strip_memory_budget_cli(&a) {
+        Ok(clean) => clean,
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
+    };
+    a = match engine_cli::configure_and_strip_hardware_decode_cli(&a) {
         Ok(clean) => clean,
         Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     };

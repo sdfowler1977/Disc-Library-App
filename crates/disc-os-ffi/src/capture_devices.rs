@@ -316,7 +316,9 @@ pub struct GameTarget {
     /// The window class or application id, which is what a launcher or a
     /// desktop entry names a program by.
     pub class: String,
-    pub pid: u32,
+    /// Owning process identifier when the window server reports one; `None`
+    /// when absent (for example an X11 client that never sets `_NET_WM_PID`).
+    pub pid: Option<u32>,
     pub bounds: CaptureRect,
     /// The window is mapped and can be captured.
     pub visible: bool,
@@ -928,7 +930,13 @@ mod platform {
         // SAFETY: hwnd is a valid handle produced by EnumWindows; read_target
         // only reads window state into owned buffers.
         if let Some(target) = unsafe { read_target(hwnd) } {
-            list.push(target);
+            if target.visible
+                && !target.title.is_empty()
+                && target.bounds.width >= 32
+                && target.bounds.height >= 32
+            {
+                list.push(target);
+            }
         }
         1
     }
@@ -1449,6 +1457,7 @@ mod platform {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(window, &mut pid);
+        let pid = (pid > 0).then_some(pid);
         let visible = IsWindowVisible(window) != 0;
         // A cloaked window is hidden by the compositor even though the desktop
         // still reports it as visible.
@@ -2917,7 +2926,7 @@ mod platform {
                     .get(..4)
                     .map(|byte| u32::from_le_bytes([byte[0], byte[1], byte[2], byte[3]]))
             })
-            .unwrap_or(0);
+            .filter(|&pid| pid > 0);
         let mut origin_x = 0i32;
         let mut origin_y = 0i32;
         let mut crossed = 0u64;
@@ -2935,6 +2944,9 @@ mod platform {
             attributes.width.max(0) as u32,
             attributes.height.max(0) as u32,
         );
+        if bounds.width < 2 || bounds.height < 2 {
+            return None;
+        }
         let screen = unsafe { (x.default_screen)(display) };
         let fallback = CaptureRect::new(
             0,
@@ -2978,8 +2990,8 @@ mod platform {
     /// desktop considers active.
     unsafe fn open_and_focus() -> Option<(P, &'static XLib, u64, u64)> {
         let x = xlib()?;
-        // SAFETY: XOpenDisplay(null) connects to $DISPLAY; null means no server.
-        let display = unsafe { (x.open_display)(std::ptr::null_mut()) };
+        // SAFETY: open_display_resilient connects to $DISPLAY; null means no server.
+        let display = unsafe { open_display_resilient(x) };
         if display.is_null() {
             return None;
         }
@@ -3007,11 +3019,12 @@ mod platform {
         let clients = unsafe { read_property(display, x, root, clients_atom, 33) };
         let mut found = Vec::new();
         if let Some((kind, format, items)) = clients {
-            if kind == 33 && format == 32 && !items.is_empty() {
-                let count = items.len() / 8;
+            let stride = std::mem::size_of::<std::os::raw::c_long>();
+            if kind == 33 && format == 32 && stride >= 4 && !items.is_empty() {
+                let count = items.len() / stride;
                 for index in 0..count {
                     let window = u64::from(u32::from_le_bytes(
-                        items[index * 8..index * 8 + 4]
+                        items[index * stride..index * stride + 4]
                             .try_into()
                             .expect("four client bytes"),
                     ));
@@ -3023,6 +3036,48 @@ mod platform {
                         found.push(target);
                     }
                 }
+            }
+        }
+        if found.is_empty() {
+            // A bare X server (such as Xvfb without an EWMH window manager)
+            // carries no `_NET_CLIENT_LIST`, so inspect top-level viewable
+            // InputOutput client windows via `XQueryTree`.
+            let mut root_ret = 0u64;
+            let mut parent_ret = 0u64;
+            let mut children: *mut u64 = std::ptr::null_mut();
+            let mut nchildren = 0u32;
+            let ok = unsafe {
+                (x.query_tree)(
+                    display,
+                    root,
+                    &mut root_ret,
+                    &mut parent_ret,
+                    &mut children,
+                    &mut nchildren,
+                )
+            };
+            if ok != 0 && !children.is_null() {
+                let slice = unsafe { std::slice::from_raw_parts(children, nchildren as usize) };
+                for &window in slice {
+                    let mut attrs = XWindowAttributes::default();
+                    if unsafe { (x.get_window_attributes)(display, window, &mut attrs) } == 0 {
+                        continue;
+                    }
+                    if attrs.map_state != 2
+                        || attrs.class != 1
+                        || attrs.override_redirect != 0
+                        || attrs.width < 32
+                        || attrs.height < 32
+                    {
+                        continue;
+                    }
+                    if let Some(target) =
+                        unsafe { read_game_target(display, x, root, window, &monitors, focused) }
+                    {
+                        found.push(target);
+                    }
+                }
+                unsafe { (x.free)(children as *mut c_void) };
             }
         }
         // SAFETY: this connection was opened here and is closed once.
@@ -3047,16 +3102,22 @@ mod platform {
         let (display, x, root, focused) =
             unsafe { open_and_focus() }.ok_or("No X display is reachable")?;
         let monitors = unsafe { enumerate_monitors_open(display, x) };
-        let state = unsafe { read_game_target(display, x, root, window, &monitors, focused) }
-            .ok_or_else(|| format!("Window '{id}' is gone"))?;
-        if let Some(select) = x.select_input {
-            // SAFETY: the window is live and the mask is the event set the
-            // observer reads; the connection stays open for its lifetime.
-            unsafe { (select)(display, window, STRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK) };
-            if let Some(flush) = x.flush {
-                // SAFETY: the connection is live.
-                unsafe { (flush)(display) };
-            }
+        let Some(state) =
+            (unsafe { read_game_target(display, x, root, window, &monitors, focused) })
+        else {
+            unsafe { (x.close_display)(display) };
+            return Err(format!("Window '{id}' is gone"));
+        };
+        let Some(select) = x.select_input else {
+            unsafe { (x.close_display)(display) };
+            return Err("XSelectInput is unavailable in libX11".to_owned());
+        };
+        // SAFETY: the window is live and the mask is the event set the
+        // observer reads; the connection stays open for its lifetime.
+        unsafe { (select)(display, window, STRUCTURE_NOTIFY_MASK | PROPERTY_CHANGE_MASK) };
+        if let Some(flush) = x.flush {
+            // SAFETY: the connection is live.
+            unsafe { (flush)(display) };
         }
         Ok(super::WindowObserver {
             id: id.to_owned(),
