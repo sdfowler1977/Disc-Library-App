@@ -27,7 +27,7 @@ use crate::footage::{
 use crate::interchange_atoms::Chapter;
 use crate::live_chapter_markers::read_chapters;
 use crate::media_pipeline::{active_topology, compute};
-use crate::memory_budget::{reserve_host_chunk, reserve_host_memory};
+use crate::memory_budget::{reserve_host_chunk, reserve_host_memory, HostMemoryLease};
 use crate::qoi_sequence::{ChannelMode, ColorSpace, QoiEncoder};
 use crate::scene_qc;
 use crate::time_remap::Picture;
@@ -1131,6 +1131,114 @@ fn render_page(
     })
 }
 
+/// Peak host memory held by one concurrently executing page worker:
+/// sheet RGBA canvas, encoded sheet buffer, thumbnail cell, and the
+/// worker's two-frame `PrecisionVideoReader` working set.
+fn worker_slot_bytes(
+    header: &PrecisionHeader,
+    sheet_w: usize,
+    sheet_h: usize,
+    thumb_w: u32,
+    thumb_h: u32,
+) -> u64 {
+    let canvas_bytes = (sheet_w as u64)
+        .saturating_mul(sheet_h as u64)
+        .saturating_mul(4);
+    let source_pixels = (header.width.max(1) as u64)
+        .saturating_mul(header.height.max(1) as u64);
+    let cell_bytes = (thumb_w as u64)
+        .saturating_mul(thumb_h as u64)
+        .saturating_mul(4);
+    canvas_bytes
+        .saturating_mul(2)
+        .saturating_add(source_pixels.saturating_mul(24))
+        .saturating_add(cell_bytes)
+        .max(1)
+}
+
+struct WorkerPlan {
+    _lease: HostMemoryLease,
+    #[allow(dead_code)]
+    granted_bytes: u64,
+    #[allow(dead_code)]
+    slot_bytes: u64,
+    workers: usize,
+    scheduled_workers: usize,
+}
+
+/// Resolves page rendering concurrency against both the caller's `workers`
+/// setting and the active host memory budget so active threads and reserved
+/// worker slots stay aligned.
+fn plan_worker_batch(
+    topology: &compute::ComputeTopology,
+    requested_workers: u32,
+    pages: usize,
+    slot: u64,
+) -> R<WorkerPlan> {
+    let pages = pages.max(1);
+    let slot = slot.max(1);
+    let desired = topology
+        .resolve_workers(requested_workers as usize, pages)
+        .max(1);
+    let preferred = slot.saturating_mul(desired as u64);
+    let (lease, granted) = reserve_host_chunk(preferred, slot, slot, 0)
+        .map_err(|e| format!("{OPERATION}: {e}"))?;
+    let workers = ((granted / slot) as usize).clamp(1, desired).min(pages).max(1);
+    // Keep auto cooperative budgeting (0) only when neither the caller nor the
+    // memory grant tightened the worker count below the topology target.
+    let scheduled_workers = if requested_workers == 0 && workers == desired {
+        0
+    } else {
+        workers
+    };
+    Ok(WorkerPlan {
+        _lease: lease,
+        granted_bytes: granted,
+        slot_bytes: slot,
+        workers,
+        scheduled_workers,
+    })
+}
+
+/// Runs page jobs in batches bounded by `workers` so live readers, canvases,
+/// and encoded sheet buffers never exceed the reserved host memory lease.
+fn execute_page_batches<T, O, F, C>(
+    topology: &compute::ComputeTopology,
+    workers: usize,
+    scheduled_workers: usize,
+    jobs: &[T],
+    render: F,
+    mut on_result: C,
+) -> R<usize>
+where
+    T: Sync,
+    O: Send,
+    F: Fn(&T) -> R<O> + Sync,
+    C: FnMut(O) -> R<()>,
+{
+    let batch_size = workers.max(1);
+    let mut max_threads = 0usize;
+    for batch in jobs.chunks(batch_size) {
+        let batch_requested = if scheduled_workers == 0 {
+            0
+        } else {
+            scheduled_workers.min(batch.len()).max(1)
+        };
+        let (results, receipt) = compute::parallel_map_scheduled(
+            topology,
+            OPERATION,
+            batch_requested,
+            batch,
+            &render,
+        );
+        max_threads = max_threads.max(receipt.threads);
+        for result in results {
+            on_result(result?)?;
+        }
+    }
+    Ok(max_threads.max(1))
+}
+
 /// Runs the whole export: sample, compose, encode, and publish every page.
 fn export(request: &Value) -> R<Value> {
     let started = Instant::now();
@@ -1151,7 +1259,7 @@ fn export(request: &Value) -> R<Value> {
         .saturating_mul(16)
         .saturating_add(file_len / 8)
         .saturating_add(1 << 20);
-    let _reader_lease = reserve_host_memory(reader_peak, 0)
+    let reader_lease = reserve_host_memory(reader_peak, 0)
         .map_err(|e| format!("{OPERATION}: reader: {e}"))?;
 
     if options.thumbnail_height == 0 {
@@ -1182,6 +1290,10 @@ fn export(request: &Value) -> R<Value> {
         Vec::new()
     };
 
+    // Release the sampling-phase reader lease before reserving the rendering
+    // worker batch so sampling and rendering readers are not double-counted.
+    drop(reader_lease);
+
     let per_page = options.rows as usize * options.columns as usize;
     let pages = frames.len().div_ceil(per_page);
     let sheet_w = (u64::from(options.margin) * 2
@@ -1196,25 +1308,35 @@ fn export(request: &Value) -> R<Value> {
         return Err(format!("{OPERATION}: the sheet is too large to encode"));
     }
 
+    let stem = source
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| "source".to_string());
+    let extension = options.format.extension();
+    let mut names = Vec::with_capacity(pages);
+    for page in 0..pages {
+        names.push(sheet_name(
+            &options.name_pattern,
+            &stem,
+            page + 1,
+            pages,
+            extension,
+        )?);
+    }
+
+    let topology = active_topology(crate::overrides::accelerators_enabled());
+    let slot = worker_slot_bytes(
+        &header,
+        sheet_w,
+        sheet_h,
+        options.thumbnail_width,
+        options.thumbnail_height,
+    );
+    let plan = plan_worker_batch(&topology, options.workers, pages, slot)?;
+
     let directory = resolve_output_dir(&options);
     fs::create_dir_all(&directory)
         .map_err(|e| format!("{OPERATION}: cannot create {}: {e}", directory.display()))?;
-
-    let topology = active_topology(crate::overrides::accelerators_enabled());
-    let canvas_bytes = (sheet_w as u64) * (sheet_h as u64) * 4;
-    let source_pixels = (header.width.max(1) * header.height.max(1)) as u64;
-    let cell_bytes =
-        (options.thumbnail_width as u64) * (options.thumbnail_height as u64) * 4;
-    let slot = canvas_bytes + source_pixels * 8 + cell_bytes + source_pixels * 16;
-    let desired = if options.workers > 0 {
-        options.workers as usize
-    } else {
-        topology.resolve_workers(0, pages)
-    };
-    let preferred = slot.saturating_mul(desired.max(1) as u64);
-    let (_batch_lease, granted) = reserve_host_chunk(preferred, slot, slot, 0)
-        .map_err(|e| format!("{OPERATION}: {e}"))?;
-    let workers = ((granted / slot.max(1)).max(1) as usize).min(pages).max(1);
 
     let jobs: Vec<PageJob> = frames
         .chunks(per_page)
@@ -1225,25 +1347,23 @@ fn export(request: &Value) -> R<Value> {
         })
         .collect();
 
-    let (results, receipt) = compute::parallel_map(&topology, OPERATION, &jobs, |job| {
-        render_page(&options, &header, job, &chapters, sheet_w, sheet_h)
-    });
-
-    let stem = source
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().to_string())
-        .unwrap_or_else(|| "source".to_string());
-    let extension = options.format.extension();
     let mut files = Vec::with_capacity(pages);
     let mut bytes = 0u64;
-    for result in results {
-        let page = result?;
-        let name = sheet_name(&options.name_pattern, &stem, page.page + 1, pages, extension)?;
-        let path = directory.join(&name);
-        publish(&path, &page.bytes)?;
-        bytes += page.bytes.len() as u64;
-        files.push(name);
-    }
+    let threads = execute_page_batches(
+        &topology,
+        plan.workers,
+        plan.scheduled_workers,
+        &jobs,
+        |job| render_page(&options, &header, job, &chapters, sheet_w, sheet_h),
+        |page| {
+            let name = names[page.page].clone();
+            let path = directory.join(&name);
+            publish(&path, &page.bytes)?;
+            bytes += page.bytes.len() as u64;
+            files.push(name);
+            Ok(())
+        },
+    )?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     Ok(json!({
@@ -1266,8 +1386,8 @@ fn export(request: &Value) -> R<Value> {
         "scale_filter": options.scale_filter.name(),
         "fit": options.fit.name(),
         "format": extension,
-        "workers": workers,
-        "threads": receipt.threads,
+        "workers": plan.workers,
+        "threads": threads,
         "bytes": bytes,
         "elapsed_ms": elapsed_ms,
         "files": files,
@@ -1366,5 +1486,137 @@ mod tests {
         assert_eq!(frame_at_time(&header, 1000), 24);
         assert_eq!(frame_at_time(&header, 99_999_999), 99);
         assert_eq!(frame_duration_ms(&header), 42);
+    }
+
+    #[test]
+    fn workers_setting_controls_actual_concurrency_and_aligns_memory_accounting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let _lock = crate::overrides::test_env_lock();
+        let saved = crate::memory_budget::shared_config();
+        struct Restore(crate::memory_budget::BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = crate::memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = Restore(saved);
+
+        let topology = compute::ComputeTopology::discover_with_memory(
+            32 << 30,
+            None,
+            crate::media_pipeline::types::MemoryPolicy::Standard,
+            false,
+        );
+        let jobs: Vec<usize> = (0..12).collect();
+        let slot = 4 * 1024 * 1024u64;
+
+        // 1. workers=1 reserves one slot, runs on one thread, and never executes
+        //    more than one job concurrently.
+        let plan_one = plan_worker_batch(&topology, 1, jobs.len(), slot).unwrap();
+        assert_eq!(plan_one.workers, 1);
+        assert_eq!(plan_one.scheduled_workers, 1);
+        assert_eq!(plan_one.granted_bytes, slot);
+
+        let in_flight = AtomicUsize::new(0);
+        let max_concurrent = AtomicUsize::new(0);
+        let mut collected = Vec::new();
+        let threads_one = execute_page_batches(
+            &topology,
+            plan_one.workers,
+            plan_one.scheduled_workers,
+            &jobs,
+            |&job| {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(job)
+            },
+            |out| {
+                collected.push(out);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(threads_one, 1);
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(collected, jobs);
+        drop(plan_one);
+
+        // 2. workers=2 reserves two slots (on multicore hosts), caps live
+        //    concurrency at 2, and preserves deterministic output order.
+        let expected_two = topology.resolve_workers(2, jobs.len()).max(1);
+        let plan_two = plan_worker_batch(&topology, 2, jobs.len(), slot).unwrap();
+        assert_eq!(plan_two.workers, expected_two);
+        assert_eq!(plan_two.scheduled_workers, expected_two);
+        assert_eq!(plan_two.granted_bytes, slot * expected_two as u64);
+
+        let in_flight = AtomicUsize::new(0);
+        let max_concurrent = AtomicUsize::new(0);
+        let mut collected_two = Vec::new();
+        let threads_two = execute_page_batches(
+            &topology,
+            plan_two.workers,
+            plan_two.scheduled_workers,
+            &jobs,
+            |&job| {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(2));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(job)
+            },
+            |out| {
+                collected_two.push(out);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(threads_two, expected_two);
+        assert!(max_concurrent.load(Ordering::SeqCst) <= expected_two);
+        assert_eq!(collected_two, jobs);
+        drop(plan_two);
+
+        // 3. When the memory budget only grants one worker slot, both the
+        //    planned worker count and the scheduled concurrency clamp to 1 even
+        //    if the caller asked for 4 workers.
+        let tight_slot = 8 * 1024 * 1024u64;
+        let baseline = crate::memory_budget::apply_shared_config(saved);
+        let resident = baseline
+            .resident_system
+            .saturating_add(baseline.resident_accelerator);
+        let _ = crate::memory_budget::apply_shared_config(crate::memory_budget::BudgetConfig {
+            mode: crate::memory_budget::ResourceMode::Standard,
+            ceiling: crate::memory_budget::Ceiling::Bytes(
+                resident.saturating_add(tight_slot + tight_slot / 2),
+            ),
+            reserve: Some(0),
+        });
+        let plan_clamped = plan_worker_batch(&topology, 4, jobs.len(), tight_slot).unwrap();
+        assert_eq!(plan_clamped.workers, 1);
+        assert_eq!(plan_clamped.scheduled_workers, 1);
+        assert_eq!(plan_clamped.granted_bytes, tight_slot);
+
+        let in_flight = AtomicUsize::new(0);
+        let max_concurrent = AtomicUsize::new(0);
+        let threads_clamped = execute_page_batches(
+            &topology,
+            plan_clamped.workers,
+            plan_clamped.scheduled_workers,
+            &jobs,
+            |&job| {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(1));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(job)
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(threads_clamped, 1);
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
     }
 }

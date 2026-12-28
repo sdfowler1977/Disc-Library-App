@@ -1259,3 +1259,104 @@ fn the_served_surface_exports_reports_and_stays_available() {
         "the operation is still published after the failure"
     );
 }
+
+#[test]
+fn workers_setting_and_request_control_rendering_concurrency() {
+    let scratch = Scratch::new("workers");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_source(&source, &[]);
+
+    // Twelve frames on one-by-one sheets gives twelve independent page jobs,
+    // which previously ran on the full pool even when workers=1 was requested.
+    let mut single = base_request(&source, &root.join("workers-1"));
+    single["sampling"] = json!("count");
+    single["frame_count"] = json!(FRAMES);
+    single["rows"] = json!(1);
+    single["columns"] = json!(1);
+    single["format"] = json!("png");
+    single["workers"] = json!(1);
+    let result_one = export(&data, single);
+    assert_eq!(result_one["sheets"], json!(FRAMES));
+    assert_eq!(result_one["workers"], json!(1));
+    assert_eq!(
+        result_one["threads"],
+        json!(1),
+        "workers=1 must render on a single thread"
+    );
+    let first_sheet_one = fs::read(sheet_path(&result_one, 0)).expect("sheet 1 reads");
+    let last_sheet_one = fs::read(sheet_path(&result_one, FRAMES - 1)).expect("last sheet reads");
+
+    // The saved settings registry key contact_sheet.workers=1 must govern
+    // concurrency when the request omits workers.
+    let saved = cli_ok(&data, &["--settings-set", "contact_sheet.workers=1"]);
+    assert_eq!(saved["key"], json!("contact_sheet.workers"));
+    let mut from_settings = base_request(&source, &root.join("workers-from-settings"));
+    from_settings["sampling"] = json!("count");
+    from_settings["frame_count"] = json!(FRAMES);
+    from_settings["rows"] = json!(1);
+    from_settings["columns"] = json!(1);
+    from_settings["format"] = json!("png");
+    let result_saved = export(&data, from_settings);
+    assert_eq!(result_saved["sheets"], json!(FRAMES));
+    assert_eq!(result_saved["workers"], json!(1));
+    assert_eq!(
+        result_saved["threads"],
+        json!(1),
+        "saved contact_sheet.workers=1 must control actual threads"
+    );
+
+    // Explicit workers=2 overrides saved workers=1, bounds concurrency to at
+    // most 2 (exactly 2 on multicore hosts), and produces identical PNG bytes.
+    let mut two = base_request(&source, &root.join("workers-2"));
+    two["sampling"] = json!("count");
+    two["frame_count"] = json!(FRAMES);
+    two["rows"] = json!(1);
+    two["columns"] = json!(1);
+    two["format"] = json!("png");
+    two["workers"] = json!(2);
+    let result_two = export(&data, two);
+    assert_eq!(result_two["sheets"], json!(FRAMES));
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let expected_two = 2usize.min(cpus) as u64;
+    assert_eq!(result_two["workers"], json!(expected_two));
+    assert_eq!(result_two["threads"], json!(expected_two));
+    assert_eq!(
+        fs::read(sheet_path(&result_two, 0)).expect("sheet 1 reads"),
+        first_sheet_one,
+        "workers=2 must match workers=1 output byte for byte"
+    );
+    assert_eq!(
+        fs::read(sheet_path(&result_two, FRAMES - 1)).expect("last sheet reads"),
+        last_sheet_one,
+        "workers=2 last sheet must match workers=1 output byte for byte"
+    );
+
+    // Explicit workers=0 restores bounded multicore auto scheduling and never
+    // exceeds its reserved worker count.
+    let mut auto = base_request(&source, &root.join("workers-auto"));
+    auto["sampling"] = json!("count");
+    auto["frame_count"] = json!(FRAMES);
+    auto["rows"] = json!(1);
+    auto["columns"] = json!(1);
+    auto["format"] = json!("png");
+    auto["workers"] = json!(0);
+    let result_auto = export(&data, auto);
+    let auto_workers = result_auto["workers"].as_u64().expect("workers is a number");
+    let auto_threads = result_auto["threads"].as_u64().expect("threads is a number");
+    assert!(auto_workers >= 1);
+    assert!(auto_threads >= 1);
+    assert!(
+        auto_threads <= auto_workers,
+        "threads ({auto_threads}) must never exceed memory-accounted workers ({auto_workers})"
+    );
+    if cpus >= 2 {
+        assert!(
+            auto_threads >= 2,
+            "auto mode must use multicore concurrency on a {cpus}-core host"
+        );
+    }
+}
