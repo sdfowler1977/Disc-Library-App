@@ -468,6 +468,7 @@ impl JobHandler for MediaRender {
             audio_stream: None,
             audio_out: None,
             neural: None,
+            reframe: None,
             progress: &mut progress,
         };
         crate::media_pipeline::transcode(&mut request)?;

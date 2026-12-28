@@ -544,6 +544,22 @@ impl VideoDecoder {
         Ok(frame)
     }
 
+    /// Decode one access unit and return only its cropped 8-bit luma plane,
+    /// skipping chroma reconstruction and deblocking on the CPU path.
+    pub fn decode_avcc_sample_luma(
+        &mut self,
+        sample: &[u8],
+    ) -> Result<(Vec<u8>, usize, usize), String> {
+        if self.uses_hardware() {
+            let frame = self.decode_avcc_sample(sample)?;
+            return Ok((frame.y, frame.width, frame.height));
+        }
+        let out = self.software.decode_avcc_sample_luma(sample)?;
+        self.software_frames += 1;
+        self.last_engine = Some(DecodeEngine::SoftwareH264);
+        Ok(out)
+    }
+
     /// Decode one access unit solely to verify stream integrity without
     /// returning pixel buffers.
     pub fn decode_avcc_sample_checked(&mut self, sample: &[u8]) -> Result<(), String> {

@@ -141,6 +141,8 @@ mod media_pipeline {
     pub mod ps;
     #[path = "../../src/media_pipeline/quality.rs"]
     pub mod quality;
+    #[path = "../../src/media_pipeline/reframe.rs"]
+    pub mod reframe;
     #[path = "../../src/media_pipeline/scale.rs"]
     pub mod scale;
     #[path = "../../src/media_pipeline/transport.rs"]
@@ -255,6 +257,12 @@ pub struct EncodeRequest<'a> {
     /// source, and returns the picture that is encoded. The picture it
     /// returns sets the size of the output.
     pub neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    /// The engine that decides what part of each picture is kept.
+    ///
+    /// The engine is given each decoded picture at the size of the source and
+    /// answers with the part of it the delivery keeps. It is the automatic
+    /// reframe, and it never lets the delivery carry a black bar.
+    pub reframe: Option<reframe::ReframeHook>,
     /// Called with the fraction of the source that has been read.
     pub progress: &'a mut dyn FnMut(f32) -> R<()>,
 }
@@ -327,6 +335,7 @@ struct PictureState<'a> {
     detail_enabled: bool,
     grain: Option<grain_dither::Settings>,
     neural: Option<&'a mut dyn FnMut(&[u8], usize, usize, usize, usize) -> R<Vec<u8>>>,
+    reframe: Option<reframe::ReframeHook>,
     rescale: scale::Scratch,
     out_y: Vec<u8>,
     out_u: Vec<u8>,
@@ -341,11 +350,22 @@ impl<'a> PictureState<'a> {
             detail_enabled: detail,
             grain,
             neural,
+            reframe: None,
             rescale: scale::Scratch::new(),
             out_y: Vec::new(),
             out_u: Vec::new(),
             out_v: Vec::new(),
         }
+    }
+
+    /// Carry a reframe engine with the pictures.
+    ///
+    /// The engine decides what part of each picture is kept. It is given the
+    /// picture at the size of the source and answers before the picture is
+    /// cleaned up, scaled or written.
+    fn with_reframe(mut self, reframe: Option<reframe::ReframeHook>) -> Self {
+        self.reframe = reframe;
+        self
     }
 }
 
@@ -476,8 +496,8 @@ fn prepare<'s>(
     luma_in: &[u8],
     cb_in: &[u8],
     cr_in: &[u8],
-    source_width: usize,
-    source_height: usize,
+    mut source_width: usize,
+    mut source_height: usize,
     width: usize,
     height: usize,
     pad: Option<(usize, usize)>,
@@ -486,6 +506,39 @@ fn prepare<'s>(
     resampler: scale::Resampler,
     state: &'s mut PictureState,
 ) -> R<(&'s [u8], &'s [u8], &'s [u8])> {
+    // The reframe engine decides what part of the picture is kept before
+    // anything else looks at it, so the clean-up, the scale and the write all
+    // work on the part of the picture the delivery carries.
+    let plan = match state.reframe.as_mut() {
+        Some(reframe) => reframe(luma_in, cb_in, cr_in, source_width, source_height)?,
+        None => reframe::ReframePlan::Keep,
+    };
+    let mut cut_planes: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
+    if let reframe::ReframePlan::Crop {
+        x,
+        y,
+        width: cut_width,
+        height: cut_height,
+    } = plan
+    {
+        cut_planes = Some(reframe::crop_yuv420(
+            luma_in,
+            cb_in,
+            cr_in,
+            source_width,
+            source_height,
+            x,
+            y,
+            cut_width,
+            cut_height,
+        )?);
+        source_width = cut_width;
+        source_height = cut_height;
+    }
+    let (luma_in, cb_in, cr_in): (&[u8], &[u8], &[u8]) = match &cut_planes {
+        Some((luma, cb, cr)) => (luma, cb, cr),
+        None => (luma_in, cb_in, cr_in),
+    };
     // Avoid pre-upscale sharpening halos when upscaling (neural SR or HD/4K CAS
     // restores crisp edges cleanly at the target resolution after scaling).
     let post_cas_active =
@@ -529,6 +582,75 @@ fn prepare<'s>(
         ),
         _ => (width, height, 0, 0),
     };
+    let filled_blur_radius = match plan {
+        reframe::ReframePlan::Filled => Some(0usize),
+        reframe::ReframePlan::FilledWithRadius { radius } => Some(radius),
+        _ => None,
+    };
+    if let Some(blur_radius) = filled_blur_radius {
+        // The picture keeps its own shape and the shape it is written at is
+        // filled around it with a blurred copy of the picture, so the delivery
+        // never carries a black bar.
+        if source_height < 720 && final_h >= 720 {
+            color::bt601_to_bt709_yuv420p(&mut luma, &mut cb, &mut cr, source_width, source_height);
+        }
+        let (active_width, active_height) =
+            reframe::fit_inside(source_width, source_height, width, height);
+        let (active_luma, active_cb, active_cr) = if let Some(neural) = state.neural.as_mut() {
+            let rgb = if source_height >= 720 {
+                color::yuv420p_bt709_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+            } else {
+                color::yuv420p_to_rgb24(&luma, &cb, &cr, source_width, source_height)?
+            };
+            let raised = neural(&rgb, source_width, source_height, active_width, active_height)?;
+            if raised.len() != active_width * active_height * 3 {
+                return Err("The neural engine returned the wrong picture size".into());
+            }
+            if active_height >= 720 {
+                color::rgb24_to_yuv420p_bt709(&raised, active_width, active_height)?
+            } else {
+                color::rgb24_to_yuv420p(&raised, active_width, active_height)?
+            }
+        } else {
+            scale::rescale_yuv420p(
+                topology,
+                resampler,
+                &luma,
+                &cb,
+                &cr,
+                source_width,
+                source_height,
+                active_width,
+                active_height,
+            )
+        };
+        let PictureState {
+            rescale,
+            out_y,
+            out_u,
+            out_v,
+            ..
+        } = state;
+        reframe::compose_filled_with_radius(
+            rescale,
+            resampler,
+            &luma,
+            &cb,
+            &cr,
+            source_width,
+            source_height,
+            (&active_luma, &active_cb, &active_cr),
+            active_width,
+            active_height,
+            final_w,
+            final_h,
+            blur_radius,
+            out_y,
+            out_u,
+            out_v,
+        );
+        return Ok((&state.out_y, &state.out_u, &state.out_v));
+    }
     if let Some(neural) = state.neural.as_mut() {
         // The neural engine works in colour, so the picture is turned into
         // colour for it and turned back again afterwards. Use BT.709 decode for
@@ -952,6 +1074,7 @@ fn encode_with_pool_inner(
                 || request.grain.is_some()
                 || request.cleanup != cleanup::Cleanup::default()
                 || request.pad.is_some()
+                || request.reframe.is_some()
                 || mp4::read_tracks(request.source).ok().is_some_and(|tracks| {
                     tracks.iter().find(|t| t.is_video()).is_some_and(|v| {
                         output_size(request, (v.width, v.height))
@@ -1351,7 +1474,8 @@ fn encode_program_stream(
         (None, None)
     };
 
-    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
+        .with_reframe(request.reframe.take());
     let source_path = request.source.to_path_buf();
     let audio_stream = effective_audio_stream;
     let deinterlace = request.deinterlace;
@@ -2532,7 +2656,8 @@ fn encode_mpeg2_elementary(request: &mut EncodeRequest) -> R<String> {
     writer.set_video_config(encoder.avcc_record());
 
     let mut reader = Mpeg2Reader::new();
-    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take());
+    let mut state = PictureState::new(request.detail, request.grain.clone(), request.neural.take())
+        .with_reframe(request.reframe.take());
     let mut pictures = Pictures::new(request.deinterlace);
     let mut frame_index = 0u64;
     let mut pictures_written = 0u64;
@@ -2646,8 +2771,10 @@ fn encode_movie(
     if !matches!(video.codec.as_str(), "avc1" | "avc3" | "av01") {
         return Err("The movie does not hold H.264 or AV1 video".into());
     }
-    let sound = tracks.iter().find(|t| t.handler == *b"soun");
-    if let Some(track) = sound {
+    // Every sound track is carried over, so a movie that holds more than one
+    // language keeps all of them.
+    let sounds: Vec<&mp4::Mp4Track> = tracks.iter().filter(|t| t.is_audio()).collect();
+    for track in &sounds {
         if track.codec == "mp4a" {
             aac_lc::validate_aac_lc_config(track.aac_config())?;
         }
@@ -2683,12 +2810,14 @@ fn encode_movie(
     )?;
     writer.set_picture_rate(video.timescale, video.sample_delta)?;
     writer.set_video_config(encoder.avcc_record());
-    let mut mp2_aac_encoder = None;
-    let audio_track = sound.map(|track| {
+    let mut mp2_aac_encoders: Vec<Option<aac::AacEncoder>> = Vec::new();
+    let mut audio_tracks: Vec<usize> = Vec::new();
+    for track in &sounds {
+        let mut mp2_aac_encoder: Option<aac::AacEncoder> = None;
         let spec = if track.is_ac3 {
             AudioTrackSpec::ac3(
                 "Stereo",
-                *b"eng",
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
             )
@@ -2705,18 +2834,19 @@ fn encode_movie(
             let enc = aac::AacEncoder::new(out_rate, out_ch, 192);
             let asc = enc.audio_specific_config();
             mp2_aac_encoder = Some(enc);
-            AudioTrackSpec::aac("Stereo", *b"eng", out_rate, out_ch, asc)
+            AudioTrackSpec::aac("Stereo", track.language, out_rate, out_ch, asc)
         } else {
             AudioTrackSpec::aac(
                 "Stereo",
-                *b"eng",
+                track.language,
                 track.sample_rate.max(1),
                 track.channels.max(1),
                 track.audio_specific_config,
             )
         };
-        writer.add_audio(spec)
-    });
+        mp2_aac_encoders.push(mp2_aac_encoder);
+        audio_tracks.push(writer.add_audio(spec));
+    }
     let mut file = std::fs::File::open(request.source)
         .map_err(|e| format!("Cannot read the movie: {e}"))?;
     let mut pool_temporal = pool.map(|p| p.new_temporal());
@@ -2740,7 +2870,8 @@ fn encode_movie(
         } else {
             None
         };
-    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb);
+    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
+        .with_reframe(request.reframe.take());
     let total = video.sizes.len().max(1) as f32;
     let mut pictures_written = 0u64;
     let cleanup = request.cleanup;
@@ -2772,8 +2903,10 @@ fn encode_movie(
     if pictures_written == 0 {
         return Err("No pictures could be decoded from the source".into());
     }
-    if let (Some(track_index), Some(track)) = (audio_track, sound) {
-        if let Some(aac_enc) = mp2_aac_encoder {
+    for (position, track) in sounds.iter().enumerate() {
+        let track = *track;
+        let track_index = audio_tracks[position];
+        if let Some(aac_enc) = mp2_aac_encoders[position].take() {
             let mut bytes = Vec::new();
             for index in 0..track.sizes.len() {
                 bytes.extend(mp4::read_sample(&mut file, track, index)?);
@@ -2971,7 +3104,8 @@ fn encode_matroska_from(
         } else {
             None
         };
-    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb);
+    let mut state = PictureState::new(request.detail, request.grain.clone(), neural_cb)
+        .with_reframe(request.reframe.take());
     let cleanup = request.cleanup;
     let resampler = request.resampler;
 
@@ -3655,9 +3789,19 @@ mod queue {
 #[path = "../src/queue_device.rs"]
 mod queue_device;
 
-pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry};
+pub use disc_library::{layout_scaling, live_chapter_markers, settings_registry, web_page};
 #[cfg(windows)]
-pub use disc_library::{monitor_picker, streaming_outputs, transport_rist, transport_srt};
+pub use disc_library::{
+    captions_engine, monitor_picker, motion_graphics, streaming_outputs, transport_rist,
+    transport_srt,
+};
+
+#[cfg(windows)]
+#[path = "../src/captions_operation.rs"]
+mod captions_operation;
+#[cfg(windows)]
+#[path = "../src/caption_burn_in.rs"]
+mod caption_burn_in;
 
 #[cfg(windows)]
 #[path = "../src/stream.rs"]
@@ -3728,6 +3872,11 @@ mod per_app_audio {
 #[cfg(windows)]
 #[path = "../src/game_capture.rs"]
 mod game_capture;
+
+pub use disc_library::stream_ingest;
+
+#[path = "../src/video_capture_device.rs"]
+mod video_capture_device;
 
 mod engine_cli {
     pub fn runtime_settings() -> Result<disc_library::settings_registry::SettingsRegistry, String> {
@@ -3833,7 +3982,6 @@ mod engine_cli {
         Ok(Some(text.trim_end_matches(['\r', '\n']).to_owned()))
     }
 
-    #[cfg(windows)]
     pub(crate) fn save_studio_settings(
         registry: &disc_library::settings_registry::SettingsRegistry,
     ) -> Result<(), String> {
@@ -5454,6 +5602,7 @@ fn av1_mp4_transcode_and_lossless_remux_end_to_end() {
         audio_stream: None,
         audio_out: None,
         neural: None,
+        reframe: None,
         progress: &mut progress,
     };
     let summary = media_pipeline::transcode(&mut req).expect("AV1 MP4 transcode succeeds");
@@ -5483,6 +5632,7 @@ fn av1_mp4_transcode_and_lossless_remux_end_to_end() {
         audio_stream: None,
         audio_out: None,
         neural: None,
+        reframe: None,
         progress: &mut remux_progress,
     };
     media_pipeline::remux(&mut remux_req).expect("AV1 MP4 lossless remux succeeds");

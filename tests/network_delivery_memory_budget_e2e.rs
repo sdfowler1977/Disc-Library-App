@@ -1806,7 +1806,14 @@ fn yolo_cli_flags_runtime_caps_and_standard_restore() {
     assert_eq!(restored_status["mode"], json!("Standard"));
     assert_eq!(restored_status["runtime"]["software_caps_lifted"], json!(false));
     assert_eq!(restored_status["runtime"]["io_chunk_bytes"], json!(1u64 << 20));
-    assert_eq!(restored_status["runtime"]["parallel_encodes"], json!(2));
+    let expected_std_encodes = disc_library::memory_budget::auto_parallel_encodes(
+        disc_library::memory_budget::ResourceMode::Standard,
+        host_cores as usize,
+    );
+    assert_eq!(
+        restored_status["runtime"]["parallel_encodes"],
+        json!(expected_std_encodes)
+    );
     #[cfg(target_os = "linux")]
     {
         let (mem_total, _) = host_meminfo_bytes();
