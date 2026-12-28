@@ -573,7 +573,7 @@ pub(crate) mod pa_proto {
 #[cfg(target_os = "linux")]
 mod linux_impl {
     use super::*;
-    use std::ffi::c_void;
+    use std::ffi::{c_int, c_ulong, c_void};
     use std::fs::{File, OpenOptions};
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::io::AsRawFd;
@@ -845,21 +845,21 @@ mod linux_impl {
     const EAGAIN: i32 = 11;
     const EINTR: i32 = 4;
 
-    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> usize {
-        (dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)
+    const fn ioc(dir: usize, ty: u8, nr: u8, size: usize) -> c_ulong {
+        ((dir << 30) | (size << 16) | ((ty as usize) << 8) | (nr as usize)) as c_ulong
     }
 
-    const SNDRV_PCM_IOCTL_HW_PARAMS: usize =
+    const SNDRV_PCM_IOCTL_HW_PARAMS: c_ulong =
         ioc(3, b'A', 0x11, std::mem::size_of::<SndPcmHwParams>());
-    const SNDRV_PCM_IOCTL_SW_PARAMS: usize =
+    const SNDRV_PCM_IOCTL_SW_PARAMS: c_ulong =
         ioc(3, b'A', 0x13, std::mem::size_of::<SndPcmSwParams>());
-    const SNDRV_PCM_IOCTL_PREPARE: usize = ioc(0, b'A', 0x40, 0);
-    const SNDRV_PCM_IOCTL_DROP: usize = ioc(0, b'A', 0x43, 0);
-    const SNDRV_PCM_IOCTL_READI_FRAMES: usize =
+    const SNDRV_PCM_IOCTL_PREPARE: c_ulong = ioc(0, b'A', 0x40, 0);
+    const SNDRV_PCM_IOCTL_DROP: c_ulong = ioc(0, b'A', 0x43, 0);
+    const SNDRV_PCM_IOCTL_READI_FRAMES: c_ulong =
         ioc(2, b'A', 0x51, std::mem::size_of::<SndXferi>());
 
     extern "C" {
-        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn ioctl(fd: c_int, request: c_ulong, ...) -> c_int;
         fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
     }
 

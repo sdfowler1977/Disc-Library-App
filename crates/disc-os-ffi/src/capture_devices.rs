@@ -3443,6 +3443,9 @@ mod capture_runtime {
                         rates,
                     });
                 }
+                // A continuous device answers with the one range that covers
+                // every size it accepts, so there is no discrete size to list.
+                V4L2_FRMSIZE_TYPE_CONTINUOUS => {}
                 V4L2_FRMSIZE_TYPE_STEPWISE => {
                     let (minimum_width, maximum_width, step_width) =
                         (size.values[0], size.values[1], size.values[2]);
@@ -3509,6 +3512,9 @@ mod capture_runtime {
                         step: (0, 0),
                     })
                 }
+                // A continuous device reports the one interval range that
+                // covers every rate it accepts, so there is no discrete rate.
+                V4L2_FRMIVAL_TYPE_CONTINUOUS => {}
                 // The longest interval in a stepwise range is its slowest
                 // rate and the shortest its fastest, so the bounds swap.
                 V4L2_FRMIVAL_TYPE_STEPWISE => {
