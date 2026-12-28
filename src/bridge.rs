@@ -8944,6 +8944,45 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "freeze_min_frames": {"type": "integer", "minimum": 0}
                 });
                 entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
+            } else if name == "intro_credits_markers" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {"type": "string", "enum": ["analyze", "markers", "export"]},
+                    "action_value": {"type": "string", "enum": ["list", "add", "edit", "remove"]},
+                    "source": {"type": "string"},
+                    "sources": {"type": ["array", "string"], "items": {"type": "string", "minLength": 1}},
+                    "output": {"type": "string"},
+                    "sidecar": {"type": "string"},
+                    "overwrite": {"type": "boolean"},
+                    "save": {"type": "boolean"},
+                    "marker": {"type": ["object", "null"]},
+                    "index": {"type": ["integer", "null"], "minimum": 0},
+                    "kind": {"type": "string", "enum": ["", "intro", "recap", "preview", "end_credits"]},
+                    "start_ms": {"type": ["integer", "null"], "minimum": 0},
+                    "end_ms": {"type": ["integer", "null"], "minimum": 0},
+                    "note": {"type": "string"},
+                    "formats": {"type": ["array", "string"], "items": {"type": "string", "enum": ["chapters", "sidecar"]}},
+                    "duration_ms": {"type": ["integer", "null"], "minimum": 0},
+                    "sample_fps": {"type": "number", "minimum": 0.25, "maximum": 10.0},
+                    "black_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
+                    "black_min_ms": {"type": "integer", "minimum": 0, "maximum": 600000},
+                    "silence_threshold_db": {"type": "number", "minimum": -90.0, "maximum": 0.0},
+                    "silence_min_ms": {"type": "integer", "minimum": 0, "maximum": 600000},
+                    "audio_block_ms": {"type": "integer", "minimum": 50, "maximum": 2000},
+                    "match_threshold": {"type": "number", "minimum": 0.5, "maximum": 0.99},
+                    "match_min_ms": {"type": "integer", "minimum": 500, "maximum": 60000},
+                    "match_step_ms": {"type": "integer", "minimum": 100, "maximum": 10000},
+                    "repeat_search_seconds": {"type": "integer", "minimum": 10, "maximum": 1800},
+                    "intro_min_ms": {"type": "integer", "minimum": 0, "maximum": 300000},
+                    "credits_edge_density": {"type": "number", "minimum": 0.0, "maximum": 255.0},
+                    "credits_min_ms": {"type": "integer", "minimum": 500, "maximum": 120000},
+                    "credits_tail_share": {"type": "number", "minimum": 0.05, "maximum": 0.9},
+                    "min_confidence": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+                    "max_frames": {"type": "integer", "minimum": 0},
+                    "workers": {"type": "integer", "minimum": 0, "maximum": 256}
+                });
             } else if matches!(
                 name,
                 "vhs_calibration" | "vhs_restore"

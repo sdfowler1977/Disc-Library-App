@@ -86,6 +86,9 @@ struct App {
     preview_current: Option<crate::preview_viewport::CachedPreviewFrame>,
     /// Active media file path shown in `Page::Preview` for on-demand frame seek/step.
     preview_source: Option<PathBuf>,
+    /// Intro, recap, preview, and end-credits markers of `preview_source`, read
+    /// from its sidecar so the player can show and skip them.
+    preview_markers: Option<crate::intro_credits_markers::store::MarkerStore>,
     /// Active interactive viewport control being dragged (scrub playhead or split divider).
     preview_dragging: Option<crate::preview_viewport::Control>,
     /// Whether the pointer is currently dragging a time–frequency selection on the spectrogram.
@@ -435,6 +438,7 @@ impl App {
             preview_frames: crate::preview_viewport::PreviewFrameCache::new(),
             preview_current: None,
             preview_source: None,
+            preview_markers: None,
             preview_dragging: None,
             spectral_dragging: false,
             crop: None,
@@ -1555,6 +1559,19 @@ impl App {
             if let Some(rx) = &self.stream {
                 match rx.try_recv() {
                     Ok(Ok((buf, size, ms))) => {
+                        let ms_u64 = ms.max(0) as u64;
+                        // The optional intro skip: while a frame lands inside an
+                        // intro marker, the picture is not shown and the
+                        // playhead is held at the end of the intro. The decode
+                        // thread keeps pacing in real time, so the post-skip
+                        // position stays in step with the audio level meter.
+                        if let Some(target) = self.intro_skip_target(ms_u64) {
+                            if !self.preview_view.transport.scrubbing {
+                                self.preview_view.transport.seek_ms(target);
+                                self.ms = target as i64;
+                            }
+                            change = true;
+                        } else {
                         let mut xrgb_buf = loop {
                             let unreserved = self
                                 .preview_frames
@@ -1592,7 +1609,6 @@ impl App {
                         if self.preview_view.viewport.size.is_empty() {
                             self.preview_view.viewport.size = frame_size;
                         }
-                        let ms_u64 = ms.max(0) as u64;
                         if ms_u64 > self.preview_view.transport.duration_ms {
                             self.preview_view.transport.duration_ms = ms_u64;
                         }
@@ -1613,6 +1629,7 @@ impl App {
                             self.ms = ms;
                         }
                         change = true
+                        }
                     }
                     Ok(Err(e)) => {
                         self.prev_error = e;
@@ -1671,6 +1688,9 @@ impl App {
         self.preview_frames.clear();
         self.preview_current = None;
         self.preview_source = Some(path.clone());
+        // The sidecar markers of this file, when one was written by a scan or
+        // by hand, so the player can show them and honour the skip policy.
+        self.preview_markers = crate::intro_credits_markers::markers_for(&path);
         self.preview_dragging = None;
         self.paused = false;
         self.ms = 0;
@@ -1698,6 +1718,23 @@ impl App {
         self.preview_view.set_picture(picture);
         self.preview_view.message = "Opening video…".into();
         self.preview_view.transport.play();
+        if let Some(store) = self.preview_markers.as_ref() {
+            if !store.markers.is_empty() {
+                let labels: Vec<String> = store
+                    .sorted()
+                    .iter()
+                    .map(|marker| {
+                        format!(
+                            "{} {}",
+                            crate::intro_credits_markers::kind_label(&marker.kind),
+                            crate::intro_credits_markers::store::timecode(marker.start_ms)
+                        )
+                    })
+                    .collect();
+                self.preview_view
+                    .message = format!("Markers: {}", labels.join(", "));
+            }
+        }
         // The picture carries the colour of the source it was made with and
         // the surface shows the range it can reach, so the preview measures
         // the tone map it needs before the first picture arrives.
@@ -1758,6 +1795,20 @@ impl App {
         self.studio_settings
             .get_bool("preview_viewport.checkerboard_alpha")
             .unwrap_or(false)
+    }
+
+    /// The position the enabled intro skip holds the playhead at when a frame
+    /// lands at `position_ms`: the end of the intro marker that contains it.
+    /// `None` when the skip policy is off or the file carries no markers.
+    fn intro_skip_target(&self, position_ms: u64) -> Option<u64> {
+        let store = self.preview_markers.as_ref()?;
+        crate::intro_credits_markers::auto_skip_target(
+            store,
+            position_ms,
+            self.studio_settings
+                .get_bool("intro_credits_markers.auto_skip")
+                .unwrap_or(false),
+        )
     }
 
     fn preview_cache_max_frames(&self) -> usize {
@@ -2458,6 +2509,33 @@ impl App {
                 } else {
                     self.preview_view.comparison.toggle();
                 }
+                true
+            }
+            "pv:skip_intro" => {
+                if on_ops {
+                    return false;
+                }
+                // Jump past the intro the playhead sits in, or to the next
+                // marker ahead of it, using the sidecar of the open file.
+                let Some(store) = self.preview_markers.clone() else {
+                    return false;
+                };
+                let position = self.preview_view.transport.position.ms;
+                let target = crate::intro_credits_markers::store::skip_intro_target(
+                    &store,
+                    position,
+                )
+                .or_else(|| {
+                    crate::intro_credits_markers::store::next_marker_target(&store, position)
+                });
+                let Some(target) = target else {
+                    return false;
+                };
+                self.paused = true;
+                self.preview_view.transport.pause();
+                self.preview_view.transport.seek_ms(target);
+                self.ms = target as i64;
+                self.sync_preview_frame_to_transport();
                 true
             }
             _ => false,
