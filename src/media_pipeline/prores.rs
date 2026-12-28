@@ -2090,6 +2090,14 @@ fn decode_alpha_plane(bytes: &[u8], num_coeffs: usize, alpha_channel_type: u8) -
         out[idx] = a16;
         idx += 1;
         if idx >= num_coeffs {
+            // A final literal may carry the same no-repeat bit as an
+            // interior literal. Only byte alignment may follow it. A run
+            // reaching the end already consumed its own run flag.
+            if br.remaining_bits() <= 8 && !br.remaining_bits_all_zero() {
+                if br.get_bit() != Some(1) {
+                    return Err("Invalid final alpha run flag".into());
+                }
+            }
             break;
         }
         let run_flag = br
@@ -2900,6 +2908,19 @@ mod tests {
             decode_prores_frame(&bad_qscale).is_err(),
             "zero qscale in slice header must return Err"
         );
+    }
+
+    #[test]
+    fn target_quality_prores_final_literal_accepts_only_a_no_repeat_bit_and_padding() {
+        // A raw 16-bit zero difference from the initial opaque sample.
+        for tail in [0, 0x40] {
+            assert_eq!(decode_alpha_plane(&[0x80, 0, tail], 1, 2).unwrap(), [u16::MAX]);
+        }
+        for tail in [0x20, 0x41, 0x7f] {
+            assert!(decode_alpha_plane(&[0x80, 0, tail], 1, 2).is_err());
+        }
+        assert!(decode_alpha_plane(&[0x80, 0, 0x40, 0], 1, 2).is_err());
+        assert!(decode_alpha_plane(&[0x80, 0], 1, 2).is_err());
     }
 
     #[test]
