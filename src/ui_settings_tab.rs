@@ -198,7 +198,12 @@ impl App {
                 if v.key.starts_with("output.") { 0 }
                 else if v.key.starts_with("stream.") { 1 }
                 else if v.key.starts_with("studio.") || v.key.starts_with("pro.") { 2 }
-                else if v.key.starts_with("hotkeys.") || v.key.starts_with("automation.") { 3 }
+                else if v.key.starts_with("hotkeys.")
+                    || v.key.starts_with("automation.")
+                    || v.key.starts_with("midi.")
+                {
+                    3
+                }
                 else if v.key == crate::settings_registry::MODE_KEY { 4 }
                 else { 5 }
             }
@@ -397,6 +402,9 @@ impl App {
         }
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
+        }
+        if key == "ab_compare" || key.starts_with("ab_compare.") {
+            self.sync_ab_compare_bool_defaults();
         }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
@@ -1196,7 +1204,9 @@ impl App {
                 _ => MUTED,
             };
             let label_w = (iw - 340).max(150);
-            c.txt(ix + 8, ry + 3, label_w, view.label, 12, true, if view.visible { WHITE } else { MUTED });
+            let peer_setting = view.key == "autopilot" && !is_json_tab;
+            let label = if peer_setting { "Autopilot peer access" } else { view.label };
+            c.txt(ix + 8, ry + 3, label_w, label, 12, true, if view.visible { WHITE } else { MUTED });
             c.txt(
                 ix + 8,
                 ry + 17,
@@ -1235,6 +1245,15 @@ impl App {
                     .map(|d| d.rule)
                     .unwrap_or(crate::settings_registry::Rule::Text);
                 match rule {
+                    crate::settings_registry::Rule::Text if peer_setting => {
+                        let saved = view.value.as_text()
+                            .and_then(|raw| crate::engine_cli::operation_defaults("autopilot", raw).ok())
+                            .map(|fields| fields.get("peer_access").and_then(serde_json::Value::as_bool).unwrap_or(true));
+                        self.seg_row(c, ctrl_x, ry + 3, 250, 26, &[
+                            (r#"cfg:set:autopilot:{"peer_access":false}"#, "Off", saved == Some(false)),
+                            (r#"cfg:set:autopilot:{"peer_access":true}"#, "On", saved == Some(true)),
+                        ]);
+                    }
                     crate::settings_registry::Rule::Boolean => {
                         let on = view.value.as_bool().unwrap_or(false);
                         self.btn(
@@ -1311,12 +1330,14 @@ impl App {
                         );
                     }
                     crate::settings_registry::Rule::Positive
+                    | crate::settings_registry::Rule::AtLeastOne
                     | crate::settings_registry::Rule::PositiveU32
                     | crate::settings_registry::Rule::NonNegativeU32
                     | crate::settings_registry::Rule::Mpeg1Layer3Bitrate
                     | crate::settings_registry::Rule::NonNegative
                     | crate::settings_registry::Rule::ZeroOrAtLeast(_)
                     | crate::settings_registry::Rule::AnyInt
+                    | crate::settings_registry::Rule::AnyFloat
                     | crate::settings_registry::Rule::PictureSize
                     | crate::settings_registry::Rule::PictureSizeOrKeep
                     | crate::settings_registry::Rule::Port
@@ -1387,6 +1408,8 @@ impl App {
                     | crate::settings_registry::Rule::WhipAudioTracks
                     | crate::settings_registry::Rule::EqBandsJson
                     | crate::settings_registry::Rule::SourceFiltersJson
+                    | crate::settings_registry::Rule::RenderDelaySourcesJson
+                    | crate::settings_registry::Rule::CineonSourcesJson
                     | crate::settings_registry::Rule::AudioTrackLanguages
                     | crate::settings_registry::Rule::RationalFrameRate => {
                         let editing = self.settings_editing.as_ref().is_some_and(|(k, _)| k == view.key);
@@ -1396,32 +1419,46 @@ impl App {
                             .filter(|(k, _)| k == view.key)
                             .map(|(_, d)| d.clone())
                             .unwrap_or(val_text);
-                        let ehot = self.hit(c, ctrl_x, ry + 3, 250, 26, &format!("cfg:edit:{}", view.key));
+                        let has_presets = view.key == "premiere_ingest.frame_rate";
+                        let box_w = if has_presets { 192 } else { 250 };
+                        let ehot = self.hit(c, ctrl_x, ry + 3, box_w, 26, &format!("cfg:edit:{}", view.key));
                         c.panel(
                             ctrl_x,
                             ry + 3,
-                            250,
+                            box_w,
                             26,
                             4,
                             if editing && self.all { CYAN_DIM } else { PANEL },
                             if editing || ehot { CYAN } else { LINE_HI },
                         );
-                        c.txt(ctrl_x + 8, ry + 9, 234, &shown, 12, false, WHITE);
+                        c.txt(ctrl_x + 8, ry + 9, box_w - 16, &shown, 12, false, WHITE);
                         if editing {
                             self.record_text_caret(
                                 c,
                                 ctrl_x,
                                 ry + 3,
-                                250,
+                                box_w,
                                 26,
                                 ctrl_x + 8,
                                 ry + 9,
-                                234,
+                                box_w - 16,
                                 20,
                                 &shown,
                                 12,
                                 false,
                                 false,
+                            );
+                        }
+                        if has_presets {
+                            self.btn(
+                                c,
+                                ctrl_x + box_w + 6,
+                                ry + 3,
+                                52,
+                                26,
+                                &format!("cfg:cycle:{}", view.key),
+                                "Preset",
+                                0,
                             );
                         }
                     }
@@ -1679,6 +1716,7 @@ impl App {
                 }
                 return Some(crate::engine_cli::save_runtime_settings(&self.studio_settings).map(|()| {
                     let _ = crate::engine_cli::sync_memory_budget_settings();
+                    self.sync_ab_compare_bool_defaults();
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.refresh_settings_validation();
                     self.status = format!(
@@ -1715,6 +1753,7 @@ impl App {
                     let _ = crate::engine_cli::sync_hardware_decode_settings();
                     self.enforce_preview_cache_budget();
                     self.sync_window_scale();
+                    self.sync_ab_compare_bool_defaults();
                     self.refresh_settings_validation();
                     self.status = "Reset overrides to mode presets and defaults.".into();
                 }));
@@ -1732,13 +1771,23 @@ impl App {
             return Some(self.apply_studio_json_setting(setting_key, if cur { "false" } else { "true" }));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:cycle:") {
-            let choices = match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
-                Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
-                _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+            let choices = if setting_key == "premiere_ingest.frame_rate" {
+                crate::premiere_ingest::FRAME_RATE_CHOICES
+            } else {
+                match self.studio_settings.descriptor(setting_key).map(|d| d.rule) {
+                    Some(crate::settings_registry::Rule::Choice(list)) if !list.is_empty() => list,
+                    _ => return Some(Err(format!("Setting {setting_key} is not a choice list"))),
+                }
             };
-            let cur = self.editor_value(setting_key).ok().and_then(|v| v.as_text().map(str::to_owned)).unwrap_or_default();
-            let pos = choices.iter().position(|c| *c == cur).unwrap_or(0);
-            let next = choices[(pos + 1) % choices.len()];
+            let cur = self
+                .editor_value(setting_key)
+                .ok()
+                .and_then(|v| v.as_text().map(str::to_owned))
+                .unwrap_or_default();
+            let next = match choices.iter().position(|c| *c == cur) {
+                Some(pos) => choices[(pos + 1) % choices.len()],
+                None => choices[0],
+            };
             return Some(self.apply_studio_json_setting(setting_key, next));
         }
         if let Some(setting_key) = key.strip_prefix("cfg:inc:").or_else(|| key.strip_prefix("cfg:dec:")) {
@@ -1804,6 +1853,7 @@ impl App {
                     let step = if n.abs() >= 1000 { 1000 } else if n.abs() >= 100 { 10 } else { 1 };
                     let floor = match rule {
                         crate::settings_registry::Rule::Positive
+                        | crate::settings_registry::Rule::AtLeastOne
                         | crate::settings_registry::Rule::PositiveU32
                         | crate::settings_registry::Rule::Port => 1,
                         crate::settings_registry::Rule::AudioBitrate => 16,
@@ -1860,6 +1910,8 @@ impl App {
                 ) => {
                     let step = if setting_key == "audio_track_splitter.min_silence_seconds" {
                         if f < 2.0 { 0.1 } else { 0.5 }
+                    } else if setting_key == "watch_folder_auto_convert.backoff_growth" {
+                        0.25
                     } else {
                         match rule {
                             crate::settings_registry::Rule::Fraction => 0.05,
@@ -1884,6 +1936,8 @@ impl App {
                         next = next.clamp(0.5, 5000.0);
                     } else if rule == crate::settings_registry::Rule::LimiterLookaheadMs {
                         next = next.clamp(0.0, 250.0);
+                    } else if rule == crate::settings_registry::Rule::AtLeastOne && next < 1.0 {
+                        next = 1.0;
                     } else if rule == crate::settings_registry::Rule::Positive && next <= 0.0 {
                         next = 0.5;
                     }
@@ -1968,6 +2022,9 @@ impl App {
                 }
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();
+                }
+                if setting_key == "ab_compare" || setting_key.starts_with("ab_compare.") {
+                    self.sync_ab_compare_bool_defaults();
                 }
                 self.refresh_settings_validation();
                 self.status = format!("Restored {setting_key} to mode preset / default.");

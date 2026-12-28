@@ -18,9 +18,12 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
+use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
 use disc_library::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
+use disc_library::media_pipeline::profile::Colour;
 use disc_library::media_pipeline::types::MediaTags;
-use disc_library::tiff::decode;
+use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+use disc_library::tiff::{decode, SampleFormat};
 
 const WIDTH: u32 = 16;
 const HEIGHT: u32 = 12;
@@ -757,5 +760,476 @@ fn the_operation_is_served_over_rpc() {
             expected_sixteen_bit(frame, true),
             "the served export holds the source pixels"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests on real media for every audited finding.
+// ---------------------------------------------------------------------------
+
+/// Write a real 16-bit RGBA movie whose pixels explicitly span black (0),
+/// mid-gray (32768), and white (65535) alongside gradients.
+fn write_tonal_source(path: &Path) {
+    let mut writer =
+        Mp4Writer::create(path, WIDTH, HEIGHT, FPS, &MediaTags::default(), &[])
+            .expect("the writer starts");
+    writer.set_brand(Mp4Brand::QuickTime);
+    writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    let mut sample = Vec::with_capacity(WIDTH as usize * HEIGHT as usize * 8);
+    for y in 0..HEIGHT {
+        for x in 0..WIDTH {
+            let (r, g, b, a) = match (x, y) {
+                (0, 0) => (0u16, 0u16, 0u16, 65_535u16),
+                (1, 0) => (32_768u16, 32_768u16, 32_768u16, 65_535u16),
+                (2, 0) => (65_535u16, 65_535u16, 65_535u16, 65_535u16),
+                _ => (
+                    source_channel(0, x, y, 0),
+                    source_channel(0, x, y, 1),
+                    source_channel(0, x, y, 2),
+                    source_channel(0, x, y, 3),
+                ),
+            };
+            for channel in [a, r, g, b] {
+                sample.extend_from_slice(&channel.to_be_bytes());
+            }
+        }
+    }
+    writer
+        .write_video_sample(&sample, true)
+        .expect("the picture is written");
+    writer.finish().expect("the movie is closed");
+}
+
+/// Write a real variable-frame-rate Matroska movie (`V_UNCOMPRESSED` RGB24)
+/// whose six frames carry distinct solid colours at explicit non-uniform
+/// presentation timestamps in milliseconds.
+fn write_vfr_mkv_source(path: &Path, timestamps_ms: &[u64]) {
+    let track = MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_UNCOMPRESSED".to_owned(),
+        codec_private: Vec::new(),
+        language: *b"und",
+        name: "vfr-video".to_owned(),
+        default_track: true,
+        kind: MkvTrackKind::Video {
+            width: WIDTH,
+            height: HEIGHT,
+            default_duration_ns: 41_666_667, // nominal 24 fps
+            colour: Colour::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut writer =
+        MkvWriter::create(path, "VFR TIFF Regression Fixture", &[track]).expect("mkv opens");
+    for (idx, &pts_ms) in timestamps_ms.iter().enumerate() {
+        let mut rgb = Vec::with_capacity(WIDTH as usize * HEIGHT as usize * 3);
+        let r = ((idx as u8).wrapping_mul(40)).wrapping_add(10);
+        let g = ((idx as u8).wrapping_mul(30)).wrapping_add(20);
+        let b = ((idx as u8).wrapping_mul(25)).wrapping_add(30);
+        for _ in 0..(WIDTH * HEIGHT) {
+            rgb.push(r);
+            rgb.push(g);
+            rgb.push(b);
+        }
+        writer
+            .write_block(1, pts_ms, true, &rgb)
+            .expect("vfr block writes");
+    }
+    writer.finish(None).expect("mkv finishes");
+}
+
+#[test]
+fn signed_samples_preserve_tonal_values_and_sample_format_tag() {
+    let scratch = Scratch::new("signed-samples");
+    let source = scratch.path().join("tonal.mp4");
+    write_tonal_source(&source);
+    let data = scratch.data();
+
+    for bits in [8u16, 16, 32, 64] {
+        let out = scratch.path().join(format!("signed_{bits}_%02d.tif"));
+        let answer = export(
+            data,
+            json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+                "bits_per_sample": bits,
+                "sample_format": "signed",
+                "pixel_format": "gray",
+            }),
+        );
+        assert_eq!(answer["verified"], json!(true));
+        assert_eq!(answer["sample_format"], json!("signed"));
+        assert_eq!(answer["bit_depth"], json!(bits));
+
+        let path = scratch.path().join(format!("signed_{bits}_00.tif"));
+        let picture = read_back(&path);
+        assert_eq!(picture.sample_format, SampleFormat::Signed);
+        assert_eq!(picture.bits_per_sample, bits);
+
+        match bits {
+            8 => {
+                assert_eq!(picture.samples[0] as i8, i8::MIN, "8-bit signed black is -128");
+                assert_eq!(picture.samples[1] as i8, 0i8, "8-bit signed mid-gray is 0");
+                assert_eq!(picture.samples[2] as i8, i8::MAX, "8-bit signed white is +127");
+            }
+            16 => {
+                assert_eq!(
+                    i16::from_le_bytes(picture.samples[0..2].try_into().unwrap()),
+                    i16::MIN
+                );
+                assert_eq!(
+                    i16::from_le_bytes(picture.samples[2..4].try_into().unwrap()),
+                    0i16
+                );
+                assert_eq!(
+                    i16::from_le_bytes(picture.samples[4..6].try_into().unwrap()),
+                    i16::MAX
+                );
+            }
+            32 => {
+                assert_eq!(
+                    i32::from_le_bytes(picture.samples[0..4].try_into().unwrap()),
+                    i32::MIN
+                );
+                assert_eq!(
+                    i32::from_le_bytes(picture.samples[8..12].try_into().unwrap()),
+                    i32::MAX
+                );
+            }
+            64 => {
+                assert_eq!(
+                    i64::from_le_bytes(picture.samples[0..8].try_into().unwrap()),
+                    i64::MIN
+                );
+                assert_eq!(
+                    i64::from_le_bytes(picture.samples[16..24].try_into().unwrap()),
+                    i64::MAX
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        // Both tiff::decode::to_rgba16 and preview_media_io::read_source_frame
+        // must recover black=0 and white=65535 without sign inversion.
+        let rgba16 = picture.to_rgba16().expect("converts to rgba16");
+        assert_eq!(rgba16[0], 0, "{bits}-bit signed black");
+        assert_eq!(rgba16[8], 65_535, "{bits}-bit signed white");
+
+        let preview = read_source_frame(&path, &FrameSelector::default(), 0)
+            .expect("preview reader reads signed TIFF");
+        assert_eq!(preview.rgba16[0], 0, "{bits}-bit preview black");
+        assert_eq!(preview.rgba16[8], 65_535, "{bits}-bit preview white");
+    }
+}
+
+#[test]
+fn declared_bit_depths_pack_1bit_and_encode_64bit_int_and_float_accurately() {
+    let scratch = Scratch::new("bit-depths");
+    let source = scratch.path().join("tonal.mp4");
+    write_tonal_source(&source);
+    let data = scratch.data();
+
+    // 1-bit unsigned Gray: must be packed 8 samples/byte (16/8 = 2 bytes/row => 24 bytes total).
+    let out1 = scratch.path().join("onebit_%02d.tif");
+    let answer1 = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out1.to_string_lossy(),
+            "bits_per_sample": 1,
+            "sample_format": "unsigned",
+            "pixel_format": "gray",
+        }),
+    );
+    assert_eq!(answer1["verified"], json!(true));
+    assert_eq!(answer1["bit_depth"], json!(1));
+    let pic1 = read_back(&scratch.path().join("onebit_00.tif"));
+    assert_eq!(pic1.bits_per_sample, 1);
+    assert_eq!(pic1.samples.len(), (HEIGHT as usize) * (WIDTH as usize).div_ceil(8));
+    // Pixel (0,0)=black(0), (1,0)=mid 32768(1), (2,0)=white(1) -> MSB bits 0,1,1...
+    assert_eq!((pic1.samples[0] >> 7) & 1, 0, "1-bit black is bit 0");
+    assert_eq!((pic1.samples[0] >> 6) & 1, 1, "1-bit mid 32768 is bit 1");
+    assert_eq!((pic1.samples[0] >> 5) & 1, 1, "1-bit white is bit 1");
+    let rgba1 = pic1.to_rgba16().unwrap();
+    assert_eq!(rgba1[0], 0);
+    assert_eq!(rgba1[8], 65_535);
+
+    // 64-bit unsigned: white must be u64::MAX, not u32::MAX.
+    let out64u = scratch.path().join("u64_%02d.tif");
+    export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out64u.to_string_lossy(),
+            "bits_per_sample": 64,
+            "sample_format": "unsigned",
+            "pixel_format": "gray",
+        }),
+    );
+    let pic64u = read_back(&scratch.path().join("u64_00.tif"));
+    assert_eq!(u64::from_le_bytes(pic64u.samples[0..8].try_into().unwrap()), 0);
+    assert_eq!(
+        u64::from_le_bytes(pic64u.samples[16..24].try_into().unwrap()),
+        u64::MAX
+    );
+
+    // 16-bit, 32-bit, and 64-bit IEEE 754 float (including Deflate + Predictor=3).
+    for bits in [16u16, 32, 64] {
+        let out = scratch.path().join(format!("float_{bits}_%02d.tif"));
+        let answer = export(
+            data,
+            json!({
+                "source": source.to_string_lossy(),
+                "output": out.to_string_lossy(),
+                "bits_per_sample": bits,
+                "sample_format": "float",
+                "pixel_format": "gray",
+                "compression": "deflate",
+                "predictor": true,
+            }),
+        );
+        assert_eq!(answer["verified"], json!(true));
+        assert_eq!(answer["predictor"], json!(true));
+        assert_eq!(answer["predictor_tag"], json!(3));
+
+        let path = scratch.path().join(format!("float_{bits}_00.tif"));
+        let pic = read_back(&path);
+        assert_eq!(pic.sample_format, SampleFormat::Float);
+        assert_eq!(pic.bits_per_sample, bits);
+        assert_eq!(pic.predictor_tag, 3);
+        match bits {
+            16 => {
+                assert_eq!(u16::from_le_bytes(pic.samples[0..2].try_into().unwrap()), 0x0000);
+                assert_eq!(u16::from_le_bytes(pic.samples[4..6].try_into().unwrap()), 0x3C00);
+            }
+            32 => {
+                assert_eq!(f32::from_le_bytes(pic.samples[0..4].try_into().unwrap()), 0.0);
+                assert_eq!(f32::from_le_bytes(pic.samples[8..12].try_into().unwrap()), 1.0);
+            }
+            64 => {
+                assert_eq!(f64::from_le_bytes(pic.samples[0..8].try_into().unwrap()), 0.0);
+                assert_eq!(f64::from_le_bytes(pic.samples[16..24].try_into().unwrap()), 1.0);
+            }
+            _ => unreachable!(),
+        }
+        let rgba16 = pic.to_rgba16().unwrap();
+        assert_eq!(rgba16[0], 0);
+        assert_eq!(rgba16[8], 65_535);
+    }
+
+    // Unsupported layouts and truncating bit-depth values must be refused.
+    for bad in [
+        json!({"source": source.to_string_lossy(), "output": scratch.path().join("bad1").to_string_lossy(), "bits_per_sample": 1, "sample_format": "signed"}),
+        json!({"source": source.to_string_lossy(), "output": scratch.path().join("bad2").to_string_lossy(), "bits_per_sample": 1, "sample_format": "float"}),
+        json!({"source": source.to_string_lossy(), "output": scratch.path().join("bad3").to_string_lossy(), "bits_per_sample": 8, "sample_format": "float"}),
+        json!({"source": source.to_string_lossy(), "output": scratch.path().join("bad4").to_string_lossy(), "bits_per_sample": 65544}),
+    ] {
+        let err = cli_fails(data, &["--tiff-sequence-export", &bad.to_string()]);
+        assert!(!err.is_empty(), "refused {bad}");
+    }
+}
+
+#[test]
+fn vfr_timestamps_drive_time_range_selection_and_receipt() {
+    let scratch = Scratch::new("vfr-timestamps");
+    let source = scratch.path().join("vfr.mkv");
+    let vfr_ms = [0u64, 20, 50, 400, 410, 900];
+    write_vfr_mkv_source(&source, &vfr_ms);
+    let data = scratch.data();
+
+    // Nominal 24 fps would put frame 3 at 125 ms and frame 4 at 166 ms, so a
+    // nominal-rate calculation would return 0 frames for [350, 500]. Real VFR
+    // presentation timestamps must select frames 3 (400 ms) and 4 (410 ms).
+    let answer = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/vfr_win/%02d.tif", scratch.path().display()),
+            "start_time_ms": 350,
+            "end_time_ms": 500,
+        }),
+    );
+    assert_eq!(answer["frames"], json!(2));
+    let files = answer["files"].as_array().expect("files array");
+    assert_eq!(files[0]["index"], json!(3));
+    assert_eq!(files[0]["time_ms"], json!(400));
+    assert_eq!(files[1]["index"], json!(4));
+    assert_eq!(files[1]["time_ms"], json!(410));
+
+    // Confirm the exported TIFF pixels actually came from frames 3 and 4.
+    let f3 = read_back(&scratch.path().join("vfr_win/03.tif"));
+    assert_eq!(&f3.samples[0..3], &[130, 110, 105]);
+    let f4 = read_back(&scratch.path().join("vfr_win/04.tif"));
+    assert_eq!(&f4.samples[0..3], &[170, 140, 130]);
+
+    // Exporting the full VFR clip preserves every presentation timestamp.
+    let all = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/vfr_all/%02d.tif", scratch.path().display()),
+        }),
+    );
+    let recorded_times: Vec<u64> = all["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .map(|entry| entry["time_ms"].as_u64().expect("time_ms"))
+        .collect();
+    assert_eq!(recorded_times, vfr_ms);
+}
+
+#[test]
+fn step_and_field_overflow_are_handled_without_wrapping_or_hanging() {
+    let scratch = Scratch::new("overflow");
+    let source = scratch.path().join("source.mp4");
+    write_source(&source);
+    let data = scratch.data();
+
+    // step = i64::MAX + 1 must not cast to negative or hang; from start=0 it
+    // selects frame 0 and exits cleanly.
+    let large_step = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/large_step/%02d.tif", scratch.path().display()),
+            "start": 0,
+            "step": (i64::MAX as u64) + 1,
+        }),
+    );
+    assert_eq!(large_step["frames"], json!(1));
+    assert_eq!(large_step["files"][0]["index"], json!(0));
+
+    // start=1 + step=u64::MAX overflows u64 and must be refused cleanly.
+    let err = cli_fails(
+        data,
+        &[
+            "--tiff-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": format!("{}/overflow_step/%02d.tif", scratch.path().display()),
+                "start": 1,
+                "step": u64::MAX,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("overflow"), "{err}");
+    assert!(!scratch.path().join("overflow_step/01.tif").exists());
+
+    // rows_per_strip > u32::MAX must be refused instead of wrapping to 0.
+    let err = cli_fails(
+        data,
+        &[
+            "--tiff-sequence-export",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": format!("{}/overflow_rows/%02d.tif", scratch.path().display()),
+                "rows_per_strip": (u32::MAX as u64) + 1,
+            })
+            .to_string(),
+        ],
+    );
+    assert!(err.contains("overflow"), "{err}");
+}
+
+#[test]
+fn resolution_units_match_tiff_tag_296() {
+    let scratch = Scratch::new("resolution-units");
+    let source = scratch.path().join("tonal.mp4");
+    write_tonal_source(&source);
+    let data = scratch.data();
+
+    // Default unit when resolution is set is 2 (inches per TIFF 6.0).
+    let def = export(
+        data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": format!("{}/def_%02d.tif", scratch.path().display()),
+            "resolution_x": 300.0,
+            "resolution_y": 300.0,
+        }),
+    );
+    assert_eq!(def["resolution_unit"], json!(2));
+    assert_eq!(read_back(&scratch.path().join("def_00.tif")).resolution_unit, Some(2));
+
+    // Explicit units 1 (none), 2 (inches), and 3 (centimetres).
+    for unit in [1u16, 2, 3] {
+        let answer = export(
+            data,
+            json!({
+                "source": source.to_string_lossy(),
+                "output": format!("{}/unit_{unit}_%02d.tif", scratch.path().display()),
+                "resolution_x": 240.0,
+                "resolution_y": 120.0,
+                "resolution_unit": unit,
+            }),
+        );
+        assert_eq!(answer["resolution_unit"], json!(unit));
+        let pic = read_back(&scratch.path().join(format!("unit_{unit}_00.tif")));
+        assert_eq!(pic.resolution_unit, Some(unit));
+        assert!((pic.resolution_x.unwrap() - 240.0).abs() < 1e-3);
+        assert!((pic.resolution_y.unwrap() - 120.0).abs() < 1e-3);
+    }
+
+    for bad in [0u64, 4] {
+        let err = cli_fails(
+            data,
+            &[
+                "--tiff-sequence-export",
+                &json!({
+                    "source": source.to_string_lossy(),
+                    "output": format!("{}/bad_{bad}_%02d.tif", scratch.path().display()),
+                    "resolution_x": 72.0,
+                    "resolution_y": 72.0,
+                    "resolution_unit": bad,
+                })
+                .to_string(),
+            ],
+        );
+        assert!(err.contains("resolution_unit") || err.contains("resolution unit"), "{err}");
+    }
+}
+
+#[test]
+fn predictor_receipt_matches_encoded_tiff_tag() {
+    let scratch = Scratch::new("predictor-receipt");
+    let source = scratch.path().join("tonal.mp4");
+    write_tonal_source(&source);
+    let data = scratch.data();
+
+    for (label, compression, bits, sample_format, want_predictor, want_tag) in [
+        ("none", "none", 16u16, "unsigned", false, 1u16),
+        ("packbits", "packbits", 16, "unsigned", false, 1),
+        ("deflate_1bit", "deflate", 1, "unsigned", false, 1),
+        ("deflate_u16", "deflate", 16, "unsigned", true, 2),
+        ("lzw_i16", "lzw", 16, "signed", true, 2),
+        ("deflate_f32", "deflate", 32, "float", true, 3),
+    ] {
+        let answer = export(
+            data,
+            json!({
+                "source": source.to_string_lossy(),
+                "output": format!("{}/{label}_%02d.tif", scratch.path().display()),
+                "compression": compression,
+                "bits_per_sample": bits,
+                "sample_format": sample_format,
+                "pixel_format": "gray",
+                "predictor": true,
+            }),
+        );
+        assert_eq!(
+            answer["predictor"],
+            json!(want_predictor),
+            "{label}: receipt predictor must match file"
+        );
+        assert_eq!(
+            answer["predictor_tag"],
+            json!(want_tag),
+            "{label}: receipt predictor_tag must match file"
+        );
+        let pic = read_back(&scratch.path().join(format!("{label}_00.tif")));
+        assert_eq!(pic.predictor, want_predictor, "{label}: file predictor");
+        assert_eq!(pic.predictor_tag, want_tag, "{label}: file predictor tag");
     }
 }

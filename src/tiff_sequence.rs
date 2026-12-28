@@ -7,9 +7,12 @@
 //! is assembled, so the operation reports what a reader will actually find on
 //! disk rather than what it believes it wrote.
 
-use disc_library::preview_media_io::{read_source_frame, FrameSelector};
+use disc_library::preview_media_io::{
+    read_source_frame, read_source_frame_timestamps_ms, FrameSelector,
+};
 use disc_library::tiff::{
-    decode, encode, raster, Compression, EncodeOptions, PixelFormat, SampleFormat,
+    decode, encode, pack_raster, raster, validate_sample_layout, Compression, EncodeOptions,
+    PixelFormat, SampleFormat,
 };
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -36,6 +39,8 @@ type WorkItem = (u64, PathBuf);
 pub struct FrameRecord {
     /// The source frame index the picture holds.
     pub index: u64,
+    /// The presentation timestamp of the source frame in milliseconds.
+    pub time_ms: u64,
     /// The file the picture was written to.
     pub path: String,
     /// The file length in bytes.
@@ -74,8 +79,11 @@ pub struct ExportReport {
     pub compression: Compression,
     /// The Deflate search effort.
     pub compression_level: u32,
-    /// Whether the pictures carry the horizontal differencing predictor.
+    /// Whether the pictures carry a predictor tag (317 = 2 or 3).
     pub predictor: bool,
+    /// The TIFF Predictor tag actually encoded (1 = none, 2 = horizontal
+    /// differencing, 3 = floating-point horizontal differencing).
+    pub predictor_tag: u16,
     /// Whether the pictures store separate planes.
     pub planar: bool,
     /// Whether the pictures are BigTIFF.
@@ -86,6 +94,8 @@ pub struct ExportReport {
     pub rows_per_strip: u32,
     /// The colour layout every picture was written with.
     pub pixel_format: PixelFormat,
+    /// The TIFF ResolutionUnit tag (1 = none, 2 = inches, 3 = centimetres).
+    pub resolution_unit: u16,
     /// Whether the pictures carry an alpha sample.
     pub alpha_written: bool,
     /// The workers the measured CPU topology supported.
@@ -139,7 +149,8 @@ pub struct ExportOptions {
     pub resolution_x: f64,
     /// The vertical resolution in the chosen unit.
     pub resolution_y: f64,
-    /// The unit the resolutions are expressed in, 1 inches, 2 centimetres.
+    /// The TIFF ResolutionUnit tag (296): 1 = none, 2 = inches (TIFF default),
+    /// 3 = centimetres.
     pub resolution_unit: u16,
     /// The workers to ask for; zero takes the measured CPU topology.
     pub workers: u64,
@@ -170,7 +181,7 @@ impl Default for ExportOptions {
             pixel_format: None,
             resolution_x: 0.0,
             resolution_y: 0.0,
-            resolution_unit: 1,
+            resolution_unit: 2,
             workers: 0,
             overwrite: false,
         }
@@ -186,6 +197,7 @@ impl ExportReport {
             .map(|frame| {
                 json!({
                     "index": frame.index,
+                    "time_ms": frame.time_ms,
                     "path": frame.path,
                     "bytes": frame.bytes,
                     "sha256": frame.sha256,
@@ -209,11 +221,13 @@ impl ExportReport {
             "compression": self.compression.label(),
             "compression_level": self.compression_level,
             "predictor": self.predictor,
+            "predictor_tag": self.predictor_tag,
             "planar": self.planar,
             "big_tiff": self.big_tiff,
             "big_endian": self.big_endian,
             "rows_per_strip": self.rows_per_strip,
             "pixel_format": self.pixel_format.label(),
+            "resolution_unit": self.resolution_unit,
             "alpha_written": self.alpha_written,
             "workers": self.workers,
             "verified": self.verified,
@@ -245,67 +259,119 @@ fn parse_sample_format(text: &str) -> Result<SampleFormat, String> {
     }
 }
 
+/// Resolve a signed frame bound (`start` or `end`) against `total` frames
+/// without signed wraparound.
+fn resolve_frame_bound(bound: i64, total: u64) -> u64 {
+    if bound < 0 {
+        total.saturating_sub(bound.unsigned_abs())
+    } else {
+        (bound as u64).min(total)
+    }
+}
+
 /// The frame indices the request's range selects, in order.
 ///
 /// A negative start or end counts back from the last frame, the step skips
-/// frames, the count ceiling stops the run early, and a time range keeps only
-/// the frames whose presentation time falls inside it.
-fn selected_frames(total: usize, fps: (u32, u32), options: &ExportOptions) -> Result<Vec<u64>, String> {
-    let span = total as i64;
-    let from = if options.start < 0 {
-        (span + options.start).max(0)
-    } else {
-        options.start.min(span)
-    };
+/// frames using checked arithmetic so overflow is refused instead of wrapping,
+/// the count ceiling stops the run early, and a time range keeps only the
+/// frames whose actual presentation timestamp falls inside it.
+fn selected_frames(
+    total: usize,
+    fps: (u32, u32),
+    timestamps_ms: Option<&[u64]>,
+    options: &ExportOptions,
+) -> Result<Vec<u64>, String> {
+    let span = u64::try_from(total)
+        .map_err(|_| format!("{OPERATION_NAME}: source frame count overflows 64-bit range"))?;
+    let from = resolve_frame_bound(options.start, span);
     let to = match options.end {
-        Some(end) if end < 0 => (span + end).max(0),
-        Some(end) => end.min(span),
+        Some(end) => resolve_frame_bound(end, span),
         None => span,
     };
     if from >= to {
         return Ok(Vec::new());
     }
-    let step = options.step.max(1) as i64;
+    if options.step == 0 {
+        return Err(format!(
+            "{OPERATION_NAME}: the step must be at least one frame"
+        ));
+    }
+    let step = options.step;
+    let time_window = if options.start_time_ms.is_some() || options.end_time_ms.is_some() {
+        let first = options.start_time_ms.unwrap_or(0);
+        let last = options.end_time_ms.unwrap_or(u64::MAX);
+        if first > last {
+            return Err(format!(
+                "{OPERATION_NAME}: the time range starts at {first} ms and stops at {last} ms"
+            ));
+        }
+        if timestamps_ms.is_none() && (fps.0 == 0 || fps.1 == 0) {
+            return Err(format!(
+                "{OPERATION_NAME}: the source declares no frame rate or presentation timestamps, \
+so a time range cannot be resolved to frames"
+            ));
+        }
+        Some((first, last))
+    } else {
+        None
+    };
+
     let mut frames: Vec<u64> = Vec::new();
     let mut index = from;
     while index < to {
-        frames.push(index as u64);
-        index += step;
         if let Some(count) = options.count {
             if frames.len() as u64 >= count {
                 break;
             }
         }
+        let include = match time_window {
+            None => true,
+            Some((first, last)) => {
+                let at = if let Some(times) = timestamps_ms {
+                    let idx = usize::try_from(index).map_err(|_| {
+                        format!("{OPERATION_NAME}: frame index {index} overflows platform range")
+                    })?;
+                    match times.get(idx).copied() {
+                        Some(ms) => ms,
+                        None => frame_milliseconds(index, fps)?,
+                    }
+                } else {
+                    frame_milliseconds(index, fps)?
+                };
+                at >= first && at <= last
+            }
+        };
+        if include {
+            frames.push(index);
+            if let Some(count) = options.count {
+                if frames.len() as u64 >= count {
+                    break;
+                }
+            }
+        }
+        index = index.checked_add(step).ok_or_else(|| {
+            format!(
+                "{OPERATION_NAME}: frame index {index} plus step {step} overflows 64-bit range"
+            )
+        })?;
     }
-    if options.start_time_ms.is_none() && options.end_time_ms.is_none() {
-        return Ok(frames);
-    }
-    if fps.0 == 0 || fps.1 == 0 {
-        return Err(format!(
-            "{OPERATION_NAME}: the source declares no frame rate, so a time range \
-cannot be resolved to frames"
-        ));
-    }
-    let first = options.start_time_ms.unwrap_or(0);
-    let last = options.end_time_ms.unwrap_or(u64::MAX);
-    if first > last {
-        return Err(format!(
-            "{OPERATION_NAME}: the time range starts at {first} ms and stops at {last} ms"
-        ));
-    }
-    Ok(frames
-        .into_iter()
-        .filter(|&index| {
-            let at = frame_milliseconds(index, fps);
-            at >= first && at <= last
-        })
-        .collect())
+    Ok(frames)
 }
 
 /// The presentation time of one frame in milliseconds, from the declared rate.
-fn frame_milliseconds(index: u64, fps: (u32, u32)) -> u64 {
+fn frame_milliseconds(index: u64, fps: (u32, u32)) -> Result<u64, String> {
+    if fps.0 == 0 || fps.1 == 0 {
+        return Err(format!(
+            "{OPERATION_NAME}: the source declares no frame rate"
+        ));
+    }
     let (numerator, denominator) = (u128::from(fps.0), u128::from(fps.1));
-    (u128::from(index) * 1000 * denominator / numerator) as u64
+    let ticks = u128::from(index)
+        .checked_mul(1000)
+        .and_then(|v| v.checked_mul(denominator))
+        .ok_or_else(|| format!("{OPERATION_NAME}: frame timestamp calculation overflows"))?;
+    u64::try_from(ticks / numerator)
+        .map_err(|_| format!("{OPERATION_NAME}: frame timestamp overflows 64-bit milliseconds"))
 }
 
 /// The file one frame of the sequence lands in.
@@ -408,6 +474,7 @@ fn write_frame(
         0,
     )
     .map_err(|error| format!("frame {index}: {error}"))?;
+    let enc_opts = encode_options(options);
     let bytes = encode(
         frame.width,
         frame.height,
@@ -416,15 +483,16 @@ fn write_frame(
         format,
         options.bits_per_sample,
         options.sample_format,
-        &encode_options(options),
+        &enc_opts,
     )
     .map_err(|error| format!("frame {index}: {error}"))?;
     std::fs::write(destination, &bytes)
         .map_err(|error| format!("{}: {error}", destination.display()))?;
-    verify_written(destination, &frame, format, alpha, options)
+    verify_written(destination, &frame, format, alpha, options, &enc_opts)
         .map_err(|error| format!("frame {index}: {error}"))?;
     Ok(FrameRecord {
         index,
+        time_ms: frame.media.time_ms,
         path: destination.display().to_string(),
         bytes: bytes.len() as u64,
         sha256: crate::hdr_replay_widgets::sha256_hex(&bytes),
@@ -459,6 +527,7 @@ fn verify_written(
     format: PixelFormat,
     alpha: bool,
     options: &ExportOptions,
+    enc_opts: &EncodeOptions,
 ) -> Result<(), String> {
     let bytes = std::fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     let picture = decode(&bytes)?;
@@ -472,6 +541,42 @@ fn verify_written(
             frame.height
         ));
     }
+    if picture.bits_per_sample != options.bits_per_sample {
+        return Err(format!(
+            "{}: read back {}-bit samples against {}-bit requested",
+            path.display(),
+            picture.bits_per_sample,
+            options.bits_per_sample
+        ));
+    }
+    if picture.sample_format != options.sample_format {
+        return Err(format!(
+            "{}: read back {:?} sample format against {:?} requested",
+            path.display(),
+            picture.sample_format,
+            options.sample_format
+        ));
+    }
+    let expected_predictor_tag =
+        enc_opts.effective_predictor_tag(options.bits_per_sample, options.sample_format);
+    if picture.predictor_tag != expected_predictor_tag {
+        return Err(format!(
+            "{}: read back predictor tag {} against {} encoded",
+            path.display(),
+            picture.predictor_tag,
+            expected_predictor_tag
+        ));
+    }
+    if options.resolution_x > 0.0 || options.resolution_y > 0.0 {
+        if picture.resolution_unit != Some(options.resolution_unit) {
+            return Err(format!(
+                "{}: read back resolution unit {:?} against {}",
+                path.display(),
+                picture.resolution_unit,
+                options.resolution_unit
+            ));
+        }
+    }
     let expected = raster(
         frame.width,
         frame.height,
@@ -481,17 +586,19 @@ fn verify_written(
         options.bits_per_sample,
         options.sample_format,
     )?;
-    let byte_width = (options.bits_per_sample / 8).max(1) as usize;
-    let expected: Vec<u8> = expected
-        .iter()
-        .flat_map(|sample| sample.to_le_bytes().into_iter().take(byte_width))
-        .collect();
+    let expected = pack_raster(
+        &expected,
+        frame.width,
+        frame.height,
+        format.samples(),
+        options.bits_per_sample,
+    )?;
     if picture.samples == expected {
         return Ok(());
     }
     if picture.samples.len() != expected.len() {
         return Err(format!(
-            "{}: read back {} samples against {} expected",
+            "{}: read back {} bytes against {} expected",
             path.display(),
             picture.samples.len(),
             expected.len()
@@ -504,15 +611,50 @@ fn verify_written(
         .position(|(found, want)| found != want)
         .unwrap_or(0);
     Err(format!(
-        "{}: sample {drifted} read back as {} against {}",
+        "{}: byte {drifted} read back as {} against {}",
         path.display(),
         picture.samples[drifted],
         expected[drifted]
     ))
 }
 
+/// Collect per-frame presentation timestamps for the source when time-based
+/// filtering is requested.
+fn source_timestamps_for_range(
+    source: &Path,
+    total: usize,
+    options: &ExportOptions,
+) -> Result<Option<Vec<u64>>, String> {
+    if options.start_time_ms.is_none() && options.end_time_ms.is_none() {
+        return Ok(None);
+    }
+    if let Some(indexed) = read_source_frame_timestamps_ms(source, 0)? {
+        if indexed.len() == total {
+            return Ok(Some(indexed));
+        }
+    }
+    // For containers without a separate timestamp table, query per-frame
+    // presentation timestamps from the media reader itself.
+    let mut times = Vec::with_capacity(total);
+    for idx in 0..total {
+        let frame = read_source_frame(
+            source,
+            &FrameSelector {
+                frame: Some(idx as u64),
+                ..Default::default()
+            },
+            0,
+        )
+        .map_err(|error| format!("{OPERATION_NAME}: frame {idx}: {error}"))?;
+        times.push(frame.media.time_ms);
+    }
+    Ok(Some(times))
+}
+
 /// Run the export.
 pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
+    validate_sample_layout(options.bits_per_sample, options.sample_format)
+        .map_err(|error| format!("{OPERATION_NAME}: {error}"))?;
     let source = options.source.clone();
     // The same reader the workers use answers the probe, so the geometry, the
     // frame count and the alpha channel come from the path that writes them.
@@ -533,7 +675,8 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
             source.display()
         ));
     }
-    let frames = selected_frames(total, fps, options)?;
+    let timestamps_ms = source_timestamps_for_range(&source, total, options)?;
+    let frames = selected_frames(total, fps, timestamps_ms.as_deref(), options)?;
     if frames.is_empty() {
         return Err(format!(
             "{OPERATION_NAME}: the frame range holds no frames of {} \
@@ -637,6 +780,10 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         .map(|record| record.path.clone())
         .unwrap_or_default();
     let total_bytes: u64 = frames_out.iter().map(|record| record.bytes).sum();
+    let enc_opts = encode_options(options);
+    let predictor_tag =
+        enc_opts.effective_predictor_tag(options.bits_per_sample, options.sample_format);
+    let applied_predictor = predictor_tag != 1;
     Ok(ExportReport {
         source,
         output: options.output.clone(),
@@ -652,12 +799,14 @@ pub fn export(options: &ExportOptions) -> Result<ExportReport, String> {
         sample_format: options.sample_format,
         compression: options.compression,
         compression_level: options.compression_level,
-        predictor: options.predictor,
+        predictor: applied_predictor,
+        predictor_tag,
         planar: options.planar,
         big_tiff: options.big_tiff,
         big_endian: options.big_endian,
         rows_per_strip: options.rows_per_strip,
         pixel_format: format,
+        resolution_unit: options.resolution_unit,
         alpha_written: alpha,
         workers,
         verified: true,
@@ -730,22 +879,26 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
     options.start_time_ms = whole(request, "start_time_ms")?;
     options.end_time_ms = whole(request, "end_time_ms")?;
     options.bits_per_sample = match whole(request, "bits_per_sample")? {
-        Some(bits) if BIT_DEPTHS.contains(&(bits as u16)) => bits as u16,
-        Some(bits) => {
-            return Err(format!(
-                "{OPERATION_NAME}: unknown bit depth {bits}; expected one of {}",
-                BIT_DEPTHS
-                    .iter()
-                    .map(u16::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ))
-        }
+        Some(bits) => match u16::try_from(bits) {
+            Ok(narrow) if BIT_DEPTHS.contains(&narrow) => narrow,
+            _ => {
+                return Err(format!(
+                    "{OPERATION_NAME}: unknown bit depth {bits}; expected one of {}",
+                    BIT_DEPTHS
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+            }
+        },
         None => 8,
     };
     if let Some(name) = text(request, "sample_format") {
         options.sample_format = parse_sample_format(&name)?;
     }
+    validate_sample_layout(options.bits_per_sample, options.sample_format)
+        .map_err(|error| format!("{OPERATION_NAME}: {error}"))?;
     if let Some(name) = text(request, "compression") {
         options.compression = Compression::parse(&name)
             .map_err(|error| format!("{OPERATION_NAME}: {error}"))?;
@@ -764,7 +917,9 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
     options.big_tiff = flag(request, "big_tiff")?;
     options.big_endian = flag(request, "big_endian")?;
     options.rows_per_strip = match whole(request, "rows_per_strip")? {
-        Some(rows) => rows as u32,
+        Some(rows) => u32::try_from(rows).map_err(|_| {
+            format!("{OPERATION_NAME}: rows_per_strip {rows} overflows 32-bit unsigned range")
+        })?,
         None => 0,
     };
     if let Some(name) = text(request, "pixel_format") {
@@ -785,15 +940,24 @@ pub fn options_from_request(request: &Value) -> Result<ExportOptions, String> {
     }
     options.resolution_x = number(request, "resolution_x")?.unwrap_or(0.0);
     options.resolution_y = number(request, "resolution_y")?.unwrap_or(0.0);
+    if !options.resolution_x.is_finite()
+        || !options.resolution_y.is_finite()
+        || options.resolution_x < 0.0
+        || options.resolution_y < 0.0
+    {
+        return Err(format!(
+            "{OPERATION_NAME}: resolution_x and resolution_y must be finite and non-negative"
+        ));
+    }
     options.resolution_unit = match whole(request, "resolution_unit")? {
-        Some(unit) if (1..=2).contains(&unit) => unit as u16,
+        Some(unit) if (1..=3).contains(&unit) => unit as u16,
         Some(unit) => {
             return Err(format!(
-                "{OPERATION_NAME}: the resolution unit {unit} must be 1 (inches) or 2 \
-(centimetres)"
+                "{OPERATION_NAME}: the resolution unit {unit} must be 1 (none), 2 (inches), \
+or 3 (centimetres)"
             ))
         }
-        None => 1,
+        None => 2,
     };
     options.workers = whole(request, "workers")?.unwrap_or(0);
     options.overwrite = flag(request, "overwrite")?;
@@ -923,11 +1087,20 @@ mod tests {
             start: -4,
             ..Default::default()
         };
-        assert_eq!(selected_frames(10, (30, 1), &options).unwrap(), vec![6, 7, 8, 9]);
+        assert_eq!(
+            selected_frames(10, (30, 1), None, &options).unwrap(),
+            vec![6, 7, 8, 9]
+        );
         options.step = 2;
-        assert_eq!(selected_frames(10, (30, 1), &options).unwrap(), vec![6, 8]);
+        assert_eq!(
+            selected_frames(10, (30, 1), None, &options).unwrap(),
+            vec![6, 8]
+        );
         options.count = Some(1);
-        assert_eq!(selected_frames(10, (30, 1), &options).unwrap(), vec![6]);
+        assert_eq!(
+            selected_frames(10, (30, 1), None, &options).unwrap(),
+            vec![6]
+        );
     }
 
     #[test]
@@ -939,7 +1112,10 @@ mod tests {
             ..Default::default()
         };
         // 30 fps: frame 30 starts at 1000 ms and frame 60 at 2000 ms.
-        assert_eq!(selected_frames(120, (30, 1), &options).unwrap().len(), 31);
+        assert_eq!(
+            selected_frames(120, (30, 1), None, &options).unwrap().len(),
+            31
+        );
     }
 
     #[test]
@@ -1027,5 +1203,89 @@ mod tests {
         assert!(options.predictor);
         assert_eq!(options.resolution_unit, 2);
         assert_eq!(options.workers, 4);
+    }
+
+    #[test]
+    fn selected_frames_refuses_step_overflow_and_handles_large_step_without_wrapping() {
+        // step > i64::MAX must never wrap to negative or loop backward.
+        let large_step = ExportOptions {
+            start: 0,
+            step: (i64::MAX as u64) + 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            selected_frames(6, (24, 1), None, &large_step).unwrap(),
+            vec![0]
+        );
+
+        // start + step overflowing u64 must be refused cleanly.
+        let overflow_step = ExportOptions {
+            start: 1,
+            step: u64::MAX,
+            ..Default::default()
+        };
+        let err = selected_frames(6, (24, 1), None, &overflow_step).unwrap_err();
+        assert!(err.contains("overflow"), "{err}");
+
+        // Negative start of i64::MIN must not overflow when resolving bounds.
+        let extreme_start = ExportOptions {
+            start: i64::MIN,
+            end: Some(2),
+            ..Default::default()
+        };
+        assert_eq!(
+            selected_frames(6, (24, 1), None, &extreme_start).unwrap(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn selected_frames_uses_vfr_presentation_timestamps() {
+        let vfr_ms = [0u64, 20, 50, 400, 410, 900];
+        let options = ExportOptions {
+            start_time_ms: Some(350),
+            end_time_ms: Some(500),
+            ..Default::default()
+        };
+        assert_eq!(
+            selected_frames(vfr_ms.len(), (24, 1), Some(&vfr_ms), &options).unwrap(),
+            vec![3, 4]
+        );
+    }
+
+    #[test]
+    fn options_from_request_validates_resolution_units_bit_depths_and_overflow() {
+        // Default resolution unit is 2 (inches per TIFF 6.0).
+        let defaults = options_from_request(&json!({"source": "a.mp4", "output": "d"})).unwrap();
+        assert_eq!(defaults.resolution_unit, 2);
+
+        for unit in [1u64, 2, 3] {
+            let parsed = options_from_request(&json!({
+                "source": "a.mp4",
+                "output": "d",
+                "resolution_unit": unit,
+            }))
+            .unwrap();
+            assert_eq!(parsed.resolution_unit, unit as u16);
+        }
+        for bad in [0u64, 4] {
+            assert!(options_from_request(&json!({
+                "source": "a.mp4",
+                "output": "d",
+                "resolution_unit": bad,
+            }))
+            .is_err());
+        }
+
+        // Unsupported (bits, sample_format) layouts and overflowing casts are refused.
+        for bad in [
+            json!({"source": "a.mp4", "output": "d", "bits_per_sample": 1, "sample_format": "signed"}),
+            json!({"source": "a.mp4", "output": "d", "bits_per_sample": 1, "sample_format": "float"}),
+            json!({"source": "a.mp4", "output": "d", "bits_per_sample": 8, "sample_format": "float"}),
+            json!({"source": "a.mp4", "output": "d", "bits_per_sample": 65544}),
+            json!({"source": "a.mp4", "output": "d", "rows_per_strip": 4294967296u64}),
+        ] {
+            assert!(options_from_request(&bad).is_err(), "must refuse {bad}");
+        }
     }
 }

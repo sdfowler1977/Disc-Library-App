@@ -7,7 +7,8 @@
 mod audio_restoration;
 
 use audio_restoration::{
-    AudioProgram, DenoiseMethod, ImpulseDetector, LevelMeasure, NoiseLearning, RestorationRack,
+    interpolation_phases, AudioProgram, DenoiseMethod, ImpulseDetector, LevelMeasure, LIMITER_GUARD,
+    NoiseLearning, OVERSAMPLE_HALF, OVERSAMPLE_PHASES, OVERSAMPLE_WIDTH, RestorationRack,
     RestorationSettings,
 };
 
@@ -742,4 +743,56 @@ fn the_rack_holds_the_settings_it_runs_with() {
         rack.process(&mut programme).is_err(),
         "a rack must refuse to run with settings it cannot run"
     );
+}
+
+#[test]
+fn the_true_peak_kernel_puts_the_peak_between_two_samples_back() {
+    // A sine at a tenth of the rate puts its crest between two samples, so
+    // the samples alone under-read the peak that is really there.
+    let frequency = RATE as f64 * 0.1;
+    let count = 4_096;
+    let samples: Vec<f64> = (0..count)
+        .map(|index| (TAU * frequency * index as f64 / RATE as f64).sin())
+        .collect();
+    let sample_peak = samples.iter().fold(0.0f64, |peak, s| peak.max(s.abs()));
+
+    let phases = interpolation_phases();
+    assert_eq!(phases.len(), OVERSAMPLE_PHASES);
+    assert_eq!(phases[0].len(), OVERSAMPLE_WIDTH);
+    let mut kernel_peak = 0.0f64;
+    for phase in phases.iter() {
+        for position in OVERSAMPLE_HALF..count - OVERSAMPLE_HALF {
+            let mut value = 0.0f64;
+            for (index, &tap) in phase.iter().enumerate() {
+                let source = position as isize + index as isize - OVERSAMPLE_HALF as isize;
+                value += tap * samples[source as usize];
+            }
+            kernel_peak = kernel_peak.max(value.abs());
+        }
+    }
+
+    assert!(
+        kernel_peak > sample_peak + 0.02,
+        "the kernel must find the peak the samples miss, it found {kernel_peak} against {sample_peak}"
+    );
+    assert!(
+        (kernel_peak - 1.0).abs() < 0.02,
+        "the kernel must put the crest of the sine back where it belongs, it found {kernel_peak}"
+    );
+}
+
+#[test]
+fn the_limiter_guard_holds_the_ceiling_under_it() {
+    for ceiling_db in [-1.0, -3.0, -6.0, -9.0] {
+        let ceiling = 10f64.powf(ceiling_db / 20.0);
+        let guarded = ceiling * LIMITER_GUARD;
+        assert!(
+            guarded < ceiling,
+            "the guard must leave the ceiling under itself at {ceiling_db} dB"
+        );
+        assert!(
+            guarded > ceiling * 0.97,
+            "the guard must not throw away more than a twentieth of the ceiling at {ceiling_db} dB"
+        );
+    }
 }

@@ -208,6 +208,21 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
         |t| t.name.as_str(),
     );
 
+    let mut audio = decode_movie_audio(&mut file, sound_tracks)?;
+    validate_soundtracks(&mut audio)?;
+    Ok(MediaProgram {
+        video_compressed,
+        video_decoded: None,
+        audio,
+    })
+}
+
+/// Decode in the supplied order. Channel routing uses physical track order,
+/// while the mastering workflow orders tracks by language before decoding.
+pub(crate) fn decode_movie_audio(
+    mut file: &mut fs::File,
+    sound_tracks: Vec<&mp4::Mp4Track>,
+) -> Result<Vec<Soundtrack>, String> {
     let mut audio = Vec::with_capacity(sound_tracks.len());
     for track in sound_tracks {
         let mut sound = if track.is_ac3 {
@@ -257,10 +272,11 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
                 "in24" => raw
                     .chunks_exact(3)
                     .map(|c| {
-                        let v = ((i32::from(c[0]) << 24)
-                            | (i32::from(c[1]) << 16)
-                            | (i32::from(c[2]) << 8))
-                            >> 8;
+                        let v = if track.pcm_little_endian {
+                            i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8
+                        } else {
+                            i32::from_be_bytes([c[0], c[1], c[2], 0]) >> 8
+                        };
                         (f64::from(v) / 8_388_608.0) as f32
                     })
                     .collect(),
@@ -284,12 +300,7 @@ fn read_isobmff(path: &Path) -> Result<MediaProgram, String> {
         audio.push(sound);
     }
 
-    validate_soundtracks(&mut audio)?;
-    Ok(MediaProgram {
-        video_compressed,
-        video_decoded: None,
-        audio,
-    })
+    Ok(audio)
 }
 
 /// Read a Matroska source, extracting compressed video (if present) without
@@ -375,38 +386,59 @@ pub(crate) fn refuse_parent_dir_segments(path: &Path, ctx: &str) -> Result<(), S
 /// Read any supported audio or container file into a `MediaProgram` with all
 /// audio tracks ordered English-first and video preserved when present.
 pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
+    use std::io::Read;
+
     refuse_parent_dir_segments(path, "source")?;
-    let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if bytes.len() < 4 {
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut head = [0u8; 16];
+    let mut head_len = 0usize;
+    while head_len < head.len() {
+        let n = file
+            .read(&mut head[head_len..])
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        head_len += n;
+    }
+    drop(file);
+    if head_len < 4 {
         return Err(format!("{}: file is empty or truncated", path.display()));
     }
+    let prefix = &head[..head_len];
 
-    // 1. WAV (RIFF....WAVE)
-    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+    // 1. WAV (RIFF....WAVE or EBU Tech 3306 RF64....WAVE) — stream directly without double-reading file bytes.
+    if prefix.len() >= 12
+        && (&prefix[..4] == b"RIFF" || &prefix[..4] == b"RF64")
+        && &prefix[8..12] == b"WAVE"
+    {
         let mut audio = vec![read_wave(path)?];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
     }
 
     // 2. AIFF / AIFF-C (FORM....AIFF / AIFC)
-    if bytes.len() >= 12
-        && &bytes[..4] == b"FORM"
-        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+    if prefix.len() >= 12
+        && &prefix[..4] == b"FORM"
+        && (&prefix[8..12] == b"AIFF" || &prefix[8..12] == b"AIFC")
     {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut audio = vec![pcm_to_soundtrack(aiff::decode_aiff(&bytes)?)];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
     }
 
     // 3. FLAC (fLaC)
-    if &bytes[..4] == b"fLaC" {
+    if &prefix[..4] == b"fLaC" {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut audio = vec![pcm_to_soundtrack(flac::decode_flac(&bytes)?)];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
     }
 
     // 4. Ogg (Vorbis, Opus, Ogg FLAC — multi-track supported)
-    if &bytes[..4] == b"OggS" {
+    if &prefix[..4] == b"OggS" {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut audio: Vec<Soundtrack> = ogg::decode_ogg(&bytes)?
             .into_iter()
             .map(pcm_to_soundtrack)
@@ -416,10 +448,10 @@ pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
     }
 
     // 5. ISO Base Media / QuickTime (MP4, M4A, M4B, M4V, ALAC, MOV — with or without leading ftyp)
-    if bytes.len() >= 12
-        && (&bytes[4..8] == b"ftyp"
+    if prefix.len() >= 12
+        && (&prefix[4..8] == b"ftyp"
             || (matches!(
-                &bytes[4..8],
+                &prefix[4..8],
                 b"moov" | b"mdat" | b"wide" | b"free" | b"skip"
             ) && mp4::read_tracks(path).is_ok()))
     {
@@ -427,19 +459,21 @@ pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
     }
 
     // 6. Matroska (MKV / MKA)
-    if bytes[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+    if prefix[..4] == [0x1A, 0x45, 0xDF, 0xA3] {
         return read_mkv(path);
     }
 
     // 7. AC-3 elementary stream (0x0B77)
-    if bytes.len() >= 7 && bytes[0] == 0x0B && bytes[1] == 0x77 {
+    if prefix.len() >= 7 && prefix[0] == 0x0B && prefix[1] == 0x77 {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut audio = vec![crate::footage::pcm_from_ac3(&bytes)?];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
     }
 
     // 8. ID3v2-prefixed ADTS AAC or MPEG Audio Layer I / II / III
-    if bytes.starts_with(b"ID3") {
+    if prefix.starts_with(b"ID3") {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let off = crate::footage::skip_id3v2_prefix(&bytes);
         if bytes.len() >= off + 7
             && bytes[off] == 0xFF
@@ -456,18 +490,20 @@ pub fn read_media(path: &Path) -> Result<MediaProgram, String> {
     }
 
     // 9. Raw ADTS AAC (0xFFFx with layer bits == 0)
-    if bytes.len() >= 7
-        && bytes[0] == 0xFF
-        && (bytes[1] & 0xF0) == 0xF0
-        && (bytes[1] & 0x06) == 0
+    if prefix.len() >= 7
+        && prefix[0] == 0xFF
+        && (prefix[1] & 0xF0) == 0xF0
+        && (prefix[1] & 0x06) == 0
     {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut audio = vec![crate::footage::decode_adts(&bytes)?];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
     }
 
     // 10. Raw MPEG Audio Layer I / II / III (MPEG sync with layer != 0)
-    if bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0 && (bytes[1] & 0x06) != 0 {
+    if prefix[0] == 0xFF && (prefix[1] & 0xE0) == 0xE0 && (prefix[1] & 0x06) != 0 {
+        let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
         let mut audio = vec![crate::footage::pcm_from_mp2(&bytes)?];
         validate_soundtracks(&mut audio)?;
         return Ok(MediaProgram::audio_only(audio));
@@ -1126,6 +1162,7 @@ mod tests {
 
     #[test]
     fn write_media_rejects_multitrack_on_single_stream_formats_and_verifies_written_stream_count() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-multitrack-and-bitrate");
         let three_tracks = MediaProgram::audio_only(vec![
             make_track(440.0, *b"eng", "English"),
@@ -1187,6 +1224,7 @@ mod tests {
 
     #[test]
     fn read_and_write_media_reject_parent_dir_traversal() {
+        let _lock = crate::overrides::test_env_lock();
         let dir = crate::overrides::TestDataDir::new("audio-io-parent-dir-guard");
         let sub = dir.path.join("sub");
         fs::create_dir_all(&sub).unwrap();

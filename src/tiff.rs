@@ -2,11 +2,11 @@
 //! a reader that reads back what was written.
 //!
 //! The encoder writes baseline TIFF (Tag Image File Format revision 6.0) and
-//! BigTIFF (revision 5.0) files with 8, 16 and 32-bit samples, unsigned,
-//! signed or floating-point sample storage, grayscale, RGB, RGBA and separated
-//! (CMYK) colour layouts, contiguous or planar sample storage, one strip or
-//! many, and the none, PackBits, LZW and Deflate compressions with or without
-//! the horizontal differencing predictor.
+//! BigTIFF (revision 5.0) files with 1, 8, 16, 32 and 64-bit samples, unsigned,
+//! signed or IEEE 754 floating-point sample storage, grayscale, RGB, RGBA and
+//! separated (CMYK) colour layouts, contiguous or planar sample storage, one
+//! strip or many, and the none, PackBits, LZW and Deflate compressions with or
+//! without horizontal differencing or floating-point prediction.
 //!
 //! 100% pure Rust, zero `unsafe`, zero external crates or binaries (R1).
 
@@ -21,8 +21,115 @@ pub enum SampleFormat {
     Unsigned,
     /// Signed integer samples.
     Signed,
-    /// IEEE 754 single-precision samples.
+    /// IEEE 754 floating-point samples (16, 32, or 64-bit).
     Float,
+}
+
+/// Validate a `(bits_per_sample, sample_format)` combination against the TIFF
+/// specification.
+///
+/// - Unsigned integers support 1 (packed bi-level), 8, 16, 32, and 64 bits.
+/// - Two's complement signed integers support 8, 16, 32, and 64 bits.
+/// - IEEE 754 floating-point samples support 16 (binary16), 32 (binary32),
+///   and 64 (binary64) bits.
+pub fn validate_sample_layout(bits: u16, sample_format: SampleFormat) -> Result<(), String> {
+    let valid = match sample_format {
+        SampleFormat::Unsigned => matches!(bits, 1 | 8 | 16 | 32 | 64),
+        SampleFormat::Signed => matches!(bits, 8 | 16 | 32 | 64),
+        SampleFormat::Float => matches!(bits, 16 | 32 | 64),
+    };
+    if valid {
+        return Ok(());
+    }
+    let detail = match sample_format {
+        SampleFormat::Unsigned => "unsigned TIFF samples support 1, 8, 16, 32, or 64 bits",
+        SampleFormat::Signed => "signed TIFF samples support 8, 16, 32, or 64 bits",
+        SampleFormat::Float => "floating-point TIFF samples support 16, 32, or 64 bits",
+    };
+    Err(format!(
+        "Unsupported TIFF sample layout ({bits}-bit {:?}); {detail}",
+        sample_format
+    ))
+}
+
+/// Convert an IEEE 754 binary32 value to IEEE 754 binary16 (round to nearest,
+/// ties to even).
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        if frac == 0 {
+            return sign | 0x7C00;
+        }
+        let payload = ((frac >> 13) as u16).max(1);
+        return sign | 0x7C00 | payload;
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return sign | 0x7C00;
+    }
+    if unbiased >= -14 {
+        let h_exp = ((unbiased + 15) as u16) << 10;
+        let round_bit = frac & 0x0000_1000;
+        let sticky = frac & 0x0000_0FFF;
+        let mut h_frac = (frac >> 13) as u16;
+        if round_bit != 0 && (sticky != 0 || (h_frac & 1) != 0) {
+            h_frac += 1;
+            if h_frac == 0x0400 {
+                return sign | (h_exp + 0x0400);
+            }
+        }
+        return sign | h_exp | h_frac;
+    }
+    if unbiased >= -25 {
+        let mant = frac | 0x0080_0000;
+        let shift = (-14 - unbiased) as u32 + 13;
+        let h_frac = (mant >> shift) as u16;
+        let half = 1u32 << (shift - 1);
+        let rem = mant & ((1u32 << shift) - 1);
+        let rounded = if rem > half || (rem == half && (h_frac & 1) != 0) {
+            h_frac + 1
+        } else {
+            h_frac
+        };
+        return sign | rounded;
+    }
+    sign
+}
+
+/// Convert an IEEE 754 binary16 bit pattern to IEEE 754 binary32.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let frac = u32::from(bits & 0x03FF);
+
+    let f32_bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 127i32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03FF;
+            sign | ((e as u32) << 23) | (m << 13)
+        }
+    } else if exp == 0x1F {
+        if frac == 0 {
+            sign | 0x7F80_0000
+        } else {
+            sign | 0x7FC0_0000 | (frac << 13)
+        }
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (frac << 13)
+    };
+    f32::from_bits(f32_bits)
 }
 
 /// The compression a strip table uses.
@@ -191,8 +298,35 @@ pub struct EncodeOptions {
     pub resolution_x: f64,
     /// Vertical resolution in the chosen unit.
     pub resolution_y: f64,
-    /// The unit the resolutions are expressed in, 1 inches, 2 centimetres.
+    /// The TIFF ResolutionUnit tag (296): 1 = none, 2 = inches (TIFF default),
+    /// 3 = centimetres.
     pub resolution_unit: u16,
+}
+
+impl EncodeOptions {
+    /// The TIFF Predictor tag (317) that will actually be encoded for the
+    /// given sample width and format:
+    /// - `1` when prediction is disabled, unsupported by the compression
+    ///   scheme (`none` / `packbits`), or not defined for sub-byte (`1`-bit)
+    ///   packed samples.
+    /// - `3` (floating-point horizontal differencing, TIFF Tech Note 3) for
+    ///   floating-point samples.
+    /// - `2` (integer horizontal differencing) for byte-aligned integer
+    ///   samples.
+    pub fn effective_predictor_tag(&self, bits: u16, sample_format: SampleFormat) -> u16 {
+        if !self.predictor || !self.compression.predicts() || bits < 8 {
+            return 1;
+        }
+        match sample_format {
+            SampleFormat::Float => 3,
+            SampleFormat::Unsigned | SampleFormat::Signed => 2,
+        }
+    }
+
+    /// Whether a predictor will actually be applied and recorded in tag 317.
+    pub fn effective_predictor(&self, bits: u16, sample_format: SampleFormat) -> bool {
+        self.effective_predictor_tag(bits, sample_format) != 1
+    }
 }
 
 impl Default for EncodeOptions {
@@ -207,7 +341,7 @@ impl Default for EncodeOptions {
             big_endian: false,
             resolution_x: 0.0,
             resolution_y: 0.0,
-            resolution_unit: 1,
+            resolution_unit: 2,
         }
     }
 }
@@ -230,31 +364,39 @@ fn sample_mask(bits: u16) -> u64 {
 /// Quantise one 16-bit channel sample to the stored sample width.
 fn quantise(channel: u16, bits: u16, sample_format: SampleFormat) -> Sample {
     match sample_format {
-        SampleFormat::Float => f32::to_bits(f32::from(channel) / 65_535.0) as Sample,
+        SampleFormat::Float => match bits {
+            16 => u64::from(f32_to_f16(f32::from(channel) / 65_535.0)),
+            32 => u64::from(f32::to_bits(f32::from(channel) / 65_535.0)),
+            64 => f64::to_bits(f64::from(channel) / 65_535.0),
+            _ => 0,
+        },
         SampleFormat::Unsigned => match bits {
+            1 => u64::from(channel >= 32_768),
             8 => u64::from((u32::from(channel) * 255 + 32_767) / 65_535),
             16 => u64::from(channel),
+            32 => u64::from(channel) * 65_537,
+            64 => u64::from(channel) * 0x0001_0001_0001_0001u64,
             _ => {
-                let scaled = (u64::from(channel) * 4_294_967_295 + 32_767) / 65_535;
-                scaled & sample_mask(bits)
+                let mask = sample_mask(bits);
+                ((u128::from(channel) * u128::from(mask) + 32_767) / 65_535) as u64 & mask
             }
         },
         SampleFormat::Signed => {
-            let span = if bits >= 32 {
-                4_294_967_295u64
-            } else if bits == 16 {
-                65_535
-            } else {
-                255
+            // Map unsigned [0, 2^bits - 1] bijectively to two's complement
+            // [-2^(bits-1), 2^(bits-1) - 1] by flipping the sign bit (exact
+            // modular subtraction of 2^(bits-1)): black maps to MIN, white to MAX.
+            let unsigned = match bits {
+                8 => u64::from((u32::from(channel) * 255 + 32_767) / 65_535),
+                16 => u64::from(channel),
+                32 => u64::from(channel) * 65_537,
+                64 => u64::from(channel) * 0x0001_0001_0001_0001u64,
+                _ => {
+                    let mask = sample_mask(bits);
+                    ((u128::from(channel) * u128::from(mask) + 32_767) / 65_535) as u64 & mask
+                }
             };
-            let scaled = if bits == 8 {
-                u64::from((u32::from(channel) * 255 + 32_767) / 65_535)
-            } else if bits == 16 {
-                u64::from(channel)
-            } else {
-                (u64::from(channel) * 4_294_967_295 + 32_767) / 65_535
-            };
-            (scaled.saturating_sub(span / 2)) & sample_mask(bits)
+            let sign_bit = 1u64 << (bits.saturating_sub(1));
+            (unsigned ^ sign_bit) & sample_mask(bits)
         }
     }
 }
@@ -274,11 +416,18 @@ pub fn raster(
     bits: u16,
     sample_format: SampleFormat,
 ) -> Result<Vec<Sample>, String> {
+    validate_sample_layout(bits, sample_format)?;
+    if width == 0 || height == 0 {
+        return Err("The TIFF picture geometry must be non-zero".into());
+    }
     let pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or("The TIFF picture size overflows")?;
     let channels = format.samples();
-    let mut samples = Vec::with_capacity(pixels * channels);
+    let total_samples = pixels
+        .checked_mul(channels)
+        .ok_or("The TIFF picture sample count overflows")?;
+    let mut samples = Vec::with_capacity(total_samples);
     for pixel in rgba16.chunks_exact(4).take(pixels) {
         let red = pixel[0];
         let green = pixel[1];
@@ -393,6 +542,106 @@ struct Entry {
     payload: Vec<u8>,
 }
 
+/// The number of bytes one packed scanline occupies for `row_samples` samples
+/// at `bits` bits per sample.
+///
+/// Per TIFF 6.0, sub-byte (1-bit) rows are bit-packed MSB-first and padded to
+/// a whole byte at the end of every row.
+pub fn packed_row_bytes(row_samples: usize, bits: u16) -> Result<usize, String> {
+    if bits == 1 {
+        Ok(row_samples.div_ceil(8))
+    } else {
+        let bytes_per_sample = usize::from(bits / 8);
+        row_samples
+            .checked_mul(bytes_per_sample)
+            .ok_or_else(|| "The TIFF row byte size overflows".to_owned())
+    }
+}
+
+/// Pack a row-major sample slice into canonical little-endian (for >=8-bit) or
+/// MSB-first bit-packed (for 1-bit) contiguous raster bytes.
+pub fn pack_raster(
+    samples: &[Sample],
+    width: u32,
+    height: u32,
+    channels: usize,
+    bits: u16,
+) -> Result<Vec<u8>, String> {
+    let row_samples = (width as usize)
+        .checked_mul(channels)
+        .ok_or("The TIFF row sample count overflows")?;
+    pack_rows(samples, height as usize, row_samples, bits, false)
+}
+
+/// Serialize `rows` rows of `row_samples` stored samples into bytes.
+fn pack_rows(
+    samples: &[Sample],
+    rows: usize,
+    row_samples: usize,
+    bits: u16,
+    big_endian: bool,
+) -> Result<Vec<u8>, String> {
+    let row_bytes = packed_row_bytes(row_samples, bits)?;
+    let total_bytes = rows
+        .checked_mul(row_bytes)
+        .ok_or("The TIFF strip byte size overflows")?;
+    if bits == 1 {
+        let mut out = vec![0u8; total_bytes];
+        for row in 0..rows {
+            let src_base = row * row_samples;
+            let dst_base = row * row_bytes;
+            for i in 0..row_samples {
+                if (samples[src_base + i] & 1) != 0 {
+                    out[dst_base + (i / 8)] |= 1u8 << (7 - (i % 8));
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let mut out = Vec::with_capacity(total_bytes);
+    for &sample in samples {
+        write_sample(&mut out, sample, bits, big_endian);
+    }
+    Ok(out)
+}
+
+/// Apply TIFF Technical Note 3 floating-point horizontal differencing
+/// (Predictor = 3): separate each row's samples into big-endian byte planes
+/// (MSB plane first, LSB plane last), then horizontally difference across the
+/// row bytes with `stride`.
+fn apply_fp_predictor(
+    samples: &[Sample],
+    rows: usize,
+    row_samples: usize,
+    stride: usize,
+    bits: u16,
+) -> Result<Vec<u8>, String> {
+    let byte_width = usize::from(bits / 8);
+    let row_bytes = row_samples
+        .checked_mul(byte_width)
+        .ok_or("The TIFF floating-point row size overflows")?;
+    let total = rows
+        .checked_mul(row_bytes)
+        .ok_or("The TIFF floating-point strip size overflows")?;
+    let mut out = vec![0u8; total];
+    let step = stride.min(row_bytes);
+    for row in 0..rows {
+        let src_row = &samples[row * row_samples..(row + 1) * row_samples];
+        let dst_row = &mut out[row * row_bytes..(row + 1) * row_bytes];
+        for (s, &sample) in src_row.iter().enumerate() {
+            let be = sample.to_be_bytes();
+            let offset = 8 - byte_width;
+            for b in 0..byte_width {
+                dst_row[b * row_samples + s] = be[offset + b];
+            }
+        }
+        for i in (step..row_bytes).rev() {
+            dst_row[i] = dst_row[i].wrapping_sub(dst_row[i - step]);
+        }
+    }
+    Ok(out)
+}
+
 /// Encode a 16-bit RGBA picture into a TIFF file.
 pub fn encode(
     width: u32,
@@ -404,11 +653,13 @@ pub fn encode(
     sample_format: SampleFormat,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, String> {
+    validate_sample_layout(bits, sample_format)?;
     let channels = format.samples();
     let samples = raster(width, height, rgba16, alpha, format, bits, sample_format)?;
-    let bytes_per_sample = (bits / 8).max(1) as usize;
-    let row_samples = (width as usize) * channels;
-    let rows = height.max(1) as usize;
+    let row_samples = (width as usize)
+        .checked_mul(channels)
+        .ok_or("The TIFF row sample count overflows")?;
+    let rows = height as usize;
     let strip_rows = if options.rows_per_strip == 0 {
         rows
     } else {
@@ -424,9 +675,7 @@ pub fn encode(
         row_samples
     };
     let stride = if options.planar { 1 } else { channels };
-    // A scheme whose readers do not decode prediction is written undifferenced,
-    // so the file reads back the same picture everywhere.
-    let predict = options.predictor && options.compression.predicts();
+    let predictor_tag = options.effective_predictor_tag(bits, sample_format);
 
     // Serialize the raster into strip payloads. A separate-plane file carries
     // one strip per plane per strip, so every plane compresses and is
@@ -434,12 +683,16 @@ pub fn encode(
     // The table runs plane by plane: every strip of the first plane, then
     // every strip of the second, which is the order a reader indexes by.
     let planes = if options.planar { channels } else { 1 };
-    let mut strips: Vec<Vec<u8>> = Vec::with_capacity(strip_count * planes);
+    let total_strips = strip_count
+        .checked_mul(planes)
+        .ok_or("The TIFF strip count overflows")?;
+    let mut strips: Vec<Vec<u8>> = Vec::with_capacity(total_strips);
     for plane in 0..planes {
         for strip in 0..strip_count {
             let first_row = strip * strip_rows;
             let last_row = (first_row + strip_rows).min(rows);
-            let mut stored = Vec::with_capacity((last_row - first_row) * stored_row_samples);
+            let strip_row_count = last_row - first_row;
+            let mut stored = Vec::with_capacity(strip_row_count * stored_row_samples);
             if options.planar {
                 for row in first_row..last_row {
                     for column in 0..width as usize {
@@ -451,18 +704,54 @@ pub fn encode(
                     stored.extend_from_slice(&samples[row * row_samples..(row + 1) * row_samples]);
                 }
             }
-            if predict {
-                apply_predictor(&mut stored, stored_row_samples, stride, bits);
-            }
-            let mut payload = Vec::with_capacity(stored.len() * bytes_per_sample);
-            for &sample in stored.iter() {
-                write_sample(&mut payload, sample, bits, options.big_endian);
-            }
+            let payload = match predictor_tag {
+                3 => apply_fp_predictor(&stored, strip_row_count, stored_row_samples, stride, bits)?,
+                2 => {
+                    apply_predictor(&mut stored, stored_row_samples, stride, bits);
+                    pack_rows(&stored, strip_row_count, stored_row_samples, bits, options.big_endian)?
+                }
+                _ => pack_rows(&stored, strip_row_count, stored_row_samples, bits, options.big_endian)?,
+            };
             strips.push(compress_strip(&payload, options));
         }
     }
 
-    assemble(width, height, channels, bits, sample_format, format, strip_rows, strips, options)
+    assemble(
+        width,
+        height,
+        channels,
+        bits,
+        sample_format,
+        format,
+        strip_rows,
+        strips,
+        predictor_tag,
+        options,
+    )
+}
+
+/// Convert a non-negative finite resolution value into a TIFF RATIONAL
+/// `(numerator, denominator)` without overflowing `u32`.
+fn resolution_rational(value: f64) -> Result<(u32, u32), String> {
+    if !value.is_finite() || value < 0.0 {
+        return Err(format!(
+            "Invalid TIFF resolution {value}; resolution must be finite and non-negative"
+        ));
+    }
+    if value == 0.0 {
+        return Ok((0, 1));
+    }
+    let scaled = (value * 65_536.0).round();
+    if scaled <= f64::from(u32::MAX) {
+        return Ok((scaled as u32, 65_536));
+    }
+    let whole = value.round();
+    if whole <= f64::from(u32::MAX) {
+        return Ok((whole as u32, 1));
+    }
+    Err(format!(
+        "TIFF resolution {value} overflows 32-bit RATIONAL numerator"
+    ))
 }
 
 /// Lay out the file: header, IFD, strip data, then out-of-line tag values.
@@ -475,6 +764,7 @@ fn assemble(
     format: PixelFormat,
     strip_rows: usize,
     strips: Vec<Vec<u8>>,
+    predictor_tag: u16,
     options: &EncodeOptions,
 ) -> Result<Vec<u8>, String> {
     let big = options.big_tiff;
@@ -606,10 +896,12 @@ fn assemble(
     per_pixel_entry.tag = 277;
     entries.push(per_pixel_entry);
 
-    let mut strip_rows_entry = if u64::from(strip_rows as u32) <= 65_535 {
-        short(strip_rows as u16)
+    let strip_rows_u32 =
+        u32::try_from(strip_rows).map_err(|_| "TIFF RowsPerStrip overflows 32-bit range")?;
+    let mut strip_rows_entry = if strip_rows_u32 <= 65_535 {
+        short(strip_rows_u32 as u16)
     } else {
-        wide(u64::from(strip_rows as u32))
+        wide(u64::from(strip_rows_u32))
     };
     strip_rows_entry.tag = 278;
     entries.push(strip_rows_entry);
@@ -633,7 +925,10 @@ fn assemble(
     } else {
         let mut payload = Vec::with_capacity(strips.len() * 4);
         for &count in counts.iter() {
-            payload.extend_from_slice(&(count as u32).to_le_bytes());
+            let narrow = u32::try_from(count).map_err(|_| {
+                "Classic TIFF strip byte count exceeds 32-bit limit; enable big_tiff"
+            })?;
+            payload.extend_from_slice(&narrow.to_le_bytes());
         }
         if options.big_endian {
             for chunk in payload.chunks_exact_mut(4) {
@@ -654,8 +949,8 @@ fn assemble(
         planar_entry.tag = 284;
         entries.push(planar_entry);
     }
-    if options.predictor && options.compression.predicts() {
-        let mut predictor_entry = short(2);
+    if predictor_tag != 1 {
+        let mut predictor_entry = short(predictor_tag);
         predictor_entry.tag = 317;
         entries.push(predictor_entry);
     }
@@ -679,16 +974,28 @@ fn assemble(
     sample_format_entry.tag = 339;
     entries.push(sample_format_entry);
 
-    if options.resolution_unit != 0 && (options.resolution_x > 0.0 || options.resolution_y > 0.0) {
+    if !options.resolution_x.is_finite()
+        || !options.resolution_y.is_finite()
+        || options.resolution_x < 0.0
+        || options.resolution_y < 0.0
+    {
+        return Err("TIFF resolution values must be finite and non-negative".into());
+    }
+    if options.resolution_x > 0.0 || options.resolution_y > 0.0 {
+        if !matches!(options.resolution_unit, 1..=3) {
+            return Err(format!(
+                "Invalid TIFF resolution unit {}; expected 1 (none), 2 (inches), or 3 (centimetres)",
+                options.resolution_unit
+            ));
+        }
         let mut unit_entry = short(options.resolution_unit);
         unit_entry.tag = 296;
         entries.push(unit_entry);
         for (tag, value) in [(282u16, options.resolution_x), (283, options.resolution_y)] {
-            let numerator = (value * 65_536.0).round() as u64;
-            let denominator = 65_536u64;
+            let (numerator, denominator) = resolution_rational(value)?;
             let mut payload = Vec::with_capacity(8);
-            payload.extend_from_slice(&(numerator as u32).to_le_bytes());
-            payload.extend_from_slice(&(denominator as u32).to_le_bytes());
+            payload.extend_from_slice(&numerator.to_le_bytes());
+            payload.extend_from_slice(&denominator.to_le_bytes());
             if options.big_endian {
                 for chunk in payload.chunks_exact_mut(4) {
                     let part = u32::from_le_bytes(chunk.try_into().unwrap_or([0; 4]));
@@ -710,40 +1017,62 @@ fn assemble(
     // A BigTIFF directory carries an 8-byte entry count and 20-byte records;
     // a classic directory carries a 2-byte count and 12-byte records.
     let ifd_size = if big {
-        16 + 20 * entries.len()
+        entries
+            .len()
+            .checked_mul(20)
+            .and_then(|v| v.checked_add(16))
+            .ok_or("The BigTIFF directory size overflows")?
     } else {
-        6 + 12 * entries.len()
+        entries
+            .len()
+            .checked_mul(12)
+            .and_then(|v| v.checked_add(6))
+            .ok_or("The TIFF directory size overflows")?
     };
-    let mut cursor = header_size + ifd_size;
-    let align = |cursor: &mut usize, boundary: usize| {
+    let mut cursor = header_size
+        .checked_add(ifd_size)
+        .ok_or("The TIFF layout offset overflows")?;
+    let align = |cursor: &mut usize, boundary: usize| -> Result<(), String> {
         let remainder = *cursor % boundary;
         if remainder != 0 {
-            *cursor += boundary - remainder;
+            *cursor = cursor
+                .checked_add(boundary - remainder)
+                .ok_or("The TIFF layout offset overflows")?;
         }
+        Ok(())
     };
     let offset_entry_index = entries
         .iter()
         .position(|entry| entry.tag == 273)
         .ok_or("The TIFF strip offset table is missing")?;
     for (index, strip) in strips.iter().enumerate() {
-        align(&mut cursor, 2);
+        align(&mut cursor, 2)?;
         let value = u64::try_from(cursor).map_err(|_| "The TIFF file is too large")?;
         offsets[index] = value;
-        let start = index * offset_width;
-        let end = start + offset_width;
+        let start = index
+            .checked_mul(offset_width)
+            .ok_or("The TIFF strip offset table index overflows")?;
+        let end = start
+            .checked_add(offset_width)
+            .ok_or("The TIFF strip offset table index overflows")?;
         if end > entries[offset_entry_index].payload.len() {
             return Err("The TIFF strip offset table is too short".into());
         }
         let mut bytes = if big {
             value.to_le_bytes().to_vec()
         } else {
-            (value as u32).to_le_bytes().to_vec()
+            let narrow = u32::try_from(value).map_err(|_| {
+                "Classic TIFF strip offset exceeds 32-bit limit; enable big_tiff"
+            })?;
+            narrow.to_le_bytes().to_vec()
         };
         if options.big_endian {
             bytes.reverse();
         }
         entries[offset_entry_index].payload[start..end].copy_from_slice(&bytes);
-        cursor += strip.len();
+        cursor = cursor
+            .checked_add(strip.len())
+            .ok_or("The TIFF file offset overflows")?;
     }
     // Tag values too wide for the inline value field live past the strip data.
     let mut placed: Vec<Option<usize>> = vec![None; entries.len()];
@@ -751,9 +1080,16 @@ fn assemble(
         if entry.payload.len() <= field {
             continue;
         }
-        align(&mut cursor, 2);
+        align(&mut cursor, 2)?;
+        if !big {
+            let _ = u32::try_from(cursor).map_err(|_| {
+                "Classic TIFF tag value offset exceeds 32-bit limit; enable big_tiff"
+            })?;
+        }
         placed[index] = Some(cursor);
-        cursor += entry.payload.len();
+        cursor = cursor
+            .checked_add(entry.payload.len())
+            .ok_or("The TIFF file offset overflows")?;
     }
 
     // The low `width` bytes of one value in the file's byte order. A narrow
@@ -853,101 +1189,152 @@ pub struct TiffPicture {
     pub photometric: u16,
     /// The strip compression.
     pub compression: Compression,
-    /// Whether the horizontal differencing predictor was applied.
+    /// Whether a predictor (tag 317 = 2 or 3) was applied.
     pub predictor: bool,
+    /// The raw TIFF Predictor tag value (1 = none, 2 = horizontal differencing,
+    /// 3 = floating-point horizontal differencing).
+    pub predictor_tag: u16,
     /// Whether the planes are stored separately.
     pub planar: bool,
     /// Whether the file is a BigTIFF.
     pub big_tiff: bool,
     /// Whether an ExtraSamples tag declares an unspecified alpha channel.
     pub extra_samples_alpha: bool,
-    /// The decoded sample bytes in contiguous order.
+    /// Horizontal resolution from tag 282 (`XResolution`), when present.
+    pub resolution_x: Option<f64>,
+    /// Vertical resolution from tag 283 (`YResolution`), when present.
+    pub resolution_y: Option<f64>,
+    /// Resolution unit from tag 296 (`ResolutionUnit`: 1 = none, 2 = inches,
+    /// 3 = centimetres), when present.
+    pub resolution_unit: Option<u16>,
+    /// The decoded sample bytes in contiguous order (MSB-first packed rows for
+    /// 1-bit samples, little-endian sample values for 8/16/32/64-bit samples).
     pub samples: Vec<u8>,
 }
 
 impl TiffPicture {
     /// The picture as 16-bit RGBA samples, rescaling the stored samples.
     pub fn to_rgba16(&self) -> Result<Vec<u16>, String> {
+        validate_sample_layout(self.bits_per_sample, self.sample_format)?;
         let pixels = (self.width as usize)
             .checked_mul(self.height as usize)
             .ok_or("The TIFF picture size overflows")?;
         let channels = self.samples_per_pixel.max(1);
-        let byte_width = (self.bits_per_sample / 8).max(1) as usize;
-        // The decoder normalises stored samples to little-endian.
-        let bits_at = |index: usize| -> u64 {
-            let start = index * byte_width;
-            let end = (start + byte_width).min(self.samples.len());
-            let mut buffer = [0u8; 8];
-            let raw = self.samples.get(start..end).unwrap_or(&[]);
-            buffer[..raw.len().min(8)].copy_from_slice(raw);
-            u64::from_le_bytes(buffer)
+        let row_samples = (self.width as usize)
+            .checked_mul(channels)
+            .ok_or("The TIFF row sample count overflows")?;
+        let row_bytes = packed_row_bytes(row_samples, self.bits_per_sample)?;
+        let byte_width = if self.bits_per_sample == 1 {
+            1usize
+        } else {
+            usize::from(self.bits_per_sample / 8)
         };
-        let read = |index: usize| -> f64 {
-            let stored = bits_at(index) & sample_mask(self.bits_per_sample);
-            match (self.sample_format, byte_width) {
-                (SampleFormat::Float, 4) => f64::from(f32::from_bits(stored as u32)),
-                (SampleFormat::Float, 8) => f64::from_bits(stored),
-                (SampleFormat::Signed, _) => {
-                    let shift = 64 - (byte_width as u32) * 8;
-                    f64::from((((stored << shift) as i64) >> shift) as i32)
-                }
-                _ => stored as f64,
+        let mask = sample_mask(self.bits_per_sample);
+        let sign_bit = 1u64 << (self.bits_per_sample.saturating_sub(1));
+
+        // The decoder normalises byte-aligned samples to little-endian and
+        // 1-bit samples to MSB-first byte-padded rows.
+        let sample_at = |row: usize, sample_in_row: usize| -> u64 {
+            if self.bits_per_sample == 1 {
+                let byte = self
+                    .samples
+                    .get(row * row_bytes + (sample_in_row / 8))
+                    .copied()
+                    .unwrap_or(0);
+                u64::from((byte >> (7 - (sample_in_row % 8))) & 1)
+            } else {
+                let start = row * row_bytes + sample_in_row * byte_width;
+                let end = (start + byte_width).min(self.samples.len());
+                let mut buffer = [0u8; 8];
+                let raw = self.samples.get(start..end).unwrap_or(&[]);
+                buffer[..raw.len().min(8)].copy_from_slice(raw);
+                u64::from_le_bytes(buffer) & mask
             }
         };
-        let span = match self.bits_per_sample {
-            8 => 255.0,
-            16 => 65_535.0,
-            _ => 4_294_967_295.0,
-        };
-        // Undo the offset a signed picture carries, the mirror of quantise.
-        let half = (span as u64 / 2) as f64;
-        let normalise = |index: usize| -> f64 {
-            let stored = read(index);
+        let normalise = |row: usize, sample_in_row: usize| -> f64 {
+            let stored = sample_at(row, sample_in_row);
             match self.sample_format {
-                SampleFormat::Float => stored,
-                SampleFormat::Signed => (stored + half) / span,
-                SampleFormat::Unsigned => stored / span,
+                SampleFormat::Float => match self.bits_per_sample {
+                    16 => f64::from(f16_to_f32(stored as u16)),
+                    32 => f64::from(f32::from_bits(stored as u32)),
+                    64 => f64::from_bits(stored),
+                    _ => 0.0,
+                },
+                SampleFormat::Signed => {
+                    // Flip the sign bit in integer arithmetic to map
+                    // [-2^(N-1), 2^(N-1)-1] exactly onto [0, 2^N-1] without
+                    // losing 64-bit precision.
+                    let unsigned = (stored ^ sign_bit) & mask;
+                    if self.bits_per_sample == 64 {
+                        (unsigned as f64) / (u64::MAX as f64)
+                    } else {
+                        (unsigned as f64) / (mask as f64)
+                    }
+                }
+                SampleFormat::Unsigned => {
+                    if self.bits_per_sample == 64 {
+                        (stored as f64) / (u64::MAX as f64)
+                    } else {
+                        (stored as f64) / (mask as f64)
+                    }
+                }
             }
         };
         let mut rgba = vec![0u16; pixels * 4];
-        for pixel in 0..pixels {
-            let base = pixel * channels;
-            let (red, green, blue, alpha) = match self.photometric {
-                1 => {
-                    let value = normalise(base);
-                    (value, value, value, 1.0)
-                }
-                5 => {
-                    let cyan = normalise(base);
-                    let magenta = normalise(base + 1);
-                    let yellow = normalise(base + 2);
-                    let key = normalise(base + 3);
-                    (
-                        (1.0 - cyan) * (1.0 - key),
-                        (1.0 - magenta) * (1.0 - key),
-                        (1.0 - yellow) * (1.0 - key),
-                        1.0,
-                    )
-                }
-                _ => (
-                    normalise(base),
-                    normalise(base + 1),
-                    normalise(base + 2),
-                    if channels >= 4 || self.extra_samples_alpha {
-                        normalise(base + 3)
-                    } else {
-                        1.0
-                    },
-                ),
-            };
-            let scale = |value: f64| -> u16 {
-                let scaled = (value * 65_535.0).round();
-                scaled.clamp(0.0, 65_535.0) as u16
-            };
-            rgba[pixel * 4] = scale(red);
-            rgba[pixel * 4 + 1] = scale(green);
-            rgba[pixel * 4 + 2] = scale(blue);
-            rgba[pixel * 4 + 3] = scale(alpha);
+        let width_usize = self.width as usize;
+        for row in 0..self.height as usize {
+            for col in 0..width_usize {
+                let pixel = row * width_usize + col;
+                let base = col * channels;
+                let (red, green, blue, alpha) = match self.photometric {
+                    0 => {
+                        let value = 1.0 - normalise(row, base);
+                        (value, value, value, 1.0)
+                    }
+                    1 => {
+                        let value = normalise(row, base);
+                        let a = if channels >= 2 {
+                            normalise(row, base + 1)
+                        } else {
+                            1.0
+                        };
+                        (value, value, value, a)
+                    }
+                    5 => {
+                        let cyan = normalise(row, base);
+                        let magenta = normalise(row, base + 1);
+                        let yellow = normalise(row, base + 2);
+                        let key = normalise(row, base + 3);
+                        (
+                            (1.0 - cyan) * (1.0 - key),
+                            (1.0 - magenta) * (1.0 - key),
+                            (1.0 - yellow) * (1.0 - key),
+                            1.0,
+                        )
+                    }
+                    _ => (
+                        normalise(row, base),
+                        normalise(row, base + 1),
+                        normalise(row, base + 2),
+                        if channels >= 4 || self.extra_samples_alpha {
+                            normalise(row, base + 3)
+                        } else {
+                            1.0
+                        },
+                    ),
+                };
+                let scale = |value: f64| -> u16 {
+                    if !value.is_finite() {
+                        return 0;
+                    }
+                    let scaled = (value * 65_535.0).round();
+                    scaled.clamp(0.0, 65_535.0) as u16
+                };
+                rgba[pixel * 4] = scale(red);
+                rgba[pixel * 4 + 1] = scale(green);
+                rgba[pixel * 4 + 2] = scale(blue);
+                rgba[pixel * 4 + 3] = scale(alpha);
+            }
         }
         Ok(rgba)
     }
@@ -975,7 +1362,7 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
         other => return Err(format!("Unknown TIFF byte order {:?}", other)),
     };
     let read_u16 = |at: usize| -> Result<u16, String> {
-        let end = at + 2;
+        let end = at.checked_add(2).ok_or("TIFF offset overflow")?;
         let slice = data.get(at..end).ok_or("Truncated TIFF field")?;
         Ok(if big_endian {
             u16::from_be_bytes([slice[0], slice[1]])
@@ -984,7 +1371,7 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
         })
     };
     let read_u32 = |at: usize| -> Result<u32, String> {
-        let end = at + 4;
+        let end = at.checked_add(4).ok_or("TIFF offset overflow")?;
         let slice = data.get(at..end).ok_or("Truncated TIFF field")?;
         Ok(if big_endian {
             u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
@@ -993,7 +1380,7 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
         })
     };
     let read_u64 = |at: usize| -> Result<u64, String> {
-        let end = at + 8;
+        let end = at.checked_add(8).ok_or("TIFF offset overflow")?;
         let slice = data.get(at..end).ok_or("Truncated TIFF field")?;
         let mut buffer = [0u8; 8];
         buffer.copy_from_slice(slice);
@@ -1002,6 +1389,15 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
         } else {
             u64::from_le_bytes(buffer)
         })
+    };
+    let read_rational = |at: usize| -> Result<f64, String> {
+        let num = read_u32(at)?;
+        let den_at = at.checked_add(4).ok_or("TIFF RATIONAL offset overflow")?;
+        let den = read_u32(den_at)?;
+        if den == 0 {
+            return Err("TIFF RATIONAL tag has a zero denominator".into());
+        }
+        Ok(f64::from(num) / f64::from(den))
     };
 
     let magic = read_u16(2)?;
@@ -1012,17 +1408,20 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
     };
     let ifd_offset = if big_tiff { read_u64(8)? } else { u64::from(read_u32(4)?) };
     let ifd_offset = usize::try_from(ifd_offset).map_err(|_| "The TIFF IFD offset overflows")?;
-    if ifd_offset + 2 > data.len() {
+    let count_width = if big_tiff { 8usize } else { 2usize };
+    let body = ifd_offset
+        .checked_add(count_width)
+        .ok_or("The TIFF IFD offset overflows")?;
+    if body > data.len() {
         return Err("The TIFF directory lies past the end of the file".into());
     }
     // A BigTIFF directory counts its records in eight bytes, a classic one in two.
     let count = if big_tiff {
-        usize::try_from(read_u64(ifd_offset)?).unwrap_or(0)
+        usize::try_from(read_u64(ifd_offset)?).map_err(|_| "The BigTIFF entry count overflows")?
     } else {
         usize::from(read_u16(ifd_offset)?)
     };
-    let entry_size = if big_tiff { 20 } else { 12 };
-    let body = ifd_offset + if big_tiff { 8 } else { 2 };
+    let entry_size = if big_tiff { 20usize } else { 12usize };
 
     let mut width = 0u32;
     let mut height = 0u32;
@@ -1032,16 +1431,27 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
     let mut photometric = 1u16;
     let mut rows_per_strip = 0usize;
     let mut planar = false;
-    let mut predictor = false;
+    let mut predictor_tag = 1u16;
     let mut sample_format = SampleFormat::Unsigned;
     let mut strip_offsets: Vec<u64> = Vec::new();
     let mut strip_counts: Vec<u64> = Vec::new();
     let mut extra_alpha = false;
+    let mut resolution_x: Option<f64> = None;
+    let mut resolution_y: Option<f64> = None;
+    let mut resolution_unit: Option<u16> = None;
 
     for index in 0..count {
-        let at = body + index * entry_size;
-        if at + entry_size > data.len() {
-            break;
+        let entry_offset = index
+            .checked_mul(entry_size)
+            .ok_or("The TIFF directory entry offset overflows")?;
+        let at = body
+            .checked_add(entry_offset)
+            .ok_or("The TIFF directory entry offset overflows")?;
+        let entry_end = at
+            .checked_add(entry_size)
+            .ok_or("The TIFF directory entry offset overflows")?;
+        if entry_end > data.len() {
+            return Err("Truncated TIFF IFD entry".into());
         }
         let tag = read_u16(at)?;
         let kind = read_u16(at + 2)?;
@@ -1054,16 +1464,17 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
         let total = number
             .checked_mul(size as u64)
             .ok_or("The TIFF tag count overflows")?;
-        // A classic record carries its value or offset eight bytes in and a
-        // BigTIFF record twelve; reading the wrong end lands inside the next
-        // record's tag and kind bytes.
+        let inline_limit = if big_tiff { 8usize } else { 4usize };
         let inline_at = at + if big_tiff { 12 } else { 8 };
-        let value_at = if usize::try_from(total).unwrap_or(usize::MAX) <= if big_tiff { 8 } else { 4 }
-        {
+        let value_at = if usize::try_from(total).is_ok_and(|t| t <= inline_limit) {
             inline_at
         } else {
-            usize::try_from(if big_tiff { read_u64(inline_at)? } else { u64::from(read_u32(inline_at)?) })
-                .map_err(|_| "The TIFF tag offset overflows")?
+            usize::try_from(if big_tiff {
+                read_u64(inline_at)?
+            } else {
+                u64::from(read_u32(inline_at)?)
+            })
+            .map_err(|_| "The TIFF tag offset overflows")?
         };
         let read_value = |position: usize| -> Result<u64, String> {
             match size {
@@ -1072,10 +1483,13 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
                 4 => Ok(u64::from(read_u32(position)?)),
                 8 => read_u64(position),
                 other => {
-                    let end = position + other;
+                    let end = position
+                        .checked_add(other)
+                        .ok_or("TIFF value offset overflow")?;
                     let slice = data.get(position..end).ok_or("Truncated TIFF value")?;
                     let mut buffer = [0u8; 8];
-                    buffer[..slice.len().min(8)].copy_from_slice(&slice[..slice.len().min(8)]);
+                    let take = slice.len().min(8);
+                    buffer[..take].copy_from_slice(&slice[..take]);
                     Ok(if big_endian {
                         u64::from_be_bytes(buffer)
                     } else {
@@ -1084,14 +1498,43 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
                 }
             }
         };
+        let element_pos = |item: u64| -> Result<usize, String> {
+            let idx = usize::try_from(item).map_err(|_| "TIFF tag element index overflows")?;
+            let off = idx
+                .checked_mul(size)
+                .ok_or("TIFF tag element offset overflows")?;
+            value_at
+                .checked_add(off)
+                .ok_or_else(|| "TIFF tag element offset overflows".to_owned())
+        };
         match tag {
-            256 => width = read_value(value_at)? as u32,
-            257 => height = read_value(value_at)? as u32,
+            256 => {
+                width = u32::try_from(read_value(value_at)?)
+                    .map_err(|_| "TIFF ImageWidth overflows 32-bit range")?;
+            }
+            257 => {
+                height = u32::try_from(read_value(value_at)?)
+                    .map_err(|_| "TIFF ImageLength overflows 32-bit range")?;
+            }
             258 => {
-                bits_per_sample = read_value(value_at)? as u16;
+                if number == 0 {
+                    return Err("TIFF BitsPerSample tag is empty".into());
+                }
+                let first = u16::try_from(read_value(element_pos(0)?)?)
+                    .map_err(|_| "TIFF BitsPerSample overflows 16-bit range")?;
+                for item in 1..number {
+                    let next = u16::try_from(read_value(element_pos(item)?)?)
+                        .map_err(|_| "TIFF BitsPerSample overflows 16-bit range")?;
+                    if next != first {
+                        return Err(format!(
+                            "Mixed per-channel TIFF BitsPerSample ({first} vs {next}) is unsupported"
+                        ));
+                    }
+                }
+                bits_per_sample = first;
             }
             259 => {
-                compression = match read_value(value_at)? as u16 {
+                compression = match read_value(value_at)? {
                     1 => Compression::None,
                     5 => Compression::Lzw,
                     8 => Compression::Deflate,
@@ -1100,30 +1543,85 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
                     other => return Err(format!("Unsupported TIFF compression {other}")),
                 };
             }
-            262 => photometric = read_value(value_at)? as u16,
+            262 => {
+                photometric = u16::try_from(read_value(value_at)?)
+                    .map_err(|_| "TIFF PhotometricInterpretation overflows 16-bit range")?;
+            }
             273 => {
+                let n = usize::try_from(number).map_err(|_| "TIFF StripOffsets count overflows")?;
                 strip_offsets.clear();
+                strip_offsets.reserve(n);
                 for item in 0..number {
-                    strip_offsets.push(read_value(value_at + item as usize * size)?);
+                    strip_offsets.push(read_value(element_pos(item)?)?);
                 }
             }
-            277 => samples_per_pixel = usize::try_from(read_value(value_at)?).unwrap_or(1).max(1),
-            278 => rows_per_strip = usize::try_from(read_value(value_at)?).unwrap_or(0).max(1),
+            277 => {
+                samples_per_pixel = usize::try_from(read_value(value_at)?)
+                    .map_err(|_| "TIFF SamplesPerPixel overflows")?
+                    .max(1);
+            }
+            278 => {
+                rows_per_strip = usize::try_from(read_value(value_at)?)
+                    .map_err(|_| "TIFF RowsPerStrip overflows")?
+                    .max(1);
+            }
             279 => {
+                let n =
+                    usize::try_from(number).map_err(|_| "TIFF StripByteCounts count overflows")?;
                 strip_counts.clear();
+                strip_counts.reserve(n);
                 for item in 0..number {
-                    strip_counts.push(read_value(value_at + item as usize * size)?);
+                    strip_counts.push(read_value(element_pos(item)?)?);
+                }
+            }
+            282 => {
+                if kind == 5 && number >= 1 {
+                    resolution_x = Some(read_rational(value_at)?);
+                }
+            }
+            283 => {
+                if kind == 5 && number >= 1 {
+                    resolution_y = Some(read_rational(value_at)?);
                 }
             }
             284 => planar = read_value(value_at)? == 2,
-            317 => predictor = read_value(value_at)? == 2,
+            296 => {
+                let unit = u16::try_from(read_value(value_at)?)
+                    .map_err(|_| "TIFF ResolutionUnit overflows 16-bit range")?;
+                resolution_unit = Some(unit);
+            }
+            317 => {
+                let code = read_value(value_at)?;
+                predictor_tag = match code {
+                    1 => 1,
+                    2 => 2,
+                    3 => 3,
+                    other => return Err(format!("Unsupported TIFF predictor {other}")),
+                };
+            }
             338 => extra_alpha = matches!(read_value(value_at)?, 1 | 2),
             339 => {
-                sample_format = match read_value(value_at)? {
-                    1 => SampleFormat::Unsigned,
-                    2 => SampleFormat::Signed,
-                    _ => SampleFormat::Float,
+                if number == 0 {
+                    return Err("TIFF SampleFormat tag is empty".into());
+                }
+                let parse_code = |code: u64| -> Result<SampleFormat, String> {
+                    match code {
+                        1 => Ok(SampleFormat::Unsigned),
+                        2 => Ok(SampleFormat::Signed),
+                        3 => Ok(SampleFormat::Float),
+                        other => Err(format!("Unsupported TIFF SampleFormat {other}")),
+                    }
                 };
+                let first = parse_code(read_value(element_pos(0)?)?)?;
+                for item in 1..number {
+                    let next = parse_code(read_value(element_pos(item)?)?)?;
+                    if next != first {
+                        return Err(format!(
+                            "Mixed per-channel TIFF SampleFormat ({first:?} vs {next:?}) is unsupported"
+                        ));
+                    }
+                }
+                sample_format = first;
             }
             _ => {}
         }
@@ -1131,80 +1629,133 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
     if width == 0 || height == 0 || strip_offsets.is_empty() {
         return Err("The TIFF picture has no geometry or no strip table".into());
     }
+    validate_sample_layout(bits_per_sample, sample_format)?;
+    if predictor_tag != 1 && bits_per_sample < 8 {
+        return Err(format!(
+            "Unsupported TIFF predictor {predictor_tag} for {bits_per_sample}-bit samples"
+        ));
+    }
     let channels = samples_per_pixel.max(1);
-    let bytes_per_sample = (bits_per_sample / 8).max(1) as usize;
-    let row_samples = (width as usize) * channels;
-    let row_bytes = row_samples * bytes_per_sample;
+    let row_samples = (width as usize)
+        .checked_mul(channels)
+        .ok_or("The TIFF row sample count overflows")?;
+    let row_bytes = packed_row_bytes(row_samples, bits_per_sample)?;
     let rows = height as usize;
     let strip_rows = if rows_per_strip == 0 { rows } else { rows_per_strip.min(rows) };
     let strip_count = rows.div_ceil(strip_rows);
+    let total_output_bytes = row_bytes
+        .checked_mul(rows)
+        .ok_or("The TIFF raster byte size overflows")?;
 
     // A separate-plane file stores one strip per plane per strip, so the strip
     // table carries strip_count * channels entries and every plane is decoded,
     // de-endianed and unpredicted on its own before the planes interleave. The
     // table runs plane by plane, so a plane's strip count steps the entry.
     let planes = if planar { channels } else { 1 };
-    let mut samples = Vec::with_capacity(row_bytes * rows);
+    let plane_row_samples = if planar { width as usize } else { row_samples };
+    let plane_row_bytes = packed_row_bytes(plane_row_samples, bits_per_sample)?;
+    let mut samples = Vec::with_capacity(total_output_bytes);
     for strip in 0..strip_count {
         let first_row = strip * strip_rows;
         let last_row = (first_row + strip_rows).min(rows);
         let plane_rows = last_row - first_row;
         let mut decoded: Vec<Vec<u8>> = Vec::with_capacity(planes);
         for plane in 0..planes {
-        let entry = plane * strip_count + strip;
-        let offset = usize::try_from(
-            strip_offsets
+            let entry = plane
+                .checked_mul(strip_count)
+                .and_then(|v| v.checked_add(strip))
+                .ok_or("The TIFF strip table index overflows")?;
+            let offset_u64 = strip_offsets
                 .get(entry)
                 .copied()
-                .ok_or("The TIFF strip table is shorter than the plane count")?,
-        )
-        .unwrap_or(usize::MAX);
-        let length = usize::try_from(
-            strip_counts
-                .get(entry)
-                .copied()
-                .unwrap_or_else(|| u64::try_from(data.len().saturating_sub(offset)).unwrap_or(0)),
-        )
-        .unwrap_or(usize::MAX);
-        let end = offset.saturating_add(length).min(data.len());
-        let slice = data.get(offset..end).ok_or("Truncated TIFF strip")?;
-        let expected = plane_rows * row_samples * bytes_per_sample / planes;
-        let mut raw = match compression {
-            Compression::None => slice.to_vec(),
-            Compression::PackBits => crate::preview_stills::packbits_decode(slice, expected),
-            Compression::Lzw => crate::preview_stills::tiff_lzw_decode(slice, expected)?,
-            Compression::Deflate | Compression::DeflateAdobe => {
-                let mut out = Vec::with_capacity(expected);
-                crate::preview_media_io::inflate_zlib_into_public(slice, &mut out, expected)?;
-                out
+                .ok_or("The TIFF strip table is shorter than the plane count")?;
+            let offset =
+                usize::try_from(offset_u64).map_err(|_| "The TIFF strip offset overflows")?;
+            let length_u64 = match strip_counts.get(entry).copied() {
+                Some(count) => count,
+                None => u64::try_from(
+                    data.len()
+                        .checked_sub(offset)
+                        .ok_or("The TIFF strip offset lies past the end of the file")?,
+                )
+                .map_err(|_| "The TIFF strip length overflows")?,
+            };
+            let length =
+                usize::try_from(length_u64).map_err(|_| "The TIFF strip length overflows")?;
+            let end = offset
+                .checked_add(length)
+                .ok_or("The TIFF strip offset plus length overflows")?;
+            let slice = data.get(offset..end).ok_or("Truncated TIFF strip")?;
+            let expected = plane_rows
+                .checked_mul(plane_row_bytes)
+                .ok_or("The TIFF strip byte size overflows")?;
+            let mut raw = match compression {
+                Compression::None => slice.to_vec(),
+                Compression::PackBits => crate::preview_stills::packbits_decode(slice, expected),
+                Compression::Lzw => crate::preview_stills::tiff_lzw_decode(slice, expected)?,
+                Compression::Deflate | Compression::DeflateAdobe => {
+                    let mut out = Vec::with_capacity(expected);
+                    crate::preview_media_io::inflate_zlib_into_public(slice, &mut out, expected)?;
+                    out
+                }
+            };
+            raw.resize(expected, 0);
+            if predictor_tag == 3 {
+                raw = undo_fp_predictor(
+                    &raw,
+                    plane_rows,
+                    plane_row_samples,
+                    if planar { 1 } else { channels },
+                    bits_per_sample,
+                )?;
+            } else {
+                // Normalise every multi-byte stored sample to little-endian so
+                // neither the predictor nor the conversion below depends on the
+                // file's byte order.
+                if big_endian && bits_per_sample >= 16 {
+                    let byte_width = usize::from(bits_per_sample / 8);
+                    for chunk in raw.chunks_mut(byte_width) {
+                        chunk.reverse();
+                    }
+                }
+                if predictor_tag == 2 {
+                    undo_predictor(
+                        &mut raw,
+                        plane_rows,
+                        plane_row_samples,
+                        if planar { 1 } else { channels },
+                        bits_per_sample,
+                    );
+                }
             }
-        };
-        raw.resize(expected, 0);
-        // Normalise every stored sample to little-endian so neither the
-        // predictor nor the conversion below depends on the file's byte order.
-        if big_endian {
-            for chunk in raw.chunks_mut(bytes_per_sample) {
-                chunk.reverse();
-            }
-        }
-        if predictor {
-            undo_predictor(
-                &mut raw,
-                plane_rows,
-                if planar { width as usize } else { row_samples },
-                if planar { 1 } else { channels },
-                bits_per_sample,
-            );
-        }
-        decoded.push(raw);
+            decoded.push(raw);
         }
         if planar {
-            for row in 0..plane_rows {
-                for column in 0..width as usize {
-                    for plane in 0..planes {
-                        let from = (row * width as usize + column) * bytes_per_sample;
-                        let end_from = (from + bytes_per_sample).min(decoded[plane].len());
-                        samples.extend_from_slice(&decoded[plane][from..end_from]);
+            if bits_per_sample == 1 {
+                for row in 0..plane_rows {
+                    let mut out_row = vec![0u8; row_bytes];
+                    for column in 0..width as usize {
+                        for plane in 0..planes {
+                            let bit = (decoded[plane][row * plane_row_bytes + (column / 8)]
+                                >> (7 - (column % 8)))
+                                & 1;
+                            if bit != 0 {
+                                let dst = column * channels + plane;
+                                out_row[dst / 8] |= 1u8 << (7 - (dst % 8));
+                            }
+                        }
+                    }
+                    samples.extend_from_slice(&out_row);
+                }
+            } else {
+                let bytes_per_sample = usize::from(bits_per_sample / 8);
+                for row in 0..plane_rows {
+                    for column in 0..width as usize {
+                        for plane in 0..planes {
+                            let from = (row * width as usize + column) * bytes_per_sample;
+                            let end_from = (from + bytes_per_sample).min(decoded[plane].len());
+                            samples.extend_from_slice(&decoded[plane][from..end_from]);
+                        }
                     }
                 }
             }
@@ -1220,15 +1771,19 @@ pub fn decode(data: &[u8]) -> Result<TiffPicture, String> {
         sample_format,
         photometric,
         compression,
-        predictor,
+        predictor: predictor_tag != 1,
+        predictor_tag,
         planar,
         big_tiff,
         extra_samples_alpha: extra_alpha,
+        resolution_x,
+        resolution_y,
+        resolution_unit,
         samples,
     })
 }
 
-/// Restore the horizontal differencing predictor.
+/// Restore the horizontal differencing predictor (Predictor = 2).
 ///
 /// `stride` is the distance in samples between a stored sample and the one it
 /// was differenced against: the channel count for an interleaved row and one
@@ -1246,10 +1801,50 @@ fn undo_predictor(raw: &mut [u8], rows: usize, row_samples: usize, stride: usize
             let current = u64_from_le_bytes_slice(&raw[at..at + byte_width], byte_width);
             let before =
                 u64_from_le_bytes_slice(&raw[previous..previous + byte_width], byte_width);
-            let bytes = ((current + before) & mask).to_le_bytes();
+            let bytes = (current.wrapping_add(before) & mask).to_le_bytes();
             raw[at..at + byte_width].copy_from_slice(&bytes[..byte_width]);
         }
     }
+}
+
+/// Restore TIFF Technical Note 3 floating-point horizontal differencing
+/// (Predictor = 3) into little-endian normalized sample bytes.
+fn undo_fp_predictor(
+    raw: &[u8],
+    rows: usize,
+    row_samples: usize,
+    stride: usize,
+    bits: u16,
+) -> Result<Vec<u8>, String> {
+    let byte_width = usize::from(bits / 8);
+    let row_bytes = row_samples
+        .checked_mul(byte_width)
+        .ok_or("The TIFF floating-point row size overflows")?;
+    let total = rows
+        .checked_mul(row_bytes)
+        .ok_or("The TIFF floating-point strip size overflows")?;
+    let mut out = vec![0u8; total];
+    let step = stride.min(row_bytes);
+    let mut scratch = vec![0u8; row_bytes];
+    for row in 0..rows {
+        let src_start = row * row_bytes;
+        let src_end = (src_start + row_bytes).min(raw.len());
+        scratch.fill(0);
+        let take = src_end.saturating_sub(src_start);
+        scratch[..take].copy_from_slice(&raw[src_start..src_end]);
+        for i in step..row_bytes {
+            scratch[i] = scratch[i].wrapping_add(scratch[i - step]);
+        }
+        let dst_row = &mut out[row * row_bytes..(row + 1) * row_bytes];
+        for s in 0..row_samples {
+            for b in 0..byte_width {
+                // Byte plane 0 is MSB, plane byte_width-1 is LSB; store
+                // normalized little-endian so LSB lands at index 0.
+                dst_row[s * byte_width + (byte_width - 1 - b)] = scratch[b * row_samples + s];
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn u64_from_le_bytes_slice(slice: &[u8], width: usize) -> u64 {
@@ -1301,17 +1896,18 @@ mod tests {
         let expected =
             raster(width, height, &rgba, alpha, format, bits, sample_format)
                 .expect("the raster builds");
-        let byte_width = (bits / 8).max(1) as usize;
-        assert_eq!(read.samples.len(), expected.len() * byte_width);
-        for (index, sample) in expected.iter().enumerate() {
-            let start = index * byte_width;
-            let mut buffer = [0u8; 8];
-            buffer[..byte_width].copy_from_slice(&read.samples[start..start + byte_width]);
-            // The reader normalises every stored sample to little-endian, so a
-            // big-endian file still compares as little-endian here.
-            let stored = u64::from_le_bytes(buffer);
-            assert_eq!(stored & sample_mask(bits), *sample, "sample {index}");
-        }
+        let expected_bytes =
+            pack_raster(&expected, width, height, format.samples(), bits)
+                .expect("the raster packs");
+        assert_eq!(read.samples, expected_bytes);
+        assert_eq!(
+            read.predictor_tag,
+            options.effective_predictor_tag(bits, sample_format)
+        );
+        assert_eq!(
+            read.predictor,
+            options.effective_predictor(bits, sample_format)
+        );
     }
 
     #[test]
@@ -1338,12 +1934,18 @@ mod tests {
             PixelFormat::Cmyk,
         ] {
             for (bits, sample_format) in [
-                (8u16, SampleFormat::Unsigned),
+                (1u16, SampleFormat::Unsigned),
+                (8, SampleFormat::Unsigned),
                 (16, SampleFormat::Unsigned),
                 (32, SampleFormat::Unsigned),
+                (64, SampleFormat::Unsigned),
                 (8, SampleFormat::Signed),
                 (16, SampleFormat::Signed),
+                (32, SampleFormat::Signed),
+                (64, SampleFormat::Signed),
+                (16, SampleFormat::Float),
                 (32, SampleFormat::Float),
+                (64, SampleFormat::Float),
             ] {
                 round_trip(11, 7, format, bits, sample_format, |options| {
                     options.compression = Compression::Deflate;
@@ -1430,5 +2032,268 @@ mod tests {
         assert_eq!(read.compression, Compression::Deflate);
         let converted = read.to_rgba16().expect("the picture converts");
         assert_eq!(converted, rgba);
+    }
+
+    #[test]
+    fn signed_samples_preserve_tonal_range_and_sample_format_tag() {
+        // 3 pixels: pure black (0), mid-gray (32768), pure white (65535).
+        let rgba: Vec<u16> = vec![
+            0, 0, 0, 65_535,
+            32_768, 32_768, 32_768, 65_535,
+            65_535, 65_535, 65_535, 65_535,
+        ];
+        for bits in [8u16, 16, 32, 64] {
+            let file = encode(
+                3,
+                1,
+                &rgba,
+                false,
+                PixelFormat::Gray,
+                bits,
+                SampleFormat::Signed,
+                &EncodeOptions::default(),
+            )
+            .expect("signed encodes");
+            let read = decode(&file).expect("signed decodes");
+            assert_eq!(read.sample_format, SampleFormat::Signed);
+            assert_eq!(read.bits_per_sample, bits);
+            match bits {
+                8 => {
+                    assert_eq!(read.samples[0] as i8, i8::MIN); // -128 (0x80)
+                    assert_eq!(read.samples[1] as i8, 0i8);
+                    assert_eq!(read.samples[2] as i8, i8::MAX); // +127 (0x7F)
+                }
+                16 => {
+                    assert_eq!(i16::from_le_bytes([read.samples[0], read.samples[1]]), i16::MIN);
+                    assert_eq!(i16::from_le_bytes([read.samples[2], read.samples[3]]), 0i16);
+                    assert_eq!(i16::from_le_bytes([read.samples[4], read.samples[5]]), i16::MAX);
+                }
+                32 => {
+                    assert_eq!(
+                        i32::from_le_bytes(read.samples[0..4].try_into().unwrap()),
+                        i32::MIN
+                    );
+                    assert_eq!(
+                        i32::from_le_bytes(read.samples[8..12].try_into().unwrap()),
+                        i32::MAX
+                    );
+                }
+                64 => {
+                    assert_eq!(
+                        i64::from_le_bytes(read.samples[0..8].try_into().unwrap()),
+                        i64::MIN
+                    );
+                    assert_eq!(
+                        i64::from_le_bytes(read.samples[16..24].try_into().unwrap()),
+                        i64::MAX
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let back = read.to_rgba16().expect("signed converts back");
+            assert_eq!(back[0], 0, "{bits}-bit signed black");
+            assert!((i32::from(back[4]) - 32_768).abs() <= 257, "{bits}-bit signed mid");
+            assert_eq!(back[8], 65_535, "{bits}-bit signed white");
+
+            let still = crate::preview_stills::decode_tiff_bytes(&file, 1 << 30)
+                .expect("still decoder reads signed TIFF");
+            assert_eq!(still.rgba16[0], 0, "{bits}-bit still decoder black");
+            assert_eq!(still.rgba16[8], 65_535, "{bits}-bit still decoder white");
+        }
+    }
+
+    #[test]
+    fn bit_depths_pack_1bit_and_preserve_64bit_int_and_16_32_64_float() {
+        // 1-bit packed Gray (width=11, height=3 => 2 bytes/row => 6 bytes total).
+        let mut bw = Vec::with_capacity(11 * 3 * 4);
+        for y in 0..3u32 {
+            for x in 0..11u32 {
+                let on = ((x + y) % 2 == 0) as u16 * 65_535;
+                bw.extend_from_slice(&[on, on, on, 65_535]);
+            }
+        }
+        let file1 = encode(
+            11,
+            3,
+            &bw,
+            false,
+            PixelFormat::Gray,
+            1,
+            SampleFormat::Unsigned,
+            &EncodeOptions::default(),
+        )
+        .expect("1-bit encodes");
+        let read1 = decode(&file1).expect("1-bit decodes");
+        assert_eq!(read1.bits_per_sample, 1);
+        assert_eq!(read1.samples.len(), 3 * 2);
+        // Row 0: bits 1,0,1,0,1,0,1,0 | 1,0,1,0,0,0,0,0 -> 0b1010_1010, 0b1010_0000
+        assert_eq!(read1.samples[0], 0b1010_1010);
+        assert_eq!(read1.samples[1], 0b1010_0000);
+        assert_eq!(read1.to_rgba16().unwrap(), bw);
+        // 1-bit planar RGBA also round-trips cleanly.
+        round_trip(11, 5, PixelFormat::Rgba, 1, SampleFormat::Unsigned, |opts| {
+            opts.planar = true;
+            opts.compression = Compression::Deflate;
+        });
+
+        // 64-bit unsigned uses full u64 range, not u32::MAX.
+        let bw2 = vec![0u16, 0, 0, 65_535, 65_535, 65_535, 65_535, 65_535];
+        let file64u = encode(
+            2,
+            1,
+            &bw2,
+            false,
+            PixelFormat::Gray,
+            64,
+            SampleFormat::Unsigned,
+            &EncodeOptions::default(),
+        )
+        .expect("64-bit unsigned encodes");
+        let read64u = decode(&file64u).expect("64-bit unsigned decodes");
+        assert_eq!(u64::from_le_bytes(read64u.samples[0..8].try_into().unwrap()), 0);
+        assert_eq!(
+            u64::from_le_bytes(read64u.samples[8..16].try_into().unwrap()),
+            u64::MAX
+        );
+        assert_eq!(read64u.to_rgba16().unwrap(), bw2);
+
+        // 16-bit, 32-bit, and 64-bit IEEE 754 float (with and without Predictor=3).
+        for bits in [16u16, 32, 64] {
+            for predict in [false, true] {
+                let mut opts = EncodeOptions::default();
+                opts.compression = Compression::Deflate;
+                opts.predictor = predict;
+                let file = encode(
+                    2,
+                    1,
+                    &bw2,
+                    false,
+                    PixelFormat::Gray,
+                    bits,
+                    SampleFormat::Float,
+                    &opts,
+                )
+                .expect("float encodes");
+                let read = decode(&file).expect("float decodes");
+                assert_eq!(read.sample_format, SampleFormat::Float);
+                assert_eq!(read.bits_per_sample, bits);
+                assert_eq!(read.predictor_tag, if predict { 3 } else { 1 });
+                match bits {
+                    16 => {
+                        assert_eq!(u16::from_le_bytes([read.samples[0], read.samples[1]]), 0x0000);
+                        assert_eq!(u16::from_le_bytes([read.samples[2], read.samples[3]]), 0x3C00);
+                    }
+                    32 => {
+                        assert_eq!(
+                            f32::from_le_bytes(read.samples[0..4].try_into().unwrap()),
+                            0.0
+                        );
+                        assert_eq!(
+                            f32::from_le_bytes(read.samples[4..8].try_into().unwrap()),
+                            1.0
+                        );
+                    }
+                    64 => {
+                        assert_eq!(
+                            f64::from_le_bytes(read.samples[0..8].try_into().unwrap()),
+                            0.0
+                        );
+                        assert_eq!(
+                            f64::from_le_bytes(read.samples[8..16].try_into().unwrap()),
+                            1.0
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(read.to_rgba16().unwrap(), bw2);
+            }
+        }
+
+        // Unsupported combinations are refused cleanly.
+        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 1, SampleFormat::Signed, &EncodeOptions::default()).is_err());
+        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 1, SampleFormat::Float, &EncodeOptions::default()).is_err());
+        assert!(encode(2, 1, &bw2, false, PixelFormat::Gray, 8, SampleFormat::Float, &EncodeOptions::default()).is_err());
+    }
+
+    #[test]
+    fn resolution_units_follow_tiff_tag_296_spec() {
+        assert_eq!(EncodeOptions::default().resolution_unit, 2);
+        let rgba = fixture(4, 4);
+        for unit in [1u16, 2, 3] {
+            let mut opts = EncodeOptions::default();
+            opts.resolution_x = 300.0;
+            opts.resolution_y = 150.0;
+            opts.resolution_unit = unit;
+            let file =
+                encode(4, 4, &rgba, false, PixelFormat::Rgb, 8, SampleFormat::Unsigned, &opts)
+                    .expect("resolution unit encodes");
+            let read = decode(&file).expect("resolution unit decodes");
+            assert_eq!(read.resolution_unit, Some(unit));
+            assert!((read.resolution_x.unwrap() - 300.0).abs() < 1e-3);
+            assert!((read.resolution_y.unwrap() - 150.0).abs() < 1e-3);
+        }
+        for bad in [0u16, 4] {
+            let mut opts = EncodeOptions::default();
+            opts.resolution_x = 72.0;
+            opts.resolution_y = 72.0;
+            opts.resolution_unit = bad;
+            assert!(
+                encode(4, 4, &rgba, false, PixelFormat::Rgb, 8, SampleFormat::Unsigned, &opts)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn effective_predictor_matches_encoded_tag_317() {
+        let rgba = fixture(8, 4);
+        for (compression, bits, sample_format, want_tag) in [
+            (Compression::None, 16u16, SampleFormat::Unsigned, 1u16),
+            (Compression::PackBits, 16, SampleFormat::Unsigned, 1),
+            (Compression::Deflate, 1, SampleFormat::Unsigned, 1),
+            (Compression::Lzw, 16, SampleFormat::Unsigned, 2),
+            (Compression::Deflate, 64, SampleFormat::Signed, 2),
+            (Compression::Deflate, 64, SampleFormat::Float, 3),
+        ] {
+            let mut opts = EncodeOptions::default();
+            opts.compression = compression;
+            opts.predictor = true;
+            let file = encode(8, 4, &rgba, false, PixelFormat::Rgb, bits, sample_format, &opts)
+                .expect("encodes");
+            let read = decode(&file).expect("decodes");
+            assert_eq!(read.predictor_tag, want_tag);
+            assert_eq!(read.predictor, want_tag != 1);
+            assert_eq!(opts.effective_predictor_tag(bits, sample_format), want_tag);
+            assert_eq!(opts.effective_predictor(bits, sample_format), want_tag != 1);
+        }
+    }
+
+    #[test]
+    fn decode_refuses_overflowing_offsets_instead_of_wrapping() {
+        // BigTIFF with IFD offset u64::MAX must return Err, not wrap or panic.
+        let mut big = Vec::new();
+        big.extend_from_slice(b"II");
+        big.extend_from_slice(&43u16.to_le_bytes());
+        big.extend_from_slice(&8u16.to_le_bytes());
+        big.extend_from_slice(&0u16.to_le_bytes());
+        big.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode(&big).is_err());
+
+        // Classic TIFF with strip offset + length past EOF must return Err.
+        let rgba = fixture(4, 4);
+        let mut valid = encode(
+            4,
+            4,
+            &rgba,
+            false,
+            PixelFormat::Gray,
+            8,
+            SampleFormat::Unsigned,
+            &EncodeOptions::default(),
+        )
+        .unwrap();
+        // Truncate the strip payload at the end.
+        valid.truncate(valid.len() - 4);
+        assert!(decode(&valid).is_err());
     }
 }

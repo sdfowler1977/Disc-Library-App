@@ -494,8 +494,9 @@ fn canonical_codes(lengths: &[u8]) -> Vec<u16> {
 }
 
 /// A Huffman table built by merging the two cheapest subtrees until one tree
-/// remains. Ties break on the symbol index, so the result is deterministic.
-fn build_huffman(frequencies: &[u32]) -> HuffmanTable {
+/// remains, length-limited to `max_bits` via Kraft-preserving redistribution.
+/// Ties break on the symbol index, so the result is deterministic.
+fn build_huffman_limited(frequencies: &[u32], max_bits: u8) -> HuffmanTable {
     let mut lengths = vec![0u8; frequencies.len()];
     let live: Vec<usize> = (0..frequencies.len()).filter(|&i| frequencies[i] > 0).collect();
     match live.len() {
@@ -553,10 +554,52 @@ fn build_huffman(frequencies: &[u32]) -> HuffmanTable {
         stack.push((node.left as usize, depth + 1));
         stack.push((node.right as usize, depth + 1));
     }
+    let mut clamped = false;
+    for &sym in &live {
+        if lengths[sym] > max_bits {
+            lengths[sym] = max_bits;
+            clamped = true;
+        }
+    }
+    if clamped {
+        let target = 1u64 << max_bits;
+        let mut kraft: u64 = live
+            .iter()
+            .map(|&sym| 1u64 << (max_bits - lengths[sym]))
+            .sum();
+        while kraft > target {
+            let chosen = live
+                .iter()
+                .copied()
+                .filter(|&sym| lengths[sym] < max_bits)
+                .max_by_key(|&sym| (lengths[sym], std::cmp::Reverse(frequencies[sym])))
+                .expect("at least one symbol is shorter than max_bits");
+            lengths[chosen] += 1;
+            kraft -= 1u64 << (max_bits - lengths[chosen]);
+        }
+        while kraft < target {
+            let deficit = target - kraft;
+            let Some(chosen) = live
+                .iter()
+                .copied()
+                .filter(|&sym| lengths[sym] > 1 && (1u64 << (max_bits - lengths[sym])) <= deficit)
+                .max_by_key(|&sym| (frequencies[sym], std::cmp::Reverse(lengths[sym])))
+            else {
+                break;
+            };
+            kraft += 1u64 << (max_bits - lengths[chosen]);
+            lengths[chosen] -= 1;
+        }
+    }
     HuffmanTable {
         codes: canonical_codes(&lengths),
         lengths,
     }
+}
+
+/// Build a 15-bit-limited Deflate Huffman table.
+fn build_huffman(frequencies: &[u32]) -> HuffmanTable {
+    build_huffman_limited(frequencies, 15)
 }
 
 /// The fixed literal/length and distance tables the standard defines.
@@ -770,7 +813,9 @@ fn write_dynamic_header(sink: &mut BitSink, lengths: &HuffmanTable, distances: &
     for &(symbol, _) in symbols.iter() {
         frequency[symbol as usize] += 1;
     }
-    let tree = build_huffman(&frequency);
+    // Code-length Huffman code lengths are encoded in 3 bits (RFC 1951), so
+    // the code-length tree must be limited to at most 7 bits.
+    let tree = build_huffman_limited(&frequency, 7);
     let mut count = 19;
     while count > 4 && tree.lengths[CODE_LENGTH_ORDER[count - 1]] == 0 {
         count -= 1;
@@ -952,7 +997,6 @@ mod tests {
         assert_eq!(round_trip(&data, 6), data);
     }
 
-    #[test]
     #[test]
     fn huffman_tables_stay_within_fifteen_bits() {
         // A strongly skewed distribution is the case that can overflow the

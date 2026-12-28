@@ -932,7 +932,11 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             u32::from_be_bytes([b[0], b[1], b[2], b[3]])
         })
     };
-    if r16(2)? != 42 {
+    let magic = r16(2)?;
+    if magic == 43 {
+        return decode_extended_tiff_bytes(data, resident);
+    }
+    if magic != 42 {
         return Err("Unsupported TIFF magic version".into());
     }
     let ifd_off = r32(4)? as usize;
@@ -949,6 +953,7 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     let mut strip_counts: Vec<usize> = Vec::new();
     let mut planar_config = 1u16;
     let mut predictor = 1u16;
+    let mut sample_format = 1u16;
     let mut color_map: Vec<u16> = Vec::new();
 
     let read_nums = |ty: u16, cnt: usize, val_off: usize| -> Result<Vec<u32>, String> {
@@ -997,18 +1002,21 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
             284 => planar_config = first as u16,
             317 => predictor = first as u16,
             320 => color_map = vals.iter().map(|&v| v as u16).collect(),
+            339 => sample_format = first as u16,
             _ => {}
         }
     }
     if width == 0 || height == 0 || strip_offsets.is_empty() {
         return Err("Invalid TIFF image geometry or strip table".into());
     }
-    if planar_config != 1 {
-        return Err("Planar TIFF (PlanarConfiguration=2) is unsupported".into());
-    }
     let bps = bits_per_sample.first().copied().unwrap_or(8);
-    if !matches!(bps, 8 | 16) {
-        return Err(format!("Unsupported TIFF bit depth {bps}"));
+    if planar_config != 1
+        || sample_format != 1
+        || !matches!(bps, 8 | 16)
+        || photometric == 5
+        || predictor == 3
+    {
+        return decode_extended_tiff_bytes(data, resident);
     }
     let bytes_per_sample = usize::from(bps / 8);
     let row_bytes = width * samples_per_pixel * bytes_per_sample;
@@ -1190,6 +1198,58 @@ pub fn decode_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
     FrameData::from_leased_rgba16(
         width as u32,
         height as u32,
+        rgba16,
+        bit_depth,
+        has_alpha,
+        ColorMetadata::default(),
+        media,
+        resident,
+    )
+}
+
+/// Decode extended TIFF features (BigTIFF, signed/floating-point SampleFormat
+/// tag 339, 1/32/64-bit depths, planar layout, Predictor = 3, CMYK) into
+/// budgeted 16-bit RGBA [`FrameData`].
+fn decode_extended_tiff_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
+    let picture = crate::tiff::decode(data)?;
+    let pixels = (picture.width as usize)
+        .checked_mul(picture.height as usize)
+        .ok_or("TIFF dimensions overflow")?;
+    let samples_len = pixels
+        .checked_mul(4)
+        .ok_or("TIFF RGBA16 buffer size overflow")?;
+    let mut rgba16 = reserve_u16_buffer(samples_len, resident)?;
+    let converted = picture.to_rgba16()?;
+    if converted.len() != samples_len {
+        return Err("TIFF decoded RGBA16 size mismatch".into());
+    }
+    rgba16.copy_from_slice(&converted);
+    let has_alpha = picture.extra_samples_alpha
+        || (picture.photometric != 5 && matches!(picture.samples_per_pixel, 2 | 4));
+    let bit_depth = picture.bits_per_sample.min(16).max(8) as u8;
+    let codec = match (picture.sample_format, picture.bits_per_sample, has_alpha) {
+        (crate::tiff::SampleFormat::Float, _, true) => "tiff_float_rgba",
+        (crate::tiff::SampleFormat::Float, _, false) => "tiff_float_rgb",
+        (crate::tiff::SampleFormat::Signed, _, true) => "tiff_signed_rgba",
+        (crate::tiff::SampleFormat::Signed, _, false) => "tiff_signed_rgb",
+        (_, 1, _) => "tiff_1bit",
+        (_, 16 | 32 | 64, true) => "tiff_rgba16",
+        (_, 16 | 32 | 64, false) => "tiff_rgb16",
+        (_, _, true) => "tiff_rgba8",
+        (_, _, false) => "tiff_rgb8",
+    };
+    let media = MediaMetadata {
+        kind: "image".to_owned(),
+        container: "tiff".to_owned(),
+        codec: codec.to_owned(),
+        bit_depth,
+        channels: if has_alpha { 4 } else { 3 },
+        has_alpha,
+        ..Default::default()
+    };
+    FrameData::from_leased_rgba16(
+        picture.width,
+        picture.height,
         rgba16,
         bit_depth,
         has_alpha,
@@ -2581,6 +2641,17 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         return Err(format!("Unsupported VP8L version {version}"));
     }
 
+    let pixels = decode_vp8l_pixels(br, orig_w, orig_h, resident)?;
+    vp8l_frame(pixels, orig_w, orig_h, has_alpha, resident)
+}
+
+// Compressed ALPH uses the same image stream, with dimensions supplied by VP8.
+fn decode_vp8l_pixels(
+    mut br: Vp8lBits<'_>,
+    orig_w: usize,
+    orig_h: usize,
+    resident: usize,
+) -> Result<LeasedU32, String> {
     let mut cur_w = orig_w;
     let mut transforms = Vec::new();
     while br.read_bits(1)? == 1 {
@@ -2720,6 +2791,16 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
         }
     }
 
+    Ok(pixels)
+}
+
+fn vp8l_frame(
+    pixels: LeasedU32,
+    orig_w: usize,
+    orig_h: usize,
+    has_alpha: bool,
+    resident: usize,
+) -> Result<FrameData, String> {
     let mut rgba16 = reserve_u16_buffer(orig_w * orig_h * 4, resident)?;
     for (i, &argb) in pixels.iter().take(orig_w * orig_h).enumerate() {
         let a = ((argb >> 24) & 0xFF) as u16;
@@ -2753,11 +2834,51 @@ pub fn decode_vp8l_chunk(chunk: &[u8], resident: usize) -> Result<FrameData, Str
     )
 }
 
+fn apply_webp_alpha(
+    chunk: &[u8],
+    rgba: &mut [u16],
+    width: usize,
+    height: usize,
+    resident: usize,
+) -> Result<(), String> {
+    let (&flags, payload) = chunk.split_first().ok_or("Empty WebP alpha chunk")?;
+    if flags & 0xc0 != 0 || (flags >> 4) & 3 > 1 {
+        return Err("Invalid WebP alpha flags".into());
+    }
+    let pixels = match flags & 3 {
+        0 if payload.len() == width * height => None,
+        0 => return Err("WebP alpha plane size mismatch".into()),
+        1 => Some(decode_vp8l_pixels(Vp8lBits::new(payload), width, height, resident)?),
+        _ => return Err("Unknown WebP alpha compression".into()),
+    };
+    let filter = (flags >> 2) & 3;
+    for i in 0..width * height {
+        let residual = match &pixels {
+            Some(argb) => (argb[i] >> 8) as u8,
+            None => payload[i],
+        };
+        let alpha = |j: usize| (rgba[j * 4 + 3] >> 8) as u8;
+        let prediction = match filter {
+            _ if i == 0 => 0,
+            0 => 0,
+            _ if i < width => alpha(i - 1),
+            _ if i % width == 0 => alpha(i - width),
+            1 => alpha(i - 1),
+            2 => alpha(i - width),
+            _ => (i16::from(alpha(i - 1)) + i16::from(alpha(i - width))
+                - i16::from(alpha(i - width - 1))).clamp(0, 255) as u8,
+        };
+        rgba[i * 4 + 3] = u16::from(residual.wrapping_add(prediction)) * 257;
+    }
+    Ok(())
+}
+
 /// Decode a RIFF WebP still (`VP8L` lossless or `VP8 ` lossy keyframe).
 pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, String> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return Err("Invalid WebP RIFF header".into());
     }
+    let mut alpha = None;
     let mut pos = 12usize;
     while pos + 8 <= data.len() {
         let fourcc = &data[pos..pos + 4];
@@ -2768,6 +2889,9 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
         }
         let payload = &data[pos..pos + clen];
         pos += clen + (clen & 1);
+        if fourcc == b"ALPH" && alpha.replace(payload).is_some() {
+            return Err("Duplicate WebP alpha chunk".into());
+        }
         if fourcc == b"VP8L" {
             return decode_vp8l_chunk(payload, resident);
         }
@@ -2781,16 +2905,20 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 range: "limited".to_owned(),
                 ..Default::default()
             };
-            let rgba16 = crate::preview_media_io::yuv420p_to_rgba16_leased(
+            let mut rgba16 = crate::preview_media_io::yuv420p_to_rgba16_leased(
                 &y, &u, &v, w, h, &color, resident,
             )?;
+            drop((y, u, v));
+            if let Some(chunk) = alpha {
+                apply_webp_alpha(chunk, &mut rgba16, w, h, resident)?;
+            }
             let media = MediaMetadata {
                 kind: "image".to_owned(),
                 container: "webp".to_owned(),
                 codec: "vp8".to_owned(),
                 bit_depth: 8,
-                channels: 3,
-                has_alpha: false,
+                channels: if alpha.is_some() { 4 } else { 3 },
+                has_alpha: alpha.is_some(),
                 ..Default::default()
             };
             return FrameData::from_leased_rgba16(
@@ -2798,7 +2926,7 @@ pub fn decode_webp_bytes(data: &[u8], resident: usize) -> Result<FrameData, Stri
                 h as u32,
                 rgba16,
                 8,
-                false,
+                alpha.is_some(),
                 color,
                 media,
                 resident,
