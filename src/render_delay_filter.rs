@@ -150,6 +150,74 @@ impl RenderDelaySpec {
         Ok(())
     }
 
+    /// Estimate how many frames this delay window holds at once.
+    pub fn estimated_queued_frames(&self) -> Option<u64> {
+        if !self.is_effective() {
+            return Some(0);
+        }
+        match self.unit {
+            DelayUnit::Frames => Some(self.delay_frames),
+            DelayUnit::Milliseconds => {
+                if self.frame_rate_num == 0 || self.frame_rate_den == 0 {
+                    return None;
+                }
+                let numerator = u128::from(self.delay_ms)
+                    .checked_mul(u128::from(self.frame_rate_num))?;
+                let denominator = 1_000u128.checked_mul(u128::from(self.frame_rate_den))?;
+                let frames = numerator.div_ceil(denominator);
+                u64::try_from(frames).ok()
+            }
+        }
+    }
+
+    /// Estimate the resident memory footprint of one source carrying this
+    /// delay for frames of `frame_bytes` bytes each.
+    pub fn estimated_bytes(&self, frame_bytes: u64) -> Option<u64> {
+        if !self.is_effective() || frame_bytes == 0 {
+            return Some(0);
+        }
+        let frames = self.estimated_queued_frames()?;
+        frames.checked_mul(frame_bytes)
+    }
+
+    /// Validate that this delay fits the active R16 memory budget for
+    /// `source_count` sources of `frame_bytes` bytes per frame.
+    ///
+    /// Standard and Performance modes enforce the measured (or user-configured)
+    /// memory ceiling; YOLO mode lifts software budget caps without artificial
+    /// ceilings.
+    pub fn validate_against_budget(
+        &self,
+        frame_bytes: u64,
+        source_count: usize,
+        policy: &crate::memory_budget::BudgetPolicy,
+    ) -> R<u64> {
+        self.validate()?;
+        if !self.is_effective() || frame_bytes == 0 || source_count == 0 {
+            return Ok(0);
+        }
+        let frames = self
+            .estimated_queued_frames()
+            .ok_or("The requested render delay overflows frame-count accounting")?;
+        let per_source = frames
+            .checked_mul(frame_bytes)
+            .ok_or("The requested render delay overflows memory-budget accounting")?;
+        let total = per_source
+            .checked_mul(source_count as u64)
+            .ok_or("The requested render delay across sources overflows memory-budget accounting")?;
+        if policy.mode.is_yolo() || !policy.bounded() {
+            return Ok(total);
+        }
+        let ceiling = policy.system_ceiling();
+        if total > ceiling {
+            return Err(format!(
+                "Render delay requires an estimated {total} bytes ({frames} frames x {frame_bytes} bytes x {source_count} source(s)), exceeding the active {} memory budget ceiling ({ceiling} bytes); reduce the delay, raise memory_budget.ceiling_bytes, or switch to Performance or YOLO mode",
+                policy.mode.label()
+            ));
+        }
+        Ok(total)
+    }
+
     /// The delay as the settings registry and the wire carry it.
     pub fn to_json(&self) -> Value {
         json!({
@@ -175,19 +243,82 @@ pub struct HeldFrame<T> {
     pub payload: T,
 }
 
+/// Validate a full render delay plan (default delay plus per-source overrides)
+/// against the active R16 memory budget for frames of `frame_bytes` bytes each.
+///
+/// Standard and Performance modes enforce the measured (or user-configured)
+/// ceiling across all configured delayed sources; YOLO mode lifts software
+/// budget caps.
+pub fn validate_delay_plan_against_budget(
+    default: &RenderDelaySpec,
+    sources: &BTreeMap<String, RenderDelaySpec>,
+    frame_bytes: u64,
+    policy: &crate::memory_budget::BudgetPolicy,
+) -> R<u64> {
+    default.validate()?;
+    let mut total: u64 = 0;
+    let mut active_sources: u64 = 0;
+    if default.is_effective() {
+        let est = default
+            .estimated_bytes(frame_bytes)
+            .ok_or("The default render delay overflows memory-budget accounting")?;
+        total = total
+            .checked_add(est)
+            .ok_or("The combined render delay overflows memory-budget accounting")?;
+        active_sources += 1;
+    }
+    for (id, spec) in sources {
+        spec.validate()?;
+        if spec.is_effective() {
+            let est = spec.estimated_bytes(frame_bytes).ok_or_else(|| {
+                format!("The render delay for {id} overflows memory-budget accounting")
+            })?;
+            total = total
+                .checked_add(est)
+                .ok_or("The combined render delay overflows memory-budget accounting")?;
+            active_sources += 1;
+        }
+    }
+    if policy.mode.is_yolo() || !policy.bounded() || frame_bytes == 0 || active_sources == 0 {
+        return Ok(total);
+    }
+    let ceiling = policy.system_ceiling();
+    if total > ceiling {
+        return Err(format!(
+            "Configured render delays require an estimated {total} bytes across {active_sources} delayed source slot(s), exceeding the active {} memory budget ceiling ({ceiling} bytes); reduce the delay, raise memory_budget.ceiling_bytes, or switch to Performance or YOLO mode",
+            policy.mode.label()
+        ));
+    }
+    Ok(total)
+}
+
 /// The holdback queue of one source.
 ///
 /// The queue holds the frames that are not due yet. A frame is due once the
 /// clock has reached its timestamp plus the delay; the due frame is released
 /// and the frames before it are stale, so they are released with it rather
 /// than piling up behind a source that outruns the compositor.
+///
+/// Resident bytes are pinned in the process-wide R16 memory budget ledger via
+/// [`crate::memory_budget::BudgetLease`]: Standard and Performance modes keep
+/// held frames within measured headroom (evicting oldest held frames or
+/// returning a truthful allocation-failure error without disturbing retained
+/// frames), while YOLO mode lifts software budget caps while keeping fallible
+/// allocation checks intact.
 pub struct RenderDelayBuffer<T> {
+    // Declared before `lease` so queued frame payloads always free their heap
+    // memory before the ledger reservation is released on drop.
     queue: VecDeque<HeldFrame<T>>,
+    lease: crate::memory_budget::BudgetLease,
+    budget_epoch: u64,
     spec: RenderDelaySpec,
     newest_pts: Option<u64>,
     released: u64,
     released_bytes: u64,
     dropped: u64,
+    budget_evicted: u64,
+    allocation_failures: u64,
+    last_budget_error: Option<String>,
     peak_frames: usize,
     peak_bytes: u64,
     buffered_bytes: u64,
@@ -198,14 +329,100 @@ impl<T> RenderDelayBuffer<T> {
     pub fn new(spec: RenderDelaySpec) -> Self {
         Self {
             queue: VecDeque::new(),
+            lease: crate::memory_budget::BudgetLease::empty(),
+            budget_epoch: crate::memory_budget::budget_config_epoch(),
             spec,
             newest_pts: None,
             released: 0,
             released_bytes: 0,
             dropped: 0,
+            budget_evicted: 0,
+            allocation_failures: 0,
+            last_budget_error: None,
             peak_frames: 0,
             peak_bytes: 0,
             buffered_bytes: 0,
+        }
+    }
+
+    fn slot_bytes(cap: usize) -> Option<u64> {
+        (cap as u64).checked_mul(std::mem::size_of::<HeldFrame<T>>() as u64)
+    }
+
+    fn resident_bytes_for(buffered_bytes: u64, cap: usize) -> Option<u64> {
+        buffered_bytes.checked_add(Self::slot_bytes(cap)?)
+    }
+
+    fn current_resident_bytes(&self) -> u64 {
+        Self::resident_bytes_for(self.buffered_bytes, self.queue.capacity()).unwrap_or(u64::MAX)
+    }
+
+    fn available_for_this_lease(&self) -> u64 {
+        let fresh = crate::memory_budget::measure_system();
+        let mut ledger = crate::memory_budget::shared_ledger()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        ledger.refresh_host_capacity(fresh);
+        ledger.available_system_for_pinned(self.lease.reserved_bytes())
+    }
+
+    fn sync_lease_after_shrink(&mut self) {
+        if self.queue.is_empty() && self.buffered_bytes == 0 {
+            if self.queue.capacity() > 0 {
+                self.queue = VecDeque::new();
+            }
+            self.lease.release();
+            return;
+        }
+        let target = self.current_resident_bytes();
+        if self.lease.resize("render_delay", target, false).is_err() {
+            // Active budget was tightened below what remains resident.
+            self.enforce_budget();
+        }
+    }
+
+    /// Reconcile retained frames with the active R16 memory budget policy
+    /// (for example after switching from Performance/YOLO to Standard or
+    /// lowering `memory_budget.ceiling_bytes`).
+    pub fn enforce_budget(&mut self) {
+        self.budget_epoch = crate::memory_budget::budget_config_epoch();
+        if crate::memory_budget::shared_mode().is_yolo() {
+            self.lease.release();
+            return;
+        }
+        if self.queue.is_empty() && self.buffered_bytes == 0 {
+            self.queue = VecDeque::new();
+            self.lease.release();
+            return;
+        }
+        // Release and re-acquire so a tightened ceiling is always checked even
+        // when our byte count did not change.
+        self.lease.release();
+        loop {
+            let live = self.current_resident_bytes();
+            if live == 0 {
+                self.lease.release();
+                return;
+            }
+            match self.lease.resize("render_delay", live, false) {
+                Ok(()) => return,
+                Err(err) => {
+                    self.last_budget_error = Some(err);
+                    if let Some(evicted) = self.queue.pop_front() {
+                        self.buffered_bytes = self.buffered_bytes.saturating_sub(evicted.bytes);
+                        self.dropped += 1;
+                        self.budget_evicted += 1;
+                        if self.queue.is_empty() {
+                            self.queue = VecDeque::new();
+                        }
+                    } else {
+                        self.queue = VecDeque::new();
+                        self.buffered_bytes = 0;
+                        self.lease.release();
+                        return;
+                    }
+                }
+            }
         }
     }
 
@@ -221,25 +438,199 @@ impl<T> RenderDelayBuffer<T> {
     /// nothing because the holder stops consulting the buffer.
     pub fn set_spec(&mut self, spec: RenderDelaySpec) {
         self.spec = spec;
+        if !spec.is_effective() {
+            self.clear();
+        } else if self.budget_epoch != crate::memory_budget::budget_config_epoch() {
+            self.enforce_budget();
+        }
+    }
+
+    /// Hold a frame back under the active R16 memory budget with truthful
+    /// allocation-failure recovery.
+    ///
+    /// - Returns `Ok(false)` when `pts_ms` is not newer than the newest held
+    ///   frame (deduplicating static/repeated pictures).
+    /// - Returns `Ok(true)` when the frame is admitted (after evicting oldest
+    ///   held frames if needed to remain within the Standard or Performance
+    ///   budget).
+    /// - Returns `Err(reason)` when the frame cannot fit in the active budget
+    ///   even after eviction or when memory allocation fails; previously held
+    ///   frames remain undisturbed.
+    pub fn try_push(&mut self, pts_ms: u64, bytes: u64, payload: T) -> R<bool> {
+        if self.budget_epoch != crate::memory_budget::budget_config_epoch() {
+            self.enforce_budget();
+        }
+        if self.newest_pts.is_some_and(|newest| pts_ms <= newest) {
+            return Ok(false);
+        }
+        let Some(next_buffered) = self.buffered_bytes.checked_add(bytes) else {
+            let msg = "Render delay buffer byte count overflows memory accounting".to_owned();
+            self.allocation_failures += 1;
+            self.last_budget_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let growing = self.queue.len() == self.queue.capacity();
+        let est_cap = if growing {
+            self.queue
+                .capacity()
+                .checked_mul(2)
+                .unwrap_or_else(|| self.queue.len().saturating_add(1))
+                .max(self.queue.len().saturating_add(1))
+        } else {
+            self.queue.capacity()
+        };
+        let Some(est_total) = Self::resident_bytes_for(next_buffered, est_cap) else {
+            let msg = "Render delay buffer resident size overflows memory accounting".to_owned();
+            self.allocation_failures += 1;
+            self.last_budget_error = Some(msg.clone());
+            return Err(msg);
+        };
+
+        let prev_live = self.current_resident_bytes();
+        let mut payload_opt = Some(payload);
+
+        // Fast path: reserve estimated live resident bytes and try to push.
+        let fast_err = match self.lease.resize("render_delay", est_total, false) {
+            Ok(()) => {
+                if let Err(err) = self.queue.try_reserve(1) {
+                    let _ = self.lease.resize("render_delay", prev_live, false);
+                    let msg = format!("Could not allocate render delay queue slot: {err}");
+                    self.allocation_failures += 1;
+                    self.last_budget_error = Some(msg.clone());
+                    return Err(msg);
+                }
+                let item = payload_opt.take().expect("payload present");
+                self.queue.push_back(HeldFrame {
+                    pts_ms,
+                    bytes,
+                    payload: item,
+                });
+                let live_total = Self::resident_bytes_for(next_buffered, self.queue.capacity())
+                    .unwrap_or(u64::MAX);
+                match self.lease.resize("render_delay", live_total, false) {
+                    Ok(()) => {
+                        self.newest_pts = Some(pts_ms);
+                        self.buffered_bytes = next_buffered;
+                        self.peak_frames = self.peak_frames.max(self.queue.len());
+                        self.peak_bytes = self.peak_bytes.max(self.buffered_bytes);
+                        return Ok(true);
+                    }
+                    Err(err) => {
+                        // Allocator rounded VecDeque capacity above est_cap and
+                        // crossed the active ceiling; undo and fall through to
+                        // eviction recovery.
+                        if let Some(popped) = self.queue.pop_back() {
+                            payload_opt = Some(popped.payload);
+                        }
+                        let _ = self.lease.resize("render_delay", prev_live, false);
+                        err
+                    }
+                }
+            }
+            Err(err) => err,
+        };
+
+        // Recovery path (Standard/Performance budget reached): verify whether
+        // this single frame can fit even after evicting oldest held frames so
+        // an oversized frame never destroys already-resident pictures.
+        let Some(min_one_frame) = Self::resident_bytes_for(bytes, 1) else {
+            let msg = "Render delay frame size overflows memory accounting".to_owned();
+            self.allocation_failures += 1;
+            self.last_budget_error = Some(msg.clone());
+            return Err(msg);
+        };
+        let max_avail = self.available_for_this_lease();
+        if self.queue.is_empty() || min_one_frame > max_avail {
+            self.allocation_failures += 1;
+            self.last_budget_error = Some(fast_err.clone());
+            return Err(fast_err);
+        }
+
+        // Evict oldest held frames until the incoming frame fits within the
+        // measured memory budget.
+        let mut last_err = fast_err;
+        while let Some(evicted) = self.queue.pop_front() {
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(evicted.bytes);
+            self.dropped += 1;
+            self.budget_evicted += 1;
+            drop(evicted);
+            if self.queue.is_empty() {
+                self.queue = VecDeque::new();
+            }
+            let Some(cand_buffered) = self.buffered_bytes.checked_add(bytes) else {
+                self.sync_lease_after_shrink();
+                let msg = "Render delay buffer byte count overflows memory accounting".to_owned();
+                self.allocation_failures += 1;
+                self.last_budget_error = Some(msg.clone());
+                return Err(msg);
+            };
+            let cand_cap = if self.queue.len() == self.queue.capacity() {
+                self.queue
+                    .capacity()
+                    .checked_mul(2)
+                    .unwrap_or_else(|| self.queue.len().saturating_add(1))
+                    .max(self.queue.len().saturating_add(1))
+            } else {
+                self.queue.capacity()
+            };
+            let cand_total =
+                Self::resident_bytes_for(cand_buffered, cand_cap).unwrap_or(u64::MAX);
+            // Release down before testing admission if we emptied the queue,
+            // otherwise try resizing directly to cand_total.
+            match self.lease.resize("render_delay", cand_total, false) {
+                Ok(()) => {
+                    if let Err(err) = self.queue.try_reserve(1) {
+                        self.sync_lease_after_shrink();
+                        let msg = format!("Could not allocate render delay queue slot: {err}");
+                        self.allocation_failures += 1;
+                        self.last_budget_error = Some(msg.clone());
+                        return Err(msg);
+                    }
+                    let item = payload_opt.take().expect("payload present");
+                    self.queue.push_back(HeldFrame {
+                        pts_ms,
+                        bytes,
+                        payload: item,
+                    });
+                    let live_total =
+                        Self::resident_bytes_for(cand_buffered, self.queue.capacity())
+                            .unwrap_or(u64::MAX);
+                    match self.lease.resize("render_delay", live_total, false) {
+                        Ok(()) => {
+                            self.newest_pts = Some(pts_ms);
+                            self.buffered_bytes = cand_buffered;
+                            self.peak_frames = self.peak_frames.max(self.queue.len());
+                            self.peak_bytes = self.peak_bytes.max(self.buffered_bytes);
+                            return Ok(true);
+                        }
+                        Err(err) => {
+                            if let Some(popped) = self.queue.pop_back() {
+                                payload_opt = Some(popped.payload);
+                            }
+                            last_err = err;
+                        }
+                    }
+                }
+                Err(err) => {
+                    last_err = err;
+                }
+            }
+        }
+
+        // Queue is now empty; release its lease and report truthful failure.
+        self.queue = VecDeque::new();
+        self.buffered_bytes = 0;
+        self.lease.release();
+        self.allocation_failures += 1;
+        self.last_budget_error = Some(last_err.clone());
+        Err(last_err)
     }
 
     /// Hold a frame back. A frame that is not newer than the newest held one
     /// is refused: a source that keeps handing out its current picture does
     /// not fill the queue with copies of it.
     pub fn push(&mut self, pts_ms: u64, bytes: u64, payload: T) -> bool {
-        if self.newest_pts.is_some_and(|newest| pts_ms <= newest) {
-            return false;
-        }
-        self.newest_pts = Some(pts_ms);
-        self.buffered_bytes = self.buffered_bytes.saturating_add(bytes);
-        self.queue.push_back(HeldFrame {
-            pts_ms,
-            bytes,
-            payload,
-        });
-        self.peak_frames = self.peak_frames.max(self.queue.len());
-        self.peak_bytes = self.peak_bytes.max(self.buffered_bytes);
-        true
+        self.try_push(pts_ms, bytes, payload).unwrap_or(false)
     }
 
     /// The frame that is due at `now_ms`, when one is due.
@@ -248,17 +639,18 @@ impl<T> RenderDelayBuffer<T> {
     /// so they are released with it and counted as dropped. A source that
     /// keeps up with the compositor releases exactly one frame per call.
     pub fn take_due(&mut self, now_ms: u64) -> Option<HeldFrame<T>> {
+        if self.budget_epoch != crate::memory_budget::budget_config_epoch() {
+            self.enforce_budget();
+        }
         let delay = self.spec.effective_delay_ms();
         let due = self
             .queue
             .iter()
             .rposition(|held| held.pts_ms.saturating_add(delay) <= now_ms)?;
         let mut dropped = 0u64;
-        let mut dropped_bytes = 0u64;
         for _ in 0..due {
             if let Some(stale) = self.queue.pop_front() {
                 dropped += 1;
-                dropped_bytes = dropped_bytes.saturating_add(stale.bytes);
                 self.buffered_bytes = self.buffered_bytes.saturating_sub(stale.bytes);
             }
         }
@@ -267,6 +659,7 @@ impl<T> RenderDelayBuffer<T> {
         self.buffered_bytes = self.buffered_bytes.saturating_sub(frame.bytes);
         self.released += 1;
         self.released_bytes = self.released_bytes.saturating_add(frame.bytes);
+        self.sync_lease_after_shrink();
         Some(frame)
     }
 
@@ -278,6 +671,11 @@ impl<T> RenderDelayBuffer<T> {
     /// The bytes waiting to be due.
     pub fn buffered_bytes(&self) -> u64 {
         self.buffered_bytes
+    }
+
+    /// The bytes currently pinned in the shared R16 residency ledger for this queue.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.lease.reserved_bytes()
     }
 
     /// The most frames this buffer held at once.
@@ -300,16 +698,34 @@ impl<T> RenderDelayBuffer<T> {
         self.released_bytes
     }
 
-    /// The frames released as stale because the clock had passed them.
+    /// The frames released as stale or evicted under memory pressure.
     pub fn dropped_frames(&self) -> u64 {
         self.dropped
     }
 
+    /// The frames evicted from the front of the queue to remain within the
+    /// active R16 memory budget.
+    pub fn budget_evicted_frames(&self) -> u64 {
+        self.budget_evicted
+    }
+
+    /// The frames that could not be admitted due to memory-budget or allocator
+    /// exhaustion.
+    pub fn allocation_failures(&self) -> u64 {
+        self.allocation_failures
+    }
+
+    /// The most recent truthful budget or allocation-failure message, if any.
+    pub fn last_budget_error(&self) -> Option<&str> {
+        self.last_budget_error.as_deref()
+    }
+
     /// Release every held frame and start over.
     pub fn clear(&mut self) {
-        self.queue.clear();
+        self.queue = VecDeque::new();
         self.buffered_bytes = 0;
         self.newest_pts = None;
+        self.lease.release();
     }
 }
 
@@ -324,10 +740,18 @@ pub struct RenderDelayReport {
     pub queued_frames: usize,
     /// The bytes waiting to be due.
     pub buffered_bytes: u64,
+    /// The bytes pinned in the shared R16 residency ledger for this source.
+    pub reserved_bytes: u64,
     /// The frames released so far.
     pub released_frames: u64,
-    /// The frames released as stale.
+    /// The frames released as stale or evicted under budget pressure.
     pub dropped_frames: u64,
+    /// The frames evicted to stay inside the active R16 memory budget.
+    pub budget_evicted_frames: u64,
+    /// The frames refused due to budget or allocator failure.
+    pub allocation_failures: u64,
+    /// The most recent truthful budget or allocation-failure message, if any.
+    pub last_budget_error: Option<String>,
 }
 
 impl RenderDelayReport {
@@ -338,8 +762,20 @@ impl RenderDelayReport {
             map.insert("source".into(), json!(self.source));
             map.insert("queued_frames".into(), json!(self.queued_frames));
             map.insert("buffered_bytes".into(), json!(self.buffered_bytes));
+            map.insert("reserved_bytes".into(), json!(self.reserved_bytes));
             map.insert("released_frames".into(), json!(self.released_frames));
             map.insert("dropped_frames".into(), json!(self.dropped_frames));
+            map.insert(
+                "budget_evicted_frames".into(),
+                json!(self.budget_evicted_frames),
+            );
+            map.insert(
+                "allocation_failures".into(),
+                json!(self.allocation_failures),
+            );
+            if let Some(error) = &self.last_budget_error {
+                map.insert("last_budget_error".into(), json!(error));
+            }
         }
         out
     }
@@ -1014,5 +1450,182 @@ mod tests {
         let json = sources_to_json(&specs).to_string();
         let read = parse_sources_json(&json).expect("the round trip");
         assert_eq!(read.get("camera:0"), specs.get("camera:0"));
+    }
+
+    #[test]
+    fn standard_budget_ceiling_is_enforced_by_the_holdback_queue() {
+        use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = Restore(memory_budget::shared_config());
+        let _ = memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 * 1024),
+            reserve: None,
+        });
+        let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(10_000));
+        for step in 0..10u64 {
+            let _ = buffer.push(step * 40, 4096, vec![step as u8; 4096]);
+        }
+        assert!(
+            buffer.buffered_bytes() <= 16 * 1024,
+            "Standard ceiling 16 KiB was bypassed: buffered {} bytes",
+            buffer.buffered_bytes()
+        );
+        assert!(
+            buffer.reserved_bytes() <= 16 * 1024 && buffer.reserved_bytes() >= buffer.buffered_bytes(),
+            "ledger reservation {} must cover buffered {} within 16 KiB",
+            buffer.reserved_bytes(),
+            buffer.buffered_bytes()
+        );
+        assert!(
+            buffer.budget_evicted_frames() > 0,
+            "evictions under Standard ceiling must be reported truthfully"
+        );
+        let status = memory_budget::shared_status();
+        assert!(
+            status.resident_system >= buffer.buffered_bytes(),
+            "shared residency ledger must account for queued frames: resident={} buffered={}",
+            status.resident_system,
+            buffer.buffered_bytes()
+        );
+        buffer.clear();
+        assert_eq!(buffer.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn oversized_frame_fails_truthfully_without_disturbing_held_frames() {
+        use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = Restore(memory_budget::shared_config());
+        let _ = memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 * 1024),
+            reserve: None,
+        });
+        let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(100));
+        assert_eq!(buffer.try_push(0, 4096, 1u32), Ok(true));
+        assert_eq!(buffer.try_push(40, 4096, 2u32), Ok(true));
+        let err = buffer
+            .try_push(80, 64 * 1024, 3u32)
+            .expect_err("frame exceeding entire Standard ceiling must fail truthfully");
+        assert!(
+            err.contains("memory budget") || err.contains("resident memory"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(buffer.allocation_failures(), 1);
+        assert!(buffer.last_budget_error().is_some());
+        // Previously held frames remain completely intact.
+        assert_eq!(buffer.queued(), 2);
+        assert_eq!(buffer.take_due(100).map(|h| h.payload), Some(1));
+        assert_eq!(buffer.take_due(140).map(|h| h.payload), Some(2));
+        assert_eq!(buffer.reserved_bytes(), 0);
+    }
+
+    #[test]
+    fn yolo_mode_lifts_software_caps_and_standard_switch_enforces_live_trim() {
+        use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = Restore(memory_budget::shared_config());
+        let _ = memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(16 * 1024),
+            reserve: None,
+        });
+        let mut buffer = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(10_000));
+        for step in 0..8u64 {
+            assert_eq!(buffer.try_push(step * 40, 4096, step), Ok(true));
+        }
+        assert_eq!(buffer.queued(), 8, "YOLO must not cap or evict queued frames");
+        assert_eq!(buffer.budget_evicted_frames(), 0);
+        assert_eq!(buffer.reserved_bytes(), 0);
+
+        // Switching back to Standard immediately trims held frames into budget.
+        let _ = memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(16 * 1024),
+            reserve: None,
+        });
+        buffer.enforce_budget();
+        assert!(
+            buffer.reserved_bytes() <= 16 * 1024 && buffer.buffered_bytes() <= 16 * 1024,
+            "switching to Standard must bring buffer within 16 KiB: reserved={} buffered={}",
+            buffer.reserved_bytes(),
+            buffer.buffered_bytes()
+        );
+        assert!(buffer.budget_evicted_frames() > 0);
+        buffer.clear();
+    }
+
+    #[test]
+    fn multiple_delayed_sources_share_one_standard_memory_budget() {
+        use crate::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = Restore(memory_budget::shared_config());
+        let ceiling = 24 * 1024;
+        let _ = memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(ceiling),
+            reserve: None,
+        });
+        let mut first = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(10_000));
+        let mut second = RenderDelayBuffer::new(RenderDelaySpec::milliseconds(10_000));
+        for step in 0..6u64 {
+            let _ = first.try_push(step * 40, 4096, step);
+            let _ = second.try_push(step * 40, 4096, step);
+        }
+        let combined = first.reserved_bytes() + second.reserved_bytes();
+        assert!(
+            combined <= ceiling,
+            "combined delayed sources ({combined} B) must stay within shared ceiling ({ceiling} B)"
+        );
+        first.clear();
+        second.clear();
+    }
+
+    #[test]
+    fn spec_and_plan_budget_validation_respects_standard_performance_and_yolo() {
+        use crate::memory_budget::{BudgetPolicy, MemoryCapacity, ResourceMode};
+        const GIB: u64 = 1 << 30;
+        let cap = MemoryCapacity::new(32 * GIB, 24 * GIB, 0, 0, false);
+        let standard = BudgetPolicy::new(ResourceMode::Standard, cap); // 16 GiB
+        let performance = BudgetPolicy::new(ResourceMode::Performance, cap); // 30 GiB
+        let yolo = BudgetPolicy::new(ResourceMode::Yolo, cap); // Unbounded
+
+        // 2000 frames at 10 MiB = 20 GiB: exceeds Standard (16 GiB), fits Performance (30 GiB), fits YOLO.
+        let frame_bytes = 10 * (1 << 20);
+        let spec = RenderDelaySpec::frames(2_000, 30, 1);
+        assert!(spec.validate_against_budget(frame_bytes, 1, &standard).is_err());
+        assert!(spec.validate_against_budget(frame_bytes, 1, &performance).is_ok());
+        assert!(spec.validate_against_budget(frame_bytes, 1, &yolo).is_ok());
+
+        // 4000 frames at 10 MiB = 40 GiB: exceeds both Standard and Performance, fits YOLO.
+        let huge = RenderDelaySpec::frames(4_000, 30, 1);
+        assert!(huge.validate_against_budget(frame_bytes, 1, &standard).is_err());
+        assert!(huge.validate_against_budget(frame_bytes, 1, &performance).is_err());
+        assert!(huge.validate_against_budget(frame_bytes, 1, &yolo).is_ok());
     }
 }

@@ -1883,4 +1883,302 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// Applying a global default render delay to a multi-layer scene containing
+    /// a static ColorSource backdrop and a real product-encoded MP4 foreground
+    /// keeps the static color layer visible on every frame after release while
+    /// holding the real media pictures back by the configured delay.
+    #[test]
+    fn global_render_delay_keeps_static_color_backdrop_visible_behind_real_media() {
+        use disc_library::render_delay_filter::{self, RenderDelayControl, RenderDelaySpec};
+        use super::super::studio::sources::ColorSource;
+        use std::sync::{Arc, Mutex};
+
+        let dir = scratch_dir("render-delay-color-backdrop");
+        let source = dir.join("source.mp4");
+        let count = 20usize;
+        let step_ms = 40u64;
+        write_marked_source(&source, count, 32, 24);
+        let pictures = decoded_pictures(&source);
+        assert_eq!(pictures.len(), count);
+
+        let mut settings = EngineSettings::default();
+        settings.studio.fps = 25;
+        let mut scene = Scene::new("GlobalDelayScene", 64, 48);
+        let backdrop_color = [220, 96, 32, 255];
+        scene.layers.push(Layer::full_canvas(
+            "Backdrop",
+            SourceSpec {
+                kind: StudioSourceKind::Color,
+                id: "color:blue".to_string(),
+            },
+            64,
+            48,
+        ));
+        let mut fg = Layer::full_canvas(
+            "Foreground",
+            SourceSpec {
+                kind: StudioSourceKind::MediaFile,
+                id: PROOF_SOURCE_ID.to_string(),
+            },
+            32,
+            24,
+        );
+        fg.transform.x = 16;
+        fg.transform.y = 12;
+        scene.layers.push(fg);
+
+        let mut session = StudioSession::new(
+            &settings,
+            SceneSet {
+                scenes: vec![scene],
+                active: 0,
+            },
+        )
+        .expect("session");
+        session.registry_mut().register(
+            "color:blue",
+            Box::new(ColorSource {
+                color: backdrop_color,
+                width: 64,
+                height: 48,
+                pts_ms: 0,
+            }),
+        );
+        let decoder = Decoder::open(&source, &SourceFileKind::Mp4).expect("open");
+        session.registry_mut().register(
+            PROOF_SOURCE_ID,
+            Box::new(DecodedSource {
+                decoder,
+                pts_ms: 0,
+                step_ms,
+                drained: Rc::new(Cell::new(false)),
+                read: Rc::new(Cell::new(0)),
+            }),
+        );
+
+        // Apply a global default delay through the active RenderDelayControl
+        // across every registered source, matching recorder::apply_render_delay.
+        let control = Arc::new(Mutex::new(RenderDelayControl::new()));
+        render_delay_filter::register_active(&control);
+        let shift = 3usize;
+        assert!(render_delay_filter::apply_to_active(
+            None,
+            RenderDelaySpec::frames(shift as u64, 25, 1),
+        ));
+        let default_spec = *control.lock().unwrap().default_spec();
+        for id in session.registry_mut().ids() {
+            assert!(session.registry_mut().set_render_delay(&id, &default_spec));
+        }
+
+        for index in 0..count as u64 {
+            let result = session.step(index * step_ms, None).expect("step");
+            if index < shift as u64 {
+                assert!(
+                    picture_is_black(&result.canvas),
+                    "before delay window elapses at step {index}, canvas is black"
+                );
+                continue;
+            }
+            // Backdrop pixels outside the foreground rect must stay blue on EVERY step.
+            assert_eq!(
+                result.canvas.pixel(2, 2),
+                backdrop_color,
+                "static color backdrop vanished at step {index}"
+            );
+            assert_eq!(
+                result.canvas.pixel(60, 44),
+                backdrop_color,
+                "static color backdrop bottom-right vanished at step {index}"
+            );
+            // Foreground region matches the real decoded MP4 frame shifted by `shift`.
+            let fg_crop = result
+                .canvas
+                .crop(Rect::new(16, 12, 32, 24))
+                .expect("crop foreground");
+            let shown = closest_picture(&pictures, &fg_crop);
+            assert_eq!(
+                shown,
+                index as usize - shift,
+                "foreground at step {index} must show real MP4 frame {}",
+                index as usize - shift
+            );
+        }
+
+        let reports = session.registry_mut().render_delay_reports();
+        assert_eq!(reports.len(), 2, "both delayed sources must report status");
+        assert!(
+            reports.iter().any(|r| r.source == "color:blue" && r.reserved_bytes > 0),
+            "color backdrop hold reservation must be reported"
+        );
+        // Clearing active delay releases all held buffers.
+        assert!(render_delay_filter::clear_in_active(None));
+        let cleared = *control.lock().unwrap().default_spec();
+        for id in session.registry_mut().ids() {
+            session.registry_mut().set_render_delay(&id, &cleared);
+        }
+        assert!(session.registry_mut().render_delay_reports().is_empty());
+        render_delay_filter::clear_active(&control);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Real decoded MP4 frames pushed through DelayedFrameSource honor the
+    /// Standard memory ceiling via truthful oldest-frame eviction, while YOLO
+    /// mode lifts the software ceiling so the entire delay window is retained.
+    #[test]
+    fn real_media_render_delay_obeys_standard_memory_budget_and_yolo_lifts_cap() {
+        use disc_library::memory_budget::{self, BudgetConfig, Ceiling, ResourceMode};
+        use disc_library::render_delay_filter::RenderDelaySpec;
+
+        struct Restore(BudgetConfig);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _lock = crate::overrides::test_env_lock();
+        let _restore = Restore(memory_budget::shared_config());
+
+        let dir = scratch_dir("render-delay-budget-e2e");
+        let source = dir.join("source.mp4");
+        let count = 16usize;
+        let step_ms = 40u64;
+        // Each 64x48 BGRA frame is 12,288 bytes.
+        write_marked_source(&source, count, 64, 48);
+        let pictures = decoded_pictures(&source);
+        let frame_bytes = 64u64 * 48 * 4; // 12,288 bytes
+        // Ceiling fits ~2 frames (28 KiB), smaller than a 5-frame delay (~61 KiB).
+        let tight_ceiling = frame_bytes * 2 + 4096;
+
+        // 1. Standard mode enforces the tight ceiling without panicking or leaking.
+        let _ = memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Standard,
+            ceiling: Ceiling::Bytes(tight_ceiling),
+            reserve: None,
+        });
+        {
+            let mut settings = EngineSettings::default();
+            settings.studio.fps = 25;
+            let mut scene = Scene::new("BudgetStandard", 64, 48);
+            scene.layers.push(Layer::full_canvas(
+                "Source",
+                SourceSpec {
+                    kind: StudioSourceKind::MediaFile,
+                    id: PROOF_SOURCE_ID.to_string(),
+                },
+                64,
+                48,
+            ));
+            let mut session = StudioSession::new(
+                &settings,
+                SceneSet {
+                    scenes: vec![scene],
+                    active: 0,
+                },
+            )
+            .expect("session");
+            let decoder = Decoder::open(&source, &SourceFileKind::Mp4).expect("open");
+            session.registry_mut().register(
+                PROOF_SOURCE_ID,
+                Box::new(DecodedSource {
+                    decoder,
+                    pts_ms: 0,
+                    step_ms,
+                    drained: Rc::new(Cell::new(false)),
+                    read: Rc::new(Cell::new(0)),
+                }),
+            );
+            assert!(session.registry_mut().set_render_delay(
+                PROOF_SOURCE_ID,
+                &RenderDelaySpec::frames(5, 25, 1),
+            ));
+            for index in 0..count as u64 {
+                session.step(index * step_ms, None).expect("step survives Standard budget");
+                let report = session
+                    .registry_mut()
+                    .render_delay_reports()
+                    .into_iter()
+                    .find(|r| r.source == PROOF_SOURCE_ID)
+                    .expect("delay report");
+                assert!(
+                    report.reserved_bytes <= tight_ceiling,
+                    "Standard ceiling {tight_ceiling} exceeded at step {index}: reserved={}",
+                    report.reserved_bytes
+                );
+            }
+            let final_report = session
+                .registry_mut()
+                .render_delay_reports()
+                .into_iter()
+                .find(|r| r.source == PROOF_SOURCE_ID)
+                .expect("final report");
+            assert!(
+                final_report.budget_evicted_frames > 0,
+                "Standard ceiling must record truthful frame evictions under 5-frame delay"
+            );
+        }
+
+        // 2. YOLO mode lifts software caps so the full 5-frame delay window works intact.
+        let _ = memory_budget::apply_shared_config(BudgetConfig {
+            mode: ResourceMode::Yolo,
+            ceiling: Ceiling::Bytes(tight_ceiling),
+            reserve: None,
+        });
+        {
+            let mut settings = EngineSettings::default();
+            settings.studio.fps = 25;
+            let mut scene = Scene::new("BudgetYolo", 64, 48);
+            scene.layers.push(Layer::full_canvas(
+                "Source",
+                SourceSpec {
+                    kind: StudioSourceKind::MediaFile,
+                    id: PROOF_SOURCE_ID.to_string(),
+                },
+                64,
+                48,
+            ));
+            let mut session = StudioSession::new(
+                &settings,
+                SceneSet {
+                    scenes: vec![scene],
+                    active: 0,
+                },
+            )
+            .expect("session");
+            let decoder = Decoder::open(&source, &SourceFileKind::Mp4).expect("open");
+            session.registry_mut().register(
+                PROOF_SOURCE_ID,
+                Box::new(DecodedSource {
+                    decoder,
+                    pts_ms: 0,
+                    step_ms,
+                    drained: Rc::new(Cell::new(false)),
+                    read: Rc::new(Cell::new(0)),
+                }),
+            );
+            assert!(session.registry_mut().set_render_delay(
+                PROOF_SOURCE_ID,
+                &RenderDelaySpec::frames(5, 25, 1),
+            ));
+            for index in 0..count as u64 {
+                let result = session.step(index * step_ms, None).expect("step in YOLO");
+                if index >= 5 {
+                    let shown = closest_picture(&pictures, &result.canvas);
+                    assert_eq!(shown, index as usize - 5);
+                }
+            }
+            let report = session
+                .registry_mut()
+                .render_delay_reports()
+                .into_iter()
+                .find(|r| r.source == PROOF_SOURCE_ID)
+                .expect("yolo report");
+            assert_eq!(
+                report.budget_evicted_frames, 0,
+                "YOLO must never apply software budget evictions"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

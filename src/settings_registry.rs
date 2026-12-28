@@ -2954,27 +2954,39 @@ pub fn render_delay_spec(
     let enabled = registry
         .get_bool("render_delay.enabled")
         .map_err(|err| err.to_string())?;
-    let delay_ms = registry
-        .get_int("render_delay.delay_ms")
-        .map_err(|err| err.to_string())?
-        .max(0) as u64;
-    let delay_frames = registry
-        .get_int("render_delay.delay_frames")
-        .map_err(|err| err.to_string())?
-        .max(0) as u64;
+    let delay_ms = u64::try_from(
+        registry
+            .get_int("render_delay.delay_ms")
+            .map_err(|err| err.to_string())?
+            .max(0),
+    )
+    .map_err(|_| "render_delay.delay_ms does not fit".to_owned())?;
+    let delay_frames = u64::try_from(
+        registry
+            .get_int("render_delay.delay_frames")
+            .map_err(|err| err.to_string())?
+            .max(0),
+    )
+    .map_err(|_| "render_delay.delay_frames does not fit".to_owned())?;
     let unit = DelayUnit::parse(
         &registry
             .get_text("render_delay.unit")
             .map_err(|err| err.to_string())?,
     )?;
-    let frame_rate_num = registry
-        .get_int("render_delay.frame_rate_num")
-        .map_err(|err| err.to_string())?
-        .max(1) as u32;
-    let frame_rate_den = registry
-        .get_int("render_delay.frame_rate_den")
-        .map_err(|err| err.to_string())?
-        .max(1) as u32;
+    let frame_rate_num = u32::try_from(
+        registry
+            .get_int("render_delay.frame_rate_num")
+            .map_err(|err| err.to_string())?
+            .max(1),
+    )
+    .map_err(|_| "render_delay.frame_rate_num does not fit".to_owned())?;
+    let frame_rate_den = u32::try_from(
+        registry
+            .get_int("render_delay.frame_rate_den")
+            .map_err(|err| err.to_string())?
+            .max(1),
+    )
+    .map_err(|_| "render_delay.frame_rate_den does not fit".to_owned())?;
     let spec = RenderDelaySpec {
         enabled,
         delay_ms,
@@ -2985,6 +2997,147 @@ pub fn render_delay_spec(
     };
     spec.validate()?;
     Ok(spec)
+}
+
+/// Build the R16 memory budget policy configured inside `registry` over a
+/// fresh host system-memory measurement.
+pub fn memory_budget_policy(registry: &SettingsRegistry) -> crate::memory_budget::BudgetPolicy {
+    use crate::memory_budget::{BudgetConfig, Ceiling, ResourceMode};
+    let mode = registry
+        .get_text("memory_budget.mode")
+        .ok()
+        .and_then(|raw| ResourceMode::parse(&raw))
+        .unwrap_or(ResourceMode::Standard);
+    let ceiling = match registry.get_int("memory_budget.ceiling_bytes").ok() {
+        Some(bytes) if bytes > 0 => Ceiling::Bytes(bytes as u64),
+        _ => Ceiling::Auto,
+    };
+    let reserve = registry
+        .get_int("memory_budget.reserve_bytes")
+        .ok()
+        .and_then(|bytes| u64::try_from(bytes).ok());
+    let config = BudgetConfig {
+        mode,
+        ceiling,
+        reserve,
+    };
+    config.to_policy(crate::memory_budget::measure_system())
+}
+
+/// Estimated BGRA frame byte size derived from `registry`'s base canvas
+/// dimensions (`video.canvas_width` x `video.canvas_height` x 4).
+pub fn canvas_frame_bytes(registry: &SettingsRegistry) -> u64 {
+    let width = registry
+        .get_int("video.canvas_width")
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1920);
+    let height = registry
+        .get_int("video.canvas_height")
+        .ok()
+        .and_then(|v| u64::try_from(v).ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(1080);
+    width.saturating_mul(height).saturating_mul(4)
+}
+
+fn validate_render_delay_setting(
+    registry: &SettingsRegistry,
+    field: &str,
+    value: &SettingValue,
+) -> Result<(), String> {
+    use crate::render_delay_filter::{
+        self, validate_delay_plan_against_budget, DelayUnit,
+    };
+    let policy = memory_budget_policy(registry);
+    let frame_bytes = canvas_frame_bytes(registry);
+    let mut spec = render_delay_spec(registry)?;
+    let mut sources = render_delay_sources(registry)?;
+    match field {
+        "enabled" => {
+            spec.enabled = value
+                .as_bool()
+                .ok_or("render_delay.enabled must be boolean")?;
+            if spec.enabled {
+                validate_delay_plan_against_budget(&spec, &sources, frame_bytes, &policy)?;
+            }
+        }
+        "delay_ms" => {
+            let ms = u64::try_from(
+                value
+                    .as_int()
+                    .ok_or("render_delay.delay_ms must be an integer")?,
+            )
+            .map_err(|_| "render_delay.delay_ms cannot be negative".to_owned())?;
+            spec.delay_ms = ms;
+            let mut candidate = spec;
+            candidate.enabled = true;
+            candidate.unit = DelayUnit::Milliseconds;
+            candidate.validate_against_budget(frame_bytes, 1, &policy)?;
+            if spec.enabled {
+                validate_delay_plan_against_budget(&spec, &sources, frame_bytes, &policy)?;
+            }
+        }
+        "delay_frames" => {
+            let frames = u64::try_from(
+                value
+                    .as_int()
+                    .ok_or("render_delay.delay_frames must be an integer")?,
+            )
+            .map_err(|_| "render_delay.delay_frames cannot be negative".to_owned())?;
+            spec.delay_frames = frames;
+            let mut candidate = spec;
+            candidate.enabled = true;
+            candidate.unit = DelayUnit::Frames;
+            candidate.validate_against_budget(frame_bytes, 1, &policy)?;
+            if spec.enabled {
+                validate_delay_plan_against_budget(&spec, &sources, frame_bytes, &policy)?;
+            }
+        }
+        "unit" => {
+            let raw = value
+                .as_text()
+                .ok_or("render_delay.unit must be text")?;
+            spec.unit = DelayUnit::parse(raw)?;
+            if spec.enabled {
+                validate_delay_plan_against_budget(&spec, &sources, frame_bytes, &policy)?;
+            }
+        }
+        "frame_rate_num" => {
+            spec.frame_rate_num = u32::try_from(
+                value
+                    .as_int()
+                    .ok_or("render_delay.frame_rate_num must be an integer")?,
+            )
+            .map_err(|_| "render_delay.frame_rate_num does not fit".to_owned())?;
+            spec.validate()?;
+            if spec.enabled {
+                validate_delay_plan_against_budget(&spec, &sources, frame_bytes, &policy)?;
+            }
+        }
+        "frame_rate_den" => {
+            spec.frame_rate_den = u32::try_from(
+                value
+                    .as_int()
+                    .ok_or("render_delay.frame_rate_den must be an integer")?,
+            )
+            .map_err(|_| "render_delay.frame_rate_den does not fit".to_owned())?;
+            spec.validate()?;
+            if spec.enabled {
+                validate_delay_plan_against_budget(&spec, &sources, frame_bytes, &policy)?;
+            }
+        }
+        "sources" => {
+            let raw = value
+                .as_text()
+                .ok_or("render_delay.sources must be JSON text")?;
+            sources = render_delay_filter::parse_sources_json(raw)?;
+            validate_delay_plan_against_budget(&spec, &sources, frame_bytes, &policy)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// The per-source delays the registry carries.
@@ -3366,6 +3519,16 @@ impl SettingsRegistry {
                     reason,
                 },
             )?;
+        }
+        if strict_write {
+            if let Some(field) = descriptor.key.strip_prefix("render_delay.") {
+                validate_render_delay_setting(self, field, value).map_err(|reason| {
+                    RegistryError::Refused {
+                        key: descriptor.key.to_owned(),
+                        reason,
+                    }
+                })?;
+            }
         }
         if descriptor.rule == Rule::ComputeDevice {
             if let Some(requested) = value.as_text() {

@@ -4,8 +4,10 @@
 pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
+pub use disc_library::memory_budget;
 pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
+pub use disc_library::render_delay_filter;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;
@@ -14,9 +16,6 @@ mod settings_registry;
 mod projector_limits;
 #[path = "../src/disc_filesystem.rs"]
 mod disc_filesystem;
-#[path = "../src/render_delay_filter.rs"]
-#[allow(dead_code)]
-mod render_delay_filter;
 
 use serde_json::{json, Value};
 use settings_registry::{
@@ -79,6 +78,48 @@ fn the_render_delay_settings_are_read_back() {
             SettingValue::Text(r#"{"camera:0":{"nonsense":1}}"#.into()),
         )
         .is_err());
+}
+
+#[test]
+fn render_delay_settings_respect_standard_budget_and_yolo_uncapped() {
+    let mut registry = SettingsRegistry::new();
+    // 16 MiB Standard ceiling: fits ~1 frame at 1920x1080 BGRA (~8.3 MiB),
+    // not 30 frames (1000 ms at 30 fps ~= 249 MiB).
+    registry
+        .set_user("memory_budget.ceiling_bytes", SettingValue::Int(16 * 1024 * 1024))
+        .unwrap();
+    let refused = registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(1_000))
+        .expect_err("over-budget delay must be refused in Standard mode");
+    assert!(
+        refused.to_string().contains("Standard"),
+        "error should name active Standard budget: {refused}"
+    );
+    // A 1-frame delay fits inside the 16 MiB ceiling.
+    registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(30))
+        .expect("in-budget delay is accepted");
+    // Per-source overrides that exceed the ceiling are refused too.
+    assert!(registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"cam:0":{"delay_ms":1000}}"#.into()),
+        )
+        .is_err());
+
+    // Switching to YOLO lifts software memory budget caps.
+    registry
+        .set_user("memory_budget.mode", SettingValue::Text("yolo".into()))
+        .unwrap();
+    registry
+        .set_user("render_delay.delay_ms", SettingValue::Int(1_000))
+        .expect("YOLO mode lifts software render delay ceiling");
+    registry
+        .set_user(
+            "render_delay.sources",
+            SettingValue::Text(r#"{"cam:0":{"delay_ms":1000}}"#.into()),
+        )
+        .expect("YOLO mode accepts per-source delays without artificial ceiling");
 }
 
 #[test]

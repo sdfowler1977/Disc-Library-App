@@ -271,12 +271,20 @@ pub trait FrameSource {
 ///
 /// The holdback is a queue of the pictures that are not due yet. A picture
 /// becomes due once the clock has reached its own timestamp plus the delay,
-/// and it is presented then. The queue holds only the pictures inside the
-/// delay window, so the memory the delay costs grows with the delay and the
-/// frame rate rather than with an arbitrary ceiling.
+/// and it is presented then. The queue participates in the process-wide R16
+/// memory budget ledger (Standard and Performance enforce measured headroom
+/// while YOLO lifts software ceilings). Once a picture has been released,
+/// static or lower-rate sources that keep repeating the same timestamp hold
+/// that last released picture on screen until a newer timestamp becomes due,
+/// so color backdrops and still layers never disappear under a global delay.
 pub struct DelayedFrameSource {
     inner: Box<dyn FrameSource>,
     buffer: RenderDelayBuffer<Frame>,
+    // Declared before `last_released_lease` so the held frame frees its heap
+    // buffer before releasing its ledger reservation on drop.
+    last_released: Option<Frame>,
+    last_released_lease: disc_library::memory_budget::BudgetLease,
+    last_released_epoch: u64,
 }
 
 impl DelayedFrameSource {
@@ -285,6 +293,82 @@ impl DelayedFrameSource {
         Self {
             inner,
             buffer: RenderDelayBuffer::new(RenderDelaySpec::disabled()),
+            last_released: None,
+            last_released_lease: disc_library::memory_budget::BudgetLease::empty(),
+            last_released_epoch: disc_library::memory_budget::budget_config_epoch(),
+        }
+    }
+
+    fn clear_last_released(&mut self) {
+        self.last_released = None;
+        self.last_released_lease.release();
+    }
+
+    fn fallible_clone_frame(frame: &Frame) -> R<Frame> {
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(frame.bgra.len())
+            .map_err(|err| format!("Could not allocate held frame copy: {err}"))?;
+        bgra.extend_from_slice(&frame.bgra);
+        Ok(Frame {
+            width: frame.width,
+            height: frame.height,
+            pts_ms: frame.pts_ms,
+            bgra,
+        })
+    }
+
+    fn store_last_released(&mut self, frame: &Frame) {
+        self.last_released_epoch = disc_library::memory_budget::budget_config_epoch();
+        let bytes = frame.bgra.len() as u64;
+        if self
+            .last_released_lease
+            .resize("render_delay_hold", bytes, false)
+            .is_err()
+        {
+            self.clear_last_released();
+            return;
+        }
+        match Self::fallible_clone_frame(frame) {
+            Ok(cloned) => {
+                let live = cloned.bgra.capacity().max(cloned.bgra.len()) as u64;
+                if self
+                    .last_released_lease
+                    .resize("render_delay_hold", live, false)
+                    .is_ok()
+                {
+                    self.last_released = Some(cloned);
+                } else {
+                    self.clear_last_released();
+                }
+            }
+            Err(_) => {
+                self.clear_last_released();
+            }
+        }
+    }
+
+    fn enforce_last_released_budget(&mut self) {
+        let epoch = disc_library::memory_budget::budget_config_epoch();
+        if self.last_released_epoch == epoch {
+            return;
+        }
+        self.last_released_epoch = epoch;
+        if disc_library::memory_budget::shared_mode().is_yolo() {
+            self.last_released_lease.release();
+            return;
+        }
+        let Some(ref frame) = self.last_released else {
+            self.last_released_lease.release();
+            return;
+        };
+        let live = frame.bgra.capacity().max(frame.bgra.len()) as u64;
+        self.last_released_lease.release();
+        if self
+            .last_released_lease
+            .resize("render_delay_hold", live, false)
+            .is_err()
+        {
+            self.clear_last_released();
         }
     }
 }
@@ -299,18 +383,37 @@ impl FrameSource for DelayedFrameSource {
             // Nothing is held back, so the source answers with its newest
             // picture and the queue stays empty.
             self.buffer.clear();
+            self.clear_last_released();
             return self.inner.read_frame_at(pts_ms);
         }
+        self.enforce_last_released_budget();
         // Take the source's newest picture and hold it back until it is due.
-        if let Some(frame) = self.inner.read_frame()? {
-            let bytes = frame.bgra.len() as u64;
-            self.buffer.push(frame.pts_ms, bytes, frame);
+        let incoming = self.inner.read_frame()?;
+        let inner_produced = incoming.is_some();
+        if let Some(frame) = incoming {
+            let bytes = frame.bgra.capacity().max(frame.bgra.len()) as u64;
+            let _ = self.buffer.try_push(frame.pts_ms, bytes, frame);
         }
-        Ok(self.buffer.take_due(pts_ms).map(|held| held.payload))
+        if let Some(held) = self.buffer.take_due(pts_ms) {
+            self.store_last_released(&held.payload);
+            return Ok(Some(held.payload));
+        }
+        if inner_produced || self.buffer.queued() > 0 {
+            if let Some(ref held) = self.last_released {
+                return Ok(Some(Self::fallible_clone_frame(held)?));
+            }
+        } else {
+            // The source ran dry and no delayed frames remain queued.
+            self.clear_last_released();
+        }
+        Ok(None)
     }
 
     fn set_render_delay(&mut self, spec: &RenderDelaySpec) -> bool {
         self.buffer.set_spec(*spec);
+        if !spec.is_effective() {
+            self.clear_last_released();
+        }
         true
     }
 
@@ -325,8 +428,15 @@ impl FrameSource for DelayedFrameSource {
             spec: *self.buffer.spec(),
             queued_frames: self.buffer.queued(),
             buffered_bytes: self.buffer.buffered_bytes(),
+            reserved_bytes: self
+                .buffer
+                .reserved_bytes()
+                .saturating_add(self.last_released_lease.reserved_bytes()),
             released_frames: self.buffer.released_frames(),
             dropped_frames: self.buffer.dropped_frames(),
+            budget_evicted_frames: self.buffer.budget_evicted_frames(),
+            allocation_failures: self.buffer.allocation_failures(),
+            last_budget_error: self.buffer.last_budget_error().map(str::to_owned),
         })
     }
 
@@ -995,6 +1105,38 @@ mod tests {
         assert!(source.read_frame_at(40).unwrap().is_none());
         assert_eq!(registry.render_delay_reports().len(), 1);
         assert!(!registry.set_render_delay("camera:9", &RenderDelaySpec::milliseconds(10)));
+    }
+
+    #[test]
+    fn delayed_color_source_stays_visible_after_first_release() {
+        let mut registry = SourceRegistry::new();
+        registry.register(
+            "color:blue",
+            Box::new(ColorSource {
+                color: [220, 96, 32, 255],
+                width: 8,
+                height: 8,
+                pts_ms: 0,
+            }),
+        );
+        assert!(registry.set_render_delay("color:blue", &RenderDelaySpec::milliseconds(120)));
+        let source = registry.get_mut("color:blue").expect("color source registered");
+        assert!(source.read_frame_at(0).unwrap().is_none());
+        assert!(source.read_frame_at(40).unwrap().is_none());
+        assert!(source.read_frame_at(80).unwrap().is_none());
+        for pts in [120u64, 160, 200, 240, 400] {
+            let frame = source
+                .read_frame_at(pts)
+                .unwrap()
+                .unwrap_or_else(|| panic!("color layer disappeared at pts={pts}ms"));
+            assert_eq!(frame.pixel(0, 0), [220, 96, 32, 255]);
+        }
+        // The held frame is accounted in the report and released when disabled.
+        let reports = registry.render_delay_reports();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].reserved_bytes >= 8 * 8 * 4);
+        assert!(registry.set_render_delay("color:blue", &RenderDelaySpec::disabled()));
+        assert!(registry.render_delay_reports().is_empty());
     }
 
     #[test]

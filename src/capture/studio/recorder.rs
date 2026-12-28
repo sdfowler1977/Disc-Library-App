@@ -1166,6 +1166,7 @@ fn run(
     }
     register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
     let runtime_reg = Some(registry);
+    let _ = crate::engine_cli::sync_memory_budget_settings();
     // The delay each source carries. The control is published so a command
     // that runs in this process changes the delay while the capture runs;
     // the capture applies the change on its next frame.
@@ -1751,6 +1752,7 @@ fn run(
             *session.scenes_mut() = scenes;
             resize_active_scene_canvas(session.scenes_mut(), pinned_canvas.0, pinned_canvas.1);
             register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
+            delay_applied = None;
             if auto_chapter_markers {
                 chapter_markers.push(CaptureChapterMarker {
                     pts_ms: pts,

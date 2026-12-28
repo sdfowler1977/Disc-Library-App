@@ -5410,13 +5410,23 @@ fn format_render_delay_lines(response: &OperationValue) -> Vec<String> {
                 let held = report["effective_delay_ms"].as_u64().unwrap_or(0);
                 let queued = report["queued_frames"].as_u64().unwrap_or(0);
                 let released = report["released_frames"].as_u64().unwrap_or(0);
-                push_wrapped(
-                    &mut lines,
-                    format!(
-                        "{source}: {held} ms held back  ·  Waiting: {queued}  ·  Released: {released}"
-                    ),
+                let evicted = report["budget_evicted_frames"].as_u64().unwrap_or(0);
+                let mut summary = format!(
+                    "{source}: {held} ms held back  ·  Waiting: {queued}  ·  Released: {released}"
                 );
+                if evicted > 0 {
+                    summary.push_str(&format!("  ·  Budget trimmed: {evicted}"));
+                }
+                push_wrapped(&mut lines, summary);
+                if let Some(err) = report["last_budget_error"].as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("{source} budget note: {err}"));
+                }
             }
+        }
+    }
+    if let Some(budget) = response.get("memory_budget") {
+        if let Some(mode) = budget["mode"].as_str() {
+            push_wrapped(&mut lines, format!("Memory budget mode: {mode}"));
         }
     }
     push_wrapped(

@@ -1389,43 +1389,61 @@ fn render_delay_operation(x: &Value) -> R<Value> {
     let mut settings = runtime_settings()?;
     let default = crate::settings_registry::render_delay_spec(&settings)?;
     let mut sources = crate::settings_registry::render_delay_sources(&settings)?;
+    let policy = effective_memory_budget_policy()?;
+    let frame_bytes = crate::settings_registry::canvas_frame_bytes(&settings);
     let live = render_delay_filter::active_control();
 
     match action {
         RenderDelayAction::Set => {
-            let mut spec = request.spec(default)?;
+            let base = request
+                .source
+                .as_deref()
+                .and_then(|id| sources.get(id).copied())
+                .unwrap_or(default);
+            let mut spec = request.spec(base)?;
             // Setting a delay turns it on unless the request says otherwise.
             spec.enabled = request.enabled.unwrap_or(true);
             match request.source.clone() {
                 Some(source) => {
                     sources.insert(source.clone(), spec);
+                    let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                        &default,
+                        &sources,
+                        frame_bytes,
+                        &policy,
+                    )?;
                     let document = render_delay_filter::sources_to_json(&sources).to_string();
                     settings
                         .set_user("render_delay.sources", SettingValue::Text(document))
                         .map_err(|e| e.to_string())?;
                     save_studio_settings(&settings)?;
                     render_delay_filter::apply_to_active(Some(&source), spec);
-                    render_delay_result(action, Some(&source), Some(&spec), &default, &sources, live.is_some())
+                    render_delay_result(
+                        action,
+                        Some(&source),
+                        Some(&spec),
+                        &default,
+                        &sources,
+                        live.is_some(),
+                        estimated_bytes,
+                    )
                 }
                 None => {
-                    settings
-                        .set_user("render_delay.enabled", SettingValue::Bool(spec.enabled))
-                        .map_err(|e| e.to_string())?;
-                    settings
-                        .set_user("render_delay.delay_ms", SettingValue::Int(spec.delay_ms as i64))
-                        .map_err(|e| e.to_string())?;
-                    settings
-                        .set_user(
-                            "render_delay.delay_frames",
-                            SettingValue::Int(spec.delay_frames as i64),
-                        )
-                        .map_err(|e| e.to_string())?;
-                    settings
-                        .set_user(
-                            "render_delay.unit",
-                            SettingValue::Text(spec.unit.as_str().into()),
-                        )
-                        .map_err(|e| e.to_string())?;
+                    let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                        &spec,
+                        &sources,
+                        frame_bytes,
+                        &policy,
+                    )?;
+                    let delay_ms = i64::try_from(spec.delay_ms)
+                        .map_err(|_| "The render delay in milliseconds does not fit".to_owned())?;
+                    let delay_frames = i64::try_from(spec.delay_frames)
+                        .map_err(|_| "The render delay in frames does not fit".to_owned())?;
+                    if !spec.enabled {
+                        settings
+                            .set_user("render_delay.enabled", SettingValue::Bool(false))
+                            .map_err(|e| e.to_string())?;
+                    }
                     settings
                         .set_user(
                             "render_delay.frame_rate_num",
@@ -1438,9 +1456,37 @@ fn render_delay_operation(x: &Value) -> R<Value> {
                             SettingValue::Int(i64::from(spec.frame_rate_den)),
                         )
                         .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.unit",
+                            SettingValue::Text(spec.unit.as_str().into()),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user("render_delay.delay_ms", SettingValue::Int(delay_ms))
+                        .map_err(|e| e.to_string())?;
+                    settings
+                        .set_user(
+                            "render_delay.delay_frames",
+                            SettingValue::Int(delay_frames),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if spec.enabled {
+                        settings
+                            .set_user("render_delay.enabled", SettingValue::Bool(true))
+                            .map_err(|e| e.to_string())?;
+                    }
                     save_studio_settings(&settings)?;
                     render_delay_filter::apply_to_active(None, spec);
-                    render_delay_result(action, None, Some(&spec), &spec, &sources, live.is_some())
+                    render_delay_result(
+                        action,
+                        None,
+                        Some(&spec),
+                        &spec,
+                        &sources,
+                        live.is_some(),
+                        estimated_bytes,
+                    )
                 }
             }
         }
@@ -1454,13 +1500,31 @@ fn render_delay_operation(x: &Value) -> R<Value> {
                         .map_err(|e| e.to_string())?;
                     save_studio_settings(&settings)?;
                     render_delay_filter::clear_in_active(Some(&source));
-                    render_delay_result(action, Some(&source), None, &default, &sources, live.is_some())
-                        .map(|mut result| {
-                            if let Some(map) = result.as_object_mut() {
-                                map.insert("removed".into(), json!(removed));
-                            }
-                            result
-                        })
+                    let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                        &default,
+                        &sources,
+                        frame_bytes,
+                        &crate::memory_budget::BudgetPolicy::new(
+                            crate::memory_budget::ResourceMode::Yolo,
+                            policy.capacity,
+                        ),
+                    )
+                    .unwrap_or(0);
+                    render_delay_result(
+                        action,
+                        Some(&source),
+                        None,
+                        &default,
+                        &sources,
+                        live.is_some(),
+                        estimated_bytes,
+                    )
+                    .map(|mut result| {
+                        if let Some(map) = result.as_object_mut() {
+                            map.insert("removed".into(), json!(removed));
+                        }
+                        result
+                    })
                 }
                 None => {
                     // Clearing without a source clears the default delay and
@@ -1476,12 +1540,39 @@ fn render_delay_operation(x: &Value) -> R<Value> {
                     save_studio_settings(&settings)?;
                     render_delay_filter::clear_in_active(None);
                     let cleared = RenderDelaySpec::disabled();
-                    render_delay_result(action, None, Some(&cleared), &cleared, &sources, live.is_some())
+                    render_delay_result(
+                        action,
+                        None,
+                        Some(&cleared),
+                        &cleared,
+                        &sources,
+                        live.is_some(),
+                        0,
+                    )
                 }
             }
         }
-        RenderDelayAction::Status => render_delay_result(action, request.source.as_deref(), None, &default, &sources, live.is_some()),
-        RenderDelayAction::List => render_delay_result(action, request.source.as_deref(), None, &default, &sources, live.is_some()),
+        RenderDelayAction::Status | RenderDelayAction::List => {
+            let estimated_bytes = render_delay_filter::validate_delay_plan_against_budget(
+                &default,
+                &sources,
+                frame_bytes,
+                &crate::memory_budget::BudgetPolicy::new(
+                    crate::memory_budget::ResourceMode::Yolo,
+                    policy.capacity,
+                ),
+            )
+            .unwrap_or(0);
+            render_delay_result(
+                action,
+                request.source.as_deref(),
+                None,
+                &default,
+                &sources,
+                live.is_some(),
+                estimated_bytes,
+            )
+        }
     }
 }
 
@@ -1493,6 +1584,7 @@ fn render_delay_result(
     default: &disc_library::render_delay_filter::RenderDelaySpec,
     sources: &std::collections::BTreeMap<String, disc_library::render_delay_filter::RenderDelaySpec>,
     capture_running: bool,
+    estimated_bytes: u64,
 ) -> R<Value> {
     let mut out = serde_json::Map::new();
     out.insert("action".into(), json!(action.as_str()));
@@ -1524,6 +1616,18 @@ fn render_delay_result(
         .map(|report| report.to_json())
         .collect();
     out.insert("capture_sources".into(), Value::Array(live_reports));
+    let budget = crate::memory_budget::cached_shared_status();
+    out.insert(
+        "memory_budget".into(),
+        json!({
+            "mode": budget.mode.label(),
+            "system_ceiling": budget.system_ceiling,
+            "resident_system": budget.resident_system,
+            "headroom_system": budget.headroom_system,
+            "estimated_bytes": estimated_bytes,
+            "over_budget": budget.over_budget,
+        }),
+    );
     Ok(Value::Object(out))
 }
 /// Validate that every key in an explicit `network_delivery`, `memory_budget`,
@@ -7811,7 +7915,10 @@ pub(crate) fn run_operation(
             color_scopes::operation(&x)
         }
         "captions" => crate::captions_operation::operation(&x),
-        "render_delay" => render_delay_operation(&x),
+        "render_delay" => {
+            sync_memory_budget_settings()?;
+            render_delay_operation(&x)
+        }
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the

@@ -485,3 +485,92 @@ fn the_control_carries_the_delay_of_every_source() {
         None
     );
 }
+
+#[test]
+fn render_delay_cli_and_mcp_enforce_memory_budget_modes_and_preserve_yolo_uncapped() {
+    let data = scratch("render-delay-budget-cli");
+
+    // Configure a tight 16 MiB Standard ceiling (~1 frame at 1920x1080 BGRA = 8.3 MiB).
+    let set_ceiling = command(
+        &data,
+        &["--settings-set", "memory_budget.ceiling_bytes=16777216"],
+    )
+    .output()
+    .expect("settings-set runs");
+    assert!(
+        set_ceiling.status.success(),
+        "settings-set ceiling failed: {}",
+        String::from_utf8_lossy(&set_ceiling.stderr)
+    );
+
+    // 30 ms at 30 fps = 1 frame (~8.3 MiB <= 16 MiB) succeeds in Standard mode.
+    let ok = cli(
+        &data,
+        json!({"action":"set","delay_ms":30,"unit":"milliseconds"}),
+    );
+    assert_eq!(ok["ok"], json!(true));
+    assert_eq!(ok["delay"]["effective_delay_ms"], json!(30));
+    assert_eq!(ok["memory_budget"]["mode"], json!("Standard"));
+
+    // 500 ms at 30 fps = 15 frames (~124 MiB > 16 MiB) is refused truthfully in
+    // Standard mode and leaves the saved 30 ms delay and --memory-budget intact.
+    let fault = cli_failure(
+        &data,
+        json!({"action":"set","delay_ms":500,"unit":"milliseconds"}),
+    );
+    assert!(
+        fault.contains("Standard") && fault.contains("ceiling"),
+        "expected truthful Standard budget refusal, got: {fault}"
+    );
+    let after_refusal = cli(&data, json!({"action":"status"}));
+    assert_eq!(after_refusal["default"]["effective_delay_ms"], json!(30));
+
+    let budget_status = command(&data, &["--memory-budget", "status"])
+        .output()
+        .expect("memory-budget status runs");
+    assert!(
+        budget_status.status.success(),
+        "unrelated memory-budget status must remain available: {}",
+        String::from_utf8_lossy(&budget_status.stderr)
+    );
+
+    // YOLO mode lifts software caps so the same 500 ms delay succeeds.
+    let yolo_out = command(
+        &data,
+        &[
+            "--yolo",
+            "--render-delay",
+            "set",
+            r#"{"delay_ms":500,"unit":"milliseconds"}"#,
+        ],
+    )
+    .output()
+    .expect("yolo render-delay runs");
+    assert!(
+        yolo_out.status.success(),
+        "--yolo --render-delay set failed: {}",
+        String::from_utf8_lossy(&yolo_out.stderr)
+    );
+    let yolo_json: Value =
+        serde_json::from_slice(&yolo_out.stdout).expect("yolo output parses");
+    assert_eq!(yolo_json["ok"], json!(true));
+    assert_eq!(yolo_json["delay"]["effective_delay_ms"], json!(500));
+    assert_eq!(yolo_json["memory_budget"]["mode"], json!("YOLO"));
+
+    // MCP server also enforces Standard budget on over-budget render_delay set
+    // while keeping unrelated tools healthy.
+    let server = Server::start(&data);
+    let _ = server.handshake();
+    let mcp_fault = server.fails(
+        "render_delay",
+        json!({"action":"set","delay_ms":500,"unit":"milliseconds"}),
+    );
+    assert!(
+        mcp_fault.contains("Standard") && mcp_fault.contains("ceiling"),
+        "MCP render_delay set must enforce Standard ceiling: {mcp_fault}"
+    );
+    let mcp_status = server.call("render_delay", json!({"action":"status"}));
+    assert_eq!(mcp_status["structuredContent"]["ok"], json!(true));
+
+    let _ = fs::remove_dir_all(&data);
+}
