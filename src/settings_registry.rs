@@ -3670,6 +3670,26 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             2,
         ),
         descriptor(
+            "capture.window_method",
+            "Window capture method",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".to_owned()),
+            Rule::Choice(disc_os_ffi::capture_devices::WindowCaptureMethod::ALL_NAMES),
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "capture.capture_cursor",
+            "Capture mouse pointer",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
             "capture.audio_source",
             "Capture audio source",
             ValueType::Text,
@@ -4559,6 +4579,14 @@ impl SettingsRegistry {
                 },
             )?;
         }
+        if let Some(field) = descriptor.key.strip_prefix("audio_ducking.") {
+            crate::audio_ducking::validate_default_field(field, value.to_json()).map_err(
+                |reason| RegistryError::Refused {
+                    key: descriptor.key.to_owned(),
+                    reason,
+                },
+            )?;
+        }
         if let Some(field) = descriptor.key.strip_prefix("spectral_audio_editor.") {
             crate::spectral_editor_defaults::validate_default_field(field, value.to_json())
                 .map_err(|reason| RegistryError::Refused {
@@ -4926,6 +4954,16 @@ impl SettingsRegistry {
                     });
                 }
             }
+            if let Some(field) = d.key.strip_prefix("audio_ducking.") {
+                if let Err(reason) =
+                    crate::audio_ducking::validate_default_field(field, d.default.to_json())
+                {
+                    findings.push(AuditFinding {
+                        key: d.key.to_owned(),
+                        reason: format!("the built-in default breaks the rule: {reason}"),
+                    });
+                }
+            }
             if let Some(field) = d.key.strip_prefix("spectral_audio_editor.") {
                 if let Err(reason) =
                     crate::spectral_editor_defaults::validate_default_field(field, d.default.to_json())
@@ -5024,6 +5062,17 @@ impl SettingsRegistry {
                             if let Err(reason) =
                                 crate::music_video_rip::validate_default_field(field, value.to_json())
                             {
+                                findings.push(AuditFinding {
+                                    key: key.clone(),
+                                    reason: format!("the {label} layer breaks the rule: {reason}"),
+                                });
+                            }
+                        }
+                        if let Some(field) = d.key.strip_prefix("audio_ducking.") {
+                            if let Err(reason) = crate::audio_ducking::validate_default_field(
+                                field,
+                                value.to_json(),
+                            ) {
                                 findings.push(AuditFinding {
                                     key: key.clone(),
                                     reason: format!("the {label} layer breaks the rule: {reason}"),
@@ -5968,6 +6017,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "music_video_rip",
         "Music video auto-rip with lyrics and tags (status, detect, rip, identify, lyrics; input, output_dir, container, cut_mode, name_template, lyrics_source, workers, sensitivity, min_clip_ms, max_clip_ms, silence_db, min_silence_ms, boundary_window_ms)",
         r#"{"container":"source","cut_mode":"stream_copy","name_template":"{index:02} - {title}","lyrics_source":"auto","write_tags":true,"write_cover":true,"write_lyrics_sidecar":true,"overwrite":false,"sensitivity":0.5,"min_clip_ms":10000,"max_clip_ms":0,"silence_db":-45.0,"min_silence_ms":400,"boundary_window_ms":1500}"#,
+    ),
+    (
+        "audio_ducking",
+        "Broadcast sidechain ducking and per-source routing (duck, route, status; sources, output, tracks_dir, monitor, format, bitrate_kbps, threshold_db, ratio, amount_db, attack_ms, release_ms, hold_ms, max_output_tracks)",
+        r#"{"threshold_db":-24.0,"ratio":4.0,"amount_db":18.0,"attack_ms":10.0,"release_ms":250.0,"hold_ms":120.0,"max_output_tracks":6}"#,
     ),
     (
         "desktop_audio_loopback",
@@ -8170,6 +8224,88 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         Unit::Ratio,
         SettingValue::Float(0.15),
         Rule::Fraction,
+        BOTH_MODES,
+        1,
+    ));
+    // The broadcast sidechain ducking: the live-voice key that lowers the
+    // music bed, and the per-source routing that carries the program.
+    entries.push(descriptor(
+        "audio_ducking.enabled",
+        "Ducking enabled",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_ducking.threshold_db",
+        "Ducking key threshold",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(-24.0),
+        Rule::SoundLevel,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_ducking.ratio",
+        "Ducking ratio",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(4.0),
+        Rule::Positive,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_ducking.amount_db",
+        "Ducking amount",
+        ValueType::Float,
+        Unit::Decibels,
+        SettingValue::Float(18.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_ducking.attack_ms",
+        "Ducking attack in milliseconds",
+        ValueType::Float,
+        Unit::Milliseconds,
+        SettingValue::Float(10.0),
+        Rule::LimiterAttackMs,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_ducking.release_ms",
+        "Ducking release in milliseconds",
+        ValueType::Float,
+        Unit::Milliseconds,
+        SettingValue::Float(250.0),
+        Rule::LimiterReleaseMs,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_ducking.hold_ms",
+        "Ducking hold in milliseconds",
+        ValueType::Float,
+        Unit::Milliseconds,
+        SettingValue::Float(120.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "audio_ducking.max_output_tracks",
+        "Ducking output track count",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(6),
+        Rule::Positive,
         BOTH_MODES,
         1,
     ));
@@ -11502,6 +11638,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("midi.")
         || key.starts_with("automation.")
         || key.starts_with("cap.")
+        || key.starts_with("capture.")
         || key.starts_with("recording.")
         || key.starts_with("web_page.")
         || key.starts_with("radio.")
