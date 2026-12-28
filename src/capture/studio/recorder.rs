@@ -22,18 +22,14 @@ use disc_os_ffi::capture_devices::{self as devices, CaptureRect};
 use super::super::analysis::{analyze_frame, AudioChunk, FrameAnalysis, VisualKind};
 use super::super::config::{EngineSettings, GuidedInput};
 use super::guidance;
-#[cfg(windows)]
-use super::super::engine::EngineMode;
 use super::super::frame::{Frame, R};
-#[cfg(windows)]
-use super::super::settings;
 use super::encoder::{Packet, PacketSink};
 #[cfg(windows)]
 use super::encoder::PacketKind;
 #[cfg(windows)]
 use disc_os_ffi::encode_settings::{
     cfr_frame_duration_hns, cfr_frame_timestamp_hns, AudioTrackSettings, EncodePixelFormat,
-    EncodeVideoCodec, VideoEncodeSettings,
+    VideoEncodeSettings,
 };
 use super::scene::{Layer, SourceSpec};
 use super::sources::{FrameSource, SourceKind, ColorSource};
@@ -6734,7 +6730,9 @@ impl AudioSource {
 /// The recording sink: it hands the composited picture and the sound to the
 /// platform's own encoder, which writes a real media file.
 #[cfg(windows)]
+#[allow(dead_code)]
 struct Mp4Sink {
+    journal: crate::recording_recovery_prompt::Recording,
     writer: disc_os_ffi::capture_win::Mp4SinkWriter,
     profile: super::encoder::EncoderProfile,
     width: usize,
@@ -6761,6 +6759,7 @@ struct Mp4Sink {
 impl Mp4Sink {
     fn new(
         writer: disc_os_ffi::capture_win::Mp4SinkWriter,
+        journal: crate::recording_recovery_prompt::Recording,
         profile: super::encoder::EncoderProfile,
         width: usize,
         height: usize,
@@ -6770,6 +6769,7 @@ impl Mp4Sink {
     ) -> Self {
         Self {
             writer,
+            journal,
             profile,
             width,
             height,
@@ -6845,7 +6845,9 @@ impl PacketSink for Mp4Sink {
     }
 
     fn finish(&mut self) -> R<()> {
-        self.writer.finalize()
+        self.writer.finalize()?;
+        self.journal.finish();
+        Ok(())
     }
 
     fn request_keyframe(&mut self) {
@@ -6986,8 +6988,6 @@ fn open_recording(
 ) -> R<Recording> {
     use std::time::SystemTime;
 
-    use crate::hw_encoder_tuning::{CodecAdjustment, PixelFormat, VideoCodec};
-
     let config = *session.encoder_config();
     let parsed_container =
         crate::container_recording::RecordingContainer::parse(&settings.studio.container)
@@ -7008,162 +7008,77 @@ fn open_recording(
         .map(|layout| parse_channel_layout_count(&layout))
         .unwrap_or(2);
     let extra_track_ids = studio_extra_audio_track_ids(registry.as_ref());
-    let needs_split = !live_settings.split_mode.trim().is_empty()
-        && !live_settings.split_mode.eq_ignore_ascii_case("none");
-    let codec_lc = settings.studio.video_codec.trim().to_ascii_lowercase();
-    let needs_owned_codec = matches!(
-        codec_lc.as_str(),
-        "av1" | "prores" | "prores_422" | "prores_hq" | "prores_422_hq" | "avc_intra" | "h264_intra" | "mjpeg"
+    let effective_channels = if labels.is_some() { 2 } else { audio_channels };
+    let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
+        parsed_container,
+        config.width as usize,
+        config.height as usize,
+        (settings.studio.fps.max(1), 1),
+        settings.studio.video_bitrate_kbps,
+        Some((48_000, effective_channels)),
     );
-    let multipass_enabled = registry
-        .as_ref()
-        .and_then(|r| r.get_text("output.multipass").ok())
-        .is_some_and(|m| !m.eq_ignore_ascii_case("single"))
-        || settings.studio.rate_control.eq_ignore_ascii_case("vbr_2pass");
-    if parsed_container != crate::container_recording::RecordingContainer::Mp4
-        || needs_split
-        || audio_channels != 2
-        || !extra_track_ids.is_empty()
-        || needs_owned_codec
-        || multipass_enabled
-        || labels.is_some()
-    {
-        let effective_channels = if labels.is_some() { 2 } else { audio_channels };
-        let mut opts = crate::container_recording::ContainerEncodeOptions::basic_default(
-            parsed_container,
-            config.width as usize,
-            config.height as usize,
-            (settings.studio.fps.max(1), 1),
-            settings.studio.video_bitrate_kbps.max(64),
-            Some((48_000, effective_channels)),
-        );
-        if let Some(reg) = registry.as_ref() {
-            opts.apply_registry(reg)?;
-        }
-        opts.container = parsed_container;
-        opts.rate_control = settings.studio.rate_control.clone();
-        opts.video_codec =
-            crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
-        let (extra_track_ids, extra_track_bus) = if let Some(labels) = labels {
-            configure_application_recording(&mut opts, labels)?;
-            (Vec::new(), None)
-        } else {
-            // The live Studio audio timeline aligner already applies `audio.sync_offset_ms`
-            // uniformly across recording, streaming, and replay outputs.
-            opts.audio_sync_offset_ms = 0;
-            let bus = configure_studio_extra_tracks(
-                &mut opts,
-                &extra_track_ids,
-                effective_channels,
-                registry.as_ref(),
-            );
-            (extra_track_ids, bus)
-        };
-        let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
-        let markers = live_chapter_markers::LiveMarkerSession::start(
-            output.clone(),
-            live_settings,
-        )?;
-        live_chapter_markers::attach_pause_controller(&markers, pause);
-        sink.attach_markers(markers)?;
-        return Ok(Recording {
-            sink: Box::new(OwnedContainerSink {
-                sink: Some(sink),
-                audio_channels: effective_channels,
-                extra_track_ids,
-                extra_track_bus: extra_track_bus.clone(),
-            }),
-            output,
-            backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
-            markers: None,
-            extra_track_bus,
-        });
+    if let Some(reg) = registry.as_ref() {
+        opts.apply_registry(reg)?;
     }
-    let mut video = settings::video_settings(
-        settings,
-        EngineMode::Studio,
-        config.width,
-        config.height,
-        map_pixel_format(config.profile.pixel_format),
-    );
-    let audio = settings::audio_tracks(settings, EngineMode::Studio);
-    let cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
-    let (writer, profile, change) = match open_writer(&output, config.preference, &video, &audio) {
-        Ok(writer) => (writer, config.profile, None),
-        Err(first) => {
-            // The writer that refused already holds a stream it cannot use,
-            // so a fresh one takes the baseline codec at eight bits.
-            let fallback_profile = super::encoder::EncoderProfile {
-                codec: VideoCodec::H264,
-                pixel_format: PixelFormat::Nv12,
-                bit_depth: 8,
-                // The baseline encoder is asked for no looking ahead, so the
-                // rate control spends the rate on the picture it has.
-                lookahead_frames: 0,
-                ..config.profile
-            };
-            video.codec = EncodeVideoCodec::H264;
-            video.pixel_format = EncodePixelFormat::Nv12;
-            let writer =
-                open_writer(&output, config.preference, &video, &audio).map_err(|_| first)?;
-            (
-                writer,
-                fallback_profile,
-                Some(CodecAdjustment::CarryPath {
-                    asked: config.profile.codec,
-                    allowed: VideoCodec::H264,
-                    asked_depth: config.profile.bit_depth,
-                    allowed_depth: 8,
-                }),
-            )
+    opts.container = parsed_container;
+    opts.cfr = !settings.studio.timing.trim().eq_ignore_ascii_case("vfr");
+    opts.encoder_preference = match settings.studio.encoder {
+        super::super::config::EncoderPreference::Auto => {
+            crate::container_recording::ContainerEncoderPreference::Auto
+        }
+        super::super::config::EncoderPreference::Software => {
+            crate::container_recording::ContainerEncoderPreference::Software
+        }
+        super::super::config::EncoderPreference::Hardware => {
+            crate::container_recording::ContainerEncoderPreference::Hardware
         }
     };
-    // The receipt names the codec and the picture format the writer really
-    // took, so the record of the session never claims a picture was made in
-    // a way it was not.
-    session.set_encoder_profile(profile, change)?;
-    let backend = format!(
-        "Studio session: display grab, scene compositor, Media Foundation {}/{} bit {}/AAC",
-        profile.codec.label(),
-        profile.bit_depth,
-        profile.pixel_format.label(),
-    );
+    opts.rate_control = settings.studio.rate_control.clone();
+    opts.video_codec =
+        crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
+    if settings.studio.keyframe_interval_frames > 0 {
+        opts.keyframe_interval_frames = settings.studio.keyframe_interval_frames;
+    }
+    let (extra_track_ids, extra_track_bus) = if let Some(labels) = labels {
+        configure_application_recording(&mut opts, labels)?;
+        (Vec::new(), None)
+    } else {
+        // The live Studio audio timeline aligner already applies `audio.sync_offset_ms`
+        // uniformly across recording, streaming, and replay outputs.
+        opts.audio_sync_offset_ms = 0;
+        let bus = configure_studio_extra_tracks(
+            &mut opts,
+            &extra_track_ids,
+            effective_channels,
+            registry.as_ref(),
+        );
+        (extra_track_ids, bus)
+    };
+    let mut sink = crate::recording_recovery_prompt::open_container(&output, opts)?;
     let markers = live_chapter_markers::LiveMarkerSession::start(
         output.clone(),
         live_settings,
     )?;
     live_chapter_markers::attach_pause_controller(&markers, pause);
-    // The Media Foundation writer holds no marker session of its own and does
-    // not support segment rotation, so the recording registers the session
-    // itself, marks splitting unsupported, and guards it with an RAII guard.
-    {
-        let mut held = markers
-            .lock()
-            .map_err(|_| "The marker session is busy".to_owned())?;
-        held.set_split_supported(false);
-        held.begin_segment(output.clone(), 0);
-    }
-    live_chapter_markers::register(markers.clone());
+    sink.attach_markers(markers)?;
     Ok(Recording {
-        sink: Box::new(Mp4Sink::new(
-            writer,
-            profile,
-            config.width as usize,
-            config.height as usize,
-            video.fps,
-            cfr,
-            audio_channels,
-        )),
+        sink: Box::new(OwnedContainerSink {
+            sink: Some(sink),
+            audio_channels: effective_channels,
+            extra_track_ids,
+            extra_track_bus: extra_track_bus.clone(),
+        }),
         output,
-        backend,
-        markers: Some(live_chapter_markers::LiveSessionGuard::new(markers)),
-        extra_track_bus: None,
+        backend: format!("Studio compositor + owned Rust {}", parsed_container.label()),
+        markers: None,
+        extra_track_bus,
     })
 }
 
 /// The picture format the negotiation settled on, as the runtime encode
 /// settings name it.
 #[cfg(windows)]
+#[allow(dead_code)]
 fn map_pixel_format(format: crate::hw_encoder_tuning::PixelFormat) -> EncodePixelFormat {
     match format {
         crate::hw_encoder_tuning::PixelFormat::Nv12 => EncodePixelFormat::Nv12,
@@ -7176,6 +7091,7 @@ fn map_pixel_format(format: crate::hw_encoder_tuning::PixelFormat) -> EncodePixe
 /// The writer is configured from the runtime encode settings and the runtime
 /// audio tracks, and it refuses the ones the platform will not carry.
 #[cfg(windows)]
+#[allow(dead_code)]
 fn open_writer(
     output: &Path,
     preference: super::super::config::EncoderPreference,
@@ -7226,13 +7142,24 @@ fn open_recording(
         config.width as usize,
         config.height as usize,
         (settings.studio.fps.max(1), 1),
-        settings.studio.video_bitrate_kbps.max(64),
+        settings.studio.video_bitrate_kbps,
         Some((48_000, effective_channels)),
     );
     if let Some(reg) = registry.as_ref() {
         opts.apply_registry(reg)?;
     }
     opts.container = container;
+    opts.encoder_preference = match settings.studio.encoder {
+        super::super::config::EncoderPreference::Auto => {
+            crate::container_recording::ContainerEncoderPreference::Auto
+        }
+        super::super::config::EncoderPreference::Software => {
+            crate::container_recording::ContainerEncoderPreference::Software
+        }
+        super::super::config::EncoderPreference::Hardware => {
+            crate::container_recording::ContainerEncoderPreference::Hardware
+        }
+    };
     opts.rate_control = settings.studio.rate_control.clone();
     opts.video_codec =
         crate::container_recording::RecordingVideoCodec::parse(&settings.studio.video_codec)?;
@@ -7253,7 +7180,7 @@ fn open_recording(
         );
         (extra_track_ids, bus)
     };
-    let mut sink = crate::container_recording::ContainerMediaSink::create(&output, opts)?;
+    let mut sink = crate::recording_recovery_prompt::open_container(&output, opts)?;
     let markers = live_chapter_markers::LiveMarkerSession::start(
         output.clone(),
         live_chapter_markers::LiveSettings::from_registry(

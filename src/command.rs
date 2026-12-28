@@ -483,6 +483,33 @@ pub fn cli(a: &[String]) -> R<String> {
  let mut last=None;for x in rx{last=Some(x)}let r=last.ok_or("The worker was interrupted")?;
  if r.phase=="Saved"{Ok(format!("{}   {}",r.saved.display(),r.note))}else{Err(format!("{}   {}",r.phase,r.note))}
  },
+ "--capture-basic"=>{
+     let out_dir = std::path::absolute(arg(2)?).msg()?;
+     let secs = capture_test_duration(a.get(3).map(String::as_str))?;
+     let mut settings = crate::screen_capture::config::EngineSettings::load();
+     let cfg = Config::load();
+     let runtime_reg = crate::engine_cli::runtime_settings()?;
+     crate::screen_capture::settings::promote_extra(&mut settings, &cfg.extra);
+     crate::screen_capture::settings::apply_studio(&mut settings, &runtime_reg)?;
+     crate::screen_capture::settings::apply_overrides(&mut settings);
+     settings.validate()?;
+     let handle = crate::screen_capture::engine::start_capture(
+         crate::screen_capture::engine::EngineMode::Standard,
+         &settings,
+         &out_dir,
+         "basic",
+     )?;
+     std::thread::sleep(std::time::Duration::from_secs(secs));
+     let summary = handle.stop()?;
+     Ok(format!(
+         "Captured {} (mode=basic, container={}, {} frames, {}ms, backend={})",
+         summary.output.display(),
+         settings.basic.container,
+         summary.frames,
+         summary.duration_ms,
+         summary.backend
+     ))
+ },
  "--capture-test"=>{
      let raw_out = std::path::absolute(arg(2)?).msg()?;
      let secs = capture_test_duration(a.get(3).map(String::as_str))?;
