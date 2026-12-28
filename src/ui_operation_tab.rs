@@ -4834,6 +4834,132 @@ fn format_legacy_intake_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_motion_tracking_masks_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            let workers = response["workers"].as_u64().unwrap_or(1);
+            let engine = response["engine"].as_str().unwrap_or("in-house");
+            push_wrapped(
+                &mut lines,
+                format!("Motion tracking masks  ·  Engine: {engine}  ·  Workers: {workers}"),
+            );
+            for (label, key) in [
+                ("Actions", "actions"),
+                ("Shapes", "shapes"),
+                ("Effects", "effects"),
+                ("Directions", "directions"),
+                ("Easings", "easings"),
+            ] {
+                if let Some(items) = response[key].as_array() {
+                    let names: Vec<_> = items
+                        .iter()
+                        .filter_map(OperationValue::as_str)
+                        .collect();
+                    if !names.is_empty() {
+                        push_wrapped(&mut lines, format!("{label}: {}", names.join(", ")));
+                    }
+                }
+            }
+            if let Some(tracker) = response["tracker"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Tracker: {tracker}"));
+            }
+        }
+        "track" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Tracking report  ·  {width}x{height}  ·  {frames} frames"),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            for point in response["points"].as_array().into_iter().flatten() {
+                let id = point["id"].as_str().unwrap_or("?");
+                let anchor_x = point["anchor_x"].as_f64().unwrap_or(0.0);
+                let anchor_y = point["anchor_y"].as_f64().unwrap_or(0.0);
+                let samples = point["samples"].as_array().map_or(0, Vec::len);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Point {id}: anchored at ({anchor_x:.1}, {anchor_y:.1})  ·  {samples} samples"
+                    ),
+                );
+            }
+            for region in response["regions"].as_array().into_iter().flatten() {
+                let id = region["id"].as_str().unwrap_or("?");
+                let samples = region["samples"].as_array().map_or(0, Vec::len);
+                push_wrapped(&mut lines, format!("Region {id}: {samples} samples"));
+            }
+            if let Some(path) = response["track_file"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Track file: {path}"));
+            }
+        }
+        "save_masks" => {
+            let count = response["masks"].as_u64().unwrap_or(0);
+            let path = response["path"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Saved {count} masks to {path}"));
+        }
+        "load_masks" => {
+            let path = response["path"].as_str().unwrap_or("");
+            let masks = response["masks"].as_array();
+            let count = masks.map_or(0, Vec::len);
+            push_wrapped(&mut lines, format!("Loaded {count} masks from {path}"));
+            if let Some(masks) = masks {
+                let names: Vec<String> = masks
+                    .iter()
+                    .filter_map(|mask| {
+                        let id = mask["id"].as_str()?;
+                        let shape = mask["shape"].as_str().unwrap_or("?");
+                        Some(format!("{id} ({shape})"))
+                    })
+                    .collect();
+                if !names.is_empty() {
+                    push_wrapped(&mut lines, format!("Masks: {}", names.join(", ")));
+                }
+            }
+        }
+        "apply" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let frames = response["frames"].as_u64().unwrap_or(0);
+            let audio = if response["audio_preserved"].as_bool().unwrap_or(false) {
+                "preserved"
+            } else {
+                "absent"
+            };
+            let depth = response["bit_depth"].as_u64().unwrap_or(8);
+            let codec = response["codec"].as_str().unwrap_or("h264");
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Applied masks  ·  {width}x{height}  ·  {frames} frames  ·  {depth}-bit {codec}  ·  audio {audio}"
+                ),
+            );
+            if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Source: {source}"));
+            }
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            for mask in response["masks"].as_array().into_iter().flatten() {
+                let id = mask["id"].as_str().unwrap_or("?");
+                let shape = mask["shape"].as_str().unwrap_or("?");
+                let covered = mask["covered_mean"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Mask {id} ({shape}): covers {covered:.3} of the picture on average"),
+                );
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_radio_podcast_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("status");
@@ -8179,6 +8305,12 @@ fn operation_result_lines(
                 return Some((lines, "Scopes"));
             }
         }
+        if kind == "motion_tracking_masks" {
+            let lines = format_motion_tracking_masks_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "clip_color_match" {
             let lines = format_clip_color_match_lines(resp);
             if !lines.is_empty() {
@@ -8421,6 +8553,7 @@ fn operation_result_lines(
                 | "video_stabilizer"
                 | "library_export"
                 | "timecode_slate"
+                | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
                 | "transport_rist"
@@ -8435,6 +8568,7 @@ fn operation_result_lines(
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
+                | "motion_tracking_masks"
                 | "watch_folder_auto_convert"
                 | "premiere_ingest"
         ) {
@@ -9555,6 +9689,14 @@ impl OperationPanel {
                 });
             }
         }
+        if self.kind == "motion_tracking_masks" {
+            if let Ok(allowed) = crate::motion_tracking_masks::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
         if self.kind == "scene_cut" {
             if let Ok(allowed) = crate::scene_cut::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
@@ -9789,6 +9931,7 @@ impl OperationPanel {
                 | "library_export"
                 | "captions"
                 | "timecode_slate"
+                | "animated_gif"
                 | "render_delay"
                 | "streaming_outputs"
                 | "stream_health"
@@ -9804,6 +9947,7 @@ impl OperationPanel {
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
+                | "motion_tracking_masks"
                 | "cineon_sequence_export"
                 | "watch_folder_auto_convert"
                 | "bmp_sequence"
@@ -11476,6 +11620,8 @@ impl App {
                 "analyze"
             } else if value == "timecode_slate" {
                 "burn"
+            } else if value == "animated_gif" {
+                "export"
             } else if value == "captions" {
                 "report"
             } else if value == "render_delay" {
@@ -11497,6 +11643,8 @@ impl App {
                 "master_iso"
             } else if value == "universal_auto_capture" {
                 "plan"
+            } else if value == "motion_tracking_masks" {
+                "track"
             } else if value == "scene_cut" {
                 "analyze"
             } else if value == "cineon_sequence_export" {
@@ -14041,6 +14189,10 @@ impl App {
                 ("color_scopes", "measure") => "Measure",
                 ("color_scopes", "grade") => "Grade",
                 ("color_scopes", "export_lut") => "Export LUT",
+                ("motion_tracking_masks", "track") => "Track",
+                ("motion_tracking_masks", "save_masks") => "Save masks",
+                ("motion_tracking_masks", "load_masks") => "Load masks",
+                ("motion_tracking_masks", "apply") => "Apply",
                 ("clip_color_match", "analyze") => "Analyse",
                 ("clip_color_match", "preview") => "Preview",
                 ("clip_color_match", "match") => "Match",
@@ -14110,6 +14262,8 @@ impl App {
                 ("timecode_slate", "burn") => "Burn in",
                 ("timecode_slate", "slate") => "Slate card",
                 ("timecode_slate", "guides") => "Safe areas",
+                ("animated_gif", "export") => "Export",
+                ("animated_gif", "probe") => "Probe",
                 ("render_delay", "set") => "Set delay",
                 ("render_delay", "clear") => "Clear delay",
                 ("render_delay", "list") => "List sources",
@@ -15499,6 +15653,7 @@ impl App {
                                     | "video_stabilizer"
                                     | "library_export"
                                     | "timecode_slate"
+                                    | "animated_gif"
                                     | "render_delay"
                                     | "streaming_outputs"
                                     | "transport_rist"

@@ -2,6 +2,7 @@
 mod comparison;
 mod output_audit;
 mod accelerator;
+mod animated_gif;
 mod frame_bench;
 mod restore_presets;
 mod upscale_rust;
@@ -31,6 +32,7 @@ mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
+mod motion_tracking_masks;
 mod loudness_normalizer;
 mod clip_color_match;
 mod command;
