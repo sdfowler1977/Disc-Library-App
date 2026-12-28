@@ -46,6 +46,8 @@
 //! in deterministic display order, keeping resident memory bounded and
 //! explicitly accounted for in the memory budget ledger (with YOLO uncapped).
 
+pub(crate) mod target_quality;
+
 use crate::audio_mastering::Soundtrack;
 use crate::disc::R;
 use crate::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Track, Mp4Writer};
@@ -57,7 +59,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 
 // ---------------------------------------------------------------------------
@@ -135,7 +137,9 @@ const DEFAULT_STREAM_COPY: bool = true;
 /// The settings one scan runs with: every value the request named, the
 /// persisted default, or the product default, after validation.
 #[derive(Clone, Debug)]
-struct Settings {
+struct Settings<'a> {
+    cancel: Option<&'a AtomicBool>,
+    hard_cut_percent: u64,
     action: String,
     source: PathBuf,
     output: Option<PathBuf>,
@@ -373,7 +377,7 @@ fn field_path(fields: &Map<String, Value>, name: &str, required: bool) -> R<Opti
 /// Validates one field map against the action it names (or against the full
 /// standing-default set when `require_request` is false and no action is named)
 /// and reads every value into a [`Settings`].
-fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settings> {
+fn settings_from<'a>(fields: &Map<String, Value>, require_request: bool) -> R<Settings<'a>> {
     let action = normalize_action(fields.get("action"))?;
     let allowed: &[&str] = if !require_request && !fields.contains_key("action") {
         &STANDING_DEFAULT_FIELDS
@@ -413,6 +417,8 @@ fn settings_from(fields: &Map<String, Value>, require_request: bool) -> R<Settin
     )?;
     let stream_copy = field_bool(fields, "stream_copy", DEFAULT_STREAM_COPY)?;
     Ok(Settings {
+        cancel: None,
+        hard_cut_percent: 0,
         action,
         source,
         output,
@@ -1171,17 +1177,21 @@ fn active_audio_budget_limit() -> Option<u64> {
     Some(ledger.headroom_system().max(1))
 }
 
-/// The number of parallel workers one scan runs: all logical CPU cores when
-/// `asked == 0`; when explicit, capped at the core count in Standard/Performance
-/// modes and uncapped in YOLO mode.
+/// Automatic scans use all logical cores. Explicit counts are independent
+/// of topology. The scan only starts workers for existing jobs.
 fn worker_count(asked: u64) -> usize {
-    let available = crate::memory_budget::host_cpu_cores();
     if asked == 0 {
-        available
-    } else if crate::memory_budget::shared_config().mode.is_yolo() {
-        usize::try_from(asked).unwrap_or(available).max(1)
+        crate::memory_budget::host_cpu_cores()
     } else {
-        (asked as usize).min(available).max(1)
+        usize::try_from(asked).unwrap_or(usize::MAX)
+    }
+}
+
+fn check_cancel(cancel: Option<&AtomicBool>) -> R<()> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        Err("Encoding cancelled".into())
+    } else {
+        Ok(())
     }
 }
 
@@ -1494,6 +1504,7 @@ where
 
     {
         let mut emit = |pic: DecodedPicture| -> R<()> {
+            check_cancel(settings.cancel)?;
             stats.push(pic.stat);
             if first_pic.is_none() {
                 first_pic = Some((
@@ -2061,6 +2072,7 @@ where
         let mut frames_seen = 0u64;
         let decode_outcome = {
             let mut emit = |picture: DecodedPicture| -> R<()> {
+                check_cancel(settings.cancel)?;
                 let index = frames_seen;
                 frames_seen += 1;
                 if index == 0 {
@@ -2109,7 +2121,7 @@ where
 /// streaming every picture and neighbouring pair directly into the detector.
 fn run_scan(probed: Probed, settings: &Settings) -> R<Scan> {
     let timing = probed.timing();
-    let workers = worker_count(settings.workers);
+    check_cancel(settings.cancel)?;
     let plane_bytes = (timing.width as u64)
         .saturating_mul(timing.height as u64)
         .max(1);
@@ -2157,6 +2169,10 @@ fn run_scan(probed: Probed, settings: &Settings) -> R<Scan> {
             u.iter().map(|r| r.len() as u64).max().unwrap_or(0),
         ),
     };
+    let jobs = if unit_count > 1 { unit_count } else {
+        usize::try_from(planned_frames.saturating_sub(1)).unwrap_or(usize::MAX).max(1)
+    };
+    let workers = worker_count(settings.workers).min(jobs);
     let in_flight_result_frames = if unit_count > 1 && workers > 1 {
         let max_units_live = (workers.min(unit_count) as u64).saturating_mul(2);
         max_units_live
@@ -2421,6 +2437,7 @@ struct StreamingDetector {
 
     // Cut detection parameters & rolling windows
     margin: u64,
+    hard_cut_percent: u64,
     window_size: usize,
     gap: u64,
     block_change_floor: u64,
@@ -2461,6 +2478,7 @@ impl StreamingDetector {
             frames: 0,
             pairs: 0,
             margin: settings.cut_margin_percent,
+            hard_cut_percent: settings.hard_cut_percent,
             window_size,
             gap: settings.cut_gap_frames,
             block_change_floor: settings.block_change_percent,
@@ -2534,7 +2552,13 @@ impl StreamingDetector {
         let speaks = self.histogram_window.len() >= MIN_ADAPTIVE_HISTORY
             && self.delta_window.len() >= MIN_ADAPTIVE_HISTORY
             && self.block_window.len() >= MIN_ADAPTIVE_HISTORY;
-        let candidate = speaks && {
+        // Large global changes can be unambiguous even during warm-up.
+        // Histogram L1 distance spans 0..2000 and mean change 0..25500.
+        let hard = self.hard_cut_percent != 0
+            && metric.histogram_distance >= 20 * self.hard_cut_percent
+            && metric.luma_delta_hundredths >= 255 * self.hard_cut_percent
+            && metric.block_change_percent >= self.block_change_floor;
+        let candidate = hard || speaks && {
             let (hist_mean, hist_spread) =
                 mean_and_spread(self.histogram_window.make_contiguous());
             let (delta_mean, delta_spread) =
@@ -3183,7 +3207,8 @@ struct CutSegmentOutput {
 
 /// One planned media file for `cut_media` (either the single chaptered MP4 or
 /// one per-scene segment MP4).
-struct CutPlan {
+struct CutPlan<'a> {
+    video: VideoPlan<'a>,
     index: u32,
     name: String,
     target: PathBuf,
@@ -3192,6 +3217,11 @@ struct CutPlan {
     start: usize,
     end: usize,
     markers: Vec<MarkerSpan>,
+}
+
+enum VideoPlan<'a> {
+    Bitrate(u32),
+    Target(RefCell<target_quality::Session<'a>>),
 }
 
 /// One decoded YUV420p 8-bit picture passed through the streaming cutter.
@@ -3421,13 +3451,13 @@ fn write_soundtrack_slice_to_writer(
     start_frame: usize,
     end_frame: usize,
     fps: Rational,
-    bitrate_kbps: u32,
+    audio_kbps: u32,
     writer: &mut Mp4Writer,
     track_id: usize,
 ) -> R<()> {
     let ch = sound.channels.max(1);
     let enc_rate = aac_target_rate(sound.sample_rate);
-    let enc = crate::media_pipeline::aac::AacEncoder::new(enc_rate, ch as u16, bitrate_kbps / 8);
+    let enc = crate::media_pipeline::aac::AacEncoder::new(enc_rate, ch as u16, audio_kbps);
     let mut stream = crate::media_pipeline::aac::AacPcmStream::new(enc);
     let (start_sample, end_sample) = audio_sample_span(
         start_frame,
@@ -3474,7 +3504,7 @@ struct Mp4AudioPlan<'a> {
 /// ordering, and calculates each track's truthful streaming/decode peak memory.
 fn inspect_mp4_audio_plans<'a>(
     tracks: &'a [Mp4Track],
-    bitrate_kbps: u32,
+    audio_kbps: u32,
 ) -> R<Vec<Mp4AudioPlan<'a>>> {
     let mut sound_tracks: Vec<&Mp4Track> = tracks
         .iter()
@@ -3509,7 +3539,7 @@ fn inspect_mp4_audio_plans<'a>(
         let enc = crate::media_pipeline::aac::AacEncoder::new(
             enc_rate,
             channels as u16,
-            bitrate_kbps / 8,
+            audio_kbps,
         );
         let spec = AudioTrackSpec::aac(
             &track.name,
@@ -3563,7 +3593,7 @@ fn inspect_mp4_audio_plans<'a>(
 fn stream_write_mp4_audio_slice(
     source: &Path,
     plan: &Mp4AudioPlan<'_>,
-    bitrate_kbps: u32,
+    audio_kbps: u32,
     start_frame: usize,
     end_frame: usize,
     fps: Rational,
@@ -3594,7 +3624,7 @@ fn stream_write_mp4_audio_slice(
         let enc = crate::media_pipeline::aac::AacEncoder::new(
             plan.enc_rate,
             ch as u16,
-            bitrate_kbps / 8,
+            audio_kbps,
         );
         let mut stream = crate::media_pipeline::aac::AacPcmStream::new(enc);
         let mut pkt_pcm: Vec<f32> = Vec::with_capacity(1024 * ch);
@@ -3656,7 +3686,7 @@ fn stream_write_mp4_audio_slice(
         let enc = crate::media_pipeline::aac::AacEncoder::new(
             plan.enc_rate,
             ch as u16,
-            bitrate_kbps / 8,
+            audio_kbps,
         );
         let mut stream = crate::media_pipeline::aac::AacPcmStream::new(enc);
         let cap = (65_536 / frame_bytes).max(1) * frame_bytes;
@@ -3769,7 +3799,7 @@ fn stream_write_mp4_audio_slice(
         start_frame,
         end_frame,
         fps,
-        bitrate_kbps,
+        audio_kbps,
         writer,
         track_id,
     )
@@ -3779,7 +3809,7 @@ fn stream_write_mp4_audio_slice(
 /// time so resident encoder memory is O(1) regardless of clip length or segment count.
 struct ActiveSegmentEncoder {
     plan_pos: usize,
-    encoder: crate::media_pipeline::h264::RealH264Encoder,
+    encoder: Option<crate::media_pipeline::h264::RealH264Encoder>,
     writer: Mp4Writer,
     audio_track_ids: Vec<usize>,
     local_frame: u64,
@@ -3787,26 +3817,24 @@ struct ActiveSegmentEncoder {
 
 /// Drives sequential streaming encoding across an ordered list of non-overlapping
 /// `CutPlan`s in a single pass over the decoded video stream.
-struct SegmentStreamSink<'a> {
-    plans: &'a [&'a CutPlan],
+struct SegmentStreamSink<'a, 'cancel> {
+    plans: &'a [&'a CutPlan<'cancel>],
     width: usize,
     height: usize,
     fps_pair: (u32, u32),
     fps_u32: u32,
-    bitrate_kbps: u32,
     topology: crate::media_pipeline::compute::ComputeTopology,
     audio_specs: &'a [AudioTrackSpec],
     next_plan: usize,
     active: Option<ActiveSegmentEncoder>,
 }
 
-impl<'a> SegmentStreamSink<'a> {
+impl<'a, 'cancel> SegmentStreamSink<'a, 'cancel> {
     fn new(
-        plans: &'a [&'a CutPlan],
+        plans: &'a [&'a CutPlan<'cancel>],
         width: usize,
         height: usize,
         fps_pair: (u32, u32),
-        bitrate_kbps: u32,
         audio_specs: &'a [AudioTrackSpec],
     ) -> R<Self> {
         if width < 16
@@ -3832,7 +3860,6 @@ impl<'a> SegmentStreamSink<'a> {
             height,
             fps_pair,
             fps_u32,
-            bitrate_kbps,
             topology,
             audio_specs,
             next_plan: 0,
@@ -3902,12 +3929,12 @@ impl<'a> SegmentStreamSink<'a> {
                         plan.name
                     )
                 })?;
-            let encoder = crate::media_pipeline::h264::RealH264Encoder::new(
-                self.width,
-                self.height,
-                self.fps_u32,
-                self.bitrate_kbps,
-            );
+            let encoder = match &plan.video {
+                VideoPlan::Bitrate(rate) => Some(crate::media_pipeline::h264::RealH264Encoder::new(
+                    self.width, self.height, self.fps_u32, *rate,
+                )),
+                VideoPlan::Target(_) => None,
+            };
             let mut writer = Mp4Writer::create_with_file(
                 &plan.staging,
                 staging_file,
@@ -3918,10 +3945,16 @@ impl<'a> SegmentStreamSink<'a> {
                 &plan.markers,
             )?;
             writer.set_picture_rate(self.fps_pair.0, self.fps_pair.1)?;
-            writer.set_video_config(encoder.avcc_record());
+            if let Some(enc) = &encoder {
+                writer.set_video_config(enc.avcc_record());
+            }
             let mut audio_track_ids = Vec::with_capacity(self.audio_specs.len());
             for spec in self.audio_specs {
-                audio_track_ids.push(writer.add_audio(spec.clone()));
+                let mut spec = spec.clone();
+                if matches!(plan.video, VideoPlan::Target(_)) {
+                    spec.name.clear();
+                }
+                audio_track_ids.push(writer.add_audio(spec));
             }
             self.active = Some(ActiveSegmentEncoder {
                 plan_pos: self.next_plan,
@@ -3939,17 +3972,18 @@ impl<'a> SegmentStreamSink<'a> {
                 * 1_000_000
                 * u128::from(self.fps_pair.1)
                 / u128::from(self.fps_pair.0)) as u64;
-            let (sample, _) = active.encoder.encode_yuv420p(
-                &self.topology,
-                &pic.y,
-                &pic.u,
-                &pic.v,
-                pts,
-                active.local_frame == 0,
-            );
-            active
-                .writer
-                .write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+            match (&plan.video, &mut active.encoder) {
+                (VideoPlan::Bitrate(_), Some(encoder)) => {
+                    let (sample, _) = encoder.encode_yuv420p(
+                        &self.topology, &pic.y, &pic.u, &pic.v, pts, active.local_frame == 0,
+                    );
+                    active.writer.write_video_sample(&sample.avcc_sample, sample.keyframe)?;
+                }
+                (VideoPlan::Target(session), None) => {
+                    session.borrow_mut().push(frame_idx, pic, &mut active.writer)?;
+                }
+                _ => return Err("The video plan changed during encoding".into()),
+            }
             active.local_frame += 1;
             if frame_idx + 1 >= plan.end {
                 finish_now = true;
@@ -4050,7 +4084,7 @@ fn reencode_mp4_plans_streaming(
     source: &Path,
     scan: &Scan,
     plans: &[&CutPlan],
-    bitrate_kbps: u32,
+    audio_kbps: u32,
 ) -> R<()> {
     let tracks = mp4::read_tracks(source)?;
     let video = tracks
@@ -4064,7 +4098,7 @@ fn reencode_mp4_plans_streaming(
         u32::try_from(fps.num()).map_err(|_| "Picture rate overflows")?,
         u32::try_from(fps.den()).map_err(|_| "Picture rate overflows")?,
     );
-    let audio_plans = inspect_mp4_audio_plans(&tracks, bitrate_kbps)?;
+    let audio_plans = inspect_mp4_audio_plans(&tracks, audio_kbps)?;
     let audio_specs: Vec<AudioTrackSpec> = audio_plans.iter().map(|a| a.spec.clone()).collect();
     let max_audio_peak = audio_plans.iter().map(|a| a.peak_bytes).max().unwrap_or(0);
 
@@ -4100,20 +4134,33 @@ fn reencode_mp4_plans_streaming(
     let _cut_lease = reserve_cut_budget(total_budget)?;
 
     let mut sink =
-        SegmentStreamSink::new(plans, width, height, fps_pair, bitrate_kbps, &audio_specs)?;
+        SegmentStreamSink::new(plans, width, height, fps_pair, &audio_specs)?;
     let mut write_audio = |writer: &mut Mp4Writer,
                            ids: &[usize],
                            start: usize,
                            end: usize|
      -> R<()> {
+        let mut audio_fps = fps;
+        if matches!(plans[0].video, VideoPlan::Target(_)) {
+            let durations = video.sample_durations.get(start..end)
+                .ok_or("The video has incomplete picture times")?;
+            writer.set_picture_rate(video.timescale, video.sample_delta)?;
+            writer.set_video_durations(durations)?;
+            // A prefix of a variable-rate movie need not have the same
+            // average frame rate as the complete track.
+            let ticks = durations.iter().map(|&d| i64::from(d)).sum::<i64>();
+            let units = i64::from(video.timescale).checked_mul(durations.len() as i64)
+                .ok_or("The video clock overflows")?;
+            audio_fps = Rational::checked_new(units, ticks).ok_or("Invalid scene duration")?;
+        }
         for (ap, &tid) in audio_plans.iter().zip(ids.iter()) {
             stream_write_mp4_audio_slice(
                 source,
                 ap,
-                bitrate_kbps,
+                audio_kbps,
                 start,
                 end,
-                fps,
+                audio_fps,
                 writer,
                 tid,
             )?;
@@ -4307,7 +4354,7 @@ fn reencode_matroska_plans_streaming(
     source: &Path,
     scan: &Scan,
     plans: &[&CutPlan],
-    bitrate_kbps: u32,
+    audio_kbps: u32,
 ) -> R<()> {
     let packets = crate::legacy_footage::matroska_video_packets(source)?;
     let width = packets.width;
@@ -4375,7 +4422,7 @@ fn reencode_matroska_plans_streaming(
             let enc = crate::media_pipeline::aac::AacEncoder::new(
                 rate,
                 track.channels as u16,
-                bitrate_kbps / 8,
+                audio_kbps,
             );
             AudioTrackSpec::aac(
                 &track.name,
@@ -4388,7 +4435,7 @@ fn reencode_matroska_plans_streaming(
         .collect();
 
     let mut sink =
-        SegmentStreamSink::new(plans, width, height, fps_pair, bitrate_kbps, &audio_specs)?;
+        SegmentStreamSink::new(plans, width, height, fps_pair, &audio_specs)?;
     let mut write_audio = |writer: &mut Mp4Writer,
                            ids: &[usize],
                            start: usize,
@@ -4400,7 +4447,7 @@ fn reencode_matroska_plans_streaming(
                 start,
                 end,
                 fps,
-                bitrate_kbps,
+                audio_kbps,
                 writer,
                 tid,
             )?;
@@ -4508,7 +4555,7 @@ fn reencode_legacy_plans_budgeted(
     source: &Path,
     scan: &Scan,
     plans: &[&CutPlan],
-    bitrate_kbps: u32,
+    audio_kbps: u32,
 ) -> R<()> {
     let width = scan.timing.width;
     let height = scan.timing.height;
@@ -4540,7 +4587,7 @@ fn reencode_legacy_plans_budgeted(
             let enc = crate::media_pipeline::aac::AacEncoder::new(
                 rate,
                 track.channels as u16,
-                bitrate_kbps / 8,
+                audio_kbps,
             );
             AudioTrackSpec::aac(
                 &track.name,
@@ -4556,7 +4603,6 @@ fn reencode_legacy_plans_budgeted(
         clip.width,
         clip.height,
         clip.fps,
-        bitrate_kbps,
         &audio_specs,
     )?;
     let mut write_audio = |writer: &mut Mp4Writer,
@@ -4570,7 +4616,7 @@ fn reencode_legacy_plans_budgeted(
                 start,
                 end,
                 fps,
-                bitrate_kbps,
+                audio_kbps,
                 writer,
                 tid,
             )?;
@@ -4602,7 +4648,7 @@ fn reencode_plans_budgeted(
     source: &Path,
     scan: &Scan,
     plans: &[&CutPlan],
-    bitrate_kbps: u32,
+    audio_kbps: u32,
 ) -> R<()> {
     let mp4_alias = source.extension().is_some_and(|ext| {
         ["mov", "m4v", "3gp", "3g2"]
@@ -4613,11 +4659,11 @@ fn reencode_plans_budgeted(
     if matches!(kind, crate::media_pipeline::source::SourceKind::Mp4)
         || (mp4_alias && mp4::read_tracks(source).is_ok())
     {
-        reencode_mp4_plans_streaming(source, scan, plans, bitrate_kbps)
+        reencode_mp4_plans_streaming(source, scan, plans, audio_kbps)
     } else if matches!(kind, crate::media_pipeline::source::SourceKind::Matroska) {
-        reencode_matroska_plans_streaming(source, scan, plans, bitrate_kbps)
+        reencode_matroska_plans_streaming(source, scan, plans, audio_kbps)
     } else {
-        reencode_legacy_plans_budgeted(source, scan, plans, bitrate_kbps)
+        reencode_legacy_plans_budgeted(source, scan, plans, audio_kbps)
     }
 }
 
@@ -4912,6 +4958,7 @@ fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
             }
         };
         plans.push(CutPlan {
+            video: VideoPlan::Bitrate(bitrate),
             index: spec.index,
             name: spec.name,
             target: spec.target,
@@ -4941,7 +4988,7 @@ fn cut_media(scan: &Scan, settings: &Settings) -> R<Value> {
         }
         if !need_reencode.is_empty() {
             let reencode_refs: Vec<&CutPlan> = need_reencode.iter().map(|&i| &plans[i]).collect();
-            reencode_plans_budgeted(&settings.source, scan, &reencode_refs, bitrate)?;
+            reencode_plans_budgeted(&settings.source, scan, &reencode_refs, bitrate / 8)?;
         }
         Ok(())
     })();
