@@ -6197,6 +6197,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"profile":"ebu_r128","tolerance_lu":0.5,"max_passes":8,"oversample":4,"peak_kernel_half":8,"peak_kernel_window":8.5,"momentary_ms":400,"short_term_ms":3000,"hop_ms":100,"absolute_gate_lu":-70.0,"relative_gate_lu":10.0,"range_relative_gate_lu":20.0,"range_low_percentile":10.0,"range_high_percentile":95.0,"limit":true,"attack_ms":5.0,"release_ms":50.0,"lookahead_ms":10.0,"shape_range":false,"dynamics_ratio":2.0,"strip_metadata":true,"workers":0}"#,
     ),
     (
+        "audio_reverb",
+        "Room acoustics and reverb for audio and media: an algorithmic Schroeder room or convolution with an impulse response, with early reflections, pre-delay, damping, diffusion, a dry/wet balance, a stereo width control and a peak ceiling, rendered to a delivery or monitored live through the sound card, for one file or a whole batch (action, source, sources, output, output_directory, report, name_template, engine, room, room_size, decay_s, damping, diffusion, predelay_ms, mix, reverb_gain_db, low_cut_hz, stereo_width, early_reflections, impulse_response, peak_ceiling_db, track, downmix, format, bitrate_kbps, overwrite, strip_metadata, hardware, workers, resource_mode)",
+        r#"{"engine":"algorithmic","room":"hall","mix":0.25,"diffusion":0.6,"low_cut_hz":120,"early_reflections":true,"peak_ceiling_db":-1,"format":"auto"}"#,
+    ),
+    (
         "audio_mastering",
         "Mastering EQ, loudness normalization, arrangement folding and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (target_lufs, ceiling_db, limit, arrangement, low_frequency, cleanup, format, bitrate_kbps)",
         r#"{"target_lufs":-16,"ceiling_db":-1,"limit":true,"arrangement":"source","low_frequency":"drop","cleanup":true,"format":"auto"}"#,
@@ -6239,6 +6244,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "network_delivery",
         "Deliver a file to a network or local destination (deliver, verify, recover; source, output, file_name, chunk_bytes, max_attempts, retry_backoff_ms, reserve_bytes)",
+        r#"{}"#,
+    ),
+    (
+        "dlna",
+        "Network media server for TVs and players (status, start, stop, discover, renderers, browse, search, send, control; renderer, source, object_id, filter, command, position, volume, timeout_ms, title)",
         r#"{}"#,
     ),
     (
@@ -11704,6 +11714,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     ));
     entries.extend(slideshow_settings());
     entries.extend(audio_visualization_settings());
+    entries.extend(dlna_settings());
     // The output projectors: the mode and flags a projector opens with and
     // the geometry a windowed projector is created at.
     entries.push(descriptor(
@@ -12001,6 +12012,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("web_page.")
         || key.starts_with("radio.")
         || key.starts_with("podcast.")
+        || key.starts_with("dlna.")
         || key == MODE_KEY
     {
         "broadcast_output"
@@ -12129,8 +12141,26 @@ pub fn audio_visualization_settings() -> Vec<SettingDescriptor> {
     vec![
         number("audio_visualization.width", "Movie width (0 for Auto)", Unit::Pixels, 0, 0, 65534),
         number("audio_visualization.height", "Movie height (0 for Auto)", Unit::Pixels, 0, 0, 65534),
-        number("audio_visualization.fps", "Frame rate numerator", Unit::FramesPerSecond, 30, 1, 1000000),
-        number("audio_visualization.denominator", "Frame rate denominator", Unit::None, 1, 1, 1000000),
+        descriptor(
+            "audio_visualization.fps",
+            "Frame rate numerator",
+            ValueType::Int,
+            Unit::FramesPerSecond,
+            SettingValue::Int(30),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "audio_visualization.denominator",
+            "Frame rate denominator",
+            ValueType::Int,
+            Unit::None,
+            SettingValue::Int(1),
+            Rule::PositiveU32,
+            BOTH_MODES,
+            1,
+        ),
         number("audio_visualization.fft_size", "FFT size", Unit::None, 2048, 64, 65536),
         descriptor(
             "audio_visualization.smoothing",
@@ -12157,6 +12187,227 @@ pub fn audio_visualization_settings() -> Vec<SettingDescriptor> {
         ),
         choice("audio_visualization.codec", "Movie encoding", "auto", &["auto", "h264", "prores"]),
         choice("audio_visualization.container", "Movie container", "auto", &["auto", "mp4", "mov"]),
+    ]
+}
+
+/// The name a media server answers to when nothing overrides it.
+pub const DLNA_DEFAULT_SERVER_NAME: &str = "Disc Library Media Server";
+/// The port the media HTTP listener binds.
+pub const DLNA_DEFAULT_HTTP_PORT: u16 = 8200;
+/// The port the discovery responder binds.
+pub const DLNA_DEFAULT_SSDP_PORT: u16 = 1900;
+/// The interval between discovery announcements, in seconds.
+pub const DLNA_DEFAULT_ADVERTISE_SECONDS: u64 = 60;
+/// The picture bitrate a conversion targets, in kilobits per second.
+pub const DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS: u32 = 8000;
+/// The default HTTP request body limit in Standard and Performance modes, in
+/// bytes (1 MiB). The effective limit is always held within the active mode's
+/// measured memory ceiling; zero follows that measured ceiling, and only YOLO
+/// resource mode lifts the software cap.
+pub const DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES: u64 = 1024 * 1024;
+/// The default concurrent media connection setting: zero follows the measured
+/// Standard or Performance connection budget, and YOLO lifts the cap.
+pub const DLNA_DEFAULT_MAX_CONNECTIONS: u64 = 0;
+/// The default per-connection HTTP worker thread stack size, in bytes (2 MiB).
+pub const DLNA_DEFAULT_CONNECTION_STACK_BYTES: usize = 2 << 20;
+/// The default per-connection I/O buffer size for media delivery, in bytes (64 KiB).
+pub const DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES: usize = 64 * 1024;
+/// The default per-connection request header working set, in bytes (64 KiB).
+pub const DLNA_DEFAULT_HEADER_WORKING_SET_BYTES: usize = 64 * 1024;
+/// The default HTTP connection read timeout, in milliseconds (30 seconds; zero waits indefinitely).
+pub const DLNA_DEFAULT_READ_TIMEOUT_MS: u64 = 30_000;
+/// The default HTTP connection write timeout, in milliseconds (30 seconds; zero waits indefinitely).
+pub const DLNA_DEFAULT_WRITE_TIMEOUT_MS: u64 = 30_000;
+/// The default SSDP discovery socket read timeout, in milliseconds.
+pub const DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS: u64 = 500;
+/// The default initial HTTP request buffer capacity, in bytes (8 KiB).
+pub const DLNA_DEFAULT_REQUEST_BUFFER_BYTES: usize = 8 * 1024;
+/// The default HTTP request read chunk size, in bytes (4 KiB).
+pub const DLNA_DEFAULT_REQUEST_CHUNK_BYTES: usize = 4 * 1024;
+
+/// Shared defaults, units and ranges for the network media server.
+pub fn dlna_settings() -> Vec<SettingDescriptor> {
+    vec![
+        descriptor(
+            "dlna.server_name",
+            "Name the media server answers to",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(DLNA_DEFAULT_SERVER_NAME.into()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.http_port",
+            "Port the media is served from",
+            ValueType::Int,
+            Unit::Port,
+            SettingValue::Int(DLNA_DEFAULT_HTTP_PORT as i64),
+            Rule::Port,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.ssdp_port",
+            "Port discovery answers on",
+            ValueType::Int,
+            Unit::Port,
+            SettingValue::Int(DLNA_DEFAULT_SSDP_PORT as i64),
+            Rule::Port,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.advertise_interval_seconds",
+            "Seconds between discovery announcements",
+            ValueType::Int,
+            Unit::Seconds,
+            SettingValue::Int(DLNA_DEFAULT_ADVERTISE_SECONDS as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.library_root",
+            "Folder the library is served from",
+            ValueType::Text,
+            Unit::Folder,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_enabled",
+            "Convert an item a player cannot carry",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_height",
+            "Converted picture height (zero keeps the source)",
+            ValueType::Int,
+            Unit::Pixels,
+            SettingValue::Int(0),
+            Rule::PictureSizeOrKeep,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.transcode_bitrate_kbps",
+            "Converted picture bitrate",
+            ValueType::Int,
+            Unit::KilobitsPerSecond,
+            SettingValue::Int(DLNA_DEFAULT_TRANSCODE_BITRATE_KBPS as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.max_request_body_bytes",
+            "Maximum HTTP request body size in bytes (zero follows the measured memory budget; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_MAX_REQUEST_BODY_BYTES as i64),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.max_connections",
+            "Concurrent media connections (zero follows the measured budget; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(DLNA_DEFAULT_MAX_CONNECTIONS as i64),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.connection_stack_bytes",
+            "HTTP connection worker thread stack size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_STACK_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.connection_io_buffer_bytes",
+            "HTTP connection I/O buffer size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_CONNECTION_IO_BUFFER_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.header_working_set_bytes",
+            "HTTP request header working set in bytes (excess charged to measured budget; lifted in YOLO mode)",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_HEADER_WORKING_SET_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.read_timeout_ms",
+            "HTTP connection read timeout in milliseconds (zero disables the timeout)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DLNA_DEFAULT_READ_TIMEOUT_MS as i64),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.write_timeout_ms",
+            "HTTP connection write timeout in milliseconds (zero disables the timeout)",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DLNA_DEFAULT_WRITE_TIMEOUT_MS as i64),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.ssdp_read_timeout_ms",
+            "SSDP discovery socket read timeout in milliseconds",
+            ValueType::Int,
+            Unit::Milliseconds,
+            SettingValue::Int(DLNA_DEFAULT_SSDP_READ_TIMEOUT_MS as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.request_buffer_bytes",
+            "Initial HTTP request buffer capacity in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_BUFFER_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
+        descriptor(
+            "dlna.request_chunk_bytes",
+            "HTTP request read chunk size in bytes",
+            ValueType::Int,
+            Unit::Bytes,
+            SettingValue::Int(DLNA_DEFAULT_REQUEST_CHUNK_BYTES as i64),
+            Rule::Positive,
+            BOTH_MODES,
+            1,
+        ),
     ]
 }
 

@@ -1010,6 +1010,7 @@ fn read_mp4_inner(
             sound.source_pcm_bits = Some(match track.codec.as_str() {
                 "in24" => 24, "in32" | "fl32" => 32, _ => 16,
             });
+            sound.source_pcm_float = track.codec == "fl32";
             sound
         } else {
             return Err(format!(
@@ -1535,6 +1536,7 @@ pub(crate) fn read_mp4_audio_track(
         sound.source_pcm_bits = Some(match track.codec.as_str() {
             "in24" => 24, "in32" | "fl32" => 32, _ => 16,
         });
+        sound.source_pcm_float = track.codec == "fl32";
         sound
     } else {
         return Err(format!(
@@ -4348,10 +4350,10 @@ pub(crate) fn write_rgba_mkv_with_audio(
                 mp4::AudioCodec::Alac { magic_cookie } => ("A_ALAC", magic_cookie.clone()),
                 mp4::AudioCodec::Ac3 => ("A_AC3", Vec::new()),
                 mp4::AudioCodec::Pcm { depth } => (
-                    if *depth == mp4::PcmDepth::Bits24 {
-                        "A_PCM/INT/BIG"
-                    } else {
-                        "A_PCM/INT/LIT"
+                    match depth {
+                        mp4::PcmDepth::Bits24 => "A_PCM/INT/BIG",
+                        mp4::PcmDepth::Float32 => "A_PCM/FLOAT/IEEE",
+                        mp4::PcmDepth::Bits16 => "A_PCM/INT/LIT",
                     },
                     Vec::new(),
                 ),

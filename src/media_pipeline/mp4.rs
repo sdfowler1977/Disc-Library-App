@@ -32,16 +32,18 @@ pub enum Mp4Brand {
     QuickTime,
 }
 
-/// The depth of uncompressed integer sound.
+/// The depth of uncompressed PCM sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 // The test harnesses that compile this module on their own do not write
 // uncompressed sound, so the depth is unused in a test build.
 #[cfg_attr(test, allow(dead_code))]
 pub enum PcmDepth {
-    /// Sixteen bit samples, written as `sowt`.
+    /// Sixteen bit signed integer samples, written as `sowt`.
     Bits16,
-    /// Twenty four bit samples, written as `in24`.
+    /// Twenty four bit signed integer samples, written as `in24`.
     Bits24,
+    /// Thirty two bit IEEE 754 floating-point samples, written as `fl32`.
+    Float32,
 }
 
 impl PcmDepth {
@@ -51,6 +53,7 @@ impl PcmDepth {
         match self {
             Self::Bits16 => 16,
             Self::Bits24 => 24,
+            Self::Float32 => 32,
         }
     }
 }
@@ -86,6 +89,11 @@ const PCM_FORMATS: &[PcmFormat] = &[
         depth: PcmDepth::Bits24,
         order: PcmOrder::Big,
     },
+    PcmFormat {
+        entry: b"fl32",
+        depth: PcmDepth::Float32,
+        order: PcmOrder::Big,
+    },
 ];
 
 impl PcmFormat {
@@ -98,7 +106,7 @@ impl PcmFormat {
 
     fn from_entry(code: &[u8; 4], children: &[u8]) -> Option<Self> {
         let mut fmt = *PCM_FORMATS.iter().find(|fmt| fmt.entry == code)?;
-        if fmt.depth == PcmDepth::Bits24 {
+        if matches!(fmt.depth, PcmDepth::Bits24 | PcmDepth::Float32) {
             // QuickTime stores enda either directly or under wave.
             let enda = find_box(children, b"enda")
                 .or_else(|| find_box(children, b"wave").and_then(|wave| find_box(wave, b"enda")));
@@ -133,6 +141,10 @@ impl PcmFormat {
                 (PcmDepth::Bits24, PcmOrder::Big) => {
                     (i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) as f32 / 8388608.0
                 }
+                (PcmDepth::Float32, PcmOrder::Little) => {
+                    f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                }
+                (PcmDepth::Float32, PcmOrder::Big) => f32::from_be_bytes([b[0], b[1], b[2], b[3]]),
             }
         }));
         Ok(())
@@ -140,14 +152,25 @@ impl PcmFormat {
 
     fn encode(self, samples: &[f32], bytes: &mut Vec<u8>) {
         for &sample in samples {
-            let n = self.depth.quantize(sample);
             match (self.depth, self.order) {
-                (PcmDepth::Bits16, PcmOrder::Little) => bytes.extend((n as i16).to_le_bytes()),
-                (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
-                (PcmDepth::Bits24, PcmOrder::Little) => {
-                    bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                (PcmDepth::Float32, PcmOrder::Little) => bytes.extend(sample.to_le_bytes()),
+                (PcmDepth::Float32, PcmOrder::Big) => bytes.extend(sample.to_be_bytes()),
+                _ => {
+                    let n = self.depth.quantize(sample);
+                    match (self.depth, self.order) {
+                        (PcmDepth::Bits16, PcmOrder::Little) => {
+                            bytes.extend((n as i16).to_le_bytes())
+                        }
+                        (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
+                        (PcmDepth::Bits24, PcmOrder::Little) => {
+                            bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                        }
+                        (PcmDepth::Bits24, PcmOrder::Big) => {
+                            bytes.extend_from_slice(&n.to_be_bytes()[1..])
+                        }
+                        (PcmDepth::Float32, _) => unreachable!(),
+                    }
                 }
-                (PcmDepth::Bits24, PcmOrder::Big) => bytes.extend_from_slice(&n.to_be_bytes()[1..]),
             }
         }
     }
@@ -156,8 +179,12 @@ impl PcmFormat {
 impl PcmDepth {
     /// Full-scale powers of two make every signed 16/24-bit sample round-trip.
     pub fn quantize(self, sample: f32) -> i32 {
-        let scale = 1i32 << (self.bits() - 1);
-        ((sample * scale as f32).round() as i32).clamp(-scale, scale - 1)
+        match self {
+            Self::Bits16 => ((sample * 32768.0).round() as i32).clamp(-32768, 32767),
+            Self::Bits24 => ((sample * 8388608.0).round() as i32).clamp(-8388608, 8388607),
+            Self::Float32 => ((f64::from(sample) * 2147483648.0).round() as i64)
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
+        }
     }
 }
 
@@ -1660,7 +1687,7 @@ impl Mp4Writer {
             }
             AudioCodec::Pcm { depth } => {
                 let fmt = PcmFormat::output(*depth);
-                let cfg = if fmt.depth == PcmDepth::Bits24 {
+                let cfg = if matches!(fmt.depth, PcmDepth::Bits24 | PcmDepth::Float32) {
                     let flag = u16::from(fmt.order == PcmOrder::Little);
                     box_wrap(b"enda", &flag.to_be_bytes())
                 } else {

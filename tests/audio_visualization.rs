@@ -386,3 +386,183 @@ fn resource_profiles_and_a_background_image_produce_identical_movies_and_refusal
             .all(|e| !e.unwrap().file_name().to_string_lossy().contains(".tmp-")));
     }
 }
+
+/// Write a stereo 32-bit IEEE float WAV with full-precision float samples,
+/// tiny sub-24-bit magnitudes, headroom above 1.0, and negative zero.
+fn stereo_float32_wave(path: &Path, rate: u32, frames: usize) -> Vec<f32> {
+    let mut samples: Vec<f32> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / rate as f64;
+            let left = ((t * 440.0 * std::f64::consts::TAU).sin() * 0.4321987
+                + (t * 1117.3 * std::f64::consts::TAU).sin() * 0.12345679)
+                as f32;
+            let right = ((t * 659.25 * std::f64::consts::TAU).cos() * 0.3712345
+                + 1.2345679e-5) as f32;
+            [left, right]
+        })
+        .collect();
+    if samples.len() >= 6 {
+        samples[0] = -0.0;
+        samples[1] = 1.25;
+        samples[2] = -1.125;
+        samples[3] = 1.0e-9;
+        samples[4] = 0.12345679;
+        samples[5] = -0.9876543;
+    }
+    let size = (samples.len() * 4) as u32;
+    let mut wave = b"RIFF".to_vec();
+    wave.extend((size + 36).to_le_bytes());
+    wave.extend(b"WAVEfmt \x10\0\0\0\x03\0\x02\0");
+    wave.extend(rate.to_le_bytes());
+    wave.extend((rate * 8).to_le_bytes());
+    wave.extend(b"\x08\0\x20\0data");
+    wave.extend(size.to_le_bytes());
+    for sample in &samples {
+        wave.extend(sample.to_le_bytes());
+    }
+    fs::write(path, wave).unwrap();
+    samples
+}
+
+#[test]
+fn minimum_height_with_default_title_renders_cleanly_without_panicking() {
+    let stage = Stage::new("min-height");
+    let dir = &stage.0;
+    let tone = dir.join("short.wav");
+    stereo_tone(&tone, 44_100, 4_410);
+
+    for (name, w, h) in [("64x16", 64u32, 16u32), ("16x16", 16u32, 16u32)] {
+        let output = dir.join(format!("{name}.mp4"));
+        let request = json!({
+            "source": tone,
+            "output": output,
+            "width": w,
+            "height": h,
+            "fps": 10,
+        });
+        let receipt = stage.cli(&["--audio-visualization", &request.to_string()]);
+        assert_eq!(receipt["width"], w, "{receipt}");
+        assert_eq!(receipt["height"], h, "{receipt}");
+        assert_eq!(receipt["frames"], 1, "{receipt}");
+
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let video = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!((video.width, video.height), (w, h));
+        assert_eq!(video.sizes.len(), 1);
+        let mut file = fs::File::open(&output).unwrap();
+        let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+        let sample = mp4::read_sample(&mut file, video, 0).unwrap();
+        let frame = decoder.decode_avcc_sample(&sample).unwrap();
+        assert_eq!(frame.y.len(), (w * h) as usize);
+    }
+}
+
+#[test]
+fn float32_soundtrack_survives_bitwise_in_mp4_and_mov() {
+    let stage = Stage::new("float32");
+    let dir = &stage.0;
+    let rate = 44_100u32;
+    let frames = 4_410usize;
+    let source = dir.join("float32.wav");
+    let expected = stereo_float32_wave(&source, rate, frames);
+
+    for (filename, expected_codec) in [("out.mp4", "h264"), ("out.mov", "prores")] {
+        let output = dir.join(filename);
+        let request = json!({
+            "source": source,
+            "output": output,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+        });
+        let receipt = stage.cli(&["--audio-visualization", &request.to_string()]);
+        assert_eq!(receipt["codec"], expected_codec, "{receipt}");
+        assert_eq!(receipt["audio_track"], "fl32", "{receipt}");
+        assert_eq!(receipt["audio_samples"], frames as u64);
+
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let sound = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(sound.codec, "fl32");
+        assert_eq!((sound.sample_rate, sound.channels), (rate, 2));
+        assert!(!sound.pcm_little_endian);
+        let pcm_format = sound.pcm.expect("fl32 track exposes PcmFormat");
+        let mut file = fs::File::open(&output).unwrap();
+        let mut decoded = Vec::with_capacity(expected.len());
+        for i in 0..sound.sizes.len() {
+            let raw = mp4::read_sample(&mut file, sound, i).unwrap();
+            pcm_format.decode(&raw, 2, &mut decoded).unwrap();
+        }
+        assert_eq!(decoded.len(), expected.len());
+        let mismatches = decoded
+            .iter()
+            .zip(&expected)
+            .filter(|(got, want)| got.to_bits() != want.to_bits())
+            .count();
+        assert_eq!(
+            mismatches, 0,
+            "{filename}: Float32 soundtrack must round-trip bitwise identically"
+        );
+    }
+}
+
+#[test]
+fn high_frame_rate_above_240_fps_works_via_settings_and_explicit_request() {
+    let stage = Stage::new("high-fps");
+    let dir = &stage.0;
+    let tone = dir.join("pulse.wav");
+    // 0.05 seconds at 44.1 kHz => 15 frames at 300 fps, 24 frames at 480 fps.
+    stereo_tone(&tone, 44_100, 2_205);
+
+    // Merged settings registry retains both audio_visualization.* and dlna.* settings.
+    let desc = stage.cli(&["--settings-describe"]);
+    assert!(desc
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["key"] == "dlna.http_port"));
+    assert!(desc
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["key"] == "audio_visualization.fps"));
+
+    // Frame rate setting accepts values above both 240 and the old 1,000,000 bound.
+    stage.cli(&["--settings-set", "audio_visualization.fps=2000000"]);
+    stage.cli(&["--settings-set", "audio_visualization.fps=300"]);
+    stage.cli(&["--settings-set", "audio_visualization.width=64"]);
+    stage.cli(&["--settings-set", "audio_visualization.height=48"]);
+
+    let saved_out = dir.join("saved_300fps.mp4");
+    let receipt = stage.cli(&[
+        "--audio-visualization",
+        tone.to_str().unwrap(),
+        saved_out.to_str().unwrap(),
+    ]);
+    assert_eq!(receipt["fps"], 300, "{receipt}");
+    assert_eq!(receipt["frames"], 15, "{receipt}");
+    let tracks = mp4::read_tracks(&saved_out).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.timescale, 300);
+    assert_eq!(video.sizes.len(), 15);
+    let mut file = fs::File::open(&saved_out).unwrap();
+    let mut decoder = BaselineH264Decoder::from_avcc(&video.avcc_record).unwrap();
+    let first = mp4::read_sample(&mut file, video, 0).unwrap();
+    assert_eq!(decoder.decode_avcc_sample(&first).unwrap().y.len(), 64 * 48);
+
+    // Explicit 480 fps override also succeeds cleanly.
+    let explicit_out = dir.join("explicit_480fps.mp4");
+    let request = json!({
+        "source": tone,
+        "output": explicit_out,
+        "width": 64,
+        "height": 48,
+        "fps": 480,
+    });
+    let receipt = stage.cli(&["--audio-visualization", &request.to_string()]);
+    assert_eq!(receipt["fps"], 480, "{receipt}");
+    assert_eq!(receipt["frames"], 24, "{receipt}");
+    let tracks = mp4::read_tracks(&explicit_out).unwrap();
+    let video = tracks.iter().find(|t| t.is_video()).unwrap();
+    assert_eq!(video.timescale, 480);
+    assert_eq!(video.sizes.len(), 24);
+}

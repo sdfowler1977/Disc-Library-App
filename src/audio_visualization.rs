@@ -418,12 +418,16 @@ struct Layout {
 
 fn layout(opt: &Options, w: u32, h: u32, source: &Path) -> Layout {
     let title_h = if opt.show_title {
-        (h / 14).clamp(20, 72).min(h)
+        (h / 14).clamp(20, 72).min(h / 2)
     } else {
         0
     };
-    let wave_h = ((h - title_h) * 32 / 100).max(8);
-    let mid_h = ((h - title_h - wave_h) * 40 / 100).max(8);
+    let rem = h - title_h;
+    let wave_min = 8.min(rem / 3).max(1);
+    let wave_h = (rem * 32 / 100).max(wave_min).min(rem);
+    let after_wave = rem - wave_h;
+    let mid_min = 8.min(after_wave / 2).max(1);
+    let mid_h = (after_wave * 40 / 100).max(mid_min).min(after_wave);
     let wave_y1 = title_h + wave_h;
     let mid_y1 = wave_y1 + mid_h;
     let title_text = if opt.show_title {
@@ -439,30 +443,30 @@ fn layout(opt: &Options, w: u32, h: u32, source: &Path) -> Layout {
     } else {
         String::new()
     };
-    let bar_bottom = mid_y1.saturating_sub(4);
-    let bar_max_h = (mid_y1 - wave_y1).saturating_sub(12).max(1);
+    let bar_bottom = mid_y1.saturating_sub(4.min(mid_h.saturating_sub(1)));
+    let bar_max_h = mid_h
+        .saturating_sub(12)
+        .max(1)
+        .min(bar_bottom.saturating_sub(wave_y1).max(1));
+    let bar_x0 = (w * 52 / 100).min(w.saturating_sub(16));
+    let bar_x1 = w.saturating_sub(6).max(bar_x0);
     Layout {
         title_h,
         wave_cy: (title_h + wave_y1) as f32 / 2.0,
-        wave_half: ((wave_y1 - title_h) as f32 / 2.0 - 2.0).max(1.0),
+        wave_half: (wave_h as f32 / 2.0 - 2.0).max(1.0),
         wave_y1,
         mid_y1,
         cx: w / 4,
         cy: (wave_y1 + mid_y1) as f32 / 2.0,
-        r_out: (((mid_y1 - wave_y1) / 2).saturating_sub(6)).min(w / 6).max(4),
-        r_in: ((((mid_y1 - wave_y1) / 2).saturating_sub(6))
-            .min(w / 6)
-            .max(4)
-            * 3
-            / 10)
-            .max(2),
-        bar_x0: (w * 52 / 100).min(w.saturating_sub(16)),
-        bar_x1: w.saturating_sub(6),
+        r_out: ((mid_h / 2).saturating_sub(6)).min(w / 6).max(4),
+        r_in: (((mid_h / 2).saturating_sub(6)).min(w / 6).max(4) * 3 / 10).max(2),
+        bar_x0,
+        bar_x1,
         bar_bottom,
         bar_max_h,
-        bar_top: bar_bottom.saturating_sub(bar_max_h),
+        bar_top: bar_bottom.saturating_sub(bar_max_h).max(wave_y1),
         title_text,
-        title_px: ((title_h / 2).max(12)) as i32,
+        title_px: ((title_h / 2).max(12).min(title_h.max(9))) as i32,
     }
 }
 
@@ -582,7 +586,8 @@ fn render_frame(
                 if y >= lay.bar_top && y <= lay.bar_bottom {
                     let span = (lay.bar_x1 - lay.bar_x0 + 1).max(1);
                     for x in lay.bar_x0..=lay.bar_x1 {
-                        let k = (((x - lay.bar_x0) * BARS as u32) / span).min(BARS as u32 - 1) as usize;
+                        let k = (((x - lay.bar_x0) as u64 * BARS as u64) / span as u64)
+                            .min(BARS as u64 - 1) as usize;
                         let mag = bars[k];
                         let hgt = mag * lay.bar_max_h as f32;
                         if hgt < 1.0 {
@@ -618,13 +623,14 @@ fn render_frame(
         }
     });
     if lay.title_h > 0 && !lay.title_text.is_empty() {
+        let pad_x = (w / 8).min(8);
         disc_library::ui_font::draw_text(
             buf,
             w as i32,
             h as i32,
-            8,
+            pad_x as i32,
             0,
-            w.saturating_sub(16) as i32,
+            w.saturating_sub(pad_x * 2) as i32,
             lay.title_h as i32,
             &lay.title_text,
             lay.title_px,
@@ -717,8 +723,8 @@ impl Options {
     }
 
     fn timeline(&self, total: usize, rate: u32) -> R<u32> {
-        if self.fps < self.denominator || self.fps > 240 * self.denominator {
-            return Err("Choose a frame rate from 1 to 240 frames per second".into());
+        if self.fps == 0 || self.denominator == 0 {
+            return Err("Frame rate numerator and denominator must be larger than zero".into());
         }
         let frames = (u128::from(total as u64) * u128::from(self.fps)
             + u128::from(rate) * u128::from(self.denominator) - 1)
@@ -727,9 +733,9 @@ impl Options {
     }
 
     fn ticks(&self, frames: u32, rate: u32) -> u64 {
-        (u64::from(frames) * u64::from(self.denominator) * u64::from(rate)
-            + u64::from(self.fps) / 2)
-            / u64::from(self.fps)
+        ((u128::from(frames) * u128::from(self.denominator) * u128::from(rate)
+            + u128::from(self.fps) / 2)
+            / u128::from(self.fps)) as u64
     }
 }
 
@@ -750,6 +756,47 @@ fn frame_start(index: u32, rate: u32, fps: u32, den: u32, total: usize) -> usize
     let at = (u128::from(index) * u128::from(rate) * u128::from(den) + u128::from(fps) / 2)
         / u128::from(fps);
     at.min(total as u128) as usize
+}
+
+/// Check whether every sample round-trips bit-for-bit through 16-bit integer PCM.
+fn fits_pcm16(samples: &[f32]) -> bool {
+    samples.iter().all(|&s| {
+        let rt = f32::from(PcmDepth::Bits16.quantize(s) as i16) / 32768.0;
+        rt.to_bits() == s.to_bits()
+    })
+}
+
+/// Check whether every sample round-trips bit-for-bit through 24-bit integer PCM.
+fn fits_pcm24(samples: &[f32]) -> bool {
+    samples.iter().all(|&s| {
+        let rt = (f64::from(PcmDepth::Bits24.quantize(s)) / 8_388_608.0) as f32;
+        rt.to_bits() == s.to_bits()
+    })
+}
+
+/// Choose the lossless PCM track encoding that preserves every source sample bit-for-bit.
+fn select_pcm_depth(
+    source_pcm_bits: Option<u16>,
+    source_pcm_float: bool,
+    samples: &[f32],
+) -> PcmDepth {
+    if source_pcm_float {
+        PcmDepth::Float32
+    } else if source_pcm_bits == Some(16) && fits_pcm16(samples) {
+        PcmDepth::Bits16
+    } else if source_pcm_bits.map_or(true, |b| b <= 24) && fits_pcm24(samples) {
+        PcmDepth::Bits24
+    } else {
+        PcmDepth::Float32
+    }
+}
+
+fn pcm_codec_name(depth: PcmDepth) -> &'static str {
+    match depth {
+        PcmDepth::Bits16 => "sowt",
+        PcmDepth::Bits24 => "in24",
+        PcmDepth::Float32 => "fl32",
+    }
 }
 
 pub(crate) fn operation(input: &Value) -> R<Value> {
@@ -828,7 +875,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         .map(|x| (((w - 1 - x) as u64) * SPEC_COLS as u64 / w as u64) as u32)
         .collect();
     let spec_row: Vec<u32> = (0..spec_h)
-        .map(|local| ((spec_h - 1 - local) as u32 * SPEC_BINS as u32) / spec_h as u32)
+        .map(|local| (((spec_h - 1 - local) as u64 * SPEC_BINS as u64) / spec_h as u64) as u32)
         .collect();
     let lut = colormap_lut(&pal.spectrogram);
     let mut spectrum = Spectrum::new(&opt, rate)?;
@@ -839,7 +886,9 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     let mut history: VecDeque<Vec<f32>> = VecDeque::new();
     let mut shown: u64 = 0;
 
-    let rounded = (opt.fps + opt.denominator / 2) / opt.denominator;
+    let rounded = ((u64::from(opt.fps) + u64::from(opt.denominator) / 2)
+        / u64::from(opt.denominator))
+        .max(1) as u32;
     let container = extension(&output);
     let (staged, file) = mp4::open_unique_scratch_file(&output, &container)?;
     let staged = PartialMovie(staged);
@@ -848,21 +897,17 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     writer.set_picture_rate(opt.fps, opt.denominator)?;
     writer.set_color_info(1, 1, 1, false);
 
-    // The sound is written at its own depth, so playback keeps the quality the
-    // source carries. A sixteen bit source stays sixteen bit; anything else is
-    // carried at twenty four bits, which is lossless for it too.
-    let depth: PcmDepth = if audio.source_pcm_bits == Some(16) {
-        PcmDepth::Bits16
-    } else {
-        PcmDepth::Bits24
-    };
-    let depth_bits = depth.bits();
+    // Preserve the soundtrack bit-for-bit: keep 16-bit integer sources at 16
+    // bits (`sowt`), 24-bit-compatible integer sources at 24 bits (`in24`), and
+    // Float32 or higher-precision sources as 32-bit IEEE float (`fl32`).
+    let depth = select_pcm_depth(audio.source_pcm_bits, audio.source_pcm_float, &audio.samples);
+    let audio_codec = pcm_codec_name(depth);
     let audio_index = writer.add_audio(AudioTrackSpec::pcm(
         "Sound",
         *b"und",
         rate,
         ch as u16,
-        depth_bits,
+        depth,
     ));
     writer.write_pcm_samples(audio_index, &audio.samples)?;
 
@@ -873,8 +918,10 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         writer.set_video_codec(enc.fourcc(), [0; 4], Vec::new());
         Encoder::Intra(enc)
     } else {
-        let rate = (pixels * u64::from(rounded) / 4000).clamp(800, u32::MAX as u64) as u32;
-        let mut cfg = H264EncoderConfig::new(width, height, rounded, rate);
+        let bitrate = (u128::from(pixels) * u128::from(rounded) / 4000)
+            .clamp(800, u128::from(u32::MAX)) as u32;
+        let mut cfg =
+            H264EncoderConfig::new_rational(width, height, opt.fps, opt.denominator, bitrate);
         cfg.rate_control = RateControlMode::Crf { crf: 18 };
         cfg.color_primaries = Some(1);
         cfg.transfer_characteristics = Some(1);
@@ -960,7 +1007,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         .iter()
         .find(|t| t.is_audio())
         .ok_or("Missing movie soundtrack")?;
-    if sound.codec != if depth_bits == 16 { "sowt" } else { "in24" }
+    if sound.codec != audio_codec
         || sound.sample_rate != rate
         || sound.channels != ch as u16
         || sound.sizes.is_empty()
@@ -987,7 +1034,123 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         "fps":opt.fps,"denominator":opt.denominator,"duration_ms":opt.ticks(frames,1000),
         "codec":if high {"prores"} else {"h264"},"bit_depth":if high {10} else {8},
         "container":container,"sample_rate":rate,"channels":ch,
-        "audio_samples":total,"audio_track":if depth_bits == 16 {"sowt"} else {"in24"},
+        "audio_samples":total,"audio_track":audio_codec,
         "fft_size":opt.fft_size,"frequency_scale":opt.frequency_scale,"colors":opt.colors,
         "background":background.is_some(),"bytes":bytes,"workers":workers}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_options() -> Options {
+        Options {
+            width: 64,
+            height: 16,
+            fps: 30,
+            denominator: 1,
+            fft_size: 2048,
+            smoothing: 0.6,
+            frequency_scale: "log".into(),
+            colors: "default".into(),
+            show_title: true,
+            title: "Test".into(),
+            codec: "auto".into(),
+            container: "auto".into(),
+        }
+    }
+
+    #[test]
+    fn minimum_and_extreme_layouts_stay_within_frame_bounds() {
+        let mut opt = test_options();
+        let source = Path::new("tone.wav");
+        for show_title in [true, false] {
+            opt.show_title = show_title;
+            for (w, h) in [
+                (16, 16),
+                (64, 16),
+                (16, 64),
+                (64, 24),
+                (64, 32),
+                (64, 48),
+                (1920, 1080),
+                (65534, 65534),
+            ] {
+                let lay = layout(&opt, w, h, source);
+                assert!(
+                    lay.title_h <= lay.wave_y1 && lay.wave_y1 <= lay.mid_y1 && lay.mid_y1 <= h,
+                    "{w}x{h} title={show_title}: {} {} {}",
+                    lay.title_h,
+                    lay.wave_y1,
+                    lay.mid_y1
+                );
+                assert!(
+                    lay.bar_x0 <= lay.bar_x1 && lay.bar_x1 < w,
+                    "{w}x{h}: bars {}..={}",
+                    lay.bar_x0,
+                    lay.bar_x1
+                );
+                assert!(
+                    lay.wave_y1 <= lay.bar_top
+                        && lay.bar_top <= lay.bar_bottom
+                        && lay.bar_bottom <= lay.mid_y1,
+                    "{w}x{h}: bar y {}..={} in {}..{}",
+                    lay.bar_top,
+                    lay.bar_bottom,
+                    lay.wave_y1,
+                    lay.mid_y1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timeline_accepts_high_and_fractional_frame_rates_without_cap() {
+        let mut opt = test_options();
+        opt.fps = 300;
+        opt.denominator = 1;
+        assert_eq!(opt.timeline(44_100, 44_100).unwrap(), 300);
+
+        opt.fps = 1000;
+        opt.denominator = 1;
+        assert_eq!(opt.timeline(4_410, 44_100).unwrap(), 100);
+
+        opt.fps = 30_000;
+        opt.denominator = 1_001;
+        assert_eq!(opt.timeline(44_100, 44_100).unwrap(), 30);
+
+        opt.fps = 1;
+        opt.denominator = 2;
+        assert_eq!(opt.timeline(44_100, 44_100).unwrap(), 1);
+
+        opt.fps = 0;
+        opt.denominator = 1;
+        assert!(opt.timeline(44_100, 44_100).is_err());
+
+        opt.fps = 30;
+        opt.denominator = 0;
+        assert!(opt.timeline(44_100, 44_100).is_err());
+    }
+
+    #[test]
+    fn select_pcm_depth_preserves_float32_and_exact_integer_samples() {
+        let pcm16: Vec<f32> = [-32768i16, -1, 0, 1, 32767]
+            .into_iter()
+            .map(|v| f32::from(v) / 32768.0)
+            .collect();
+        assert_eq!(select_pcm_depth(Some(16), false, &pcm16), PcmDepth::Bits16);
+        assert_eq!(select_pcm_depth(None, false, &pcm16), PcmDepth::Bits24);
+
+        // A Float32 source always keeps Float32 even on simple sample values.
+        assert_eq!(select_pcm_depth(None, true, &pcm16), PcmDepth::Float32);
+
+        // Non-24-bit-grid values (float precision, headroom > 1.0, -0.0) stay Float32.
+        for sample in [0.12345679f32, 1.25f32, -1.5f32, 1.0e-9f32, -0.0f32] {
+            assert_eq!(
+                select_pcm_depth(None, false, &[sample]),
+                PcmDepth::Float32,
+                "sample {sample:?} must stay Float32"
+            );
+        }
+    }
 }

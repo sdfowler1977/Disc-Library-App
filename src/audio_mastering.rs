@@ -234,6 +234,8 @@ pub struct Soundtrack {
     pub sample_rate: u32,
     /// Significant bits of integer PCM at decode, retained through retiming.
     pub source_pcm_bits: Option<u16>,
+    /// Whether the decoded source carried IEEE floating-point PCM samples.
+    pub source_pcm_float: bool,
     pub channels: usize,
     pub samples: Vec<f32>,
     pub language: [u8; 3],
@@ -245,6 +247,7 @@ impl Soundtrack {
         Self {
             sample_rate: sample_rate.max(1),
             source_pcm_bits: None,
+            source_pcm_float: false,
             channels: channels.max(1),
             samples,
             language: *b"und",
@@ -2035,7 +2038,9 @@ pub fn read_wave_bounded(path: &Path, max_frames: usize) -> R<(Soundtrack, u64)>
         decode_samples_into(&buf[..need_bytes], channels, bits, code, stride, &mut samples);
         remaining -= take_frames;
     }
-    Ok((Soundtrack::new(rate, channels, samples), bytes_read))
+    let mut track = Soundtrack::new(rate, channels, samples);
+    track.source_pcm_float = code == 3;
+    Ok((track, bytes_read))
 }
 
 fn wave_sample_stride(code: u16, bits: u16) -> R<usize> {
@@ -2183,7 +2188,9 @@ fn decode_samples(body: &[u8], channels: usize, rate: u32, bits: u16, code: u16)
             };
         }
     }
-    Ok(Soundtrack::new(rate, channels, samples))
+    let mut track = Soundtrack::new(rate, channels, samples);
+    track.source_pcm_float = code == 3;
+    Ok(track)
 }
 
 /// Write a wave file.

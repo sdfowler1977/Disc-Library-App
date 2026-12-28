@@ -315,10 +315,18 @@ pub(crate) fn decode_movie_audio(
                     .collect(),
                 _ => raw
                     .chunks_exact(4)
-                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .map(|c| {
+                        if track.pcm_little_endian {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        }
+                    })
                     .collect(),
             };
-            Soundtrack::new(rate, ch, pcm)
+            let mut sound = Soundtrack::new(rate, ch, pcm);
+            sound.source_pcm_float = track.codec == "fl32";
+            sound
         } else {
             return Err(format!("Unsupported MP4 audio codec {}", track.codec));
         };
