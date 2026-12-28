@@ -110,6 +110,9 @@ pub struct SplitRules {
     pub pre_roll_ms: u64,
     /// How much of the media after a cut the file before the cut keeps.
     pub post_roll_ms: u64,
+    /// Maximum buffered samples for the live split metrics queue outside YOLO
+    /// mode (`0` means uncapped).
+    pub split_metrics_queue_capacity: usize,
 }
 
 impl Default for SplitRules {
@@ -123,6 +126,7 @@ impl Default for SplitRules {
             min_segment_ms: 30_000,
             pre_roll_ms: 250,
             post_roll_ms: 250,
+            split_metrics_queue_capacity: DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY,
         }
     }
 }
@@ -130,6 +134,8 @@ impl Default for SplitRules {
 /// The name the product gives the file of a split recording when the operator
 /// has not chosen one.
 pub use crate::settings_registry::DEFAULT_NAMING_TEMPLATE;
+/// Default bounded capacity for the live split metrics queue outside YOLO mode.
+pub use crate::settings_registry::DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY;
 
 impl SplitRules {
     /// The rules the product runs on when nothing has been changed.
@@ -181,6 +187,13 @@ impl SplitRules {
                 rules.post_roll_ms = value as u64;
             }
         }
+        if let Ok(value) =
+            registry.get_int(crate::settings_registry::SPLIT_METRICS_QUEUE_CAPACITY_KEY)
+        {
+            if let Ok(capacity) = usize::try_from(value) {
+                rules.split_metrics_queue_capacity = capacity;
+            }
+        }
         rules
     }
 
@@ -201,6 +214,7 @@ impl SplitRules {
             "min_segment_ms": self.min_segment_ms,
             "pre_roll_ms": self.pre_roll_ms,
             "post_roll_ms": self.post_roll_ms,
+            "split_metrics_queue_capacity": self.split_metrics_queue_capacity,
         })
     }
 }
@@ -1607,6 +1621,8 @@ mod tests {
             .expect("uncapped post_roll_ms accepted");
         reg.set("capture_scheduler.episode_title", SettingValue::Text("Show S02E01".into()), Origin::UserOverride)
             .expect("episode_title setting accepted");
+        reg.set("capture_scheduler.split_metrics_queue_capacity", SettingValue::Int(100_000), Origin::UserOverride)
+            .expect("uncapped split_metrics_queue_capacity accepted");
 
         let parsed = SplitRules::from_registry(&reg);
         assert_eq!(parsed.min_silence_ms, 60_000);
@@ -1614,6 +1630,12 @@ mod tests {
         assert_eq!(parsed.min_segment_ms, 3_600_000);
         assert_eq!(parsed.pre_roll_ms, 30_000);
         assert_eq!(parsed.post_roll_ms, 30_000);
+        assert_eq!(parsed.split_metrics_queue_capacity, 100_000);
         assert_eq!(episode_title(&reg).as_deref(), Some("Show S02E01"));
+
+        // Explicit 0 represents an uncapped queue.
+        reg.set("capture_scheduler.split_metrics_queue_capacity", SettingValue::Int(0), Origin::UserOverride)
+            .expect("0 (uncapped) split_metrics_queue_capacity accepted");
+        assert_eq!(SplitRules::from_registry(&reg).split_metrics_queue_capacity, 0);
     }
 }

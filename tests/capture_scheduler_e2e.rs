@@ -562,6 +562,7 @@ fn the_saved_settings_describe_the_split_knobs() {
         "capture_scheduler.post_roll_ms",
         "capture_scheduler.naming_template",
         "capture_scheduler.episode_title",
+        "capture_scheduler.split_metrics_queue_capacity",
     ] {
         assert!(keys.contains(&key), "the settings describe {key}");
     }
@@ -1021,6 +1022,11 @@ fn the_split_rules_allow_uncapped_r16_values_and_episode_title() {
     set_setting(&data, "capture_scheduler.pre_roll_ms", "15000");
     set_setting(&data, "capture_scheduler.post_roll_ms", "15000");
     set_setting(&data, "capture_scheduler.episode_title", "Show S01E01");
+    set_setting(
+        &data,
+        "capture_scheduler.split_metrics_queue_capacity",
+        "16384",
+    );
 
     let rules = run(&data, &json!({"action": "rules"})).expect("rules read");
     assert_eq!(rules["rules"]["min_silence_ms"], 60_000);
@@ -1029,8 +1035,23 @@ fn the_split_rules_allow_uncapped_r16_values_and_episode_title() {
     assert_eq!(rules["rules"]["pre_roll_ms"], 15_000);
     assert_eq!(rules["rules"]["post_roll_ms"], 15_000);
     assert_eq!(rules["rules"]["episode_title"], "Show S01E01");
+    assert_eq!(rules["rules"]["split_metrics_queue_capacity"], 16_384);
+    assert_eq!(rules["rules"]["split_metrics_queue_uncapped"], false);
 
-    // Schedule add/update carries episode_title cleanly through CLI.
+    // YOLO mode lifts the split metrics queue cap automatically.
+    set_setting(&data, "memory_budget.mode", "yolo");
+    let yolo_rules = run(&data, &json!({"action": "rules"})).expect("yolo rules read");
+    assert_eq!(yolo_rules["rules"]["yolo"], true);
+    assert_eq!(yolo_rules["rules"]["split_metrics_queue_uncapped"], true);
+
+    // Explicit 0 capacity also uncaps outside YOLO mode.
+    set_setting(&data, "memory_budget.mode", "standard");
+    set_setting(&data, "capture_scheduler.split_metrics_queue_capacity", "0");
+    let zero_rules = run(&data, &json!({"action": "rules"})).expect("zero cap rules read");
+    assert_eq!(zero_rules["rules"]["split_metrics_queue_capacity"], 0);
+    assert_eq!(zero_rules["rules"]["split_metrics_queue_uncapped"], true);
+
+    // Schedule add/update carries episode_title, split_metrics_queue_capacity, and yolo cleanly through CLI.
     let added = run(
         &data,
         &json!({
@@ -1038,22 +1059,159 @@ fn the_split_rules_allow_uncapped_r16_values_and_episode_title() {
             "name": "Series Capture",
             "trigger": {"kind": "at", "minute": 800},
             "duration_minutes": 60,
-            "episode_title": "Pilot"
+            "episode_title": "Pilot",
+            "split_metrics_queue_capacity": 8192,
+            "yolo": true
         }),
     )
     .expect("schedule with episode_title adds");
     assert_eq!(added["schedule"]["episode_title"], "Pilot");
+    assert_eq!(added["schedule"]["split_metrics_queue_capacity"], 8192);
+    assert_eq!(added["schedule"]["yolo"], true);
     let id = added["schedule"]["id"].as_str().unwrap().to_owned();
     let updated = run(
         &data,
         &json!({
             "action": "update",
             "id": id,
-            "episode_title": "Episode 2"
+            "episode_title": "Episode 2",
+            "split_metrics_queue_capacity": 0,
+            "yolo": false
         }),
     )
     .expect("schedule episode_title updates");
     assert_eq!(updated["schedule"]["episode_title"], "Episode 2");
+    assert_eq!(updated["schedule"]["split_metrics_queue_capacity"], 0);
+    assert_eq!(updated["schedule"]["yolo"], false);
+}
+
+#[test]
+fn cross_midnight_overlapping_schedules_are_refused_via_cli() {
+    let scratch = Scratch::new("cross-midnight-cli");
+    let data = scratch.data();
+
+    // 23:30 (minute 1410) for 120 minutes runs until 01:30 (minute 90) the next day.
+    run(
+        &data,
+        &json!({
+            "action": "add",
+            "name": "Late Night Broadcast",
+            "trigger": {"kind": "at", "minute": 1410},
+            "duration_minutes": 120
+        }),
+    )
+    .expect("late-night schedule adds");
+
+    // 00:30 (minute 30) for 30 minutes overlaps 00:30..01:00 and MUST be refused.
+    let err = refused(
+        &data,
+        &json!({
+            "action": "add",
+            "name": "Early Morning Replay",
+            "trigger": {"kind": "at", "minute": 30},
+            "duration_minutes": 30
+        }),
+    );
+    assert!(
+        err.contains("Late Night Broadcast") && (err.contains("30") || err.contains("60")),
+        "cross-midnight overlap refusal must name the clashing schedule and window: {err}"
+    );
+
+    // 01:30 (minute 90) starts right when the first recording finishes, so it MUST succeed.
+    let after = run(
+        &data,
+        &json!({
+            "action": "add",
+            "name": "After Midnight Clear",
+            "trigger": {"kind": "at", "minute": 90},
+            "duration_minutes": 30
+        }),
+    )
+    .expect("non-overlapping 01:30 schedule adds");
+    let after_id = after["schedule"]["id"].as_str().unwrap().to_owned();
+
+    // Updating the 01:30 schedule backward to 01:00 (minute 60) must be refused as cross-midnight overlap.
+    let update_err = refused(
+        &data,
+        &json!({
+            "action": "update",
+            "id": after_id,
+            "trigger": {"kind": "at", "minute": 60}
+        }),
+    );
+    assert!(
+        update_err.contains("Late Night Broadcast"),
+        "cross-midnight overlap on update must be refused: {update_err}"
+    );
+}
+
+#[test]
+fn scheduled_start_failure_records_last_error_and_keeps_served_scheduler_available() {
+    let scratch = Scratch::new("scheduled-start-failure-rpc");
+    let data = scratch.data();
+    fs::write(
+        data.join("settings"),
+        "\n1080\nfalse\nfalse\ntrue\nfalse\n\n\nfalse\ntrue\nfalse\nfalse\ncpu\nfalse\n\n",
+    )
+    .expect("the settings are written");
+    // Create a real regular file where the output folder should be so scheduled launch fails authentically.
+    let blocked_folder = scratch.0.join("blocked-output-folder");
+    fs::write(&blocked_folder, b"not-a-directory").expect("blocking file written");
+
+    let server = server(&data);
+    let added = server.call(
+        "capture_scheduler",
+        json!({
+            "action": "add",
+            "name": "Blocked Scheduled Show",
+            "trigger": {"kind": "every", "every_minutes": 1, "from_minute": 0},
+            "duration_minutes": 1,
+            "folder": blocked_folder.to_string_lossy(),
+            "mode": "studio",
+            "split": false
+        }),
+    );
+    assert_eq!(added["schedule"]["name"], "Blocked Scheduled Show");
+
+    let armed = server.call("capture_scheduler", json!({"action": "arm"}));
+    assert_eq!(armed["armed"], true);
+
+    // Poll status until the armed clock thread fires the due schedule and records the launch failure.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut observed_error: Option<String> = None;
+    let mut last_status = Value::Null;
+    while std::time::Instant::now() < deadline {
+        let st = server.call("capture_scheduler", json!({"action": "status"}));
+        last_status = st.clone();
+        if let Some(err) = st["last_error"].as_str().filter(|s| !s.is_empty()) {
+            observed_error = Some(err.to_owned());
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    let err = observed_error.unwrap_or_else(|| {
+        panic!("scheduled start failure was discarded; status stayed: {last_status}")
+    });
+    assert!(
+        err.contains("Blocked Scheduled Show") && err.contains("Could not create"),
+        "last_error must surface the actual scheduled start failure: {err}"
+    );
+    assert_eq!(
+        last_status["armed"], true,
+        "scoped failure must leave scheduler armed: {last_status}"
+    );
+    assert_eq!(
+        last_status["running"],
+        json!([]),
+        "failed start must not leave phantom running entry: {last_status}"
+    );
+
+    // Scoped failure isolation: subsequent list and disarm operations continue working cleanly.
+    let listed = server.call("capture_scheduler", json!({"action": "list"}));
+    assert_eq!(listed["count"], 1);
+    let disarmed = server.call("capture_scheduler", json!({"action": "disarm"}));
+    assert_eq!(disarmed["armed"], false);
 }
 
 #[test]
@@ -1070,9 +1228,14 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
 
     // Configure fast episode splitting with non-zero pre/post-roll so a live
     // recording splits into real MP4 parts with verified roll overlap.
-    // Use Performance mode (4 s desktop audio queue budget) so unoptimized
-    // debug builds do not overflow the 1 s Standard queue during encoder startup.
-    set_setting(&data, "memory_budget.mode", "performance");
+    // Run in YOLO mode with an explicit split metrics queue capacity so the
+    // live capture also proves R16 queue uncapping end to end.
+    set_setting(&data, "memory_budget.mode", "yolo");
+    set_setting(
+        &data,
+        "capture_scheduler.split_metrics_queue_capacity",
+        "4096",
+    );
     set_setting(&data, "capture_scheduler.auto_split", "true");
     set_setting(&data, "capture_scheduler.split_unit", "episode");
     set_setting(&data, "capture_scheduler.min_segment_ms", "800");
@@ -1091,10 +1254,14 @@ fn the_served_product_splits_real_live_capture_into_parts_with_roll() {
             "folder": recordings.to_string_lossy(),
             "mode": "studio",
             "split": true,
-            "episode_title": "Live Episode 1"
+            "episode_title": "Live Episode 1",
+            "split_metrics_queue_capacity": 4096,
+            "yolo": true
         }),
     );
     let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(added["schedule"]["split_metrics_queue_capacity"], 4096);
+    assert_eq!(added["schedule"]["yolo"], true);
 
     let start_resp = server.rpc(
         "tools/call",
@@ -1315,6 +1482,8 @@ fn the_operations_widget_declares_the_scheduler() {
         "mode:choice:automatic|studio",
         "split:bool",
         "episode_title:text",
+        "split_metrics_queue_capacity:uint",
+        "yolo:bool",
     ] {
         assert!(
             fields.iter().any(|value| value == field),

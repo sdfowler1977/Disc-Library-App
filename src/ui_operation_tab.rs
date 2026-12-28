@@ -11471,6 +11471,9 @@ impl OperationPanel {
                             | "folder"
                             | "mode"
                             | "split"
+                            | "episode_title"
+                            | "split_metrics_queue_capacity"
+                            | "yolo"
                     ),
                     "update" => matches!(
                         key,
@@ -11486,6 +11489,9 @@ impl OperationPanel {
                             | "folder"
                             | "mode"
                             | "split"
+                            | "episode_title"
+                            | "split_metrics_queue_capacity"
+                            | "yolo"
                     ),
                     "remove" | "enable" | "disable" | "start" => key == "id",
                     "due" => key == "minute",
@@ -12025,6 +12031,9 @@ impl OperationPanel {
                             | "folder"
                             | "mode"
                             | "split"
+                            | "episode_title"
+                            | "split_metrics_queue_capacity"
+                            | "yolo"
                     ),
                     "update" => matches!(
                         key,
@@ -12040,6 +12049,9 @@ impl OperationPanel {
                             | "folder"
                             | "mode"
                             | "split"
+                            | "episode_title"
+                            | "split_metrics_queue_capacity"
+                            | "yolo"
                     ),
                     "remove" | "enable" | "disable" | "start" => key == "id",
                     "due" => key == "minute",
@@ -32808,5 +32820,121 @@ mod operation_tests {
         assert_eq!(cap_out["frames"], serde_json::json!(8));
         assert_eq!(cap_out["duration_limit"]["unbounded"], serde_json::json!(true));
         assert!(output_path.is_file());
+    }
+
+    #[test]
+    fn capture_scheduler_operations_tab_wires_episode_title_queue_capacity_and_yolo_on_add_and_update() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("capture-scheduler-ops-tab");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:capture_scheduler").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "capture_scheduler");
+
+        // 1. Add action must expose and transmit episode_title, split_metrics_queue_capacity, and yolo.
+        app.action("op:action:add").unwrap();
+        let add_fields = app.operation.visible_fields();
+        assert!(
+            add_fields.iter().any(|f| f.starts_with("episode_title:")),
+            "capture_scheduler add must expose episode_title in GUI: {add_fields:?}"
+        );
+        assert!(
+            add_fields
+                .iter()
+                .any(|f| f.starts_with("split_metrics_queue_capacity:")),
+            "capture_scheduler add must expose split_metrics_queue_capacity in GUI: {add_fields:?}"
+        );
+        assert!(
+            add_fields.iter().any(|f| f.starts_with("yolo:")),
+            "capture_scheduler add must expose yolo in GUI: {add_fields:?}"
+        );
+        app.operation.fields.insert("name".into(), "Late Show".into());
+        app.operation
+            .fields
+            .insert("trigger_kind".into(), "at".into());
+        app.operation.fields.insert("minute".into(), "720".into());
+        app.operation
+            .fields
+            .insert("duration_minutes".into(), "45".into());
+        app.operation
+            .fields
+            .insert("episode_title".into(), "GUI Pilot S01E01".into());
+        app.operation
+            .fields
+            .insert("split_metrics_queue_capacity".into(), "4096".into());
+        app.operation.fields.insert("yolo".into(), "true".into());
+        execute(&mut app, &mut canvas);
+        let added = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("GUI add failed: {}", app.operation.result))
+            .clone();
+        assert_eq!(added["action"], serde_json::json!("add"));
+        assert_eq!(
+            added["schedule"]["episode_title"],
+            serde_json::json!("GUI Pilot S01E01")
+        );
+        assert_eq!(
+            added["schedule"]["split_metrics_queue_capacity"],
+            serde_json::json!(4096)
+        );
+        assert_eq!(added["schedule"]["yolo"], serde_json::json!(true));
+        let id = added["schedule"]["id"].as_str().unwrap().to_owned();
+
+        // 2. Update action must expose and transmit episode_title, split_metrics_queue_capacity, and yolo.
+        app.action("op:action:update").unwrap();
+        let update_fields = app.operation.visible_fields();
+        assert!(
+            update_fields.iter().any(|f| f.starts_with("episode_title:")),
+            "capture_scheduler update must expose episode_title in GUI: {update_fields:?}"
+        );
+        assert!(
+            update_fields
+                .iter()
+                .any(|f| f.starts_with("split_metrics_queue_capacity:")),
+            "capture_scheduler update must expose split_metrics_queue_capacity in GUI: {update_fields:?}"
+        );
+        assert!(
+            update_fields.iter().any(|f| f.starts_with("yolo:")),
+            "capture_scheduler update must expose yolo in GUI: {update_fields:?}"
+        );
+        app.operation.fields.clear();
+        *app.operation.field_mut("id").unwrap() = id.clone();
+        app.operation
+            .fields
+            .insert("episode_title".into(), "GUI Episode S01E02".into());
+        app.operation
+            .fields
+            .insert("split_metrics_queue_capacity".into(), "0".into());
+        app.operation.fields.insert("yolo".into(), "false".into());
+        execute(&mut app, &mut canvas);
+        let updated = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("GUI update failed: {}", app.operation.result))
+            .clone();
+        assert_eq!(updated["action"], serde_json::json!("update"));
+        assert_eq!(
+            updated["schedule"]["episode_title"],
+            serde_json::json!("GUI Episode S01E02")
+        );
+        assert_eq!(
+            updated["schedule"]["split_metrics_queue_capacity"],
+            serde_json::json!(0)
+        );
+        assert_eq!(updated["schedule"]["yolo"], serde_json::json!(false));
+
+        // Verify persisted schedule on disk carries the GUI-updated fields.
+        let store = crate::capture_scheduler::ScheduleStore::load();
+        let saved = store.find(&id).expect("schedule saved on disk");
+        assert_eq!(saved.episode_title.as_deref(), Some("GUI Episode S01E02"));
+        assert_eq!(saved.split_metrics_queue_capacity, Some(0));
+        assert!(!saved.yolo);
     }
 }

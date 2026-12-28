@@ -33,7 +33,9 @@ use crate::disc::R;
 use crate::screen_capture::analysis::{analyze_frame, VisualKind};
 use crate::screen_capture::engine::{CaptureSummary, EngineMode};
 use crate::screen_capture::frame::Frame;
-use crate::screen_capture::studio::recorder::{DisplaySource, LiveCaptureControl};
+use crate::screen_capture::studio::recorder::{
+    DisplaySource, LiveCaptureControl, SplitMetricsQueueLimit,
+};
 use crate::screen_capture::studio::sources::FrameSource;
 use disc_library::auto_split::{
     self, LiveSplitter, SplitRules, SplitTick, SplitUnit,
@@ -73,6 +75,13 @@ pub const STORE_FILE: &str = "capture-schedules.json";
 /// The minutes in a day.
 const MINUTES_PER_DAY: u32 = 24 * 60;
 
+/// The minutes in a 7-day week (used for cross-midnight and weekly wraparound
+/// overlap checks).
+const MINUTES_PER_WEEK: u32 = 7 * MINUTES_PER_DAY;
+
+/// Bitmask covering all seven days of the week (`0..7`).
+const ALL_WEEKDAYS_MASK: u8 = 0b0111_1111;
+
 /// How often the armed scheduler looks at the clock.
 const TICK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -92,7 +101,7 @@ const SIGNAL_COOLDOWN_SECONDS: u64 = 60;
 const SPLIT_NEEDS_A_MEASURED_RECORDING: &str = "The automatic recording carries no sound and is not measured while it runs, so it cannot be cut into parts; use the studio recording or turn the split off";
 
 /// The settings the automatic split reads.
-const SPLIT_SETTINGS: [&str; 10] = [
+const SPLIT_SETTINGS: [&str; 11] = [
     disc_library::settings_registry::AUTO_SPLIT_KEY,
     disc_library::settings_registry::SPLIT_UNIT_KEY,
     disc_library::settings_registry::SILENCE_DB_KEY,
@@ -103,6 +112,7 @@ const SPLIT_SETTINGS: [&str; 10] = [
     disc_library::settings_registry::POST_ROLL_MS_KEY,
     disc_library::settings_registry::NAMING_TEMPLATE_KEY,
     disc_library::settings_registry::EPISODE_TITLE_KEY,
+    disc_library::settings_registry::SPLIT_METRICS_QUEUE_CAPACITY_KEY,
 ];
 
 /// What makes a recording start by itself.
@@ -272,6 +282,13 @@ pub struct CaptureSchedule {
     /// episode-mode boundary detection and part naming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub episode_title: Option<String>,
+    /// Optional per-schedule live split metrics queue capacity (`Some(0)` =
+    /// uncapped, `None` = inherit `capture_scheduler.split_metrics_queue_capacity`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_metrics_queue_capacity: Option<usize>,
+    /// Lift live split metrics queue caps for this schedule per R16 YOLO mode.
+    #[serde(default)]
+    pub yolo: bool,
 }
 
 /// The capture engine mode a schedule runs in when the operator names none.
@@ -311,6 +328,8 @@ impl CaptureSchedule {
             "mode": self.mode,
             "split": self.split,
             "episode_title": self.episode_title,
+            "split_metrics_queue_capacity": self.split_metrics_queue_capacity,
+            "yolo": self.yolo,
         })
     }
 }
@@ -446,6 +465,27 @@ fn clash(
     first_schedule: &CaptureSchedule,
     second_schedule: &CaptureSchedule,
 ) -> Option<String> {
+    clash_with_days(
+        first,
+        second,
+        first_schedule,
+        ALL_WEEKDAYS_MASK,
+        second_schedule,
+        ALL_WEEKDAYS_MASK,
+    )
+}
+
+/// Whether two triggers want the recorder at the same time across a 7-day
+/// weekly cycle, accounting for cross-midnight spillovers and Saturday-to-Sunday
+/// weekly wraparound without clamping interval ends to minute 1440.
+fn clash_with_days(
+    first: &ScheduleTrigger,
+    second: &ScheduleTrigger,
+    first_schedule: &CaptureSchedule,
+    first_days: u8,
+    second_schedule: &CaptureSchedule,
+    second_days: u8,
+) -> Option<String> {
     match (first, second) {
         (
             ScheduleTrigger::OnStart { signal: a },
@@ -463,23 +503,103 @@ fn clash(
             ScheduleTrigger::At { .. } | ScheduleTrigger::Every { .. },
             ScheduleTrigger::At { .. } | ScheduleTrigger::Every { .. },
         ) => {
-            let a = windows(first_schedule);
-            let b = windows(second_schedule);
-            for (a_start, a_end) in &a {
-                for (b_start, b_end) in &b {
-                    if a_start < b_end && b_start < a_end {
-                        return Some(format!(
-                            "Both record between minute {} and minute {} on the same day",
-                            (*a_start).max(*b_start),
-                            (*a_end).min(*b_end)
-                        ));
-                    }
-                }
+            let a = weekly_windows(first_schedule, first_days);
+            let b = weekly_windows(second_schedule, second_days);
+            let (ov_start, ov_end) = first_interval_overlap(a, b)?;
+            let start_mod = ov_start % MINUTES_PER_DAY;
+            let span = ov_end.saturating_sub(ov_start);
+            if start_mod + span <= MINUTES_PER_DAY {
+                Some(format!(
+                    "Both record between minute {} and minute {}",
+                    start_mod,
+                    start_mod + span
+                ))
+            } else {
+                Some(format!(
+                    "Both record across midnight from minute {} to minute {}",
+                    start_mod,
+                    (start_mod + span) % MINUTES_PER_DAY
+                ))
             }
-            None
         }
         _ => None,
     }
+}
+
+/// Expand `[start, start + length)` on a circular cycle `[0, cycle)` into one
+/// or two half-open non-wrapping intervals.
+fn expand_cyclic_interval(start: u32, length: u32, cycle: u32) -> Vec<(u32, u32)> {
+    if cycle == 0 || length == 0 {
+        return Vec::new();
+    }
+    if length >= cycle {
+        return vec![(0, cycle)];
+    }
+    let start = start % cycle;
+    let end = start.saturating_add(length);
+    if end <= cycle {
+        vec![(start, end)]
+    } else {
+        vec![(start, cycle), (0, end - cycle)]
+    }
+}
+
+/// The windows of the 7-day weekly cycle a timed schedule occupies.
+///
+/// Recordings that cross midnight spill cleanly into the following day, and
+/// recordings starting late on day 6 wrap into day 0 of the next week.
+fn weekly_windows(schedule: &CaptureSchedule, days_mask: u8) -> Vec<(u32, u32)> {
+    let length = schedule.duration_minutes.unwrap_or(60).max(1);
+    let fire_minutes = schedule.trigger.fire_minutes();
+    let mut windows = Vec::new();
+    for day in 0..7u32 {
+        if (days_mask & (1u8 << day)) == 0 {
+            continue;
+        }
+        let day_offset = day * MINUTES_PER_DAY;
+        for &minute in &fire_minutes {
+            let start = day_offset + (minute % MINUTES_PER_DAY);
+            windows.extend(expand_cyclic_interval(start, length, MINUTES_PER_WEEK));
+        }
+    }
+    windows
+}
+
+/// Merge overlapping or adjacent half-open intervals into sorted disjoint runs.
+fn merge_intervals(mut intervals: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    intervals.retain(|(start, end)| start < end);
+    intervals.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(intervals.len());
+    for (start, end) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1 {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+/// Find the earliest overlap between two interval sets using a sorted two-pointer sweep.
+fn first_interval_overlap(a: Vec<(u32, u32)>, b: Vec<(u32, u32)>) -> Option<(u32, u32)> {
+    let a = merge_intervals(a);
+    let b = merge_intervals(b);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        let (a_start, a_end) = a[i];
+        let (b_start, b_end) = b[j];
+        if a_start < b_end && b_start < a_end {
+            return Some((a_start.max(b_start), a_end.min(b_end)));
+        }
+        if a_end <= b_end {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    None
 }
 
 /// The text a signal is described by.
@@ -491,20 +611,6 @@ fn signal_text(signal: &StartSignal) -> String {
         }
         StartSignal::Process { contains } => format!("{contains} comes forward"),
     }
-}
-
-/// The windows of the day a timed schedule records in.
-///
-/// A schedule that fires again and again records in one window each time it
-/// fires, so the windows of the whole day are what it occupies.
-fn windows(schedule: &CaptureSchedule) -> Vec<(u32, u32)> {
-    let length = schedule.duration_minutes.unwrap_or(60).max(1);
-    schedule
-        .trigger
-        .fire_minutes()
-        .into_iter()
-        .map(|start| (start, start.saturating_add(length).min(MINUTES_PER_DAY)))
-        .collect()
 }
 
 /// A recording the scheduler is running.
@@ -527,6 +633,9 @@ pub struct RunningCapture {
     /// Live episode title shared between schedule updates and the capture
     /// worker loop.
     pub episode_title: Arc<Mutex<Option<String>>>,
+    /// Live per-schedule split metrics queue override (`(capacity, yolo)`),
+    /// shared between schedule updates and the capture worker loop.
+    pub split_queue_override: Arc<Mutex<(Option<usize>, bool)>>,
     /// Output part paths written once the capture finishes.
     pub parts: Arc<Mutex<Vec<PathBuf>>>,
     /// Worker handle joined on stop so finalization and split errors surface.
@@ -733,9 +842,16 @@ impl Scheduler {
         }
         self.last_error = None;
         self.last_parts.clear();
-        let capture = launch(schedule)?;
-        self.running.push(capture.clone());
-        Ok(capture)
+        match launch(schedule) {
+            Ok(capture) => {
+                self.running.push(capture.clone());
+                Ok(capture)
+            }
+            Err(reason) => {
+                self.last_error = Some(reason.clone());
+                Err(reason)
+            }
+        }
     }
 
     /// Signal every running capture to stop and return the drained captures so
@@ -764,6 +880,24 @@ impl Scheduler {
         {
             if let Ok(mut held) = capture.episode_title.lock() {
                 *held = title;
+            }
+        }
+    }
+
+    /// Update the live split metrics queue policy of a currently running schedule, if any.
+    fn set_live_split_queue_override(
+        &self,
+        schedule_id: &str,
+        capacity: Option<usize>,
+        yolo: bool,
+    ) {
+        if let Some(capture) = self
+            .running
+            .iter()
+            .find(|capture| capture.schedule_id == schedule_id)
+        {
+            if let Ok(mut held) = capture.split_queue_override.lock() {
+                *held = (capacity, yolo);
             }
         }
     }
@@ -902,8 +1036,22 @@ impl Scheduler {
         }
         let store = ScheduleStore::load();
         let fired = self.collect_due(&store, now);
+        let mut start_errors = Vec::new();
         for schedule in fired {
-            let _ = self.start(&schedule);
+            if !self.running.is_empty() {
+                // The recorder is one resource: a second schedule due on the
+                // same tick yields to the recording that just started.
+                break;
+            }
+            if let Err(reason) = self.start(&schedule) {
+                start_errors.push(format!(
+                    "Scheduled start failed for {} ({}): {reason}",
+                    schedule.name, schedule.id
+                ));
+            }
+        }
+        if !start_errors.is_empty() {
+            self.last_error = Some(start_errors.join("; "));
         }
     }
 }
@@ -993,6 +1141,31 @@ fn content_moved(previous: Option<&Frame>, frame: &Frame) -> bool {
     analysis.visual != VisualKind::Black && analysis.motion_energy > 0
 }
 
+/// Whether YOLO mode is active in the runtime settings registry or shared
+/// R16 memory budget state.
+fn registry_or_shared_yolo(
+    registry: Option<&disc_library::settings_registry::SettingsRegistry>,
+) -> bool {
+    let registry_yolo = registry
+        .and_then(|reg| reg.get_text("memory_budget.mode").ok())
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("yolo"));
+    registry_yolo || disc_library::memory_budget::shared_mode().is_yolo()
+}
+
+/// Resolve the effective live split metrics queue limit and YOLO state from
+/// per-schedule overrides, runtime settings, and global R16 resource mode.
+fn resolve_split_metrics_queue_policy(
+    schedule_capacity: Option<usize>,
+    schedule_yolo: bool,
+    rules: &SplitRules,
+    registry: Option<&disc_library::settings_registry::SettingsRegistry>,
+) -> (SplitMetricsQueueLimit, bool) {
+    let yolo = schedule_yolo || registry_or_shared_yolo(registry);
+    let configured = schedule_capacity.or(Some(rules.split_metrics_queue_capacity));
+    let limit = SplitMetricsQueueLimit::resolve(configured, yolo);
+    (limit, yolo)
+}
+
 /// Open a recording for a schedule.
 ///
 /// The recording runs on the unified capture engine, and the automatic split
@@ -1010,10 +1183,15 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
     let stop = Arc::new(AtomicBool::new(false));
     let state = Arc::new(Mutex::new(CaptureState::Starting));
     let episode_title = Arc::new(Mutex::new(schedule.episode_title.clone()));
+    let split_queue_override = Arc::new(Mutex::new((
+        schedule.split_metrics_queue_capacity,
+        schedule.yolo,
+    )));
     let parts = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let worker_stop = stop.clone();
     let worker_state = state.clone();
     let worker_episode_title = episode_title.clone();
+    let worker_queue_override = split_queue_override.clone();
     let worker_parts = parts.clone();
     let worker_schedule = schedule.clone();
     let worker_folder = folder.clone();
@@ -1030,8 +1208,16 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
             .map(auto_split::SplitRules::from_registry)
             .unwrap_or_default();
         let split = worker_schedule.split && rules.enabled && worker_schedule.can_split();
+        let (queue_limit, queue_yolo) = resolve_split_metrics_queue_policy(
+            worker_schedule.split_metrics_queue_capacity,
+            worker_schedule.yolo,
+            &rules,
+            registry.as_ref(),
+        );
         let mut ctrl = LiveCaptureControl::default();
         ctrl.split_metrics_enabled = split;
+        ctrl.split_metrics_queue_limit = queue_limit;
+        ctrl.split_metrics_yolo = queue_yolo;
         let control = Arc::new(Mutex::new(ctrl));
         let handle = match crate::screen_capture::engine::start_capture_with_replay(
             worker_schedule.engine_mode(),
@@ -1107,6 +1293,24 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
                 if poll_count % SETTINGS_REFRESH_POLLS == 0 {
                     if let Ok(fresh) = crate::engine_cli::runtime_settings() {
                         settings_episode_title = auto_split::episode_title(&fresh);
+                        let fresh_rules = auto_split::SplitRules::from_registry(&fresh);
+                        let (sched_cap, sched_yolo) = worker_queue_override
+                            .lock()
+                            .map(|held| *held)
+                            .unwrap_or((
+                                worker_schedule.split_metrics_queue_capacity,
+                                worker_schedule.yolo,
+                            ));
+                        let (fresh_limit, fresh_yolo) = resolve_split_metrics_queue_policy(
+                            sched_cap,
+                            sched_yolo,
+                            &fresh_rules,
+                            Some(&fresh),
+                        );
+                        if let Ok(mut held) = control.lock() {
+                            held.split_metrics_queue_limit = fresh_limit;
+                            held.split_metrics_yolo = fresh_yolo;
+                        }
                     }
                 }
                 let (queued, fallback_metrics, fallback_window) = match control.lock() {
@@ -1204,6 +1408,7 @@ fn launch(schedule: &CaptureSchedule) -> R<RunningCapture> {
         stop,
         state,
         episode_title,
+        split_queue_override,
         parts,
         worker: Arc::new(Mutex::new(Some(handle))),
     })
@@ -1302,6 +1507,7 @@ fn recording_name(schedule: &CaptureSchedule) -> String {
 }
 
 /// The rules the automatic split runs on, read from the saved settings.
+#[allow(dead_code)]
 pub fn split_rules() -> SplitRules {
     crate::engine_cli::runtime_settings()
         .map(|registry| auto_split::SplitRules::from_registry(&registry))
@@ -1340,6 +1546,8 @@ pub fn allowed_fields(action: &str) -> &'static [&'static str] {
             "mode",
             "split",
             "episode_title",
+            "split_metrics_queue_capacity",
+            "yolo",
         ],
         _ => &[],
     }
@@ -1425,6 +1633,8 @@ fn add(input: &Value) -> R<Value> {
         mode,
         split,
         episode_title: optional_text(input, "episode_title")?,
+        split_metrics_queue_capacity: optional_usize(input, "split_metrics_queue_capacity")?,
+        yolo: optional_bool(input, "yolo")?.unwrap_or(false),
     };
     if schedule.split && !schedule.can_split() {
         return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
@@ -1472,6 +1682,15 @@ fn update(input: &Value) -> R<Value> {
     if episode_title_updated {
         schedule.episode_title = optional_text(input, "episode_title")?;
     }
+    let queue_policy_updated =
+        input.get("split_metrics_queue_capacity").is_some() || input.get("yolo").is_some();
+    if input.get("split_metrics_queue_capacity").is_some() {
+        schedule.split_metrics_queue_capacity =
+            optional_usize(input, "split_metrics_queue_capacity")?;
+    }
+    if input.get("yolo").is_some() {
+        schedule.yolo = optional_bool(input, "yolo")?.unwrap_or(false);
+    }
     if schedule.split && !schedule.can_split() {
         return Err(SPLIT_NEEDS_A_MEASURED_RECORDING.to_owned());
     }
@@ -1483,9 +1702,18 @@ fn update(input: &Value) -> R<Value> {
     }
     store.schedules[position] = schedule.clone();
     store.save()?;
-    if episode_title_updated {
+    if episode_title_updated || queue_policy_updated {
         if let Ok(held) = scheduler().lock() {
-            held.set_live_episode_title(&schedule.id, schedule.episode_title.clone());
+            if episode_title_updated {
+                held.set_live_episode_title(&schedule.id, schedule.episode_title.clone());
+            }
+            if queue_policy_updated {
+                held.set_live_split_queue_override(
+                    &schedule.id,
+                    schedule.split_metrics_queue_capacity,
+                    schedule.yolo,
+                );
+            }
         }
     }
     Ok(json!({ "action": "update", "schedule": schedule.to_value() }))
@@ -1590,6 +1818,19 @@ fn status() -> R<Value> {
         .iter()
         .map(|p| p.to_string_lossy().into_owned())
         .collect();
+    let last_error = held.last_error.clone().or_else(|| {
+        held.running.iter().find_map(|capture| match capture.state() {
+            CaptureState::Failed(reason) => Some(reason),
+            _ => None,
+        })
+    });
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let rules = registry
+        .as_ref()
+        .map(auto_split::SplitRules::from_registry)
+        .unwrap_or_default();
+    let (queue_limit, queue_yolo) =
+        resolve_split_metrics_queue_policy(None, false, &rules, registry.as_ref());
     Ok(json!({
         "action": "status",
         "armed": held.armed(),
@@ -1598,9 +1839,11 @@ fn status() -> R<Value> {
         "minute_of_day": minute,
         "due_now": due,
         "running": running,
-        "last_error": held.last_error,
+        "last_error": last_error,
         "last_parts": last_parts,
-        "split_rules": split_rules().to_value(),
+        "split_rules": rules.to_value(),
+        "split_metrics_queue_uncapped": matches!(queue_limit, SplitMetricsQueueLimit::Uncapped),
+        "yolo": queue_yolo,
     }))
 }
 
@@ -1674,12 +1917,19 @@ fn stop() -> R<Value> {
 
 /// The rules the automatic split runs on.
 fn rules() -> R<Value> {
-    let rules = split_rules();
+    let registry = crate::engine_cli::runtime_settings().ok();
+    let rules = registry
+        .as_ref()
+        .map(auto_split::SplitRules::from_registry)
+        .unwrap_or_default();
+    let (queue_limit, queue_yolo) =
+        resolve_split_metrics_queue_policy(None, false, &rules, registry.as_ref());
     let mut shown = rules.to_value();
     shown["naming_template"] = json!(naming_template());
-    shown["episode_title"] = json!(crate::engine_cli::runtime_settings()
-        .ok()
-        .and_then(|reg| auto_split::episode_title(&reg)));
+    shown["episode_title"] = json!(registry.as_ref().and_then(auto_split::episode_title));
+    shown["split_metrics_queue_uncapped"] =
+        json!(matches!(queue_limit, SplitMetricsQueueLimit::Uncapped));
+    shown["yolo"] = json!(queue_yolo);
     Ok(json!({
         "action": "rules",
         "rules": shown,
@@ -1758,6 +2008,26 @@ fn optional_bool(input: &Value, field: &str) -> R<Option<bool>> {
         None => Ok(None),
         Some(Value::Bool(flag)) => Ok(Some(*flag)),
         Some(_) => Err(format!("The capture scheduler field {field} must be true or false")),
+    }
+}
+
+/// An optional non-negative whole number with no artificial upper cap (`null`
+/// clears the override).
+fn optional_usize(input: &Value, field: &str) -> R<Option<usize>> {
+    match input.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let value = number.as_u64().ok_or_else(|| {
+                format!("The capture scheduler field {field} must be a non-negative whole number")
+            })?;
+            let capacity = usize::try_from(value).map_err(|_| {
+                format!("The capture scheduler field {field} exceeds host addressable range")
+            })?;
+            Ok(Some(capacity))
+        }
+        Some(_) => Err(format!(
+            "The capture scheduler field {field} must be a non-negative whole number"
+        )),
     }
 }
 
@@ -1913,6 +2183,9 @@ pub fn format_operation_lines(response: &Value) -> Vec<String> {
                     ));
                 }
             }
+            if let Some(error) = response["last_error"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(format!("Last error: {error}"));
+            }
         }
         "start" => {
             lines.push(format!(
@@ -1969,6 +2242,8 @@ mod tests {
             mode: "studio".to_owned(),
             split: false,
             episode_title: None,
+            split_metrics_queue_capacity: None,
+            yolo: false,
         }
     }
 
@@ -2525,5 +2800,234 @@ mod tests {
             "error must report missing part: {err}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cross_midnight_schedules_clash_and_adjacent_midnight_boundary_does_not() {
+        // 23:30 for 120 minutes occupies 23:30..01:30 next day and clashes with 00:30..01:00.
+        let mut store = ScheduleStore::default();
+        store.schedules.push(schedule("late-night", at(1_410), Some(120)));
+        let early_morning = schedule("after-midnight", at(30), Some(30));
+        let clash = find_conflict(&store, &early_morning)
+            .expect("23:30+120m must overlap 00:30+30m across midnight");
+        assert_eq!(clash.id, "late-night");
+
+        // Symmetric order: 00:30+30m already stored, 23:30+120m candidate.
+        let mut reverse_store = ScheduleStore::default();
+        reverse_store
+            .schedules
+            .push(schedule("after-midnight", at(30), Some(30)));
+        let late_candidate = schedule("late-night", at(1_410), Some(120));
+        let reverse_clash = find_conflict(&reverse_store, &late_candidate)
+            .expect("00:30+30m must overlap incoming 23:30+120m across midnight");
+        assert_eq!(reverse_clash.id, "after-midnight");
+
+        // Exact midnight boundary touch (23:30+30m ends at 00:00, next starts at 00:00) must NOT clash.
+        let mut exact_store = ScheduleStore::default();
+        exact_store
+            .schedules
+            .push(schedule("ends-at-midnight", at(1_410), Some(30)));
+        assert!(
+            find_conflict(&exact_store, &schedule("starts-at-midnight", at(0), Some(30))).is_none(),
+            "adjacent schedules touching at exact midnight must not clash"
+        );
+
+        // One minute over midnight (23:30+31m -> 00:01) MUST clash with 00:00+30m.
+        let mut spillover_store = ScheduleStore::default();
+        spillover_store
+            .schedules
+            .push(schedule("spills-one-minute", at(1_410), Some(31)));
+        assert!(
+            find_conflict(&spillover_store, &schedule("starts-at-midnight", at(0), Some(30)))
+                .is_some(),
+            "23:30+31m must clash with 00:00+30m"
+        );
+
+        // Repeating schedule whose last daily firing crosses midnight (1380 + 120 -> 01:00) clashes with 00:30.
+        let mut repeat_store = ScheduleStore::default();
+        repeat_store.schedules.push(schedule(
+            "repeating-night",
+            ScheduleTrigger::Every {
+                every_minutes: 360,
+                from_minute: 300,
+            },
+            Some(120),
+        ));
+        assert!(
+            find_conflict(&repeat_store, &schedule("after-midnight", at(30), Some(30))).is_some(),
+            "repeating schedule firing at 23:00 for 120m must clash with 00:30"
+        );
+    }
+
+    #[test]
+    fn weekly_wraparound_detects_saturday_into_sunday_overlap_only_on_adjacent_days() {
+        let sat_late = schedule("saturday-late", at(1_410), Some(120));
+        let sun_early = schedule("sunday-early", at(30), Some(30));
+        let sun_exact = schedule("sunday-midnight", at(0), Some(30));
+        let sat_exact = schedule("saturday-ends-midnight", at(1_410), Some(30));
+
+        // Saturday (day 6) 23:30 + 120m wraps into Sunday (day 0) 00:00..01:30.
+        let sat_mask = 1u8 << 6;
+        let sun_mask = 1u8 << 0;
+        let mon_mask = 1u8 << 1;
+
+        assert!(
+            clash_with_days(
+                &sat_late.trigger,
+                &sun_early.trigger,
+                &sat_late,
+                sat_mask,
+                &sun_early,
+                sun_mask,
+            )
+            .is_some(),
+            "Saturday 23:30+120m must clash with Sunday 00:30+30m across weekly wraparound"
+        );
+        assert!(
+            clash_with_days(
+                &sat_late.trigger,
+                &sun_early.trigger,
+                &sat_late,
+                sat_mask,
+                &sun_early,
+                mon_mask,
+            )
+            .is_none(),
+            "Saturday 23:30+120m must not clash with Monday 00:30+30m"
+        );
+        assert!(
+            clash_with_days(
+                &sat_exact.trigger,
+                &sun_exact.trigger,
+                &sat_exact,
+                sat_mask,
+                &sun_exact,
+                sun_mask,
+            )
+            .is_none(),
+            "Saturday 23:30+30m ending at exact week boundary must not clash with Sunday 00:00"
+        );
+    }
+
+    #[test]
+    fn tick_records_scheduled_start_failure_in_last_error_and_stays_scoped() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("sched-tick-failure");
+
+        // Create a real file at the output folder path so create_dir_all fails authentically.
+        let blocked_folder = data.path.join("blocked-output-file");
+        std::fs::write(&blocked_folder, b"blocking-file").expect("blocking file written");
+
+        let mut store = ScheduleStore::default();
+        let mut sched_entry = schedule("blocked-show", at(600), Some(30));
+        sched_entry.folder = blocked_folder.clone();
+        store.schedules.push(sched_entry);
+        store.save().expect("store saved");
+
+        let mut sched = Scheduler::new();
+        sched.armed = true;
+        let now = UNIX_EPOCH + Duration::from_secs(20_000 * 86_400 + 600 * 60);
+        sched.tick(now);
+
+        assert!(sched.armed(), "scoped start failure must not disarm scheduler");
+        assert!(sched.running().is_empty(), "failed start must leave running empty");
+        let err = sched
+            .last_error
+            .as_deref()
+            .expect("scheduled start failure must be recorded in last_error");
+        assert!(
+            err.contains("blocked-show") && err.contains("Could not create"),
+            "last_error must name the failed schedule and actual launch error, got: {err}"
+        );
+
+        let lines = format_operation_lines(&json!({
+            "action": "status",
+            "armed": true,
+            "count": 1,
+            "enabled": 1,
+            "running": [],
+            "last_error": err,
+        }));
+        assert!(
+            lines.iter().any(|l| l.contains("Last error:") && l.contains("blocked-show")),
+            "status UI formatting must surface last_error: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn split_metrics_queue_honors_runtime_capacity_and_uncaps_in_yolo_mode() {
+        use crate::screen_capture::studio::recorder::SplitMetricsSample;
+        use disc_library::memory_budget::{self, BudgetConfig, ResourceMode};
+
+        let _lock = crate::overrides::test_env_lock();
+        struct RestoreBudget(BudgetConfig);
+        impl Drop for RestoreBudget {
+            fn drop(&mut self) {
+                let _ = memory_budget::apply_shared_config(self.0);
+            }
+        }
+        let _restore = RestoreBudget(memory_budget::shared_config());
+        let _ = memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Standard));
+
+        let sample = |pts: u64| SplitMetricsSample {
+            pts_ms: pts,
+            audio_rms_dbfs_tenths: -200,
+            motion_energy: 50,
+            window_title: String::new(),
+        };
+
+        // 1. Custom small runtime capacity bounds the queue to the newest N samples.
+        let mut bounded_small = LiveCaptureControl::default();
+        bounded_small.split_metrics_queue_limit = SplitMetricsQueueLimit::resolve(Some(5), false);
+        for pts in 0..12u64 {
+            bounded_small.push_split_metrics_sample(sample(pts));
+        }
+        assert_eq!(bounded_small.split_metrics_queue.len(), 5);
+        assert_eq!(bounded_small.split_metrics_queue.front().unwrap().pts_ms, 7);
+        assert_eq!(bounded_small.split_metrics_queue.back().unwrap().pts_ms, 11);
+
+        // 2. Runtime capacity above the old 2048 ceiling is honored without artificial clamping.
+        let mut bounded_large = LiveCaptureControl::default();
+        bounded_large.split_metrics_queue_limit =
+            SplitMetricsQueueLimit::resolve(Some(3_000), false);
+        for pts in 0..2_500u64 {
+            bounded_large.push_split_metrics_sample(sample(pts));
+        }
+        assert_eq!(bounded_large.split_metrics_queue.len(), 2_500);
+
+        // 3. Explicit 0 capacity lifts the cap completely.
+        let mut explicit_uncapped = LiveCaptureControl::default();
+        explicit_uncapped.split_metrics_queue_limit =
+            SplitMetricsQueueLimit::resolve(Some(0), false);
+        assert_eq!(
+            explicit_uncapped.split_metrics_queue_limit,
+            SplitMetricsQueueLimit::Uncapped
+        );
+        for pts in 0..2_600u64 {
+            explicit_uncapped.push_split_metrics_sample(sample(pts));
+        }
+        assert_eq!(explicit_uncapped.split_metrics_queue.len(), 2_600);
+
+        // 4. Per-schedule YOLO flag lifts even a small configured cap.
+        let mut per_schedule_yolo = LiveCaptureControl::default();
+        per_schedule_yolo.split_metrics_queue_limit = SplitMetricsQueueLimit::Bounded(4);
+        per_schedule_yolo.split_metrics_yolo = true;
+        for pts in 0..2_600u64 {
+            per_schedule_yolo.push_split_metrics_sample(sample(pts));
+        }
+        assert_eq!(per_schedule_yolo.split_metrics_queue.len(), 2_600);
+
+        // 5. Global R16 YOLO mode lifts the queue cap dynamically even with a small Bounded limit.
+        let _ = memory_budget::apply_shared_config(BudgetConfig::new(ResourceMode::Yolo));
+        assert_eq!(
+            SplitMetricsQueueLimit::resolve(Some(8), false),
+            SplitMetricsQueueLimit::Uncapped
+        );
+        let mut global_yolo = LiveCaptureControl::default();
+        global_yolo.split_metrics_queue_limit = SplitMetricsQueueLimit::Bounded(4);
+        for pts in 0..2_600u64 {
+            global_yolo.push_split_metrics_sample(sample(pts));
+        }
+        assert_eq!(global_yolo.split_metrics_queue.len(), 2_600);
     }
 }

@@ -1823,6 +1823,13 @@ pub const POST_ROLL_MS_KEY: &str = "capture_scheduler.post_roll_ms";
 /// The key the active episode title the split tracks lives under.
 pub const EPISODE_TITLE_KEY: &str = "capture_scheduler.episode_title";
 
+/// The key the live split metrics queue capacity lives under (`0` = uncapped).
+pub const SPLIT_METRICS_QUEUE_CAPACITY_KEY: &str =
+    "capture_scheduler.split_metrics_queue_capacity";
+
+/// Default bounded capacity for the live split metrics queue outside YOLO mode.
+pub const DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY: usize = 2048;
+
 /// The name the earlier builds saved for the Standard mode.
 const LEGACY_STANDARD_MODE: &str = "basic";
 
@@ -4208,6 +4215,16 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             1,
         ),
+        descriptor(
+            SPLIT_METRICS_QUEUE_CAPACITY_KEY,
+            "Split metrics queue capacity (0 = uncapped)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY as i64),
+            Rule::NonNegative,
+            BOTH_MODES,
+            1,
+        ),
     ];
     studio_entries(&mut entries);
     midi_entries(&mut entries);
@@ -6149,7 +6166,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ("capture_playbooks", "Recording playbook actions (text)", "{}"),
     (
         CAPTURE_SCHEDULER_OPERATION,
-        "Stream capture scheduler and automatic split (action list, add, update, remove, enable, disable, arm, disarm, status, start, stop, rules, due; id, name, trigger, trigger_kind, minute, every_minutes, from_minute, signal, contains, duration_minutes, folder, mode, split)",
+        "Stream capture scheduler and automatic split (action list, add, update, remove, enable, disable, arm, disarm, status, start, stop, rules, due; id, name, trigger, trigger_kind, minute, every_minutes, from_minute, signal, contains, duration_minutes, folder, mode, split, episode_title, split_metrics_queue_capacity, yolo)",
         "{}",
     ),
     ("transport_srt", "SRT live stream, ingest, send, receive or listen (action, role, bind, peer, timeout_ms)", "{}"),

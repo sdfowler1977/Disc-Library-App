@@ -365,6 +365,44 @@ pub struct LiveProgramAudioFrame {
     pub tracks: Vec<Vec<i16>>,
 }
 
+/// Default bounded capacity for the live split metrics queue outside YOLO mode.
+pub const DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY: usize =
+    disc_library::auto_split::DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY;
+
+/// Capacity policy for `LiveCaptureControl::split_metrics_queue`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SplitMetricsQueueLimit {
+    /// Retain at most this many newest samples (evicting oldest on overflow).
+    Bounded(usize),
+    /// Unbounded queue (used in YOLO mode or when configured as `0` / uncapped).
+    Uncapped,
+}
+
+impl Default for SplitMetricsQueueLimit {
+    fn default() -> Self {
+        Self::Bounded(DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY)
+    }
+}
+
+impl SplitMetricsQueueLimit {
+    /// Resolve the effective queue limit from an optional configured capacity
+    /// (`Some(0)` means uncapped, `Some(n)` bounds to `n` with no artificial
+    /// upper cap, `None` uses the default) and whether YOLO mode is active.
+    ///
+    /// In YOLO mode (per-capture `yolo` or global `memory_budget::ResourceMode::Yolo`),
+    /// software queue caps are lifted per R16.
+    pub fn resolve(configured_capacity: Option<usize>, yolo: bool) -> Self {
+        if yolo || disc_library::memory_budget::shared_mode().is_yolo() {
+            return Self::Uncapped;
+        }
+        match configured_capacity {
+            Some(0) => Self::Uncapped,
+            Some(cap) => Self::Bounded(cap),
+            None => Self::Bounded(DEFAULT_SPLIT_METRICS_QUEUE_CAPACITY),
+        }
+    }
+}
+
 /// Per-frame motion, audio, and window-title observation delivered to the
 /// automatic split detector without dropping single-frame hard scene cuts.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,6 +428,8 @@ pub struct LiveCaptureControl {
     pub latest_metrics: Option<LiveCaptureMetrics>,
     pub split_metrics_enabled: bool,
     pub split_metrics_queue: std::collections::VecDeque<SplitMetricsSample>,
+    pub split_metrics_queue_limit: SplitMetricsQueueLimit,
+    pub split_metrics_yolo: bool,
     pub auto_switcher: Option<(disc_library::hotkey_macros::SceneSwitcher,
         fn(&super::scene::Scene, &str) -> R<super::PreparedTransition>)>,
     pub selected_transition: String,
@@ -403,6 +443,25 @@ pub struct LiveCaptureControl {
     pub replay_error: Option<String>,
     pub replay_dropped_packets: u64,
     pub replay_taps: Vec<disc_library::capture_tray_replay::ReplayTapChannel>,
+}
+
+impl LiveCaptureControl {
+    /// Push a live split metrics sample while honoring the runtime-configured
+    /// queue capacity and lifting caps in YOLO mode (R16).
+    pub fn push_split_metrics_sample(&mut self, sample: SplitMetricsSample) {
+        let yolo_active =
+            self.split_metrics_yolo || disc_library::memory_budget::shared_mode().is_yolo();
+        if !yolo_active {
+            if let SplitMetricsQueueLimit::Bounded(cap) = self.split_metrics_queue_limit {
+                if cap > 0 {
+                    while self.split_metrics_queue.len() >= cap {
+                        self.split_metrics_queue.pop_front();
+                    }
+                }
+            }
+        }
+        self.split_metrics_queue.push_back(sample);
+    }
 }
 
 pub(crate) fn forward_replay_packet(
@@ -2637,10 +2696,7 @@ fn run(
                 let title = ctrl.window_title.clone();
                 let process = ctrl.window_process.clone();
                 if ctrl.split_metrics_enabled {
-                    if ctrl.split_metrics_queue.len() >= 2048 {
-                        ctrl.split_metrics_queue.pop_front();
-                    }
-                    ctrl.split_metrics_queue.push_back(SplitMetricsSample {
+                    ctrl.push_split_metrics_sample(SplitMetricsSample {
                         pts_ms: pts,
                         audio_rms_dbfs_tenths: analysis.audio_rms_dbfs_tenths,
                         motion_energy: split_motion_energy,

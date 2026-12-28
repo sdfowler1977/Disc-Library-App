@@ -10196,7 +10196,9 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "folder": {"type": "string"},
                     "mode": {"type": "string", "enum": ["automatic", "studio"]},
                     "split": {"type": "boolean"},
-                    "episode_title": {"type": "string"}
+                    "episode_title": {"type": "string"},
+                    "split_metrics_queue_capacity": {"type": ["integer", "null"], "minimum": 0},
+                    "yolo": {"type": "boolean"}
                 });
             } else if name == "live_voice_chain" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);

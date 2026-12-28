@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:63a2d2407a18f6f937042e93c1bf4dc9aaa17e77edeea3019d2deeff6350f177",
+  "content_digest": "sha256:f94cffa2269b0f3cf76af254feabf8196adb3349217b854c20c3bbbfb1182f81",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1948,7 +1948,9 @@
         "folder:path",
         "mode:choice:automatic|studio",
         "split:bool",
-        "episode_title:text"
+        "episode_title:text",
+        "split_metrics_queue_capacity:uint",
+        "yolo:bool"
       ]
     },
     "captions": {
