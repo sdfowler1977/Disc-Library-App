@@ -211,10 +211,15 @@ fn first_video_tag(bytes: &[u8]) -> Option<(u8, &[u8])> {
         }
         if tag_type == 9 {
             let payload = &bytes[data..data + size];
-            let codec = *payload.first()?;
+            let codec = *payload.first()? & 0x0F;
             return Some((codec, payload));
         }
         at = data + size;
+        if at + 4 <= bytes.len()
+            && be32(bytes, at).map(|n| n as usize) == Some(11usize.saturating_add(size))
+        {
+            at += 4;
+        }
     }
     None
 }
@@ -254,6 +259,21 @@ pub fn probe_flv(path: &Path) -> R<Info> {
 
 /// The size of the pictures in an advanced video coding configuration record.
 fn avc_size(payload: &[u8]) -> Option<(u32, u32)> {
+    // Standard FLV AVC sequence header: [frame|7, 0, cto(3), avcC...]
+    if payload.len() >= 15 && (payload[0] & 0x0F) == 7 && payload[1] == 0 {
+        let record = &payload[5..];
+        if record.len() >= 10 && record[0] == 1 && (record[5] & 0x1F) > 0 {
+            let len = usize::from(u16::from_be_bytes([record[6], record[7]]));
+            if let Some(sps) = record.get(8..8 + len) {
+                if let Ok(dec) = super::h264::BaselineH264Decoder::from_avcc(record) {
+                    if dec.width() > 0 && dec.height() > 0 {
+                        return Some((dec.width() as u32, dec.height() as u32));
+                    }
+                }
+                let _ = sps;
+            }
+        }
+    }
     if payload.len() < 6 {
         return None;
     }
