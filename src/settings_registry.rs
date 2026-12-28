@@ -5441,6 +5441,30 @@ pub const AD_THRESHOLDS: &[(&str, &str, Unit, i64, i64, Option<i64>)] = &[
     ("ad_breaks.snap_ms", "Maximum sync sample adjustment", Unit::Milliseconds, 2000, 0, None),
 ];
 
+/// Live capture frame-classifier and commercial-skip thresholds.
+/// Key, description, unit, default, inclusive lower bound, and inclusive upper bound.
+/// Every threshold is runtime-configurable through settings, CLI flags, RPC, and UI.
+pub const LIVE_AD_SKIP_THRESHOLDS: &[(&str, &str, Unit, i64, i64, i64)] = &[
+    ("capture.ad_skip_chroma_min", "Bright commercial chroma saturation floor", Unit::Level, 125, 0, 255),
+    ("capture.ad_skip_luma_min", "Bright commercial mean luma floor", Unit::Level, 90, 0, 255),
+    ("capture.ad_skip_motion_min", "Commercial motion energy floor", Unit::Level, 8, 0, 765),
+    ("capture.ad_skip_black_luma_max", "Black frame mean luma ceiling", Unit::Level, 12, 0, 255),
+    ("capture.ad_skip_dark_luma_max", "Dark pixel luma ceiling", Unit::Level, 24, 0, 255),
+    ("capture.ad_skip_bright_luma_min", "Bright pixel luma floor", Unit::Level, 180, 0, 255),
+    ("capture.ad_skip_dark_scene_luma_max", "Dark commercial scene mean luma ceiling", Unit::Level, 72, 0, 255),
+    ("capture.ad_skip_dark_pct_min", "Dark commercial pixel coverage floor (%)", Unit::Level, 60, 0, 100),
+    ("capture.ad_skip_grayscale_chroma_max", "Grayscale commercial chroma ceiling", Unit::Level, 12, 0, 255),
+    ("capture.ad_skip_low_sat_chroma_max", "Low-saturation commercial chroma ceiling", Unit::Level, 48, 0, 255),
+    ("capture.ad_skip_static_motion_max", "Static commercial slate motion ceiling", Unit::Level, 2, 0, 765),
+    ("capture.ad_skip_audio_gate_dbfs_tenths", "Active audio gate threshold (tenths of dBFS)", Unit::Decibels, -480, -2000, 0),
+    ("capture.ad_skip_audio_loud_dbfs_tenths", "Loud commercial audio floor (tenths of dBFS)", Unit::Decibels, -100, -2000, 0),
+    ("capture.ad_skip_credits_dark_pct_min", "Scrolling credits minimum dark coverage (%)", Unit::Level, 65, 0, 100),
+    ("capture.ad_skip_credits_bright_pct_min", "Scrolling credits minimum bright coverage (%)", Unit::Level, 2, 0, 100),
+    ("capture.ad_skip_credits_bright_pct_max", "Scrolling credits maximum bright coverage (%)", Unit::Level, 28, 0, 100),
+    ("capture.ad_skip_credits_chroma_max", "Scrolling credits maximum chroma saturation", Unit::Level, 18, 0, 255),
+    ("capture.ad_skip_credits_motion_min", "Scrolling credits minimum motion energy", Unit::Level, 2, 0, 765),
+];
+
 pub const DVD_REMOTE_REPEAT_DELAY_MS: i64 = 250;
 
 fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
@@ -5457,6 +5481,33 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             unit,
             SettingValue::Int(default),
             rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    for &(key, label, value, unit, rule) in &[
+        ("capture.ad_skip_enter_frames", "Commercial frames before ad skip starts", 6, Unit::Count, Rule::Positive),
+        ("capture.ad_skip_resume_frames", "Active video frames before ad skip resumes", 4, Unit::Count, Rule::Positive),
+    ] {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(value),
+            rule,
+            BOTH_MODES,
+            2,
+        ));
+    }
+    for &(key, label, unit, default, min, max) in LIVE_AD_SKIP_THRESHOLDS {
+        entries.push(descriptor(
+            key,
+            label,
+            ValueType::Int,
+            unit,
+            SettingValue::Int(default),
+            Rule::BoundedInt { min, max },
             BOTH_MODES,
             2,
         ));
@@ -8887,8 +8938,6 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("render_delay.frame_rate_den", "Render delay frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
-        ("capture.ad_skip_enter_frames", "Commercial frames before ad skip starts", 6, Unit::Count, Rule::Positive),
-        ("capture.ad_skip_resume_frames", "Active video frames before ad skip resumes", 4, Unit::Count, Rule::Positive),
         ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
         ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
         ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),

@@ -2467,3 +2467,160 @@ fn snap_ms_above_30000_is_accepted_and_applied_to_long_gop_mp4() {
     assert!(saved_out.is_file());
     assert_eq!(mp4::read_tracks(&saved_out).unwrap()[0].sizes.len(), 50);
 }
+
+#[test]
+fn long_recordings_stream_within_bounded_working_memory_across_wav_mp4_and_mkv() {
+    use disc_library::media_pipeline::{
+        ffv1::Ffv1Encoder,
+        mkv::{self, MkvTrackKind, MkvTrackSpec, MkvWriter},
+    };
+    use std::io::{BufWriter, Write};
+
+    let job = Job::new("streaming-long-recordings");
+
+    // 1. Write a real 180-second 48 kHz stereo 16-bit WAV file (~34.6 MB on disk,
+    //    ~69 MB if decoded wholly as f32) by streaming directly to disk:
+    //    - 0..74s:   calm low-frequency program (out-of-phase stereo)
+    //    - 74..75s:  1s silence gap
+    //    - 75..105s: 30s louder high-frequency commercial break
+    //    - 105..106s: 1s silence gap
+    //    - 106..180s: returning program
+    let wav_path = job.0.join("long_broadcast.wav");
+    let sr = 48_000u32;
+    let total_secs = 180u32;
+    let total_frames = u64::from(sr) * u64::from(total_secs);
+    let data_bytes = (total_frames * 4) as u32;
+    {
+        let mut w = BufWriter::new(File::create(&wav_path).unwrap());
+        w.write_all(b"RIFF").unwrap();
+        w.write_all(&(36u32 + data_bytes).to_le_bytes()).unwrap();
+        w.write_all(b"WAVEfmt ").unwrap();
+        w.write_all(&16u32.to_le_bytes()).unwrap();
+        w.write_all(&1u16.to_le_bytes()).unwrap();
+        w.write_all(&2u16.to_le_bytes()).unwrap();
+        w.write_all(&sr.to_le_bytes()).unwrap();
+        w.write_all(&(sr * 4).to_le_bytes()).unwrap();
+        w.write_all(&4u16.to_le_bytes()).unwrap();
+        w.write_all(&16u16.to_le_bytes()).unwrap();
+        w.write_all(b"data").unwrap();
+        w.write_all(&data_bytes.to_le_bytes()).unwrap();
+
+        let mut sec_buf = vec![0u8; sr as usize * 4];
+        for s in 0..total_secs {
+            for i in 0..sr as usize {
+                let sample: i16 = if s == 74 || s == 105 {
+                    0
+                } else if (75..105).contains(&s) {
+                    if i % 4 < 2 { 20_000 } else { -20_000 }
+                } else if i % 64 < 32 {
+                    2_500
+                } else {
+                    -2_500
+                };
+                let lo = sample.to_le_bytes();
+                let ro = (-sample).to_le_bytes();
+                let off = i * 4;
+                sec_buf[off] = lo[0];
+                sec_buf[off + 1] = lo[1];
+                sec_buf[off + 2] = ro[0];
+                sec_buf[off + 3] = ro[1];
+            }
+            w.write_all(&sec_buf).unwrap();
+        }
+        w.flush().unwrap();
+    }
+    let wav_disk_bytes = fs::metadata(&wav_path).unwrap().len();
+    assert!(wav_disk_bytes > 32 * 1024 * 1024, "source WAV should exceed 32 MiB, got {wav_disk_bytes}");
+
+    let wav_clean = job.0.join("long_broadcast.clean.wav");
+    let wav_res = job.operation(
+        "auto",
+        json!({"source": wav_path, "output": wav_clean}),
+    );
+    assert_eq!(wav_res["streamed"], json!(true), "WAV must stream: {wav_res}");
+    let peak = wav_res["peak_working_bytes"].as_u64().unwrap();
+    assert!(
+        peak > 0 && peak < wav_disk_bytes / 4,
+        "streaming WAV peak working memory ({peak}) must stay far below file size ({wav_disk_bytes})"
+    );
+    assert_eq!(wav_res["cuts"].as_array().unwrap().len(), 1, "{wav_res}");
+    assert_eq!(wav_res["cuts"][0]["start_ms"], 74_500, "{wav_res}");
+    assert_eq!(wav_res["cuts"][0]["end_ms"], 105_500, "{wav_res}");
+    assert_eq!(wav_res["duration_ms"], 149_000, "{wav_res}");
+    let clean_len = fs::metadata(&wav_clean).unwrap().len();
+    assert_eq!(
+        clean_len,
+        44 + 149 * u64::from(sr) * 4,
+        "streamed WAV export must have exact retained byte length"
+    );
+
+    // 2. Real streamed FFV1 MKV with audio + subtitles cuts cleanly with streamed=true.
+    let mkv_path = job.0.join("streamed.mkv");
+    let (w, h) = (64usize, 48usize);
+    let mut enc = Ffv1Encoder::new(w, h);
+    let specs = vec![
+        MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_FFV1".into(),
+            codec_private: enc.codec_private.clone(),
+            language: *b"und",
+            name: "Picture".into(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: w as u32,
+                height: h as u32,
+                default_duration_ns: 250_000_000,
+                colour: Default::default(),
+                bits_per_channel: 8,
+            },
+        },
+        MkvTrackSpec {
+            track_number: 2,
+            codec_id: "A_PCM/FLOAT/IEEE".into(),
+            codec_private: Vec::new(),
+            language: *b"eng",
+            name: "Main".into(),
+            default_track: true,
+            kind: MkvTrackKind::Audio {
+                sample_rate: 8_000,
+                channels: 1,
+            },
+        },
+    ];
+    let mut writer = MkvWriter::create(&mkv_path, "StreamTest", &specs).unwrap();
+    let y_prog = vec![120u8; w * h];
+    let y_black = vec![16u8; w * h];
+    let uv = vec![128u8; (w / 2) * (h / 2)];
+    let pkt_prog = enc.encode_yuv420p(&y_prog, &uv, &uv);
+    let pkt_black = enc.encode_yuv420p(&y_black, &uv, &uv);
+    for i in 0..88u64 {
+        let pts = i * 250;
+        let sec = pts / 1000;
+        let v_pkt = if sec == 5 || sec == 16 { &pkt_black } else { &pkt_prog };
+        writer.write_block(1, pts, true, v_pkt).unwrap();
+        let mut a_bytes = Vec::with_capacity(2000 * 4);
+        for s_idx in 0..2000usize {
+            let sample: f32 = if sec == 5 || sec == 16 {
+                0.0
+            } else if (6..16).contains(&sec) {
+                if s_idx % 4 < 2 { 0.7 } else { -0.7 }
+            } else if s_idx % 64 < 32 {
+                0.08
+            } else {
+                -0.08
+            };
+            a_bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        writer.write_block(2, pts, true, &a_bytes).unwrap();
+    }
+    writer.finish(Some(22_000)).unwrap();
+
+    let mkv_clean = job.0.join("streamed.clean.mkv");
+    let mkv_res = job.operation("auto", json!({"source": mkv_path, "output": mkv_clean}));
+    assert_eq!(mkv_res["streamed"], json!(true), "MKV must stream: {mkv_res}");
+    assert_eq!(mkv_res["cuts"].as_array().unwrap().len(), 1, "{mkv_res}");
+    assert!(mkv_clean.is_file());
+    let demux = mkv::read_mkv_media(&mkv_clean).unwrap();
+    assert!(demux.blocks.iter().any(|b| b.track_number == 1));
+    assert!(demux.blocks.iter().any(|b| b.track_number == 2));
+}

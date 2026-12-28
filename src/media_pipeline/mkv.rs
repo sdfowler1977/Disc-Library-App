@@ -1972,6 +1972,382 @@ pub fn read_mkv_media(path: &Path) -> R<MkvDemuxResult> {
     })
 }
 
+/// File-offset reference to one Matroska block so long recordings can stream
+/// block payloads on demand without reading the entire container into RAM.
+#[derive(Clone, Debug)]
+pub struct MkvBlockSpan {
+    pub track_number: u64,
+    pub pts_ms: u64,
+    pub duration_ms: Option<u64>,
+    pub keyframe: bool,
+    pub block_offset: u64,
+    pub block_len: usize,
+    pub payload_offset: u64,
+    pub payload_len: usize,
+    pub laced: bool,
+}
+
+/// Streamed Matroska header, track descriptors, chapters, and block byte spans.
+#[derive(Clone, Debug)]
+pub struct MkvStreamIndex {
+    pub tracks: Vec<MkvDemuxTrack>,
+    pub blocks: Vec<MkvBlockSpan>,
+    pub chapters: Vec<super::types::MarkerSpan>,
+    pub duration_ms: u64,
+}
+
+fn stream_vint_id_reader<T: Read>(reader: &mut T, pos: &mut u64, limit: u64) -> R<Option<u32>> {
+    if *pos >= limit {
+        return Ok(None);
+    }
+    let mut first = [0u8; 1];
+    if reader.read_exact(&mut first).is_err() {
+        return Ok(None);
+    }
+    *pos += 1;
+    let lead = first[0];
+    if lead == 0 {
+        return Ok(None);
+    }
+    let len = lead.leading_zeros() as usize + 1;
+    if len > 4 || *pos + (len as u64 - 1) > limit {
+        return Ok(None);
+    }
+    let mut val = u32::from(lead);
+    if len > 1 {
+        let mut rest = [0u8; 3];
+        reader
+            .read_exact(&mut rest[..len - 1])
+            .map_err(|e| format!("Read Matroska element id: {e}"))?;
+        *pos += (len - 1) as u64;
+        for &b in &rest[..len - 1] {
+            val = (val << 8) | u32::from(b);
+        }
+    }
+    Ok(Some(val))
+}
+
+fn stream_vint_size_reader<T: Read>(
+    reader: &mut T,
+    pos: &mut u64,
+    limit: u64,
+) -> R<Option<Option<u64>>> {
+    if *pos >= limit {
+        return Ok(None);
+    }
+    let mut first = [0u8; 1];
+    if reader.read_exact(&mut first).is_err() {
+        return Ok(None);
+    }
+    *pos += 1;
+    let lead = first[0];
+    if lead == 0 {
+        return Ok(None);
+    }
+    let len = lead.leading_zeros() as usize + 1;
+    if len > 8 || *pos + (len as u64 - 1) > limit {
+        return Ok(None);
+    }
+    let mask = if len == 8 { 0 } else { (1u8 << (8 - len)) - 1 };
+    let mut val = u64::from(lead & mask);
+    let mut all_ones = (lead & mask) == mask;
+    if len > 1 {
+        let mut rest = [0u8; 7];
+        reader
+            .read_exact(&mut rest[..len - 1])
+            .map_err(|e| format!("Read Matroska element size: {e}"))?;
+        *pos += (len - 1) as u64;
+        for &b in &rest[..len - 1] {
+            val = (val << 8) | u64::from(b);
+            if b != 0xFF {
+                all_ones = false;
+            }
+        }
+    }
+    Ok(Some(if all_ones { None } else { Some(val) }))
+}
+
+fn read_small_slice<T: Read + Seek>(
+    reader: &mut T,
+    start: u64,
+    end: u64,
+    max_bytes: usize,
+) -> R<Vec<u8>> {
+    let len = usize::try_from(end.saturating_sub(start))
+        .map_err(|_| "Matroska element size exceeds host memory".to_string())?;
+    if len > max_bytes {
+        return Err(format!(
+            "Matroska metadata element ({len} bytes) exceeds limit ({max_bytes} bytes)"
+        ));
+    }
+    reader
+        .seek(SeekFrom::Start(start))
+        .map_err(|e| format!("Seek Matroska metadata: {e}"))?;
+    let mut buf = vec![0u8; len];
+    reader
+        .read_exact(&mut buf)
+        .map_err(|e| format!("Read Matroska metadata: {e}"))?;
+    Ok(buf)
+}
+
+fn index_mkv_block_header<T: Read + Seek>(
+    reader: &mut T,
+    block_start: u64,
+    block_end: u64,
+    cluster_ts_ms: u64,
+    timestamp_scale: u64,
+) -> R<Option<MkvBlockSpan>> {
+    let block_len = usize::try_from(block_end.saturating_sub(block_start))
+        .map_err(|_| "Matroska block exceeds addressable size".to_string())?;
+    if block_len < 4 {
+        return Ok(None);
+    }
+    let header_read = block_len.min(16);
+    let mut hdr = [0u8; 16];
+    reader
+        .seek(SeekFrom::Start(block_start))
+        .map_err(|e| format!("Seek Matroska block: {e}"))?;
+    reader
+        .read_exact(&mut hdr[..header_read])
+        .map_err(|e| format!("Read Matroska block header: {e}"))?;
+    let Some((Some(track_number), after_track)) = read_vint_size_slice(&hdr[..header_read], 0)
+    else {
+        return Ok(None);
+    };
+    if after_track + 3 > header_read {
+        return Ok(None);
+    }
+    let rel_ts = i16::from_be_bytes([hdr[after_track], hdr[after_track + 1]]);
+    let flags = hdr[after_track + 2];
+    let keyframe = (flags & 0x80) != 0;
+    let lacing = (flags >> 1) & 3;
+    let payload_rel = after_track + 3;
+    let pts_ms = if rel_ts >= 0 {
+        cluster_ts_ms.saturating_add((rel_ts as u64).saturating_mul(timestamp_scale) / 1_000_000)
+    } else {
+        cluster_ts_ms
+            .saturating_sub((rel_ts.unsigned_abs() as u64).saturating_mul(timestamp_scale) / 1_000_000)
+    };
+    Ok(Some(MkvBlockSpan {
+        track_number,
+        pts_ms,
+        duration_ms: None,
+        keyframe,
+        block_offset: block_start,
+        block_len,
+        payload_offset: block_start + payload_rel as u64,
+        payload_len: block_len.saturating_sub(payload_rel),
+        laced: lacing != 0,
+    }))
+}
+
+/// Read the decoded payload bytes for one indexed Matroska block from an open file.
+pub fn read_mkv_block_span(file: &mut File, span: &MkvBlockSpan, out: &mut Vec<u8>) -> R<()> {
+    out.clear();
+    if !span.laced {
+        file.seek(SeekFrom::Start(span.payload_offset))
+            .map_err(|e| format!("Seek Matroska block payload: {e}"))?;
+        out.try_reserve_exact(span.payload_len)
+            .map_err(|e| format!("Allocate Matroska block payload: {e}"))?;
+        out.resize(span.payload_len, 0);
+        file.read_exact(out)
+            .map_err(|e| format!("Read Matroska block payload: {e}"))?;
+        return Ok(());
+    }
+    file.seek(SeekFrom::Start(span.block_offset))
+        .map_err(|e| format!("Seek laced Matroska block: {e}"))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(span.block_len)
+        .map_err(|e| format!("Allocate laced Matroska block: {e}"))?;
+    raw.resize(span.block_len, 0);
+    file.read_exact(&mut raw)
+        .map_err(|e| format!("Read laced Matroska block: {e}"))?;
+    let blk = decode_mkv_block_header(&raw, span.pts_ms, 1_000_000)
+        .ok_or("Invalid laced Matroska block")?;
+    *out = blk.data;
+    Ok(())
+}
+
+/// Stream-index tracks, chapters, and block byte offsets from a Matroska (`.mkv`)
+/// file without reading media payloads into RAM.
+pub fn index_mkv_media(path: &Path) -> R<MkvStreamIndex> {
+    const MAX_META_BYTES: usize = 32 * 1024 * 1024;
+    let file = File::open(path).map_err(|e| format!("Open Matroska {}: {e}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("Stat Matroska {}: {e}", path.display()))?
+        .len();
+    let mut reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut timestamp_scale = 1_000_000u64;
+    let mut duration_raw = 0f64;
+    let mut tracks = Vec::new();
+    let mut blocks = Vec::new();
+    let mut chapters = Vec::new();
+
+    let mut pos = 0u64;
+    while pos < file_len {
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| format!("Seek Matroska segment: {e}"))?;
+        let Some(id) = stream_vint_id_reader(&mut reader, &mut pos, file_len)? else {
+            break;
+        };
+        let Some(sz) = stream_vint_size_reader(&mut reader, &mut pos, file_len)? else {
+            break;
+        };
+        let data_start = pos;
+        let end = sz
+            .map(|s| data_start.saturating_add(s).min(file_len))
+            .unwrap_or(file_len);
+        if id != 0x1853_8067 {
+            pos = end;
+            continue;
+        }
+        let mut child = data_start;
+        while child < end {
+            reader
+                .seek(SeekFrom::Start(child))
+                .map_err(|e| format!("Seek Matroska child: {e}"))?;
+            let Some(cid) = stream_vint_id_reader(&mut reader, &mut child, end)? else {
+                break;
+            };
+            let Some(csz) = stream_vint_size_reader(&mut reader, &mut child, end)? else {
+                break;
+            };
+            let cdata = child;
+            let cend = csz
+                .map(|s| cdata.saturating_add(s).min(end))
+                .unwrap_or(end);
+            match cid {
+                0x1549_A966 => {
+                    let info = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
+                    let mut ip = 0usize;
+                    while let Some((iid, ai)) = read_vint_id_slice(&info, ip) {
+                        let Some((isz, idata)) = read_vint_size_slice(&info, ai) else {
+                            break;
+                        };
+                        let iend = isz
+                            .map(|s| idata.saturating_add(s as usize).min(info.len()))
+                            .unwrap_or(info.len());
+                        match iid {
+                            0x2AD7_B1 => {
+                                timestamp_scale = read_ebml_uint_slice(&info[idata..iend]).max(1)
+                            }
+                            0x4489 => duration_raw = read_ebml_f64_slice(&info[idata..iend]),
+                            _ => {}
+                        }
+                        ip = iend;
+                    }
+                }
+                0x1654_AE6B => {
+                    let track_bytes = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
+                    tracks = parse_mkv_track_entries(&track_bytes);
+                }
+                0x1F43_B675 => {
+                    let mut cp = cdata;
+                    let mut cluster_ts_ms = 0u64;
+                    while cp < cend {
+                        reader
+                            .seek(SeekFrom::Start(cp))
+                            .map_err(|e| format!("Seek Matroska cluster child: {e}"))?;
+                        let Some(bid) = stream_vint_id_reader(&mut reader, &mut cp, cend)? else {
+                            break;
+                        };
+                        let Some(bsz) = stream_vint_size_reader(&mut reader, &mut cp, cend)? else {
+                            break;
+                        };
+                        let bdata = cp;
+                        let bend = bsz
+                            .map(|s| bdata.saturating_add(s).min(cend))
+                            .unwrap_or(cend);
+                        match bid {
+                            0xE7 => {
+                                let ts_bytes = read_small_slice(&mut reader, bdata, bend, 16)?;
+                                let raw_ts = read_ebml_uint_slice(&ts_bytes);
+                                cluster_ts_ms = (raw_ts.saturating_mul(timestamp_scale)) / 1_000_000;
+                            }
+                            0xA3 | 0xA1 => {
+                                if let Some(span) = index_mkv_block_header(
+                                    &mut reader,
+                                    bdata,
+                                    bend,
+                                    cluster_ts_ms,
+                                    timestamp_scale,
+                                )? {
+                                    blocks.push(span);
+                                }
+                            }
+                            0xA0 => {
+                                let mut gp = bdata;
+                                let mut span_opt: Option<MkvBlockSpan> = None;
+                                let mut dur_ms: Option<u64> = None;
+                                while gp < bend {
+                                    reader
+                                        .seek(SeekFrom::Start(gp))
+                                        .map_err(|e| format!("Seek Matroska block group: {e}"))?;
+                                    let Some(gid) = stream_vint_id_reader(&mut reader, &mut gp, bend)?
+                                    else {
+                                        break;
+                                    };
+                                    let Some(gsz) = stream_vint_size_reader(&mut reader, &mut gp, bend)?
+                                    else {
+                                        break;
+                                    };
+                                    let gdata = gp;
+                                    let gend = gsz
+                                        .map(|s| gdata.saturating_add(s).min(bend))
+                                        .unwrap_or(bend);
+                                    if gid == 0xA1 {
+                                        span_opt = index_mkv_block_header(
+                                            &mut reader,
+                                            gdata,
+                                            gend,
+                                            cluster_ts_ms,
+                                            timestamp_scale,
+                                        )?;
+                                    } else if gid == 0x9B {
+                                        let dur_bytes =
+                                            read_small_slice(&mut reader, gdata, gend, 16)?;
+                                        let raw_d = read_ebml_uint_slice(&dur_bytes);
+                                        dur_ms =
+                                            Some(raw_d.saturating_mul(timestamp_scale) / 1_000_000);
+                                    }
+                                    gp = gend;
+                                }
+                                if let Some(mut span) = span_opt {
+                                    span.duration_ms = dur_ms;
+                                    blocks.push(span);
+                                }
+                            }
+                            _ => {}
+                        }
+                        cp = bend;
+                    }
+                }
+                0x1043_A770 => {
+                    let chap_bytes = read_small_slice(&mut reader, cdata, cend, MAX_META_BYTES)?;
+                    chapters = parse_mkv_chapters(&chap_bytes);
+                }
+                _ => {}
+            }
+            child = cend;
+        }
+        break;
+    }
+
+    let duration_ms = if duration_raw > 0.0 {
+        (duration_raw * timestamp_scale as f64 / 1_000_000.0).round() as u64
+    } else {
+        blocks.iter().map(|b| b.pts_ms).max().unwrap_or(0)
+    };
+    Ok(MkvStreamIndex {
+        tracks,
+        blocks,
+        chapters,
+        duration_ms,
+    })
+}
+
 fn psi_sections(buffer: &mut Vec<u8>, data: &[u8], result: &mut Vec<Vec<u8>>) -> R<()> {
     buffer.extend_from_slice(data);
     let mut pos = 0usize;

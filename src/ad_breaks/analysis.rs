@@ -1,5 +1,6 @@
 //! Measurements use a common media clock. Missing tracks never vote for silence or black.
 use super::{Cut, Thresholds};
+#[cfg(test)]
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::{active_topology, compute::parallel_map};
 use crate::scene_chapters::{self as scene, ChapterSettings};
@@ -8,17 +9,23 @@ use serde::Serialize;
 use std::collections::HashMap;
 
 pub(super) const BIN: u64 = 100;
-const BANDS: usize = 7;
+pub(crate) const BANDS: usize = 7;
 
-#[derive(Clone, Copy, Default)]
-struct Audio {
-    db: i32,
-    bands: [u8; BANDS],
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(crate) struct Audio {
+    pub db: i32,
+    pub bands: [u8; BANDS],
 }
 
 // The energy of each Haar detail band and the remaining low pass. Measure each
 // channel separately so out-of-phase stereo cannot cancel into apparent silence.
-fn sound(samples: &[f32], channels: usize) -> Audio {
+pub(crate) fn sound(samples: &[f32], channels: usize) -> Audio {
+    if samples.is_empty() || channels == 0 {
+        return Audio {
+            db: -140,
+            bands: [0; BANDS],
+        };
+    }
     let mut energy = [0f64; BANDS];
     let mut total = 0.0;
     for ch in 0..channels {
@@ -45,45 +52,114 @@ fn sound(samples: &[f32], channels: usize) -> Audio {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct Visual {
-    black: bool,
-    histogram: Vec<u32>,
-    corners: [u64; 4],
-    mean: u8,
+/// Compute offline 7-band Haar spectral and loudness features directly from
+/// interleaved 16-bit PCM samples without requiring an external converter.
+pub(crate) fn sound_i16(samples: &[i16], channels: usize) -> Audio {
+    if samples.is_empty() || channels == 0 {
+        return Audio {
+            db: -140,
+            bands: [0; BANDS],
+        };
+    }
+    let mut energy = [0f64; BANDS];
+    let mut total = 0.0;
+    for ch in 0..channels {
+        let mut pending = [0.0; BANDS];
+        for (i, &raw) in samples.iter().skip(ch).step_by(channels).enumerate() {
+            let mut x = f64::from(raw) / 32768.0;
+            total += x * x;
+            for k in 0..BANDS {
+                if k == BANDS - 1 {
+                    energy[k] += x * x;
+                } else if i & (1 << k) == 0 {
+                    pending[k] = x;
+                    break;
+                } else {
+                    energy[k] += (pending[k] - x).powi(2) * 0.5;
+                    x = (pending[k] + x) * std::f64::consts::FRAC_1_SQRT_2;
+                }
+            }
+        }
+    }
+    Audio {
+        db: (10.0 * (total / samples.len() as f64).max(1e-14).log10()).round() as i32,
+        bands: energy.map(|e| (100.0 * e / total.max(1e-14)).round() as u8),
+    }
 }
 
-pub(super) fn pictures(input: &[Picture], settings: &Thresholds) -> Vec<Visual> {
+#[derive(Clone, Debug)]
+pub(crate) struct Visual {
+    pub black: bool,
+    pub histogram: Vec<u32>,
+    pub corners: [u64; 4],
+    pub mean: u8,
+}
+
+/// Build an 80×48 BT.601 YCbCr picture thumbnail from an interleaved BGRA capture
+/// frame so live classification evaluates the exact same visual cues as offline analysis.
+pub(crate) fn picture_from_bgra(bgra: &[u8], width: usize, height: usize) -> Picture {
+    const W: usize = 80;
+    const H: usize = 48;
+    let mut p = Picture::solid(W as u32, H as u32, 0);
+    if width == 0 || height == 0 || bgra.len() < width.saturating_mul(height).saturating_mul(4) {
+        return p;
+    }
+    for i in 0..W * H {
+        let sx = (i % W) * width / W;
+        let sy = (i / W) * height / H;
+        let pos = (sy * width + sx) * 4;
+        let b = i32::from(bgra[pos]);
+        let g = i32::from(bgra[pos + 1]);
+        let r = i32::from(bgra[pos + 2]);
+        p.luma[i] = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+        if i % 2 == 0 && (i / W) % 2 == 0 {
+            let c = (i / W / 2) * (W / 2) + (i % W) / 2;
+            p.cb[c] = (((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) as u8;
+            p.cr[c] = (((112 * r - 94 * g - 18 * b + 128) >> 8) + 128) as u8;
+        }
+    }
+    p
+}
+
+/// Extract offline visual features (black flag, luma histogram, 4-corner edge
+/// masks, and mean luma) for a single thumbnail picture.
+pub(crate) fn picture_features(p: &Picture, settings: &Thresholds) -> Visual {
     let cfg = ChapterSettings {
         black_luma: settings.black_luma,
         black_spread: settings.black_spread,
         black_chroma: settings.black_chroma,
         ..Default::default()
     };
-    parallel_map(&active_topology(false), "Chapter pictures", input, |p| {
-        // Retain edge positions, not just brightness. A station bug stays
-        // registered across unrelated scenes, including both sides of a break.
-        let mut corners = [0u64; 4];
-        let (w, h) = (p.width as usize, p.height as usize);
-        for (corner, mask) in corners.iter_mut().enumerate() {
-            for i in 0..64 {
-                let x = (i % 8) * w / 32;
-                let y = (i / 8) * h / 32;
-                let x = if corner & 1 == 0 { x } else { w - 1 - x };
-                let y = if corner & 2 == 0 { y } else { h - 1 - y };
-                let at = y * w + x;
-                let neighbor = if x + 1 < w { at + 1 } else { at - 1 };
-                if p.luma[at].abs_diff(p.luma[neighbor]) >= cfg.block_change_level {
-                    *mask |= 1 << i;
-                }
+    let mut corners = [0u64; 4];
+    let (w, h) = (p.width as usize, p.height as usize);
+    for (corner, mask) in corners.iter_mut().enumerate() {
+        for i in 0..64 {
+            let x = (i % 8) * w / 32;
+            let y = (i / 8) * h / 32;
+            let x = if corner & 1 == 0 { x } else { w - 1 - x };
+            let y = if corner & 2 == 0 { y } else { h - 1 - y };
+            let at = y * w + x;
+            let neighbor = if x + 1 < w { at + 1 } else { at - 1 };
+            if p.luma[at].abs_diff(p.luma[neighbor]) >= cfg.block_change_level {
+                *mask |= 1 << i;
             }
         }
-        Visual {
-            black: scene::is_black_picture(p, &cfg),
-            histogram: scene::histogram(p, cfg.histogram_bins),
-            corners,
-            mean: scene::mean_luma(p) as u8,
-        }
+    }
+    Visual {
+        black: scene::is_black_picture(p, &cfg),
+        histogram: scene::histogram(p, cfg.histogram_bins),
+        corners,
+        mean: scene::mean_luma(p) as u8,
+    }
+}
+
+pub(crate) fn picture_histogram_distance(a: &[u32], b: &[u32]) -> u32 {
+    scene::histogram_distance(a, b)
+}
+
+pub(super) fn pictures(input: &[Picture], settings: &Thresholds) -> Vec<Visual> {
+    parallel_map(&active_topology(false), "Chapter pictures", input, |p| {
+        picture_features(p, settings)
     })
     .0
 }
@@ -231,7 +307,7 @@ fn average(bins: &[Bin], cfg: &Thresholds) -> Option<Audio> {
     })
 }
 
-fn difference(a: Audio, b: Audio) -> (u32, u32) {
+pub(crate) fn difference(a: Audio, b: Audio) -> (u32, u32) {
     (
         a.db.abs_diff(b.db),
         a.bands
@@ -443,28 +519,126 @@ fn candidate(
     })
 }
 
-pub(super) fn detect(
+/// Streaming 100 ms audio feature accumulator. Produces exact `Audio` bins
+/// matching `detect()` without holding a full recording's PCM samples in RAM.
+pub(super) struct StreamingAudioBinner {
+    sample_rate: u32,
+    channels: usize,
+    delay_ms: u64,
+    total_frames: u64,
+    next_bin: usize,
+    pending_start_frame: u64,
+    pending_samples: Vec<f32>,
+    bins: Vec<Option<Audio>>,
+}
+
+impl StreamingAudioBinner {
+    pub(super) fn new(sample_rate: u32, channels: usize, delay_ms: u64) -> Self {
+        Self {
+            sample_rate: sample_rate.max(1),
+            channels: channels.max(1),
+            delay_ms,
+            total_frames: 0,
+            next_bin: 0,
+            pending_start_frame: 0,
+            pending_samples: Vec::new(),
+            bins: Vec::new(),
+        }
+    }
+
+    fn bin_edge_frame(&self, bin_idx: usize) -> u64 {
+        ((bin_idx as u64 * BIN).saturating_sub(self.delay_ms) as u128
+            * u128::from(self.sample_rate)
+            / 1000) as u64
+    }
+
+    pub(super) fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    pub(super) fn push_samples(&mut self, samples: &[f32]) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        if samples.len() % self.channels != 0 || samples.iter().any(|v| !v.is_finite()) {
+            return Err("Invalid audio samples".into());
+        }
+        let added_frames = (samples.len() / self.channels) as u64;
+        self.pending_samples.extend_from_slice(samples);
+        self.total_frames = self
+            .total_frames
+            .checked_add(added_frames)
+            .ok_or("Audio frame count overflow")?;
+
+        let mut completed_ranges: Vec<(usize, usize)> = Vec::new();
+        while self.bin_edge_frame(self.next_bin + 1) <= self.total_frames {
+            let start_f = self.bin_edge_frame(self.next_bin);
+            let end_f = self.bin_edge_frame(self.next_bin + 1);
+            if start_f == end_f {
+                completed_ranges.push((0, 0));
+            } else {
+                let rel_start = (start_f - self.pending_start_frame) as usize * self.channels;
+                let rel_end = (end_f - self.pending_start_frame) as usize * self.channels;
+                completed_ranges.push((rel_start, rel_end));
+            }
+            self.next_bin += 1;
+        }
+        if !completed_ranges.is_empty() {
+            let slices: Vec<&[f32]> = completed_ranges
+                .iter()
+                .map(|&(a, b)| &self.pending_samples[a..b])
+                .collect();
+            let ch = self.channels;
+            let (readings, _) =
+                parallel_map(&active_topology(false), "Chapter audio", &slices, |s| {
+                    (!s.is_empty()).then(|| sound(s, ch))
+                });
+            self.bins.extend(readings);
+            let next_start_f = self.bin_edge_frame(self.next_bin);
+            if next_start_f > self.pending_start_frame {
+                let drop_frames = (next_start_f - self.pending_start_frame) as usize;
+                let drop_samples = (drop_frames * self.channels).min(self.pending_samples.len());
+                self.pending_samples.drain(..drop_samples);
+                self.pending_start_frame = next_start_f;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self, duration_ms: u64) -> Vec<Option<Audio>> {
+        let total_bins = duration_ms.div_ceil(BIN) as usize;
+        while self.next_bin < total_bins {
+            let start_f = self.bin_edge_frame(self.next_bin).min(self.total_frames);
+            let end_f = self.bin_edge_frame(self.next_bin + 1).min(self.total_frames);
+            let reading = if end_f > start_f && start_f >= self.pending_start_frame {
+                let rel_start = (start_f - self.pending_start_frame) as usize * self.channels;
+                let rel_end = ((end_f - self.pending_start_frame) as usize * self.channels)
+                    .min(self.pending_samples.len());
+                if rel_end > rel_start {
+                    Some(sound(&self.pending_samples[rel_start..rel_end], self.channels))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.bins.push(reading);
+            self.next_bin += 1;
+        }
+        self.bins.truncate(total_bins);
+        self.bins
+    }
+}
+
+pub(super) fn detect_binned(
     duration: u64,
-    audio: Option<(&Soundtrack, u64)>,
+    audio_bins: Option<Vec<Option<Audio>>>,
     pictures: Vec<(u64, Visual)>,
     cfg: &Thresholds,
 ) -> (Vec<Gap>, Vec<Detection>) {
     let n = duration.div_ceil(BIN) as usize;
     let mut bins = vec![Bin::default(); n];
-    if let Some((track, delay)) = audio {
-        let ranges: Vec<_> = (0..n)
-            .map(|i| {
-                let edge = |i: usize| {
-                    ((i as u64 * BIN).saturating_sub(delay) * u64::from(track.sample_rate) / 1000)
-                        as usize
-                };
-                let at = |i| edge(i).min(track.frames()) * track.channels;
-                &track.samples[at(i)..at(i + 1)]
-            })
-            .collect();
-        let (readings, _) = parallel_map(&active_topology(false), "Chapter audio", &ranges, |s| {
-            (!s.is_empty()).then(|| sound(s, track.channels))
-        });
+    if let Some(readings) = audio_bins {
         for (b, a) in bins.iter_mut().zip(readings) {
             b.audio = a;
         }
@@ -565,6 +739,33 @@ pub(super) fn detect(
         }
     }
     (gaps, selected.into_values().collect())
+}
+
+#[cfg(test)]
+pub(super) fn detect(
+    duration: u64,
+    audio: Option<(&Soundtrack, u64)>,
+    pictures: Vec<(u64, Visual)>,
+    cfg: &Thresholds,
+) -> (Vec<Gap>, Vec<Detection>) {
+    let n = duration.div_ceil(BIN) as usize;
+    let audio_bins = audio.map(|(track, delay)| {
+        let ranges: Vec<_> = (0..n)
+            .map(|i| {
+                let edge = |i: usize| {
+                    ((i as u64 * BIN).saturating_sub(delay) * u64::from(track.sample_rate) / 1000)
+                        as usize
+                };
+                let at = |i| edge(i).min(track.frames()) * track.channels;
+                &track.samples[at(i)..at(i + 1)]
+            })
+            .collect();
+        parallel_map(&active_topology(false), "Chapter audio", &ranges, |s| {
+            (!s.is_empty()).then(|| sound(s, track.channels))
+        })
+        .0
+    });
+    detect_binned(duration, audio_bins, pictures, cfg)
 }
 
 #[cfg(test)]
@@ -908,5 +1109,57 @@ mod tests {
         let mut tiny = vec![Bin::default(); 20];
         repetitions(&mut tiny, &huge_cfg);
         assert!(tiny.iter().all(|b| !b.repeated));
+    }
+
+    #[test]
+    fn streaming_audio_binner_matches_batch_detect_bit_for_bit() {
+        let cfg = config();
+        let rate = 8000u32;
+        let channels = 2usize;
+        let total_s = 22usize;
+        let mut samples = Vec::with_capacity(total_s * rate as usize * channels);
+        for i in 0..(total_s * rate as usize) {
+            let s = i / rate as usize;
+            let v: f32 = if s == 5 || s == 16 {
+                0.0
+            } else if (6..16).contains(&s) {
+                if i % 4 < 2 { 0.75 } else { -0.75 }
+            } else if i % 64 < 32 {
+                0.08
+            } else {
+                -0.08
+            };
+            samples.push(v);
+            samples.push(-v);
+        }
+        let track = Soundtrack::new(rate, channels, samples.clone());
+        let delay_ms = 300u64;
+        let duration_ms = total_s as u64 * 1000 + delay_ms;
+        let (batch_gaps, batch_det) = detect(duration_ms, Some((&track, delay_ms)), vec![], &cfg);
+
+        // Stream in irregular prime-sized frame chunks (377, 1024, 1511 frames).
+        let mut binner = StreamingAudioBinner::new(rate, channels, delay_ms);
+        let chunk_sizes = [377usize, 1024, 1511, 503];
+        let mut offset = 0usize;
+        let mut ci = 0usize;
+        while offset < samples.len() {
+            let take = (chunk_sizes[ci % chunk_sizes.len()] * channels).min(samples.len() - offset);
+            binner.push_samples(&samples[offset..offset + take]).unwrap();
+            offset += take;
+            ci += 1;
+        }
+        let streamed_bins = binner.finish(duration_ms);
+        let (stream_gaps, stream_det) =
+            detect_binned(duration_ms, Some(streamed_bins), vec![], &cfg);
+
+        assert_eq!(stream_gaps.len(), batch_gaps.len());
+        for (a, b) in stream_gaps.iter().zip(&batch_gaps) {
+            assert_eq!((a.start_ms, a.end_ms, a.split_ms, a.silence), (b.start_ms, b.end_ms, b.split_ms, b.silence));
+        }
+        assert_eq!(stream_det.len(), batch_det.len());
+        assert_eq!(stream_det.len(), 1);
+        assert_eq!(stream_det[0].cut, batch_det[0].cut);
+        assert_eq!(stream_det[0].score, batch_det[0].score);
+        assert_eq!(stream_det[0].cues, batch_det[0].cues);
     }
 }

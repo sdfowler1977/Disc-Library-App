@@ -403,10 +403,7 @@ impl App {
         if key.starts_with("layout.") || key == "layout_scaling" {
             self.sync_window_scale();
         }
-        if matches!(
-            key,
-            "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
-        ) {
+        if key.starts_with("capture.ad_skip_") || key.starts_with("ad_breaks.") {
             self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
         }
         if key == "ab_compare" || key.starts_with("ab_compare.") {
@@ -2031,10 +2028,7 @@ impl App {
                 if setting_key.starts_with("layout.") || setting_key == "layout_scaling" {
                     self.sync_window_scale();
                 }
-                if matches!(
-                    setting_key,
-                    "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
-                ) {
+                if setting_key.starts_with("capture.ad_skip_") || setting_key.starts_with("ad_breaks.") {
                     self.mcp.studio_update_ad_skip_debounce(&self.studio_settings);
                 }
                 if setting_key == "ab_compare" || setting_key.starts_with("ab_compare.") {

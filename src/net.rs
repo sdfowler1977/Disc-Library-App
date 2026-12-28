@@ -154,6 +154,7 @@ pub fn tool(name: &str, desc: &str, spec: &str) -> V {
             "n" => json!({"type":"integer","minimum":0}),
             "f" => json!({"type":"number","exclusiveMinimum":0}),
             "b" => json!({"type":"boolean"}),
+            "o" => json!({"type":"object"}),
             _ if kind.contains('|') => {
                 json!({"type":"string","enum":kind.split('|').collect::<Vec<_>>()})
             }

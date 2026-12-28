@@ -6249,6 +6249,7 @@ pub fn help() -> String {
          --presets [PRESET_ID WIDTH HEIGHT [TARGET_HEIGHT]]         Catalog or plan restoration presets\n\
          --guided digitize|record [--source PATH] [--directory DIR] [--duration-ms N] (Enter stops live recording)\n\
          --capture-ad-skip-enter-frames N | --capture-ad-skip-resume-frames N    Live ad-skip debounce frame counts (positive whole numbers; override studio.json/GUI)\n\
+         --capture-ad-skip-chroma-min|--capture-ad-skip-luma-min|--capture-ad-skip-motion-min|--capture-ad-skip-black-luma-max|--capture-ad-skip-dark-luma-max|--capture-ad-skip-bright-luma-min|--capture-ad-skip-dark-scene-luma-max|--capture-ad-skip-dark-pct-min|--capture-ad-skip-grayscale-chroma-max|--capture-ad-skip-low-sat-chroma-max|--capture-ad-skip-static-motion-max|--capture-ad-skip-audio-gate-dbfs-tenths|--capture-ad-skip-audio-loud-dbfs-tenths|--capture-ad-skip-credits-* N    Live ad-skip classifier thresholds (override studio.json/GUI)\n\
          --studio-transition JSON | --studio-transition-override JSON | --studio-transition-frame JSON\n\
          Scene takes use scene, transition, duration_ms and video.transition_* parameters without the prefix. Frame preview adds from and elapsed_ms.\n\
          --settings-describe | --settings-get KEY | --settings-set KEY=VALUE\n\n\

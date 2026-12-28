@@ -15044,11 +15044,12 @@ impl App {
             submit_y += 88;
         }
         let submit_y = submit_y.min(h - 122);
+        let submit_w = if self.operation.kind == "ad_breaks" { 174 } else { 160 };
         self.btn(
             c,
             x + 24,
             submit_y,
-            160,
+            submit_w,
             40,
             if self.operation.running {
                 ""
@@ -27491,6 +27492,50 @@ mod operation_tests {
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:field:ad_skip_enter_frames"));
         assert!(app.hits.iter().any(|h| h.action == "op:field:ad_skip_resume_frames"));
+    }
+
+    #[test]
+    fn pro_studio_and_settings_ui_edit_all_live_ad_skip_thresholds_and_update_live_control() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("ui-ad-skip-all-thresholds");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 760);
+
+        // Jump from Pro Studio into Settings filtered to capture.ad_skip_.
+        app.action("capmode:professional").unwrap();
+        app.action("capture_page").unwrap();
+        app.action("pro:ad_skip_settings").unwrap();
+        assert!(app.page == Page::Settings);
+        assert_eq!(app.settings_search, "capture.ad_skip_");
+        app.draw(&mut canvas);
+
+        // Edit live classifier thresholds directly through the Settings UI actions.
+        for (key, val_str, expected) in [
+            ("capture.ad_skip_chroma_min", "105", 105i64),
+            ("capture.ad_skip_luma_min", "75", 75),
+            ("capture.ad_skip_dark_scene_luma_max", "64", 64),
+            ("capture.ad_skip_low_sat_chroma_max", "40", 40),
+            ("capture.ad_skip_audio_loud_dbfs_tenths", "-130", -130),
+        ] {
+            app.action(&format!("cfg:edit:{key}")).unwrap();
+            app.input(val_str);
+            app.action(&format!("cfg:edit:{key}")).unwrap();
+            assert_eq!(app.studio_settings.get_int(key).unwrap(), expected, "{key}");
+        }
+
+        // Verify persistence and live control propagation.
+        let reloaded = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(reloaded.get_int("capture.ad_skip_chroma_min").unwrap(), 105);
+        assert_eq!(reloaded.get_int("capture.ad_skip_audio_loud_dbfs_tenths").unwrap(), -130);
+        let live = app
+            .mcp
+            .studio_ad_skip_analysis_snapshot()
+            .expect("Settings UI edit must propagate live FrameAnalysisConfig to control");
+        assert_eq!(live.ad_chroma_min, 105);
+        assert_eq!(live.ad_luma_min, 75);
+        assert_eq!(live.dark_scene_luma_max, 64);
+        assert_eq!(live.low_sat_chroma_max, 40);
+        assert_eq!(live.audio_loud_dbfs_tenths, -130);
     }
 
     #[test]

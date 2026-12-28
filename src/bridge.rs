@@ -2639,6 +2639,7 @@ impl Studio {
         crate::screen_capture::settings::apply_overrides(&mut st.settings);
         st.settings.studio.ad_skip_enter_frames_explicit = false;
         st.settings.studio.ad_skip_resume_frames_explicit = false;
+        st.settings.studio.ad_skip_analysis_explicit = false;
         if let Ok((crate::settings_registry::SettingValue::Text(v), origin)) =
             limits.get_with_origin("output.video_encoder")
         {
@@ -3079,6 +3080,8 @@ impl Studio {
                 "auto_skip_ads": st.limits.get_bool("capture.auto_skip_ads").unwrap_or(false),
                 "ad_skip_enter_frames": crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(&st.settings.studio, Some(&st.limits)).enter_frames,
                 "ad_skip_resume_frames": crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(&st.settings.studio, Some(&st.limits)).resume_frames,
+                "ad_skip_thresholds": crate::screen_capture::analysis::FrameAnalysisConfig::resolve(&st.settings.studio, Some(&st.limits)).to_json(),
+                "ad_skip_offline_thresholds": crate::ad_breaks::thresholds_from_registry(Some(&st.limits)),
             },
             "workspace": {
                 "mode": st.limits.mode().key(),
@@ -3319,11 +3322,44 @@ impl Studio {
         ad_skip_enter_frames: Option<u64>,
         ad_skip_resume_frames: Option<u64>,
     ) -> R<V> {
+        self.capture_start_with_ad_skip(
+            name,
+            scene,
+            ad_skip_enter_frames,
+            ad_skip_resume_frames,
+            None,
+        )
+    }
+
+    fn capture_start_with_ad_skip(
+        &self,
+        name: Option<&str>,
+        scene: Option<&str>,
+        ad_skip_enter_frames: Option<u64>,
+        ad_skip_resume_frames: Option<u64>,
+        ad_skip_thresholds: Option<&serde_json::Map<String, V>>,
+    ) -> R<V> {
         if ad_skip_enter_frames == Some(0) {
             return Err("ad_skip_enter_frames must be a positive whole number".into());
         }
         if ad_skip_resume_frames == Some(0) {
             return Err("ad_skip_resume_frames must be a positive whole number".into());
+        }
+        let mut parsed_thresholds: Vec<(String, i64)> = Vec::new();
+        if let Some(map) = ad_skip_thresholds {
+            for (raw_k, raw_v) in map {
+                let setting_key = if raw_k.starts_with("capture.") {
+                    raw_k.clone()
+                } else {
+                    format!("capture.{raw_k}")
+                };
+                let n = raw_v
+                    .as_i64()
+                    .ok_or_else(|| format!("ad_skip_thresholds.{raw_k} must be an integer"))?;
+                let mut probe = crate::screen_capture::analysis::FrameAnalysisConfig::default();
+                probe.set_field(&setting_key, n)?;
+                parsed_thresholds.push((setting_key, n));
+            }
         }
         let (result, event) = {
             let mut st = self.lock();
@@ -3388,15 +3424,31 @@ impl Studio {
                     &settings.studio,
                     Some(&st.limits),
                 );
+            let mut ad_skip_analysis =
+                crate::screen_capture::analysis::FrameAnalysisConfig::resolve(
+                    &settings.studio,
+                    Some(&st.limits),
+                );
+            if !parsed_thresholds.is_empty() {
+                for (setting_key, n) in &parsed_thresholds {
+                    ad_skip_analysis.set_field(setting_key, *n)?;
+                }
+                settings.studio.ad_skip_analysis = ad_skip_analysis;
+                settings.studio.ad_skip_analysis_explicit = true;
+            }
+            let ad_skip_offline = crate::ad_breaks::thresholds_from_registry(Some(&st.limits));
             st.settings.studio.fps = settings.studio.fps;
             st.settings.studio.audio_bitrate_kbps = settings.studio.audio_bitrate_kbps;
             st.settings.studio.ad_skip_enter_frames = ad_skip_debounce.enter_frames;
             st.settings.studio.ad_skip_resume_frames = ad_skip_debounce.resume_frames;
+            st.settings.studio.ad_skip_analysis = ad_skip_analysis;
             // Scene changes made before start are already in the saved scene set.
             {
                 let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
                 ctrl.transition_error = None;
                 ctrl.ad_skip_debounce = Some(ad_skip_debounce);
+                ctrl.ad_skip_analysis = Some(ad_skip_analysis);
+                ctrl.ad_skip_offline_thresholds = Some(ad_skip_offline);
                 ctrl.solo_tracks = st
                     .audio
                     .iter()
@@ -3465,6 +3517,7 @@ impl Studio {
                     "output_directory": out_dir.display().to_string(),
                     "ad_skip_enter_frames": ad_skip_debounce.enter_frames,
                     "ad_skip_resume_frames": ad_skip_debounce.resume_frames,
+                    "ad_skip_thresholds": ad_skip_analysis.to_json(),
                 }),
                 event,
             )
@@ -3477,14 +3530,23 @@ impl Studio {
         let mut st = self.lock();
         st.settings.studio.ad_skip_enter_frames_explicit = false;
         st.settings.studio.ad_skip_resume_frames_explicit = false;
+        st.settings.studio.ad_skip_analysis_explicit = false;
         let resolved = crate::screen_capture::studio::recorder::AdSkipDebounceConfig::resolve(
             &st.settings.studio,
             Some(reg),
         );
+        let resolved_analysis = crate::screen_capture::analysis::FrameAnalysisConfig::resolve(
+            &st.settings.studio,
+            Some(reg),
+        );
+        let resolved_offline = crate::ad_breaks::thresholds_from_registry(Some(reg));
         st.settings.studio.ad_skip_enter_frames = resolved.enter_frames;
         st.settings.studio.ad_skip_resume_frames = resolved.resume_frames;
+        st.settings.studio.ad_skip_analysis = resolved_analysis;
         let mut ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
         ctrl.ad_skip_debounce = Some(resolved);
+        ctrl.ad_skip_analysis = Some(resolved_analysis);
+        ctrl.ad_skip_offline_thresholds = Some(resolved_offline);
     }
 
     fn capture_pause_action(
@@ -6874,6 +6936,14 @@ impl State {
     pub(crate) fn studio_update_ad_skip_debounce(&self, reg: &crate::settings_registry::SettingsRegistry) {
         self.shared.studio.update_live_ad_skip_debounce(reg);
     }
+    #[cfg(test)]
+    pub(crate) fn studio_ad_skip_analysis_snapshot(
+        &self,
+    ) -> Option<crate::screen_capture::analysis::FrameAnalysisConfig> {
+        let st = self.shared.studio.lock();
+        let ctrl = st.control.lock().unwrap_or_else(|p| p.into_inner());
+        ctrl.ad_skip_analysis
+    }
     /// Drop a chapter marker on the recording running in this process.
     pub(crate) fn studio_add_chapter_marker(&self, label: Option<&str>) -> R<V> {
         self.shared.studio.refresh_settings()?;
@@ -7492,7 +7562,7 @@ impl Desktop {
  tool("probe_worker","Negotiate capabilities with the paired worker now.",""),
  tool("studio_status","Read the capture studio: the running capture, the scene set, the audio mixer, the encode profile, the replay ring and the event count. Use track_offset to page through mixer tracks.","track_offset?:n"),
  tool("guided_start","Save a DVD or tape, or arm a local screen recording. Use capture_stop to finish live inputs.","workflow:digitize|record source? directory?"),
- tool("capture_start","Start a studio capture. Optional name for the recording, scene to make live, and live ad-skip debounce frame counts.","name? scene? ad_skip_enter_frames?:n ad_skip_resume_frames?:n"),
+ tool("capture_start","Start a studio capture. Optional name for the recording, scene to make live, live ad-skip debounce frame counts, and ad-skip classifier thresholds.","name? scene? ad_skip_enter_frames?:n ad_skip_resume_frames?:n ad_skip_thresholds?:o"),
  tool("capture_stop","Stop the running capture and report what it produced.",""),
  tool("radio_capture","Capture dozens or 100+ internet radio streams simultaneously with automatic ICY/acoustic song segmentation, wanted-song wishlist matching, playback tagging and library organization.","url? output_dir? max_bytes_per_station?:n max_tracks_per_station?:n max_parallel_stations?:n write_tags?:b write_track_sheet?:b wishlist_only?:b wishlist_path?"),
  tool("radio_catalog","Search, add, import (M3U, PLS, XSPF, Icecast XML, JSON), and favorite stations in the 100k+ radio station directory.","action?:search|add|import|favorite query? genre? country? language? codec? min_bitrate_kbps?:n favorites_only?:b limit?:n offset?:n file? url? text? id? name? bitrate_kbps?:n favorite?:b catalog_path?"),
@@ -9934,10 +10004,7 @@ impl App for Desktop {
                     }
                 }
                 if let Some(key) = x.get("key").and_then(V::as_str) {
-                    if matches!(
-                        key,
-                        "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
-                    ) {
+                    if key.starts_with("capture.ad_skip_") || key.starts_with("ad_breaks.") {
                         if let Ok(reg) = crate::engine_cli::runtime_settings() {
                             self.studio.update_live_ad_skip_debounce(&reg);
                         }
@@ -10262,10 +10329,7 @@ impl App for Desktop {
                     crate::engine_cli::sync_hardware_decode_settings()?;
                 }
                 self.studio.refresh_settings()?;
-                if matches!(
-                    key,
-                    "capture.ad_skip_enter_frames" | "capture.ad_skip_resume_frames"
-                ) {
+                if key.starts_with("capture.ad_skip_") || key.starts_with("ad_breaks.") {
                     self.studio.update_live_ad_skip_debounce(&reg);
                 }
                 if matches!(key, "replay.retention_ms" | "replay.retention_seconds") {
@@ -10391,11 +10455,17 @@ impl App for Desktop {
                         Some(_) => Err(format!("{field_name} must be a positive whole number")),
                     }
                 };
-                self.studio.capture_start_with_debounce(
+                let ad_skip_thresholds = match x.get("ad_skip_thresholds") {
+                    None | Some(V::Null) => None,
+                    Some(V::Object(map)) => Some(map),
+                    Some(_) => return Err("ad_skip_thresholds must be an object".into()),
+                };
+                self.studio.capture_start_with_ad_skip(
                     x["name"].as_str().filter(|v| !v.is_empty()),
                     x["scene"].as_str().filter(|v| !v.is_empty()),
                     parse_debounce("ad_skip_enter_frames")?,
                     parse_debounce("ad_skip_resume_frames")?,
+                    ad_skip_thresholds,
                 )
             }
             "capture_pause" | "capture_resume" => {
@@ -14026,6 +14096,78 @@ audio_mute track=1 mute=false
                 ))
             );
         }
+
+        crate::overrides::clear_cli_overrides();
+    }
+
+    #[test]
+    fn mcp_ad_skip_classifier_thresholds_propagate_to_live_control_and_capture_start() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let data = crate::overrides::TestDataDir::new("mcp-ad-skip-thresholds");
+        let desktop = Arc::new(Desktop::default());
+        let cfg = Config { mcp: true, ..Config::load() };
+        fs::write(data.path.join("settings"), cfg.data()).unwrap();
+        *desktop.cfg.lock().unwrap() = Some(cfg);
+        let key = net::random();
+        let server = net::listen(desktop.clone(), &key, 0, None, false).unwrap();
+        let peer = data.path.join("local.peer");
+        fs::write(&peer, format!("127.0.0.1:{}\n{key}", server.port())).unwrap();
+        let client = net::Client::load(&peer).unwrap();
+        let call = |name: &str, args: V| -> V {
+            client
+                .rpc("tools/call", json!({"name": name, "arguments": args}))
+                .unwrap_or_else(|e| panic!("rpc {name} failed: {e}"))
+        };
+
+        // 1. studio_status exposes live classifier thresholds and offline cue thresholds.
+        let st0 = call("studio_status", json!({}));
+        let cs0 = &st0["structuredContent"]["capture_settings"];
+        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_chroma_min"], 125);
+        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_audio_loud_dbfs_tenths"], -100);
+        assert_eq!(cs0["ad_skip_thresholds"]["ad_skip_dark_scene_luma_max"], 72);
+        assert_eq!(cs0["ad_skip_offline_thresholds"]["score"], 65);
+
+        // 2. Updating capture.ad_skip_* and ad_breaks.* via settings_set immediately updates
+        //    studio_status and live capture control.
+        let r1 = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_chroma_min", "value": 95}),
+        );
+        assert_ne!(r1["isError"], json!(true), "{r1}");
+        let r2 = call(
+            "settings_set",
+            json!({"key": "capture.ad_skip_audio_loud_dbfs_tenths", "value": -140}),
+        );
+        assert_ne!(r2["isError"], json!(true), "{r2}");
+        let r3 = call(
+            "settings_set",
+            json!({"key": "ad_breaks.level_db", "value": 8}),
+        );
+        assert_ne!(r3["isError"], json!(true), "{r3}");
+
+        let st1 = call("studio_status", json!({}));
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_chroma_min"], 95);
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_audio_loud_dbfs_tenths"], -140);
+        assert_eq!(st1["structuredContent"]["capture_settings"]["ad_skip_offline_thresholds"]["level_db"], 8);
+        {
+            let st_lock = desktop.studio.lock();
+            let ctrl = st_lock.control.lock().unwrap();
+            let analysis = ctrl.ad_skip_analysis.expect("live control holds updated analysis config");
+            assert_eq!(analysis.ad_chroma_min, 95);
+            assert_eq!(analysis.audio_loud_dbfs_tenths, -140);
+            let offline = ctrl.ad_skip_offline_thresholds.as_ref().expect("live control holds offline thresholds");
+            assert_eq!(offline.level_db, 8);
+        }
+
+        // 3. Invalid ad_skip_thresholds on capture_start are rejected locally without disrupting status.
+        let bad = call(
+            "capture_start",
+            json!({"name": "bad-thresh", "ad_skip_thresholds": {"ad_skip_chroma_min": 999}}),
+        );
+        assert_eq!(bad["isError"], json!(true), "out-of-range capture_start threshold must fail locally: {bad}");
+        let st2 = call("studio_status", json!({}));
+        assert_eq!(st2["structuredContent"]["capture_settings"]["ad_skip_thresholds"]["ad_skip_chroma_min"], 95);
 
         crate::overrides::clear_cli_overrides();
     }

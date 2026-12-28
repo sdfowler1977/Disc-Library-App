@@ -1928,6 +1928,33 @@ fn live_ad_skip_debounce_settings_default_to_6_and_4_and_have_no_upper_cap() {
 }
 
 #[test]
+fn live_ad_skip_classifier_thresholds_are_registered_bounded_and_audit_clean() {
+    let mut reg = SettingsRegistry::new();
+    for &(key, _, _, default, min, max) in settings_registry::LIVE_AD_SKIP_THRESHOLDS {
+        assert_eq!(reg.get_int(key).unwrap(), default, "{key} default");
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "broadcast_output",
+            "{key} category"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(min - 1)).is_err(),
+            "{key} must reject below min {min}"
+        );
+        assert!(
+            reg.set_user(key, SettingValue::Int(max + 1)).is_err(),
+            "{key} must reject above max {max}"
+        );
+        reg.set_user(key, SettingValue::Int(min)).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), min);
+        reg.set_user(key, SettingValue::Int(max)).unwrap();
+        assert_eq!(reg.get_int(key).unwrap(), max);
+        reg.set_user(key, SettingValue::Int(default)).unwrap();
+    }
+    assert!(reg.audit().is_empty());
+}
+
+#[test]
 fn premiere_ingest_settings_enforce_exact_schema_numeric_bounds_and_workers() {
     let mut reg = SettingsRegistry::new();
     // Registry audit passes cleanly with zero findings on premiere_ingest.*.

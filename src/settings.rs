@@ -295,6 +295,16 @@ pub fn apply_studio(
         engine.studio.ad_skip_resume_frames = frames;
         engine.studio.ad_skip_resume_frames_explicit = true;
     }
+    for &(setting_key, ..) in &super::analysis::FrameAnalysisConfig::SPECS {
+        if let Some(SettingValue::Int(v)) = is_explicit(setting_key) {
+            engine
+                .studio
+                .ad_skip_analysis
+                .set_field(setting_key, v)
+                .map_err(|e| format!("studio.json: {e}"))?;
+            engine.studio.ad_skip_analysis_explicit = true;
+        }
+    }
     if is_explicit("video.fps_num").is_some()
         || is_explicit("video.fps_den").is_some()
         || is_explicit("video.fps_mode").is_some()
@@ -573,6 +583,16 @@ pub fn apply_overrides(engine: &mut EngineSettings) {
             if n >= 1 {
                 s.ad_skip_resume_frames = n;
                 s.ad_skip_resume_frames_explicit = true;
+            }
+        }
+    }
+    for &(setting_key, cli_key, env_key, min, max) in &super::analysis::FrameAnalysisConfig::SPECS {
+        if let Some(v) = top_layer(cli_key, env_key) {
+            if let Ok(n) = v.trim().parse::<i64>() {
+                if n >= min && n <= max {
+                    let _ = s.ad_skip_analysis.set_field(setting_key, n);
+                    s.ad_skip_analysis_explicit = true;
+                }
             }
         }
     }

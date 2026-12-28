@@ -387,6 +387,10 @@ pub struct StudioSettings {
     pub ad_skip_enter_frames_explicit: bool,
     /// True when `ad_skip_resume_frames` was explicitly overridden by config, CLI, env, or RPC.
     pub ad_skip_resume_frames_explicit: bool,
+    /// Runtime-configurable thresholds for live frame and commercial classification.
+    pub ad_skip_analysis: super::analysis::FrameAnalysisConfig,
+    /// True when `ad_skip_analysis` was explicitly overridden by config, CLI, env, or RPC.
+    pub ad_skip_analysis_explicit: bool,
     /// The audio tracks the recording carries. An empty list means the
     /// engine's own default track.
     pub audio_tracks: Vec<AudioTrackChoice>,
@@ -419,6 +423,8 @@ impl Default for StudioSettings {
             ad_skip_resume_frames: DEFAULT_AD_SKIP_RESUME_FRAMES,
             ad_skip_enter_frames_explicit: false,
             ad_skip_resume_frames_explicit: false,
+            ad_skip_analysis: super::analysis::FrameAnalysisConfig::default(),
+            ad_skip_analysis_explicit: false,
             audio_tracks: Vec::new(),
         }
     }
@@ -572,6 +578,12 @@ impl EngineSettings {
         out.push_str(&format!("cap.adv.sdi_key_fill={}\n", a.sdi_key_fill));
         out.push_str(&format!("cap.adv.ad_skip_enter_frames={}\n", a.ad_skip_enter_frames));
         out.push_str(&format!("cap.adv.ad_skip_resume_frames={}\n", a.ad_skip_resume_frames));
+        for &(setting_key, ..) in &super::analysis::FrameAnalysisConfig::SPECS {
+            let field = setting_key.trim_start_matches("capture.");
+            if let Some(val) = a.ad_skip_analysis.get_field(setting_key) {
+                out.push_str(&format!("cap.adv.{field}={val}\n"));
+            }
+        }
         if !a.audio_tracks.is_empty() {
             let tracks: Vec<String> = a.audio_tracks.iter().map(|t| t.serialize()).collect();
             out.push_str(&format!("cap.adv.audio_tracks={}\n", tracks.join(";")));
@@ -687,7 +699,14 @@ impl EngineSettings {
                     }
                 }
                 "cap.adv.audio_tracks" => self.studio.audio_tracks = parse_audio_tracks(v),
-                _ => {}
+                other => {
+                    if let Some(field) = other.strip_prefix("cap.adv.ad_skip_") {
+                        let setting_key = format!("capture.ad_skip_{field}");
+                        if let Ok(n) = v.parse::<i64>() {
+                            let _ = self.studio.ad_skip_analysis.set_field(&setting_key, n);
+                        }
+                    }
+                }
             }
         }
     }
@@ -739,6 +758,7 @@ impl EngineSettings {
         if self.studio.ad_skip_resume_frames == 0 {
             return Err("The ad-skip resume debounce frame count must be positive".into());
         }
+        self.studio.ad_skip_analysis.validate()?;
         if let Some((_, _, w, h)) = self.basic.capture_region {
             if w == 0 || h == 0 {
                 return Err("The capture region must have positive width and height".into());

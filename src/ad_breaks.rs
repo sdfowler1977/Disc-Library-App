@@ -1,6 +1,6 @@
 //! Offline ad review, lossless cuts and chapter export for finished recordings.
 //! All supplied times are on the source timeline. Intervals are half-open.
-mod analysis;
+pub(crate) mod analysis;
 mod media;
 
 use crate::interchange_atoms::Chapter;
@@ -15,25 +15,50 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 type R<T> = Result<T, String>;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Thresholds {
-    silence_db: i32,
-    silence_ms: u64,
-    black_luma: u8,
-    black_spread: u8,
-    black_chroma: u8,
-    black_ms: u64,
-    chapter_ms: u64,
-    scene_percent: u32,
-    logo_percent: u32,
-    level_db: u32,
-    spectrum_percent: u32,
-    repeat_ms: u64,
-    min_ad_ms: u64,
-    max_ad_ms: u64,
-    score: u32,
-    snap_ms: u64,
+pub(crate) struct Thresholds {
+    pub silence_db: i32,
+    pub silence_ms: u64,
+    pub black_luma: u8,
+    pub black_spread: u8,
+    pub black_chroma: u8,
+    pub black_ms: u64,
+    pub chapter_ms: u64,
+    pub scene_percent: u32,
+    pub logo_percent: u32,
+    pub level_db: u32,
+    pub spectrum_percent: u32,
+    pub repeat_ms: u64,
+    pub min_ad_ms: u64,
+    pub max_ad_ms: u64,
+    pub score: u32,
+    pub snap_ms: u64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        thresholds(&Map::new()).expect("built-in AD_THRESHOLDS defaults are valid")
+    }
+}
+
+pub(crate) fn thresholds_from_registry(
+    reg: Option<&crate::settings_registry::SettingsRegistry>,
+) -> Thresholds {
+    let Some(reg) = reg else {
+        return Thresholds::default();
+    };
+    let mut map = Map::new();
+    for &(key, _, _, default, min, max) in AD_THRESHOLDS {
+        let field = key.trim_start_matches("ad_breaks.");
+        let value = reg
+            .get_int(key)
+            .ok()
+            .filter(|&n| n >= min && max.is_none_or(|hi| n <= hi))
+            .unwrap_or(default);
+        map.insert(field.into(), value.into());
+    }
+    thresholds(&map).unwrap_or_default()
 }
 
 fn thresholds(values: &Map<String, Value>) -> R<Thresholds> {
@@ -403,11 +428,12 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         .get("cuts")
         .map(|v| serde_json::from_value(v.clone()).map_err(|e| format!("Invalid cuts: {e}")))
         .transpose()?;
-    let mut media = media::Recording::read(&source, &cfg)?;
-    let pictures = std::mem::take(&mut media.pictures);
-    let video = !pictures.is_empty();
-    let (gaps, detected) = analysis::detect(media.duration, media.audio(), pictures, &cfg);
     let exporting = matches!(action, "auto" | "export");
+    let mut media = media::Recording::read(&source, &cfg, exporting)?;
+    let pictures = std::mem::take(&mut media.pictures);
+    let audio_bins = media.audio_bins.take();
+    let video = !pictures.is_empty();
+    let (gaps, detected) = analysis::detect_binned(media.duration, audio_bins, pictures, &cfg);
     let proposed: Vec<_> = detected.iter().map(|d| d.cut).collect();
     let mut cuts = if exporting {
         reviewed.unwrap_or_else(|| proposed.clone())
@@ -424,7 +450,8 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         .map(|(i, c)| json!({"id":i+1,"at_ms":c.start_ms,"label":c.label}))
         .collect();
     let mut response = json!({"action":action,"source":source,"source_ms":media.duration,
-        "duration_ms":duration,"audio":media.audio().is_some(),"video":video,"thresholds":cfg,
+        "duration_ms":duration,"audio":media.has_audio,"video":video,"streamed":media.streamed,
+        "peak_working_bytes":media.peak_working_bytes,"thresholds":cfg,
         "gaps":gaps,"breaks":detected,"proposed_cuts":proposed,"cuts":cuts,"markers":markers});
     if action != "analyze" {
         let ext = media.extension(&source);
