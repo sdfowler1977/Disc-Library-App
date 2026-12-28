@@ -1382,6 +1382,51 @@ fn format_broadcast_capture_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Format an `sdi_input` response through the contract-bound
+/// `widget.disc-library.sdi-input` Rust surface (`disc_library::sdi_widgets`).
+fn format_sdi_input_lines(response: &OperationValue) -> Vec<String> {
+    let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+    let mut surface = disc_library::sdi_widgets::SdiInputWidgetSurface::from_registry(&reg);
+    surface.apply_operation_json(response);
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    let status = response["status"].as_str().unwrap_or("ok");
+    push_wrapped(&mut lines, format!("SDI input ({action}): {status}"));
+    for line in surface.render_lines() {
+        push_wrapped(&mut lines, line);
+    }
+    if let (Some(w), Some(h)) = (response["width"].as_u64(), response["height"].as_u64()) {
+        let kf = response["key_fill_mode"].as_str().unwrap_or("auto");
+        let bpc = response["processing_bit_depth"].as_u64().unwrap_or(8);
+        push_wrapped(
+            &mut lines,
+            format!("Frame: {w}x{h} ({bpc}-bit)  ·  Key/Fill: {kf}"),
+        );
+    }
+    if let Some(workers) = response["workers_used"].as_u64().filter(|&w| w > 0) {
+        let mode = response["resource_mode"].as_str().unwrap_or("standard");
+        push_wrapped(
+            &mut lines,
+            format!("Workers: {workers}  ·  Mode: {}", mode.to_ascii_uppercase()),
+        );
+    }
+    if let Some(delta_us) = response["key_fill_sync_delta_us"].as_i64() {
+        let df = response["key_fill_dropped_fill"].as_u64().unwrap_or(0);
+        let dk = response["key_fill_dropped_key"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Key/Fill sync: {delta_us} us (dropped fill: {df}, key: {dk})"),
+        );
+    }
+    if let Some(ch) = response["audio_channels"].as_u64().filter(|&c| c > 0) {
+        push_wrapped(&mut lines, format!("Embedded audio: {ch} channel(s)"));
+    }
+    if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {out}"));
+    }
+    lines
+}
+
 fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let endpoint = response["endpoint"].as_str().unwrap_or("default");
@@ -7055,6 +7100,164 @@ fn format_captions_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_caption_burn_in_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("report");
+    let source_kind = response["source_kind"].as_str().unwrap_or("sidecar");
+    let format = response["output_format"]
+        .as_str()
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    let cues = response["cue_count"].as_u64().unwrap_or(0);
+    let cue_word = if cues == 1 { "cue" } else { "cues" };
+
+    let headline = match action {
+        "report" => {
+            let blocks = response["layout"]["blocks"].as_array().map_or(0, Vec::len);
+            format!(
+                "Caption report · Source: {source_kind} · {cues} {cue_word} · {blocks} blocks laid out"
+            )
+        }
+        "preview" => {
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            let glyphs = response["glyphs"].as_u64().unwrap_or(0);
+            format!(
+                "Caption preview · {width}x{height} · {glyphs} glyphs · {cues} {cue_word} ({source_kind})"
+            )
+        }
+        "burn" => {
+            let frames = response["frames"].as_u64();
+            match frames {
+                Some(frames) => format!(
+                    "Caption burn-in · {frames} frames burned · {cues} {cue_word} ({format})"
+                ),
+                None => {
+                    let glyphs = response["glyphs"].as_u64().unwrap_or(0);
+                    format!(
+                        "Caption burn-in · {}x{} · {glyphs} glyphs · {cues} {cue_word} ({format})",
+                        response["width"].as_u64().unwrap_or(0),
+                        response["height"].as_u64().unwrap_or(0)
+                    )
+                }
+            }
+        }
+        "inject" => {
+            let video_samples = response["video_samples"].as_u64();
+            match video_samples {
+                Some(video_samples) => format!(
+                    "Caption inject · {video_samples} video samples carried · {cues} {cue_word} muxed ({format})"
+                ),
+                None => format!(
+                    "Caption inject · {cues} {cue_word} muxed ({format})"
+                ),
+            }
+        }
+        "decode_cea" => {
+            let packets = response["packet_count"].as_u64().unwrap_or(0);
+            let channel = response["cea_channel"].as_str().unwrap_or("cc1");
+            format!(
+                "Decoded CEA ({channel}) · {packets} packets -> {cues} {cue_word} ({format})"
+            )
+        }
+        "live_start" | "live_ingest" | "live_status" => {
+            let live = &response["live"];
+            let active = live["active"].as_bool().unwrap_or(false);
+            let burned = live["frames_burned"].as_u64().unwrap_or(0);
+            let pkts = live["packets_ingested"].as_u64().unwrap_or(0);
+            let live_cues = live["cue_count"].as_u64().unwrap_or(cues);
+            let runtime = live["runtime"].as_str().unwrap_or("in_process");
+            let routed = response["routed"].as_bool().unwrap_or(false)
+                || live["routed"].as_bool().unwrap_or(false);
+            let mode_tag = if routed {
+                format!("{runtime}, routed")
+            } else {
+                runtime.to_string()
+            };
+            format!(
+                "Live captions ({} · {mode_tag}) · {pkts} packets · {burned} frames burned · {live_cues} cues",
+                if active { "active" } else { "idle" }
+            )
+        }
+        "live_stop" => {
+            let burned = response["frames_burned"].as_u64().unwrap_or(0);
+            let pkts = response["packets_ingested"].as_u64().unwrap_or(0);
+            format!(
+                "Live captions stopped · {pkts} packets · {burned} frames burned · {cues} {cue_word}"
+            )
+        }
+        other => format!("Caption burn-in ({other}) · {cues} {cue_word} ({format})"),
+    };
+    push_wrapped(&mut lines, headline);
+
+    if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Source: {source}"));
+    }
+    if let Some(video) = response["video"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Video: {video}"));
+    }
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    if let Some(emb) = response["embedded_output"]["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Embedded MP4: {emb}"));
+    }
+    if let Some(burned) = response["burned_output"]["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Burned video: {burned}"));
+    }
+    if let Some(sidecars) = response["sidecars"].as_array().filter(|a| !a.is_empty()) {
+        let names: Vec<&str> = sidecars
+            .iter()
+            .filter_map(|s| s["format"].as_str())
+            .collect();
+        push_wrapped(&mut lines, format!("Sidecars: {}", names.join(", ")));
+    }
+    let mut enc_parts = Vec::new();
+    if let Some(codec) = response["codec"].as_str().filter(|s| !s.is_empty()) {
+        enc_parts.push(format!("Codec: {codec}"));
+    }
+    if let Some(depth) = response["bit_depth"].as_u64() {
+        enc_parts.push(format!("Depth: {depth}-bit"));
+    }
+    if let Some(rc) = response["rate_control"].as_str().filter(|s| !s.is_empty()) {
+        enc_parts.push(format!("Rate control: {rc}"));
+    }
+    if let Some(q) = response["quality"].as_u64() {
+        enc_parts.push(format!("Quality: {q}"));
+    }
+    if let Some(kbps) = response["bitrate_kbps"].as_u64() {
+        enc_parts.push(format!("Bitrate: {kbps} kbps"));
+    }
+    if let Some(gop) = response["gop"].as_u64() {
+        enc_parts.push(format!("GOP: {gop} frames"));
+    }
+    if !enc_parts.is_empty() {
+        push_wrapped(&mut lines, enc_parts.join("  ·  "));
+    }
+    if action == "report" {
+        if let (Some(first), Some(last)) = (
+            response["first_cue_ms"].as_u64(),
+            response["last_cue_ms"].as_u64(),
+        ) {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Span: {} -> {}",
+                    crate::captions_engine::format_vtt_time(first),
+                    crate::captions_engine::format_vtt_time(last),
+                ),
+            );
+        }
+    }
+    if let Some(bytes) = response["bytes"].as_u64().filter(|b| *b > 0) {
+        push_wrapped(&mut lines, format!("Output size: {bytes} bytes"));
+    }
+    if let Some(digest) = response["sha256"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("SHA-256: {digest}"));
+    }
+    lines
+}
+
 fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("master_iso");
@@ -8501,6 +8704,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "sdi_input" {
+            let lines = format_sdi_input_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "radio_podcast" && matches!(resp["action"].as_str(), Some("status" | "record_station" | "podcast_refresh")) {
             let mut lines = Vec::new();
             let act = resp["action"].as_str().unwrap_or("status");
@@ -8653,6 +8862,12 @@ fn operation_result_lines(
         }
         if kind == "motion_tracking_masks" {
             let lines = format_motion_tracking_masks_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "caption_burn_in" {
+            let lines = format_caption_burn_in_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -8841,6 +9056,16 @@ fn operation_result_lines(
         }
     }
     if let Some(err) = raw_result.strip_prefix("Error: ") {
+        if kind == "sdi_input" {
+            let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+            let mut surface = disc_library::sdi_widgets::SdiInputWidgetSurface::from_registry(&reg);
+            surface.apply_error(err);
+            let mut lines = Vec::new();
+            for line in surface.render_lines() {
+                push_wrapped(&mut lines, line);
+            }
+            return Some((lines, "Readout"));
+        }
         if kind == "jpeg2000" {
             let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_error(err);
             let mut lines = Vec::new();
@@ -8896,6 +9121,7 @@ fn operation_result_lines(
                 | "restore_presets"
                 | "ab_compare"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "clip_color_match"
                 | "video_stabilizer"
                 | "library_export"
@@ -8923,6 +9149,15 @@ fn operation_result_lines(
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
         }
+    }
+    if kind == "sdi_input" && response.is_none() && raw_result.is_empty() {
+        let reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+        let surface = disc_library::sdi_widgets::SdiInputWidgetSurface::from_registry(&reg);
+        let mut lines = Vec::new();
+        for line in surface.render_lines() {
+            push_wrapped(&mut lines, line);
+        }
+        return Some((lines, "Readout"));
     }
     if kind == "jpeg2000" && response.is_none() && raw_result.is_empty() {
         let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
@@ -10018,6 +10253,108 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "sdi_input" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "probe" | "status" => key == "device",
+                    "configure" => matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ),
+                    "capture_frame" => matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "start_timecode"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "backdrop_color"
+                            | "output"
+                            | "audio_output"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ),
+                    "record" => matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "start_timecode"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "loop_fixture"
+                            | "backdrop_color"
+                            | "output"
+                            | "audio_output"
+                            | "frames"
+                            | "bitrate_kbps"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ),
+                    "create_fixture" => matches!(
+                        key,
+                        "output"
+                            | "key_output"
+                            | "width"
+                            | "height"
+                            | "fps_num"
+                            | "fps_den"
+                            | "frames"
+                            | "pixel_format"
+                            | "include_key"
+                            | "embedded_audio_channels"
+                            | "start_timecode"
+                            | "key_pts_offset_ms"
+                            | "key_pts_drift_ms_per_frame"
+                    ),
+                    "register_scene" => matches!(
+                        key,
+                        "scene"
+                            | "layer"
+                            | "source_id"
+                            | "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ),
+                    _ => false,
+                }
+            });
         }
         if self.kind == "autopilot" {
             fields.retain(|field| {
@@ -10043,6 +10380,14 @@ impl OperationPanel {
         }
         if self.kind == "motion_tracking_masks" {
             if let Ok(allowed) = crate::motion_tracking_masks::allowed_fields_for_action(self.action) {
+                fields.retain(|spec| {
+                    let key = spec.split(':').next().unwrap_or("");
+                    allowed.contains(&key)
+                });
+            }
+        }
+        if self.kind == "caption_burn_in" {
+            if let Ok(allowed) = crate::caption_burn_in::allowed_fields_for_action(self.action) {
                 fields.retain(|spec| {
                     let key = spec.split(':').next().unwrap_or("");
                     allowed.contains(&key)
@@ -10279,6 +10624,7 @@ impl OperationPanel {
                 | "audiobook_hub"
                 | "recording_pause"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "spherical_video"
                 | "clip_color_match"
                 | "library_export"
@@ -10294,6 +10640,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "sdi_input"
                 | "radio_podcast"
                 | "iso_archive"
                 | "midi_control"
@@ -10330,6 +10677,106 @@ impl OperationPanel {
                     "start" if !matches!(key, "name" | "http_port" | "bind" | "token" | "yolo") => continue,
                     "connect" if !matches!(key, "name" | "url" | "token" | "yolo") => continue,
                     "stop" | "status" | "sessions" | "disconnect" if key != "name" => continue,
+                    _ => {}
+                }
+            }
+            if self.kind == "sdi_input" {
+                match self.action {
+                    "probe" | "status" if key != "device" => continue,
+                    "configure" if !matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ) => continue,
+                    "capture_frame" if !matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "start_timecode"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "backdrop_color"
+                            | "output"
+                            | "audio_output"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ) => continue,
+                    "record" if !matches!(
+                        key,
+                        "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "start_timecode"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "loop_fixture"
+                            | "backdrop_color"
+                            | "output"
+                            | "audio_output"
+                            | "frames"
+                            | "bitrate_kbps"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ) => continue,
+                    "create_fixture" if !matches!(
+                        key,
+                        "output"
+                            | "key_output"
+                            | "width"
+                            | "height"
+                            | "fps_num"
+                            | "fps_den"
+                            | "frames"
+                            | "pixel_format"
+                            | "include_key"
+                            | "embedded_audio_channels"
+                            | "start_timecode"
+                            | "key_pts_offset_ms"
+                            | "key_pts_drift_ms_per_frame"
+                    ) => continue,
+                    "register_scene" if !matches!(
+                        key,
+                        "scene"
+                            | "layer"
+                            | "source_id"
+                            | "device"
+                            | "key_device"
+                            | "input_format"
+                            | "key_fill_mode"
+                            | "audio_channels"
+                            | "timecode_source"
+                            | "timecode_drop_frame"
+                            | "fixture_path"
+                            | "key_fixture_path"
+                            | "workers"
+                            | "yolo"
+                            | "key_fill_max_skew_ms"
+                            | "key_fill_sync_policy"
+                    ) => continue,
                     _ => {}
                 }
             }
@@ -11958,6 +12405,7 @@ impl App {
                 || value == "radio_podcast"
                 || value == "stream_health"
                 || value == "jpeg2000"
+                || value == "sdi_input"
             {
                 "status"
             } else if value == "library_export" {
@@ -11970,6 +12418,8 @@ impl App {
                 "inspect"
             } else if value == "color_scopes" {
                 "measure"
+            } else if value == "caption_burn_in" {
+                "report"
             } else if value == "iso_archive" {
                 "dump"
             } else if value == "spherical_video" {
@@ -12047,6 +12497,11 @@ impl App {
                 // feedback off.
                 self.operation.bool_defaults.insert("enabled".into(), true);
                 self.operation.bool_defaults.insert("lights".into(), true);
+            }
+            if value == "sdi_input" {
+                self.operation.bool_defaults.insert("include_key".into(), true);
+                self.operation.bool_defaults.insert("loop_fixture".into(), false);
+                self.operation.bool_defaults.insert("yolo".into(), false);
             }
             if value == "time_remap" {
                 let cfr = self
@@ -13000,6 +13455,89 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            return Ok(());
+        }
+        if let Some(cmd_rest) = key.strip_prefix("op:sdi_input:") {
+            let (cmd, explicit_arg) = match cmd_rest.split_once(':') {
+                Some((c, v)) => (c, Some(v)),
+                None => (cmd_rest, None),
+            };
+            if !disc_library::sdi_widgets::SDI_INPUT_COMMANDS.contains(&cmd) {
+                return Err(format!("Unknown sdi_input widget command '{cmd}'"));
+            }
+            self.operation.kind = "sdi_input";
+            let mut reg = crate::engine_cli::runtime_settings().unwrap_or_default();
+            let mut surface = disc_library::sdi_widgets::SdiInputWidgetSurface::from_registry(&reg);
+            // Hydrate any staged panel fields into the widget surface before dispatching.
+            for (field_key, widget_cmd) in [
+                ("device", "select_sdi_device"),
+                ("key_device", "select_sdi_key_device"),
+                ("input_format", "select_sdi_input_format"),
+                ("key_fill_mode", "select_sdi_key_fill_mode"),
+                ("audio_channels", "select_sdi_audio_channels"),
+                ("timecode_source", "select_sdi_timecode_source"),
+                ("timecode_drop_frame", "select_sdi_timecode_drop_frame"),
+                ("key_fill_sync_policy", "select_sdi_key_fill_sync_policy"),
+                ("key_fill_max_skew_ms", "select_sdi_key_fill_max_skew_ms"),
+                ("workers", "select_sdi_workers"),
+                ("yolo", "select_sdi_yolo"),
+            ] {
+                let staged = self.operation.field(field_key).trim();
+                if !staged.is_empty() && widget_cmd != cmd {
+                    let arg = OperationValue::String(staged.to_owned());
+                    let _ = surface.dispatch(widget_cmd, Some(&arg), None);
+                }
+            }
+            match cmd {
+                "probe_sdi_devices" => {
+                    self.operation.action = "probe";
+                    self.operation.action_explicit = true;
+                    self.operation.field_page = 0;
+                    let _ = surface.dispatch("probe_sdi_devices", None, None)?;
+                    self.operation.last_response = None;
+                    self.operation.result = surface.render_lines().join("\n");
+                }
+                "apply_sdi_settings" => {
+                    self.operation.action = "configure";
+                    self.operation.action_explicit = true;
+                    let _ = surface.dispatch("apply_sdi_settings", None, Some(&mut reg))?;
+                    reg.save_file(&crate::queue::home().join("studio.json"))
+                        .map_err(|e| e.to_string())?;
+                    let mut engine_settings = crate::screen_capture::config::EngineSettings::load();
+                    crate::screen_capture::settings::apply_studio(&mut engine_settings, &reg)?;
+                    engine_settings.save()?;
+                    self.operation.last_response = None;
+                    self.operation.result = surface.render_lines().join("\n");
+                }
+                _ => {
+                    let field_key = match cmd {
+                        "select_sdi_device" => "device",
+                        "select_sdi_key_device" => "key_device",
+                        "select_sdi_input_format" => "input_format",
+                        "select_sdi_key_fill_mode" => "key_fill_mode",
+                        "select_sdi_audio_channels" => "audio_channels",
+                        "select_sdi_timecode_source" => "timecode_source",
+                        "select_sdi_timecode_drop_frame" => "timecode_drop_frame",
+                        "select_sdi_key_fill_sync_policy" => "key_fill_sync_policy",
+                        "select_sdi_key_fill_max_skew_ms" => "key_fill_max_skew_ms",
+                        "select_sdi_workers" => "workers",
+                        "select_sdi_yolo" => "yolo",
+                        _ => "",
+                    };
+                    let val = explicit_arg
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| self.operation.field(field_key).to_owned());
+                    let arg = OperationValue::String(val.clone());
+                    let _ = surface.dispatch(cmd, Some(&arg), None)?;
+                    if !field_key.is_empty() {
+                        if let Some(slot) = self.operation.field_mut(field_key) {
+                            *slot = val;
+                        }
+                    }
+                    self.operation.last_response = None;
+                    self.operation.result = surface.render_lines().join("\n");
+                }
+            }
             return Ok(());
         }
         if let Some(cmd) = key.strip_prefix("op:jpeg2000:") {
@@ -14415,6 +14953,10 @@ impl App {
             ("library_export", "read") => "Choose a metadata file or a folder of NFO documents.",
             ("library_export", _) => "Choose a library folder or a single media file. Select a kind to narrow the scan.",
             ("photo_slideshow", _) => "Choose a folder or add photos in order. Fill crops the edges. Fit keeps the whole photo.",
+            ("sdi_input", "probe") | ("sdi_input", "status") => "Inspect broadcast SDI hardware endpoints, active format, key/fill matte mode, embedded audio channels, and SMPTE timecode.",
+            ("sdi_input", "configure") => "Configure SDI fill/key devices, format, key/fill matte mode, embedded audio channels, and timecode defaults.",
+            ("sdi_input", "capture_frame") | ("sdi_input", "record") => "Capture or record SDI fill+key video with SMPTE timecode and embedded audio channels over an optional backdrop.",
+            ("sdi_input", _) => "Manage broadcast SDI input, key/fill compositing, recorded fixtures, and Studio scene sources.",
             _ => operation_widget()["controls"][self.operation.kind]["description"]
                 .as_str()
                 .unwrap_or("Choose an operation. Run it now or add a step for the next render or recording."),
@@ -14559,6 +15101,15 @@ impl App {
                 ("motion_tracking_masks", "save_masks") => "Save masks",
                 ("motion_tracking_masks", "load_masks") => "Load masks",
                 ("motion_tracking_masks", "apply") => "Apply",
+                ("caption_burn_in", "report") => "Report",
+                ("caption_burn_in", "preview") => "Preview",
+                ("caption_burn_in", "burn") => "Burn",
+                ("caption_burn_in", "inject") => "Inject",
+                ("caption_burn_in", "decode_cea") => "Decode CEA",
+                ("caption_burn_in", "live_start") => "Live Start",
+                ("caption_burn_in", "live_ingest") => "Live Ingest",
+                ("caption_burn_in", "live_status") => "Live Status",
+                ("caption_burn_in", "live_stop") => "Live Stop",
                 ("clip_color_match", "analyze") => "Analyse",
                 ("clip_color_match", "preview") => "Preview",
                 ("clip_color_match", "match") => "Match",
@@ -14907,6 +15458,9 @@ impl App {
                         ("clip_color_match", "alpha") => "Alpha".into(),
                         ("clip_color_match", "output_depth") => "Output depth (bits)".into(),
                         ("clip_color_match", "consistency") => "Consistency".into(),
+                        ("caption_burn_in", "output_depth") => "Output depth (bits)".into(),
+                        ("caption_burn_in", "codec") => "Video codec".into(),
+                        ("caption_burn_in", "rate_control") => "Rate control".into(),
                         ("library_export", "target") => "Library layout".into(),
                         ("library_export", "kinds") => "Media types (blank includes all)".into(),
                         ("library_export", "collision") => "Existing files".into(),
@@ -15516,6 +16070,27 @@ impl App {
                 0,
             );
         }
+        if self.operation.kind == "sdi_input" {
+            for (idx, cmd) in ["probe_sdi_devices", "apply_sdi_settings"]
+                .iter()
+                .enumerate()
+            {
+                let label = disc_library::sdi_widgets::command_label(cmd).unwrap_or(cmd);
+                let action_key = format!("op:sdi_input:{cmd}");
+                let selected = (*cmd == "probe_sdi_devices" && self.operation.action == "probe")
+                    || (*cmd == "apply_sdi_settings" && self.operation.action == "configure");
+                self.btn(
+                    c,
+                    x + 198 + idx as i32 * 176,
+                    submit_y,
+                    168,
+                    40,
+                    if self.operation.running { "" } else { &action_key },
+                    label,
+                    if selected { 2 } else { 0 },
+                );
+            }
+        }
         if self.operation.kind == "jpeg2000" {
             for (idx, cmd) in crate::jpeg2000_widgets::JPEG2000_WIDGET_COMMANDS
                 .iter()
@@ -16014,6 +16589,7 @@ impl App {
                                     | "restore_presets"
                                     | "ab_compare"
                                     | "color_scopes"
+                                    | "caption_burn_in"
                                     | "clip_color_match"
                                     | "video_stabilizer"
                                     | "library_export"
@@ -27081,6 +27657,146 @@ mod operation_tests {
     }
 
     #[test]
+    fn caption_burn_in_gui_panel_exposes_gop_and_precision_controls_and_burns_real_mp4() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("caption-burn-in-gui-gop");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:caption_burn_in").unwrap();
+        app.action("op:action:burn").unwrap();
+        app.draw(&mut canvas);
+
+        let burn_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|s| s.split(':').next().unwrap_or(""))
+            .collect();
+        for key in [
+            "output_depth",
+            "codec",
+            "bitrate_kbps",
+            "rate_control",
+            "quality",
+            "gop",
+            "workers",
+        ] {
+            assert!(
+                burn_keys.contains(&key),
+                "caption_burn_in burn action must expose {key}: {burn_keys:?}"
+            );
+        }
+
+        app.action("op:action:report").unwrap();
+        let report_keys: Vec<&str> = app
+            .operation
+            .visible_fields()
+            .into_iter()
+            .map(|s| s.split(':').next().unwrap_or(""))
+            .collect();
+        for key in ["codec", "rate_control", "quality", "gop"] {
+            assert!(
+                !report_keys.contains(&key),
+                "caption_burn_in report action must hide encoder control {key}: {report_keys:?}"
+            );
+        }
+
+        app.action("op:action:burn").unwrap();
+        let srt = data.path.join("gui-captions.srt");
+        std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:02,000\nGUI GOP\n\n").unwrap();
+        let src_mp4 = data.path.join("gui-caption-src.mp4");
+        {
+            let topo = crate::media_pipeline::active_topology(false);
+            let cfg = crate::media_pipeline::h264::H264EncoderConfig::new(160, 128, 25, 800);
+            let mut enc = crate::media_pipeline::h264::RealH264Encoder::with_config(cfg);
+            let mut writer = crate::media_pipeline::mp4::Mp4Writer::create(
+                &src_mp4,
+                160,
+                128,
+                25,
+                &crate::media_pipeline::MediaTags::default(),
+                &[],
+            )
+            .unwrap();
+            writer.set_picture_rate(1000, 40).unwrap();
+            writer.set_video_config(enc.avcc_record());
+            let y = vec![48u8; 160 * 128];
+            let u = vec![128u8; 80 * 64];
+            let v = vec![128u8; 80 * 64];
+            for idx in 0..4u64 {
+                let (sample, _) = enc.encode_yuv420p(&topo, &y, &u, &v, idx * 40_000, idx == 0);
+                writer
+                    .write_video_sample(&sample.avcc_sample, sample.keyframe)
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+        }
+        let gui_out = data.path.join("gui-caption-burned.mp4");
+        app.operation.source.clear();
+        app.action("op:field:source").unwrap();
+        app.input(srt.to_str().unwrap());
+        app.action("op:field:video").unwrap();
+        app.input(src_mp4.to_str().unwrap());
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(gui_out.to_str().unwrap());
+        app.action("op:choice:output_depth:source").unwrap();
+        app.action("op:choice:codec:h264").unwrap();
+        app.action("op:choice:rate_control:cqp").unwrap();
+        app.action("op:field:quality").unwrap();
+        app.input("24");
+        app.action("op:field:gop").unwrap();
+        app.input("2");
+        if let Ok(snap_dir) = std::env::var("DISC_CAPTION_BURN_IN_GUI_SNAPSHOT_DIR") {
+            let _ = std::fs::create_dir_all(&snap_dir);
+            let dir = std::path::PathBuf::from(&snap_dir);
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            canvas.save_snapshot(
+                dir.join("caption-burn-in-encoder-controls.png").to_str().unwrap(),
+                "Caption burn-in encoder controls",
+            );
+            app.action("op:fields:0").unwrap();
+            app.draw(&mut canvas);
+        }
+        execute(&mut app, &mut canvas);
+        if let Ok(snap_dir) = std::env::var("DISC_CAPTION_BURN_IN_GUI_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(&snap_dir);
+            app.draw(&mut canvas);
+            canvas.save_snapshot(
+                dir.join("caption-burn-in-burn-result.png").to_str().unwrap(),
+                "Caption burn-in result",
+            );
+        }
+
+        assert!(gui_out.is_file(), "GUI caption burn must write MP4 output");
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI caption burn records structured response");
+        assert_eq!(resp["codec"], "h264");
+        assert_eq!(resp["bit_depth"], 8);
+        assert_eq!(resp["rate_control"], "cqp");
+        assert_eq!(resp["quality"], 24);
+        assert_eq!(resp["gop"], 2);
+        let tracks = crate::media_pipeline::mp4::read_tracks(&gui_out).unwrap();
+        let v = tracks.iter().find(|t| t.is_video()).unwrap();
+        assert_eq!(v.sync_samples, vec![1, 3]);
+
+        let lines = format_caption_burn_in_lines(resp);
+        assert!(
+            lines.iter().any(|l| l.contains("Codec: h264")
+                && l.contains("Depth: 8-bit")
+                && l.contains("Rate control: cqp")
+                && l.contains("Quality: 24")
+                && l.contains("GOP: 2 frames")),
+            "GUI details must render encoder parameters: {lines:?}"
+        );
+    }
+
+    #[test]
     fn interchange_atoms_gui_requests_work_with_saved_single_form_defaults_on_real_mp4() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("interchange-gui-timecode");
@@ -27779,6 +28495,212 @@ mod operation_tests {
             lines.iter().all(|l| !l.trim_start().starts_with('{')),
             "the details must never render raw JSON: {lines:?}"
         );
+    }
+
+    #[test]
+    fn sdi_input_gui_panel_binds_sdi_widget_and_executes_real_fixture_flow() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("sdi-gui");
+        disc_library::sdi_widgets::diagnose_shipped_declaration().unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:sdi_input").unwrap();
+
+        // 1. Default action is valid `status` (never invalid `render`), and visible fields
+        //    are action-scoped rather than dumping all 27 fields on status/probe.
+        assert_eq!(app.operation.action, "status");
+        let status_fields = app.operation.visible_fields();
+        assert_eq!(status_fields.len(), 1, "status should show only device filter: {status_fields:?}");
+
+        // 2. Initial readout comes from SdiInputWidgetSurface and widget action buttons render.
+        let (init_lines, init_label) =
+            operation_result_lines("sdi_input", None, "").expect("initial SDI widget readout");
+        assert_eq!(init_label, "Readout");
+        assert!(init_lines.iter().any(|l| l.contains("Key/Fill:")), "{init_lines:?}");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:sdi_input:probe_sdi_devices"));
+        assert!(app.hits.iter().any(|h| h.action == "op:sdi_input:apply_sdi_settings"));
+
+        // 3. Dispatch all declared widget.disc-library.sdi-input commands through the live GUI
+        //    and verify persistence to SettingsRegistry (studio.json) + EngineSettings.
+        app.action("op:sdi_input:select_sdi_device:SDI Capture 1").unwrap();
+        app.action("op:sdi_input:select_sdi_key_device:SDI Capture 2").unwrap();
+        app.action("op:sdi_input:select_sdi_input_format:1080p59.94").unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_mode:premultiplied_key_fill").unwrap();
+        app.action("op:sdi_input:select_sdi_audio_channels:3+4").unwrap();
+        app.action("op:sdi_input:select_sdi_timecode_source:rp188_vitc").unwrap();
+        app.action("op:sdi_input:select_sdi_timecode_drop_frame:drop_frame").unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_sync_policy:strict").unwrap();
+        app.action("op:sdi_input:select_sdi_key_fill_max_skew_ms:12").unwrap();
+        app.action("op:sdi_input:select_sdi_workers:4").unwrap();
+        app.action("op:sdi_input:select_sdi_yolo:true").unwrap();
+        app.action("op:sdi_input:apply_sdi_settings").unwrap();
+
+        let persisted = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(persisted.get_text("cap.pro.sdi_device").unwrap(), "SDI Capture 1");
+        assert_eq!(persisted.get_text("cap.pro.sdi_key_device").unwrap(), "SDI Capture 2");
+        assert_eq!(persisted.get_text("cap.pro.sdi_input_format").unwrap(), "1080p59.94");
+        assert_eq!(
+            persisted.get_text("cap.pro.sdi_key_fill_mode").unwrap(),
+            "premultiplied_key_fill"
+        );
+        assert_eq!(persisted.get_text("cap.pro.sdi_audio_channels").unwrap(), "3+4");
+        assert_eq!(
+            persisted.get_text("cap.pro.sdi_key_fill_sync_policy").unwrap(),
+            "strict"
+        );
+        assert_eq!(persisted.get_int("cap.pro.sdi_key_fill_max_skew_ms").unwrap(), 12);
+        assert_eq!(persisted.get_int("cap.pro.sdi_workers").unwrap(), 4);
+        assert!(persisted.get_bool("cap.pro.sdi_yolo").unwrap());
+        let eng = crate::screen_capture::config::EngineSettings::load();
+        assert_eq!(eng.studio.sdi_key_fill_mode, "premultiplied_key_fill");
+        assert_eq!(eng.studio.sdi_key_fill_sync_policy, "strict");
+        assert_eq!(eng.studio.sdi_key_fill_max_skew_ms, 12);
+        assert_eq!(eng.studio.sdi_workers, 4);
+        assert!(eng.studio.sdi_yolo);
+
+        // 3b. Verify Operations panel submits per-operation workers, yolo, skew, and sync overrides
+        //     for configure, capture_frame, record, and register_scene (regression for hidden overrides).
+        for action_name in ["configure", "capture_frame", "record", "register_scene"] {
+            app.action(&format!("op:action:{action_name}")).unwrap();
+            app.operation.workers = "6".into();
+            app.operation.fields.insert("yolo".into(), "true".into());
+            app.operation
+                .fields
+                .insert("key_fill_max_skew_ms".into(), "10".into());
+            app.operation
+                .fields
+                .insert("key_fill_sync_policy".into(), "align".into());
+            let built: OperationValue =
+                serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(built["workers"], 6, "{action_name} must submit workers");
+            assert_eq!(built["yolo"], true, "{action_name} must submit yolo");
+            assert_eq!(
+                built["key_fill_max_skew_ms"], 10,
+                "{action_name} must submit key_fill_max_skew_ms"
+            );
+            assert_eq!(
+                built["key_fill_sync_policy"], "align",
+                "{action_name} must submit key_fill_sync_policy"
+            );
+        }
+
+        // 4. Create a real SDI fixture and execute capture_frame from the GUI Operations panel.
+        let fix = data.path.join("gui_sdi.sdifix");
+        crate::screen_capture::studio::sdi::operation(&serde_json::json!({
+            "action": "create_fixture",
+            "output": fix.display().to_string(),
+            "width": 16,
+            "height": 8,
+            "frames": 3,
+            "pixel_format": "uyvy8",
+            "include_key": true,
+            "embedded_audio_channels": 4,
+            "start_timecode": "01:02:03.04"
+        }))
+        .unwrap();
+
+        app.action("op:action:capture_frame").unwrap();
+        app.operation
+            .fields
+            .insert("input_format".into(), "auto".into());
+        app.operation
+            .fields
+            .insert("key_fill_mode".into(), "external_key_fill".into());
+        app.operation
+            .fields
+            .insert("fixture_path".into(), fix.display().to_string());
+        app.operation
+            .fields
+            .insert("backdrop_color".into(), "#00FF00".into());
+        execute(&mut app, &mut canvas);
+        let resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI sdi_input capture_frame must succeed");
+        assert_eq!(resp["top_right_bgra"], serde_json::json!([0, 255, 0, 255]));
+        let (lines, _) = operation_result_lines("sdi_input", Some(resp), "").unwrap();
+        assert!(lines.iter().any(|l| l.contains("16x8")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("01:02:03.04")), "{lines:?}");
+
+        // 4b. Execute offset dual-link capture_frame from GUI with per-call align + workers + yolo,
+        //     then verify per-call strict override produces a clean scoped failure without degrading probe.
+        let fill_off = data.path.join("gui_off_fill.sdifix");
+        let key_off = data.path.join("gui_off_key.sdifix");
+        crate::screen_capture::studio::sdi::operation(&serde_json::json!({
+            "action": "create_fixture",
+            "output": fill_off.display().to_string(),
+            "key_output": key_off.display().to_string(),
+            "width": 32,
+            "height": 16,
+            "fps_num": 30,
+            "fps_den": 1,
+            "frames": 6,
+            "pixel_format": "v210",
+            "include_key": false,
+            "embedded_audio_channels": 4,
+            "start_timecode": "01:00:00.00",
+            "key_pts_offset_ms": 66
+        }))
+        .unwrap();
+
+        app.action("op:action:capture_frame").unwrap();
+        app.operation
+            .fields
+            .insert("fixture_path".into(), fill_off.display().to_string());
+        app.operation
+            .fields
+            .insert("key_fixture_path".into(), key_off.display().to_string());
+        app.operation.workers = "4".into();
+        app.operation.fields.insert("yolo".into(), "true".into());
+        app.operation
+            .fields
+            .insert("key_fill_max_skew_ms".into(), "10".into());
+        app.operation
+            .fields
+            .insert("key_fill_sync_policy".into(), "align".into());
+        execute(&mut app, &mut canvas);
+        let aligned = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| {
+                panic!(
+                    "GUI aligned dual-link capture_frame must succeed, got: {}",
+                    app.operation.result
+                )
+            });
+        assert_eq!(aligned["workers_used"], 4);
+        assert_eq!(aligned["yolo_mode"], true);
+        assert_eq!(aligned["key_fill_dropped_fill"], 2);
+
+        app.operation
+            .fields
+            .insert("key_fill_sync_policy".into(), "strict".into());
+        execute(&mut app, &mut canvas);
+        assert!(
+            app.operation.last_response.is_none() && app.operation.result.contains("skew"),
+            "strict per-call GUI override must fail locally on 66ms skew: {}",
+            app.operation.result
+        );
+
+        // 5. Scoped error formats cleanly via SdiInputWidgetSurface without degrading subsequent probe.
+        let (err_lines, err_label) = operation_result_lines(
+            "sdi_input",
+            None,
+            "Error: SDI source 'SDI-Missing' is unavailable",
+        )
+        .expect("SDI error must format through widget");
+        assert_eq!(err_label, "Readout");
+        assert!(
+            err_lines.iter().any(|l| l.contains("unavailable")),
+            "{err_lines:?}"
+        );
+        app.action("op:sdi_input:probe_sdi_devices").unwrap();
+        assert!(app.operation.result.contains("SDI Device:"));
     }
 
     #[test]
