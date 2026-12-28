@@ -638,6 +638,13 @@ impl App {
             self.hk_editing.clear();
             return;
         }
+        if self.midi_open {
+            self.stop_midi_listener();
+            self.midi_open = false;
+            self.midi_catalog_open = false;
+            self.midi_editing.clear();
+            return;
+        }
         self.page = match self.page {
             Page::Preview if self.operation.previewing => { self.operation.previewing = false; Page::Operations },
             Page::Preview => Page::Details,
@@ -1121,7 +1128,12 @@ impl App {
     /// `Space` activates focused buttons while preserving keyboard focus, and
     /// `Arrow` / `Shift+Arrow` moves or resizes the crop overlay on even pixels.
     pub(crate) fn handle_capture_key(&mut self, wp: usize, ctrl: bool, shift: bool) -> bool {
-        if self.page != Page::Capture || self.pb_open || self.hk_open || self.adv_open {
+        if self.page != Page::Capture
+            || self.pb_open
+            || self.hk_open
+            || self.midi_open
+            || self.adv_open
+        {
             return false;
         }
         let focused_action = self.hits.get(self.focus).map(|h| h.action.clone());
@@ -1329,6 +1341,30 @@ impl App {
                 "rule_priority" => Some(&mut self.hk_rule_priority),
                 "rule_hold" => Some(&mut self.hk_rule_hold),
                 "rule_release" => Some(&mut self.hk_rule_release),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if self.all {
+                    field.clear();
+                    self.all = false;
+                }
+                for ch in s.chars() {
+                    if ch == '\u{8}' {
+                        field.pop();
+                    } else if !ch.is_control() {
+                        field.push(ch);
+                    }
+                }
+            }
+            return;
+        }
+        if self.midi_open {
+            let field = match self.midi_editing.as_str() {
+                "trigger" => Some(&mut self.midi_trigger_buf),
+                "target" => Some(&mut self.midi_target_buf),
+                "profile" => Some(&mut self.midi_profile_buf),
+                "learn_timeout" => Some(&mut self.midi_learn_timeout_buf),
+                "note_hold" => Some(&mut self.midi_note_hold_buf),
                 _ => None,
             };
             if let Some(field) = field {
@@ -1778,6 +1814,9 @@ impl App {
         if let Some(action) = key.strip_prefix("hk:") {
             return self.hotkey_action(action);
         }
+        if let Some(action) = key.strip_prefix("midi:") {
+            return self.midi_action(action);
+        }
         let ii = self.index().unwrap_or(0);
         match key {
             "dvd_menu"|"job_menu"=>self.open_dvd_menu(key=="job_menu")?,
@@ -2066,6 +2105,14 @@ impl App {
                 self.hk_open = true;
                 self.pb_open = false;
                 self.hk_editing.clear();
+            }
+            "cap_midi_open" => {
+                self.refresh_midi_state();
+                self.midi_open = true;
+                self.pb_open = false;
+                self.hk_open = false;
+                self.midi_editing.clear();
+                self.status = "Control surface ready.".into();
             }
             "cap_macro_prev" => {
                 if !self.hk_profile.macros.is_empty() {
