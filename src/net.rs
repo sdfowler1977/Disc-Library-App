@@ -437,6 +437,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "radio_recorder"
                 | "podcast_manager"
                 | "recording_recovery_prompt"
+                | "audials_autotag"
                 | "disc_mastering"
                 | "whep_studio"
                 | "broadcast_capture"

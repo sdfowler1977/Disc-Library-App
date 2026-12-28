@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::cover_art::CoverArt;
+
 /// The playback metadata of one track. These are the only facts the tag
 /// writers carry: nothing here records how a file was made, so an output can
 /// be handed to someone else as it is.
@@ -134,17 +136,26 @@ fn read_synchsafe(bytes: &[u8]) -> u32 {
         | ((bytes[3] as u32) & 0x7f)
 }
 
-/// Apply the unsynchronisation scheme: every null after a full byte gains an
-/// extra null so the pair cannot be mistaken for an MPEG sync pattern.
+/// Apply the ID3v2 unsynchronisation scheme: every `0xFF` followed by `0x00`
+/// or `0xE0..=0xFF`, or at the very end of the buffer, gains an inserted
+/// `0x00` byte so the payload cannot be mistaken for an MPEG sync pattern.
 fn unsynchronise_encode(frames: &[u8]) -> (Vec<u8>, bool) {
     let mut out = Vec::with_capacity(frames.len() + 1);
     let mut changed = false;
     let mut index = 0usize;
     while index < frames.len() {
-        out.push(frames[index]);
-        if frames[index] == 0xff && index + 1 < frames.len() && frames[index + 1] == 0x00 {
-            out.push(0x00);
-            changed = true;
+        let byte = frames[index];
+        out.push(byte);
+        if byte == 0xff {
+            let next = frames.get(index + 1).copied();
+            let needs_escape = match next {
+                None => true,
+                Some(b) => b == 0x00 || (b & 0xe0) == 0xe0,
+            };
+            if needs_escape {
+                out.push(0x00);
+                changed = true;
+            }
         }
         index += 1;
     }
@@ -168,67 +179,99 @@ fn unsynchronise_decode(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Append one frame: the identifier, the synchsafe payload size, the flags and
-/// the payload.
-fn push_frame(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+/// Append one ID3v2.4 frame: the identifier, the synchsafe payload size, the
+/// two-byte flags and the payload.
+fn push_frame(out: &mut Vec<u8>, id: &[u8; 4], flags: [u8; 2], payload: &[u8]) {
     out.extend_from_slice(id);
     out.extend_from_slice(&synchsafe(payload.len() as u32));
-    out.push(0x00);
-    out.push(0x00);
+    out.extend_from_slice(&flags);
     out.extend_from_slice(payload);
 }
 
-/// Append one text frame in UTF-8, skipping an absent or empty value.
-fn push_text_frame(out: &mut Vec<u8>, id: &[u8; 4], text: Option<&str>) {
-    let Some(text) = text.map(str::trim).filter(|t| !t.is_empty()) else {
-        return;
-    };
+/// The text payload of one frame, or `None` when the value is absent or empty.
+fn text_payload(text: Option<&str>) -> Option<Vec<u8>> {
+    let text = text.map(str::trim).filter(|t| !t.is_empty())?;
     let mut payload = Vec::with_capacity(1 + text.len());
     payload.push(0x03);
     payload.extend_from_slice(text.as_bytes());
-    push_frame(out, id, &payload);
+    Some(payload)
 }
 
 /// Build an ID3v2.4 tag block carrying the record's fields, or `None` when
 /// every field is unset.
 pub fn build_id3v2(tags: &TrackTags) -> Option<Vec<u8>> {
-    let mut frames: Vec<u8> = Vec::new();
-    push_text_frame(&mut frames, b"TIT2", tags.title.as_deref());
-    push_text_frame(&mut frames, b"TPE1", tags.artist.as_deref());
-    push_text_frame(&mut frames, b"TPE2", tags.album_artist.as_deref());
-    push_text_frame(&mut frames, b"TALB", tags.album.as_deref());
-    if let Some(number) = tags.track_number {
-        let mut value = number.to_string();
-        if let Some(total) = tags.track_total {
-            value.push('/');
-            value.push_str(&total.to_string());
+    build_id3v2_with_cover(tags, None)
+}
+
+/// Build an ID3v2.4 tag block carrying the record's fields and, when one is
+/// given, the picture the record carries in an `APIC` frame.
+///
+/// Each frame is unsynchronised on its own and its size is the size of the
+/// frame as it is stored, which is the size the specification names. A tag
+/// with no field and no picture is `None`.
+pub fn build_id3v2_with_cover(tags: &TrackTags, cover: Option<&CoverArt>) -> Option<Vec<u8>> {
+    let mut frames: Vec<([u8; 4], Vec<u8>)> = Vec::new();
+    {
+        let mut push = |id: [u8; 4], payload: Option<Vec<u8>>| {
+            if let Some(payload) = payload {
+                frames.push((id, payload));
+            }
+        };
+        push(*b"TIT2", text_payload(tags.title.as_deref()));
+        push(*b"TPE1", text_payload(tags.artist.as_deref()));
+        push(*b"TPE2", text_payload(tags.album_artist.as_deref()));
+        push(*b"TALB", text_payload(tags.album.as_deref()));
+        if let Some(number) = tags.track_number {
+            let mut value = number.to_string();
+            if let Some(total) = tags.track_total {
+                value.push('/');
+                value.push_str(&total.to_string());
+            }
+            push(*b"TRCK", text_payload(Some(&value)));
         }
-        push_text_frame(&mut frames, b"TRCK", Some(&value));
-    }
-    if let Some(number) = tags.disc_number {
-        let mut value = number.to_string();
-        if let Some(total) = tags.disc_total {
-            value.push('/');
-            value.push_str(&total.to_string());
+        if let Some(number) = tags.disc_number {
+            let mut value = number.to_string();
+            if let Some(total) = tags.disc_total {
+                value.push('/');
+                value.push_str(&total.to_string());
+            }
+            push(*b"TPOS", text_payload(Some(&value)));
         }
-        push_text_frame(&mut frames, b"TPOS", Some(&value));
+        if let Some(year) = tags.year {
+            push(*b"TDRC", text_payload(Some(&format!("{year:04}"))));
+        }
+        push(*b"TCON", text_payload(tags.genre.as_deref()));
+        if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+            let mut payload = Vec::with_capacity(5 + comment.len());
+            payload.push(0x03);
+            payload.extend_from_slice(b"eng");
+            payload.push(0x00);
+            payload.extend_from_slice(comment.as_bytes());
+            frames.push((*b"COMM", payload));
+        }
     }
-    if let Some(year) = tags.year {
-        push_text_frame(&mut frames, b"TDRC", Some(&format!("{year:04}")));
-    }
-    push_text_frame(&mut frames, b"TCON", tags.genre.as_deref());
-    if let Some(comment) = tags.comment.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
-        let mut payload = Vec::with_capacity(5 + comment.len());
-        payload.push(0x03);
-        payload.extend_from_slice(b"eng");
-        payload.push(0x00);
-        payload.extend_from_slice(comment.as_bytes());
-        push_frame(&mut frames, b"COMM", &payload);
+    if let Some(art) = cover {
+        frames.push((*b"APIC", crate::cover_art::id3_apic_payload(art)));
     }
     if frames.is_empty() {
         return None;
     }
-    let (body, unsynchronised) = unsynchronise_encode(&frames);
+    let mut encoded_frames: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(frames.len());
+    let mut unsynchronised = false;
+    for (id, payload) in frames {
+        let (escaped, changed) = unsynchronise_encode(&payload);
+        unsynchronised |= changed;
+        encoded_frames.push((id, escaped));
+    }
+    let frame_flags = if unsynchronised {
+        [0x00, 0x02]
+    } else {
+        [0x00, 0x00]
+    };
+    let mut body = Vec::new();
+    for (id, escaped) in encoded_frames {
+        push_frame(&mut body, &id, frame_flags, &escaped);
+    }
     let mut out = Vec::with_capacity(10 + body.len());
     out.extend_from_slice(b"ID3");
     out.push(0x04);
@@ -244,7 +287,17 @@ pub fn build_id3v2(tags: &TrackTags) -> Option<Vec<u8>> {
 /// When the record carries no tag the frames are returned untouched, so a
 /// tags-off split is byte-identical to the untagged encode.
 pub fn prepend_id3v2(mpeg: Vec<u8>, tags: &TrackTags) -> Vec<u8> {
-    let Some(tag) = build_id3v2(tags) else {
+    prepend_id3v2_with_cover(mpeg, tags, None)
+}
+
+/// Prepend an ID3v2.4 tag and, when one is given, the picture the record
+/// carries to the MPEG frames of one MP3 output.
+pub fn prepend_id3v2_with_cover(
+    mpeg: Vec<u8>,
+    tags: &TrackTags,
+    cover: Option<&CoverArt>,
+) -> Vec<u8> {
+    let Some(tag) = build_id3v2_with_cover(tags, cover) else {
         return mpeg;
     };
     let mut out = Vec::with_capacity(tag.len() + mpeg.len());
@@ -301,7 +354,7 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
         }
     }
     let unsynchronised;
-    let body = if flags & 0x80 != 0 {
+    let body = if major < 4 && (flags & 0x80 != 0) {
         unsynchronised = unsynchronise_decode(body);
         &unsynchronised[..]
     } else {
@@ -316,7 +369,10 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
         if id.bytes().all(|b| b == 0) {
             break;
         }
-        let frame_size = if major == 4 {
+        let frame_size = if major >= 4 {
+            if (body[pos + 4] | body[pos + 5] | body[pos + 6] | body[pos + 7]) & 0x80 != 0 {
+                break;
+            }
             read_synchsafe(&body[pos + 4..pos + 8]) as usize
         } else {
             let mut value = 0usize;
@@ -325,6 +381,7 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
             }
             value
         };
+        let frame_flags_b = if major >= 4 { body[pos + 9] } else { 0 };
         let payload_start = pos + header_len;
         let Some(payload_end) = payload_start.checked_add(frame_size) else {
             break;
@@ -332,7 +389,21 @@ pub fn parse_id3v2(bytes: &[u8]) -> Option<TrackTags> {
         if payload_end > body.len() {
             break;
         }
-        let payload = &body[payload_start..payload_end];
+        let raw_payload = &body[payload_start..payload_end];
+        let decoded_payload;
+        let mut payload = if major >= 4 && ((flags & 0x80 != 0) || (frame_flags_b & 0x02 != 0)) {
+            decoded_payload = unsynchronise_decode(raw_payload);
+            &decoded_payload[..]
+        } else {
+            raw_payload
+        };
+        if major >= 4 && (frame_flags_b & 0x01 != 0) {
+            if payload.len() < 4 {
+                pos = payload_end;
+                continue;
+            }
+            payload = &payload[4..];
+        }
         let mapped = map_text_id(major, &id);
         if let Some(key) = mapped {
             if let Some(text) = decode_text_frame(&key, payload) {

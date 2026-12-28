@@ -3339,6 +3339,215 @@ fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn audials_autotag_action_allows_field(action: &str, key: &str) -> bool {
+    match action {
+        "status" => key == "wishlist_dir",
+        "analyze" => matches!(
+            key,
+            "source"
+                | "metadata"
+                | "silence_threshold_db"
+                | "min_silence_seconds"
+                | "detect_fades"
+                | "padding_ms"
+        ),
+        "split" => matches!(
+            key,
+            "source"
+                | "metadata"
+                | "output_dir"
+                | "output_format"
+                | "cover"
+                | "embed_cover"
+                | "write_tags"
+                | "name_template"
+                | "album"
+                | "artist"
+                | "genre"
+                | "min_track_seconds"
+                | "silence_threshold_db"
+                | "min_silence_seconds"
+                | "detect_fades"
+                | "padding_ms"
+        ),
+        "wishlist" => matches!(
+            key,
+            "source"
+                | "metadata"
+                | "output_dir"
+                | "output_format"
+                | "cover"
+                | "embed_cover"
+                | "write_tags"
+                | "name_template"
+                | "album"
+                | "artist"
+                | "genre"
+                | "match_genre"
+                | "wishlist_dir"
+                | "silence_threshold_db"
+                | "min_silence_seconds"
+                | "detect_fades"
+                | "padding_ms"
+        ),
+        "enrich" => matches!(
+            key,
+            "source" | "metadata" | "output" | "cover" | "album" | "artist" | "genre"
+        ),
+        "embed_cover" => matches!(key, "source" | "output" | "cover"),
+        _ => false,
+    }
+}
+
+fn format_audials_autotag_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(segments) = response["segments"].as_array() {
+        if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Analyzed: {source}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{}  ·  {} segment(s)",
+                response["kind"].as_str().unwrap_or("capture"),
+                response["count"].as_u64().unwrap_or(segments.len() as u64),
+            ),
+        );
+        for seg in segments {
+            let idx = seg["index"].as_u64().unwrap_or(0);
+            let artist = seg["artist"].as_str().unwrap_or("");
+            let title = seg["title"].as_str().unwrap_or("Untitled");
+            let label = if artist.is_empty() {
+                title.to_owned()
+            } else {
+                format!("{artist} - {title}")
+            };
+            let dur = seg["duration_seconds"].as_f64().unwrap_or(0.0);
+            let boundary = seg["boundary"].as_str().unwrap_or("start");
+            push_wrapped(
+                &mut lines,
+                format!("Track {idx}: {label}  ·  {dur:.1}s  ·  {boundary}"),
+            );
+        }
+        return lines;
+    }
+    if let Some(tracks) = response["tracks"].as_array() {
+        if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Split: {source}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} track(s) written as {}",
+                response["count"].as_u64().unwrap_or(tracks.len() as u64),
+                response["output_format"].as_str().unwrap_or("source"),
+            ),
+        );
+        for track in tracks {
+            let idx = track["index"].as_u64().unwrap_or(0);
+            let path = track["path"].as_str().unwrap_or("");
+            let dur = track["duration_seconds"].as_f64().unwrap_or(0.0);
+            let cover = if track["cover_embedded"].as_bool().unwrap_or(false) {
+                "  ·  cover"
+            } else {
+                ""
+            };
+            push_wrapped(&mut lines, format!("Track {idx}: {path}  ·  {dur:.1}s{cover}"));
+        }
+        return lines;
+    }
+    if let Some(matched) = response["matched"].as_array() {
+        if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Wishlist scan: {source}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} match(es)  ·  {} rule(s)",
+                response["count"].as_u64().unwrap_or(matched.len() as u64),
+                response["wishlist_entries"].as_u64().unwrap_or(0),
+            ),
+        );
+        for item in matched {
+            let rule = item["rule_id"].as_str().unwrap_or("rule");
+            let artist = item["artist"].as_str().unwrap_or("");
+            let title = item["title"].as_str().unwrap_or("Untitled");
+            let path = item["path"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("{rule}: {artist} - {title}  ->  {path}"),
+            );
+        }
+        return lines;
+    }
+    if let Some(updated) = response["updated"].as_array() {
+        if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Enriched: {source}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} file(s) updated",
+                response["count"].as_u64().unwrap_or(updated.len() as u64)
+            ),
+        );
+        for item in updated {
+            let path = item["path"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Updated: {path}"));
+        }
+        return lines;
+    }
+    if let Some(embedded) = response["embedded"].as_array() {
+        if let Some(source) = response["source"].as_str().filter(|s| !s.is_empty()) {
+            push_wrapped(&mut lines, format!("Cover art: {source}"));
+        }
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} file(s) updated",
+                response["count"].as_u64().unwrap_or(embedded.len() as u64)
+            ),
+        );
+        for item in embedded {
+            let path = item["path"].as_str().unwrap_or("");
+            let mime = item["mime"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Embedded {mime}: {path}"));
+        }
+        return lines;
+    }
+    if let Some(actions) = response["actions"].as_array() {
+        let names = actions
+            .iter()
+            .filter_map(OperationValue::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        push_wrapped(&mut lines, format!("Actions: {names}"));
+        if let Some(entries) = response["wishlist_entries"].as_u64() {
+            push_wrapped(&mut lines, format!("Wishlist rules: {entries}"));
+        }
+        if let Some(defaults) = response["defaults"].as_object() {
+            let summary = defaults
+                .iter()
+                .map(|(key, value)| {
+                    let text = if let Some(text) = value.as_str() {
+                        text.to_owned()
+                    } else if let Some(flag) = value.as_bool() {
+                        flag.to_string()
+                    } else if let Some(number) = value.as_f64() {
+                        format!("{number}")
+                    } else {
+                        value.to_string()
+                    };
+                    format!("{key}: {text}")
+                })
+                .collect::<Vec<_>>()
+                .join("  ·  ");
+            push_wrapped(&mut lines, format!("Defaults: {summary}"));
+        }
+    }
+    lines
+}
+
 fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -8297,6 +8506,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "audials_autotag" {
+            let lines = format_audials_autotag_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "vhs_calibration" {
             let lines = format_vhs_calibration_lines(resp);
             if !lines.is_empty() {
@@ -8579,6 +8794,7 @@ fn operation_result_lines(
                 | "desktop_audio_loopback"
                 | "cd_rip"
                 | "radio_hub"
+                | "audials_autotag"
                 | "podcast_hub"
                 | "audiobook_hub"
                 | "layout_scaling"
@@ -9308,6 +9524,11 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 crate::premiere_ingest::IngestRequest::accepts(self.action, key)
             });
+        } else if self.kind == "audials_autotag" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                audials_autotag_action_allows_field(self.action, key)
+            });
         } else if self.kind == "captions" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -9963,6 +10184,7 @@ impl OperationPanel {
                 | "radio_recorder"
                 | "podcast_manager"
                 | "radio_hub"
+                | "audials_autotag"
                 | "podcast_hub"
                 | "audiobook_hub"
                 | "recording_pause"
@@ -10310,6 +10532,11 @@ impl OperationPanel {
                 if !keep {
                     continue;
                 }
+            }
+            if self.kind == "audials_autotag"
+                && !audials_autotag_action_allows_field(self.action, key)
+            {
+                continue;
             }
             if self.kind == "streaming_outputs" {
                 if !crate::streaming_outputs::allowed_fields(self.action).contains(&key) {
@@ -11631,6 +11858,7 @@ impl App {
                 || value == "radio_recorder"
                 || value == "podcast_manager"
                 || value == "radio_hub"
+                || value == "audials_autotag"
                 || value == "podcast_hub"
                 || value == "audiobook_hub"
                 || value == "recording_pause"
@@ -12002,6 +12230,30 @@ impl App {
                     let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
                         && configured.get(key).is_some();
                     let dotted_key = format!("cd_rip.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "audials_autotag" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in ["write_tags", "detect_fades", "embed_cover", "match_genre"] {
+                    let mut effective = configured[key].as_bool().unwrap_or(true);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("audials_autotag.{key}");
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
                         if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
                             if let Some(flag) = dotted_val.as_bool() {
@@ -12761,7 +13013,7 @@ impl App {
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
-                "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders"
+                "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders" | "wishlist_dir"
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
@@ -21136,7 +21388,7 @@ mod operation_tests {
             .operation
             .last_response
             .as_ref()
-            .expect("GUI split response");
+            .unwrap_or_else(|| panic!("GUI split response missing: {}", app.operation.result));
         assert_eq!(split_resp["action"], serde_json::json!("split"));
         assert_eq!(
             split_resp["output_format"],
@@ -21162,6 +21414,135 @@ mod operation_tests {
             serde_json::json!("flac"),
             "omitted GUI output_format should inherit saved default: {default_resp}"
         );
+    }
+
+    #[test]
+    fn audials_autotag_gui_filters_fields_validates_settings_and_honors_explicit_overrides() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("gui-audials-autotag");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+
+        // 1. Per-action visible_fields filtering keeps every action strictly matched.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audials_autotag").unwrap();
+        let field_keys = |app: &App| -> Vec<String> {
+            app.operation
+                .visible_fields()
+                .into_iter()
+                .map(|spec| spec.split(':').next().unwrap_or("").to_owned())
+                .collect()
+        };
+        assert_eq!(field_keys(&app), vec!["wishlist_dir".to_owned()]);
+
+        app.action("op:action:embed_cover").unwrap();
+        assert_eq!(
+            field_keys(&app),
+            vec!["source".to_owned(), "output".to_owned(), "cover".to_owned()]
+        );
+
+        app.action("op:action:analyze").unwrap();
+        let analyze_keys = field_keys(&app);
+        assert!(analyze_keys.contains(&"source".to_owned()));
+        assert!(!analyze_keys.contains(&"output_format".to_owned()));
+        assert!(!analyze_keys.contains(&"wishlist_dir".to_owned()));
+
+        // Stale fields from another action must not break status execution.
+        app.operation
+            .fields
+            .insert("output_format".into(), "flac".into());
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let status_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("GUI status response");
+        assert!(status_resp["actions"].is_array(), "{status_resp}");
+
+        // 2. Settings tab validation rejects out-of-range audials_autotag.* values and clamps stepping.
+        app.action("settings_page").unwrap();
+        app.action("cfg:set:audials_autotag.padding_ms:200").unwrap();
+        app.action("cfg:set:audials_autotag.output_format:flac").unwrap();
+        for invalid in [
+            "cfg:set:audials_autotag.padding_ms:25000",
+            "cfg:set:audials_autotag.min_silence_seconds:50",
+            "cfg:set:audials_autotag.min_track_seconds:900",
+            "cfg:set:audials_autotag.name_template:{bad}",
+        ] {
+            assert!(app.action(invalid).is_err(), "{invalid} must be refused");
+        }
+        app.action("cfg:set:audials_autotag.padding_ms:20000").unwrap();
+        app.action("cfg:inc:audials_autotag.padding_ms").unwrap();
+        assert_eq!(
+            app.studio_settings.get_int("audials_autotag.padding_ms").unwrap(),
+            20_000
+        );
+        app.action("cfg:set:audials_autotag.min_track_seconds:600").unwrap();
+        app.action("cfg:inc:audials_autotag.min_track_seconds").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_float("audials_autotag.min_track_seconds")
+                .unwrap(),
+            600.0
+        );
+        app.action("cfg:set:audials_autotag.min_track_seconds:0").unwrap();
+        app.action("cfg:set:audials_autotag.padding_ms:150").unwrap();
+
+        // 3. Explicit GUI output_format overrides saved audials_autotag.output_format=flac.
+        let mut samples = Vec::new();
+        for i in 0..22_050usize {
+            let t = i as f32 / 44_100.0;
+            samples.push((std::f32::consts::TAU * 330.0 * t).sin() * 0.4);
+        }
+        let mut pcm = crate::audio_track_splitter::audio_codecs::PcmTrack::new(44_100, 1, samples);
+        pcm.bit_depth = 16;
+        let wav_path = data.path.join("gui_autotag.wav");
+        std::fs::write(&wav_path, crate::audio_track_splitter::stream::write_wav(&pcm).unwrap())
+            .unwrap();
+
+        let ogg_dir = data.path.join("gui-autotag-ogg");
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audials_autotag").unwrap();
+        app.action("op:action:split").unwrap();
+        app.operation.source = wav_path.display().to_string();
+        app.operation
+            .fields
+            .insert("output_dir".into(), ogg_dir.display().to_string());
+        app.operation
+            .fields
+            .insert("output_format".into(), "ogg".into());
+        execute(&mut app, &mut canvas);
+        let split_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("GUI split response missing: {}", app.operation.result));
+        assert_eq!(
+            split_resp["output_format"],
+            serde_json::json!("ogg"),
+            "explicit GUI output_format=ogg must beat saved flac default: {split_resp}"
+        );
+        assert_eq!(split_resp["count"], serde_json::json!(1));
+
+        // 4. Omitted GUI output_format inherits saved audials_autotag.output_format=flac.
+        let flac_dir = data.path.join("gui-autotag-flac");
+        app.operation.fields.remove("output_format");
+        app.operation
+            .fields
+            .insert("output_dir".into(), flac_dir.display().to_string());
+        execute(&mut app, &mut canvas);
+        let default_resp = app
+            .operation
+            .last_response
+            .as_ref()
+            .unwrap_or_else(|| panic!("GUI default split response missing: {}", app.operation.result));
+        assert_eq!(
+            default_resp["output_format"],
+            serde_json::json!("flac"),
+            "omitted GUI output_format should inherit saved default: {default_resp}"
+        );
+        assert_eq!(default_resp["count"], serde_json::json!(1));
     }
 
     #[test]
