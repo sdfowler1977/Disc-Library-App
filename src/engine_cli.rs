@@ -6324,7 +6324,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "scene_collections"
             | "disc_mastering"
             | "whep_studio"
-            | "dnx_codec"
+            | "vc3_codec"
             | "midi_control"
             | "premiere_ingest"
             | "per_app_audio"
@@ -7396,7 +7396,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
             | "audio_loudness"
             | "audio_mastering"
             | "audio_route"
-            | "dnx_codec"
+            | "vc3_codec"
             | "video_stabilizer"
             | "live_voice_chain"
             | "spectral_audio_editor"
@@ -7724,7 +7724,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         "captions" => Some("captions."),
         "timecode_slate" => Some("timecode_slate."),
         "restore_presets" => Some("restore_presets."),
-        "dnx_codec" => Some("dnx."),
+        "vc3_codec" => Some("vc3."),
         "scene_collections" => Some("scene_collections."),
         // The control-surface settings carry the ports the surface sends
         // from and receives on, the feedback switch and the profile the
@@ -8492,7 +8492,7 @@ pub(crate) fn run_operation(
             crate::legacy_intake::operation(&x)
         }
         "restore_presets" => crate::restore_presets::operation(&x),
-        "dnx_codec" => crate::dnx_codec::operation(&x),
+        "vc3_codec" => crate::vc3_codec::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();

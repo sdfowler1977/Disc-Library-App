@@ -5031,9 +5031,9 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{}"#,
     ),
     (
-        "dnx_codec",
-        "Native SMPTE VC-3 DNxHD and DNxHR encode, decode and probe (profiles, settings, encode, decode, probe; family, profile, width, height, bitrate_mbps, bit_depth, chroma, alpha, interlaced, frame_rate, frame_rate_denominator, quantisation_scale, intra_quantisation_bias, slice_count, rate_control, max_slice_bytes, source, output, container, frames, reference)",
-        r#"{"family":"dnxhr","chroma":"422","bit_depth":10,"bitrate_mbps":185,"slice_count":4,"rate_control":true,"intra_quantisation_bias":0,"max_slice_bytes":1048576}"#,
+        "vc3_codec",
+        "SMPTE ST 2019-1 (VC-3) intraframe mezzanine encode, decode and probe (profiles, settings, encode, decode, probe; family, profile, width, height, bitrate_mbps, bit_depth, chroma, alpha, interlaced, frame_rate, frame_rate_denominator, quantisation_scale, intra_quantisation_bias, slice_count, rate_control, max_slice_bytes, source, alpha_source, output, container, frames, reference)",
+        r#"{"family":"vc3_hr","chroma":"422","bit_depth":10,"bitrate_mbps":185,"slice_count":4,"rate_control":true,"intra_quantisation_bias":0,"max_slice_bytes":1048576}"#,
     ),
     (
         "audio_track_splitter",
@@ -5228,7 +5228,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor("pipeline.steps", "Media operations in delivery order, composed in the Operations UI", ValueType::Text, Unit::None, SettingValue::Text("[]".into()), Rule::Text, BOTH_MODES, 1));
     // An empty profile names no published point, so the encoder derives a
     // quantisation step from the bit rate and the picture instead.
-    entries.push(descriptor("dnx.profile", "Published VC-3 profile point, empty to derive one", ValueType::Text, Unit::None, SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1));
+    entries.push(descriptor("vc3.profile", "Published VC-3 profile point, empty to derive one", ValueType::Text, Unit::None, SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 1));
     entries.push(descriptor("ab_compare.mode", "A/B comparison view: side by side, horizontal or vertical split, amplified difference, or a false-colour error heatmap", ValueType::Text, Unit::Choice, SettingValue::Text("side_by_side".into()), Rule::Choice(&["side_by_side", "split_horizontal", "split_vertical", "difference", "heatmap"]), BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.reference", "A/B comparison reference input: first or second source governs output dimensions and timing", ValueType::Text, Unit::Choice, SettingValue::Text("first".into()), Rule::Choice(&["first", "second"]), BOTH_MODES, 2));
     entries.push(descriptor("ab_compare.alignment", "A/B comparison frame pairing: align video inputs by frame index or presentation time", ValueType::Text, Unit::Choice, SettingValue::Text("frame".into()), Rule::Choice(&["frame", "time"]), BOTH_MODES, 2));
@@ -7602,13 +7602,14 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
                 "dnxhr_444",
                 "dnxhd",
                 "ffv1",
-                "dnxhd",
-                "dnxhr",
+                "vc3",
+                "vc3_hd",
+                "vc3_hr",
                 "mjpeg",
             ],
         ),
-        ("dnx.family", "VC-3 family", "dnxhr", &["dnxhd", "dnxhr"]),
-        ("dnx.chroma", "VC-3 chroma sampling", "422", &["422", "444"]),
+        ("vc3.family", "VC-3 family", "vc3_hr", &["vc3_hd", "vc3_hr"]),
+        ("vc3.chroma", "VC-3 chroma sampling", "422", &["420", "422", "444", "rgb"]),
         (
             "output.rate_control",
             "Video rate control",
@@ -8123,9 +8124,9 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("vhs.tbc_enabled", "Analog tape time base corrector", false),
         ("vhs.dropout_concealment", "Analog tape dropout concealment", true),
-        ("dnx.alpha", "Carry a VC-3 alpha channel", false),
-        ("dnx.interlaced", "Code the VC-3 picture as interlaced", false),
-        ("dnx.rate_control", "Run the VC-3 closed-loop bit rate search", true),
+        ("vc3.alpha", "Carry a VC-3 alpha channel", false),
+        ("vc3.interlaced", "Code the VC-3 picture as interlaced", false),
+        ("vc3.rate_control", "Run the VC-3 closed-loop bit rate search", true),
         ("radio.wishlist_only", "Capture only songs matching the radio wishlist", false),
         ("jpeg2000.signed_components", "Encode JPEG 2000 components as signed samples", false),
         ("jpeg2000.yolo", "Lift software thread and memory throttling for JPEG 2000 encoding", false),
@@ -8214,16 +8215,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("render_delay.frame_rate_den", "Render delay frame rate denominator", 1, Unit::Count, Rule::Positive),
         ("captions.max_chars_per_line", "Characters per caption line", 42, Unit::Count, Rule::Positive),
         ("captions.max_lines", "Caption lines per cue", 2, Unit::Count, Rule::Positive),
-        ("dnx.bit_depth", "VC-3 sample depth in bits", 10, Unit::Count, Rule::BoundedInt { min: 8, max: 12 }),
-        ("dnx.bitrate_mbps", "VC-3 target bit rate", 185, Unit::MegabitsPerSecond, Rule::Positive),
-        ("dnx.width", "VC-3 coded width, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
-        ("dnx.height", "VC-3 coded height, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
-        ("dnx.frame_rate", "VC-3 frame rate numerator", 25, Unit::FramesPerSecond, Rule::Positive),
-        ("dnx.frame_rate_denominator", "VC-3 frame rate denominator", 1, Unit::Count, Rule::Positive),
-        ("dnx.quantisation_scale", "VC-3 quantisation scale, zero to derive one", 0, Unit::Count, Rule::NonNegative),
-        ("dnx.intra_quantisation_bias", "VC-3 intra quantisation bias", 0, Unit::Level, Rule::AnyInt),
-        ("dnx.slice_count", "VC-3 parallel row-band slices", 4, Unit::Count, Rule::Positive),
-        ("dnx.max_slice_bytes", "VC-3 largest slice payload", 1048576, Unit::Bytes, Rule::Positive),
+        ("vc3.bit_depth", "VC-3 sample depth in bits (8, 10, 12, or 16)", 10, Unit::Count, Rule::BoundedInt { min: 8, max: 16 }),
+        ("vc3.bitrate_mbps", "VC-3 target bit rate", 185, Unit::MegabitsPerSecond, Rule::Positive),
+        ("vc3.width", "VC-3 coded width, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("vc3.height", "VC-3 coded height, zero for the recorded picture", 0, Unit::Pixels, Rule::NonNegative),
+        ("vc3.frame_rate", "VC-3 frame rate numerator", 25, Unit::FramesPerSecond, Rule::Positive),
+        ("vc3.frame_rate_denominator", "VC-3 frame rate denominator", 1, Unit::Count, Rule::Positive),
+        ("vc3.quantisation_scale", "VC-3 quantisation scale, zero to derive one", 0, Unit::Count, Rule::NonNegative),
+        ("vc3.intra_quantisation_bias", "VC-3 intra quantisation bias", 0, Unit::Level, Rule::AnyInt),
+        ("vc3.slice_count", "VC-3 parallel row-band slices", 4, Unit::Count, Rule::Positive),
+        ("vc3.max_slice_bytes", "VC-3 largest slice payload", 1048576, Unit::Bytes, Rule::Positive),
         ("jpeg2000.decomposition_levels", "JPEG 2000 wavelet decomposition levels", 5, Unit::Count, Rule::NonNegative),
         ("jpeg2000.codeblock_width", "JPEG 2000 code-block width in samples", 64, Unit::Pixels, Rule::Positive),
         ("jpeg2000.codeblock_height", "JPEG 2000 code-block height in samples", 64, Unit::Pixels, Rule::Positive),

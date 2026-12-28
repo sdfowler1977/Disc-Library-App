@@ -90,8 +90,10 @@ mod media_pipeline {
     pub mod containers;
     #[path = "../../src/media_pipeline/deinterlace.rs"]
     pub mod deinterlace;
-    #[path = "../../src/media_pipeline/dnx.rs"]
-    pub mod dnx;
+    #[path = "../../src/media_pipeline/vc3.rs"]
+    pub mod vc3;
+    #[path = "../../src/media_pipeline/vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "../../src/media_pipeline/ffv1.rs"]
     pub mod ffv1;
     #[path = "../../src/media_pipeline/h264.rs"]

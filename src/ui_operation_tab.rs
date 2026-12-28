@@ -8838,7 +8838,7 @@ impl OperationPanel {
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
-                | "dnx_codec"
+                | "vc3_codec"
                 | "radio_podcast"
                 | "midi_control"
                 | "premiere_ingest"
@@ -10312,7 +10312,7 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
-            } else if value == "dnx_codec" {
+            } else if value == "vc3_codec" {
                 "encode"
             } else if value == "midi_control" {
                 "devices"
@@ -10484,13 +10484,13 @@ impl App {
                     self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
-            if value == "dnx_codec" {
+            if value == "vc3_codec" {
                 // The three VC-3 flags the settings store owns. Seeding them
                 // from the saved settings keeps the panel from showing false
                 // for an operation whose own default is true.
                 let settings = crate::engine_cli::runtime_settings()?;
                 for key in ["alpha", "interlaced", "rate_control"] {
-                    let dotted = format!("dnx.{key}");
+                    let dotted = format!("vc3.{key}");
                     let mut effective = key == "rate_control";
                     let mut configured_any = false;
                     if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted) {

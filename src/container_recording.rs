@@ -35,7 +35,7 @@ use crate::media_pipeline::{
     ac3,
     color::{rgb24_to_yuv420p, rgb24_to_yuv420p_bt2020, rgb24_to_yuv420p_bt709},
     compute::ComputeTopology,
-    dnx::{DnxFamily, DnxChroma, DnxMezzanineEncoder, DnxSettings},
+    vc3::{Vc3Chroma, Vc3Family, Vc3MezzanineEncoder, Vc3Picture, Vc3Settings},
     ffv1::Ffv1Encoder,
     h264::{
         analyze_frame_pass1, EncoderPreference as H264Pref, EnhancementMode, H264EncoderConfig,
@@ -71,11 +71,13 @@ pub enum RecordingContainer {
     MpegTs,
     /// Flash Video (`.flv`).
     Flv,
+    /// Raw SMPTE ST 2019-1 VC-3 elementary stream (`.vc3`).
+    Vc3,
 }
 
 impl RecordingContainer {
     #[cfg(test)]
-    pub const ALL: [RecordingContainer; 8] = [
+    pub const ALL: [RecordingContainer; 9] = [
         Self::HybridMp4,
         Self::Mp4,
         Self::Matroska,
@@ -84,6 +86,7 @@ impl RecordingContainer {
         Self::MpegTs,
         Self::Flv,
         Self::FragmentedMp4,
+        Self::Vc3,
     ];
 
     pub fn parse(raw: &str) -> Option<Self> {
@@ -96,6 +99,7 @@ impl RecordingContainer {
             "mov" | "qt" | "quicktime" => Some(Self::QuickTime),
             "ts" | "mpegts" | "mpeg-ts" | "m2ts" => Some(Self::MpegTs),
             "flv" => Some(Self::Flv),
+            "vc3" | "smpte_vc3" => Some(Self::Vc3),
             _ => None,
         }
     }
@@ -110,6 +114,7 @@ impl RecordingContainer {
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
+            Self::Vc3 => "vc3",
         }
     }
 
@@ -121,6 +126,7 @@ impl RecordingContainer {
             Self::QuickTime => "mov",
             Self::MpegTs => "ts",
             Self::Flv => "flv",
+            Self::Vc3 => "vc3",
         }
     }
 
@@ -134,6 +140,7 @@ impl RecordingContainer {
             Self::QuickTime => "QuickTime (MOV)",
             Self::MpegTs => "MPEG-TS",
             Self::Flv => "FLV",
+            Self::Vc3 => "SMPTE VC-3 Elementary Stream (VC3)",
         }
     }
 }
@@ -195,11 +202,10 @@ pub enum RecordingVideoCodec {
     Dnx(disc_library::mezzanine_codecs::DnxProfile),
     /// RFC 9043 FFV1 Version 3 lossless intraframe codec (`V_FFV1` in `.mkv`, `FFV1` in `.mov`).
     Ffv1,
-    /// SMPTE VC-3 DNxHD 8- or 10-bit 4:2:2 intraframe mezzanine (`AVdj`, `AVhr`).
-    Dnxhd,
-    /// SMPTE VC-3 DNxHR LB, SQ, HQ, HQX, 444 or 444 XQ intraframe mezzanine
-    /// (`AVdn`, `AVds`, `AVdh`, `AVdq`, `AVhw`, `AVnw`, `AVnl`).
-    Dnxhr,
+    /// SMPTE ST 2019-1 VC-3 fixed broadcast raster intraframe mezzanine (`AVdn`).
+    Vc3Hd,
+    /// SMPTE ST 2019-1 VC-3 variable-raster intraframe mezzanine (`AVdh`).
+    Vc3Hr,
     /// Edit-ready ISO/IEC 10918-1 Baseline DCT Motion JPEG intraframe mezzanine (`jpeg`).
     Mjpeg,
     Vp8,
@@ -233,8 +239,8 @@ impl RecordingVideoCodec {
             Self::ProRes4444 => Profile422::Yuv4444.key(),
             Self::ProRes4444Xq => Profile422::Yuv4444Xq.key(),
             Self::Dnx(profile) => profile.label(),
-            Self::Dnxhd => "dnxhd",
-            Self::Dnxhr => "dnxhr",
+            Self::Vc3Hd => "vc3_hd",
+            Self::Vc3Hr => "vc3_hr",
             Self::Ffv1 => "ffv1",
             Self::AvcIntra => "avc_intra",
             Self::Mjpeg => "mjpeg",
@@ -273,13 +279,11 @@ impl RecordingVideoCodec {
             "dnxhd" | "dnxhd_145" => Ok(Self::Dnx(DnxProfile::Dnxhd145)),
             "dnxhd_220x" => Ok(Self::Dnx(DnxProfile::Dnxhd220x)),
             "ffv1" | "v_ffv1" => Ok(Self::Ffv1),
-            "dnx_hd" | "avdj" | "avhr" => Ok(Self::Dnxhd),
-            "dnx_hr" | "avds" | "avdh" | "avdq" | "avhw" | "avnw" | "avnl" => {
-                Ok(Self::Dnxhr)
-            }
+            "vc3_hd" | "dnx_hd" => Ok(Self::Vc3Hd),
+            "vc3" | "vc3_hr" | "dnx_hr" | "avdh" => Ok(Self::Vc3Hr),
             "mjpeg" | "jpeg" | "mjpg" => Ok(Self::Mjpeg),
             other => Err(format!(
-                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, vp8, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, dnxhd, dnxhr, or mjpeg)"
+                "Unsupported video encoder {other:?} (expected auto, h264, h264_intra, avc_intra, hevc, av1, vp8, prores_proxy, prores_lt, prores, prores_422, prores_hq, ffv1, vc3, vc3_hd, vc3_hr, or mjpeg)"
             )),
         }
     }
@@ -315,6 +319,11 @@ impl RecordingVideoCodec {
                 "{} container does not carry VP8 video; use WebM or Matroska (MKV) for VP8",
                 container.label()
             )),
+            (RecordingContainer::Vc3, Self::Vc3Hd | Self::Vc3Hr | Self::Dnx(_)) => Ok(()),
+            (RecordingContainer::Vc3, other) => Err(format!(
+                "SMPTE VC-3 elementary stream container supports VC-3 video only; requested codec '{}' is incompatible with vc3",
+                other.key()
+            )),
             (
                 RecordingContainer::Mp4
                 | RecordingContainer::HybridMp4
@@ -342,8 +351,8 @@ impl RecordingVideoCodec {
                 | Self::ProRes4444Xq
                 | Self::Dnx(_)
                 | Self::Ffv1
-                | Self::Dnxhd
-                | Self::Dnxhr
+                | Self::Vc3Hd
+                | Self::Vc3Hr
                 | Self::Mjpeg
         )
     }
@@ -354,24 +363,20 @@ impl RecordingVideoCodec {
     }
 }
 
-/// Read the `dnx.*` settings into one VC-3 description for a recording.
-///
-/// Every field is runtime-configurable and a key that is absent, unreadable, or
-/// out of range falls back to the codec's own value, so a partial configuration
-/// records rather than refuses.
-fn dnx_settings_from_registry(
+/// Read the `vc3.*` settings into one SMPTE VC-3 description for a recording.
+fn vc3_settings_from_registry(
     options: &ContainerEncodeOptions,
     reg: &disc_library::settings_registry::SettingsRegistry,
-) -> DnxSettings {
-    let mut settings = options.dnx.clone().unwrap_or_default();
-    if let Ok(family) = reg.get_text("dnx.family") {
-        if let Some(parsed) = DnxFamily::from_label(&family) {
+) -> Vc3Settings {
+    let mut settings = options.vc3.clone().unwrap_or_default();
+    if let Ok(family) = reg.get_text("vc3.family") {
+        if let Some(parsed) = Vc3Family::from_label(&family) {
             settings.family = parsed;
         }
     }
-    if let Ok(profile) = reg.get_text("dnx.profile") {
+    if let Ok(profile) = reg.get_text("vc3.profile") {
         if !profile.trim().is_empty() {
-            if let Some(spec) = crate::media_pipeline::dnx::dnx_profile_by_name(&profile) {
+            if let Some(spec) = crate::media_pipeline::vc3::vc3_profile_by_name(&profile) {
                 settings.family = spec.family;
                 settings.width = u32::from(spec.width);
                 settings.height = u32::from(spec.height);
@@ -383,88 +388,82 @@ fn dnx_settings_from_registry(
             }
         }
     }
-    if let Ok(depth) = reg.get_int("dnx.bit_depth") {
-        if (8..=12).contains(&depth) {
+    if let Ok(depth) = reg.get_int("vc3.bit_depth") {
+        if matches!(depth, 8 | 10 | 12 | 16) {
             settings.bit_depth = depth as u8;
         }
     }
-    if let Ok(chroma) = reg.get_text("dnx.chroma") {
-        if let Some(parsed) = DnxChroma::from_label(&chroma) {
+    if let Ok(chroma) = reg.get_text("vc3.chroma") {
+        if let Some(parsed) = Vc3Chroma::from_label(&chroma) {
             settings.chroma = parsed;
         }
     }
-    if let Ok(alpha) = reg.get_bool("dnx.alpha") {
+    if let Ok(alpha) = reg.get_bool("vc3.alpha") {
         settings.alpha = alpha;
     }
-    if let Ok(interlaced) = reg.get_bool("dnx.interlaced") {
+    if let Ok(interlaced) = reg.get_bool("vc3.interlaced") {
         settings.interlaced = interlaced;
     }
-    if let Ok(width) = reg.get_int("dnx.width") {
+    if let Ok(width) = reg.get_int("vc3.width") {
         if width > 0 {
             settings.width = (width as u32) & !1;
         }
     }
-    if let Ok(height) = reg.get_int("dnx.height") {
+    if let Ok(height) = reg.get_int("vc3.height") {
         if height > 0 {
             settings.height = (height as u32) & !1;
         }
     }
-    if let Ok(rate) = reg.get_int("dnx.bitrate_mbps") {
+    if let Ok(rate) = reg.get_int("vc3.bitrate_mbps") {
         if rate > 0 {
             settings.bitrate_mbps = rate as u32;
         }
     }
-    if let Ok(rate) = reg.get_int("dnx.frame_rate") {
+    if let Ok(rate) = reg.get_int("vc3.frame_rate") {
         if rate > 0 {
             settings.frame_rate.0 = rate as u32;
         }
     }
-    if let Ok(rate) = reg.get_int("dnx.frame_rate_denominator") {
+    if let Ok(rate) = reg.get_int("vc3.frame_rate_denominator") {
         if rate > 0 {
             settings.frame_rate.1 = rate as u32;
         }
     }
-    if let Ok(scale) = reg.get_int("dnx.quantisation_scale") {
+    if let Ok(scale) = reg.get_int("vc3.quantisation_scale") {
         settings.quantisation_scale =
             (scale > 0).then_some(scale.clamp(1, u16::MAX as i64) as u16);
     }
-    if let Ok(bias) = reg.get_int("dnx.intra_quantisation_bias") {
+    if let Ok(bias) = reg.get_int("vc3.intra_quantisation_bias") {
         settings.intra_quantisation_bias = bias.clamp(i64::from(i32::MIN), i64::from(i32::MAX))
             as i32;
     }
-    if let Ok(slices) = reg.get_int("dnx.slice_count") {
+    if let Ok(slices) = reg.get_int("vc3.slice_count") {
         if slices > 0 {
             settings.slice_count = slices as usize;
         }
     }
-    if let Ok(control) = reg.get_bool("dnx.rate_control") {
+    if let Ok(control) = reg.get_bool("vc3.rate_control") {
         settings.rate_control = control;
     }
-    if let Ok(limit) = reg.get_int("dnx.max_slice_bytes") {
+    if let Ok(limit) = reg.get_int("vc3.max_slice_bytes") {
         if limit > 0 {
             settings.max_slice_bytes = limit.clamp(1, u32::MAX as i64) as u32;
         }
     }
-    let _ = options;
     settings
 }
 
-/// The VC-3 description a DNx recording is coded with, settled against the
-/// picture and rate the sink actually carries.
-///
-/// A stale `dnx.width`, `dnx.height` or `dnx.frame_rate` must not shrink the
-/// recording, so the recorded geometry and rate win. The bit rate follows
-/// `output.video_bitrate_kbps` only where no explicit VC-3 description exists.
-fn dnx_settings_for(options: &ContainerEncodeOptions) -> DnxSettings {
-    let mut settings = options.dnx.clone().unwrap_or_default();
+/// Settle VC-3 description against the recorded picture geometry and rate.
+fn vc3_settings_for(options: &ContainerEncodeOptions) -> Vc3Settings {
+    let mut settings = options.vc3.clone().unwrap_or_default();
     settings.family = match options.video_codec {
-        RecordingVideoCodec::Dnxhd => DnxFamily::Dnxhd,
-        _ => DnxFamily::Dnxhr,
+        RecordingVideoCodec::Vc3Hd => Vc3Family::Hd,
+        _ => Vc3Family::Hr,
     };
-    settings.width = options.width.max(2) as u32 & !1;
+    settings.width = options.width.max(16) as u32 & !1;
     settings.height = options.height.max(2) as u32 & !1;
     settings.frame_rate = options.fps;
-    if options.dnx.is_none() && options.video_bitrate_kbps > 0 {
+    if options.vc3.is_none() && options.video_bitrate_kbps > 0 {
         settings.bitrate_mbps = (u64::from(options.video_bitrate_kbps) / 1000).max(1) as u32;
     }
     settings
@@ -582,10 +581,8 @@ impl ContainerEncoderPreference {
 pub struct ContainerEncodeOptions {
     pub container: RecordingContainer,
     pub video_codec: RecordingVideoCodec,
-    /// The VC-3 description a DNxHD or DNxHR recording is coded with. Every
-    /// field is runtime-configurable; absent means the codec's own defaults
-    /// scaled to the recorded picture.
-    pub dnx: Option<DnxSettings>,
+    /// The SMPTE VC-3 settings for VC-3 recordings.
+    pub vc3: Option<Vc3Settings>,
     pub width: usize,
     pub height: usize,
     pub fps: (u32, u32),
@@ -653,13 +650,15 @@ impl ContainerEncodeOptions {
         let rounded_fps = ((u64::from(fps.0) + u64::from(fps.1) / 2) / u64::from(fps.1.max(1))).max(1) as u32;
         let default_video_codec = if container == RecordingContainer::WebM {
             RecordingVideoCodec::Vp8
+        } else if container == RecordingContainer::Vc3 {
+            RecordingVideoCodec::Vc3Hr
         } else {
             RecordingVideoCodec::H264
         };
         Self {
             container,
             video_codec: default_video_codec,
-            dnx: None,
+            vc3: None,
             width,
             height,
             fps: (fps.0.max(1), fps.1.max(1)),
@@ -885,9 +884,9 @@ impl ContainerEncodeOptions {
         }
         if matches!(
             self.video_codec,
-            RecordingVideoCodec::Dnxhd | RecordingVideoCodec::Dnxhr
+            RecordingVideoCodec::Vc3Hd | RecordingVideoCodec::Vc3Hr
         ) {
-            self.dnx = Some(dnx_settings_from_registry(self, reg));
+            self.vc3 = Some(vc3_settings_from_registry(self, reg));
         }
         if let Ok(rc) = reg.get_text("output.rate_control") {
             self.rate_control = rc;
@@ -4889,7 +4888,7 @@ enum VideoCoder {
         last_sample: Option<Vec<u8>>,
     },
     Ffv1(Ffv1Encoder),
-    Vc3(DnxMezzanineEncoder),
+    Vc3(Vc3MezzanineEncoder),
     Mjpeg(MjpegIntraEncoder),
     Vp8(Vp8Encoder),
 }
@@ -5387,6 +5386,7 @@ enum MuxBackend {
     QuickTime(QuickTimeWriter),
     MpegTs(MpegTsWriter),
     Flv(FlvWriter),
+    Vc3Elementary(File),
 }
 
 /// Receives a new output path on rotation and None on a clean stop.
@@ -6034,11 +6034,11 @@ impl ContainerMediaSink {
                     )
                 }
             }
-            RecordingVideoCodec::Dnxhd | RecordingVideoCodec::Dnxhr => {
-                VideoCoder::Vc3(DnxMezzanineEncoder::new(
+            RecordingVideoCodec::Vc3Hd | RecordingVideoCodec::Vc3Hr => {
+                VideoCoder::Vc3(Vc3MezzanineEncoder::new(
                     options.width,
                     options.height,
-                    &dnx_settings_for(&options),
+                    &vc3_settings_for(&options),
                 )?)
             }
             RecordingVideoCodec::ProRes4444 | RecordingVideoCodec::ProRes4444Xq => {
@@ -6999,7 +6999,23 @@ impl ContainerMediaSink {
                 output_rate,
                 audio_channels as u16,
             )?)),
+            RecordingContainer::Vc3 => Ok(MuxBackend::Vc3Elementary(file)),
         }
+    }
+
+    /// Encode and mux one explicit SMPTE VC-3 picture (preserving bit depth,
+    /// chroma sampling, RGB, and independent alpha).
+    pub fn push_vc3_picture(&mut self, picture: &Vc3Picture) -> R<()> {
+        let seg_pts_us = (u128::from(self.segment_submitted_frames)
+            * 1_000_000
+            * u128::from(self.options.fps.1)
+            / u128::from(self.options.fps.0)) as u64;
+        self.segment_submitted_frames += 1;
+        let sample_bytes = match &mut self.video_coder {
+            VideoCoder::Vc3(enc) => enc.encode_picture(picture)?,
+            _ => return Err("push_vc3_picture requires a VC-3 video coder".into()),
+        };
+        self.write_video_sample_to_backend(&sample_bytes, true, seg_pts_us, self.options.fps.1)
     }
 
     /// Encode and mux one planar YUV420p frame directly with zero RGB/BGRA round-trip,
@@ -7781,6 +7797,10 @@ impl ContainerMediaSink {
             MuxBackend::Flv(flv) => {
                 flv.write_video(sample_bytes, seg_pts_ms as u32, keyframe)?;
             }
+            MuxBackend::Vc3Elementary(file) => {
+                file.write_all(sample_bytes)
+                    .map_err(|e| format!("VC-3 elementary write failed: {e}"))?;
+            }
         }
         self.frame_index += 1;
         self.segment_frames += 1;
@@ -8281,7 +8301,7 @@ impl ContainerMediaSink {
                 MuxBackend::MpegTs(ts) => {
                     ts.write_extra_audio(extra_index, &data, pts_us)?;
                 }
-                MuxBackend::Flv(_) => {}
+                MuxBackend::Flv(_) | MuxBackend::Vc3Elementary(_) => {}
             }
         }
         Ok(())
@@ -8355,6 +8375,7 @@ impl ContainerMediaSink {
                 MuxBackend::Flv(flv) => {
                     flv.write_audio(&data, pts_ms as u32)?;
                 }
+                MuxBackend::Vc3Elementary(_) => {}
             }
         }
         Ok(())
@@ -8855,6 +8876,9 @@ impl ContainerMediaSink {
             MuxBackend::QuickTime(qt) => qt.finish(),
             MuxBackend::MpegTs(ts) => ts.finish(),
             MuxBackend::Flv(flv) => flv.finish(total_video_ms / 1_000.0),
+            MuxBackend::Vc3Elementary(mut file) => {
+                file.flush().map_err(|e| format!("VC-3 elementary flush failed: {e}"))
+            }
         }
     }
 }
@@ -11913,6 +11937,10 @@ mod tests {
                     assert_eq!(&bytes[0..4], b"FLV\x01");
                     let audit = crate::output_audit::audit_file(&out).unwrap();
                     assert!(audit.clean, "FLV must audit clean: {:?}", audit.findings);
+                }
+                RecordingContainer::Vc3 => {
+                    assert_eq!(&bytes[0..4], &[0x00, 0x00, 0x02, 0x80]);
+                    assert_eq!(&bytes[bytes.len() - 4..], &[0x60, 0x0D, 0xC0, 0xDE]);
                 }
             }
         }

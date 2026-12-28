@@ -101,8 +101,10 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
-    #[path = "dnx.rs"]
-    pub mod dnx;
+    #[path = "vc3.rs"]
+    pub mod vc3;
+    #[path = "vc3_tables.rs"]
+    pub mod vc3_tables;
     #[path = "dv.rs"]
     pub mod dv;
     #[path = "ffv1.rs"]

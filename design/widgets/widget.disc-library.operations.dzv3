@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:922ce1cddf3c3fe8c4624ce7638676746b1ba401a310658e1a6125f78e623c25",
+  "content_digest": "sha256:aa3b5368ffefa1d86e8b5e4afffbf84fb2b37e360fde614d90a206133b995daa",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -477,8 +477,8 @@
         "commands:list:widget.text|command.text"
       ]
     },
-    "dnx_codec": {
-      "label": "DNxHD / DNxHR (VC-3)",
+    "vc3_codec": {
+      "label": "SMPTE VC-3",
       "actions": [
         "profiles",
         "settings",
@@ -488,17 +488,18 @@
       ],
       "fields": [
         "source:path",
+        "alpha_source:path",
         "output:path",
         "container:choice:mov|mkv|mp4|vc3",
         "frames:uint",
         "reference:path",
-        "family:choice:dnxhd|dnxhr",
+        "family:choice:vc3_hd|vc3_hr",
         "profile:text",
         "width:uint",
         "height:uint",
         "bitrate_mbps:uint",
-        "bit_depth:choice:8|10|12",
-        "chroma:choice:422|444",
+        "bit_depth:uint",
+        "chroma:choice:420|422|444|rgb",
         "alpha:bool",
         "interlaced:bool",
         "frame_rate:uint",
