@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:8ce5ffa0f7b96730554c632ad6958b447cf17bbe6c8e6dcda964d796488b7761",
+  "content_digest": "sha256:ab2f36e37de9107b72240664da3722e26a7314bd8c7f4d4d3811d980bec1cfbd",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -890,6 +890,48 @@
         "stems_dir:path",
         "stem_format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
         "bitrate_kbps:uint"
+      ]
+    },
+    "loudness_normalizer": {
+      "label": "Loudness normalizer",
+      "fields": [
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "profile:choice:ebu_r128|atsc_a85|custom",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "workers:uint",
+        "yolo:bool",
+        "target_lufs:float",
+        "target_range_lu:float",
+        "ceiling_db:float",
+        "tolerance_lu:float",
+        "max_passes:uint",
+        "oversample:uint",
+        "peak_kernel_half:uint",
+        "peak_kernel_window:float",
+        "momentary_ms:uint",
+        "short_term_ms:uint",
+        "hop_ms:uint",
+        "absolute_gate_lu:float",
+        "relative_gate_lu:float",
+        "range_relative_gate_lu:float",
+        "range_low_percentile:float",
+        "range_high_percentile:float",
+        "limit:bool",
+        "attack_ms:float",
+        "release_ms:float",
+        "lookahead_ms:float",
+        "shape_range:bool",
+        "dynamics_ratio:float"
       ]
     },
     "live_voice_chain": {

@@ -3453,6 +3453,46 @@ fn format_scene_cut_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// One line of the audit report the loudness normalizer writes, for one file.
+fn format_loudness_file_lines(file: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let source = file["source"].as_str().unwrap_or("?");
+    push_wrapped(&mut lines, format!("Source: {source}"));
+    if let Some(error) = file["error"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("  failed: {error}"));
+        return lines;
+    }
+    if let Some(output) = file["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    let before = file["measured_lufs"].as_f64();
+    let after = file["output_lufs"].as_f64();
+    let gain = file["applied_gain_db"].as_f64().unwrap_or(0.0);
+    let head = match (before, after) {
+        (Some(before), Some(after)) => format!(
+            "  {} LUFS -> {} LUFS  ·  gain {gain:+.2} dB  ·  {} pass(es)",
+            short_num(before.into()),
+            short_num(after.into()),
+            file["passes"].as_u64().unwrap_or(0),
+        ),
+        _ => format!("  no loudness reached  ·  gain {gain:+.2} dB"),
+    };
+    push_wrapped(&mut lines, head);
+    let peak = file["true_peak_after_dbtp"].as_f64().unwrap_or(0.0);
+    let range = file["range_after_lu"].as_f64();
+    let mut tail = format!("  true peak {peak:.2} dBTP");
+    if let Some(range) = range {
+        tail.push_str(&format!("  ·  range {range:.2} LU"));
+    }
+    push_wrapped(&mut lines, tail);
+    for warning in file["warnings"].as_array().into_iter().flatten() {
+        if let Some(text) = warning.as_str() {
+            push_wrapped(&mut lines, format!("  {text}"));
+        }
+    }
+    lines
+}
+
 fn spectral_selection_text(selection: &OperationValue) -> String {
     let start = selection["start_ms"].as_f64().unwrap_or(0.0);
     let end = selection["end_ms"].as_f64().unwrap_or(0.0);
@@ -3718,6 +3758,38 @@ fn format_spectral_audio_editor_lines(response: &OperationValue) -> Vec<String> 
     lines
 }
 
+/// The loudness normalizer answers with one document per request, so the panel
+/// reads the summary first and then one block per file.
+fn format_loudness_normalizer_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let profile = response["profile"].as_str().unwrap_or("?");
+    let target = response["target_lufs"].as_f64().unwrap_or(0.0);
+    let ceiling = response["ceiling_db"].as_f64().unwrap_or(0.0);
+    let mode = response["resource_mode"].as_str().unwrap_or("standard");
+    let workers = response["workers"].as_u64().unwrap_or(0);
+    push_wrapped(
+        &mut lines,
+        format!(
+            "Loudness normalizer: {profile}  ·  target {target:.1} LUFS  ·  ceiling {ceiling:.1} dBTP  ·  {}x oversampled  ·  {mode} ({workers} workers)",
+            response["oversample"].as_u64().unwrap_or(0),
+        ),
+    );
+    if let Some(summary) = response["summary"].as_object() {
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{} source(s)  ·  {} written  ·  {} failed",
+                summary.get("sources").and_then(OperationValue::as_u64).unwrap_or(0),
+                summary.get("written").and_then(OperationValue::as_u64).unwrap_or(0),
+                summary.get("failed").and_then(OperationValue::as_u64).unwrap_or(0),
+            ),
+        );
+    }
+    for file in response["files"].as_array().into_iter().flatten() {
+        lines.extend(format_loudness_file_lines(file));
+    }
+    lines
+}
 /// The lines the Premiere ingest panel shows after a run.
 fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -7997,6 +8069,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "loudness_normalizer" {
+            let lines = format_loudness_normalizer_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Delivery"));
+            }
+        }
         if kind == "spectral_audio_editor" {
             let lines = format_spectral_audio_editor_lines(resp);
             if !lines.is_empty() {
@@ -8308,6 +8386,7 @@ fn operation_result_lines(
                 | "audio_loudness"
                 | "audio_mastering"
                 | "audio_route"
+                | "loudness_normalizer"
                 | "live_voice_chain"
                 | "spectral_audio_editor"
                 | "disc_mastering"
@@ -10146,6 +10225,12 @@ impl OperationPanel {
                         })
                         .collect();
                     values.insert(key.clone(), OperationValue::Array(markers));
+                } else if self.kind == "loudness_normalizer" && key == "sources" {
+                    let paths: Vec<OperationValue> = rows
+                        .iter()
+                        .filter_map(|row| row["source"].as_str().map(OperationValue::from))
+                        .collect();
+                    values.insert(key.clone(), OperationValue::Array(paths));
                 } else if self.kind == "scene_collections" && key == "replacements" {
                     let mut map = serde_json::Map::new();
                     for row in rows {
@@ -11473,6 +11558,30 @@ impl App {
                         self.operation.configured_bools.insert(key.into());
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
+                }
+            }
+            if value == "loudness_normalizer" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("downmix", false),
+                    ("overwrite", false),
+                    ("strip_metadata", true),
+                    ("yolo", false),
+                    ("limit", true),
+                    ("shape_range", false),
+                ] {
+                    if origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some()
+                    {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(
+                        key.into(),
+                        configured[key].as_bool().unwrap_or(default_on),
+                    );
                 }
             }
             if value == "chroma_key" {
