@@ -580,6 +580,19 @@ fn unknown_fields_and_impossible_bands_are_refused() {
         "the out-of-range lift was not named: {over_range}"
     );
 
+    // Scoped failure isolation: after the refused requests above, an ordinary
+    // speech_boost invocation in the same data directory still succeeds cleanly.
+    let ok_out = dir.join("after-refusals.mka");
+    let ok_report = cli(
+        &dir,
+        &[
+            "--speech-boost",
+            &json!({"source": source, "output": ok_out}).to_string(),
+        ],
+    );
+    assert_eq!(ok_report["audio_tracks"], json!(2), "{ok_report}");
+    assert!(ok_out.exists());
+
     fs::remove_dir_all(&dir).unwrap();
 }
 

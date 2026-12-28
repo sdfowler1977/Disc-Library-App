@@ -419,6 +419,27 @@ struct SpeechBoostLimiter {
 
 impl SpeechBoostLimiter {
     fn try_new(settings: &SpeechBoostSettings, sample_rate: u32, channels: usize) -> R<Self> {
+        Self::try_new_configured(settings, sample_rate, channels, false)
+    }
+
+    /// Residual second-pass streaming limiter matching offline export's second
+    /// linked limiter pass: enforces at least `OVERSAMPLE_HALF` look-ahead and
+    /// holds the detected peak across the full 33-tap FIR footprint so rapid
+    /// gain transitions cannot recreate inter-sample overshoots.
+    fn try_new_residual(
+        settings: &SpeechBoostSettings,
+        sample_rate: u32,
+        channels: usize,
+    ) -> R<Self> {
+        Self::try_new_configured(settings, sample_rate, channels, true)
+    }
+
+    fn try_new_configured(
+        settings: &SpeechBoostSettings,
+        sample_rate: u32,
+        channels: usize,
+        residual: bool,
+    ) -> R<Self> {
         let channels = channels.max(1);
         if !settings.limit {
             return Ok(Self {
@@ -439,10 +460,26 @@ impl SpeechBoostLimiter {
             });
         }
         let rate = f64::from(sample_rate);
-        let lookahead = limiter_lookahead_samples(settings.limiter_lookahead_ms, sample_rate)?;
+        let requested_lookahead =
+            limiter_lookahead_samples(settings.limiter_lookahead_ms, sample_rate)?;
+        let lookahead = if residual {
+            requested_lookahead.max(OVERSAMPLE_HALF)
+        } else {
+            requested_lookahead
+        };
         let delay = lookahead
             .checked_add(OVERSAMPLE_HALF)
             .ok_or("Speech boost limiter delay overflow")?;
+        let window_len = if residual {
+            lookahead
+                .checked_add(OVERSAMPLE_HALF)
+                .and_then(|v| v.checked_add(1))
+                .ok_or("Speech boost limiter peak window overflow")?
+        } else {
+            lookahead
+                .checked_add(1)
+                .ok_or("Speech boost limiter peak window overflow")?
+        };
         let ceiling = 10f64.powf(settings.ceiling_db / 20.0);
         let guard = ceiling * LIMITER_GUARD;
         let attack = 1.0 - (-1.0 / (settings.limiter_attack_ms * rate / 1_000.0).max(f64::EPSILON)).exp();
@@ -458,7 +495,7 @@ impl SpeechBoostLimiter {
                 .map_err(|e| format!("Speech boost limiter delay allocation failed: {e}"))?;
             delay_lines.push(line);
         }
-        let peak_window = PeakWindow::try_new(lookahead + 1)?;
+        let peak_window = PeakWindow::try_new(window_len)?;
         let mut tp_delay = VecDeque::new();
         tp_delay
             .try_reserve_exact(lookahead + 1)
@@ -487,6 +524,14 @@ impl SpeechBoostLimiter {
     }
 
     fn process_frame(&mut self, frame: &mut [f64]) -> R<()> {
+        if frame.len() < self.channels {
+            return Err("Speech boost limiter frame is shorter than channel count".into());
+        }
+        for &sample in frame.iter().take(self.channels) {
+            if !sample.is_finite() {
+                return Err("Speech boost limiter input contains a non-finite sample".into());
+            }
+        }
         if !self.enabled {
             return Ok(());
         }
@@ -546,8 +591,8 @@ impl SpeechBoostLimiter {
     }
 
     fn process_interleaved(&mut self, interleaved: &mut [f64]) -> R<()> {
-        if !self.enabled {
-            return Ok(());
+        if interleaved.len() % self.channels != 0 {
+            return Err("Speech boost limiter input is not channel-aligned".into());
         }
         for frame in interleaved.chunks_exact_mut(self.channels) {
             self.process_frame(frame)?;
@@ -577,6 +622,156 @@ impl SpeechBoostLimiter {
         } else {
             (-20.0 * self.min_gain.max(f64::EPSILON).log10()).max(0.0)
         }
+    }
+}
+
+/// Streaming post-quantization true-peak safety trim matching offline export's
+/// residual `ceiling * 0.999 / true_peak_after` trim.
+///
+/// Buffers one full 33-tap FIR footprint (`2 * OVERSAMPLE_HALF` frames) so any
+/// residual inter-sample overshoot after `f32` quantization attenuates every
+/// contributing sample uniformly before emission, leaving below-ceiling frames
+/// bit-for-bit untouched.
+struct ResidualTruePeakGuard {
+    enabled: bool,
+    channels: usize,
+    delay: usize,
+    ceiling: f64,
+    guard_target: f64,
+    detectors: Vec<TruePeakDetector>,
+    samples: VecDeque<f32>,
+    gains: VecDeque<f64>,
+}
+
+impl ResidualTruePeakGuard {
+    fn try_new(settings: &SpeechBoostSettings, channels: usize) -> R<Self> {
+        let channels = channels.max(1);
+        if !settings.limit {
+            return Ok(Self {
+                enabled: false,
+                channels,
+                delay: 0,
+                ceiling: 1.0,
+                guard_target: 1.0,
+                detectors: Vec::new(),
+                samples: VecDeque::new(),
+                gains: VecDeque::new(),
+            });
+        }
+        let delay = 2 * OVERSAMPLE_HALF;
+        let ceiling = 10f64.powf(settings.ceiling_db / 20.0);
+        let guard_target = ceiling * 0.999;
+        let phases = interpolation_phases();
+        let detectors = (0..channels)
+            .map(|_| TruePeakDetector::new(phases.clone()))
+            .collect();
+        let sample_cap = (delay + 1)
+            .checked_mul(channels)
+            .ok_or("Speech boost residual guard buffer overflow")?;
+        let mut samples = VecDeque::new();
+        samples
+            .try_reserve_exact(sample_cap)
+            .map_err(|e| format!("Speech boost residual guard allocation failed: {e}"))?;
+        let mut gains = VecDeque::new();
+        gains
+            .try_reserve_exact(delay + 1)
+            .map_err(|e| format!("Speech boost residual guard gain allocation failed: {e}"))?;
+        Ok(Self {
+            enabled: true,
+            channels,
+            delay,
+            ceiling,
+            guard_target,
+            detectors,
+            samples,
+            gains,
+        })
+    }
+
+    #[inline]
+    fn latency(&self) -> usize {
+        self.delay
+    }
+
+    fn process_frame(&mut self, frame: &mut [f32]) -> R<()> {
+        if frame.len() < self.channels {
+            return Err("Speech boost residual guard frame is shorter than channel count".into());
+        }
+        let mut linked_tp = 0.0f64;
+        let mut frame_abs = 0.0f64;
+        for (ch, &sample) in frame.iter().enumerate().take(self.channels) {
+            if !sample.is_finite() {
+                return Err("Speech boost residual guard input contains a non-finite sample".into());
+            }
+            let value = f64::from(sample);
+            frame_abs = frame_abs.max(value.abs());
+            if self.enabled {
+                let tp = self.detectors[ch].push(value);
+                if tp > linked_tp {
+                    linked_tp = tp;
+                }
+            }
+        }
+        if !self.enabled {
+            return Ok(());
+        }
+        for &sample in frame.iter().take(self.channels) {
+            self.samples.push_back(sample);
+        }
+        let initial_gain = if frame_abs > self.ceiling {
+            (self.guard_target / frame_abs).min(1.0)
+        } else {
+            1.0
+        };
+        self.gains.push_back(initial_gain);
+        if linked_tp > self.ceiling {
+            let need = (self.guard_target / linked_tp).min(1.0);
+            for slot in self.gains.iter_mut() {
+                *slot = slot.min(need);
+            }
+        }
+        if self.gains.len() > self.delay {
+            let gain = self.gains.pop_front().unwrap_or(1.0);
+            for slot in frame.iter_mut().take(self.channels) {
+                let raw = self.samples.pop_front().unwrap_or(0.0);
+                *slot = if gain < 1.0 {
+                    (f64::from(raw) * gain) as f32
+                } else {
+                    raw
+                };
+            }
+        } else {
+            for slot in frame.iter_mut().take(self.channels) {
+                *slot = 0.0;
+            }
+        }
+        Ok(())
+    }
+
+    fn process_interleaved(&mut self, interleaved: &mut [f32]) -> R<()> {
+        if interleaved.len() % self.channels != 0 {
+            return Err("Speech boost residual guard input is not channel-aligned".into());
+        }
+        for frame in interleaved.chunks_exact_mut(self.channels) {
+            self.process_frame(frame)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> R<Vec<f32>> {
+        if !self.enabled || self.delay == 0 {
+            return Ok(Vec::new());
+        }
+        let total = self
+            .delay
+            .checked_mul(self.channels)
+            .ok_or("Speech boost residual guard flush length overflow")?;
+        let mut tail = Vec::new();
+        tail.try_reserve_exact(total)
+            .map_err(|e| format!("Speech boost residual guard flush allocation failed: {e}"))?;
+        tail.resize(total, 0.0);
+        self.process_interleaved(&mut tail)?;
+        Ok(tail)
     }
 }
 
@@ -709,8 +904,16 @@ fn check_memory_budget(
         sample_rate,
     );
     let limiter_delay = if settings.limit {
-        limiter_lookahead_samples(settings.limiter_lookahead_ms, sample_rate)?
+        let primary = limiter_lookahead_samples(settings.limiter_lookahead_ms, sample_rate)?
             .checked_add(OVERSAMPLE_HALF)
+            .ok_or("Speech boost limiter delay overflow")?;
+        let residual = limiter_lookahead_samples(settings.limiter_lookahead_ms, sample_rate)?
+            .max(OVERSAMPLE_HALF)
+            .checked_add(OVERSAMPLE_HALF)
+            .ok_or("Speech boost residual limiter delay overflow")?;
+        primary
+            .checked_add(residual)
+            .and_then(|v| v.checked_add(2 * OVERSAMPLE_HALF))
             .ok_or("Speech boost limiter delay overflow")?
     } else {
         0
@@ -814,6 +1017,9 @@ impl SpeechBoostChannel {
         out.try_reserve_exact(samples.len())
             .map_err(|e| format!("Speech boost channel buffer allocation failed: {e}"))?;
         for sample in samples {
+            if !sample.is_finite() {
+                return Err("Speech boost input contains a non-finite sample".into());
+            }
             let value = f64::from(*sample);
             self.peak_before = self.peak_before.max(value.abs());
             let shaped = self.front.process(value);
@@ -832,6 +1038,9 @@ impl SpeechBoostChannel {
             self.band_energy += band * band;
             self.total_energy += shaped * shaped;
             let value = (lifted * self.band_gain + rest * self.rest_gain) * self.trim;
+            if !value.is_finite() {
+                return Err("Speech boost channel produced a non-finite sample".into());
+            }
             out.push(value);
             self.frame_samples += 1;
             if self.frame_samples >= self.analysis_samples {
@@ -902,6 +1111,8 @@ impl SpeechBoostChannel {
 pub struct SpeechBoostStream {
     channels: Vec<SpeechBoostChannel>,
     limiter: SpeechBoostLimiter,
+    residual_limiter: SpeechBoostLimiter,
+    residual_guard: ResidualTruePeakGuard,
     width: usize,
 }
 
@@ -919,51 +1130,131 @@ impl SpeechBoostStream {
             built.push(SpeechBoostChannel::try_new(settings, sample_rate, None)?);
         }
         let limiter = SpeechBoostLimiter::try_new(settings, sample_rate, width)?;
+        let residual_limiter = SpeechBoostLimiter::try_new_residual(settings, sample_rate, width)?;
+        let residual_guard = ResidualTruePeakGuard::try_new(settings, width)?;
         Ok(Self {
             channels: built,
             limiter,
+            residual_limiter,
+            residual_guard,
             width,
         })
     }
 
-    /// The look-ahead latency of the peak limiter, in frames (zero when
-    /// `limit` is false).
+    /// The total look-ahead latency of the peak limiter and residual true-peak
+    /// correction stages, in frames (zero when `limit` is false).
     pub fn latency(&self) -> usize {
         self.limiter.latency()
+            + self.residual_limiter.latency()
+            + self.residual_guard.latency()
     }
 
     /// Push one block of interleaved samples through the derivation.
-    pub fn process(&mut self, interleaved: &[f32]) -> Vec<f32> {
+    ///
+    /// Propagates channel processing, limiter, allocation, alignment, and
+    /// non-finite sample errors instead of emitting zeroed or corrupted audio.
+    pub fn process(&mut self, interleaved: &[f32]) -> R<Vec<f32>> {
         let width = self.width;
+        if interleaved.len() % width != 0 {
+            return Err("Speech boost input samples are not channel-aligned".into());
+        }
         let frames = interleaved.len() / width;
         if frames == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        let mut per_channel = vec![Vec::with_capacity(frames); width];
+        if interleaved.iter().any(|s| !s.is_finite()) {
+            return Err("Speech boost input contains a non-finite sample".into());
+        }
+        let mut per_channel = Vec::with_capacity(width);
+        for _ in 0..width {
+            let mut ch_buf = Vec::new();
+            ch_buf
+                .try_reserve_exact(frames)
+                .map_err(|e| format!("Speech boost channel buffer allocation failed: {e}"))?;
+            per_channel.push(ch_buf);
+        }
         for frame in 0..frames {
             for channel in 0..width {
                 per_channel[channel].push(interleaved[frame * width + channel]);
             }
         }
-        let mut work = vec![0.0f64; frames * width];
+        let total = frames
+            .checked_mul(width)
+            .ok_or("Speech boost output length overflow")?;
+        let mut work = Vec::new();
+        work.try_reserve_exact(total)
+            .map_err(|e| format!("Speech boost output buffer allocation failed: {e}"))?;
+        work.resize(total, 0.0);
         for (index, channel) in self.channels.iter_mut().enumerate() {
-            if let Ok(boosted) = channel.process_f64(&per_channel[index]) {
-                for (frame, value) in boosted.iter().enumerate() {
-                    work[frame * width + index] = *value;
-                }
+            let boosted = channel.process_f64(&per_channel[index])?;
+            for (frame, value) in boosted.iter().enumerate() {
+                work[frame * width + index] = *value;
             }
         }
-        let _ = self.limiter.process_interleaved(&mut work);
-        work.into_iter().map(|v| v as f32).collect()
+        self.limiter.process_interleaved(&mut work)?;
+        if self.residual_limiter.enabled {
+            for value in &mut work {
+                *value = f64::from(*value as f32);
+            }
+            self.residual_limiter.process_interleaved(&mut work)?;
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(total)
+            .map_err(|e| format!("Speech boost output conversion allocation failed: {e}"))?;
+        for value in work {
+            let sample = value as f32;
+            if !sample.is_finite() {
+                return Err("Speech boost produced a non-finite sample".into());
+            }
+            out.push(sample);
+        }
+        self.residual_guard.process_interleaved(&mut out)?;
+        if out.iter().any(|s| !s.is_finite()) {
+            return Err("Speech boost residual guard produced a non-finite sample".into());
+        }
+        Ok(out)
     }
 
-    /// Drain any frames held in the peak limiter's look-ahead delay line at
-    /// end-of-stream.
-    pub fn flush(&mut self) -> Vec<f32> {
-        match self.limiter.flush() {
-            Ok(tail) => tail.into_iter().map(|v| v as f32).collect(),
-            Err(_) => Vec::new(),
+    /// Drain any frames held in the peak limiter and residual true-peak
+    /// corrector delay lines at end-of-stream.
+    pub fn flush(&mut self) -> R<Vec<f32>> {
+        let mut stage1 = self.limiter.flush()?;
+        if self.residual_limiter.enabled {
+            for value in &mut stage1 {
+                *value = f64::from(*value as f32);
+            }
+            if !stage1.is_empty() {
+                self.residual_limiter.process_interleaved(&mut stage1)?;
+            }
+            let stage2_tail = self.residual_limiter.flush()?;
+            stage1
+                .try_reserve(stage2_tail.len())
+                .map_err(|e| format!("Speech boost residual flush allocation failed: {e}"))?;
+            stage1.extend_from_slice(&stage2_tail);
         }
+        let mut out = Vec::new();
+        out.try_reserve_exact(stage1.len())
+            .map_err(|e| format!("Speech boost flush output allocation failed: {e}"))?;
+        for value in stage1 {
+            let sample = value as f32;
+            if !sample.is_finite() {
+                return Err("Speech boost flush produced a non-finite sample".into());
+            }
+            out.push(sample);
+        }
+        if self.residual_guard.enabled {
+            if !out.is_empty() {
+                self.residual_guard.process_interleaved(&mut out)?;
+            }
+            let guard_tail = self.residual_guard.flush()?;
+            out.try_reserve(guard_tail.len())
+                .map_err(|e| format!("Speech boost residual guard flush allocation failed: {e}"))?;
+            out.extend_from_slice(&guard_tail);
+        }
+        if out.iter().any(|s| !s.is_finite()) {
+            return Err("Speech boost flush produced a non-finite sample".into());
+        }
+        Ok(out)
     }
 }
 
@@ -1326,8 +1617,8 @@ mod tests {
             .collect();
         let mut stream = SpeechBoostStream::new(&settings, 48_000, 2).unwrap();
         let delay = stream.latency() * 2;
-        let mut live = stream.process(&interleaved);
-        live.extend(stream.flush());
+        let mut live = stream.process(&interleaved).unwrap();
+        live.extend(stream.flush().unwrap());
         let aligned = &live[delay..delay + interleaved.len()];
         let source = Soundtrack::new(48_000, 2, interleaved);
         let (offline, _) = boost(&source, &settings).unwrap();
@@ -1570,5 +1861,174 @@ mod tests {
         };
         let error = validate(&settings, 48_000).unwrap_err();
         assert!(error.contains("Nyquist"), "{error}");
+    }
+
+    #[test]
+    fn live_stream_applies_residual_true_peak_correction_matching_offline_ceiling() {
+        let rate: u32 = 48_000;
+        let frames = (rate * 2) as usize;
+        // Real loud stereo speech + abrupt full-scale step/quarter-Nyquist
+        // transitions that cause a rapid gain step in a single limiter pass,
+        // provoking residual 8x inter-sample true-peak overshoot above ceiling.
+        let mut interleaved = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f64 / f64::from(rate);
+            let syllabic = 0.25 + 0.75 * (2.0 * std::f64::consts::PI * 5.0 * t).sin().abs();
+            let speech = 0.55 * (2.0 * std::f64::consts::PI * 1_150.0 * t).sin()
+                + 0.45 * (2.0 * std::f64::consts::PI * 2_050.0 * t).sin();
+            let phase = i % 2_400;
+            let transient = if (100..124).contains(&phase) {
+                // Alternating half-cycle square burst right at fs/4..fs/2
+                match phase % 4 {
+                    0 | 1 => 0.98,
+                    _ => -0.98,
+                }
+            } else if phase == 124 || phase == 126 {
+                0.99
+            } else if phase == 125 || phase == 127 {
+                -0.99
+            } else {
+                0.0
+            };
+            let l = (speech * syllabic * 0.85 + transient).clamp(-1.0, 1.0) as f32;
+            let r = (speech * syllabic * 0.82 - transient * 0.95).clamp(-1.0, 1.0) as f32;
+            interleaved.push(l);
+            interleaved.push(r);
+        }
+
+        // First verify the single-pass limiter alone DOES retain residual true-peak
+        // overshoot when lookahead is 0 and release is fast (open-band trim so the
+        // full-bandwidth transient reaches the limiter unattenuated).
+        let harsh_settings = SpeechBoostSettings {
+            boost_db: 0.0,
+            reduction_db: 0.0,
+            band_low_hz: 0.0,
+            band_high_hz: 0.0,
+            trim_db: 18.0,
+            ceiling_db: -1.0,
+            limiter_lookahead_ms: 0.0,
+            limiter_attack_ms: 20.0,
+            limiter_release_ms: 0.2,
+            ..SpeechBoostSettings::default()
+        };
+        let ceiling_amp = 10f64.powf(harsh_settings.ceiling_db / 20.0);
+        {
+            let mut single_pass_ch0 = SpeechBoostChannel::try_new(&harsh_settings, rate, None).unwrap();
+            let mut single_pass_ch1 = SpeechBoostChannel::try_new(&harsh_settings, rate, None).unwrap();
+            let left: Vec<f32> = interleaved.iter().step_by(2).copied().collect();
+            let right: Vec<f32> = interleaved.iter().skip(1).step_by(2).copied().collect();
+            let b0 = single_pass_ch0.process_f64(&left).unwrap();
+            let b1 = single_pass_ch1.process_f64(&right).unwrap();
+            let mut work = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                work.push(b0[i]);
+                work.push(b1[i]);
+            }
+            let mut single_limiter = SpeechBoostLimiter::try_new(&harsh_settings, rate, 2).unwrap();
+            single_limiter.process_interleaved(&mut work).unwrap();
+            let tail = single_limiter.flush().unwrap();
+            work.extend_from_slice(&tail);
+            let single_pcm: Vec<f32> = work.into_iter().map(|v| v as f32).collect();
+            let (_, single_tp) = measure_pcm_peaks(&single_pcm, 2);
+            assert!(
+                single_tp > ceiling_amp,
+                "expected single-pass limiter to retain residual true-peak overshoot on harsh transient ({:.3} dBTP <= {:.3} dBTP)",
+                decibels(single_tp),
+                harsh_settings.ceiling_db
+            );
+        }
+
+        // Now verify SpeechBoostStream holds true peak strictly under ceiling_db
+        // across both harsh settings and default settings and arbitrary chunk sizes.
+        for settings in [
+            harsh_settings,
+            SpeechBoostSettings::default(),
+            SpeechBoostSettings {
+                boost_db: 12.0,
+                ceiling_db: -3.0,
+                ..SpeechBoostSettings::default()
+            },
+        ] {
+            let mut stream_chunked = SpeechBoostStream::new(&settings, rate, 2).unwrap();
+            let mut chunked_out = Vec::new();
+            let chunk_sizes = [128usize, 333, 512, 1024, 257];
+            let mut offset = 0usize;
+            let mut idx = 0usize;
+            while offset < interleaved.len() {
+                let take = (chunk_sizes[idx % chunk_sizes.len()] * 2).min(interleaved.len() - offset);
+                chunked_out.extend(stream_chunked.process(&interleaved[offset..offset + take]).unwrap());
+                offset += take;
+                idx += 1;
+            }
+            chunked_out.extend(stream_chunked.flush().unwrap());
+
+            let expected_len = interleaved.len() + stream_chunked.latency() * 2;
+            assert_eq!(chunked_out.len(), expected_len);
+
+            let (peak, true_peak) = measure_pcm_peaks(&chunked_out, 2);
+            assert!(
+                decibels(peak) <= settings.ceiling_db + 1e-3,
+                "live sample peak {:.4} dBFS exceeded ceiling {:.2} dB",
+                decibels(peak),
+                settings.ceiling_db
+            );
+            assert!(
+                decibels(true_peak) <= settings.ceiling_db + 1e-3,
+                "live true peak {:.4} dBTP exceeded ceiling {:.2} dB",
+                decibels(true_peak),
+                settings.ceiling_db
+            );
+
+            // Chunk-boundary invariance: single-block streaming must match chunked streaming.
+            let mut stream_whole = SpeechBoostStream::new(&settings, rate, 2).unwrap();
+            let mut whole_out = stream_whole.process(&interleaved).unwrap();
+            whole_out.extend(stream_whole.flush().unwrap());
+            assert_eq!(chunked_out, whole_out, "streaming output must not depend on block boundaries");
+        }
+    }
+
+    #[test]
+    fn live_stream_propagates_channel_limiter_and_flush_errors() {
+        let settings = SpeechBoostSettings::default();
+        let mut stream = SpeechBoostStream::new(&settings, 48_000, 2).unwrap();
+
+        // 1. Unaligned input must error instead of truncating silently.
+        let unaligned_err = stream.process(&[0.1f32, 0.2, 0.3]).unwrap_err();
+        assert!(unaligned_err.contains("aligned"), "{unaligned_err}");
+
+        // 2. Non-finite samples on any channel must propagate an error instead of
+        //    leaving that channel zeroed or emitting corrupted audio.
+        let nan_err = stream.process(&[0.1f32, f32::NAN, 0.2, 0.2]).unwrap_err();
+        assert!(nan_err.contains("non-finite"), "{nan_err}");
+        let inf_err = stream.process(&[f32::INFINITY, 0.1, 0.2, 0.2]).unwrap_err();
+        assert!(inf_err.contains("non-finite"), "{inf_err}");
+
+        // 3. Direct channel and limiter error checks.
+        let mut ch = SpeechBoostChannel::try_new(&settings, 48_000, None).unwrap();
+        assert!(ch.process_f64(&[0.1, f32::NAN]).is_err());
+
+        let mut lim = SpeechBoostLimiter::try_new(&settings, 48_000, 2).unwrap();
+        assert!(lim.process_interleaved(&mut [0.1, 0.2, 0.3]).is_err());
+        assert!(lim.process_interleaved(&mut [0.1, f64::NAN]).is_err());
+
+        // 4. Flush must propagate limiter/guard errors instead of returning an empty tail.
+        let mut corrupted_flush = SpeechBoostStream::new(&settings, 48_000, 2).unwrap();
+        corrupted_flush.process(&[0.2f32; 64]).unwrap();
+        corrupted_flush.limiter.delay_lines[0].push_back(f64::NAN);
+        let flush_err = corrupted_flush.flush().unwrap_err();
+        assert!(flush_err.contains("non-finite"), "{flush_err}");
+
+        let mut corrupted_guard = SpeechBoostStream::new(&settings, 48_000, 2).unwrap();
+        corrupted_guard.process(&[0.2f32; 64]).unwrap();
+        corrupted_guard.residual_guard.samples.push_back(f32::NAN);
+        let guard_flush_err = corrupted_guard.flush().unwrap_err();
+        assert!(guard_flush_err.contains("non-finite"), "{guard_flush_err}");
+
+        // 5. Scoped failure isolation: a fresh stream still processes cleanly after errors.
+        let mut healthy = SpeechBoostStream::new(&settings, 48_000, 2).unwrap();
+        let good = healthy.process(&[0.1f32; 256]).unwrap();
+        let tail = healthy.flush().unwrap();
+        assert_eq!(good.len(), 256);
+        assert_eq!(tail.len(), healthy.latency() * 2);
     }
 }

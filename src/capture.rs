@@ -1244,7 +1244,7 @@ pub fn start_capture_with_container(
             if let Some(cap) = extra {
                 let pcm = cap.read_stereo_48k_pcm();
                 if !pcm.is_empty() {
-                    let _ = sink.push_extra_audio_i16_le(idx, &pcm);
+                    sink.push_extra_audio_i16_le(idx, &pcm)?;
                 }
             }
         }
