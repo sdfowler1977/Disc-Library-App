@@ -3812,12 +3812,6 @@ pub use disc_library::{
 #[path = "../src/captions_operation.rs"]
 mod captions_operation;
 #[cfg(windows)]
-#[path = "../src/stream_ingest.rs"]
-mod stream_ingest;
-#[cfg(windows)]
-#[path = "../src/video_capture_device.rs"]
-mod video_capture_device;
-#[cfg(windows)]
 #[path = "../src/caption_burn_in.rs"]
 mod caption_burn_in;
 
