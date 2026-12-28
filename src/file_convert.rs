@@ -3997,6 +3997,7 @@ mod tests {
         let source = make_sample_mp4(&data.path, "Feature.mp4");
         let mut cfg = crate::queue::Config::load();
         cfg.dest = data.path.join("movies").to_string_lossy().into_owned();
+        fs::create_dir(&cfg.dest).unwrap();
         cfg.height = 0;
         cfg.hw = false;
         cfg.eject = true;

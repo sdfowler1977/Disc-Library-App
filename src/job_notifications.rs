@@ -94,8 +94,12 @@ impl Preferences {
         Self::parse(prefs)
     }
 
-    fn load(dir: &Path) -> Result<Self> {
-        let bytes = match fs::read(dir.join("studio.json")) {
+    pub fn load(dir: &Path) -> Result<Self> {
+        let path = dir.join("studio.json");
+        if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+            return Err("Notification settings require a regular settings file".into());
+        }
+        let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(e.to_string()),
@@ -282,13 +286,36 @@ pub fn conversion<T>(source: &Path, outcome: &Result<T>) {
 }
 
 pub fn disc(input: &Value, outcome: &Result<Value>) {
-    let name = ["source", "output", "image", "device", "path", "input"]
-        .iter()
-        .find_map(|&k| input[k].as_str())
-        .unwrap_or("Disc");
-    let event = match outcome {
-        Err(e) if e.eq_ignore_ascii_case("cancelled") || e == "Stopped by user" => return,
+    let name = [
+        "source",
+        "output",
+        "image",
+        "device",
+        "path",
+        "input",
+        "output_dir",
+    ]
+    .iter()
+    .find_map(|&k| input[k].as_str())
+    .unwrap_or("Disc");
+    let Some(event) = disc_event(input, outcome) else {
+        return;
+    };
+    finished(
+        Kind::Disc,
+        event,
+        name,
+        None,
+        input["action"].as_str().unwrap_or("dump"),
+    );
+}
+
+fn disc_event(input: &Value, outcome: &Result<Value>) -> Option<Event> {
+    Some(match outcome {
+        Err(e) if e.eq_ignore_ascii_case("cancelled") || e == "Stopped by user" => return None,
         Err(_) => Event::Failure,
+        // Audio extraction reports per-track failures in a successful response.
+        Ok(v) if matches!(v["status"].as_str(), Some("partial" | "failed")) => Event::Failure,
         Ok(v)
             if v["matched"] == false
                 || (v["verified"] == false
@@ -297,14 +324,7 @@ pub fn disc(input: &Value, outcome: &Result<Value>) {
             Event::Failure
         }
         Ok(_) => Event::Success,
-    };
-    finished(
-        Kind::Disc,
-        event,
-        name,
-        None,
-        input["action"].as_str().unwrap_or("Disc"),
-    );
+    })
 }
 
 fn folder(dir: &Path) -> Result<PathBuf> {
@@ -409,6 +429,26 @@ pub fn clear(dir: &Path) -> Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_disc_results_and_failed_verification_are_failures() {
+        for status in ["partial", "failed"] {
+            assert_eq!(
+                disc_event(&json!({"action":"rip"}), &Ok(json!({"status":status}))),
+                Some(Event::Failure)
+            );
+        }
+        let skipped = json!({"action":"master_iso","verify_after_burn":false});
+        let failed = Ok(json!({"verified":false}));
+        assert_eq!(disc_event(&skipped, &failed), Some(Event::Success));
+        let verify = json!({"action":"verify"});
+        assert_eq!(disc_event(&verify, &failed), Some(Event::Failure));
+        assert_eq!(
+            disc_event(&verify, &Ok(json!({"matched":false}))),
+            Some(Event::Failure)
+        );
+        assert_eq!(disc_event(&verify, &Err("cancelled".into())), None);
+    }
 
     #[test]
     fn quiet_periods_use_local_half_open_minutes_including_overnight() {

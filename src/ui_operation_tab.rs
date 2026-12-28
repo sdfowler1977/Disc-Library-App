@@ -9500,8 +9500,12 @@ fn operation_result_lines(
                     }
                 }
                 _ => {
-                    lines.push(format!("{} notifications   ·   Newest first   ·   Desktop {}   ·   Sound {}",
-                        resp["total"], switch("desktop"), switch("sound")));
+                    let status = if resp["settings_unavailable"] == true {
+                        "Settings unavailable".to_owned()
+                    } else {
+                        format!("Desktop {}   ·   Sound {}", switch("desktop"), switch("sound"))
+                    };
+                    lines.push(format!("{} notifications   ·   Newest first   ·   {status}", resp["total"]));
                     if resp["unreadable"].as_u64().unwrap_or(0) > 0 {
                         lines.push(format!("Warning: {} entries could not be read", resp["unreadable"]));
                     }
@@ -18032,7 +18036,7 @@ impl App {
         if crate::planner::media_steps(&probe).is_ok() {
             self.btn(c, x + 366, submit_y, 150, 40, "op:step", "Add step", 0);
         }
-        if !self.operation.steps.is_empty() {
+        if !self.operation.steps.is_empty() && self.operation.kind != "job_notifications" {
             self.btn(
                 c,
                 x + 524,
@@ -18044,7 +18048,7 @@ impl App {
                 0,
             );
         }
-        if self.operation.kind != "photo_slideshow" {
+        if !matches!(self.operation.kind, "photo_slideshow" | "job_notifications") {
             self.btn(c, x + 708, submit_y, 130, 40, "op:steps-open", &format!("Steps · {}", self.operation.steps.len()), 0);
         }
         let result_y = submit_y + 48;
@@ -19644,13 +19648,19 @@ mod operation_tests {
         let mut canvas = Canvas::new(1200, 750);
         let snapshot = |canvas: &mut Canvas, name: &str| {
             if let Some(dir) = std::env::var_os("DISC_NOTIFICATION_SNAPSHOTS") {
-                fs::write(PathBuf::from(dir).join(name),
-                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+                fs::write(
+                    PathBuf::from(dir).join(name),
+                    crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+                )
+                .unwrap();
             }
         };
         app.page = Page::Main;
         app.draw(&mut canvas);
-        assert!(app.hits.iter().any(|hit|hit.action == "op:notifications"));
+        let button = app.hits.iter().find(|hit| hit.action == "op:notifications").unwrap();
+        let tabs = app.hits.iter().find(|hit| hit.action == "tab0").unwrap();
+        assert!(button.x + button.w < tabs.x);
+        assert_eq!(disc_library::ui_font::fit_text("Notifications", button.w - 8, 13, true), "Notifications");
         snapshot(&mut canvas, "queue.png");
         app.action("op:notifications").unwrap();
         wait_for_operation(&mut app, &mut canvas);
@@ -19658,62 +19668,78 @@ mod operation_tests {
         assert_eq!(app.operation.last_response.as_ref().unwrap()["total"], 0);
         app.action("op:action:configure").unwrap();
         app.draw(&mut canvas);
-        for key in ["op:toggle:success","op:toggle:failure","op:toggle:desktop","op:toggle:sound",
-            "op:toggle:quiet_enabled","op:field:quiet_start","op:field:quiet_end","op:execute"] {
-            assert!(app.hits.iter().any(|h|h.action==key),"{key}");
+        assert!(!app.hits.iter().any(|hit| hit.action == "op:steps-open"));
+        for key in [
+            "op:toggle:success",
+            "op:toggle:failure",
+            "op:toggle:desktop",
+            "op:toggle:sound",
+            "op:toggle:quiet_enabled",
+            "op:field:quiet_start",
+            "op:field:quiet_end",
+            "op:execute",
+        ] {
+            assert!(app.hits.iter().any(|h| h.action == key), "{key}");
         }
         for key in ["desktop", "sound", "quiet_enabled"] {
             app.action(&format!("op:toggle:{key}")).unwrap();
         }
-        for field in ["quiet_start","quiet_end"] {
+        for field in ["quiet_start", "quiet_end"] {
             app.action(&format!("op:field:{field}")).unwrap();
             app.input("21:45");
         }
-        #[cfg(target_os="linux")]
+        #[cfg(target_os = "linux")]
         {
             app.action("op:field:bus_timeout_ms").unwrap();
             app.input("4500");
         }
-        execute(&mut app,&mut canvas);
-        let prefs = disc_library::job_notifications::Preferences::resolve(&app.studio_settings).unwrap();
-        assert!(prefs.desktop && prefs.sound && prefs.quiet_enabled, "{}",app.operation.result);
-        assert_eq!(prefs.quiet_start,"21:45");
-        assert_eq!(prefs.quiet_end,"21:45");
-        #[cfg(target_os="linux")]
-        assert_eq!(prefs.bus_timeout_ms,4500);
-        snapshot(&mut canvas,"preferences.png");
+        execute(&mut app, &mut canvas);
+        let prefs =
+            disc_library::job_notifications::Preferences::resolve(&app.studio_settings).unwrap();
+        assert!(
+            prefs.desktop && prefs.sound && prefs.quiet_enabled,
+            "{}",
+            app.operation.result
+        );
+        assert_eq!(prefs.quiet_start, "21:45");
+        assert_eq!(prefs.quiet_end, "21:45");
+        #[cfg(target_os = "linux")]
+        assert_eq!(prefs.bus_timeout_ms, 4500);
+        snapshot(&mut canvas, "preferences.png");
         let input = data.path.join("Lecture.wav");
         let output = data.path.join("Lecture.flac");
         let pcm: Vec<i32> = (0..4800).map(|i| (i * 119 % 30000) - 15000).collect();
-        crate::file_convert::write_wav(&input,48000,1,16,&pcm).unwrap();
-        let request = crate::file_convert::ConvertRequest::new(input,output.clone());
-        crate::file_convert::convert_file(&request, |_|Ok(())).unwrap();
+        crate::file_convert::write_wav(&input, 48000, 1, 16, &pcm).unwrap();
+        let request = crate::file_convert::ConvertRequest::new(input, output.clone());
+        crate::file_convert::convert_file(&request, |_| Ok(())).unwrap();
         let file = fs::read(&output).unwrap();
         assert_eq!(file[4], 0x80, "only STREAMINFO precedes the audio");
-        assert_eq!(crate::file_convert::decode_flac(&file).unwrap().3,pcm);
+        assert_eq!(crate::file_convert::decode_flac(&file).unwrap().3, pcm);
         let broken = data.path.join("Truncated.wav");
-        fs::write(&broken,b"RIFF").unwrap();
-        let bad = crate::file_convert::ConvertRequest::new(broken,data.path.join("bad.flac"));
-        assert!(crate::file_convert::convert_file(&bad, |_|Ok(())).is_err());
+        fs::write(&broken, b"RIFF").unwrap();
+        let bad = crate::file_convert::ConvertRequest::new(broken, data.path.join("bad.flac"));
+        assert!(crate::file_convert::convert_file(&bad, |_| Ok(())).is_err());
         app.action("op:action:history").unwrap();
-        wait_for_operation(&mut app,&mut canvas);
+        wait_for_operation(&mut app, &mut canvas);
         let response = app.operation.last_response.as_ref().unwrap();
-        assert_eq!(response["total"],2);
-        let lines = operation_result_lines("job_notifications",Some(response),"").unwrap().0;
+        assert_eq!(response["total"], 2);
+        let lines = operation_result_lines("job_notifications", Some(response), "")
+            .unwrap()
+            .0;
         assert!(lines[1].contains("failed") && lines[1].contains("Truncated.wav"));
         assert!(lines[2].contains("Quiet hours") && lines[2].contains("Lecture.wav"));
-        snapshot(&mut canvas,"history.png");
+        snapshot(&mut canvas, "history.png");
         app.action("op:action:clear").unwrap();
-        execute(&mut app,&mut canvas);
+        execute(&mut app, &mut canvas);
         assert!(app.operation.result.contains("confirm_clear"));
         app.action("op:toggle:confirm_clear").unwrap();
-        execute(&mut app,&mut canvas);
-        assert_eq!(app.operation.last_response.as_ref().unwrap()["cleared"],2);
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["cleared"], 2);
         assert!(!app.operation.effective_bool("confirm_clear"));
         assert!(output.is_file());
         app.action("op:action:configure").unwrap();
         assert!(app.operation.effective_bool("desktop"));
-        assert_eq!(app.operation.notice_defaults["quiet_start"],"21:45");
+        assert_eq!(app.operation.notice_defaults["quiet_start"], "21:45");
     }
 
     #[test]

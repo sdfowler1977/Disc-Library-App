@@ -10720,9 +10720,12 @@ pub(crate) fn streaming_outputs_operation_with_studio(
 }
 
 fn notification_operation(input: &Value) -> R<Value> {
-    use disc_library::job_notifications::{self, Preferences};
     use crate::settings_registry::SettingValue;
-    let mut fields = input.as_object().ok_or("Expected notification fields")?.clone();
+    use disc_library::job_notifications::{self, Preferences};
+    let mut fields = input
+        .as_object()
+        .ok_or("Expected notification fields")?
+        .clone();
     let action = fields.remove("action").unwrap_or_else(|| json!("history"));
     let dir = crate::queue::home();
     let mut report = match action.as_str() {
@@ -10732,7 +10735,10 @@ fn notification_operation(input: &Value) -> R<Value> {
             let mut settings = runtime_settings()?;
             for (field, value) in fields {
                 let key = format!("job_notifications.{field}");
-                let kind = settings.descriptor(&key).ok_or("Unknown notification setting")?.kind;
+                let kind = settings
+                    .descriptor(&key)
+                    .ok_or("Unknown notification setting")?
+                    .kind;
                 let value = SettingValue::from_json(&value, kind).map_err(|e| e.to_string())?;
                 settings.set_user(&key, value).map_err(|e| e.to_string())?;
             }
@@ -10742,19 +10748,35 @@ fn notification_operation(input: &Value) -> R<Value> {
         }
         Some("history") => {
             let count = |key: &str| -> R<usize> {
-                fields.get(key).map_or(Ok(0), |v| v.as_u64().and_then(|n| n.try_into().ok())
-                    .ok_or_else(|| format!("Expected an unsigned count for {key}")))
+                fields.get(key).map_or(Ok(0), |v| {
+                    v.as_u64()
+                        .and_then(|n| n.try_into().ok())
+                        .ok_or_else(|| format!("Expected an unsigned count for {key}"))
+                })
             };
-            if fields.keys().any(|k| !matches!(k.as_str(), "offset" | "limit")) {
+            if fields
+                .keys()
+                .any(|k| !matches!(k.as_str(), "offset" | "limit"))
+            {
                 return Err("History accepts only offset and limit".into());
             }
             let mut history = job_notifications::history(&dir, count("offset")?, count("limit")?)?;
-            history["settings"] = json!(Preferences::resolve(&runtime_settings()?)?);
+            // Already published results remain available even if the settings
+            // document becomes unreadable between jobs.
+            match Preferences::load(&dir) {
+                Ok(settings) => history["settings"] = json!(settings),
+                Err(_) => history["settings_unavailable"] = json!(true),
+            }
             history
         }
-        Some("clear") if fields.len() == 1 && fields.get("confirm_clear") == Some(&Value::Bool(true)) =>
-            json!({"cleared":job_notifications::clear(&dir)?}),
-        Some("clear") => return Err("Clearing notification history requires confirm_clear=true".into()),
+        Some("clear")
+            if fields.len() == 1 && fields.get("confirm_clear") == Some(&Value::Bool(true)) =>
+        {
+            json!({"cleared":job_notifications::clear(&dir)?})
+        }
+        Some("clear") => {
+            return Err("Clearing notification history requires confirm_clear=true".into())
+        }
         _ => return Err("Choose history, configure or clear".into()),
     };
     report["operation"] = json!("job_notifications");

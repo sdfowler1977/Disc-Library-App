@@ -27,6 +27,7 @@ impl Library {
     }
     fn cli(&self, args: &[&str], success: bool) -> Output {
         let result = Command::new(env!("CARGO_BIN_EXE_disc-library"))
+            .current_dir(&self.0)
             .env("DISC_LIBRARY_DATA", &self.0)
             .env(
                 "DBUS_SESSION_BUS_ADDRESS",
@@ -153,6 +154,38 @@ fn conversions_survive_desktop_and_history_failures_and_respect_quiet_hours() {
 }
 
 #[test]
+fn damaged_preferences_keep_jobs_and_local_history_available() {
+    let lib = Library::new("preferences");
+    let path = lib.0.join("studio.json");
+    let source = lib.sample("Session.flac");
+    let dest = lib.0.join("Preview.wav");
+    fs::write(&path, r#"{"overrides":{"job_notifications.desktop":true,"job_notifications.quiet_start":"invalid"}}"#).unwrap();
+    lib.cli(
+        &[
+            "--convert",
+            source.to_str().unwrap(),
+            dest.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(&fs::read(dest).unwrap()[..4], b"RIFF");
+    let history = lib.history();
+    assert_eq!(history["settings_unavailable"], true);
+    let item = &history["entries"][0];
+    assert_eq!(item["event"], "success");
+    assert_eq!(item["delivery"], "settings_unavailable");
+    assert_eq!(item["sound_requested"], false);
+    fs::write(
+        &path,
+        r#"{"overrides":{"job_notifications.success":false,"compute.parallel_encodes":"invalid"}}"#,
+    )
+    .unwrap();
+    let history = lib.history();
+    assert_eq!(history["settings"]["success"], false);
+    assert_eq!(history["total"], 1);
+}
+
+#[test]
 fn served_disc_jobs_emit_once_and_refusals_stay_scoped() {
     let lib = Library::new("served");
     let source = lib.sample("Sound.flac");
@@ -233,6 +266,42 @@ fn served_disc_jobs_emit_once_and_refusals_stay_scoped() {
     assert_eq!(cleared["cleared"], 3);
     assert_eq!(fs::read(iso).unwrap(), image);
     assert_eq!(lib.history()["total"], 0);
+}
+
+#[test]
+fn local_cue_sheet_is_verified_and_ripped_once_per_job() {
+    let lib = Library::new("cue");
+    let source = lib.sample("Recording.flac");
+    let audio = lib.0.join("Recording.wav");
+    lib.cli(&["--convert", path(&source), path(&audio)], true);
+    let master = json!({"output":"Album.cue","tracks":[{"source":audio,"title":"Recording"}]});
+    let made = lib.json(&["--disc-mastering", "author_cdda", &master.to_string()]);
+    assert_eq!(made["verified"], true);
+    let info = lib.json(&["--cd-rip", r#"{"action":"inspect","source":"Album.cue"}"#]);
+    assert_eq!(info["action"], "inspect");
+    assert_eq!(lib.history()["total"], 2);
+    let rip = json!({"action":"rip","source":"Album.cue","output_dir":lib.0.join("library"),"output_format":"wav"});
+    let result = lib.json(&["--cd-rip", &rip.to_string()]);
+    assert_eq!(result["written"], 1);
+    let album = Path::new(result["output_dir"].as_str().unwrap());
+    let track = album.join("01 - Recording.wav");
+    let bytes = fs::read(&track).unwrap();
+    assert_eq!(&bytes[..4], b"RIFF");
+    assert!(bytes.len() > 9600);
+    lib.cli(&["--cd-rip", &rip.to_string()], false);
+    assert_eq!(fs::read(&track).unwrap(), bytes);
+    let history = lib.history();
+    assert_eq!(history["total"], 4);
+    for (index, phase) in ["rip", "rip", "author_cdda"].iter().enumerate() {
+        let entry = &history["entries"][index];
+        assert_eq!(entry["kind"], "disc");
+        assert_eq!(entry["phase"], *phase);
+        assert_eq!(
+            entry["event"],
+            if index == 0 { "failure" } else { "success" }
+        );
+        assert_eq!(entry["name"], "Album.cue");
+    }
 }
 
 #[test]
