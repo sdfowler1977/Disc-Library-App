@@ -284,6 +284,7 @@ pub struct Ffv1Config {
     pub bits_per_sample: u8,
     pub log2_h_chroma_subsample: u8,
     pub log2_v_chroma_subsample: u8,
+    pub alpha_plane: bool,
     pub num_h_slices: u32,
     pub num_v_slices: u32,
 }
@@ -298,6 +299,22 @@ impl Ffv1Config {
             bits_per_sample: 8,
             log2_h_chroma_subsample: 1,
             log2_v_chroma_subsample: 1,
+            alpha_plane: false,
+            num_h_slices,
+            num_v_slices,
+        }
+    }
+
+    pub fn yuva444p_8bit(width: usize, height: usize) -> Self {
+        let num_h_slices = if width >= 64 { 2 } else { 1 };
+        let num_v_slices = if height >= 64 { 2 } else { 1 };
+        Self {
+            width,
+            height,
+            bits_per_sample: 8,
+            log2_h_chroma_subsample: 0,
+            log2_v_chroma_subsample: 0,
+            alpha_plane: true,
             num_h_slices,
             num_v_slices,
         }
@@ -318,7 +335,7 @@ impl Ffv1Config {
         rc.put_symbol(&mut st, i32::from(self.log2_h_chroma_subsample), false);
         rc.put_symbol(&mut st, i32::from(self.log2_v_chroma_subsample), false);
         b = 128;
-        rc.put_rac(&mut b, false); // alpha_plane = 0
+        rc.put_rac(&mut b, self.alpha_plane); // alpha_plane
         rc.put_symbol(&mut st, (self.num_h_slices - 1) as i32, false);
         rc.put_symbol(&mut st, (self.num_v_slices - 1) as i32, false);
         rc.put_symbol(&mut st, 1, false); // quant_table_count = 1
@@ -380,7 +397,7 @@ impl Ffv1Config {
         let h_sub = rd.get_symbol(&mut st, false) as u8;
         let v_sub = rd.get_symbol(&mut st, false) as u8;
         b = 128;
-        let _alpha = rd.get_rac(&mut b);
+        let alpha_plane = rd.get_rac(&mut b);
         let num_h_slices = (rd.get_symbol(&mut st, false) + 1).max(1) as u32;
         let num_v_slices = (rd.get_symbol(&mut st, false) + 1).max(1) as u32;
         let qcount = rd.get_symbol(&mut st, false).max(0) as usize;
@@ -406,6 +423,7 @@ impl Ffv1Config {
             bits_per_sample: bits,
             log2_h_chroma_subsample: h_sub,
             log2_v_chroma_subsample: v_sub,
+            alpha_plane,
             num_h_slices,
             num_v_slices,
         })
@@ -422,7 +440,14 @@ pub struct Ffv1Encoder {
 
 impl Ffv1Encoder {
     pub fn new(width: usize, height: usize) -> Self {
-        let config = Ffv1Config::yuv420p_8bit(width, height);
+        Self::from_config(Ffv1Config::yuv420p_8bit(width, height))
+    }
+
+    pub fn new_yuva444p(width: usize, height: usize) -> Self {
+        Self::from_config(Ffv1Config::yuva444p_8bit(width, height))
+    }
+
+    fn from_config(config: Ffv1Config) -> Self {
         let codec_private = config.configuration_record();
         let quant = build_quant_table(&DEFAULT_QUANT_LENGTHS);
         Self {
@@ -439,6 +464,15 @@ impl Ffv1Encoder {
 
     /// Encode one 8-bit planar YUV420p frame losslessly as an RFC 9043 FFV1 v3 keyframe.
     pub fn encode_yuv420p(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<u8> {
+        self.encode_planes(y, u, v, None)
+    }
+
+    /// Encode one 8-bit planar YUVA444p frame losslessly as an RFC 9043 FFV1 v3 keyframe.
+    pub fn encode_yuva444p(&mut self, y: &[u8], u: &[u8], v: &[u8], a: &[u8]) -> Vec<u8> {
+        self.encode_planes(y, u, v, Some(a))
+    }
+
+    fn encode_planes(&mut self, y: &[u8], u: &[u8], v: &[u8], alpha: Option<&[u8]>) -> Vec<u8> {
         let w = self.config.width;
         let h = self.config.height;
         let cw = w >> self.config.log2_h_chroma_subsample;
@@ -464,6 +498,9 @@ impl Ffv1Encoder {
                 rc.put_symbol(&mut hst, 0, false); // slice_height - 1
                 rc.put_symbol(&mut hst, 0, false); // quant_table_set_index[0] (Y)
                 rc.put_symbol(&mut hst, 0, false); // quant_table_set_index[1] (Cb/Cr)
+                if self.config.alpha_plane {
+                    rc.put_symbol(&mut hst, 0, false); // quant_table_set_index[2] (Alpha)
+                }
                 rc.put_symbol(&mut hst, 3, false); // picture_structure = progressive
                 rc.put_symbol(&mut hst, 1, false); // sar_num
                 rc.put_symbol(&mut hst, 1, false); // sar_den
@@ -477,12 +514,16 @@ impl Ffv1Encoder {
                 let cy0 = y0 >> self.config.log2_v_chroma_subsample;
                 let cy1 = y1 >> self.config.log2_v_chroma_subsample;
 
-                // SliceContent: Y plane, then Cb plane, then Cr plane
+                // SliceContent: Y plane, Cb plane, Cr plane, and optional Alpha plane
                 let mut ctx_y = vec![[128u8; CONTEXT_SIZE]; total_contexts];
                 self.encode_plane_rect(&mut rc, &mut ctx_y, y, w, x0, y0, x1 - x0, y1 - y0);
                 let mut ctx_c = vec![[128u8; CONTEXT_SIZE]; total_contexts];
                 self.encode_plane_rect(&mut rc, &mut ctx_c, u, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
                 self.encode_plane_rect(&mut rc, &mut ctx_c, v, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
+                if let (true, Some(a)) = (self.config.alpha_plane, alpha) {
+                    let mut ctx_a = vec![[128u8; CONTEXT_SIZE]; total_contexts];
+                    self.encode_plane_rect(&mut rc, &mut ctx_a, a, w, x0, y0, x1 - x0, y1 - y0);
+                }
 
                 let mut slice_bytes = rc.terminate();
                 // SliceFooter (RFC 9043 §4.9): 24-bit slice_size, 8-bit error_status, 32-bit CRC-32
@@ -552,6 +593,18 @@ pub fn decode_ffv1_frame(
     width: usize,
     height: usize,
 ) -> R<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let (y, u, v, _, _) = decode_ffv1_frame_with_alpha(codec_private, frame, width, height)?;
+    Ok((y, u, v))
+}
+
+/// Pure-Rust RFC 9043 FFV1 Version 3 decoder returning Y, Cb, Cr, optional
+/// full-resolution Alpha plane, and parsed stream configuration.
+pub fn decode_ffv1_frame_with_alpha(
+    codec_private: &[u8],
+    frame: &[u8],
+    width: usize,
+    height: usize,
+) -> R<(Vec<u8>, Vec<u8>, Vec<u8>, Option<Vec<u8>>, Ffv1Config)> {
     let config = Ffv1Config::parse_configuration_record(codec_private, width, height)?;
     let quant = build_quant_table(&DEFAULT_QUANT_LENGTHS);
     let cw = width >> config.log2_h_chroma_subsample;
@@ -563,6 +616,11 @@ pub fn decode_ffv1_frame(
     let mut y = vec![0u8; width * height];
     let mut u = vec![0u8; cw * ch];
     let mut v = vec![0u8; cw * ch];
+    let mut a = if config.alpha_plane {
+        Some(vec![0u8; width * height])
+    } else {
+        None
+    };
 
     // Walk slices backwards via SliceFooter `slice_size` (RFC 9043 §4.9) to locate all slices cleanly.
     let mut slices: Vec<&[u8]> = Vec::new();
@@ -610,6 +668,9 @@ pub fn decode_ffv1_frame(
         let sh_m1 = rd.get_symbol(&mut hst, false) as usize;
         let _q0 = rd.get_symbol(&mut hst, false);
         let _q1 = rd.get_symbol(&mut hst, false);
+        if config.alpha_plane {
+            let _q2 = rd.get_symbol(&mut hst, false);
+        }
         let _pic_struct = rd.get_symbol(&mut hst, false);
         let _sar_num = rd.get_symbol(&mut hst, false);
         let _sar_den = rd.get_symbol(&mut hst, false);
@@ -628,9 +689,13 @@ pub fn decode_ffv1_frame(
         let mut ctx_c = vec![[128u8; CONTEXT_SIZE]; total_contexts];
         decode_plane_rect(&mut rd, &quant, &mut ctx_c, &mut u, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
         decode_plane_rect(&mut rd, &quant, &mut ctx_c, &mut v, cw, cx0, cy0, cx1 - cx0, cy1 - cy0);
+        if let Some(alpha_plane) = a.as_mut() {
+            let mut ctx_a = vec![[128u8; CONTEXT_SIZE]; total_contexts];
+            decode_plane_rect(&mut rd, &quant, &mut ctx_a, alpha_plane, width, x0, y0, x1 - x0, y1 - y0);
+        }
     }
 
-    Ok((y, u, v))
+    Ok((y, u, v, a, config))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -714,5 +779,40 @@ mod tests {
         let mut tampered = packet.clone();
         tampered[4] ^= 0x01;
         assert!(decode_ffv1_frame(&enc.codec_private, &tampered, w, h).is_err());
+    }
+
+    #[test]
+    fn ffv1_v3_yuva444p_round_trip_preserves_alpha_bit_exact() {
+        let (w, h) = (64usize, 48usize);
+        let mut y = vec![0u8; w * h];
+        let mut u = vec![0u8; w * h];
+        let mut v = vec![0u8; w * h];
+        let mut a = vec![0u8; w * h];
+        for r in 0..h {
+            for c in 0..w {
+                let idx = r * w + c;
+                y[idx] = ((r * 5 + c * 9) & 0xFF) as u8;
+                u[idx] = ((80 + r * 3) & 0xFF) as u8;
+                v[idx] = ((180usize.wrapping_sub(c * 2)) & 0xFF) as u8;
+                a[idx] = if (r + c) % 3 == 0 {
+                    0
+                } else if (r + c) % 3 == 1 {
+                    128
+                } else {
+                    255
+                };
+            }
+        }
+        let mut enc = Ffv1Encoder::new_yuva444p(w, h);
+        let packet = enc.encode_yuva444p(&y, &u, &v, &a);
+        let (dy, du, dv, da, cfg) =
+            decode_ffv1_frame_with_alpha(&enc.codec_private, &packet, w, h).expect("ffv1 yuva");
+        assert!(cfg.alpha_plane);
+        assert_eq!(cfg.log2_h_chroma_subsample, 0);
+        assert_eq!(cfg.log2_v_chroma_subsample, 0);
+        assert_eq!(dy, y);
+        assert_eq!(du, u);
+        assert_eq!(dv, v);
+        assert_eq!(da.expect("alpha plane"), a);
     }
 }

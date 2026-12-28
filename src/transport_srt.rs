@@ -2415,9 +2415,8 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
 
 /// Derive a key of the stated length from a passphrase and a salt.
 ///
-/// The derivation runs the keyed hash of the message over the salt and the
-/// number of the block, once for the first round and again for every round
-/// after it, and folds the results into one another.
+/// The derivation precomputes the HMAC inner and outer hash states once for
+/// `password`, then runs every round without re-hashing the key block.
 pub fn pbkdf2_hmac_sha256(
     password: &[u8],
     salt: &[u8],
@@ -2433,8 +2432,9 @@ pub fn pbkdf2_hmac_sha256(
     let (inner_base, outer_base) = hmac_sha256_init(password);
     let mut out: Vec<u8> = Vec::with_capacity(length + 32);
     let mut block: u32 = 1;
+    let mut seeded = Vec::with_capacity(salt.len() + 4);
     while out.len() < length {
-        let mut seeded = Vec::with_capacity(salt.len() + 4);
+        seeded.clear();
         seeded.extend_from_slice(salt);
         seeded.extend_from_slice(&block.to_be_bytes());
         let mut previous = hmac_sha256_with_state(&inner_base, &outer_base, &seeded);

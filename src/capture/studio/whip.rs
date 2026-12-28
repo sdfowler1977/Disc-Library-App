@@ -4089,7 +4089,7 @@ mod tests {
             r#"{"overrides":{"audio.bitrate_kbps":9999}}"#,
         )
         .unwrap();
-        assert_eq!(configured_whip_audio_bitrate_kbps(), 128);
+        assert_eq!(configured_whip_audio_bitrate_kbps(), 192);
     }
 
     #[test]

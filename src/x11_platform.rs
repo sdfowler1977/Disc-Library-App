@@ -37,6 +37,22 @@ thread_local! {static STATE:RefCell<State>=RefCell::new(State::default());}
 pub(crate) fn state<T>(f: impl FnOnce(&mut State) -> T) -> T {
     STATE.with(|s| f(&mut s.borrow_mut()))
 }
+pub(crate) fn ensure_display() -> Option<P> {
+    let d = state(|s| s.d);
+    if !d.is_null() {
+        return Some(d);
+    }
+    let opened = ffi::safe_XOpenDisplay(null_mut());
+    if opened.is_null() {
+        None
+    } else {
+        state(|s| s.d = opened);
+        Some(opened)
+    }
+}
+pub(crate) fn display_and_window(win: H) -> (P, H) {
+    state(|s| (s.d, if win > 1 { win } else { s.window }))
+}
 pub(crate) fn create(
     title: &str,
     hidden: bool,

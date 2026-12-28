@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod comparison;
 mod output_audit;
 mod accelerator;
 mod frame_bench;
@@ -29,6 +30,7 @@ mod live_replay;
 mod drive_widgets;
 #[allow(dead_code)] mod series_widgets;
 mod color_scopes;
+mod clip_color_match;
 mod command;
 mod content_match;
 mod crash_safe_mp4;
@@ -36,6 +38,7 @@ mod container_recording;
 mod recording_recovery_prompt;
 mod queue_widgets;
 #[allow(dead_code)] mod restore_widgets;
+#[allow(dead_code)] mod live_voice_widgets;
 #[allow(dead_code)] mod disc_optical;
 mod drive_health;
 use disc_library::{legacy_intake, radio_podcast, tape_media, vhs_restore, vhs_tbc};
@@ -49,6 +52,7 @@ mod dvd_reader;
 pub use disc_library::pgs_subtitles;
 mod library;
 mod library_catalog;
+pub use disc_library::library_export;
 mod per_app_audio;
 mod game_capture;
 #[allow(dead_code)] mod mp4_mux;
@@ -98,6 +102,7 @@ mod net;
 mod network_delivery;
 mod output_projector;
 mod photo_slideshow;
+mod radio_subscriptions;
 mod projector_feed;
 mod projector_window;
 #[allow(dead_code)] mod npu_scheduler;
@@ -110,10 +115,13 @@ mod grain_dither;
 mod footage;
 mod legacy_footage;
 mod alpha_channel;
+mod webp;
+mod webp_sequence;
 mod captions_operation;
 mod midi_control_operation;
 mod edit;
 mod sound;
+mod spectral_audio_editor;
 mod picture;
 mod render;
 mod playback;
@@ -128,10 +136,11 @@ mod studio_viewport;
 mod queue;
 mod queue_device;
 mod serve_controls;
+mod watch_folder_convert_live;
 use disc_library::{denoise_grain, capture_playbooks, dispatch_shortcut, hotkey_macros, layout_scaling, recording_pause, settings_registry, stream, stream_ingest, transport_rist, transport_srt};
 use disc_library::{scaling_widgets, memory_budget};
 use disc_library::{streaming_outputs, stream_health, jpeg2000, hdr_replay_widgets, monitor_picker, studio_mixer_widgets, studio_shell, scene_transitions, timeline_edl, multicam_sync, quality_guard};
-use disc_library::{video_filters, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, cd_rip, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest};
+use disc_library::{video_filters, video_stabilizer, studio_audio_mixer, proxy_smartrender, time_remap, keyframe_motion, interchange_atoms, live_chapter_markers, media_hub, media_organizer, motion_graphics, audio_restoration, audio_track_splitter, radio_recorder, broadcast_capture, cd_rip, chroma_key, disc_mastering, render_queue, scene_collections, captions_engine, tape_audio, premiere_ingest, watch_folder_convert};
 mod ui;
 #[cfg(test)]
 #[path = "../tests/support/remote_disc.rs"]
@@ -348,8 +357,12 @@ fn main() {
         println!("{text}");
         return;
     }
-    if a.get(1).is_some_and(|s| s == "--autopilot") {
-        println!("{}", autopilot::cli(&a).unwrap_or_default());
+    if let Some(answer) = autopilot::cli(&a) {
+        println!("{answer}");
+        if answer.get("error").is_some() {
+            eprintln!("{}", answer["error"].as_str().unwrap_or_default());
+            std::process::exit(1);
+        }
         return;
     }
     if a.get(1).is_some_and(|s| s == "--scene-qc") {

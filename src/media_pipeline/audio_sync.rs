@@ -1212,7 +1212,7 @@ pub fn estimate_sync_against_reference(target: &Path, reference: &Path) -> R<Aut
     })
 }
 
-/// One-click auto-resync: estimate exact offset & drift against a
+/// One-click waveform auto-resync: estimate exact offset & drift against a
 /// reference via GCC-PHAT cross-correlation, then optionally apply losslessly.
 pub fn auto_resync_mp4_from_reference(
     target: &Path,
@@ -1491,7 +1491,7 @@ mod tests {
     }
 
     #[test]
-    fn premiere_style_auto_resync_detects_and_fixes_mp4_offset_against_reference() {
+    fn waveform_auto_resync_detects_and_fixes_mp4_offset_against_reference() {
         let dir = crate::media_pipeline::scratch_dir("disc-resync", "auto-gcc");
         let target = dir.join("out_of_sync.mp4");
         let fixed = dir.join("fixed.mp4");
