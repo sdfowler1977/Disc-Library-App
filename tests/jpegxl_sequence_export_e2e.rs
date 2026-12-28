@@ -48,6 +48,9 @@ mod footage {
         pub bit_depth: u8,
         pub has_alpha: bool,
         pub frame_count: usize,
+        pub color: disc_library::time_remap::ColorMetadata,
+        pub color_explicit: bool,
+        pub icc_profile: Option<Vec<u8>>,
     }
 
     #[derive(Debug, Clone)]
@@ -146,11 +149,17 @@ fn fixture_pictures() -> Vec<Picture> {
     (0..FRAMES).map(fixture_picture).collect()
 }
 
-/// Write a real uncompressed RGBA movie that carries an alpha channel.
+/// Write a real uncompressed RGBA movie that carries an alpha channel and
+/// optional container `colr` (`nclx` CICP and/or `rICC` ICC profile) metadata.
 ///
 /// The uncompressed format keeps every sixteen bit sample exactly, so a test
 /// that measures the export measures the export and nothing else.
-fn write_uncompressed_rgba(path: &Path, pictures: &[Picture]) {
+fn write_uncompressed_rgba_with_color(
+    path: &Path,
+    pictures: &[Picture],
+    nclx: Option<(u16, u16, u16, bool)>,
+    icc: Option<&[u8]>,
+) {
     let first = pictures.first().expect("the movie carries a picture");
     let mut writer = Mp4Writer::create(
         path,
@@ -163,6 +172,12 @@ fn write_uncompressed_rgba(path: &Path, pictures: &[Picture]) {
     .expect("the uncompressed writer starts");
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
+    if let Some((primaries, transfer, matrix, full_range)) = nclx {
+        writer.set_color_info(primaries, transfer, matrix, full_range);
+    }
+    if let Some(profile) = icc {
+        writer.set_color_icc(profile.to_vec());
+    }
     for picture in pictures {
         let mut sample = Vec::with_capacity(picture.pixels().len() * 8);
         for (index, colour) in picture.pixels().iter().enumerate() {
@@ -181,6 +196,44 @@ fn write_uncompressed_rgba(path: &Path, pictures: &[Picture]) {
             .expect("the uncompressed frame is written");
     }
     writer.finish().expect("the uncompressed movie is closed");
+}
+
+fn write_uncompressed_rgba(path: &Path, pictures: &[Picture]) {
+    write_uncompressed_rgba_with_color(path, pictures, None, None);
+}
+
+/// Builds a valid minimal ICC v4 RGB display profile for E2E regression tests.
+fn build_e2e_icc_profile(platform: &[u8; 4], description: &str) -> Vec<u8> {
+    let mut tag_data = Vec::new();
+    tag_data.extend_from_slice(b"desc");
+    tag_data.extend_from_slice(&0u32.to_be_bytes());
+    let desc_bytes = description.as_bytes();
+    tag_data.extend_from_slice(&((desc_bytes.len() + 1) as u32).to_be_bytes());
+    tag_data.extend_from_slice(desc_bytes);
+    tag_data.push(0);
+    while tag_data.len() % 4 != 0 {
+        tag_data.push(0);
+    }
+    let total_size = 128 + 4 + 12 + tag_data.len();
+    let mut icc = vec![0u8; 128];
+    icc[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
+    icc[4..8].copy_from_slice(b"ADBE");
+    icc[8] = 4;
+    icc[9] = 0x30;
+    icc[12..16].copy_from_slice(b"mntr");
+    icc[16..20].copy_from_slice(b"RGB ");
+    icc[20..24].copy_from_slice(b"XYZ ");
+    icc[36..40].copy_from_slice(b"acsp");
+    icc[40..44].copy_from_slice(platform);
+    icc[68..80].copy_from_slice(&[0, 0, 246, 214, 0, 1, 0, 0, 0, 0, 211, 45]);
+    icc[80..84].copy_from_slice(b"ADBE");
+    icc.extend_from_slice(&1u32.to_be_bytes());
+    icc.extend_from_slice(b"desc");
+    icc.extend_from_slice(&(144u32).to_be_bytes());
+    icc.extend_from_slice(&(tag_data.len() as u32).to_be_bytes());
+    icc.extend_from_slice(&tag_data);
+    assert_eq!(icc.len(), total_size);
+    icc
 }
 
 /// The sample a sixteen bit value carries after the product scales it to an
@@ -213,6 +266,9 @@ fn command(data: &Path, args: &[&str]) -> Command {
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_BIT_DEPTH",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_QUALITY",
+        "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_COLOR_PROFILE",
+        "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_ICC_PROFILE",
+        "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_INTENSITY_TARGET",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_WORKERS",
         "DISC_LIBRARY_JPEG_XL_SEQUENCE_EXPORT_YOLO",
     ] {
@@ -643,11 +699,17 @@ fn the_served_surface_publishes_and_runs_the_operation() {
         "frame_step",
         "bit_depth",
         "quality",
+        "color_profile",
+        "icc_profile",
+        "intensity_target",
         "workers",
         "yolo",
     ] {
         assert!(properties.get(field).is_some(), "the {field} field is published");
     }
+    assert_eq!(properties["color_profile"]["type"], json!("string"));
+    assert_eq!(properties["icc_profile"]["type"], json!("string"));
+    assert_eq!(properties["intensity_target"]["type"], json!("number"));
     assert_eq!(properties["workers"]["type"], json!("integer"));
     assert_eq!(properties["yolo"]["type"], json!("boolean"));
     assert_eq!(
@@ -796,6 +858,9 @@ fn the_operations_widget_carries_the_jpeg_xl_control_and_a_valid_digest() {
         "frame_step",
         "bit_depth",
         "quality",
+        "color_profile",
+        "icc_profile",
+        "intensity_target",
         "workers",
         "yolo",
     ] {
@@ -1092,10 +1157,150 @@ impl IsoEntropy {
     }
 }
 
+struct IsoVerifiedFrame {
+    width: usize,
+    height: usize,
+    bit_depth: u32,
+    planes: Vec<Vec<u32>>,
+    colour_profile: jpegxl::ColourProfile,
+    tone_mapping: jpegxl::ToneMapping,
+}
+
+fn iso_read_enum(r: &mut IsoBitReader) -> Result<u32, String> {
+    r.u32_dist([(0, 0), (1, 0), (2, 4), (18, 6)])
+}
+
+fn iso_read_custom_xy(r: &mut IsoBitReader) -> Result<(i32, i32), String> {
+    const DIST: [(u32, u32); 4] = [
+        (0, 19),
+        (524_288, 19),
+        (1_048_576, 20),
+        (2_097_152, 21),
+    ];
+    let ux = r.u32_dist(DIST)?;
+    let uy = r.u32_dist(DIST)?;
+    let unpack = |v: u32| -> i32 { ((v >> 1) as i32) ^ -((v & 1) as i32) };
+    Ok((unpack(ux), unpack(uy)))
+}
+
+fn iso_f16_to_f32(bits: u16) -> Result<f32, String> {
+    let sign = if (bits & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (bits >> 10) & 0x1f;
+    let mant = bits & 0x03ff;
+    if exp == 31 {
+        return Err("F16 NaN or Inf".to_owned());
+    }
+    if exp == 0 {
+        Ok(sign * (f32::from(mant) / 16_777_216.0))
+    } else {
+        Ok(sign * 2.0f32.powi(i32::from(exp) - 15) * (1.0 + f32::from(mant) / 1024.0))
+    }
+}
+
+fn iso_decode_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut v = 0u64;
+    for i in 0..10 {
+        let b = *buf.get(*pos).ok_or_else(|| "truncated varint".to_owned())?;
+        *pos += 1;
+        if i == 9 {
+            if (b & 0xfe) != 0 {
+                return Err("varint overflow".to_owned());
+            }
+            v |= u64::from(b & 1) << 63;
+            return Ok(v);
+        }
+        v |= u64::from(b & 0x7f) << (7 * i);
+        if (b & 0x80) == 0 {
+            return Ok(v);
+        }
+    }
+    Err("varint too long".to_owned())
+}
+
+fn iso_unpredict_icc(enc: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let osize = iso_decode_varint(enc, &mut pos)? as usize;
+    let csize = iso_decode_varint(enc, &mut pos)? as usize;
+    let cend = pos
+        .checked_add(csize)
+        .filter(|&e| e <= enc.len())
+        .ok_or_else(|| "ICC commands OOB".to_owned())?;
+    let mut cpos = pos;
+    let mut dpos = cend;
+    let mut out = Vec::with_capacity(osize);
+    let mut hdr = [0u8; 128];
+    hdr[0..4].copy_from_slice(&(osize as u32).to_be_bytes());
+    hdr[8] = 4;
+    hdr[12..16].copy_from_slice(b"mntr");
+    hdr[16..20].copy_from_slice(b"RGB ");
+    hdr[20..24].copy_from_slice(b"XYZ ");
+    hdr[36..40].copy_from_slice(b"acsp");
+    hdr[70] = 246;
+    hdr[71] = 214;
+    hdr[73] = 1;
+    hdr[78] = 211;
+    hdr[79] = 45;
+    for i in 0..=128 {
+        if out.len() == osize {
+            if cpos != cend || dpos != enc.len() {
+                return Err("unconsumed ICC stream".to_owned());
+            }
+            return Ok(out);
+        }
+        if i == 128 {
+            break;
+        }
+        if i == 8 && out.len() >= 8 {
+            hdr[80..84].copy_from_slice(&out[4..8]);
+        }
+        if i == 41 && out.len() >= 41 {
+            if out[40] == b'A' {
+                hdr[41..44].copy_from_slice(b"PPL");
+            }
+            if out[40] == b'M' {
+                hdr[41..44].copy_from_slice(b"SFT");
+            }
+        }
+        if i == 42 && out.len() >= 42 {
+            if out[40] == b'S' && out[41] == b'G' {
+                hdr[42..44].copy_from_slice(b"I ");
+            }
+            if out[40] == b'S' && out[41] == b'U' {
+                hdr[42..44].copy_from_slice(b"NW");
+            }
+        }
+        let d = *enc.get(dpos).ok_or_else(|| "ICC header truncated".to_owned())?;
+        dpos += 1;
+        out.push(d.wrapping_add(hdr[i]));
+    }
+    let numtags = iso_decode_varint(&enc[..cend], &mut cpos)?;
+    if numtags != 0 {
+        return Err("unexpected nonzero ICC numtags".to_owned());
+    }
+    while cpos < cend {
+        let cmd = enc[cpos];
+        cpos += 1;
+        if cmd != 1 {
+            return Err(format!("unexpected ICC command {cmd}"));
+        }
+        let n = iso_decode_varint(&enc[..cend], &mut cpos)? as usize;
+        let end = dpos
+            .checked_add(n)
+            .filter(|&e| e <= enc.len())
+            .ok_or_else(|| "ICC insert OOB".to_owned())?;
+        out.extend_from_slice(&enc[dpos..end]);
+        dpos = end;
+    }
+    if dpos != enc.len() || out.len() != osize {
+        return Err("ICC output size mismatch".to_owned());
+    }
+    Ok(out)
+}
+
 /// Independently parses and decodes a JPEG XL codestream according to ISO/IEC
-/// 18181-1 (without calling `jpegxl::decode`), returning `(width, height,
-/// bit_depth, planes)`.
-fn verify_iso_jxl_codestream(bytes: &[u8]) -> Result<(usize, usize, u32, Vec<Vec<u32>>), String> {
+/// 18181-1 (without calling `jpegxl::decode`), validating headers, colour
+/// encoding, tone mapping, embedded ICC profile, and modular pixel planes.
+fn verify_iso_jxl_codestream(bytes: &[u8]) -> Result<IsoVerifiedFrame, String> {
     if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0x0A {
         return Err("invalid signature".to_owned());
     }
@@ -1117,8 +1322,18 @@ fn verify_iso_jxl_codestream(bytes: &[u8]) -> Result<(usize, usize, u32, Vec<Vec
     } as usize;
 
     // ImageMetadata
-    if r.read(1)? != 0 || r.read(1)? != 0 || r.read(1)? != 0 {
-        return Err("unexpected ImageMetadata header flags".to_owned());
+    if r.read(1)? != 0 {
+        return Err("unexpected all_default ImageMetadata".to_owned());
+    }
+    let extra_fields = r.read(1)? != 0;
+    if extra_fields {
+        let _orientation = r.read(3)?;
+        if r.read(1)? != 0 || r.read(1)? != 0 || r.read(1)? != 0 {
+            return Err("unexpected intrinsic_size/preview/animation".to_owned());
+        }
+    }
+    if r.read(1)? != 0 {
+        return Err("unexpected floating point samples".to_owned());
     }
     let bit_depth = r.u32_dist([(8, 0), (10, 0), (12, 0), (1, 6)])?;
     let mod16 = r.read(1)? != 0;
@@ -1152,11 +1367,108 @@ fn verify_iso_jxl_codestream(bytes: &[u8]) -> Result<(usize, usize, u32, Vec<Vec
             let _alpha_associated = r.read(1)?;
         }
     }
-    if r.read(1)? != 0 || r.read(1)? != 1 || r.u64_val()? != 0 {
-        return Err("unexpected colour/extensions metadata".to_owned());
+    if r.read(1)? != 0 {
+        return Err("expected original RGB (xyb_encoded=false)".to_owned());
+    }
+    let ce_all_default = r.read(1)? != 0;
+    let mut want_icc = false;
+    let mut colour_profile = if ce_all_default {
+        jpegxl::ColourProfile::srgb()
+    } else {
+        want_icc = r.read(1)? != 0;
+        let cs = iso_read_enum(&mut r)?;
+        if cs != 0 {
+            return Err(format!("expected RGB colour_space (0), got {cs}"));
+        }
+        if want_icc {
+            jpegxl::ColourProfile::Icc(Vec::new())
+        } else {
+            let white_point = match iso_read_enum(&mut r)? {
+                1 => jpegxl::WhitePoint::D65,
+                2 => {
+                    let (x, y) = iso_read_custom_xy(&mut r)?;
+                    jpegxl::WhitePoint::Custom { x, y }
+                }
+                10 => jpegxl::WhitePoint::E,
+                11 => jpegxl::WhitePoint::Dci,
+                other => return Err(format!("unexpected white_point {other}")),
+            };
+            let primaries = match iso_read_enum(&mut r)? {
+                1 => jpegxl::Primaries::Srgb,
+                2 => jpegxl::Primaries::Custom {
+                    red: iso_read_custom_xy(&mut r)?,
+                    green: iso_read_custom_xy(&mut r)?,
+                    blue: iso_read_custom_xy(&mut r)?,
+                },
+                9 => jpegxl::Primaries::Bt2100,
+                11 => jpegxl::Primaries::P3,
+                other => return Err(format!("unexpected primaries {other}")),
+            };
+            let transfer = if r.read(1)? != 0 {
+                jpegxl::TransferFunction::Gamma(r.read(24)? as u32)
+            } else {
+                match iso_read_enum(&mut r)? {
+                    1 => jpegxl::TransferFunction::Bt709,
+                    8 => jpegxl::TransferFunction::Linear,
+                    13 => jpegxl::TransferFunction::Srgb,
+                    16 => jpegxl::TransferFunction::Pq,
+                    17 => jpegxl::TransferFunction::Dci,
+                    18 => jpegxl::TransferFunction::Hlg,
+                    other => return Err(format!("unexpected transfer_function {other}")),
+                }
+            };
+            let rendering_intent = match iso_read_enum(&mut r)? {
+                0 => jpegxl::RenderingIntent::Perceptual,
+                1 => jpegxl::RenderingIntent::Relative,
+                2 => jpegxl::RenderingIntent::Saturation,
+                3 => jpegxl::RenderingIntent::Absolute,
+                other => return Err(format!("unexpected rendering_intent {other}")),
+            };
+            jpegxl::ColourProfile::Enumerated {
+                white_point,
+                primaries,
+                transfer,
+                rendering_intent,
+            }
+        }
+    };
+    let tone_mapping = if extra_fields {
+        if r.read(1)? != 0 {
+            jpegxl::ToneMapping::sdr_default()
+        } else {
+            let intensity_target = iso_f16_to_f32(r.read(16)? as u16)?;
+            let min_nits = iso_f16_to_f32(r.read(16)? as u16)?;
+            let relative_to_max_display = r.read(1)? != 0;
+            let linear_below = iso_f16_to_f32(r.read(16)? as u16)?;
+            jpegxl::ToneMapping {
+                intensity_target,
+                min_nits,
+                relative_to_max_display,
+                linear_below,
+            }
+        }
+    } else {
+        jpegxl::ToneMapping::sdr_default()
+    };
+    if r.u64_val()? != 0 {
+        return Err("unexpected ImageMetadata extensions".to_owned());
     }
     if r.read(1)? != 1 {
         return Err("expected default CustomTransformData".to_owned());
+    }
+    if want_icc {
+        let enc_size = r.u64_val()? as usize;
+        let icc_stream = IsoEntropy::read_header(&mut r, 41)?;
+        let mut enc = Vec::with_capacity(enc_size);
+        for _ in 0..enc_size {
+            let tok = icc_stream.read_uint(&mut r)?;
+            if tok > 255 {
+                return Err(format!("ICC byte token {tok} > 255"));
+            }
+            enc.push(tok as u8);
+        }
+        let icc = iso_unpredict_icc(&enc)?;
+        colour_profile = jpegxl::ColourProfile::Icc(icc);
     }
     r.zero_pad_to_byte()?;
 
@@ -1322,7 +1634,14 @@ fn verify_iso_jxl_codestream(bytes: &[u8]) -> Result<(usize, usize, u32, Vec<Vec
             }
         }
     }
-    Ok((width, height, bit_depth, planes))
+    Ok(IsoVerifiedFrame {
+        width,
+        height,
+        bit_depth,
+        planes,
+        colour_profile,
+        tone_mapping,
+    })
 }
 
 #[test]
@@ -1347,16 +1666,21 @@ fn exported_codestreams_pass_independent_iso_18181_1_spec_verification() {
     for (frame_idx, picture) in pictures.iter().enumerate() {
         let path = output.join(format!("frame_{frame_idx:04}.jxl"));
         let bytes = fs::read(&path).expect("read exported jxl");
-        let (w, h, bd, planes) = verify_iso_jxl_codestream(&bytes)
+        let verified = verify_iso_jxl_codestream(&bytes)
             .unwrap_or_else(|e| panic!("frame {frame_idx} failed independent ISO 18181-1 check: {e}"));
-        assert_eq!((w, h, bd), (WIDTH as usize, HEIGHT as usize, 16));
-        assert_eq!(planes.len(), 4, "all 4 RGBA planes preserved");
+        assert_eq!(
+            (verified.width, verified.height, verified.bit_depth),
+            (WIDTH as usize, HEIGHT as usize, 16)
+        );
+        assert_eq!(verified.colour_profile, jpegxl::ColourProfile::srgb());
+        assert_eq!(verified.tone_mapping, jpegxl::ToneMapping::sdr_default());
+        assert_eq!(verified.planes.len(), 4, "all 4 RGBA planes preserved");
         let alpha = picture.alpha().expect("source alpha");
         for (i, colour) in picture.pixels().iter().enumerate() {
-            assert_eq!(planes[0][i], u32::from(colour.r));
-            assert_eq!(planes[1][i], u32::from(colour.g));
-            assert_eq!(planes[2][i], u32::from(colour.b));
-            assert_eq!(planes[3][i], u32::from(alpha[i]));
+            assert_eq!(verified.planes[0][i], u32::from(colour.r));
+            assert_eq!(verified.planes[1][i], u32::from(colour.g));
+            assert_eq!(verified.planes[2][i], u32::from(colour.b));
+            assert_eq!(verified.planes[3][i], u32::from(alpha[i]));
         }
     }
 }
@@ -1527,4 +1851,229 @@ fn the_cli_and_served_rpc_schedule_parallel_workers_deterministically_and_honor_
     assert_eq!(receipt_rpc["requested_workers"], json!(2));
     assert_eq!(receipt_rpc["frame_count"], json!(12));
     assert_eq!(receipt_rpc["frames"], receipt_single["frames"]);
+}
+
+#[test]
+fn the_cli_and_served_rpc_preserve_unicode_filenames_without_mojibake() {
+    let scratch = Scratch::new("unicode-names");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    let pictures = fixture_pictures();
+    write_uncompressed_rgba(&source, &pictures);
+
+    let out_cli = root.join("cli-unicode");
+    let receipt = jpegxl(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_cli.to_string_lossy(),
+            "name": "café_%04d",
+        }),
+    );
+    assert_eq!(receipt["name"], json!("café_%04d"));
+    assert_eq!(receipt["frame_count"], json!(FRAMES));
+    let expected_cli: Vec<String> = (0..FRAMES).map(|i| format!("café_{i:04}.jxl")).collect();
+    assert_eq!(files_in(&out_cli), expected_cli);
+    for (idx, name) in expected_cli.iter().enumerate() {
+        assert_eq!(receipt["frames"][idx]["name"], json!(name));
+        let bytes = fs::read(out_cli.join(name)).expect("read café frame");
+        let decoded = jpegxl::decode(&bytes).expect("decode café frame");
+        assert_eq!(decoded.sample(0, 0, 0), u32::from(pictures[idx].pixels()[0].r));
+    }
+
+    let server = Server::start(&data);
+    let out_rpc = root.join("rpc-unicode");
+    let answer = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_rpc.to_string_lossy(),
+            "name": "日本語_café_%04d",
+        }),
+    );
+    let rpc_receipt: Value =
+        serde_json::from_str(&answer_text(&answer)).expect("RPC Unicode receipt JSON");
+    assert_eq!(rpc_receipt["name"], json!("日本語_café_%04d"));
+    assert_eq!(rpc_receipt["frame_count"], json!(FRAMES));
+    let expected_rpc: Vec<String> = (0..FRAMES)
+        .map(|i| format!("日本語_café_{i:04}.jxl"))
+        .collect();
+    assert_eq!(files_in(&out_rpc), expected_rpc);
+    let bytes = fs::read(out_rpc.join(&expected_rpc[0])).expect("read RPC Unicode frame");
+    let verified = verify_iso_jxl_codestream(&bytes).expect("ISO verify RPC Unicode frame");
+    assert_eq!(verified.planes[0][0], u32::from(pictures[0].pixels()[0].r));
+}
+
+#[test]
+fn the_cli_and_served_rpc_preserve_source_hdr_cicp_and_icc_profiles() {
+    let scratch = Scratch::new("color-hdr-icc");
+    let root = scratch.path();
+    let data = scratch.data();
+    let pictures = fixture_pictures();
+
+    // 1. Source movie carrying BT.2020 PQ (HDR10) `colr(nclx)` metadata.
+    let src_pq = root.join("hdr-pq.mov");
+    write_uncompressed_rgba_with_color(&src_pq, &pictures, Some((9, 16, 9, false)), None);
+    let out_pq = root.join("out-pq");
+    let receipt_pq = jpegxl(
+        &data,
+        json!({
+            "source": src_pq.to_string_lossy(),
+            "output": out_pq.to_string_lossy(),
+        }),
+    );
+    assert_eq!(receipt_pq["color_profile"], json!("bt2020_pq"));
+    assert_eq!(receipt_pq["color_source"], json!("source_cicp"));
+    assert_eq!(receipt_pq["primaries"], json!("bt2100"));
+    assert_eq!(receipt_pq["transfer_function"], json!("pq"));
+    assert_eq!(receipt_pq["intensity_target"], json!(10000.0));
+    assert_eq!(receipt_pq["hdr"], json!(true));
+    assert_eq!(receipt_pq["lossless"], json!(true));
+
+    let pq_bytes = fs::read(out_pq.join("frame_0000.jxl")).expect("read PQ frame");
+    let pq_decoded = jpegxl::decode(&pq_bytes).expect("decode PQ frame");
+    assert_eq!(pq_decoded.colour_profile, jpegxl::ColourProfile::bt2020_pq());
+    assert_eq!(
+        pq_decoded.tone_mapping,
+        jpegxl::ToneMapping::with_intensity_target(10_000.0)
+    );
+    let pq_verified = verify_iso_jxl_codestream(&pq_bytes).expect("ISO verify PQ frame");
+    assert_eq!(pq_verified.colour_profile, jpegxl::ColourProfile::bt2020_pq());
+    assert_eq!(
+        pq_verified.tone_mapping,
+        jpegxl::ToneMapping::with_intensity_target(10_000.0)
+    );
+    let alpha0 = pictures[0].alpha().expect("source alpha");
+    for (i, colour) in pictures[0].pixels().iter().enumerate() {
+        assert_eq!(pq_verified.planes[0][i], u32::from(colour.r));
+        assert_eq!(pq_verified.planes[1][i], u32::from(colour.g));
+        assert_eq!(pq_verified.planes[2][i], u32::from(colour.b));
+        assert_eq!(pq_verified.planes[3][i], u32::from(alpha0[i]));
+    }
+
+    // 2. Source movie carrying BT.2020 HLG `colr(nclx)` metadata.
+    let src_hlg = root.join("hdr-hlg.mov");
+    write_uncompressed_rgba_with_color(&src_hlg, &pictures, Some((9, 18, 9, false)), None);
+    let out_hlg = root.join("out-hlg");
+    let receipt_hlg = jpegxl(
+        &data,
+        json!({
+            "source": src_hlg.to_string_lossy(),
+            "output": out_hlg.to_string_lossy(),
+        }),
+    );
+    assert_eq!(receipt_hlg["color_profile"], json!("bt2020_hlg"));
+    assert_eq!(receipt_hlg["color_source"], json!("source_cicp"));
+    assert_eq!(receipt_hlg["transfer_function"], json!("hlg"));
+    assert_eq!(receipt_hlg["intensity_target"], json!(1000.0));
+    assert_eq!(receipt_hlg["hdr"], json!(true));
+    let hlg_verified =
+        verify_iso_jxl_codestream(&fs::read(out_hlg.join("frame_0000.jxl")).unwrap())
+            .expect("ISO verify HLG frame");
+    assert_eq!(hlg_verified.colour_profile, jpegxl::ColourProfile::bt2020_hlg());
+    assert_eq!(
+        hlg_verified.tone_mapping,
+        jpegxl::ToneMapping::with_intensity_target(1_000.0)
+    );
+
+    // 3. Source movie carrying Display P3 `colr(nclx)` metadata.
+    let src_p3 = root.join("display-p3.mov");
+    write_uncompressed_rgba_with_color(&src_p3, &pictures, Some((12, 13, 1, true)), None);
+    let out_p3 = root.join("out-p3");
+    let receipt_p3 = jpegxl(
+        &data,
+        json!({
+            "source": src_p3.to_string_lossy(),
+            "output": out_p3.to_string_lossy(),
+        }),
+    );
+    assert_eq!(receipt_p3["color_profile"], json!("display_p3"));
+    assert_eq!(receipt_p3["primaries"], json!("p3"));
+    assert_eq!(receipt_p3["transfer_function"], json!("srgb"));
+    let p3_verified =
+        verify_iso_jxl_codestream(&fs::read(out_p3.join("frame_0000.jxl")).unwrap())
+            .expect("ISO verify Display P3 frame");
+    assert_eq!(p3_verified.colour_profile, jpegxl::ColourProfile::display_p3());
+
+    // 4. Source movie carrying an embedded `colr(rICC)` ICC profile.
+    let source_icc = build_e2e_icc_profile(b"APPL", "Source Display P3 ICC");
+    let src_icc = root.join("with-icc.mov");
+    write_uncompressed_rgba_with_color(&src_icc, &pictures, None, Some(&source_icc));
+    let out_src_icc = root.join("out-src-icc");
+    let receipt_src_icc = jpegxl(
+        &data,
+        json!({
+            "source": src_icc.to_string_lossy(),
+            "output": out_src_icc.to_string_lossy(),
+        }),
+    );
+    assert_eq!(receipt_src_icc["color_profile"], json!("icc"));
+    assert_eq!(receipt_src_icc["color_source"], json!("source_icc"));
+    assert_eq!(receipt_src_icc["has_icc_profile"], json!(true));
+    assert_eq!(receipt_src_icc["icc_profile_bytes"], json!(source_icc.len()));
+    let icc_bytes = fs::read(out_src_icc.join("frame_0000.jxl")).expect("read source-ICC frame");
+    let icc_verified = verify_iso_jxl_codestream(&icc_bytes).expect("ISO verify source-ICC frame");
+    assert_eq!(
+        icc_verified.colour_profile,
+        jpegxl::ColourProfile::Icc(source_icc.clone())
+    );
+    assert_eq!(icc_verified.planes[0][0], u32::from(pictures[0].pixels()[0].r));
+
+    // 5. Served RPC with explicit external `.icc` file + custom intensity target,
+    //    plus scoped failure on corrupt ICC file without disrupting the server.
+    let custom_icc = build_e2e_icc_profile(b"MSFT", "Explicit Custom HDR ICC");
+    let custom_icc_path = root.join("custom.icc");
+    fs::write(&custom_icc_path, &custom_icc).expect("write custom ICC");
+    let bad_icc_path = root.join("corrupt.icc");
+    fs::write(&bad_icc_path, b"not-a-valid-icc").expect("write corrupt ICC");
+
+    let server = Server::start(&data);
+    let out_bad_icc = root.join("out-bad-icc");
+    let bad_answer = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": src_pq.to_string_lossy(),
+            "output": out_bad_icc.to_string_lossy(),
+            "icc_profile": bad_icc_path.to_string_lossy(),
+        }),
+    );
+    let bad_text = answer_text(&bad_answer);
+    assert!(
+        bad_text.contains("ICC") || bad_text.contains("icc_profile"),
+        "corrupt ICC refusal must be scoped: {bad_text}"
+    );
+    assert!(
+        !out_bad_icc.exists(),
+        "corrupt ICC refusal must not create output directory"
+    );
+
+    let out_rpc_icc = root.join("out-rpc-icc");
+    let good_answer = server.call(
+        "jpeg_xl_sequence_export",
+        json!({
+            "source": src_pq.to_string_lossy(),
+            "output": out_rpc_icc.to_string_lossy(),
+            "icc_profile": custom_icc_path.to_string_lossy(),
+            "intensity_target": 4000,
+        }),
+    );
+    let rpc_icc_receipt: Value =
+        serde_json::from_str(&answer_text(&good_answer)).expect("RPC explicit ICC JSON");
+    assert_eq!(rpc_icc_receipt["color_source"], json!("explicit_icc"));
+    assert_eq!(rpc_icc_receipt["has_icc_profile"], json!(true));
+    assert_eq!(rpc_icc_receipt["icc_profile_bytes"], json!(custom_icc.len()));
+    assert_eq!(rpc_icc_receipt["intensity_target"], json!(4000.0));
+    assert_eq!(rpc_icc_receipt["hdr"], json!(true));
+    let rpc_icc_verified =
+        verify_iso_jxl_codestream(&fs::read(out_rpc_icc.join("frame_0000.jxl")).unwrap())
+            .expect("ISO verify RPC explicit ICC frame");
+    assert_eq!(
+        rpc_icc_verified.colour_profile,
+        jpegxl::ColourProfile::Icc(custom_icc)
+    );
+    assert_eq!(
+        rpc_icc_verified.tone_mapping,
+        jpegxl::ToneMapping::with_intensity_target(4_000.0)
+    );
 }

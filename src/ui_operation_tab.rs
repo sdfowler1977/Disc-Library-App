@@ -13806,6 +13806,9 @@ impl App {
                     self.operation.bool_defaults.insert(name.into(), enabled);
                 }
             }
+            if value == "jpeg_xl_sequence_export" {
+                self.operation.workers.clear();
+            }
             if value == "midi_control" {
                 // The feedback switch belongs to the mapping. The panel
                 // shows it as on so an untouched request never switches the
@@ -32298,13 +32301,20 @@ mod operation_tests {
             "refused path traversal must not create the output directory"
         );
 
-        // Configure valid name, workers, and YOLO toggle in GUI and execute.
-        app.operation.fields.insert("name".into(), "shot_%04d".into());
-        app.operation.fields.insert("workers".into(), "3".into());
+        // Configure valid Unicode name, color_profile, workers, and YOLO toggle through GUI actions and execute.
+        app.operation.field_mut("name").unwrap().clear();
+        app.action("op:field:name").unwrap();
+        app.input("café_%04d");
+        app.action("op:choice:color_profile:bt2020_pq").unwrap();
+        app.action("op:field:workers").unwrap();
+        app.input("3");
         app.action("op:toggle:yolo").unwrap();
         assert!(app.operation.effective_bool("yolo"));
+        assert_eq!(app.operation.field("workers"), "3");
         let good_payload = app.operation.payload().unwrap();
         let good_json: serde_json::Value = serde_json::from_str(&good_payload).unwrap();
+        assert_eq!(good_json["name"], serde_json::json!("café_%04d"));
+        assert_eq!(good_json["color_profile"], serde_json::json!("bt2020_pq"));
         assert_eq!(good_json["workers"], serde_json::json!(3));
         assert_eq!(good_json["yolo"], serde_json::json!(true));
         let receipt = crate::engine_cli::gui_operation("jpeg_xl_sequence_export", &good_payload)
@@ -32313,10 +32323,13 @@ mod operation_tests {
         assert_eq!(receipt["requested_workers"], 3);
         assert_eq!(receipt["workers"], 3);
         assert_eq!(receipt["yolo"], true);
+        assert_eq!(receipt["color_profile"], "bt2020_pq");
+        assert_eq!(receipt["hdr"], true);
+        assert_eq!(receipt["intensity_target"], 10000.0);
         for idx in 0..4 {
             assert!(
-                output.join(format!("shot_{idx:04}.jxl")).is_file(),
-                "GUI export must write shot_{idx:04}.jxl inside output"
+                output.join(format!("café_{idx:04}.jxl")).is_file(),
+                "GUI export must write café_{idx:04}.jxl inside output without mojibake"
             );
         }
     }

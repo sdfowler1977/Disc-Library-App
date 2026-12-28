@@ -141,6 +141,31 @@ fn properties(name: &str, props: &mut Value) {
                 "type": ["integer", "string"],
                 "enum": [0, 8, 10, 12, 16, "0", "8", "10", "12", "16"]
             });
+            props["color_profile"] = json!({
+                "type": "string",
+                "enum": [
+                    "auto",
+                    "srgb",
+                    "bt709",
+                    "display_p3",
+                    "p3_pq",
+                    "bt2020_sdr",
+                    "bt2020_pq",
+                    "bt2020_hlg",
+                    "linear_srgb",
+                    "linear_bt2020"
+                ]
+            });
+            props["icc_profile"] = json!({
+                "type": "string",
+                "description": "Optional path to an ICC profile file (.icc/.icm) to embed into each exported JPEG XL frame"
+            });
+            props["intensity_target"] = json!({
+                "type": "number",
+                "minimum": 0,
+                "maximum": 65504,
+                "description": "Target peak luminance in nits (0 = automatic for the active transfer function)"
+            });
             props["workers"] = json!({"type":"integer","minimum":0});
             props["yolo"] = json!({"type":"boolean"});
         }

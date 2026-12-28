@@ -6172,7 +6172,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     ),
     (
         "jpeg_xl_sequence_export",
-        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality, workers, yolo; quality 0 or absent is lossless; workers 0 is automatic multicore)",
+        "JPEG XL sequence export (source, output, name, first_frame, last_frame, frame_step, bit_depth, quality, color_profile, icc_profile, intensity_target, workers, yolo; quality 0 or absent is lossless; color_profile auto preserves source ICC/HDR; workers 0 is automatic multicore)",
         "{}",
     ),
     (
@@ -7572,6 +7572,47 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "bmp_sequence.workers", "Threads that write the frames of the sequence", ValueType::Int, Unit::None,
         SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.color_profile",
+        "Colour profile for JPEG XL sequence export (auto preserves source ICC/HDR colourimetry)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&[
+            "auto",
+            "srgb",
+            "bt709",
+            "display_p3",
+            "p3_pq",
+            "bt2020_sdr",
+            "bt2020_pq",
+            "bt2020_hlg",
+            "linear_srgb",
+            "linear_bt2020",
+        ]),
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.icc_profile",
+        "Optional ICC profile file path to embed into exported JPEG XL frames",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
+        "jpeg_xl_sequence_export.intensity_target",
+        "Target peak luminance in nits for JPEG XL sequence export (0 = automatic)",
+        ValueType::Float,
+        Unit::None,
+        SettingValue::Float(0.0),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
     ));
     entries.push(descriptor(
         "jpeg_xl_sequence_export.workers",

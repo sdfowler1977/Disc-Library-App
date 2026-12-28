@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:0800f86cf5e71863af447508bafe38a059a48364c1c83b4057fa1425296c38e1",
+  "content_digest": "sha256:c3adc3168bf8e0a704367d8ebb4567ea24be2e3c5d392a6d227a7e8605d439bd",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -543,6 +543,9 @@
         "frame_step:uint",
         "bit_depth:choice:0|8|10|12|16",
         "quality:uint",
+        "color_profile:choice:auto|srgb|bt709|display_p3|p3_pq|bt2020_sdr|bt2020_pq|bt2020_hlg|linear_srgb|linear_bt2020",
+        "icc_profile:path",
+        "intensity_target:float",
         "workers:uint",
         "yolo:bool"
       ]

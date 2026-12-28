@@ -27,6 +27,41 @@ pub const OPERATION_NAME: &str = "jpeg_xl_sequence_export";
 /// Bit depths the coder carries.
 pub const BIT_DEPTHS: [u32; 4] = [8, 10, 12, 16];
 
+/// Supported named colour profiles for runtime configuration.
+pub const COLOR_PROFILES: [&str; 10] = [
+    "auto",
+    "srgb",
+    "bt709",
+    "display_p3",
+    "p3_pq",
+    "bt2020_sdr",
+    "bt2020_pq",
+    "bt2020_hlg",
+    "linear_srgb",
+    "linear_bt2020",
+];
+
+/// Default SDR target peak luminance in nits per ISO/IEC 18181-1.
+pub const DEFAULT_SDR_INTENSITY_TARGET: f32 = 255.0;
+
+/// Default PQ (SMPTE ST 2084) peak luminance in nits.
+pub const DEFAULT_PQ_INTENSITY_TARGET: f32 = 10_000.0;
+
+/// Default HLG (ARIB STD-B67) reference peak luminance in nits.
+pub const DEFAULT_HLG_INTENSITY_TARGET: f32 = 1_000.0;
+
+/// Number of entropy contexts in ISO/IEC 18181-1 Annex B ICC streams.
+const NUM_ICC_CONTEXTS: u32 = 41;
+
+/// Size of an ICC.1 profile header in bytes.
+const ICC_HEADER_SIZE: usize = 128;
+
+/// ISO/IEC 18181-1 Annex B ICC command opcode for inserting literal bytes.
+const ICC_CMD_INSERT: u8 = 1;
+
+/// Maximum embedded ICC profile size accepted (64 MiB).
+const MAX_ICC_PROFILE_BYTES: usize = 64 * 1024 * 1024;
+
 /// The longest prefix code the format allows.
 const MAX_CODE_BITS: usize = 15;
 
@@ -272,6 +307,836 @@ fn pack_signed(value: i64) -> u32 {
 #[cfg(test)]
 fn unpack_signed(value: u32) -> i32 {
     ((value >> 1) as i32) ^ -((value & 1) as i32)
+}
+
+// ---------------------------------------------------------------------------
+// Colour encoding, tone mapping, and ICC profile coding (ISO/IEC 18181-1)
+// ---------------------------------------------------------------------------
+
+/// White point in ISO/IEC 18181-1 `ColourEncoding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum WhitePoint {
+    /// CIE Standard Illuminant D65 (`x = 0.3127, y = 0.3290`).
+    D65,
+    /// Custom CIE xy chromaticity scaled by `1_000_000`.
+    Custom { x: i32, y: i32 },
+    /// CIE Standard Illuminant E (`x = 1/3, y = 1/3`).
+    E,
+    /// SMPTE ST 428-1 DCI white point (`x = 0.314, y = 0.351`).
+    Dci,
+}
+
+/// RGB chromaticity primaries in ISO/IEC 18181-1 `ColourEncoding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Primaries {
+    /// ITU-R BT.709 / sRGB primaries.
+    Srgb,
+    /// Custom CIE xy chromaticities scaled by `1_000_000`.
+    Custom {
+        red: (i32, i32),
+        green: (i32, i32),
+        blue: (i32, i32),
+    },
+    /// ITU-R BT.2020 / BT.2100 wide-gamut primaries.
+    Bt2100,
+    /// SMPTE RP 431-2 / EG 432-1 P3 primaries.
+    P3,
+}
+
+/// Transfer function in ISO/IEC 18181-1 `ColourEncoding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferFunction {
+    /// ITU-R BT.709 transfer characteristic.
+    Bt709,
+    /// Linear light transfer characteristic.
+    Linear,
+    /// IEC 61966-2-1 sRGB transfer characteristic.
+    Srgb,
+    /// SMPTE ST 2084 Perceptual Quantizer (HDR PQ).
+    Pq,
+    /// SMPTE ST 428-1 DCI gamma 2.6 transfer characteristic.
+    Dci,
+    /// ARIB STD-B67 Hybrid Log-Gamma (HDR HLG).
+    Hlg,
+    /// Explicit power-law encoding gamma scaled by `10_000_000` (valid in `1..=10_000_000`).
+    Gamma(u32),
+}
+
+/// ICC colorimetric rendering intent in ISO/IEC 18181-1 `ColourEncoding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum RenderingIntent {
+    Perceptual,
+    Relative,
+    Saturation,
+    Absolute,
+}
+
+/// Colour interpretation written into `ImageMetadata.colour_encoding` (and
+/// optional codestream `ICCProfile` when `ColourProfile::Icc` is used).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ColourProfile {
+    /// Parametric CICP/enumerated colour encoding (`want_icc = false`).
+    Enumerated {
+        white_point: WhitePoint,
+        primaries: Primaries,
+        transfer: TransferFunction,
+        rendering_intent: RenderingIntent,
+    },
+    /// Embedded ICC profile (`want_icc = true`) carried verbatim in the codestream.
+    Icc(Vec<u8>),
+}
+
+impl ColourProfile {
+    /// Default sRGB profile (represented as `colour_encoding.all_default = true`).
+    pub fn srgb() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::Srgb,
+            transfer: TransferFunction::Srgb,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn bt709() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::Srgb,
+            transfer: TransferFunction::Bt709,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn display_p3() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::P3,
+            transfer: TransferFunction::Srgb,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn p3_pq() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::P3,
+            transfer: TransferFunction::Pq,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn bt2020_sdr() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::Bt2100,
+            transfer: TransferFunction::Bt709,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn bt2020_pq() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::Bt2100,
+            transfer: TransferFunction::Pq,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn bt2020_hlg() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::Bt2100,
+            transfer: TransferFunction::Hlg,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn linear_srgb() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::Srgb,
+            transfer: TransferFunction::Linear,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    pub fn linear_bt2020() -> Self {
+        Self::Enumerated {
+            white_point: WhitePoint::D65,
+            primaries: Primaries::Bt2100,
+            transfer: TransferFunction::Linear,
+            rendering_intent: RenderingIntent::Relative,
+        }
+    }
+
+    /// True when this profile matches ISO/IEC 18181-1's `colour_encoding.all_default`.
+    pub fn is_all_default(&self) -> bool {
+        matches!(
+            self,
+            Self::Enumerated {
+                white_point: WhitePoint::D65,
+                primaries: Primaries::Srgb,
+                transfer: TransferFunction::Srgb,
+                rendering_intent: RenderingIntent::Relative,
+            }
+        )
+    }
+
+    /// Maps ISO/IEC 23091-2 (CICP / MP4 `nclx`) colourimetry into a JPEG XL
+    /// `ColourProfile`, descriptive label, and default target luminance in nits.
+    pub fn from_cicp(meta: disc_library::time_remap::ColorMetadata) -> (Self, &'static str, f32) {
+        let (white_point, primaries) = match meta.primaries {
+            9 => (WhitePoint::D65, Primaries::Bt2100),
+            11 => (WhitePoint::Dci, Primaries::P3),
+            12 => (WhitePoint::D65, Primaries::P3),
+            6 | 7 => (
+                WhitePoint::D65,
+                Primaries::Custom {
+                    red: (630_000, 340_000),
+                    green: (310_000, 595_000),
+                    blue: (155_000, 70_000),
+                },
+            ),
+            5 => (
+                WhitePoint::D65,
+                Primaries::Custom {
+                    red: (640_000, 330_000),
+                    green: (290_000, 600_000),
+                    blue: (150_000, 60_000),
+                },
+            ),
+            _ => (WhitePoint::D65, Primaries::Srgb),
+        };
+        let (transfer, default_nits) = match meta.transfer_characteristics {
+            1 | 6 | 14 | 15 => (TransferFunction::Bt709, DEFAULT_SDR_INTENSITY_TARGET),
+            8 => (TransferFunction::Linear, DEFAULT_SDR_INTENSITY_TARGET),
+            13 => (TransferFunction::Srgb, DEFAULT_SDR_INTENSITY_TARGET),
+            16 => (TransferFunction::Pq, DEFAULT_PQ_INTENSITY_TARGET),
+            17 => (TransferFunction::Dci, DEFAULT_SDR_INTENSITY_TARGET),
+            18 => (TransferFunction::Hlg, DEFAULT_HLG_INTENSITY_TARGET),
+            4 => (TransferFunction::Gamma(4_545_455), DEFAULT_SDR_INTENSITY_TARGET),
+            5 => (TransferFunction::Gamma(3_571_429), DEFAULT_SDR_INTENSITY_TARGET),
+            _ => (TransferFunction::Srgb, DEFAULT_SDR_INTENSITY_TARGET),
+        };
+        let label = match (primaries, transfer) {
+            (Primaries::Bt2100, TransferFunction::Pq) => "bt2020_pq",
+            (Primaries::Bt2100, TransferFunction::Hlg) => "bt2020_hlg",
+            (Primaries::Bt2100, TransferFunction::Linear) => "linear_bt2020",
+            (Primaries::Bt2100, _) => "bt2020_sdr",
+            (Primaries::P3, TransferFunction::Pq) => "p3_pq",
+            (Primaries::P3, TransferFunction::Hlg) => "p3_hlg",
+            (Primaries::P3, _) => "display_p3",
+            (Primaries::Srgb, TransferFunction::Srgb) => "srgb",
+            (Primaries::Srgb, TransferFunction::Bt709) => "bt709",
+            (Primaries::Srgb, TransferFunction::Linear) => "linear_srgb",
+            (Primaries::Srgb, TransferFunction::Pq) => "bt709_pq",
+            (Primaries::Srgb, TransferFunction::Hlg) => "bt709_hlg",
+            (Primaries::Custom { .. }, _) => "bt601",
+            _ => "custom",
+        };
+        (
+            Self::Enumerated {
+                white_point,
+                primaries,
+                transfer,
+                rendering_intent: RenderingIntent::Relative,
+            },
+            label,
+            default_nits,
+        )
+    }
+
+    /// Maps a named runtime profile into `(ColourProfile, default_intensity_target)`.
+    pub fn from_name(name: &str) -> Option<(Self, f32)> {
+        match name {
+            "srgb" => Some((Self::srgb(), DEFAULT_SDR_INTENSITY_TARGET)),
+            "bt709" => Some((Self::bt709(), DEFAULT_SDR_INTENSITY_TARGET)),
+            "display_p3" => Some((Self::display_p3(), DEFAULT_SDR_INTENSITY_TARGET)),
+            "p3_pq" => Some((Self::p3_pq(), DEFAULT_PQ_INTENSITY_TARGET)),
+            "bt2020_sdr" => Some((Self::bt2020_sdr(), DEFAULT_SDR_INTENSITY_TARGET)),
+            "bt2020_pq" => Some((Self::bt2020_pq(), DEFAULT_PQ_INTENSITY_TARGET)),
+            "bt2020_hlg" => Some((Self::bt2020_hlg(), DEFAULT_HLG_INTENSITY_TARGET)),
+            "linear_srgb" => Some((Self::linear_srgb(), DEFAULT_SDR_INTENSITY_TARGET)),
+            "linear_bt2020" => Some((Self::linear_bt2020(), DEFAULT_SDR_INTENSITY_TARGET)),
+            _ => None,
+        }
+    }
+
+    fn primaries_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Enumerated { primaries, .. } => Some(match primaries {
+                Primaries::Srgb => "srgb",
+                Primaries::P3 => "p3",
+                Primaries::Bt2100 => "bt2100",
+                Primaries::Custom { .. } => "custom",
+            }),
+            Self::Icc(_) => None,
+        }
+    }
+
+    fn transfer_label(&self) -> Option<&'static str> {
+        match self {
+            Self::Enumerated { transfer, .. } => Some(match transfer {
+                TransferFunction::Bt709 => "bt709",
+                TransferFunction::Linear => "linear",
+                TransferFunction::Srgb => "srgb",
+                TransferFunction::Pq => "pq",
+                TransferFunction::Dci => "dci",
+                TransferFunction::Hlg => "hlg",
+                TransferFunction::Gamma(_) => "gamma",
+            }),
+            Self::Icc(_) => None,
+        }
+    }
+
+    fn is_hdr_transfer(&self) -> bool {
+        matches!(
+            self,
+            Self::Enumerated {
+                transfer: TransferFunction::Pq | TransferFunction::Hlg,
+                ..
+            }
+        )
+    }
+}
+
+/// HDR/SDR tone mapping metadata carried in `ImageMetadata.tone_mapping`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToneMapping {
+    /// Upper bound on peak luminance in nits (`255.0` for SDR, `10000.0` for PQ, `1000.0` for HLG).
+    pub intensity_target: f32,
+    /// Lower bound on luminance in nits.
+    pub min_nits: f32,
+    /// Whether `linear_below` is relative to display maximum luminance.
+    pub relative_to_max_display: bool,
+    /// Threshold below which transfer stays linear.
+    pub linear_below: f32,
+}
+
+impl ToneMapping {
+    pub fn sdr_default() -> Self {
+        Self {
+            intensity_target: DEFAULT_SDR_INTENSITY_TARGET,
+            min_nits: 0.0,
+            relative_to_max_display: false,
+            linear_below: 0.0,
+        }
+    }
+
+    pub fn with_intensity_target(intensity_target: f32) -> Self {
+        Self {
+            intensity_target,
+            ..Self::sdr_default()
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        self.intensity_target == DEFAULT_SDR_INTENSITY_TARGET
+            && self.min_nits == 0.0
+            && !self.relative_to_max_display
+            && self.linear_below == 0.0
+    }
+}
+
+/// Validates an ICC.1 profile byte slice (header size, `'acsp'` magic, declared
+/// profile length, and bounded size).
+pub fn validate_icc_profile(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < ICC_HEADER_SIZE {
+        return Err(format!(
+            "{OPERATION_NAME}: ICC profile is too short ({} bytes; minimum {ICC_HEADER_SIZE} bytes)",
+            bytes.len()
+        ));
+    }
+    if bytes.len() > MAX_ICC_PROFILE_BYTES {
+        return Err(format!(
+            "{OPERATION_NAME}: ICC profile is too large ({} bytes; maximum {MAX_ICC_PROFILE_BYTES} bytes)",
+            bytes.len()
+        ));
+    }
+    if &bytes[36..40] != b"acsp" {
+        return Err(format!(
+            "{OPERATION_NAME}: ICC profile is missing the required 'acsp' signature"
+        ));
+    }
+    let declared_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if declared_size != bytes.len() {
+        return Err(format!(
+            "{OPERATION_NAME}: ICC profile header declares {declared_size} bytes but file holds {} bytes",
+            bytes.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Encodes a finite `f32` into ISO/IEC 18181-1 `F16` (IEEE-754 binary16,
+/// rejecting NaN, infinity, and overflow above 65504.0).
+fn f32_to_f16(value: f32) -> Result<u16, String> {
+    if !value.is_finite() || value.abs() > 65_504.0 {
+        return Err(format!("F16 value {value} is out of finite binary16 range"));
+    }
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let frac = bits & 0x007f_ffff;
+    if exp < -24 {
+        return Ok(sign);
+    }
+    if exp < -14 {
+        let mantissa = 0x0080_0000 | frac;
+        let shift = (-14 - exp) as u32 + 13;
+        let half = 1u32 << (shift - 1);
+        let low_mask = (1u32 << shift) - 1;
+        let mut rounded = mantissa >> shift;
+        let rem = mantissa & low_mask;
+        if rem > half || (rem == half && (rounded & 1) != 0) {
+            rounded += 1;
+        }
+        return Ok(sign | (rounded as u16));
+    }
+    let mut h_exp = (exp + 15) as u32;
+    let mut h_frac = frac >> 13;
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && (h_frac & 1) != 0) {
+        h_frac += 1;
+        if h_frac == 0x400 {
+            h_frac = 0;
+            h_exp += 1;
+        }
+    }
+    if h_exp >= 31 {
+        return Err(format!("F16 value {value} overflows finite binary16"));
+    }
+    Ok(sign | ((h_exp as u16) << 10) | (h_frac as u16))
+}
+
+/// Decodes an ISO/IEC 18181-1 `F16` bit pattern back to `f32`.
+#[cfg(test)]
+fn f16_to_f32(bits: u16) -> Result<f32, String> {
+    let sign = if (bits & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
+    let exp = (bits >> 10) & 0x1f;
+    let mant = bits & 0x03ff;
+    if exp == 31 {
+        return Err("F16 field carries NaN or infinity".to_owned());
+    }
+    if exp == 0 {
+        Ok(sign * (f32::from(mant) / 16_777_216.0))
+    } else {
+        let scale = 2.0f32.powi(i32::from(exp) - 15);
+        Ok(sign * scale * (1.0 + f32::from(mant) / 1024.0))
+    }
+}
+
+fn write_enum(writer: &mut BitWriter, value: u32) -> Result<(), String> {
+    writer.write_u32(value, [(0, 0), (1, 0), (2, 4), (18, 6)])
+}
+
+fn write_custom_xy(writer: &mut BitWriter, x: i32, y: i32) -> Result<(), String> {
+    const XY_DIST: [(u32, u32); 4] = [
+        (0, 19),
+        (524_288, 19),
+        (1_048_576, 20),
+        (2_097_152, 21),
+    ];
+    writer.write_u32(pack_signed(i64::from(x)), XY_DIST)?;
+    writer.write_u32(pack_signed(i64::from(y)), XY_DIST)
+}
+
+fn write_colour_encoding(writer: &mut BitWriter, profile: &ColourProfile) -> Result<(), String> {
+    if profile.is_all_default() {
+        writer.write_bool(true); // all_default = true (sRGB, D65, Relative, no ICC)
+        return Ok(());
+    }
+    writer.write_bool(false); // all_default = false
+    match profile {
+        ColourProfile::Icc(_) => {
+            writer.write_bool(true); // want_icc = true
+            write_enum(writer, 0)?; // colour_space = RGB (0)
+            Ok(())
+        }
+        ColourProfile::Enumerated {
+            white_point,
+            primaries,
+            transfer,
+            rendering_intent,
+        } => {
+            writer.write_bool(false); // want_icc = false
+            write_enum(writer, 0)?; // colour_space = RGB (0)
+            match *white_point {
+                WhitePoint::D65 => write_enum(writer, 1)?,
+                WhitePoint::Custom { x, y } => {
+                    write_enum(writer, 2)?;
+                    write_custom_xy(writer, x, y)?;
+                }
+                WhitePoint::E => write_enum(writer, 10)?,
+                WhitePoint::Dci => write_enum(writer, 11)?,
+            }
+            match *primaries {
+                Primaries::Srgb => write_enum(writer, 1)?,
+                Primaries::Custom { red, green, blue } => {
+                    write_enum(writer, 2)?;
+                    write_custom_xy(writer, red.0, red.1)?;
+                    write_custom_xy(writer, green.0, green.1)?;
+                    write_custom_xy(writer, blue.0, blue.1)?;
+                }
+                Primaries::Bt2100 => write_enum(writer, 9)?,
+                Primaries::P3 => write_enum(writer, 11)?,
+            }
+            match *transfer {
+                TransferFunction::Gamma(gamma) => {
+                    if gamma == 0 || gamma > 10_000_000 {
+                        return Err(format!("invalid JPEG XL gamma {gamma}"));
+                    }
+                    writer.write_bool(true); // have_gamma = true
+                    writer.write_bits(u64::from(gamma), 24);
+                }
+                other => {
+                    writer.write_bool(false); // have_gamma = false
+                    let code = match other {
+                        TransferFunction::Bt709 => 1,
+                        TransferFunction::Linear => 8,
+                        TransferFunction::Srgb => 13,
+                        TransferFunction::Pq => 16,
+                        TransferFunction::Dci => 17,
+                        TransferFunction::Hlg => 18,
+                        TransferFunction::Gamma(_) => unreachable!(),
+                    };
+                    write_enum(writer, code)?;
+                }
+            }
+            let intent_code = match *rendering_intent {
+                RenderingIntent::Perceptual => 0,
+                RenderingIntent::Relative => 1,
+                RenderingIntent::Saturation => 2,
+                RenderingIntent::Absolute => 3,
+            };
+            write_enum(writer, intent_code)
+        }
+    }
+}
+
+fn write_tone_mapping(writer: &mut BitWriter, tm: &ToneMapping) -> Result<(), String> {
+    if tm.is_default() {
+        writer.write_bool(true); // all_default = true
+        return Ok(());
+    }
+    if !tm.intensity_target.is_finite() || tm.intensity_target <= 0.0 {
+        return Err(format!("invalid intensity_target {}", tm.intensity_target));
+    }
+    if !tm.min_nits.is_finite() || tm.min_nits < 0.0 || tm.min_nits > tm.intensity_target {
+        return Err(format!("invalid min_nits {}", tm.min_nits));
+    }
+    if !tm.linear_below.is_finite()
+        || tm.linear_below < 0.0
+        || (tm.relative_to_max_display && tm.linear_below > 1.0)
+    {
+        return Err(format!("invalid linear_below {}", tm.linear_below));
+    }
+    writer.write_bool(false); // all_default = false
+    writer.write_bits(u64::from(f32_to_f16(tm.intensity_target)?), 16);
+    writer.write_bits(u64::from(f32_to_f16(tm.min_nits)?), 16);
+    writer.write_bool(tm.relative_to_max_display);
+    writer.write_bits(u64::from(f32_to_f16(tm.linear_below)?), 16);
+    Ok(())
+}
+
+/// Base-128 unsigned varint used by ISO/IEC 18181-1 Annex B ICC streams.
+fn encode_icc_varint(mut value: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// Initial 128-byte ICC header prediction template per ISO/IEC 18181-1 Annex B.
+fn icc_initial_header_prediction(size: u32) -> [u8; ICC_HEADER_SIZE] {
+    let mut header = [0u8; ICC_HEADER_SIZE];
+    header[0..4].copy_from_slice(&size.to_be_bytes());
+    header[8] = 4;
+    header[12..16].copy_from_slice(b"mntr");
+    header[16..20].copy_from_slice(b"RGB ");
+    header[20..24].copy_from_slice(b"XYZ ");
+    header[36..40].copy_from_slice(b"acsp");
+    header[70] = 246;
+    header[71] = 214;
+    header[73] = 1;
+    header[78] = 211;
+    header[79] = 45;
+    header
+}
+
+/// Updates the adaptive ICC header prediction table at byte offset `pos`.
+fn icc_predict_header(icc_prefix: &[u8], header: &mut [u8; ICC_HEADER_SIZE], pos: usize) {
+    if pos == 8 && icc_prefix.len() >= 8 {
+        header[80..84].copy_from_slice(&icc_prefix[4..8]);
+    }
+    if pos == 41 && icc_prefix.len() >= 41 {
+        if icc_prefix[40] == b'A' {
+            header[41..44].copy_from_slice(b"PPL");
+        }
+        if icc_prefix[40] == b'M' {
+            header[41..44].copy_from_slice(b"SFT");
+        }
+    }
+    if pos == 42 && icc_prefix.len() >= 42 {
+        if icc_prefix[40] == b'S' && icc_prefix[41] == b'G' {
+            header[42..44].copy_from_slice(b"I ");
+        }
+        if icc_prefix[40] == b'S' && icc_prefix[41] == b'U' {
+            header[42..44].copy_from_slice(b"NW");
+        }
+    }
+}
+
+/// Encodes raw ICC profile bytes into the ISO/IEC 18181-1 Annex B predicted
+/// byte stream (`output_size`, `commands_size`, `commands`, `data`).
+fn predict_icc(icc: &[u8]) -> Result<Vec<u8>, String> {
+    if icc.is_empty() {
+        return Err("an embedded ICC profile must not be empty".to_owned());
+    }
+    let size_u32 = u32::try_from(icc.len())
+        .map_err(|_| "ICC profile length exceeds 32-bit limit".to_owned())?;
+    let mut header = icc_initial_header_prediction(size_u32);
+    let header_len = icc.len().min(ICC_HEADER_SIZE);
+    let mut data = Vec::with_capacity(icc.len());
+    for i in 0..header_len {
+        icc_predict_header(&icc[..i], &mut header, i);
+        data.push(icc[i].wrapping_sub(header[i]));
+    }
+    let mut commands = Vec::new();
+    if icc.len() > ICC_HEADER_SIZE {
+        // `numtags = 0` bypasses tag-table compression and proceeds straight to
+        // main content where `kCommandInsert` inserts all remaining bytes verbatim.
+        encode_icc_varint(0, &mut commands);
+        commands.push(ICC_CMD_INSERT);
+        encode_icc_varint((icc.len() - ICC_HEADER_SIZE) as u64, &mut commands);
+        data.extend_from_slice(&icc[ICC_HEADER_SIZE..]);
+    }
+    let mut enc = Vec::with_capacity(20 + commands.len() + data.len());
+    encode_icc_varint(icc.len() as u64, &mut enc);
+    encode_icc_varint(commands.len() as u64, &mut enc);
+    enc.extend_from_slice(&commands);
+    enc.extend_from_slice(&data);
+    Ok(enc)
+}
+
+/// Writes an ISO/IEC 18181-1 Annex B `ICCProfile` stream directly into the
+/// codestream bitstream right after `CustomTransformData`.
+fn write_icc_profile(writer: &mut BitWriter, icc: &[u8]) -> Result<(), String> {
+    let enc = predict_icc(icc)?;
+    writer.write_u64(enc.len() as u64);
+    let tokens: Vec<u32> = enc.iter().map(|&b| u32::from(b)).collect();
+    let config = IntegerConfig::standard();
+    let mut coder = EntropyWriter::new(writer, NUM_ICC_CONTEXTS, &tokens, config)?;
+    for &token in &tokens {
+        coder.write_token(token);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn read_enum(reader: &mut BitReader) -> Result<u32, String> {
+    reader.read_u32([(0, 0), (1, 0), (2, 4), (18, 6)])
+}
+
+#[cfg(test)]
+fn read_custom_xy(reader: &mut BitReader) -> Result<(i32, i32), String> {
+    const XY_DIST: [(u32, u32); 4] = [
+        (0, 19),
+        (524_288, 19),
+        (1_048_576, 20),
+        (2_097_152, 21),
+    ];
+    let x = unpack_signed(reader.read_u32(XY_DIST)?);
+    let y = unpack_signed(reader.read_u32(XY_DIST)?);
+    Ok((x, y))
+}
+
+#[cfg(test)]
+fn read_colour_encoding(reader: &mut BitReader) -> Result<(ColourProfile, bool), String> {
+    if reader.read_bool()? {
+        return Ok((ColourProfile::srgb(), false));
+    }
+    let want_icc = reader.read_bool()?;
+    let colour_space = read_enum(reader)?;
+    if colour_space != 0 {
+        return Err(format!("unsupported colour_space enum {colour_space}"));
+    }
+    if want_icc {
+        return Ok((ColourProfile::Icc(Vec::new()), true));
+    }
+    let white_point = match read_enum(reader)? {
+        1 => WhitePoint::D65,
+        2 => {
+            let (x, y) = read_custom_xy(reader)?;
+            WhitePoint::Custom { x, y }
+        }
+        10 => WhitePoint::E,
+        11 => WhitePoint::Dci,
+        other => return Err(format!("unsupported white_point enum {other}")),
+    };
+    let primaries = match read_enum(reader)? {
+        1 => Primaries::Srgb,
+        2 => {
+            let red = read_custom_xy(reader)?;
+            let green = read_custom_xy(reader)?;
+            let blue = read_custom_xy(reader)?;
+            Primaries::Custom { red, green, blue }
+        }
+        9 => Primaries::Bt2100,
+        11 => Primaries::P3,
+        other => return Err(format!("unsupported primaries enum {other}")),
+    };
+    let transfer = if reader.read_bool()? {
+        TransferFunction::Gamma(reader.read_bits(24)?)
+    } else {
+        match read_enum(reader)? {
+            1 => TransferFunction::Bt709,
+            8 => TransferFunction::Linear,
+            13 => TransferFunction::Srgb,
+            16 => TransferFunction::Pq,
+            17 => TransferFunction::Dci,
+            18 => TransferFunction::Hlg,
+            other => return Err(format!("unsupported transfer_function enum {other}")),
+        }
+    };
+    let rendering_intent = match read_enum(reader)? {
+        0 => RenderingIntent::Perceptual,
+        1 => RenderingIntent::Relative,
+        2 => RenderingIntent::Saturation,
+        3 => RenderingIntent::Absolute,
+        other => return Err(format!("unsupported rendering_intent enum {other}")),
+    };
+    Ok((
+        ColourProfile::Enumerated {
+            white_point,
+            primaries,
+            transfer,
+            rendering_intent,
+        },
+        false,
+    ))
+}
+
+#[cfg(test)]
+fn read_tone_mapping(reader: &mut BitReader) -> Result<ToneMapping, String> {
+    if reader.read_bool()? {
+        return Ok(ToneMapping::sdr_default());
+    }
+    let intensity_target = f16_to_f32(reader.read_bits(16)? as u16)?;
+    let min_nits = f16_to_f32(reader.read_bits(16)? as u16)?;
+    let relative_to_max_display = reader.read_bool()?;
+    let linear_below = f16_to_f32(reader.read_bits(16)? as u16)?;
+    Ok(ToneMapping {
+        intensity_target,
+        min_nits,
+        relative_to_max_display,
+        linear_below,
+    })
+}
+
+#[cfg(test)]
+fn decode_icc_varint(input: &[u8], pos: &mut usize) -> Result<u64, String> {
+    let mut out = 0u64;
+    for i in 0..10 {
+        let byte = *input
+            .get(*pos)
+            .ok_or_else(|| "truncated ICC varint".to_owned())?;
+        *pos += 1;
+        if i == 9 {
+            if (byte & 0xfe) != 0 {
+                return Err("ICC varint overflows u64".to_owned());
+            }
+            out |= u64::from(byte & 1) << 63;
+            return Ok(out);
+        }
+        out |= u64::from(byte & 0x7f) << (7 * i);
+        if (byte & 0x80) == 0 {
+            return Ok(out);
+        }
+    }
+    Err("ICC varint exceeds 10 bytes".to_owned())
+}
+
+#[cfg(test)]
+fn unpredict_icc(enc: &[u8]) -> Result<Vec<u8>, String> {
+    let mut pos = 0usize;
+    let osize = decode_icc_varint(enc, &mut pos)? as usize;
+    let csize = decode_icc_varint(enc, &mut pos)? as usize;
+    let cend = pos
+        .checked_add(csize)
+        .filter(|&e| e <= enc.len())
+        .ok_or_else(|| "ICC command stream out of bounds".to_owned())?;
+    let mut cpos = pos;
+    let mut dpos = cend;
+    let mut result = Vec::with_capacity(osize);
+    let mut header = icc_initial_header_prediction(
+        u32::try_from(osize).map_err(|_| "ICC output size exceeds u32".to_owned())?,
+    );
+    for i in 0..=ICC_HEADER_SIZE {
+        if result.len() == osize {
+            if cpos != cend || dpos != enc.len() {
+                return Err("unconsumed bytes in ICC stream".to_owned());
+            }
+            return Ok(result);
+        }
+        if i == ICC_HEADER_SIZE {
+            break;
+        }
+        icc_predict_header(&result, &mut header, i);
+        let delta = *enc
+            .get(dpos)
+            .ok_or_else(|| "ICC header data truncated".to_owned())?;
+        dpos += 1;
+        result.push(delta.wrapping_add(header[i]));
+    }
+    let numtags = decode_icc_varint(&enc[..cend], &mut cpos)?;
+    if numtags != 0 {
+        return Err("test decoder only handles numtags == 0 ICC command streams".to_owned());
+    }
+    while cpos < cend {
+        let cmd = enc[cpos];
+        cpos += 1;
+        if cmd == ICC_CMD_INSERT {
+            let num = decode_icc_varint(&enc[..cend], &mut cpos)? as usize;
+            let next = dpos
+                .checked_add(num)
+                .filter(|&e| e <= enc.len())
+                .ok_or_else(|| "ICC insert data out of bounds".to_owned())?;
+            result.extend_from_slice(&enc[dpos..next]);
+            dpos = next;
+        } else {
+            return Err(format!("unsupported ICC command {cmd}"));
+        }
+    }
+    if dpos != enc.len() || result.len() != osize {
+        return Err("ICC stream size mismatch".to_owned());
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+fn read_icc_profile<'a>(mut reader: BitReader<'a>) -> Result<(Vec<u8>, BitReader<'a>), String> {
+    let enc_size = reader.read_u64()? as usize;
+    let mut coder = EntropyReader::new(reader, NUM_ICC_CONTEXTS)?;
+    let mut enc = Vec::with_capacity(enc_size);
+    for _ in 0..enc_size {
+        let token = coder.read_token()?;
+        if token > 255 {
+            return Err(format!("ICC byte token {token} exceeds 255"));
+        }
+        enc.push(token as u8);
+    }
+    let icc = unpredict_icc(&enc)?;
+    Ok((icc, coder.into_reader()))
 }
 
 // ---------------------------------------------------------------------------
@@ -927,6 +1792,12 @@ pub struct Picture {
     pub bit_depth: u32,
     /// Planar samples in channel, then row, then column order.
     pub planes: Vec<Vec<u32>>,
+    /// Colour encoding / embedded ICC profile carried in the codestream.
+    #[allow(dead_code)]
+    pub colour_profile: ColourProfile,
+    /// HDR/SDR tone-mapping metadata carried in `ImageMetadata.tone_mapping`.
+    #[allow(dead_code)]
+    pub tone_mapping: ToneMapping,
 }
 
 impl Picture {
@@ -953,6 +1824,8 @@ impl Picture {
             channels,
             bit_depth,
             planes,
+            colour_profile: ColourProfile::srgb(),
+            tone_mapping: ToneMapping::sdr_default(),
         }
     }
 
@@ -979,12 +1852,29 @@ impl Picture {
 }
 
 /// How a picture is coded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CodingOptions {
     /// The bit depth written into the codestream.
     pub bit_depth: u32,
     /// When set, the samples are quantised to this step before coding.
     pub quantisation_step: u32,
+    /// Colour profile / ICC profile written into `ImageMetadata.colour_encoding`.
+    pub colour_profile: ColourProfile,
+    /// Tone mapping metadata written into `ImageMetadata.tone_mapping`.
+    pub tone_mapping: ToneMapping,
+}
+
+impl CodingOptions {
+    /// Standard lossless sRGB coding options for `bit_depth`.
+    #[cfg(test)]
+    pub fn lossless(bit_depth: u32) -> Self {
+        Self {
+            bit_depth,
+            quantisation_step: 1,
+            colour_profile: ColourProfile::srgb(),
+            tone_mapping: ToneMapping::sdr_default(),
+        }
+    }
 }
 
 /// Writes a picture as a JPEG XL codestream (ISO/IEC 18181-1 Modular mode).
@@ -1041,9 +1931,17 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
 
     // ImageMetadata: integer samples at the requested bit depth, 32-bit
     // modular buffers (`modular_16bit_sufficient = false`), full-precision
-    // straight alpha for any auxiliary channel, original RGB colour space.
+    // straight alpha for any auxiliary channel, original RGB colour space,
+    // and full colour profile / ICC / HDR tone-mapping preservation.
+    let need_extra_fields = !options.tone_mapping.is_default();
     writer.write_bool(false); // all_default = false
-    writer.write_bool(false); // extra_fields = false
+    writer.write_bool(need_extra_fields); // extra_fields
+    if need_extra_fields {
+        writer.write_bits(0, 3); // orientation_minus_1 = 0 (identity)
+        writer.write_bool(false); // have_intrinsic_size = false
+        writer.write_bool(false); // have_preview = false
+        writer.write_bool(false); // have_animation = false
+    }
     write_bit_depth(&mut writer, options.bit_depth)?;
     writer.write_bool(false); // modular_16bit_sufficient = false (safe for 8/10/12/16-bit)
     writer.write_u32(extra_channels as u32, [(0, 0), (1, 0), (2, 4), (1, 12)])?;
@@ -1051,11 +1949,20 @@ pub fn encode(picture: &Picture, options: &CodingOptions) -> Result<Vec<u8>, Str
         write_extra_channel_alpha(&mut writer, options.bit_depth)?;
     }
     writer.write_bool(false); // xyb_encoded = false (original RGB)
-    writer.write_bool(true); // colour_encoding.all_default = true (sRGB, no ICC)
+    write_colour_encoding(&mut writer, &options.colour_profile)?;
+    if need_extra_fields {
+        write_tone_mapping(&mut writer, &options.tone_mapping)?;
+    }
     writer.write_u64(0); // ImageMetadata.extensions = 0
 
     // CustomTransformData (OpsinInverseMatrix + upsampling weights): all_default = true.
     writer.write_bool(true);
+
+    // Embedded ICC profile stream (ISO/IEC 18181-1 Annex B) immediately after
+    // CustomTransformData when colour_encoding.want_icc == true.
+    if let ColourProfile::Icc(ref icc) = options.colour_profile {
+        write_icc_profile(&mut writer, icc)?;
+    }
 
     // ISO/IEC 18181-1 Clause 11.1: ZeroPadToByte() before FrameHeader.
     writer.pad_to_byte();
@@ -1273,9 +2180,21 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
         extra_fields = reader.read_bool()?;
     }
     if extra_fields {
-        return Err("the codestream carries extra metadata fields".to_owned());
+        let _orientation_minus_1 = reader.read_bits(3)?;
+        if reader.read_bool()? {
+            return Err("the codestream carries intrinsic_size".to_owned());
+        }
+        if reader.read_bool()? {
+            return Err("the codestream carries a preview".to_owned());
+        }
+        if reader.read_bool()? {
+            return Err("the codestream carries animation metadata".to_owned());
+        }
     }
     let mut extra_channels = 0;
+    let mut colour_profile = ColourProfile::srgb();
+    let mut want_icc = false;
+    let mut tone_mapping = ToneMapping::sdr_default();
     let bit_depth = if all_default {
         8
     } else {
@@ -1304,7 +2223,12 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
             }
         }
         let _xyb_encoded = reader.read_bool()?;
-        let _colour_encoding = reader.read_bool()?;
+        let (parsed_profile, parsed_want_icc) = read_colour_encoding(&mut reader)?;
+        colour_profile = parsed_profile;
+        want_icc = parsed_want_icc;
+        if extra_fields {
+            tone_mapping = read_tone_mapping(&mut reader)?;
+        }
         let _extensions = reader.read_u64()?;
         depth
     };
@@ -1312,6 +2236,11 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
     let default_transform = reader.read_bool()?;
     if !default_transform {
         return Err("the codestream carries custom transform data".to_owned());
+    }
+    if want_icc {
+        let (icc, next_reader) = read_icc_profile(reader)?;
+        reader = next_reader;
+        colour_profile = ColourProfile::Icc(icc);
     }
     // ZeroPadToByte() before FrameHeader: verify all skipped padding bits are 0.
     let rem = reader.position() % 8;
@@ -1459,6 +2388,8 @@ pub fn decode(data: &[u8]) -> Result<Picture, String> {
         channels,
         bit_depth,
         planes,
+        colour_profile,
+        tone_mapping,
     })
 }
 
@@ -1580,6 +2511,12 @@ pub struct SequenceOptions {
     pub workers: usize,
     /// Lift software worker and memory caps for this export.
     pub yolo: bool,
+    /// Colour profile mode (`"auto"` preserves source ICC/HDR/CICP, or an explicit preset).
+    pub color_profile: String,
+    /// Optional external `.icc`/`.icm` profile path to embed verbatim.
+    pub icc_profile: Option<PathBuf>,
+    /// Optional peak luminance target in nits (`None` = automatic for the selected transfer).
+    pub intensity_target: Option<f32>,
 }
 
 /// One written frame.
@@ -1606,12 +2543,22 @@ pub struct SequenceReport {
     workers: usize,
     yolo: bool,
     scheduler_engine: String,
+    color_profile_label: String,
+    color_source: String,
+    colour_profile: ColourProfile,
+    tone_mapping: ToneMapping,
     frames: Vec<WrittenFrame>,
     bytes: usize,
 }
 
 impl SequenceReport {
     fn to_json(&self) -> Value {
+        let icc_bytes = match &self.colour_profile {
+            ColourProfile::Icc(bytes) => bytes.len(),
+            ColourProfile::Enumerated { .. } => 0,
+        };
+        let is_hdr = self.colour_profile.is_hdr_transfer()
+            || self.tone_mapping.intensity_target > DEFAULT_SDR_INTENSITY_TARGET;
         json!({
             "operation": OPERATION_NAME,
             "source": self.options.source.display().to_string(),
@@ -1625,6 +2572,14 @@ impl SequenceReport {
             "bit_depth": self.bit_depth,
             "lossless": self.options.quality.is_none(),
             "quality": self.options.quality,
+            "color_profile": self.color_profile_label,
+            "color_source": self.color_source,
+            "has_icc_profile": icc_bytes > 0,
+            "icc_profile_bytes": icc_bytes,
+            "primaries": self.colour_profile.primaries_label(),
+            "transfer_function": self.colour_profile.transfer_label(),
+            "intensity_target": self.tone_mapping.intensity_target,
+            "hdr": is_hdr,
             "workers": self.workers,
             "requested_workers": self.options.workers,
             "yolo": self.yolo,
@@ -1726,12 +2681,13 @@ fn resolve_export_topology(
     (topology, effective_yolo, resolved_workers)
 }
 
-/// Expands a name pattern into a file name.
+/// Expands a name pattern into a file name while preserving all UTF-8 Unicode
+/// characters verbatim.
 fn expand_name(pattern: &str, index: u64) -> String {
     let mut out = String::with_capacity(pattern.len() + 8);
     let bytes = pattern.as_bytes();
     let mut position = 0;
-    while position < bytes.len() {
+    while position < pattern.len() {
         if bytes[position] == b'%' && position + 1 < bytes.len() {
             let mut cursor = position + 1;
             let mut width = String::new();
@@ -1751,8 +2707,9 @@ fn expand_name(pattern: &str, index: u64) -> String {
                 continue;
             }
         }
-        out.push(bytes[position] as char);
-        position += 1;
+        let ch = pattern[position..].chars().next().unwrap();
+        out.push(ch);
+        position += ch.len_utf8();
     }
     out
 }
@@ -1831,6 +2788,68 @@ fn parse_optional_bool(value: &Value, key: &str) -> Result<bool, String> {
     }
 }
 
+/// Strictly parses an optional positive `intensity_target` in nits (`0` or
+/// absent selects the automatic target for the active transfer function).
+fn parse_optional_intensity_target(value: &Value, key: &str) -> Result<Option<f32>, String> {
+    let parsed: Option<f64> = match value.get(key) {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(number)) => Some(
+            number
+                .as_f64()
+                .ok_or_else(|| format!("{OPERATION_NAME}: {key} must be a finite number"))?,
+        ),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    trimmed
+                        .parse::<f64>()
+                        .map_err(|_| format!("{OPERATION_NAME}: {key} must be a finite number"))?,
+                )
+            }
+        }
+        Some(_) => {
+            return Err(format!("{OPERATION_NAME}: {key} must be a finite number"));
+        }
+    };
+    let Some(nits) = parsed else {
+        return Ok(None);
+    };
+    if !nits.is_finite() || nits < 0.0 || nits > 65_504.0 {
+        return Err(format!(
+            "{OPERATION_NAME}: {key} {nits} must be between 0 and 65504 nits"
+        ));
+    }
+    if nits == 0.0 {
+        return Ok(None);
+    }
+    Ok(Some(nits as f32))
+}
+
+/// Validates a named colour profile value.
+fn parse_color_profile_name(value: &Value) -> Result<String, String> {
+    match value.get("color_profile") {
+        None | Some(Value::Null) => Ok("auto".to_owned()),
+        Some(Value::String(text)) => {
+            let norm = text.trim().to_ascii_lowercase();
+            if norm.is_empty() {
+                return Ok("auto".to_owned());
+            }
+            if COLOR_PROFILES.contains(&norm.as_str()) {
+                Ok(norm)
+            } else {
+                Err(format!(
+                    "{OPERATION_NAME}: color_profile {text:?} is not one of {}",
+                    COLOR_PROFILES.join(", ")
+                ))
+            }
+        }
+        Some(_) => Err(format!("{OPERATION_NAME}: color_profile must be a string")),
+    }
+}
+
 /// Builds the options of one export from a request.
 pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> {
     let source = field_str(request, "source")
@@ -1887,6 +2906,22 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
     };
     let workers = parse_optional_usize(request, "workers")?;
     let yolo = parse_optional_bool(request, "yolo")?;
+    let color_profile = parse_color_profile_name(request)?;
+    let icc_profile = match request.get("icc_profile") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        Some(_) => {
+            return Err(format!("{OPERATION_NAME}: icc_profile must be a file path string"));
+        }
+    };
+    let intensity_target = parse_optional_intensity_target(request, "intensity_target")?;
     Ok(SequenceOptions {
         source: PathBuf::from(source),
         output: PathBuf::from(output),
@@ -1898,6 +2933,9 @@ pub fn options_from_request(request: &Value) -> Result<SequenceOptions, String> 
         quality,
         workers,
         yolo,
+        color_profile,
+        icc_profile,
+        intensity_target,
     })
 }
 
@@ -1915,6 +2953,79 @@ fn scale_sample(sample: u16, bit_depth: u32) -> u32 {
         let span = (1u32 << bit_depth) - 1;
         (u32::from(sample) * span + 32767) / 65535
     }
+}
+
+/// Resolves the output colour profile, descriptive label, provenance source,
+/// and HDR/SDR tone mapping from explicit options and probed source metadata.
+fn resolve_export_color(
+    options: &SequenceOptions,
+    header: &crate::footage::PrecisionHeader,
+) -> Result<(ColourProfile, String, String, ToneMapping), String> {
+    let (profile, label, source_kind, default_nits) = if let Some(ref icc_path) =
+        options.icc_profile
+    {
+        let bytes = std::fs::read(icc_path).map_err(|error| {
+            format!(
+                "{OPERATION_NAME}: failed to read icc_profile {}: {error}",
+                icc_path.display()
+            )
+        })?;
+        validate_icc_profile(&bytes)?;
+        (
+            ColourProfile::Icc(bytes),
+            "icc".to_owned(),
+            "explicit_icc".to_owned(),
+            DEFAULT_SDR_INTENSITY_TARGET,
+        )
+    } else if !options.color_profile.is_empty() && options.color_profile != "auto" {
+        let (profile, default_nits) = ColourProfile::from_name(&options.color_profile)
+            .ok_or_else(|| {
+                format!(
+                    "{OPERATION_NAME}: color_profile {:?} is not one of {}",
+                    options.color_profile,
+                    COLOR_PROFILES.join(", ")
+                )
+            })?;
+        (
+            profile,
+            options.color_profile.clone(),
+            "explicit_profile".to_owned(),
+            default_nits,
+        )
+    } else if let Some(ref source_icc) = header.icc_profile {
+        validate_icc_profile(source_icc)?;
+        (
+            ColourProfile::Icc(source_icc.clone()),
+            "icc".to_owned(),
+            "source_icc".to_owned(),
+            DEFAULT_SDR_INTENSITY_TARGET,
+        )
+    } else if header.color_explicit {
+        let (profile, label, default_nits) = ColourProfile::from_cicp(header.color);
+        (
+            profile,
+            label.to_owned(),
+            "source_cicp".to_owned(),
+            default_nits,
+        )
+    } else {
+        (
+            ColourProfile::srgb(),
+            "srgb".to_owned(),
+            "default_srgb".to_owned(),
+            DEFAULT_SDR_INTENSITY_TARGET,
+        )
+    };
+
+    let target_nits = options.intensity_target.unwrap_or(default_nits);
+    if !target_nits.is_finite() || target_nits <= 0.0 || target_nits > 65_504.0 {
+        return Err(format!(
+            "{OPERATION_NAME}: intensity_target {target_nits} must be in (0, 65504] nits"
+        ));
+    }
+    let _ = f32_to_f16(target_nits)?;
+    let tone_mapping = ToneMapping::with_intensity_target(target_nits);
+    Ok((profile, label, source_kind, tone_mapping))
 }
 
 /// Writes the frames of one source across the product's multicore scheduler
@@ -1936,6 +3047,8 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
     if width == 0 || height == 0 || frame_count == 0 {
         return Err(format!("{}: the source carries no picture", options.source.display()));
     }
+    let (colour_profile, color_profile_label, color_source, tone_mapping) =
+        resolve_export_color(options, header)?;
     let bit_depth = if options.bit_depth == 0 {
         match header_bit_depth {
             8 | 10 | 12 | 16 => u32::from(header_bit_depth),
@@ -1996,6 +3109,8 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
     let coding = CodingOptions {
         bit_depth,
         quantisation_step: quantisation.unwrap_or(1),
+        colour_profile: colour_profile.clone(),
+        tone_mapping,
     };
 
     let (topology, effective_yolo, _resolved_workers) =
@@ -2065,6 +3180,10 @@ pub fn export(options: &SequenceOptions) -> Result<SequenceReport, String> {
         workers: receipt.threads.max(1),
         yolo: effective_yolo,
         scheduler_engine: receipt.engine,
+        color_profile_label,
+        color_source,
+        colour_profile,
+        tone_mapping,
         frames,
         bytes,
     })
@@ -2157,10 +3276,7 @@ mod tests {
             .map(|index| (index as u32 * 37 + 11) % span)
             .collect();
         let picture = Picture::from_interleaved(width, height, bit_depth, channels, &samples);
-        let options = CodingOptions {
-            bit_depth,
-            quantisation_step: 1,
-        };
+        let options = CodingOptions::lossless(bit_depth);
         let encoded = encode(&picture, &options).expect("the picture encodes");
         let decoded = decode(&encoded).expect("the codestream decodes");
         assert_eq!(decoded.width, width);
@@ -2187,10 +3303,7 @@ mod tests {
             .map(|index| (index as u32 * 977 + 5) % span)
             .collect();
         let picture = Picture::from_interleaved(width, height, bit_depth, channels, &samples);
-        let options = CodingOptions {
-            bit_depth,
-            quantisation_step: 1,
-        };
+        let options = CodingOptions::lossless(bit_depth);
         let encoded = encode(&picture, &options).expect("the picture encodes");
         let decoded = decode(&encoded).expect("the codestream decodes");
         assert_eq!(decoded.channels, channels);
@@ -2210,10 +3323,7 @@ mod tests {
             .map(|index| (index as u32 * 4093 + 7) % span)
             .collect();
         let picture = Picture::from_interleaved(width, height, bit_depth, channels, &samples);
-        let options = CodingOptions {
-            bit_depth,
-            quantisation_step: 1,
-        };
+        let options = CodingOptions::lossless(bit_depth);
         let encoded = encode(&picture, &options).expect("the picture encodes");
         let decoded = decode(&encoded).expect("the codestream decodes");
         assert_eq!(decoded.bit_depth, bit_depth);
@@ -2231,10 +3341,7 @@ mod tests {
             .map(|index| (index as u32 * 53 + 3) % 256)
             .collect();
         let picture = Picture::from_interleaved(width, height, bit_depth, channels, &samples);
-        let options = CodingOptions {
-            bit_depth,
-            quantisation_step: 1,
-        };
+        let options = CodingOptions::lossless(bit_depth);
         let codestream = encode(&picture, &options).expect("the picture encodes");
         // Wrap the codestream in the container signature and one JXL box.
         let mut container = vec![0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', 0x20];
@@ -2535,7 +3642,148 @@ mod tests {
         }
     }
 
-    fn spec_verify_codestream(bytes: &[u8]) -> Result<(usize, usize, u32, usize, Vec<Vec<u32>>), String> {
+    struct SpecVerifiedFrame {
+        width: usize,
+        height: usize,
+        bit_depth: u32,
+        channels: usize,
+        planes: Vec<Vec<u32>>,
+        colour_profile: ColourProfile,
+        tone_mapping: ToneMapping,
+    }
+
+    fn spec_read_enum(cur: &mut SpecBitCursor) -> Result<u32, String> {
+        cur.u32_dist([(0, 0), (1, 0), (2, 4), (18, 6)])
+    }
+
+    fn spec_read_custom_xy(cur: &mut SpecBitCursor) -> Result<(i32, i32), String> {
+        const DIST: [(u32, u32); 4] = [
+            (0, 19),
+            (524_288, 19),
+            (1_048_576, 20),
+            (2_097_152, 21),
+        ];
+        let ux = cur.u32_dist(DIST)?;
+        let uy = cur.u32_dist(DIST)?;
+        let unpack = |v: u32| -> i32 { ((v >> 1) as i32) ^ -((v & 1) as i32) };
+        Ok((unpack(ux), unpack(uy)))
+    }
+
+    fn spec_f16_to_f32(bits: u16) -> Result<f32, String> {
+        let sign = if (bits & 0x8000) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = (bits >> 10) & 0x1f;
+        let mant = bits & 0x03ff;
+        if exp == 31 {
+            return Err("F16 NaN or Inf".to_owned());
+        }
+        if exp == 0 {
+            Ok(sign * (f32::from(mant) / 16_777_216.0))
+        } else {
+            Ok(sign * 2.0f32.powi(i32::from(exp) - 15) * (1.0 + f32::from(mant) / 1024.0))
+        }
+    }
+
+    fn spec_decode_varint(buf: &[u8], pos: &mut usize) -> Result<u64, String> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let b = *buf.get(*pos).ok_or_else(|| "truncated varint".to_owned())?;
+            *pos += 1;
+            if i == 9 {
+                if (b & 0xfe) != 0 {
+                    return Err("varint overflow".to_owned());
+                }
+                v |= u64::from(b & 1) << 63;
+                return Ok(v);
+            }
+            v |= u64::from(b & 0x7f) << (7 * i);
+            if (b & 0x80) == 0 {
+                return Ok(v);
+            }
+        }
+        Err("varint too long".to_owned())
+    }
+
+    fn spec_unpredict_icc(enc: &[u8]) -> Result<Vec<u8>, String> {
+        let mut pos = 0usize;
+        let osize = spec_decode_varint(enc, &mut pos)? as usize;
+        let csize = spec_decode_varint(enc, &mut pos)? as usize;
+        let cend = pos
+            .checked_add(csize)
+            .filter(|&e| e <= enc.len())
+            .ok_or_else(|| "ICC commands OOB".to_owned())?;
+        let mut cpos = pos;
+        let mut dpos = cend;
+        let mut out = Vec::with_capacity(osize);
+        let mut hdr = [0u8; 128];
+        hdr[0..4].copy_from_slice(&(osize as u32).to_be_bytes());
+        hdr[8] = 4;
+        hdr[12..16].copy_from_slice(b"mntr");
+        hdr[16..20].copy_from_slice(b"RGB ");
+        hdr[20..24].copy_from_slice(b"XYZ ");
+        hdr[36..40].copy_from_slice(b"acsp");
+        hdr[70] = 246;
+        hdr[71] = 214;
+        hdr[73] = 1;
+        hdr[78] = 211;
+        hdr[79] = 45;
+        for i in 0..=128 {
+            if out.len() == osize {
+                if cpos != cend || dpos != enc.len() {
+                    return Err("unconsumed ICC stream".to_owned());
+                }
+                return Ok(out);
+            }
+            if i == 128 {
+                break;
+            }
+            if i == 8 && out.len() >= 8 {
+                hdr[80..84].copy_from_slice(&out[4..8]);
+            }
+            if i == 41 && out.len() >= 41 {
+                if out[40] == b'A' {
+                    hdr[41..44].copy_from_slice(b"PPL");
+                }
+                if out[40] == b'M' {
+                    hdr[41..44].copy_from_slice(b"SFT");
+                }
+            }
+            if i == 42 && out.len() >= 42 {
+                if out[40] == b'S' && out[41] == b'G' {
+                    hdr[42..44].copy_from_slice(b"I ");
+                }
+                if out[40] == b'S' && out[41] == b'U' {
+                    hdr[42..44].copy_from_slice(b"NW");
+                }
+            }
+            let d = *enc.get(dpos).ok_or_else(|| "ICC header truncated".to_owned())?;
+            dpos += 1;
+            out.push(d.wrapping_add(hdr[i]));
+        }
+        let numtags = spec_decode_varint(&enc[..cend], &mut cpos)?;
+        if numtags != 0 {
+            return Err("unexpected nonzero ICC numtags".to_owned());
+        }
+        while cpos < cend {
+            let cmd = enc[cpos];
+            cpos += 1;
+            if cmd != 1 {
+                return Err(format!("unexpected ICC command {cmd}"));
+            }
+            let n = spec_decode_varint(&enc[..cend], &mut cpos)? as usize;
+            let end = dpos
+                .checked_add(n)
+                .filter(|&e| e <= enc.len())
+                .ok_or_else(|| "ICC insert OOB".to_owned())?;
+            out.extend_from_slice(&enc[dpos..end]);
+            dpos = end;
+        }
+        if dpos != enc.len() || out.len() != osize {
+            return Err("ICC output size mismatch".to_owned());
+        }
+        Ok(out)
+    }
+
+    fn spec_verify_codestream(bytes: &[u8]) -> Result<SpecVerifiedFrame, String> {
         if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0x0A {
             return Err("missing JPEG XL codestream signature FF 0A".to_owned());
         }
@@ -2566,7 +3814,10 @@ mod tests {
         }
         let extra_fields = cur.read(1)? != 0;
         if extra_fields {
-            return Err("unexpected extra_fields".to_owned());
+            let _orientation = cur.read(3)?;
+            if cur.read(1)? != 0 || cur.read(1)? != 0 || cur.read(1)? != 0 {
+                return Err("unexpected intrinsic_size/preview/animation in extra_fields".to_owned());
+            }
         }
         let fp = cur.read(1)? != 0;
         if fp {
@@ -2615,9 +3866,85 @@ mod tests {
             return Err("expected original RGB (xyb_encoded=false)".to_owned());
         }
         let ce_all_default = cur.read(1)? != 0;
-        if !ce_all_default {
-            return Err("expected default sRGB ColourEncoding".to_owned());
-        }
+        let mut want_icc = false;
+        let mut colour_profile = if ce_all_default {
+            ColourProfile::srgb()
+        } else {
+            want_icc = cur.read(1)? != 0;
+            let cs = spec_read_enum(&mut cur)?;
+            if cs != 0 {
+                return Err(format!("expected RGB colour_space (0), got {cs}"));
+            }
+            if want_icc {
+                ColourProfile::Icc(Vec::new())
+            } else {
+                let white_point = match spec_read_enum(&mut cur)? {
+                    1 => WhitePoint::D65,
+                    2 => {
+                        let (x, y) = spec_read_custom_xy(&mut cur)?;
+                        WhitePoint::Custom { x, y }
+                    }
+                    10 => WhitePoint::E,
+                    11 => WhitePoint::Dci,
+                    other => return Err(format!("unexpected white_point {other}")),
+                };
+                let primaries = match spec_read_enum(&mut cur)? {
+                    1 => Primaries::Srgb,
+                    2 => Primaries::Custom {
+                        red: spec_read_custom_xy(&mut cur)?,
+                        green: spec_read_custom_xy(&mut cur)?,
+                        blue: spec_read_custom_xy(&mut cur)?,
+                    },
+                    9 => Primaries::Bt2100,
+                    11 => Primaries::P3,
+                    other => return Err(format!("unexpected primaries {other}")),
+                };
+                let transfer = if cur.read(1)? != 0 {
+                    TransferFunction::Gamma(cur.read(24)? as u32)
+                } else {
+                    match spec_read_enum(&mut cur)? {
+                        1 => TransferFunction::Bt709,
+                        8 => TransferFunction::Linear,
+                        13 => TransferFunction::Srgb,
+                        16 => TransferFunction::Pq,
+                        17 => TransferFunction::Dci,
+                        18 => TransferFunction::Hlg,
+                        other => return Err(format!("unexpected transfer_function {other}")),
+                    }
+                };
+                let rendering_intent = match spec_read_enum(&mut cur)? {
+                    0 => RenderingIntent::Perceptual,
+                    1 => RenderingIntent::Relative,
+                    2 => RenderingIntent::Saturation,
+                    3 => RenderingIntent::Absolute,
+                    other => return Err(format!("unexpected rendering_intent {other}")),
+                };
+                ColourProfile::Enumerated {
+                    white_point,
+                    primaries,
+                    transfer,
+                    rendering_intent,
+                }
+            }
+        };
+        let tone_mapping = if extra_fields {
+            if cur.read(1)? != 0 {
+                ToneMapping::sdr_default()
+            } else {
+                let intensity_target = spec_f16_to_f32(cur.read(16)? as u16)?;
+                let min_nits = spec_f16_to_f32(cur.read(16)? as u16)?;
+                let relative_to_max_display = cur.read(1)? != 0;
+                let linear_below = spec_f16_to_f32(cur.read(16)? as u16)?;
+                ToneMapping {
+                    intensity_target,
+                    min_nits,
+                    relative_to_max_display,
+                    linear_below,
+                }
+            }
+        } else {
+            ToneMapping::sdr_default()
+        };
         let im_ext = cur.u64_val()?;
         if im_ext != 0 {
             return Err("unexpected ImageMetadata extensions".to_owned());
@@ -2627,6 +3954,22 @@ mod tests {
         let default_transform = cur.read(1)? != 0;
         if !default_transform {
             return Err("expected default CustomTransformData".to_owned());
+        }
+
+        // Embedded ICCProfile (ISO/IEC 18181-1 Annex B)
+        if want_icc {
+            let enc_size = cur.u64_val()? as usize;
+            let icc_stream = SpecEntropyStream::parse(&mut cur, 41)?;
+            let mut enc = Vec::with_capacity(enc_size);
+            for _ in 0..enc_size {
+                let v = icc_stream.read_hybrid_uint(&mut cur)?;
+                if v > 255 {
+                    return Err(format!("ICC byte token {v} > 255"));
+                }
+                enc.push(v as u8);
+            }
+            let icc = spec_unpredict_icc(&enc)?;
+            colour_profile = ColourProfile::Icc(icc);
         }
 
         // Normative ZeroPadToByte before FrameHeader
@@ -2847,7 +4190,15 @@ mod tests {
                 }
             }
         }
-        Ok((width, height, bit_depth, channels, planes))
+        Ok(SpecVerifiedFrame {
+            width,
+            height,
+            bit_depth,
+            channels,
+            planes,
+            colour_profile,
+            tone_mapping,
+        })
     }
 
     /// Independent ISO/IEC 18181-1 verifier validates all bit depths (8, 10, 12,
@@ -2864,34 +4215,27 @@ mod tests {
                     .map(|i| (i as u32 * 4093 + 17) % span)
                     .collect();
                 let picture = Picture::from_interleaved(width, height, bit_depth, channels, &samples);
-                let encoded = encode(
-                    &picture,
-                    &CodingOptions {
-                        bit_depth,
-                        quantisation_step: 1,
-                    },
-                )
-                .expect("encode succeeds");
-                let (w, h, bd, ch, planes) = spec_verify_codestream(&encoded)
+                let encoded = encode(&picture, &CodingOptions::lossless(bit_depth))
+                    .expect("encode succeeds");
+                let verified = spec_verify_codestream(&encoded)
                     .unwrap_or_else(|e| panic!("depth={bit_depth} ch={channels}: {e}"));
-                assert_eq!((w, h, bd, ch), (width, height, bit_depth, channels));
-                assert_eq!(planes, picture.planes);
+                assert_eq!(
+                    (verified.width, verified.height, verified.bit_depth, verified.channels),
+                    (width, height, bit_depth, channels)
+                );
+                assert_eq!(verified.planes, picture.planes);
+                assert_eq!(verified.colour_profile, ColourProfile::srgb());
+                assert_eq!(verified.tone_mapping, ToneMapping::sdr_default());
             }
         }
 
         // Solid constant zero plane (degenerate 1-symbol alphabet) and 1x1 frame.
         for (w, h, fill) in [(16usize, 8usize, 0u32), (1, 1, 12345)] {
             let picture = Picture::from_interleaved(w, h, 16, 4, &vec![fill; w * h * 4]);
-            let encoded = encode(
-                &picture,
-                &CodingOptions {
-                    bit_depth: 16,
-                    quantisation_step: 1,
-                },
-            )
-            .expect("encode edge frame");
-            let (_, _, _, _, planes) = spec_verify_codestream(&encoded).expect("spec verify edge");
-            assert_eq!(planes, picture.planes);
+            let encoded = encode(&picture, &CodingOptions::lossless(16))
+                .expect("encode edge frame");
+            let verified = spec_verify_codestream(&encoded).expect("spec verify edge");
+            assert_eq!(verified.planes, picture.planes);
         }
 
         // Multi-group frame (> 1024px wide) exercising multi-section TOC.
@@ -2901,18 +4245,174 @@ mod tests {
             .map(|i| (i as u32 * 257 + 3) % 65536)
             .collect();
         let picture = Picture::from_interleaved(width, height, 16, 4, &samples);
-        let encoded = encode(
-            &picture,
-            &CodingOptions {
-                bit_depth: 16,
+        let encoded = encode(&picture, &CodingOptions::lossless(16))
+            .expect("encode multi-group frame");
+        let verified = spec_verify_codestream(&encoded).expect("spec verify multi-group frame");
+        assert_eq!(
+            (verified.width, verified.height, verified.bit_depth, verified.channels),
+            (width, height, 16, 4)
+        );
+        assert_eq!(verified.planes, picture.planes);
+    }
+
+    /// Constructs a valid minimal ICC v4 RGB display profile for regression tests.
+    fn build_valid_test_icc(platform: &[u8; 4], description: &str) -> Vec<u8> {
+        let mut tag_data = Vec::new();
+        tag_data.extend_from_slice(b"desc");
+        tag_data.extend_from_slice(&0u32.to_be_bytes());
+        let desc_bytes = description.as_bytes();
+        tag_data.extend_from_slice(&((desc_bytes.len() + 1) as u32).to_be_bytes());
+        tag_data.extend_from_slice(desc_bytes);
+        tag_data.push(0);
+        while tag_data.len() % 4 != 0 {
+            tag_data.push(0);
+        }
+        let total_size = 128 + 4 + 12 + tag_data.len();
+        let mut icc = vec![0u8; 128];
+        icc[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
+        icc[4..8].copy_from_slice(b"ADBE");
+        icc[8] = 4;
+        icc[9] = 0x30;
+        icc[12..16].copy_from_slice(b"mntr");
+        icc[16..20].copy_from_slice(b"RGB ");
+        icc[20..24].copy_from_slice(b"XYZ ");
+        icc[36..40].copy_from_slice(b"acsp");
+        icc[40..44].copy_from_slice(platform);
+        icc[68..80].copy_from_slice(&[0, 0, 246, 214, 0, 1, 0, 0, 0, 0, 211, 45]);
+        icc[80..84].copy_from_slice(b"ADBE");
+        icc.extend_from_slice(&1u32.to_be_bytes()); // tag count = 1
+        icc.extend_from_slice(b"desc");
+        icc.extend_from_slice(&(144u32).to_be_bytes()); // offset
+        icc.extend_from_slice(&(tag_data.len() as u32).to_be_bytes()); // size
+        icc.extend_from_slice(&tag_data);
+        assert_eq!(icc.len(), total_size);
+        icc
+    }
+
+    /// Wide-gamut, HDR (PQ/HLG + ToneMapping), custom primaries, and embedded
+    /// ICC profiles round-trip losslessly and pass independent ISO/IEC 18181-1
+    /// verification.
+    #[test]
+    fn hdr_wide_gamut_and_icc_profiles_round_trip_and_pass_spec_verifier() {
+        let width = 16usize;
+        let height = 12usize;
+        let bit_depth = 16u32;
+        let channels = 4usize;
+        let samples: Vec<u32> = (0..width * height * channels)
+            .map(|i| (i as u32 * 4093 + 29) % 65_536)
+            .collect();
+        let picture = Picture::from_interleaved(width, height, bit_depth, channels, &samples);
+
+        let cases = [
+            (ColourProfile::srgb(), ToneMapping::sdr_default()),
+            (ColourProfile::bt709(), ToneMapping::sdr_default()),
+            (ColourProfile::display_p3(), ToneMapping::sdr_default()),
+            (
+                ColourProfile::bt2020_pq(),
+                ToneMapping::with_intensity_target(DEFAULT_PQ_INTENSITY_TARGET),
+            ),
+            (
+                ColourProfile::bt2020_hlg(),
+                ToneMapping::with_intensity_target(DEFAULT_HLG_INTENSITY_TARGET),
+            ),
+            (
+                ColourProfile::p3_pq(),
+                ToneMapping::with_intensity_target(4_000.0),
+            ),
+            (ColourProfile::linear_bt2020(), ToneMapping::sdr_default()),
+            (
+                ColourProfile::from_cicp(disc_library::time_remap::ColorMetadata::bt601()).0,
+                ToneMapping::sdr_default(),
+            ),
+            (
+                ColourProfile::Icc(build_valid_test_icc(b"APPL", "Display P3 Test Profile")),
+                ToneMapping::sdr_default(),
+            ),
+            (
+                ColourProfile::Icc(build_valid_test_icc(b"MSFT", "BT.2020 HDR ICC")),
+                ToneMapping::with_intensity_target(1_000.0),
+            ),
+        ];
+
+        for (profile, tm) in cases {
+            let options = CodingOptions {
+                bit_depth,
                 quantisation_step: 1,
-            },
-        )
-        .expect("encode multi-group frame");
-        let (w, h, bd, ch, planes) =
-            spec_verify_codestream(&encoded).expect("spec verify multi-group frame");
-        assert_eq!((w, h, bd, ch), (width, height, 16, 4));
-        assert_eq!(planes, picture.planes);
+                colour_profile: profile.clone(),
+                tone_mapping: tm,
+            };
+            let encoded = encode(&picture, &options).expect("encode with colour profile");
+            let decoded = decode(&encoded).expect("decode with colour profile");
+            assert_eq!(decoded.to_interleaved(), samples, "lossless pixels preserved");
+            assert_eq!(decoded.colour_profile, profile, "colour profile preserved");
+            assert_eq!(decoded.tone_mapping, tm, "tone mapping preserved");
+
+            let verified = spec_verify_codestream(&encoded)
+                .expect("independent ISO/IEC 18181-1 verifier accepts profile");
+            assert_eq!(verified.planes, picture.planes);
+            assert_eq!(verified.colour_profile, profile);
+            assert_eq!(verified.tone_mapping, tm);
+        }
+    }
+
+    /// Unicode filename patterns preserve UTF-8 characters without mojibake.
+    #[test]
+    fn unicode_name_pattern_preserves_utf8_characters_without_mojibake() {
+        assert_eq!(expand_name("café_%04d", 7), "café_0007");
+        assert_eq!(
+            safe_frame_filename("café_%04d", 12).expect("valid café filename"),
+            "café_0012.jxl"
+        );
+        assert_eq!(
+            safe_frame_filename("日本語_résumé_Über_%03d", 5).expect("valid multi-script filename"),
+            "日本語_résumé_Über_005.jxl"
+        );
+        assert_eq!(
+            validate_name_pattern("café_%04d").expect("validate_name_pattern accepts Unicode"),
+            "café_%04d"
+        );
+        let opts = options_from_request(&json!({
+            "source": "input.mov",
+            "output": "out",
+            "name": "café_%04d",
+        }))
+        .expect("options_from_request accepts Unicode name");
+        assert_eq!(opts.name, "café_%04d");
+    }
+
+    /// Colour profile and intensity target options validate cleanly and reject
+    /// invalid inputs with scoped errors.
+    #[test]
+    fn color_profile_and_intensity_target_options_validate_cleanly() {
+        let opts = options_from_request(&json!({
+            "source": "input.mov",
+            "output": "out",
+            "color_profile": "bt2020_pq",
+            "intensity_target": 4000,
+        }))
+        .expect("valid HDR options");
+        assert_eq!(opts.color_profile, "bt2020_pq");
+        assert_eq!(opts.intensity_target, Some(4000.0));
+
+        let bad_profile = options_from_request(&json!({
+            "source": "input.mov",
+            "output": "out",
+            "color_profile": "cmyk_invalid",
+        }))
+        .expect_err("unknown color_profile rejected");
+        assert!(bad_profile.contains("color_profile"));
+
+        let bad_nits = options_from_request(&json!({
+            "source": "input.mov",
+            "output": "out",
+            "intensity_target": 100000,
+        }))
+        .expect_err("out-of-range intensity_target rejected");
+        assert!(bad_nits.contains("intensity_target"));
+
+        assert!(validate_icc_profile(b"not an icc profile").is_err());
+        let good_icc = build_valid_test_icc(b"APPL", "Valid Test ICC");
+        assert!(validate_icc_profile(&good_icc).is_ok());
     }
 
     /// Rejects path traversal and escaping filename patterns without creating files.
