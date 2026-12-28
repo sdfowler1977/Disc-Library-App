@@ -3,7 +3,11 @@
 use crate::screen_capture::{
     config::EngineSettings,
     frame::{Frame, R},
-    studio::{recorder, scene::SceneSet, StudioSession},
+    studio::{
+        recorder,
+        scene::{Scene, SceneSet},
+        StudioSession,
+    },
 };
 use disc_library::memory_budget;
 use std::sync::{
@@ -60,11 +64,7 @@ impl FeedSource {
 
     /// Resolve which scene index in `scenes` this virtual camera source should
     /// publish. Returns an error when an explicitly requested scene does not exist.
-    pub fn resolve_scene_index(
-        &self,
-        scenes: &SceneSet,
-        preview_scene: Option<&str>,
-    ) -> R<usize> {
+    pub fn resolve_scene_index(&self, scenes: &SceneSet, preview_scene: Option<&str>) -> R<usize> {
         if scenes.scenes.is_empty() {
             return Err("No scenes are available for virtual camera output".into());
         }
@@ -99,7 +99,13 @@ impl FeedSource {
                     .iter()
                     .enumerate()
                     .find(|(idx, s)| *idx != active && !s.layers.is_empty())
-                    .or_else(|| scenes.scenes.iter().enumerate().find(|(idx, _)| *idx != active))
+                    .or_else(|| {
+                        scenes
+                            .scenes
+                            .iter()
+                            .enumerate()
+                            .find(|(idx, _)| *idx != active)
+                    })
                     .map(|(idx, _)| idx)
                     .unwrap_or(active))
             }
@@ -120,19 +126,41 @@ impl FeedSource {
 pub struct Status {
     pub frames: u64,
     pub ipc_frames: u64,
+    pub ring_frames: u64,
+    pub ring_depth: usize,
+    pub ring_error: Option<String>,
     pub active: bool,
     pub detail: String,
     pub resolved_scene: String,
 }
 
+pub enum Picture {
+    Composed(Arc<Frame>, String),
+    // Open a preview-only input on the camera thread. A receiver waiting for
+    // a peer must never stall the program or its audio timeline.
+    Separate(Scene),
+}
+
 #[derive(Default)]
 struct Input {
-    latest: Option<(Arc<Frame>, u32, String)>,
+    latest: Option<(Picture, u32)>,
     revision: u64,
+    cancelled: Arc<AtomicBool>,
     transition: Option<super::PreparedTransition>,
     producers: usize,
+    ring_capacity: Option<usize>,
     feed_source: FeedSource,
     preview_scene: Option<String>,
+}
+
+impl Input {
+    fn invalidate(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        self.revision = self.revision.wrapping_add(1);
+        self.latest = None;
+        self.transition = None;
+    }
 }
 
 #[derive(Default)]
@@ -144,6 +172,25 @@ pub struct Camera {
 }
 
 impl Camera {
+    pub fn set_ring_capacity(&self, settings: &disc_library::settings_registry::SettingsRegistry) {
+        use disc_library::streaming_outputs::{OperationState, StreamingLimits, VcamRecord};
+        let saved = settings
+            .get_text("streaming_outputs")
+            .ok()
+            .and_then(|raw| {
+                OperationState::from_text_with_limits(&raw, StreamingLimits::uncapped()).ok()
+            })
+            .map_or_else(
+                || VcamRecord::default().buffer_frames,
+                |state| state.vcam.buffer_frames,
+            );
+        let limit = StreamingLimits::from_registry(settings).effective_max_buffer_frames();
+        self.input
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ring_capacity = Some(limit.map_or(saved, |max| saved.min(max as usize)));
+    }
+
     pub fn status(&self) -> Status {
         self.status
             .lock()
@@ -162,10 +209,12 @@ impl Camera {
         if input.feed_source != source || input.preview_scene != preview_scene {
             input.feed_source = source;
             input.preview_scene = preview_scene;
-            input.revision = input.revision.wrapping_add(1);
-            input.latest = None;
-            input.transition = None;
-            self.status.lock().unwrap_or_else(|e| e.into_inner()).resolved_scene.clear();
+            input.invalidate();
+            self.status
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resolved_scene
+                .clear();
             if let Some((_, worker)) = &self.worker {
                 worker.thread().unpark();
             }
@@ -177,9 +226,12 @@ impl Camera {
         if input.preview_scene != preview_scene {
             input.preview_scene = preview_scene;
             if input.feed_source == FeedSource::Preview {
-                input.revision = input.revision.wrapping_add(1);
-                input.latest = None;
-                self.status.lock().unwrap_or_else(|e| e.into_inner()).resolved_scene.clear();
+                input.invalidate();
+                self.status
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .resolved_scene
+                    .clear();
                 if let Some((_, worker)) = &self.worker {
                     worker.thread().unpark();
                 }
@@ -187,9 +239,13 @@ impl Camera {
         }
     }
 
-    pub fn feed_source(&self) -> (FeedSource, Option<String>) {
+    pub fn feed_source(&self) -> (FeedSource, Option<String>, u64) {
         let input = self.input.lock().unwrap_or_else(|e| e.into_inner());
-        (input.feed_source.clone(), input.preview_scene.clone())
+        (
+            input.feed_source.clone(),
+            input.preview_scene.clone(),
+            input.revision,
+        )
     }
 
     pub fn report_source_error(&self, message: String) {
@@ -241,12 +297,17 @@ impl Camera {
     fn stop(&mut self) {
         if let Some((stop, worker)) = self.worker.take() {
             stop.store(true, Ordering::Release);
+            self.input
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate();
             worker.thread().unpark();
             // No worker acquires the Studio state or capture control locks.
             let _ = worker.join();
-            self.input.lock().unwrap().latest = None;
             let mut status = self.status.lock().unwrap_or_else(|e| e.into_inner());
             status.active = false;
+            status.ring_depth = 0;
+            status.ring_error = None;
             status.detail.clear();
             status.resolved_scene.clear();
         }
@@ -255,18 +316,24 @@ impl Camera {
 
     pub fn scene(&self, transition: Option<super::PreparedTransition>) {
         let mut input = self.input.lock().unwrap();
-        input.revision = input.revision.wrapping_add(1);
-        input.latest = None;
+        input.invalidate();
         // Attached recorders blend the program themselves. Only an active
         // camera-only session needs to retain the prepared media until take.
-        input.transition = transition.filter(|_| self.standalone && input.producers == 0 && self.is_running());
+        input.transition =
+            transition.filter(|_| self.standalone && input.producers == 0 && self.is_running());
         if let Some((_, worker)) = &self.worker {
             worker.thread().unpark();
         }
     }
 
     pub fn attach(&mut self, enabled: bool, settings: &EngineSettings) {
-        self.input.lock().unwrap().producers += 1;
+        {
+            let mut input = self.input.lock().unwrap();
+            if input.producers == 0 {
+                input.invalidate();
+            }
+            input.producers += 1;
+        }
         if enabled
             && self
                 .worker
@@ -281,6 +348,9 @@ impl Camera {
         let remaining = {
             let mut input = self.input.lock().unwrap();
             input.producers = input.producers.saturating_sub(1);
+            if input.producers == 0 {
+                input.invalidate();
+            }
             input.producers
         };
         if remaining == 0 && !self.standalone {
@@ -288,12 +358,22 @@ impl Camera {
         }
     }
 
-    pub fn publish_with_scene(&self, frame: &Arc<Frame>, fps: u32, resolved_scene: String) {
+    pub fn publish(&self, picture: R<Picture>, fps: u32, revision: u64) {
         if let Some((_, worker)) = &self.worker {
             if worker.is_finished() {
                 return;
             }
-            self.input.lock().unwrap().latest = Some((frame.clone(), fps, resolved_scene));
+            let mut input = self.input.lock().unwrap();
+            if input.revision != revision {
+                return;
+            }
+            match picture {
+                Ok(picture) => input.latest = Some((picture, fps)),
+                Err(message) => {
+                    input.latest = None;
+                    self.report_source_error(message);
+                }
+            }
             worker.thread().unpark();
         }
     }
@@ -314,14 +394,17 @@ fn run(
 ) -> R<()> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
+    let _device_lease = disc_library::streaming_outputs::ProgramCameraLease::acquire();
     let start = Instant::now();
     let clock = Arc::new(AtomicU64::new(0));
     let mut session: Option<StudioSession> = None;
+    let mut separate: Option<(Scene, StudioSession)> = None;
     let mut revision = 0;
+    let mut sequence = 0;
     let mut output: Option<(u32, u32, u32, Device, CameraMemory)> = None;
     while !stop.load(Ordering::Acquire) {
         let tick = Instant::now();
-        let (live, producers, change, feed_source, preview_scene) = {
+        let (live, producers, change, feed_source, preview_scene, cancelled, ring_capacity) = {
             let mut slot = input.lock().unwrap();
             let change =
                 (slot.revision != revision).then(|| (slot.revision, slot.transition.take()));
@@ -331,30 +414,92 @@ fn run(
                 change,
                 slot.feed_source.clone(),
                 slot.preview_scene.clone(),
+                slot.cancelled.clone(),
+                slot.ring_capacity,
             )
         };
         let pts = start.elapsed().as_millis() as u64;
         let (frame, fps, resolved_scene) = if producers != 0 || !standalone {
             session = None;
-            let Some(frame) = live else {
+            if let Some((rev, _)) = change {
+                revision = rev;
+                separate = None;
+            }
+            let Some((picture, fps)) = live else {
                 thread::park_timeout(Duration::from_millis(100));
                 continue;
             };
-            frame
+            match picture {
+                Picture::Composed(frame, name) => {
+                    separate = None;
+                    (frame, fps, name)
+                }
+                Picture::Separate(scene) => {
+                    clock.store(pts, Ordering::Relaxed);
+                    let result = (|| -> R<Frame> {
+                        if separate
+                            .as_ref()
+                            .is_none_or(|(previous, _)| previous != &scene)
+                        {
+                            separate = None;
+                            let scenes = SceneSet {
+                                active: 0,
+                                scenes: vec![scene.clone()],
+                            };
+                            let mut next = StudioSession::load_with_scenes(settings, scenes)?;
+                            recorder::register_scene_sources(
+                                &mut next, settings, &clock, None, &cancelled,
+                            )?;
+                            separate = Some((scene.clone(), next));
+                        }
+                        Ok(separate.as_mut().unwrap().1.step(pts, None)?.canvas)
+                    })();
+                    match result {
+                        Ok(frame) => (Arc::new(frame), fps, scene.name),
+                        Err(_) if cancelled.load(Ordering::Acquire) => continue,
+                        Err(error) => {
+                            let mut state = status.lock().unwrap_or_else(|e| e.into_inner());
+                            state.active = false;
+                            state.resolved_scene.clear();
+                            state.detail = format!("Camera unavailable. {error}");
+                            continue;
+                        }
+                    }
+                }
+            }
         } else {
+            separate = None;
             // Camera-only operation uses the same source registry, filters,
             // transitions and output scaling, with no audio or file encoder.
             clock.store(pts, Ordering::Relaxed);
             if session.is_none() || change.is_some() {
                 let previous = session.as_ref().and_then(|s| s.scenes().active_scene());
-                let mut next = StudioSession::load(settings)?;
-                let from = previous.and_then(|scene| next.scenes().scenes.iter()
-                    .position(|candidate| candidate.name == scene.name));
+                let mut scenes = SceneSet::load_or_default()?;
+                let from = previous.and_then(|scene| {
+                    scenes
+                        .scenes
+                        .iter()
+                        .position(|candidate| candidate.name == scene.name)
+                });
                 // Register the selected camera bus, including inputs that are
                 // opened only on the active scene (e.g. network receivers).
-                next.scenes_mut().active = feed_source
-                    .resolve_scene_index(next.scenes(), preview_scene.as_deref())?;
-                recorder::register_scene_sources(&mut next, settings, &clock, None, stop)?;
+                scenes.active =
+                    feed_source.resolve_scene_index(&scenes, preview_scene.as_deref())?;
+                let mut next = StudioSession::load_with_scenes(settings, scenes)?;
+                if matches!(&change, Some((_, Some(_)))) && from.is_some() {
+                    // Retain outgoing file and receiver inputs for the blend.
+                    if let Some(previous) = session.as_mut() {
+                        next.registry = std::mem::take(&mut previous.registry);
+                    }
+                }
+                if let Err(error) =
+                    recorder::register_scene_sources(&mut next, settings, &clock, None, &cancelled)
+                {
+                    if cancelled.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    return Err(error);
+                }
                 if let Some((rev, transition)) = change {
                     revision = rev;
                     if feed_source == FeedSource::Program {
@@ -366,24 +511,48 @@ fn run(
                 session = Some(next);
             }
             let active_session = session.as_mut().unwrap();
-            let (frame, scene_name) = match feed_source {
-                FeedSource::Program => {
-                    let scene_name = active_session
-                        .scenes()
-                        .active_scene()
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default();
-                    (active_session.step(pts, None)?.canvas, scene_name)
-                }
-                FeedSource::Preview | FeedSource::Scene(_) => {
-                    let idx = active_session.scenes().active;
-                    let scene_name = active_session.scenes().scenes[idx].name.clone();
-                    (active_session.render_scene_frame(idx, pts)?, scene_name)
-                }
-            };
+            let scene_name = active_session
+                .scenes()
+                .active_scene()
+                .ok_or("Missing camera scene")?
+                .name
+                .clone();
+            let frame = active_session.step(pts, None)?.canvas;
             (Arc::new(frame), settings.studio.fps.max(1), scene_name)
         };
+        // A slow source can finish opening after the operator switches buses.
+        // Do not publish its stale picture under the new selection.
+        if stop.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
+            continue;
+        }
         let (w, h) = (frame.width, frame.height);
+        // The recording ring is an independent consumer of the selected
+        // picture. The lease ensures it cannot open a second device. Neither
+        // ring pressure nor a failed conversion may suppress device delivery.
+        if producers != 0 {
+            use disc_library::streaming_outputs as outputs;
+            let receipt = match ring_capacity {
+                Some(capacity) => {
+                    outputs::publish_recorder_frame(sequence, w, h, fps, pts, &frame.bgra, capacity)
+                }
+                None => {
+                    outputs::publish_live_recorder_vcam_frame(sequence, w, h, fps, pts, &frame.bgra)
+                }
+            };
+            sequence = sequence.wrapping_add(1);
+            if cancelled.load(Ordering::Acquire) || stop.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut state = status.lock().unwrap_or_else(|e| e.into_inner());
+            match receipt {
+                Ok(receipt) => {
+                    state.ring_depth = receipt.ring_depth;
+                    state.ring_frames += u64::from(receipt.accepted);
+                    state.ring_error = None;
+                }
+                Err(error) => state.ring_error = Some(error),
+            }
+        }
         if output
             .as_ref()
             .is_none_or(|(width, height, rate, ..)| (*width, *height, *rate) != (w, h, fps))
@@ -396,8 +565,14 @@ fn run(
         let active = device.write(&frame, fps, pts)?;
         {
             let mut state = status.lock().unwrap();
+            if cancelled.load(Ordering::Acquire) {
+                continue;
+            }
             let label = device.label();
-            if state.active != active || state.frames + state.ipc_frames == 0 || state.detail != label {
+            if state.active != active
+                || state.frames + state.ipc_frames == 0
+                || state.detail != label
+            {
                 state.detail = label;
             }
             state.active = active;
@@ -497,9 +672,15 @@ mod tests {
     #[test]
     fn feed_source_resolves_program_preview_and_pinned_scene() {
         let mut set = two_scene_set();
-        assert_eq!(FeedSource::Program.resolve_scene_index(&set, None).unwrap(), 0);
+        assert_eq!(
+            FeedSource::Program.resolve_scene_index(&set, None).unwrap(),
+            0
+        );
         // Default preview picks a non-active scene when multiple scenes exist.
-        assert_eq!(FeedSource::Preview.resolve_scene_index(&set, None).unwrap(), 1);
+        assert_eq!(
+            FeedSource::Preview.resolve_scene_index(&set, None).unwrap(),
+            1
+        );
         // Explicit preview scene overrides the default.
         assert_eq!(
             FeedSource::Preview
@@ -509,7 +690,10 @@ mod tests {
         );
         // Pinned scene stays on "Front" even when Program switches to "Side".
         set.active = 1;
-        assert_eq!(FeedSource::Program.resolve_scene_index(&set, None).unwrap(), 1);
+        assert_eq!(
+            FeedSource::Program.resolve_scene_index(&set, None).unwrap(),
+            1
+        );
         assert_eq!(
             FeedSource::Scene("Front".into())
                 .resolve_scene_index(&set, None)

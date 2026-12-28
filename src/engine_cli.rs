@@ -5598,7 +5598,7 @@ pub fn help() -> String {
          --memory-budget-mode standard|performance|yolo | --yolo    Select resource budget mode\n\
          --max-fanout-frames N | --max-buffer-frames N    Configure connected streaming ceilings (0 or --yolo = uncapped)\n\
          --serve [PORT]    JSON-RPC and tools/list at /mcp\n\
-         --studio-remote [PORT] [--max-command-bytes BYTES]    Loopback WebSocket JSON-RPC at /studio (0 or --yolo = uncapped)\n\
+         --studio-remote [PORT] [--max-command-bytes BYTES] [--max-connections COUNT]    Loopback WebSocket JSON-RPC at /studio (0 or --yolo = uncapped)\n\
          --vcam-status    Inspect the program camera API and provider registration\n\
          --vcam-register-machine | --vcam-unregister-machine    Install or remove the adjacent camera provider for the system service\n\
          --studio CONNECTION_FILE METHOD [JSON]    Live actions in a paired studio session\n\

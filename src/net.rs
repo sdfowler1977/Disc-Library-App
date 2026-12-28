@@ -171,6 +171,9 @@ pub trait App: Send + Sync + 'static {
     fn remote_max_command_bytes(&self) -> u64 {
         64 * 1024
     }
+    fn studio_connection_limit(&self) -> Option<usize> {
+        Some(24)
+    }
     fn name(&self) -> &str;
     fn root(&self) -> PathBuf;
     fn queue(&self) -> V;
@@ -3046,21 +3049,41 @@ pub fn listen_with_endpoints(
         server.threads.push(thread::spawn(move || {
             while running.load(Relaxed) {
                 match sock.accept() {
-                    Ok((s, _)) if count.load(Relaxed) < 24 => {
+                    Ok((mut s, _)) => {
+                        let limit = if endpoints.load(Relaxed) == ENDPOINT_STUDIO {
+                            a.studio_connection_limit()
+                        } else {
+                            Some(24)
+                        };
+                        if limit.is_some_and(|max| count.load(Relaxed) >= max) {
+                            // A busy peer must not occupy the accept loop while
+                            // draining its request or waiting for a response.
+                            let _ = s.set_nonblocking(true);
+                            let _ = s.write_all(b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                            continue;
+                        }
                         let subscribed = subs.clone();
                         let st = state.clone();
-                        let c = count.clone();
-                        c.fetch_add(1, Relaxed);
+                        struct Connection(Arc<AtomicUsize>);
+                        impl Drop for Connection {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Relaxed);
+                            }
+                        }
+                        count.fetch_add(1, Relaxed);
+                        let connection = Connection(count.clone());
                         let a = a.clone();
                         let k = token.clone();
                         let l = running.clone();
                         let e = endpoints.clone();
-                        thread::spawn(move || {
+                        if let Err(error) = thread::Builder::new().spawn(move || {
+                            let _connection = connection;
                             if let Err(e) = serve(s, a.as_ref(), &k, &l, &subscribed, &st, &e) {
                                 eprintln!("Serve connection closed: {e}")
                             }
-                            c.fetch_sub(1, Relaxed);
-                        });
+                        }) {
+                            eprintln!("Could not start connection: {error}");
+                        }
                     }
                     _ => thread::sleep(Duration::from_millis(12)),
                 }

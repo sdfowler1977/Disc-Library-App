@@ -255,8 +255,9 @@ impl App {
         }
         let changing_encode_device = key == "enc.device";
         let changing_camera = key.starts_with("output.virtual_camera_");
-        let previous_settings = changing_camera.then(|| self.studio_settings.clone());
-        let previous_status = changing_camera.then(|| self.status.clone());
+        let changing_remote = key.starts_with("studio.remote_");
+        let previous_settings = (changing_camera || changing_remote).then(|| self.studio_settings.clone());
+        let previous_status = (changing_camera || changing_remote).then(|| self.status.clone());
         if key == crate::settings_registry::MODE_KEY {
             let mode = parsed
                 .as_text()
@@ -428,8 +429,17 @@ impl App {
         }
         self.refresh_settings_validation();
         self.status = format!("Setting updated: {key} = {raw}");
-        if key.starts_with("studio.remote_") {
-            self.mcp.sync_remote(&self.studio_settings)?;
+        if changing_remote {
+            if let Err(error) = self.mcp.sync_remote(&self.studio_settings) {
+                if let Some(previous) = previous_settings.as_ref() {
+                    self.studio_settings = previous.clone();
+                    self.refresh_settings_validation();
+                    self.status = previous_status.clone().unwrap_or_default();
+                    crate::engine_cli::save_runtime_settings(previous)
+                        .map_err(|rollback| format!("{error}. Could not restore settings: {rollback}"))?;
+                }
+                return Err(error);
+            }
             if self.studio_settings.get_bool("studio.remote_enabled").unwrap_or(false) {
                 let port = self.studio_settings.get_int("studio.remote_port").unwrap_or_default();
                 let max_cmd = self

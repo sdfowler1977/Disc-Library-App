@@ -548,11 +548,72 @@ fn live_collection_switch_delivers_file_pixels_and_survives_local_errors() {
 
 #[cfg(windows)]
 #[test]
+fn missing_preview_image_is_local_and_recovers_during_recording() {
+    use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
+    let _guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = data("preview-file");
+    let path = dir.join("preview.ppm");
+    let scene_path = dir.join("capture-scenes");
+    let mut scenes: Value = serde_json::from_slice(&fs::read(&scene_path).unwrap()).unwrap();
+    scenes["scenes"][1]["layers"] = json!([{
+        "name": "Chart", "source": {"kind": "image", "id": path}
+    }]);
+    fs::write(scene_path, scenes.to_string()).unwrap();
+    let server = Server::new(&dir);
+    let mut client = server.client();
+    client.call("capture_start", json!({"name":"preview"}));
+    client.call("studio_camera", json!({"enabled":true, "source":"preview", "preview_scene":"Side"}));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let camera = client.call("studio_camera", json!({}));
+        if camera["status"].as_str().unwrap().contains("unavailable") {
+            assert_eq!(camera["ipc_frames"], 0, "{camera}");
+            assert_eq!(camera["os_sink_active"], false);
+            break;
+        }
+        assert!(Instant::now() < deadline, "{camera}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    let status = client.call("studio_status", json!({}));
+    assert_eq!(status["remote"]["listening"], true);
+    assert_eq!(status["capture"]["running"], true);
+    assert_eq!(status["scene"]["name"], "Front");
+
+    let mut chart = b"P6\n128 96\n255\n".to_vec();
+    chart.extend([182, 94, 39].repeat(128 * 96));
+    fs::write(path, chart).unwrap();
+    let mapping = probe_windows_virtual_camera().shared_mapping_name;
+    for (bus, bgr) in [("preview", [39, 94, 182]), ("program", [0, 0, 255])] {
+        client.call("studio_camera", json!({"source":bus}));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Ok(reader) = WindowsVirtualCameraReader::open_named(&mapping) {
+                if let Some((128, 96, _, pixels)) = reader.read_latest() {
+                    if pixels[..3] == bgr {
+                        break;
+                    }
+                }
+            }
+            assert!(Instant::now() < deadline, "{bus}: {}", client.call("studio_status", json!({})));
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    client.call("studio_camera", json!({"enabled":false}));
+    let stopped = client.call("capture_stop", json!({}));
+    assert!(stopped["frames"].as_u64().unwrap() > 1, "{stopped}");
+    assert!(fs::metadata(stopped["output"].as_str().unwrap()).unwrap().len() > 0);
+}
+
+#[cfg(windows)]
+#[test]
 fn program_camera_publishes_composed_pixels_and_reports_device_separately() {
     let _vcam_guard = VCAM_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use disc_os_ffi::vcam_win::{probe_windows_virtual_camera, WindowsVirtualCameraReader};
     let mapping = probe_windows_virtual_camera().shared_mapping_name;
     let dir = data("camera");
+    let mut settings: Value = serde_json::from_slice(&fs::read(dir.join("studio.json")).unwrap()).unwrap();
+    settings["overrides"]["stream.max_buffer_frames"] = json!(1);
+    fs::write(dir.join("studio.json"), settings.to_string()).unwrap();
     let server = Server::new(&dir);
     let mut client = server.client();
     client.call("capture_start", json!({"name":"camera"}));
@@ -582,6 +643,9 @@ fn program_camera_publishes_composed_pixels_and_reports_device_separately() {
     let status = client.call("studio_camera", json!({}));
     eprintln!("Program camera status {status}");
     assert!(status["ipc_frames"].as_u64().unwrap() > 0, "{status}");
+    assert!(status["ring_frames"].as_u64().unwrap() > 0, "{status}");
+    assert_eq!(status["ring_depth"], 1, "{status}");
+    assert_eq!(status["ring_error"], Value::Null, "{status}");
     if status["os_sink_active"] == false {
         assert_eq!(status["frames_published"], 0);
         assert!(
@@ -773,6 +837,28 @@ fn remote_command_limit_is_configurable_via_cli_settings_and_uncapped_in_yolo() 
 }
 
 #[test]
+fn connection_limits_are_local_and_yolo_keeps_all_peers_available() {
+    let dir = data("remote-connections");
+    let server = Server::with_args(&dir, &["--max-connections=1"]);
+    let mut first = server.client();
+    let mut refused = BufReader::new(TcpStream::connect(&server.addr).unwrap());
+    refused.get_ref().set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut line = String::new();
+    refused.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 503"), "{line}");
+    let status = first.call("studio_status", json!({}));
+    assert_eq!(status["remote"]["effective_max_connections"], 1);
+    assert_eq!(status["remote"]["listening"], true);
+    drop(server);
+    let server = Server::with_args(&dir, &["--max-connections", "1", "--yolo"]);
+    let mut clients = (0..26).map(|_| server.client()).collect::<Vec<_>>();
+    let status = clients[0].call("studio_status", json!({}));
+    assert_eq!(status["remote"]["max_connections"], 1);
+    assert!(status["remote"]["effective_max_connections"].is_null());
+    assert_eq!(clients.last_mut().unwrap().call("studio_status", json!({}))["remote"]["listening"], true);
+}
+
+#[test]
 fn fragmented_commands_share_one_budget_and_control_frames_stay_independent() {
     let dir = data("fragmented");
     let server = Server::with_args(&dir, &["--max-command-bytes", "64"]);
@@ -919,6 +1005,23 @@ fn failed_camera_configuration_preserves_previous_working_settings() {
             );
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    // A one-shot ring write must not claim delivery through the live device
+    // or displace Studio's pinned feed.
+    #[cfg(windows)]
+    {
+        let reply = mcp_rpc("tools/call", json!({
+            "name":"streaming_outputs",
+            "arguments":{"action":"vcam","publish":true,"width":64,"height":48}
+        }));
+        let picture = &reply["result"]["structuredContent"];
+        assert_eq!(picture["accepted"], true, "{reply}");
+        assert_eq!(picture["source"], "live_studio_program");
+        assert_eq!(picture["os_sink_active"], false);
+        assert_eq!(picture["sink_kind"], "studio_ring");
+        assert!(picture["sink_status"].as_str().unwrap().contains("Studio owns"));
+        assert_eq!(ws.call("studio_camera", json!({}))["scene"], "Front");
     }
 
     // 1. Multi-field studio_camera request with an invalid pinned scene must fail atomically:

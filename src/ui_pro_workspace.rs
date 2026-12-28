@@ -188,7 +188,9 @@ impl App {
         self.pro_solo_tracks = self.mcp.studio_solo_tracks_snapshot().into_iter().collect();
         let (track_levels, scope_luma, scope_chroma, scope_audio, live_program_frame, _vcam_live_status) =
             self.mcp.studio_live_telemetry();
-        if self.pro_preview_scene >= scenes.len() {
+        if let Some(index) = self.mcp.preview_index().filter(|&i| i < scenes.len()) {
+            self.pro_preview_scene = index;
+        } else if self.pro_preview_scene >= scenes.len() {
             self.pro_preview_scene = active_scene_idx.min(scenes.len().saturating_sub(1));
         }
         let program_scene = scenes
@@ -1195,7 +1197,10 @@ impl App {
         if avail >= 188 {
             // Spacious / medium dock: 2 stacked segmented rows + 4×2 button grid
             // (with Record + Pause/Resume sharing Row 0 right slot).
-            let spacious = avail >= 214;
+            // Reserve the final row for direct camera routing wherever a
+            // full-height row fits. Short docks retain the Settings controls.
+            let camera_row = avail >= 212;
+            let spacious = avail >= 240;
             let tr_h = if spacious { 26 } else { 24 };
             let label_y = if spacious { body + 3 } else { body + 2 };
             let tr_y = if spacious { body + 18 } else { body + 16 };
@@ -1225,6 +1230,16 @@ impl App {
 
             self.btn(c, ix, ty + step * 3, bw, bh, "pro:chapter_marker", &marker_label, if recording { 2 } else { 0 });
             self.btn(c, ix + bw + 8, ty + step * 3, bw, bh, "pro:split_recording", "Split Recording", if recording { 2 } else { 0 });
+            if camera_row {
+                let source = self.studio_settings.get_text("output.virtual_camera_source").unwrap_or_default();
+                let row = ty + step * 4;
+                c.text(ix, row, 65, 24, "Camera", 11, true, SOFT, 0);
+                self.seg_row(c, ix + 66, row, iw - 66, 24, &[
+                    ("pro:camera:program", "Program", source == "program"),
+                    ("pro:camera:preview", "Preview", source == "preview"),
+                    ("pro:camera:scene", "Pin preview", source == "scene"),
+                ]);
+            }
         } else if avail >= 147 {
             // Compact dock (176 <= h < 217): 2 stacked segmented rows + 3×3 button grid.
             c.txt(ix, body + 2, iw - 110, "Scene transition", 11, true, SOFT);
@@ -1517,6 +1532,23 @@ impl App {
     }
 
     fn handle_pro_studio_action(&mut self, key: &str) -> Option<R<()>> {
+        if let Some(source) = key.strip_prefix("pro:camera:") {
+            return Some((|| {
+                let mut request = serde_json::json!({"source":source});
+                if source == "scene" {
+                    let (scenes, _, _) = self.mcp.studio_scenes_snapshot()?;
+                    let index = self.mcp.preview_index().ok_or("Cue a scene in Preview")?;
+                    let scene = scenes.get(index).ok_or("Preview scene is unavailable")?;
+                    request["scene"] = serde_json::json!(scene.0);
+                }
+                let camera = self.mcp.studio_camera(request)?;
+                self.reload_studio_settings_from_disk()?;
+                self.status = format!("Camera · {source} · {} · {}",
+                    camera["resolved_scene"].as_str().unwrap_or_default(),
+                    camera["status"].as_str().unwrap_or_default());
+                Ok(())
+            })());
+        }
         if key == "pro:chapter_marker" {
             return Some(self.mcp.studio_add_chapter_marker(None).map(|value| {
                 let marker = value.get("marker").unwrap_or(&value);

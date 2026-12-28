@@ -88,11 +88,13 @@ All `unsafe` OS calls remain strictly inside `crates/disc-os-ffi`:
 
 ## Use the program camera
 
-Choose the scene first, then enable **Virtual Camera** in Pro Studio. The camera can run on its own. During capture it uses the same composited program as the monitor, including filters, overlays and transitions. It retains only the latest picture. The shared memory budget applies in every resource mode.
+Choose the scene first, then enable **Virtual Camera** in Pro Studio. The camera can run on its own. During capture, Program uses the same composition as the monitor, including filters, overlays and transitions. The device worker takes the latest picture. Recording also feeds the in-process camera ring. Set its depth with the `vcam` action's `buffer_frames` field in `streaming_outputs`. The `stream.max_buffer_frames` ceiling applies unless zero or YOLO removes it.
+
+The **Camera** row in Controls selects the feed. **Program** follows the live mix, **Preview** follows the next scene you cue, and **Pin preview** keeps the currently cued scene on camera while you work with other scenes. In a compact layout, use `output.virtual_camera_source` and `output.virtual_camera_scene` in Settings. To cue a source remotely, send `{"source":"preview","preview_scene":"Front"}` to `studio_camera`. To pin it, send `{"source":"scene","scene":"Front"}`. A missing preview file is reported on the camera. The recording continues while you repair the source.
 
 For a machine installation, build the native provider with `cargo build --release --manifest-path crates/disc-vcam-source/Cargo.toml`. Install the matching `disc_vcam_source.dll` beside the executable in a trusted location readable by the camera service. Run `disc-library --vcam-register-machine` with installation privileges. Use `--vcam-status` to inspect registration and platform support. Once installed, an ordinary non-admin Studio process publishes the shared program feed through the cross-session rendezvous pipe (`\\.\pipe\DiscLibraryProgramCamera`) and a delete-on-close file-backed shared-memory buffer readable by the camera service without needing `SeCreateGlobalPrivilege`. An installer can undo the machine registration with `--vcam-unregister-machine`.
 
-When Studio reports **Camera live**, choose **Studio Program** in the calling application. If activation fails, read `studio_camera` for the reason. The `ipc_frames` counter measures internal transfers. Only an active OS output advances `frames_published`. Neither counter confirms that a particular caller is reading the device. Recording and streaming can continue while the camera is unavailable.
+When Studio reports **Camera live**, choose **Studio Program** in the calling application. If activation fails, read `studio_camera` for the reason. The `ring_frames`, `ring_depth` and `ring_error` fields describe accepted pictures, current queue depth and any ring failure. The `ipc_frames` counter measures internal transfers. Only an active OS output advances `frames_published`. These counters cannot confirm that a particular caller is reading the device. Recording and streaming can continue while the camera is unavailable.
 
 ## Manage collections and profiles
 
@@ -103,6 +105,8 @@ Switching a collection loads its saved active scene and associated profile, if p
 ## Connect a local controller
 
 Enable `studio.remote_enabled` in the running Studio to control that session. The default is off. A headless session can also host the endpoint via `--serve`. For a separate standalone session, run `disc-library --studio-remote [port]`. The default port is `studio.remote_port` (4455). Pass port 0 on the command line to select a free port and read the URL from stdout.
+
+The default limits are 24 simultaneous Studio connections and 65,536 bytes per command. Adjust `studio.remote_max_connections` and `studio.remote_max_command_bytes` in Settings, or pass `--max-connections` and `--max-command-bytes` to `--studio-remote`. Zero removes the corresponding limit. YOLO removes both. The `remote` section of `studio_status` reports the configured and effective limits. A null effective value means unlimited. At capacity the listener rejects new connections with HTTP 503 and keeps existing sessions running.
 
 Use a native WebSocket client at `ws://127.0.0.1:4455/studio`. Send the upgrade header `Authorization: Bearer <token>` with the trimmed contents of the data directory's `server.key`. Keep that key private. Connections from outside loopback and requests with an Origin header are rejected. Send one UTF-8 JSON-RPC request per text message. Each request needs an id.
 

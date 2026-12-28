@@ -2485,6 +2485,7 @@ impl Studio {
         }
         let standalone = st.capture.is_none() && st.stream.is_none();
         let mut ctrl = st.control.lock().map_err(|_| "Camera control unavailable")?;
+        ctrl.camera.set_ring_capacity(&st.limits);
         ctrl.camera.set_feed_source(feed_source, st.preview_scene.clone());
         ctrl.camera.configure(enabled, &st.settings, standalone);
         Ok(())
@@ -2607,6 +2608,11 @@ impl Studio {
         let feed_source = crate::program_camera::FeedSource::from_settings(&source, &scene);
         {
             let mut ctrl = st.control.lock().unwrap_or_else(|e| e.into_inner());
+            if ["streaming_outputs", "stream.max_buffer_frames", "memory_budget.mode"].iter()
+                .any(|key| limits.get_with_origin(key).ok() != st.limits.get_with_origin(key).ok())
+            {
+                ctrl.camera.set_ring_capacity(&limits);
+            }
             ctrl.camera.set_feed_source(feed_source, st.preview_scene.clone());
             if enabled != st.limits.get_bool("output.virtual_camera_enabled").unwrap_or(false)
                 && (!enabled || st.capture.is_some() || st.stream.is_some())
@@ -3185,6 +3191,9 @@ impl Studio {
                     "resolved_scene": vcam_resolved_scene,
                     "frames_published": camera.frames,
                     "ipc_frames": camera.ipc_frames,
+                    "ring_frames": camera.ring_frames,
+                    "ring_depth": camera.ring_depth,
+                    "ring_error": camera.ring_error,
                     "os_sink_active": vcam_enabled && camera.active,
                     "os_loopback_device": vcam_dev,
                     "status": if !vcam_enabled {
@@ -3904,15 +3913,26 @@ impl Studio {
             };
             let id = match (kind, id) {
                 (SourceKind::MediaFile, Some(path)) if Path::new(path).is_file() => path.to_string(),
-                (SourceKind::MediaFile, Some(_)) => return Err("Media source needs an existing file path".into()),
-                (SourceKind::Image, Some(spec)) => {
+                (SourceKind::MediaFile, _) => return Err("Media source needs an existing file path".into()),
+                (SourceKind::Image | SourceKind::ImageSlideshow, Some(spec)) => {
                     let clean = spec.trim();
                     if clean.is_empty() {
                         return Err("Image source needs a file path or directory".into());
                     }
                     clean.to_string()
                 }
-                (SourceKind::Image, None) => return Err("Image source needs a file path or directory".into()),
+                (SourceKind::Image | SourceKind::ImageSlideshow, None) => return Err("Image source needs a file path or directory".into()),
+                (SourceKind::NetworkStream, Some(url)) => {
+                    disc_library::stream_ingest::StreamProtocol::detect(url.trim())?;
+                    url.trim().to_owned()
+                }
+                (SourceKind::WhepStream, Some(target)) => {
+                    crate::screen_capture::studio::whep::parse_source_target(target)?;
+                    target.trim().to_owned()
+                }
+                (SourceKind::NetworkStream | SourceKind::WhepStream, None) => {
+                    return Err("Stream source needs an endpoint".into());
+                }
                 (SourceKind::Text, Some(spec)) => spec.trim().to_string(),
                 (SourceKind::Text, None) => "text:Live".to_string(),
                 (SourceKind::Browser, Some(spec)) => {
@@ -3962,10 +3982,9 @@ impl Studio {
             ));
             scenes.save()?;
             crate::output_projector::notify_live_refresh();
-            if index == scenes.active {
-                let published = scenes.clone();
-                st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
-            }
+            // Preview and pinned camera feeds can use a non-program scene.
+            let published = scenes.clone();
+            st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
             let event = self.log(
                 &mut st,
                 "source_switched",
@@ -4043,10 +4062,8 @@ impl Studio {
         scenes.scenes[index].validate()?;
         let scene_name = scenes.scenes[index].name.clone();
         scenes.save()?;
-        if index == scenes.active {
-            let published = scenes.clone();
-            st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
-        }
+        let published = scenes.clone();
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
         Ok(json!({
             "scene": scene_name,
             "layer": layer_name,
@@ -5604,18 +5621,20 @@ impl Studio {
                 if origin != crate::settings_registry::Origin::BuiltInDefault {
                     if let Some(raw) = w_val.as_text() {
                         if let Ok(mut doc) = serde_json::from_str::<V>(raw) {
-                            if let Some(cs) = doc
-                                .get_mut("state")
-                                .and_then(|s| {
-                                    s.get_mut(crate::capture_studio_widgets::CAPTURE_STUDIO_WIDGET)
-                                })
-                                .and_then(V::as_object_mut)
-                            {
-                                cs.insert("mode".into(), json!(normalized.as_str()));
-                                let _ = st.limits.set_user(
+                            if let Some(state) = doc.get_mut("state").and_then(V::as_object_mut) {
+                                use crate::capture_studio_widgets::{
+                                    legacy_compat::LEGACY_MACRO_PAD_WIDGET,
+                                    CAPTURE_STUDIO_WIDGET, MACRO_PAD_WIDGET,
+                                };
+                                for id in [CAPTURE_STUDIO_WIDGET, MACRO_PAD_WIDGET, LEGACY_MACRO_PAD_WIDGET] {
+                                    if let Some(widget) = state.get_mut(id).and_then(V::as_object_mut) {
+                                        widget.insert("mode".into(), json!(normalized.as_str()));
+                                    }
+                                }
+                                st.limits.set_user(
                                     "capture_studio_widgets",
                                     crate::settings_registry::SettingValue::Text(doc.to_string()),
-                                );
+                                ).map_err(|e| e.to_string())?;
                             }
                         }
                     }
@@ -6303,6 +6322,7 @@ pub struct State {
 }
 struct Desktop {
     remote_port: std::sync::atomic::AtomicU16,
+    remote_max_connections: std::sync::atomic::AtomicU64,
     remote_max_command_bytes: std::sync::atomic::AtomicU64,
     jobs: Mutex<Vec<Job>>,
     cfg: Mutex<Option<Config>>,
@@ -6315,6 +6335,7 @@ impl Default for Desktop {
     fn default() -> Self {
         Self {
             remote_port: std::sync::atomic::AtomicU16::new(0),
+            remote_max_connections: std::sync::atomic::AtomicU64::new(24),
             remote_max_command_bytes: std::sync::atomic::AtomicU64::new(
                 crate::studio_remote::DEFAULT_MAX_COMMAND_BYTES as u64,
             ),
@@ -6346,16 +6367,17 @@ impl State {
             .get_int("studio.remote_max_command_bytes")
             .unwrap_or(crate::studio_remote::DEFAULT_MAX_COMMAND_BYTES as i64)
             .max(0) as u64;
-        self.shared
-            .remote_max_command_bytes
-            .store(max_cmd, Ordering::Release);
-        if self.remote.as_ref().is_some_and(|s| !enabled || s.port() != port) {
+        let connections = settings.get_int("studio.remote_max_connections").map_err(|e| e.to_string())?;
+        if !enabled {
             self.remote = None;
             self.shared.remote_port.store(0, Ordering::Release);
-        }
-        if enabled && self.remote.is_none() {
+        } else if self.remote.as_ref().is_none_or(|s| s.port() != port) {
+            // Keep the previous authenticated endpoint alive if binding the
+            // requested replacement fails.
             self.bind_remote(port).map_err(|e| format!("Studio control unavailable on port {port}. {e}"))?;
         }
+        self.shared.remote_max_connections.store(connections as u64, Ordering::Release);
+        self.shared.remote_max_command_bytes.store(max_cmd, Ordering::Release);
         Ok(())
     }
 
@@ -6381,9 +6403,21 @@ impl State {
         self.shared.studio.configure_camera()
     }
 
+    pub(crate) fn studio_camera(&self, request: V) -> R<V> {
+        self.shared.dispatch("studio_camera", &request)
+    }
+
     pub(crate) fn set_preview_scene(&self, target: Option<&str>) -> R<()> {
         self.shared.studio.refresh_settings()?;
         self.shared.studio.set_preview_scene(target).map(|_| ())
+    }
+
+    pub(crate) fn preview_index(&self) -> Option<usize> {
+        let state = self.shared.studio.state.lock().ok()?;
+        let studio = state.as_ref()?;
+        crate::program_camera::FeedSource::Preview
+            .resolve_scene_index(studio.scene_set().ok()?, studio.preview_scene.as_deref())
+            .ok()
     }
 
     pub(crate) fn camera_status(&self) -> crate::program_camera::Status {
@@ -6570,6 +6604,9 @@ impl State {
         layer.visible = !layer.visible;
         let now = layer.visible;
         scenes.save()?;
+        let published = scenes.clone();
+        st.control.lock().unwrap_or_else(|p| p.into_inner()).publish_scenes(&published, None);
+        crate::output_projector::notify_live_refresh();
         Ok(now)
     }
     pub(crate) fn studio_audio_snapshot(&self) -> (u64, Vec<(u64, bool, f64)>) {
@@ -7293,7 +7330,7 @@ impl Desktop {
  tool("studio_transition_override","Replace the destination override or clear it to inherit global settings.",&format!("{transition_fields} clear?:b")),
  tool("studio_transition_frame","Render a scene transition at elapsed_ms without changing Program. Returns RGBA pixels and 16-bit audio gains.",&format!("{transition_fields} from? elapsed_ms:n")),
  tool("scene_new","Create a scene and make it live. Width and height are positive even pixel counts; omit both to reuse the live canvas.","name width?:n height?:n"),
- tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|text|browser|srt|rist|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
+ tool("source_switch","Add a layer reading one source kind on top of a scene, making it the live picture. Optional x/y/width/height position the layer with canvas guide snapping.","kind:screen|window|game_capture|camera|microphone|media|image|slideshow|text|browser|srt|rist|network_stream|whep_stream|sdi|color id? layer? scene? x?:n y?:n width?:n height?:n"),
  tool("layer_transform","Position and resize an existing scene layer, snapping to canvas edges and center guides when studio.snapping_enabled is active.","layer x:n y:n width?:n height?:n scene?"),
  tool("audio_mute","Mute or unmute one audio track. Tracks are numbered from 1.","track:n mute?:b"),
  tool("audio_solo","Solo or unsolo one audio track in the live mixer, gating non-soloed input tracks in recorded and streamed output.","track:n solo?:b"),
@@ -8968,6 +9005,14 @@ impl App for Desktop {
     fn remote_max_command_bytes(&self) -> u64 {
         self.remote_max_command_bytes.load(Ordering::Acquire)
     }
+    fn studio_connection_limit(&self) -> Option<usize> {
+        let configured = self.remote_max_connections.load(Ordering::Acquire);
+        if configured == 0 || crate::memory_budget::shared_config().mode.is_yolo() {
+            None
+        } else {
+            usize::try_from(configured).ok()
+        }
+    }
     fn name(&self) -> &str {
         "disc-library"
     }
@@ -9272,6 +9317,11 @@ impl App for Desktop {
                     None
                 };
                 let result = crate::engine_cli::settings_rpc(k, x)?;
+                if key == Some("studio.remote_max_connections") {
+                    let limit = crate::engine_cli::runtime_settings()?
+                        .get_int("studio.remote_max_connections").map_err(|e| e.to_string())?;
+                    self.remote_max_connections.store(limit as u64, Ordering::Release);
+                }
                 if key == Some("studio.remote_max_command_bytes") {
                     let limit = crate::engine_cli::runtime_settings()?
                         .get_int("studio.remote_max_command_bytes").map_err(|e| e.to_string())?;
@@ -9654,6 +9704,10 @@ impl App for Desktop {
                     }
                 } else {
                     self.studio.refresh_settings()?;
+                    if key == "studio.remote_max_connections" {
+                        let limit = reg.get_int(key).map_err(|e| e.to_string())?;
+                        self.remote_max_connections.store(limit as u64, Ordering::Release);
+                    }
                     if key == "studio.remote_max_command_bytes" {
                         let max_cmd = reg
                             .get_int("studio.remote_max_command_bytes")
@@ -9777,6 +9831,8 @@ impl App for Desktop {
                     "listening": port != 0,
                     "port": port,
                     "path": "/studio",
+                    "max_connections": self.remote_max_connections.load(Ordering::Acquire),
+                    "effective_max_connections": self.studio_connection_limit(),
                     "max_command_bytes": configured_max,
                     "effective_max_command_bytes": effective_max,
                     "uncapped": effective_max.is_none(),
@@ -10399,11 +10455,21 @@ pub fn cli_macro_run(name: &str, profile: Option<&Path>, context: &V) -> R<V> {
 
 pub fn studio_remote(args: &[String]) -> R<()> {
     let mut port_override: Option<u16> = None;
+    let mut connections_override: Option<u64> = None;
     let mut max_cmd_override: Option<u64> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].as_str();
-        if let Some(rest) = arg.strip_prefix("--max-command-bytes=") {
+        if arg == "--max-connections" || arg.starts_with("--max-connections=") {
+            let raw = if let Some(value) = arg.strip_prefix("--max-connections=") {
+                value
+            } else {
+                i += 1;
+                args.get(i).ok_or("Missing value for --max-connections")?
+            };
+            connections_override = Some(raw.trim().parse().map_err(|_| "Invalid --max-connections value")?);
+            i += 1;
+        } else if let Some(rest) = arg.strip_prefix("--max-command-bytes=") {
             max_cmd_override = Some(
                 rest.trim()
                     .parse::<u64>()
@@ -10424,7 +10490,7 @@ pub fn studio_remote(args: &[String]) -> R<()> {
             port_override = Some(arg.parse::<u16>().map_err(|_| "Invalid Studio control port")?);
             i += 1;
         } else {
-            return Err("Use --studio-remote [port] [--max-command-bytes BYTES]".into());
+            return Err("Use --studio-remote [port] [--max-command-bytes BYTES] [--max-connections COUNT]".into());
         }
     }
     let settings = crate::engine_cli::runtime_settings()?;
@@ -10442,6 +10508,10 @@ pub fn studio_remote(args: &[String]) -> R<()> {
     };
     disc_os_ffi::fs::install_shutdown_handler();
     let mut state = State::default();
+    let max_connections = connections_override.unwrap_or(
+        settings.get_int("studio.remote_max_connections").map_err(|e| e.to_string())? as u64
+    );
+    state.shared.remote_max_connections.store(max_connections, Ordering::Release);
     state
         .shared
         .remote_max_command_bytes

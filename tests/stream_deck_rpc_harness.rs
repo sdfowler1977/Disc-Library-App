@@ -8,9 +8,7 @@
 //! seconds up past an hour with canvas resize, the export digest, a playbook
 //! run, the structured event stream and the auth rejection.
 //!
-//! The capture paths stay platform-honest: the studio spawns its worker
-//! either way, and a platform without a video encoder reports the reason
-//! when the capture stops instead of pretending to have recorded.
+//! Capture uses a generated MPEG-2 file and the software recording path.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -347,13 +345,14 @@ fn stream_deck_rpc_harness() {
     let (status, value) = server.post(true, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
     assert_eq!(status, 200);
     let tools = value["result"]["tools"].as_array().expect("the tool list").clone();
-    // Shared, product, studio, picture and monitor-capture tools plus
-    // registered file operations. The product group carries the guided
-    // workflow tool (16) and the studio group carries the radio, podcast,
-    // streaming, hotkey, transition, replay and program-camera tools (40).
+    // Check actual capabilities: a duplicated entry must not conceal an
+    // omitted operation, and a new tool must not invalidate the catalog.
     let operations = disc_library::settings_registry::OPERATIONS;
-    assert_eq!(tools.len(), 13 + 16 + 40 + 4 + 7 + operations.len(), "the catalog carries every tool");
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let mut unique = std::collections::BTreeSet::new();
+    for name in &names {
+        assert!(unique.insert(*name), "duplicate tool {name}");
+    }
     for (name, _, _) in operations { assert!(names.contains(name), "missing {name}"); }
     for expected in [
         "accelerator.probe",
@@ -403,15 +402,12 @@ fn stream_deck_rpc_harness() {
         "settings_describe",
         "capture_start",
         "capture_stop",
-        "radio_capture",
-        "radio_catalog",
-        "radio_wishlist",
-        "podcast_subscriptions",
+        "capture_pause",
+        "capture_resume",
         "scene_switch",
         "studio_transition",
         "studio_transition_override",
         "studio_transition_frame",
-        "guided_start",
         "scene_new",
         "source_switch",
         "layer_transform",
@@ -421,6 +417,7 @@ fn stream_deck_rpc_harness() {
         "recover_recording",
         "encode_profile",
         "replay_save",
+        "tray_replay",
         "studio_export",
         "playbook_run",
         "playbook_list",
@@ -549,17 +546,28 @@ fn stream_deck_rpc_harness() {
 
     let before = server.ok("studio_status", json!({}));
     let layers_before = before["scene"]["scenes"][0]["layers"].as_array().expect("the layers").len();
-    let source = server.ok("source_switch", json!({"kind":"media"}));
+    use disc_library::media_pipeline::mpeg2::{generate_mpeg2_clip, Mpeg2ClipSpec, VideoAspect};
+    let path = server.data.join("studio.m2v");
+    let video = generate_mpeg2_clip(&Mpeg2ClipSpec {
+        width: 128, height: 96, aspect: VideoAspect::Ratio4x3, frame_count: 8,
+        telecined: false, letterboxed: false, luma_level: 110,
+    });
+    fs::write(&path, video).unwrap();
+    assert!(server.fails("source_switch", json!({"kind":"media"})).contains("file path"));
+    let source = server.ok("source_switch", json!({"kind":"media","id":path}));
     assert_eq!(source["scene"], "Untitled");
     let layers_after = source["layers"].as_array().expect("the layers");
     assert_eq!(layers_after.len(), layers_before + 1);
-    assert_eq!(layers_after[layers_after.len() - 1], json!({"name":"media","source":"media","kind":"media"}));
+    assert_eq!(layers_after[layers_after.len() - 1], json!({"name":"media","source":path,"kind":"media"}));
     let named = server.ok("source_switch", json!({"kind":"color","id":"c1","layer":"backdrop"}));
     assert_eq!(named["layers"].as_array().expect("the layers").last().unwrap(), &json!({"name":"backdrop","source":"c1","kind":"color"}));
     assert!(server.fails("source_switch", json!({"kind":"hologram"})).contains("kind"));
     assert!(server.fails("source_switch", json!({"kind":"media","scene":"nope"})).contains("does not exist"));
 
     // -- The capture paths ------------------------------------------------------
+    server.ok("scene_new", json!({"name":"living-room","width":128,"height":96}));
+    server.ok("source_switch", json!({"kind":"media","id":path}));
+    server.ok("encode_profile", json!({"codec":"h264","preference":"software"}));
     let started = server.ok("capture_start", json!({"name":"harness-cap"}));
     assert_eq!(started["running"], json!(true));
     assert_eq!(started["name"], "harness-cap");
@@ -567,22 +575,13 @@ fn stream_deck_rpc_harness() {
     assert!(server.fails("capture_start", json!({})).contains("already"));
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["capture"]["name"], "harness-cap");
-    let still_running = status["capture"]["running"] == json!(true);
-    assert!(
-        still_running || status["capture"]["state"] == json!("finished"),
-        "unexpected capture status: {status}"
-    );
-    let stopped = server.call("capture_stop", json!({}));
-    if stopped["isError"] == json!(true) {
-        // Capture may fail asynchronously (e.g. missing display/encoder or placeholder media);
-        // the stop report carries the reason and the studio stops honestly.
-        let text = stopped["content"][0]["text"].as_str().expect("the error text");
-        assert!(!text.is_empty());
-    } else {
-        assert!(still_running, "a live capture stopped cleanly must have been running");
-        assert_eq!(stopped["structuredContent"]["stopped"], json!(true));
-        assert_eq!(stopped["structuredContent"]["name"], "harness-cap");
-    }
+    assert_eq!(status["capture"]["running"], true, "{status}");
+    let stopped = server.ok("capture_stop", json!({}));
+    assert_eq!(stopped["stopped"], true);
+    assert_eq!(stopped["name"], "harness-cap");
+    assert!(stopped["frames"].as_u64().unwrap() > 0);
+    assert!(fs::metadata(stopped["output"].as_str().unwrap()).unwrap().len() > 0);
+    server.ok("encode_profile", json!({"codec":"hevc","preference":"software"}));
     let status = server.ok("studio_status", json!({}));
     assert_eq!(status["capture"]["running"], json!(false));
     assert!(server.fails("capture_stop", json!({})).contains("No capture"));

@@ -23,13 +23,13 @@
 //!   RFC 9725 `WhipStreamSink` (HTTP/HTTPS SDP + chunked decoding + ICE/STUN +
 //!   DTLS 1.2 `use_srtp` + SRTP/SRTCP + `DELETE` teardown + negotiated codec
 //!   verification).
-//! - **Virtual camera**: persistent diagnostic ring and live device status
-//!   from the Studio program camera.
+//! - **Virtual camera**: shared publication ring with device priority
+//!   for the continuous Studio program camera.
 //! - **Hotkeys**: live `Studio` control dispatch when invoked from `--serve` /
 //!   GUI, plus persisted studio control state updates when invoked standalone.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disc_library::streaming_outputs::{
@@ -58,22 +58,6 @@ use crate::screen_capture::studio::stream::{
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
 const DEFAULT_TRANSPORT_TIMEOUT: Duration = Duration::from_secs(15);
-
-// ---------------------------------------------------------------------------
-// Diagnostic camera ring. Live output belongs to the Studio session.
-// ---------------------------------------------------------------------------
-
-struct LiveVcamState {
-    camera: disc_library::streaming_outputs::VirtualCamera,
-    config: CameraConfig,
-    memory: disc_library::memory_budget::BudgetLease,
-}
-
-static LIVE_VCAM_RING: OnceLock<Mutex<Option<LiveVcamState>>> = OnceLock::new();
-
-fn live_vcam_slot() -> &'static Mutex<Option<LiveVcamState>> {
-    LIVE_VCAM_RING.get_or_init(|| Mutex::new(None))
-}
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -174,26 +158,9 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
         } else {
             "test_pattern"
         };
-        let mut guard = live_vcam_slot().lock().unwrap_or_else(|e| e.into_inner());
-        let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
-        if needs_reinit {
-            let mut cam = disc_library::streaming_outputs::VirtualCamera::new(config.clone())?;
-            cam.start()?;
-            *guard = Some(LiveVcamState {
-                camera: cam,
-                config: config.clone(),
-                memory: disc_library::memory_budget::BudgetLease::empty(),
-            });
-        }
-        let st = guard
-            .as_mut()
-            .ok_or("virtual camera ring failed to initialize")?;
-        let seq = st.camera.published_frames();
+        let seq = disc_library::streaming_outputs::live_recorder_vcam_last_receipt()
+            .map_or(0, |receipt| receipt.frames_published);
         let format = config.preferred_format;
-        let retained = format.frame_size(config.width, config.height)
-            .and_then(|bytes| bytes.checked_mul((st.camera.queued_frames() + 1).min(config.buffer_frames)))
-            .ok_or("Camera ring size overflow")?;
-        st.memory.resize("studio.camera_ring", retained as u64, false)?;
         let bgra_bytes = match live_bgra {
             Some(frame) if frame.width == config.width && frame.height == config.height => {
                 frame.bgra
@@ -228,34 +195,19 @@ impl StreamingRuntime for ProductStreamingRuntime<'_> {
                 i420_to_nv12(&i420, config.width, config.height)
             }
         };
-        let frame = Frame::new(seq, config.width, config.height, format, frame_pixels);
-        let at_ms = now_ms();
-        let outcome = st.camera.publish(&frame, at_ms)?;
-        let frames_published = st.camera.published_frames();
-        let ring_depth = st.camera.queued_frames();
-
-        // A diagnostic ring write is distinct from device delivery. Only the
-        // live camera owner may report an active OS device.
-        let camera = self.live_studio.map(|studio| studio.camera_status()).unwrap_or_default();
-        let os_sink_active = camera.active && source == "live_studio_program" && outcome.accepted;
-        let (sink_kind, os_device, sink_status) = if os_sink_active {
-            ("program_camera".to_owned(), Some("Program camera".to_owned()), camera.detail)
-        } else {
-            ("studio_ring".to_owned(), None, if camera.detail.is_empty() {
-                "Internal frame ring only. No active camera device.".to_owned()
-            } else { camera.detail })
-        };
-
+        let receipt = disc_library::streaming_outputs::publish_live_vcam_frame_with_config(
+            config, now_ms(), frame_pixels, &bgra_bytes,
+        )?;
         Ok(VcamPublishReport {
-            accepted: outcome.accepted,
-            overwrote: outcome.overwrote,
-            dropped_frames: outcome.dropped_frames,
-            frames_published,
-            ring_depth,
-            sink_kind,
-            os_device,
-            os_sink_active,
-            sink_status,
+            accepted: receipt.accepted,
+            overwrote: receipt.overwrote,
+            dropped_frames: receipt.dropped_frames,
+            frames_published: receipt.frames_published,
+            ring_depth: receipt.ring_depth,
+            sink_kind: receipt.sink_kind,
+            os_device: receipt.os_device,
+            os_sink_active: receipt.os_sink_active,
+            sink_status: receipt.sink_status,
             source: source.to_string(),
         })
     }

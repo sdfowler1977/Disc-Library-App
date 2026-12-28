@@ -6637,6 +6637,16 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         2,
     ));
     entries.push(descriptor(
+        "studio.remote_max_connections",
+        "Local Studio concurrent connections (0 or YOLO = uncapped)",
+        ValueType::Int,
+        Unit::None,
+        SettingValue::Int(24),
+        Rule::NonNegative,
+        BOTH_MODES,
+        2,
+    ));
+    entries.push(descriptor(
         "studio.remote_max_command_bytes",
         "Local Studio WebSocket max command bytes (0 or YOLO = uncapped)",
         ValueType::Int,

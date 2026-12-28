@@ -5223,6 +5223,56 @@ mod ui_tests {
     }
 
     #[test]
+    fn studio_remote_settings_reject_busy_port_and_keep_the_preview_in_sync() {
+        use std::net::{TcpListener, TcpStream};
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-remote-settings");
+        let scenes = serde_json::json!({"version":1,"active":0,"scenes":[
+            {"name":"Front","width":128,"height":96,"layers":[{"name":"Red","source":{"kind":"color","id":"FF0000"}}]},
+            {"name":"Side","width":128,"height":96,"layers":[{"name":"Blue","source":{"kind":"color","id":"0000FF"}}]}
+        ]});
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capmode:professional").unwrap();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        app.apply_studio_json_setting("studio.remote_port", &port.to_string()).unwrap();
+        app.apply_studio_json_setting("studio.remote_enabled", "true").unwrap();
+        app.apply_studio_json_setting("studio.remote_max_connections", "3").unwrap();
+        let error = app.apply_studio_json_setting("studio.remote_port",
+            &busy.local_addr().unwrap().port().to_string()).unwrap_err();
+        assert!(error.contains("Studio control unavailable"), "{error}");
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_int("studio.remote_port").unwrap(), i64::from(port));
+        assert_eq!(disk.get_int("studio.remote_max_connections").unwrap(), 3);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let mut canvas = Canvas::new(1200, 750);
+        for (name, index) in [("Front", 0), ("Side", 1)] {
+            app.mcp.set_preview_scene(Some(name)).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.pro_preview_scene, index);
+        }
+        for source in ["preview", "scene", "program"] {
+            let action = format!("pro:camera:{source}");
+            assert!(app.hits.iter().any(|hit| hit.action == action));
+            app.action(&action).unwrap();
+            let camera = app.mcp.studio_camera(serde_json::json!({})).unwrap();
+            assert_eq!(camera["source"], source);
+            assert_eq!(camera["enabled"], false);
+            if source == "scene" {
+                assert_eq!(camera["scene"], "Side");
+                app.mcp.set_preview_scene(Some("Front")).unwrap();
+                app.draw(&mut canvas);
+                assert_eq!(app.pro_preview_scene, 0);
+                assert_eq!(app.studio_settings.get_text("output.virtual_camera_scene").unwrap(), "Side");
+            }
+        }
+        app.apply_studio_json_setting("studio.remote_enabled", "false").unwrap();
+    }
+
+    #[test]
     fn settings_ui_failed_camera_configuration_preserves_previous_settings() {
         let _env_lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("settings-ui-camera-atomic");

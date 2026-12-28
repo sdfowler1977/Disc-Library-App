@@ -2091,32 +2091,44 @@ impl CameraConfig {
         preferred_format: PixelFormat,
         supported_formats: Vec<PixelFormat>,
     ) -> R<Self> {
-        if width == 0 || height == 0 {
-            return Err("the picture size must be larger than zero".into());
-        }
-        if width % 2 != 0 || height % 2 != 0 {
-            return Err("the picture size must be even because the frame is carried on a 4:2:0 grid".into());
-        }
-        if fps == 0 {
-            return Err("the frame rate must be larger than zero".into());
-        }
-        if buffer_frames == 0 {
-            return Err("the ring must hold at least one picture".into());
-        }
-        if supported_formats.is_empty() {
-            return Err("the camera must be able to take at least one layout".into());
-        }
-        if !supported_formats.contains(&preferred_format) {
-            return Err("the camera cannot take the layout it would rather use".into());
-        }
-        Ok(Self {
+        let config = Self {
             width,
             height,
             fps,
             buffer_frames,
             preferred_format,
             supported_formats,
-        })
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> R<()> {
+        let (width, height) = (self.width, self.height);
+        if width == 0 || height == 0 {
+            return Err("the picture size must be larger than zero".into());
+        }
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err(
+                "the picture size must be even because the frame is carried on a 4:2:0 grid".into(),
+            );
+        }
+        if self.fps == 0 {
+            return Err("the frame rate must be larger than zero".into());
+        }
+        if self.buffer_frames == 0 {
+            return Err("the ring must hold at least one picture".into());
+        }
+        if self.supported_formats.is_empty() {
+            return Err("the camera must be able to take at least one layout".into());
+        }
+        if !self.supported_formats.contains(&self.preferred_format) {
+            return Err("the camera cannot take the layout it would rather use".into());
+        }
+        self.preferred_format
+            .frame_size(width, height)
+            .ok_or("Camera picture exceeds address space")?;
+        Ok(())
     }
 
     /// The milliseconds between two pictures.
@@ -2153,6 +2165,9 @@ pub struct VirtualCamera {
 impl VirtualCamera {
     /// A camera with the given setup.
     pub fn new(config: CameraConfig) -> R<Self> {
+        // CameraConfig has public fields. Also check callers that constructed
+        // or edited a config directly before entering the ring eviction loop.
+        config.validate()?;
         Ok(Self {
             config,
             state: CameraState::Stopped,
@@ -2254,7 +2269,9 @@ impl VirtualCamera {
             }
         }
         if self.ring.len() < self.config.buffer_frames {
-            self.ring.try_reserve(1).map_err(|_| "Camera ring allocation failed")?;
+            self.ring
+                .try_reserve(1)
+                .map_err(|_| "Camera ring allocation failed")?;
         }
         self.last_at_ms = Some(at_ms);
 
@@ -2302,15 +2319,56 @@ pub struct LiveVcamPublishReceipt {
 struct SharedLiveVcamState {
     camera: VirtualCamera,
     config: CameraConfig,
+    recorder_clock: bool,
+    memory: crate::memory_budget::BudgetLease,
     #[cfg(windows)]
-    win_vcam: Option<disc_os_ffi::vcam_win::WindowsVirtualCamera>,
+    win_vcam: Option<(
+        disc_os_ffi::vcam_win::WindowsVirtualCamera,
+        crate::memory_budget::BudgetLease,
+    )>,
     last_receipt: Option<LiveVcamPublishReceipt>,
 }
 
-fn shared_live_vcam_slot() -> &'static std::sync::Mutex<Option<SharedLiveVcamState>> {
-    static LIVE_VCAM_RING: std::sync::OnceLock<std::sync::Mutex<Option<SharedLiveVcamState>>> =
-        std::sync::OnceLock::new();
-    LIVE_VCAM_RING.get_or_init(|| std::sync::Mutex::new(None))
+#[derive(Default)]
+struct CameraSlot {
+    ring: Option<SharedLiveVcamState>,
+    program_owners: usize,
+}
+
+fn shared_live_vcam_slot() -> &'static std::sync::Mutex<CameraSlot> {
+    static SLOT: std::sync::OnceLock<std::sync::Mutex<CameraSlot>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(Default::default)
+}
+
+/// A continuous Studio feed takes priority over one-shot publications.
+/// Keep the queued pictures, but relinquish the named device before Studio
+/// opens it. The next accepted picture can reopen it after Studio exits.
+pub struct ProgramCameraLease(());
+
+impl ProgramCameraLease {
+    pub fn acquire() -> Self {
+        let mut slot = shared_live_vcam_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.program_owners += 1;
+        #[cfg(windows)]
+        if let Some(ring) = &mut slot.ring {
+            ring.win_vcam = None;
+        }
+        Self(())
+    }
+}
+
+impl Drop for ProgramCameraLease {
+    fn drop(&mut self) {
+        let mut slot = shared_live_vcam_slot()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        slot.program_owners -= 1;
+        if slot.program_owners == 0 && slot.ring.as_ref().is_some_and(|s| s.recorder_clock) {
+            slot.ring = None;
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -2338,6 +2396,16 @@ pub fn publish_live_vcam_frame_with_config(
     frame_pixels: Vec<u8>,
     bgra_bytes: &[u8],
 ) -> R<LiveVcamPublishReceipt> {
+    publish_camera_frame(config, at_ms, frame_pixels, bgra_bytes, None)
+}
+
+fn publish_camera_frame(
+    config: &CameraConfig,
+    at_ms: u64,
+    frame_pixels: Vec<u8>,
+    bgra_bytes: &[u8],
+    recorder_sequence: Option<u64>,
+) -> R<LiveVcamPublishReceipt> {
     let expected_bgra = (config.width as usize)
         .checked_mul(config.height as usize)
         .and_then(|px| px.checked_mul(4))
@@ -2350,9 +2418,18 @@ pub fn publish_live_vcam_frame_with_config(
             config.height
         ));
     }
-    let mut guard = shared_live_vcam_slot()
+    if config
+        .preferred_format
+        .frame_size(config.width, config.height)
+        != Some(frame_pixels.len())
+    {
+        return Err("Camera picture length does not match its configured layout".into());
+    }
+    let mut slot = shared_live_vcam_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    let studio_owns_device = slot.program_owners != 0;
+    let guard = &mut slot.ring;
     let needs_reinit = guard.as_ref().is_none_or(|st| &st.config != config);
     if needs_reinit {
         let mut cam = VirtualCamera::new(config.clone())?;
@@ -2363,95 +2440,122 @@ pub fn publish_live_vcam_frame_with_config(
         *guard = Some(SharedLiveVcamState {
             camera: cam,
             config: config.clone(),
+            recorder_clock: recorder_sequence.is_some(),
+            memory: crate::memory_budget::BudgetLease::empty(),
             #[cfg(windows)]
-            win_vcam: disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
-                config.width,
-                config.height,
-            )
-            .ok(),
+            win_vcam: None,
             last_receipt: None,
         });
     }
     let st = guard
         .as_mut()
         .ok_or_else(|| "virtual camera ring failed to initialize".to_string())?;
-    let seq = st.camera.published_frames();
-    let frame = Frame::new(seq, config.width, config.height, config.preferred_format, frame_pixels);
+    // A one-shot uses wall time. A new recording starts at its own PTS.
+    // Don't compare these clocks or starve the next recording indefinitely.
+    if st.recorder_clock != recorder_sequence.is_some() || recorder_sequence == Some(0) {
+        st.camera.last_at_ms = None;
+        st.recorder_clock = recorder_sequence.is_some();
+    }
+    let seq = recorder_sequence.unwrap_or_else(|| st.camera.published_frames());
+    let due = st
+        .camera
+        .last_at_ms
+        .is_none_or(|last| at_ms.saturating_sub(last) >= config.frame_interval_ms());
+    let retained = frame_pixels
+        .len()
+        .checked_mul((st.camera.queued_frames() + usize::from(due)).min(config.buffer_frames))
+        .ok_or("Camera ring size overflow")?;
+    st.memory
+        .resize("studio.recorder_camera", retained as u64, false)?;
+    let frame = Frame::new(
+        seq,
+        config.width,
+        config.height,
+        config.preferred_format,
+        frame_pixels,
+    );
     let outcome = st.camera.publish(&frame, at_ms)?;
     let frames_published = st.camera.published_frames();
     let ring_depth = st.camera.queued_frames();
 
-    #[cfg(windows)]
-    let (sink_kind, os_device, os_sink_active, sink_status) = match st.win_vcam.as_mut() {
-        Some(wvc) if !outcome.accepted => (
-            "studio_ring".to_string(), None, false,
-            format!("Picture dropped before device delivery. {}", wvc.status_label()),
-        ),
-        Some(wvc) => match wvc.publish_bgra(
-            config.width,
-            config.height,
-            config.fps,
-            at_ms,
-            bgra_bytes,
-        ) {
-            Ok(()) if wvc.device_active() => (
-                "windows_virtual_camera".to_string(),
-                Some("Windows Virtual Camera".to_string()),
-                true,
-                wvc.status_label(),
-            ),
-            Ok(()) => (
-                "studio_ring".to_string(),
-                None,
-                false,
-                wvc.status_label(),
-            ),
-            Err(err) => (
-                "studio_ring".to_string(),
-                None,
-                false,
-                format!("Internal virtual camera ring active (Windows IPC: {err})"),
-            ),
-        },
-        None => (
-            "studio_ring".to_string(),
-            None,
-            false,
-            "Internal virtual camera ring active (Windows Virtual Camera IPC unavailable)"
-                .to_string(),
-        ),
-    };
-
-    #[cfg(not(windows))]
-    let (sink_kind, os_device, os_sink_active, sink_status) = match detect_v4l2_loopback_device() {
-        Some(dev_path) => match std::fs::OpenOptions::new()
-            .write(true)
-            .open(&dev_path)
-            .and_then(|mut f| std::io::Write::write_all(&mut f, bgra_bytes))
+    let (sink_kind, os_device, os_sink_active, sink_status) = if !outcome.accepted
+        || studio_owns_device
+    {
+        let message = if !outcome.accepted {
+            "Picture dropped before device delivery"
+        } else {
+            "Picture queued internally. Studio owns the camera device."
+        };
+        ("studio_ring".to_string(), None, false, message.to_owned())
+    } else {
+        #[cfg(windows)]
         {
-            Ok(()) => (
-                "v4l2loopback".to_string(),
-                Some(dev_path.display().to_string()),
-                true,
-                format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
-            ),
-            Err(err) => (
-                "studio_ring".to_string(),
-                Some(dev_path.display().to_string()),
-                false,
-                format!(
-                    "Internal virtual camera ring active (OS device {} write refused: {err})",
-                    dev_path.display()
+            let publish = (|| -> R<(bool, String)> {
+                if st.win_vcam.is_none() {
+                    let bytes = u64::from(config.width.max(64))
+                        .checked_mul(u64::from(config.height.max(64)))
+                        .and_then(|n| n.checked_mul(8))
+                        .and_then(|n| n.checked_add(64))
+                        .ok_or("Camera mapping size overflow")?;
+                    let memory = crate::memory_budget::BudgetLease::reserve(
+                        "studio.camera_mapping",
+                        bytes,
+                        false,
+                    )?;
+                    let device = disc_os_ffi::vcam_win::WindowsVirtualCamera::open(
+                        config.width,
+                        config.height,
+                    )?;
+                    st.win_vcam = Some((device, memory));
+                }
+                let (wvc, _) = st.win_vcam.as_mut().unwrap();
+                wvc.publish_bgra(config.width, config.height, config.fps, at_ms, bgra_bytes)?;
+                Ok((wvc.device_active(), wvc.status_label()))
+            })();
+            match publish {
+                Ok((true, label)) => (
+                    "windows_virtual_camera".to_string(),
+                    Some("Windows Virtual Camera".to_string()),
+                    true,
+                    label,
                 ),
+                Ok((false, label)) => ("studio_ring".to_string(), None, false, label),
+                Err(err) => (
+                    "studio_ring".to_string(),
+                    None,
+                    false,
+                    format!("Internal virtual camera ring active (Windows IPC: {err})"),
+                ),
+            }
+        }
+
+        #[cfg(not(windows))]
+        match detect_v4l2_loopback_device() {
+            Some(dev_path) => match write_loopback_picture(&dev_path, config, bgra_bytes) {
+                Ok(()) => (
+                    "v4l2loopback".to_string(),
+                    Some(dev_path.display().to_string()),
+                    true,
+                    format!("Streaming to OS V4L2 loopback {}", dev_path.display()),
+                ),
+                Err(err) => (
+                    "studio_ring".to_string(),
+                    Some(dev_path.display().to_string()),
+                    false,
+                    format!(
+                        "Internal virtual camera ring active (OS device {} write refused: {err})",
+                        dev_path.display()
+                    ),
+                ),
+            },
+            None => (
+                "studio_ring".to_string(),
+                None,
+                false,
+                "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
+                    .to_string(),
             ),
-        },
-        None => (
-            "studio_ring".to_string(),
-            None,
-            false,
-            "Internal virtual camera ring active (no OS v4l2loopback kernel device present)"
-                .to_string(),
-        ),
+        }
     };
 
     let receipt = LiveVcamPublishReceipt {
@@ -2473,48 +2577,24 @@ pub fn publish_live_vcam_frame_with_config(
     Ok(receipt)
 }
 
-/// Publish a live compositor BGRA frame from the capture recorder into the
-/// shared process-wide production virtual camera ring, validating inputs and
-/// returning a measured publish receipt.
-pub fn publish_live_recorder_vcam_frame(
-    _sequence: u64,
-    width: u32,
-    height: u32,
-    fps: u32,
-    pts_ms: u64,
-    bgra: &[u8],
-) -> R<LiveVcamPublishReceipt> {
-    if width == 0 || height == 0 || fps == 0 {
-        return Err(format!(
-            "virtual camera requires positive width, height, and fps (got {width}x{height} @ {fps} fps)"
-        ));
+#[cfg(target_os = "linux")]
+fn write_loopback_picture(path: &std::path::Path, config: &CameraConfig, bytes: &[u8]) -> R<()> {
+    use std::io::Write;
+    let mut device = disc_os_ffi::camera_output::open(path, config.width, config.height)?;
+    if device.write(bytes).map_err(|e| e.to_string())? != bytes.len() {
+        return Err("Incomplete camera picture".into());
     }
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "virtual camera frame size overflow".to_string())?;
-    if bgra.len() != expected {
-        return Err(format!(
-            "virtual camera BGRA payload length {} does not match {}x{}x4 ({expected})",
-            bgra.len(),
-            width,
-            height
-        ));
-    }
-    let config = CameraConfig::new(
-        width,
-        height,
-        fps,
-        4,
-        PixelFormat::Rgba,
-        vec![PixelFormat::Rgba, PixelFormat::Nv12, PixelFormat::I420],
-    )?;
-    let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
-        rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-    }
-    publish_live_vcam_frame_with_config(&config, pts_ms, rgba, bgra)
+    Ok(())
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn write_loopback_picture(_: &std::path::Path, _: &CameraConfig, _: &[u8]) -> R<()> {
+    Err("No video output driver for this platform".into())
+}
+
+#[path = "recording_camera.rs"]
+mod recording_camera;
+pub use recording_camera::{publish_live_recorder_vcam_frame, publish_recorder_frame};
 
 /// Inspect the last measured publish receipt from the shared production
 /// virtual camera ring, if any frame has been published.
@@ -2522,6 +2602,7 @@ pub fn live_recorder_vcam_last_receipt() -> Option<LiveVcamPublishReceipt> {
     shared_live_vcam_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+        .ring
         .as_ref()
         .and_then(|st| st.last_receipt.clone())
 }
@@ -2531,7 +2612,7 @@ pub fn reset_live_vcam_ring() {
     let mut guard = shared_live_vcam_slot()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    *guard = None;
+    guard.ring = None;
 }
 
 // ---------------------------------------------------------------------------
@@ -6962,6 +7043,45 @@ mod streaming_limits_tests {
         )
         .expect("add target");
         out.state
+    }
+
+    #[test]
+    fn camera_configuration_and_dropped_pictures_preserve_the_last_valid_ring() {
+        let _owner = ProgramCameraLease::acquire();
+        reset_live_vcam_ring();
+        let config = CameraConfig::new(4, 2, 25, 2, PixelFormat::Rgba, vec![PixelFormat::Rgba]).unwrap();
+        let publish = |config: &CameraConfig, at| {
+            publish_live_vcam_frame_with_config(config, at, vec![128; 32], &[128; 32])
+        };
+        let first = publish(&config, 20).unwrap();
+        assert!(first.accepted && !first.os_sink_active);
+        assert_eq!(first.ring_depth, 1);
+        for invalid in [
+            CameraConfig { buffer_frames: 0, ..config.clone() },
+            CameraConfig { fps: 0, ..config.clone() },
+            CameraConfig { supported_formats: vec![PixelFormat::Nv12], ..config.clone() },
+        ] {
+            assert!(publish(&invalid, 60).is_err());
+            assert_eq!(live_recorder_vcam_last_receipt().unwrap().pts_ms, 20);
+        }
+        let dropped = publish(&config, 22).unwrap();
+        assert!(!dropped.accepted && !dropped.os_sink_active);
+        assert_eq!((dropped.ring_depth, dropped.dropped_frames), (1, 1));
+        let resumed = publish(&config, 60).unwrap();
+        assert_eq!((resumed.ring_depth, resumed.frames_published), (2, 2));
+        let bgra = [3, 14, 92, 255].repeat(8);
+        let live = publish_recorder_frame(0, 4, 2, 25, 0, &bgra, 2).unwrap();
+        assert!(live.accepted && !live.os_sink_active);
+        let config = {
+            let slot = shared_live_vcam_slot().lock().unwrap();
+            let ring = slot.ring.as_ref().unwrap();
+            assert_eq!(ring.camera.ring.back().unwrap().as_slice(), [92, 14, 3, 255].repeat(8));
+            ring.config.clone()
+        };
+        assert!(publish(&config, 1_000_000).unwrap().accepted);
+        assert!(publish_recorder_frame(1, 4, 2, 25, 40, &bgra, 2).unwrap().accepted);
+        drop(_owner);
+        assert!(live_recorder_vcam_last_receipt().is_none());
     }
 
     #[test]

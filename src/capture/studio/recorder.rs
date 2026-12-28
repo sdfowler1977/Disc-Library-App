@@ -1006,8 +1006,6 @@ pub fn start_outputs(
     settings.validate()?;
     let registry = crate::engine_cli::runtime_settings()?;
     let inputs = application_inputs(&registry.get_text("capture.app_audio_inputs").map_err(|e| e.to_string())?)?;
-    let wait_for_inputs = !inputs.is_empty();
-    let (opened, opened_ready) = std::sync::mpsc::sync_channel(1);
     let stop = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let frames = Arc::new(AtomicU64::new(0));
     let pause = pause.unwrap_or_else(|| Arc::new(Mutex::new(PauseController::new())));
@@ -1031,17 +1029,9 @@ pub fn start_outputs(
             ready,
             registry,
             inputs,
-            opened,
         )
     });
-    if wait_for_inputs && opened_ready.recv().is_err() {
-        return Err(worker
-            .join()
-            .map_err(|_| "Studio source initialization failed")?
-            .err()
-            .unwrap_or_else(|| "Studio stopped before opening application audio".to_owned()));
-    }
-    // The worker signals when recording is initialized (or armed for input),
+    // The worker signals after the first recorded picture (or arming for input),
     // and only after actual video delivery for a stream. A disconnected
     // channel means startup failed, never a running capture.
     if startup.recv().is_err() {
@@ -1117,7 +1107,6 @@ fn run(
     ready: std::sync::mpsc::SyncSender<()>,
     registry: disc_library::settings_registry::SettingsRegistry,
     inputs: Vec<disc_library::studio_audio_mixer::ApplicationInput>,
-    opened: std::sync::mpsc::SyncSender<()>,
 ) -> R<StudioSummary> {
     #[cfg(windows)]
     let _mf = disc_os_ffi::capture_win::MfSession::start()?;
@@ -1138,12 +1127,6 @@ fn run(
                 layer.visible && matches!(layer.source.kind, SourceKind::Srt | SourceKind::Rist)
             })
     });
-    if (has_blocking_srt_source || settings.automation.start || settings.automation.crop)
-        && role != Output::Stream
-    {
-        // Release the caller before waiting for a peer or an input signal.
-        let _ = ready.try_send(());
-    }
     let mut media: Option<(String, Box<dyn FrameSource>)> = None;
     #[cfg(windows)]
     if let Some(GuidedInput::Deck { video, sound }) = &settings.guided {
@@ -1198,6 +1181,10 @@ fn run(
     let embedded_sound = media.is_some();
     if let Some((id, source)) = media {
         session.registry_mut().register(&id, source);
+    }
+    if has_blocking_srt_source && role != Output::Stream {
+        // Let the owner cancel while a listener waits for its first peer.
+        let _ = ready.try_send(());
     }
     register_scene_sources(&mut session, settings, &clock, pre_resolved_display, &stop)?;
     let runtime_reg = Some(registry);
@@ -1261,6 +1248,9 @@ fn run(
     let mut input_offset = 0;
     let mut crop = None;
     if settings.automation.start || settings.automation.crop {
+        if role != Output::Stream {
+            let _ = ready.try_send(());
+        }
         let mut probe = guidance::Probe::default();
         let armed = Instant::now();
         let source_ids = audio_sources(session.scenes());
@@ -1323,7 +1313,6 @@ fn run(
             }
         }
     }
-    let _ = opened.send(());
     let mut program = ProgramOutputs(Vec::new());
     let has_replay = replay.is_some();
     let replay_aux = replay.clone();
@@ -1396,25 +1385,28 @@ fn run(
         stream_cfg.video_encoder.as_str()
     };
     let requested_stream_codec = parse_live_video_codec(stream_video_codec_name);
-    let stream_video_bitrate_kbps = if stream_cfg.video_bitrate_explicit {
-        stream_cfg.video_bitrate_kbps.max(128)
-    } else if endpoints.is_empty() {
-        settings.studio.video_bitrate_kbps.max(128)
+    let stream_video_bitrate_kbps = if !stream_cfg.video_bitrate_explicit && endpoints.is_empty() {
+        settings.studio.video_bitrate_kbps
     } else {
-        stream_cfg.video_bitrate_kbps.max(128)
+        stream_cfg.video_bitrate_kbps
     };
     let stream_max_bitrate_kbps = stream_cfg.effective_max_bitrate_kbps(stream_video_bitrate_kbps);
-    let stream_audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps.clamp(32, 512);
+    let stream_audio_bitrate_kbps = stream_cfg.audio_bitrate_kbps;
     let stream_kf_sec = if stream_cfg.keyframe_interval_sec > 0 {
         stream_cfg.keyframe_interval_sec
     } else {
         2
     };
-    let stream_gop = settings.studio.fps.max(1).saturating_mul(stream_kf_sec);
+    let stream_gop = if endpoints.is_empty() {
+        settings.studio.fps.saturating_mul(2)
+    } else {
+        settings.studio.fps.checked_mul(stream_kf_sec)
+            .ok_or("Stream keyframe interval exceeds the encoder frame counter")?
+    };
     let separate_replay_and_stream = has_replay
         && !endpoints.is_empty()
         && (requested_stream_codec != disc_os_ffi::h264_annexb::LiveVideoCodec::H264
-            || stream_video_bitrate_kbps != settings.studio.video_bitrate_kbps.max(128)
+            || stream_video_bitrate_kbps != settings.studio.video_bitrate_kbps
             || !stream_cfg
                 .rate_control
                 .eq_ignore_ascii_case(&settings.studio.rate_control)
@@ -1438,7 +1430,7 @@ fn run(
             enc_cfg.width as usize,
             enc_cfg.height as usize,
             settings.studio.fps,
-            settings.studio.video_bitrate_kbps.max(128),
+            settings.studio.video_bitrate_kbps,
             None,
             &settings.studio.rate_control,
             settings.studio.fps.max(1).saturating_mul(2),
@@ -1537,7 +1529,7 @@ fn run(
                 video.width as usize,
                 video.height as usize,
                 settings.studio.fps,
-                settings.studio.video_bitrate_kbps.max(128),
+                settings.studio.video_bitrate_kbps,
                 None,
                 &settings.studio.rate_control,
                 settings.studio.fps.max(1).saturating_mul(2),
@@ -1724,7 +1716,10 @@ fn run(
         let mut held = ctrl.lock().unwrap_or_else(|e| e.into_inner());
         held.program_recorders += usize::from(role != Output::Stream);
         held.program_producers += 1;
-        let (_, existing_preview) = held.camera.feed_source();
+        let (_, existing_preview, _) = held.camera.feed_source();
+        if let Some(settings) = runtime_reg.as_ref() {
+            held.camera.set_ring_capacity(settings);
+        }
         held.camera.set_feed_source(initial_vcam_feed.clone(), existing_preview);
         held.camera.attach(vcam_enabled, settings);
         Attachment(ctrl.clone(), role != Output::Stream)
@@ -1746,9 +1741,6 @@ fn run(
     if let Some(note) = audio.as_ref().and_then(AudioSource::backend_note) {
         backend.push_str("; ");
         backend.push_str(&note);
-    }
-    if role != Output::Stream {
-        let _ = ready.try_send(());
     }
     let mut prev_canvas: Option<Arc<Frame>> = None;
     let mut idle_since_ms: Option<u64> = None;
@@ -2085,32 +2077,41 @@ fn run(
                 .filter(|c| role != Output::Stream || c.program_recorders == 0)?;
             ctrl.camera.is_running().then(|| ctrl.camera.feed_source())
         });
-        let vcam_output = vcam_feed.map(|(feed_source, preview_scene)| {
-            match feed_source {
+        let vcam_output = vcam_feed.map(|(feed_source, preview_scene, revision)| {
+            use super::program_camera::Picture;
+            let picture = match feed_source {
                 super::program_camera::FeedSource::Program => {
                     let scene_name = session
                         .scenes()
                         .active_scene()
                         .map(|s| s.name.clone())
                         .unwrap_or_default();
-                    Ok((program.clone(), scene_name))
+                    Ok(Picture::Composed(program.clone(), scene_name))
                 }
                 super::program_camera::FeedSource::Preview
                 | super::program_camera::FeedSource::Scene(_) => {
                     feed_source
                         .resolve_scene_index(session.scenes(), preview_scene.as_deref())
                         .and_then(|idx| {
-                            let scene_name = session.scenes().scenes[idx].name.clone();
+                            let scene = &session.scenes().scenes[idx];
+                            let scene_name = scene.name.clone();
                             if idx == session.scenes().active && !session.in_transition() {
-                                Ok((program.clone(), scene_name))
+                                Ok(Picture::Composed(program.clone(), scene_name))
+                            } else if idx != session.scenes().active && scene.layers.iter().any(|layer| {
+                                layer.visible && matches!(layer.source.kind, SourceKind::MediaFile |
+                                    SourceKind::Image | SourceKind::ImageSlideshow | SourceKind::Browser | SourceKind::Srt |
+                                    SourceKind::Rist | SourceKind::NetworkStream | SourceKind::WhepStream)
+                            }) {
+                                Ok(Picture::Separate(scene.clone()))
                             } else {
                                 session
                                     .render_scene_frame(idx, pts)
-                                    .map(|rendered| (Arc::new(rendered), scene_name))
+                                    .map(|rendered| Picture::Composed(Arc::new(rendered), scene_name))
                             }
                         })
                 }
-            }
+            };
+            (picture, revision)
         });
         if let Some(control) = &control {
             let mut automatic = None;
@@ -2118,15 +2119,8 @@ fn run(
                 .filter(|c| role != Output::Stream || c.program_recorders == 0) {
                 ctrl.latest_metrics = Some(metrics.clone());
                 ctrl.track_levels = held_levels.clone();
-                if let Some(feed_result) = vcam_output {
-                    match feed_result {
-                        Ok((vcam_frame, scene_name)) => {
-                            ctrl.camera.publish_with_scene(&vcam_frame, fps, scene_name);
-                        }
-                        Err(err) => {
-                            ctrl.camera.report_source_error(err);
-                        }
-                    }
+                if let Some((picture, revision)) = vcam_output {
+                    ctrl.camera.publish(picture, fps, revision);
                 }
                 ctrl.latest_program_frame = Some(program.clone());
                 let mut live_audio_tracks: Vec<Vec<i16>> = Vec::new();
@@ -2249,6 +2243,9 @@ fn run(
         if frame.video_kind != super::encoder::PacketKind::Config {
             count += 1;
             frames.store(count, Ordering::Relaxed);
+            if count == 1 && role != Output::Stream {
+                let _ = ready.try_send(());
+            }
             if awaiting_picture {
                 if destination_failures.iter().all(|(_, e)| e.lock().map_or(true, |e| e.is_some())) {
                     let reason = destination_failures.iter().find_map(|(_, slot)| {
@@ -4805,7 +4802,7 @@ pub fn render_preview_scene_snapshot(settings: &EngineSettings, scene_index: usi
                     session.registry_mut().register(&id, Box::new(src));
                 }
             }
-            SourceKind::Image => {
+            SourceKind::Image | SourceKind::ImageSlideshow => {
                 let _ = session.registry_mut().register_image(&id, &id);
             }
             SourceKind::Text => {
@@ -4896,7 +4893,7 @@ pub(crate) fn register_scene_sources(
                     }),
                 );
             }
-            SourceKind::MediaFile => {
+            SourceKind::MediaFile if is_active => {
                 if !session.registry_mut().contains(&id) {
                     session.registry_mut().register(
                         &id,
@@ -4904,7 +4901,7 @@ pub(crate) fn register_scene_sources(
                     );
                 }
             }
-            SourceKind::Image => {
+            SourceKind::Image | SourceKind::ImageSlideshow if is_active => {
                 if !session.registry_mut().contains(&id) {
                     session.registry_mut().register_image(&id, &id)?;
                 }
@@ -4915,10 +4912,12 @@ pub(crate) fn register_scene_sources(
                 }
             }
             SourceKind::Browser if is_active => {
+                // These sources signal their own worker on drop. A layer
+                // change must never set the recorder or camera stop flag.
                 if !session.registry_mut().contains(&id) {
                     session
                         .registry_mut()
-                        .register_browser(&id, &id, width, height, stop.clone())?;
+                        .register_browser(&id, &id, width, height, Arc::default())?;
                 }
             }
             SourceKind::GameCapture => {
@@ -4972,7 +4971,7 @@ pub(crate) fn register_scene_sources(
                 }
                 session
                     .registry_mut()
-                    .register_network_stream(&id, &id, stop.clone())?;
+                    .register_network_stream(&id, &id, Arc::default())?;
             }
             SourceKind::WhepStream if is_active => {
                 if session.registry_mut().contains(&id) {
@@ -4982,12 +4981,12 @@ pub(crate) fn register_scene_sources(
                     super::whep::WhepSourceTarget::Local { endpoint, resource } => {
                         session
                             .registry_mut()
-                            .register_whep(&id, &endpoint, &resource, stop.clone())?;
+                            .register_whep(&id, &endpoint, &resource, Arc::default())?;
                     }
                     super::whep::WhepSourceTarget::RemoteUrl(url) => {
                         session
                             .registry_mut()
-                            .register_whep_url(&id, &url, None, stop.clone())?;
+                            .register_whep_url(&id, &url, None, Arc::default())?;
                     }
                 }
             }
@@ -5894,7 +5893,7 @@ impl EncodedStreamSink {
         dynamic_bitrate: bool,
         audio_override: Arc<Mutex<Option<Vec<u8>>>>,
     ) -> Self {
-        let safe_br = bitrate.max(128);
+        let safe_br = bitrate.max(1);
         let encoder = LiveVideoEncoder::open(width, height, fps, safe_br, preference);
         Self::with_encoder(
             inner,
@@ -5975,7 +5974,7 @@ impl EncodedStreamSink {
         audio_override: Arc<Mutex<Option<Vec<u8>>>>,
         whip_feedback: Option<Arc<Mutex<super::whip::WhipEncoderFeedback>>>,
     ) -> Self {
-        let safe_br = bitrate.max(128);
+        let safe_br = bitrate.max(1);
         let encoder_label = encoder.label();
         let buf_len = if encoder.is_p010() {
             width * height * 3
@@ -5984,7 +5983,7 @@ impl EncodedStreamSink {
         };
         let safe_fps = fps.max(1);
         let budget_ms = (1_000.0 / f64::from(safe_fps)).max(4.0);
-        let floor = (safe_br / 3).max(128);
+        let floor = (safe_br / 3).max(1);
         let mut rungs = vec![
             floor,
             ((u64::from(safe_br) * 55) / 100).max(u64::from(floor)) as u32,
