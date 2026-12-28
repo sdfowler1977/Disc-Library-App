@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:55fa0a0fd415cd1684383ae701c712b3673af885eeb72dbfa77eecf7010ab269",
+  "content_digest": "sha256:9861e76113d0a3b2d0cc0bf8ce838351c3dd3cbf68ca15931338ce9c9c1f727e",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1220,6 +1220,41 @@
         "lookahead_ms:float",
         "shape_range:bool",
         "dynamics_ratio:float"
+      ]
+    },
+    "audio_reverb": {
+      "label": "Room acoustics and reverb",
+      "fields": [
+        "action:choice:render|monitor",
+        "source:path",
+        "sources:list:source.path",
+        "output:path",
+        "output_directory:path",
+        "report:path",
+        "name_template:text",
+        "engine:choice:algorithmic|convolution",
+        "room:choice:studio|room|chamber|hall|cathedral|plate|spring",
+        "room_size:float",
+        "decay_s:float",
+        "damping:float",
+        "diffusion:float",
+        "predelay_ms:float",
+        "mix:float",
+        "reverb_gain_db:float",
+        "low_cut_hz:float",
+        "stereo_width:float",
+        "early_reflections:bool",
+        "impulse_response:path",
+        "peak_ceiling_db:float",
+        "track:uint",
+        "downmix:bool",
+        "format:choice:auto|wav|wave|flac|alac|m4a|m4b|mp3|mp2|aac|ac3|aif|aiff|aifc|ogg|oga|opus|mp4|m4v|mkv|mka|mov",
+        "bitrate_kbps:uint",
+        "overwrite:bool",
+        "strip_metadata:bool",
+        "hardware:bool",
+        "workers:uint",
+        "resource_mode:choice:auto|standard|performance|yolo"
       ]
     },
     "live_voice_chain": {
