@@ -6632,8 +6632,17 @@ pub struct State {
     bound_configured_port: Option<u16>,
     /// Whether the running listener announces itself over mDNS.
     bound_advertise: bool,
+    /// Local runtime connection file (`runtime_server.connection`) written while
+    /// the MCP listener is running so one-shot CLI live commands can route here.
+    runtime_connection: Option<(PathBuf, String)>,
     /// Unattended background radio/podcast recording scheduler running with the server.
     radio_scheduler: Option<crate::radio_podcast::SchedulerGuard>,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.clear_runtime_connection();
+    }
 }
 struct Desktop {
     remote_port: std::sync::atomic::AtomicU16,
@@ -7303,6 +7312,65 @@ pub(crate) fn configured_broadcast_schedule_poll_ms() -> u64 {
         .unwrap_or(1_000)
 }
 
+/// Neutral local runtime connection file published while the MCP listener
+/// is running so one-shot CLI live commands route directly to this process.
+pub const RUNTIME_CONNECTION_FILE: &str = "runtime_server.connection";
+
+impl State {
+    fn publish_runtime_connection(&mut self, host: std::net::Ipv4Addr, port: u16, mcp_enabled: bool) {
+        if !mcp_enabled || self.key.is_empty() {
+            self.clear_runtime_connection();
+            return;
+        }
+        let dir = home();
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join(RUNTIME_CONNECTION_FILE);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        let url = format!("http://{host}:{port}/mcp");
+        let body = format!("{url}\n{}\n", self.key);
+        let part = path.with_file_name(format!(
+            ".runtime-server-conn-{}-{}.part",
+            std::process::id(),
+            port
+        ));
+        let mut opts = fs::File::options();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(&part) {
+            if std::io::Write::write_all(&mut file, body.as_bytes()).is_ok()
+                && file.sync_all().is_ok()
+                && fs::rename(&part, &path).is_ok()
+            {
+                self.runtime_connection = Some((path, url));
+                return;
+            }
+            let _ = fs::remove_file(&part);
+        }
+    }
+
+    fn clear_runtime_connection(&mut self) {
+        let Some((path, expected_url)) = self.runtime_connection.take() else {
+            return;
+        };
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return;
+        }
+        if let Ok(text) = fs::read_to_string(&path) {
+            if text.lines().next().map(str::trim) == Some(expected_url.as_str()) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+}
+
 /// Neutral server pairing key filename under the application data folder.
 pub const SERVER_KEY_FILE: &str = "server.key";
 /// Bounded legacy migration filename read only when `server.key` is absent.
@@ -7488,6 +7556,7 @@ impl State {
             .unwrap_or_else(Config::load);
         if !any {
             self.endpoints.store(0, Ordering::Relaxed);
+            self.clear_runtime_connection();
             self.server = None;
             self.bind.clear();
             self.key.clear();
@@ -7501,6 +7570,7 @@ impl State {
                 Some(i) => Some(i),
                 None => {
                     self.endpoints.store(0, Ordering::Relaxed);
+                    self.clear_runtime_connection();
                     self.server = None;
                     self.bind.clear();
                     self.key.clear();
@@ -7538,6 +7608,7 @@ impl State {
                 && port_matches
             {
                 self.endpoints.store(mask, Ordering::Relaxed);
+                self.publish_runtime_connection(host, port, on[0]);
                 let urls = enabled_endpoint_urls(host, port, on);
                 let address = urls
                     .first()
@@ -7547,6 +7618,7 @@ impl State {
                 return address;
             }
         }
+        self.clear_runtime_connection();
         self.server = None;
         self.bind.clear();
         self.bound_host = None;
@@ -7568,16 +7640,18 @@ impl State {
             )
         }) {
             Ok(s) => {
-                let urls = enabled_endpoint_urls(host, s.port(), on);
+                let bound_port = s.port();
+                let urls = enabled_endpoint_urls(host, bound_port, on);
                 let address = urls
                     .first()
                     .cloned()
-                    .unwrap_or_else(|| format!("http://{host}:{}{primary_path}", s.port()));
+                    .unwrap_or_else(|| format!("http://{host}:{bound_port}{primary_path}"));
                 self.server = Some(s);
                 self.bind = format!("{address} {}", cfg.advertise);
                 self.bound_host = Some(host);
                 self.bound_configured_port = configured_port;
                 self.bound_advertise = cfg.advertise;
+                self.publish_runtime_connection(host, bound_port, on[0]);
                 address
             }
             Err(e) => format!("Serve unavailable. {e}"),
@@ -8844,6 +8918,146 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     json!({"type": "string", "enum": ["preserve", "discard", "black"]}),
                 );
                 entry["inputSchema"]["properties"] = V::Object(props);
+            } else if name == "caption_burn_in" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                let mut props = serde_json::Map::new();
+                props.insert("input".into(), json!({"type": ["object", "string"]}));
+                props.insert(
+                    "action".into(),
+                    json!({
+                        "type": "string",
+                        "enum": [
+                            "report", "preview", "burn", "inject", "decode_cea",
+                            "live_start", "live_ingest", "live_status", "live_stop"
+                        ]
+                    }),
+                );
+                for path_key in [
+                    "source",
+                    "video",
+                    "output",
+                    "embedded_output",
+                    "burned_output",
+                    "sidecar_dir",
+                    "connection",
+                ] {
+                    props.insert(path_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "cea_channel".into(),
+                    json!({"type": "string", "enum": ["cc1", "cc2", "cc3", "cc4", "708"]}),
+                );
+                props.insert(
+                    "format".into(),
+                    json!({"type": "string", "enum": ["srt", "vtt", "ass", "ttml", "mp4"]}),
+                );
+                props.insert(
+                    "sidecars".into(),
+                    json!({
+                        "oneOf": [
+                            {"type": "string"},
+                            {
+                                "type": "array",
+                                "items": {"type": "string", "enum": ["srt", "vtt", "ass", "ttml"]}
+                            }
+                        ]
+                    }),
+                );
+                for text_key in ["packet_hex", "sei_hex", "text"] {
+                    props.insert(text_key.into(), json!({"type": "string", "minLength": 1}));
+                }
+                props.insert(
+                    "packets".into(),
+                    json!({
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": {
+                                "timestamp_ms": {"type": "integer", "minimum": 0},
+                                "duration_ms": {"type": "integer", "minimum": 1},
+                                "cea_channel": {"type": "string", "enum": ["cc1", "cc2", "cc3", "cc4", "708"]},
+                                "service": {"type": "integer", "minimum": 1, "maximum": 63},
+                                "packet_hex": {"type": "string", "minLength": 1},
+                                "sei_hex": {"type": "string", "minLength": 1},
+                                "text": {"type": "string", "minLength": 1}
+                            }
+                        }
+                    }),
+                );
+                props.insert("frame".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("timestamp_ms".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("duration_ms".into(), json!({"type": "integer", "minimum": 1}));
+                props.insert("service".into(), json!({"type": "integer", "minimum": 1, "maximum": 63}));
+                props.insert(
+                    "output_depth".into(),
+                    json!({
+                        "oneOf": [
+                            {"type": "string", "enum": ["source", "8", "10", "12", "16"]},
+                            {"type": "integer", "enum": [8, 10, 12, 16]}
+                        ]
+                    }),
+                );
+                props.insert(
+                    "codec".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::VIDEO_CODECS}),
+                );
+                props.insert("bitrate_kbps".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert(
+                    "rate_control".into(),
+                    json!({"type": "string", "enum": crate::caption_burn_in::RATE_CONTROLS}),
+                );
+                props.insert("quality".into(), json!({"type": "integer", "minimum": 0, "maximum": 51}));
+                props.insert("gop".into(), json!({"type": "integer", "minimum": 0}));
+                props.insert("workers".into(), json!({"type": "integer", "minimum": 0}));
+                for unsigned_key in [
+                    "width",
+                    "height",
+                    "font_size",
+                    "line_spacing",
+                    "margin_x",
+                    "margin_y",
+                    "wrap_chars",
+                    "edge_width",
+                    "box_padding_x",
+                    "box_padding_y",
+                ] {
+                    props.insert(unsigned_key.into(), json!({"type": "integer", "minimum": 0}));
+                }
+                for signed_key in ["offset_x", "offset_y"] {
+                    props.insert(signed_key.into(), json!({"type": "integer"}));
+                }
+                for opacity_key in ["fill_opacity", "edge_opacity", "background_opacity"] {
+                    props.insert(
+                        opacity_key.into(),
+                        json!({"type": "number", "minimum": 0, "maximum": 1}),
+                    );
+                }
+                for color_key in ["fill_color", "edge_color", "background_color", "canvas_color"] {
+                    props.insert(
+                        color_key.into(),
+                        json!({"type": "string", "pattern": "^#?[0-9A-Fa-f]{6}$"}),
+                    );
+                }
+                props.insert(
+                    "position".into(),
+                    json!({"type": "string", "enum": ["top", "middle", "bottom"]}),
+                );
+                props.insert(
+                    "anchor".into(),
+                    json!({"type": "string", "enum": ["left", "center", "right"]}),
+                );
+                for bool_key in [
+                    "background_box",
+                    "strip_metadata",
+                    "overwrite",
+                    "yolo",
+                    "embed_subtitle",
+                    "burn_in",
+                ] {
+                    props.insert(bool_key.into(), json!({"type": "boolean"}));
+                }
+                entry["inputSchema"]["properties"] = V::Object(props);
             } else if name == "loudness_normalizer" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -9695,6 +9909,63 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     "token": {"type": "string"},
                     "yolo": {"type": "boolean"}
                 });
+            } else if name == "sdi_input" {
+                entry["inputSchema"]["additionalProperties"] = json!(false);
+                entry["inputSchema"]["properties"] = json!({
+                    "input": {"type": ["object", "string"]},
+                    "action": {
+                        "type": "string",
+                        "enum": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"]
+                    },
+                    "device": {"type": "string", "minLength": 0},
+                    "key_device": {"type": "string", "minLength": 0},
+                    "input_format": {"type": "string"},
+                    "key_fill_mode": {
+                        "type": "string",
+                        "enum": ["off", "internal_key", "external_key_fill", "external_key_inverted", "premultiplied_key_fill"]
+                    },
+                    "audio_channels": {"type": "string"},
+                    "timecode_source": {
+                        "type": "string",
+                        "enum": ["auto", "rp188_vitc", "rp188_ltc", "ltc", "free_run", "record_run", "off"]
+                    },
+                    "timecode_drop_frame": {
+                        "type": "string",
+                        "enum": ["auto", "drop_frame", "non_drop_frame"]
+                    },
+                    "start_timecode": {"type": "string"},
+                    "fixture_path": {"type": "string", "minLength": 0},
+                    "key_fixture_path": {"type": "string", "minLength": 0},
+                    "loop_fixture": {"type": "boolean"},
+                    "backdrop_color": {"type": "string"},
+                    "output": {"type": "string"},
+                    "key_output": {"type": "string"},
+                    "audio_output": {"type": "string"},
+                    "width": {"type": "integer", "minimum": 2},
+                    "height": {"type": "integer", "minimum": 2},
+                    "fps_num": {"type": "integer", "minimum": 1},
+                    "fps_den": {"type": "integer", "minimum": 1},
+                    "frames": {"type": "integer", "minimum": 1},
+                    "bitrate_kbps": {"type": "integer", "minimum": 1},
+                    "pixel_format": {
+                        "type": "string",
+                        "enum": ["bgra8", "uyvy8", "v210", "r210", "y210", "y212", "bgra16"]
+                    },
+                    "include_key": {"type": "boolean"},
+                    "embedded_audio_channels": {"type": "integer", "minimum": 1, "maximum": 16},
+                    "scene": {"type": "string"},
+                    "layer": {"type": "string"},
+                    "source_id": {"type": "string"},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "yolo": {"type": "boolean"},
+                    "key_fill_max_skew_ms": {"type": "integer", "minimum": 0},
+                    "key_fill_sync_policy": {
+                        "type": "string",
+                        "enum": ["align", "strict", "nearest"]
+                    },
+                    "key_pts_offset_ms": {"type": "integer"},
+                    "key_pts_drift_ms_per_frame": {"type": "integer"}
+                });
             } else if name == crate::chroma_key::OPERATION {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
                 let mut props = serde_json::Map::new();
@@ -10092,6 +10363,11 @@ impl App for Desktop {
             let merged = crate::engine_cli::operation_fields(k, x, false)?;
             return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
         }
+        if k == "tiff_sequence_export" {
+            crate::engine_cli::sync_memory_budget_settings()?;
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::tiff_sequence::operation_with_cancel(&merged, Some(cancel));
+        }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             return Err("Cancelled".into());
         }
@@ -10239,6 +10515,9 @@ impl App for Desktop {
                     }
                 }
                 return Ok(result);
+            }
+            if k == "caption_burn_in" {
+                return crate::engine_cli::run_operation_in_server(k, merged, x, None);
             }
             let out = crate::engine_cli::run_operation(k, merged, x, None)?;
             if k == "memory_budget" {

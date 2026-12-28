@@ -434,6 +434,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "restore_presets"
                 | "recording_pause"
                 | "color_scopes"
+                | "caption_burn_in"
                 | "clip_color_match"
                 | "streaming_outputs"
                 | "transport_rist"
@@ -451,6 +452,7 @@ pub(crate) fn enrich_tool(entry: &mut V) {
                 | "audials_autotag"
                 | "disc_mastering"
                 | "whep_studio"
+                | "sdi_input"
                 | "broadcast_capture"
                 | "audio_loudness"
                 | "audio_mastering"
@@ -1066,6 +1068,7 @@ pub(crate) fn normalize_operation(name: &str, args: &V) -> R<V> {
         "vhs_restore" => &["field_order", "deinterlace"],
         "vhs_calibration" => &["levels"],
         "library_catalog" | "whep_studio" => &["action"],
+        "sdi_input" => &["action", "key_fill_mode", "timecode_source", "timecode_drop_frame", "pixel_format"],
         "per_app_audio" => &["action", "format", "mode", "audio_source", "match_priority", "channel_layout"],
         _ => &[],
     };
