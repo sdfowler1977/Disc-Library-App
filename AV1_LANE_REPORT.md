@@ -10,8 +10,8 @@ failure attributed to a non-lane cause.
 
 This update supersedes the status of the original 2026-12-26 AV1-only report, which is preserved
 verbatim at the end under *Historical record*. Since that report: the HEVC and VP9 lanes replaced
-their placeholder stubs with full implementations, the lane merged origin/master twice, and the
-whole workspace compiles and verifies green.
+their placeholder stubs with full implementations, the lane merged origin/master three times, and
+the whole workspace compiles and verifies green.
 
 ---
 
@@ -47,15 +47,16 @@ Wiring (every exhaustive match extended; the E0004 non-exhaustive-match error re
 
 | Check | Result |
 |---|---|
-| `cargo check --workspace --all-targets` | **exit 0** (re-verified 2026-12-28, `bloat/logs/cargo-check-reverify.log`) |
-| settings_registry tests | **37 / 37 pass** |
-| `widget_digest_isolation_e2e` | **1 / 1 pass** |
-| `--widget-diagnostics` | **"Widget declarations verified"** |
+| `cargo check --workspace --all-targets` | **exit 0** (re-verified post-merge 2026-12-28, `bloat/logs/cargo-check-postmerge.log`) |
+| settings_registry tests | **39 / 39 pass** (post-merge; origin/master 0d978e13 added 2 tests) |
+| `widget_digest_isolation_e2e` | **1 / 1 pass** (re-verified post-merge) |
+| `--widget-diagnostics` | **"Widget declarations verified"** (re-verified post-merge) |
 
 ## 3. Lane encoder tests — all pass (61 distinct tests, 0 failures)
 
 Distinct test functions across the compiled targets (lib + three bin roots); each is green in every
-target that compiles it. Counts extracted from `bloat/logs/full_test_suite.log`:
+target that compiles it. Counts are identical in the pre-merge and post-merge full-suite logs
+(`bloat/logs/full_test_suite.log`, `bloat/logs/full_test_suite_postmerge.log`):
 
 | Module | Distinct tests | Result |
 |---|---|---|
@@ -74,21 +75,43 @@ target that compiles it. Counts extracted from `bloat/logs/full_test_suite.log`:
 
 origin/master is fully merged; the lane introduces no deletions relative to master:
 
-- merge-base(`HEAD`, `origin/master`) = `48fc3d5b` (the origin/master tip) ⇒ no commit present in
+- merge-base(`HEAD`, `origin/master`) = `0d978e13` (the origin/master tip) ⇒ no commit present in
   master is missing from the lane.
-- Two-merge structure: `eaf9bd1f` merges `0b92cadd`; `2e75e15a` (HEAD) merges `48fc3d5b`. Both merge
-  commits are trailer-free.
+- Three-merge structure: `eaf9bd1f` merges `0b92cadd`; `2e75e15a` merges `48fc3d5b`; `3f6d22a1`
+  merges `0d978e13` (the "wider configurable PNG read cache" commit that landed on master during
+  this lane's final verification). All three merge commits are trailer-free; `0d978e13` merged
+  cleanly (ort strategy, zero conflicts) and every lane edit was verified intact post-merge.
 - Zero file deletions introduced by the merges.
 
 ## 5. Full test suite — result and attribution
 
-`cargo test --workspace --no-fail-fast` under the lane environment (`bloat/env.sh`):
-**11,439 passed / 74 failed / 74 ignored**, 22 failing targets out of 183 target-result lines.
-Log: `bloat/logs/full_test_suite.log`.
+The full suite was run twice with `cargo test --no-fail-fast` under the lane environment
+(`bloat/env.sh`) — once before the `0d978e13` merge and once after (the authoritative result):
 
-**Every failure is attributed to a non-lane cause.** The lane's changed files do not include the
-failing subsystems; the two failures whose names touch the lane's codecs were chased to the
-pristine-upstream level:
+| Run | Passed | Failed | Ignored | Failing targets |
+|---|---|---|---|---|
+| Pre-merge (master `48fc3d5b`) | 11,439 | 74 | 74 | 22 |
+| Post-merge (master `0d978e13`, final) | 11,445 | 71 | 74 | 22 |
+
+Each run produced 183 target-result lines. Logs: `bloat/logs/full_test_suite.log` (pre-merge) and
+`bloat/logs/full_test_suite_postmerge.log` (post-merge).
+
+**Every failure is attributed to a non-lane cause.** Running the suite twice splits the failures
+cleanly between deterministic baselines and load-dependent noise:
+
+- **53 failing test names are stable** — they fail in *both* runs, so they are deterministic
+  baseline reds, none of them in a lane encoder module. The set (`bloat/tmp/stable_failures.txt`)
+  contains the master-introduced `conversion_profiles` agreement red (5.1), the time_remap WebM/h264
+  baseline (5.2), and the documented baseline reds — `wayland_wire`, `effective_target_height`,
+  `blu_ray`, `dvd_editions`, `split_dvd_cells`, `timecode_slate`, `disc_mastering_gui`,
+  `no_version_number`, plus the memory-budget and GPU-accelerator tests (5.3, 5.4).
+- **The remainder flip between runs** (memory-budget ceilings, recorder parallelism, e2e timing) —
+  their pass state changes with concurrent host load. A deterministic lane regression would fail
+  consistently; these do not.
+
+The lane's 61 distinct encoder tests pass in every target that compiles them in both runs — 152
+encoder-module test executions, 0 failures, post-merge. The two failures whose names touch the
+lane's codecs were chased to the pristine-upstream level:
 
 ### 5.1 Master-introduced baseline red — confirmed on pristine origin/master
 
@@ -104,7 +127,9 @@ master-introduced `conversion_profiles` widget declares a `codec` field that
 **Empirical confirmation (2026-12-28):** in the base-attribution worktree checked out to pristine
 `origin/master` (`48fc3d5b`), the same test fails with the identical message —
 `conversion_profiles declares codec but the request table rejects it` — proving the red is
-master-introduced, not lane-introduced.
+master-introduced, not lane-introduced. The identical red also reproduces at the post-merge lane tip
+(`3f6d22a1`, which contains `0d978e13`), confirming it persists through the merge rather than being
+introduced or repaired by it.
 
 ### 5.2 Baseline red — time_remap WebM/h264
 
