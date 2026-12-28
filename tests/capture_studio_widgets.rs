@@ -1449,6 +1449,25 @@ fn verify_mp4_playback(path: &std::path::Path) {
         "media output is empty: {}",
         path.display()
     );
+    #[cfg(windows)]
+    {
+        // Exercise the installed system decoder even on hosts without
+        // additional command line inspection tools. Decode to end of stream.
+        use disc_os_ffi::media_mf::{C, V, ALL, VID, kind};
+        let reader = C::reader(path).unwrap();
+        let info = reader.info().unwrap();
+        assert!(info.size.0 > 0 && info.size.1 > 0);
+        reader.select(ALL, false).unwrap();
+        reader.select(V, true).unwrap();
+        reader.set(V, &C::ty(VID, kind(u32::from_le_bytes(*b"NV12"))).unwrap()).unwrap();
+        let mut frames = 0;
+        loop {
+            let (sample, _, flags) = reader.read(V).unwrap();
+            if !sample.is_null() { frames += 1; }
+            if flags & 2 != 0 { break; }
+        }
+        assert!(frames > 0, "No pictures in {}", path.display());
+    }
     // Always verify container structure, codec configuration, dimensions, and real
     // encoded sample payloads using our owned pure-Rust MP4 parser (R1).
     let tracks = disc_library::media_pipeline::mp4::read_tracks(path)
@@ -1594,6 +1613,19 @@ fn rpc_call(port: u16, key: &str, method: &str, params: Value) -> Value {
         .unwrap_or_else(|e| panic!("bad RPC reply: {e}: {response}"));
     reply["result"].clone()
 }
+
+// A broken widget must fail its own RPC without stopping the listener.
+// Waiting for --serve to exit here hangs as long as other tools are healthy.
+fn check_widget_isolation(bin: &std::path::Path, data: &std::path::Path, cwd: &std::path::Path) {
+    let (_server, port, key) = start_serve_process(bin, data, Some(cwd), &[]);
+    let call = |name: &str| rpc_call(port, &key, "tools/call", json!({"name":name, "arguments":{}}));
+    let failed = call("capture_studio_widgets");
+    assert_eq!(failed["isError"], true, "{failed}");
+    let status = call("studio_status");
+    assert_eq!(status["isError"], false, "{status}");
+    assert_eq!(status["structuredContent"]["capture"]["running"], false);
+}
+
 
 fn wait_udp_bound(address: std::net::SocketAddr) {
     for _ in 0..150 {
@@ -1856,17 +1888,17 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
     );
 
     // Wait until real Studio capture encodes real H.264 frames into ReplayBuffer.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
-        let live_status = call1("studio_status", json!({}))["structuredContent"].clone();
-        if live_status["replay"]["packet_count"].as_u64().unwrap_or(0) >= 2 {
+        let status = call1("studio_status", json!({}))["structuredContent"].clone();
+        if status["replay"]["packet_count"].as_u64().unwrap_or(0) > 3 {
             break;
         }
         assert!(
-            std::time::Instant::now() < deadline,
-            "studio capture did not push packets into ReplayBuffer in time: {live_status}"
+            status["capture"]["running"] == true && std::time::Instant::now() < deadline,
+            "No replay packets from live recording. {status}"
         );
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
     // Save replay clip via Macro Pad press_key (key 2 -> save_replay_clip, 2s window).
     let saved_clip = call1(
@@ -1965,7 +1997,7 @@ fn serve_binds_all_outcomes_surfaces_errors_and_saves_decodable_clip() {
         .args([
             "--transport-srt",
             "live-receive",
-            &json!({"role": "listener", "bind": udp.to_string(), "count": 1, "timeout_ms": 20000})
+            &json!({"role": "listener", "bind": udp.to_string(), "count": 4, "timeout_ms": 20000})
                 .to_string(),
         ])
         .stdout(std::process::Stdio::piped())

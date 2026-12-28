@@ -761,13 +761,23 @@ fn the_widget_declaration_carries_the_typed_control() {
         "fps",
         "output_height",
         "bitrate_kbps",
+        "codec",
+        "container",
+        "rate_control",
+        "keyframe_interval_seconds",
+        "audio_bitrate_kbps",
         "resource_profile",
+        "accelerators",
         "workers",
         "queue_depth",
         "lookahead",
         "black_luma",
         "min_area_fraction",
         "motion_threshold",
+        "silence_threshold_db",
+        "content_start_streak",
+        "content_end_streak",
+        "stop_after_seconds",
         "auto_start",
         "auto_stop",
         "auto_crop",
@@ -1534,4 +1544,593 @@ fn broadened_source_formats_decode_matroska_avi_and_raw_h264_sources() {
         assert_eq!(recheck["bars"]["median"]["left"], json!(0), "{label} residual left");
         assert_eq!(recheck["bars"]["median"]["right"], json!(0), "{label} residual right");
     }
+}
+
+/// Author a real letterboxed MP4 containing both H.264 video AND a real
+/// 48 kHz stereo AAC audio track (`loud_frames` frames of 440 Hz sine wave at
+/// -6 dBFS followed by `total_frames - loud_frames` frames of digital silence).
+fn letterboxed_audiovisual_source(
+    dir: &Path,
+    name: &str,
+    total_frames: usize,
+    loud_frames: usize,
+) -> PathBuf {
+    use disc_library::media_pipeline::aac::AacEncoder;
+    use disc_library::media_pipeline::mp4::AudioTrackSpec;
+
+    const W: usize = 320;
+    const H: usize = 240;
+    const BARS: usize = 24;
+    const FPS: u32 = 30;
+    const SAMPLE_RATE: u32 = 48_000;
+    const CHANNELS: usize = 2;
+
+    let cw = W - 2 * BARS;
+    let ch = H - 2 * BARS;
+    let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+    let frame_us = 1_000_000 / u64::from(FPS);
+    let cfg = H264EncoderConfig {
+        rate_control: RateControlMode::Cqp { qp: 22 },
+        keyframe_interval: 15,
+        use_cabac: false,
+        ..H264EncoderConfig::new(W, H, FPS, 2_500)
+    };
+    let mut encoder = RealH264Encoder::with_config(cfg);
+
+    let path = dir.join(name);
+    let aac_encoder = AacEncoder::new(SAMPLE_RATE, CHANNELS as u16, 192);
+    let mut writer = Mp4Writer::create(&path, W as u32, H as u32, FPS, &MediaTags::default(), &[])
+        .expect("create audiovisual Mp4Writer");
+    writer.set_video_config(encoder.avcc_record());
+    let audio_track = writer.add_audio(AudioTrackSpec::aac(
+        "Sound",
+        *b"und",
+        SAMPLE_RATE,
+        CHANNELS as u16,
+        aac_encoder.audio_specific_config(),
+    ));
+
+    for frame in 0..total_frames {
+        let mut y = vec![0u8; W * H];
+        let mut u = vec![128u8; W * H / 4];
+        let mut v = vec![128u8; W * H / 4];
+        for row in BARS..BARS + ch {
+            for col in BARS..BARS + cw {
+                y[row * W + col] = (120 + ((col - BARS + frame * 5) * 110 / cw) % 110) as u8;
+            }
+        }
+        for cy in BARS / 2..BARS / 2 + ch / 2 {
+            for cx in BARS / 2..BARS / 2 + cw / 2 {
+                u[cy * (W / 2) + cx] = 104;
+                v[cy * (W / 2) + cx] = 156;
+            }
+        }
+        let (coded, _) =
+            encoder.encode_yuv420p(&topo, &y, &u, &v, frame as u64 * frame_us, frame % 15 == 0);
+        writer
+            .write_video_sample(&coded.avcc_sample, coded.keyframe)
+            .expect("write video sample");
+    }
+
+    // Build real PCM: 440 Hz stereo tone during `0..loud_frames`, digital
+    // silence during `loud_frames..total_frames`.
+    let samples_per_frame = (SAMPLE_RATE / FPS) as usize;
+    let total_audio_frames = total_frames * samples_per_frame;
+    let loud_audio_frames = loud_frames.min(total_frames) * samples_per_frame;
+    let mut pcm = vec![0.0f32; total_audio_frames * CHANNELS];
+    for i in 0..loud_audio_frames {
+        let t = i as f32 / SAMPLE_RATE as f32;
+        let sample = 0.5 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+        pcm[i * CHANNELS] = sample;
+        pcm[i * CHANNELS + 1] = sample;
+    }
+    for aframe in aac_encoder.encode_pcm_f32(&pcm, 0) {
+        writer
+            .write_audio_sample_with_duration(audio_track, &aframe.data, aframe.samples_per_channel)
+            .expect("write AAC audio sample");
+    }
+    writer.finish().expect("finish audiovisual source MP4");
+    path
+}
+
+/// Regression 5 (Finding 2): Out-of-range and overflowing numeric inputs
+/// (`fps=4294967326`, `duration_seconds=4294967295`, etc.) return clean scoped
+/// validation errors instead of wrapping or panicking (exit 101), across both
+/// CLI and MCP, without affecting subsequent valid operations.
+#[test]
+fn overflowing_numeric_inputs_return_scoped_errors_across_cli_and_mcp() {
+    let scratch = Scratch::new("numeric-overflow");
+    let source = letterboxed_source(&scratch.dir, "source.mp4");
+    let output = scratch.dir.join("never-written.mp4");
+
+    // 1. CLI: fps = 4294967326 ((1<<32)+30) must be rejected with exit 1, not wrapped to 30.
+    let bad_fps = process(&scratch.dir)
+        .args([
+            "--universal-auto-capture",
+            &json!({
+                "action": "plan",
+                "source": source.to_string_lossy(),
+                "fps": 4_294_967_326u64,
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_fps.status.code(),
+        Some(1),
+        "fps=4294967326 must exit 1 (scoped error), got {:?}: {}",
+        bad_fps.status.code(),
+        String::from_utf8_lossy(&bad_fps.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&bad_fps.stderr).contains("fps"),
+        "stderr must identify fps: {}",
+        String::from_utf8_lossy(&bad_fps.stderr)
+    );
+
+    // 2. CLI: duration_seconds = 4294967295 must exit 1, never panic with exit 101.
+    let bad_dur = process(&scratch.dir)
+        .args([
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "duration_seconds": 4_294_967_295u64,
+            })
+            .to_string(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        bad_dur.status.code(),
+        Some(1),
+        "duration_seconds=4294967295 must exit 1 (never exit 101 panic), got {:?}: {}",
+        bad_dur.status.code(),
+        String::from_utf8_lossy(&bad_dur.stderr)
+    );
+    assert!(!output.exists(), "refused capture must not create output");
+
+    // 3. CLI: other numeric overflow / range checks.
+    for bad_req in [
+        json!({"action": "plan", "source": source.to_string_lossy(), "stop_after_seconds": 4_294_967_295u64}),
+        json!({"action": "plan", "source": source.to_string_lossy(), "black_luma": 300}),
+        json!({"action": "plan", "source": source.to_string_lossy(), "motion_threshold": 2.0}),
+        json!({"action": "capture", "source": source.to_string_lossy(), "output": output.to_string_lossy(), "max_frames": 4_294_967_326u64}),
+    ] {
+        let res = process(&scratch.dir)
+            .args(["--universal-auto-capture", &bad_req.to_string()])
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "invalid numeric request {bad_req} must exit 1, got {:?}",
+            res.status.code()
+        );
+    }
+
+    // 4. MCP: scoped errors on fps/duration overflow leave MCP healthy for
+    // subsequent valid plan calls and unrelated list_jobs calls.
+    let server = Serve::start(scratch.dir.clone());
+    let mcp_bad_fps = server.call(
+        "universal_auto_capture",
+        json!({"input": {"action": "plan", "source": source.to_string_lossy(), "fps": 4_294_967_326u64}}),
+    );
+    assert_eq!(mcp_bad_fps["isError"], json!(true));
+
+    let mcp_bad_dur = server.call(
+        "universal_auto_capture",
+        json!({"input": {"action": "capture", "source": source.to_string_lossy(), "output": output.to_string_lossy(), "duration_seconds": 4_294_967_295u64}}),
+    );
+    assert_eq!(mcp_bad_dur["isError"], json!(true));
+
+    let valid_plan = server.ok(
+        "universal_auto_capture",
+        json!({"input": {"action": "plan", "source": source.to_string_lossy()}}),
+    );
+    assert_eq!(valid_plan["output"]["fps"], json!(30));
+
+    let jobs = server.ok("list_jobs", json!({}));
+    assert!(jobs.is_object() || jobs.is_array());
+}
+
+/// Regression 6 (Finding 1): Long capture streams encoded frames directly to
+/// disk while running, inside pre-allocated memory budget reservations,
+/// without buffering the entire recording in RAM before writing output.
+#[test]
+fn long_streaming_capture_writes_output_while_running_within_memory_budget() {
+    let scratch = Scratch::new("streaming-budget");
+    let source = letterboxed_audiovisual_source(&scratch.dir, "long-source.mp4", 120, 120);
+    let output = scratch.dir.join("streamed.mp4");
+
+    let req = json!({
+        "action": "capture",
+        "source": source.to_string_lossy(),
+        "output": output.to_string_lossy(),
+        "resource_profile": "standard",
+        "auto_start": false,
+        "auto_upscale": false,
+        "queue_depth": 4,
+        "max_frames": 120,
+    });
+    let mut child = process(&scratch.dir)
+        .args(["--universal-auto-capture", &req.to_string()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn streaming capture");
+
+    // Observe the output file on disk while the capture process is still live.
+    let mut observed_mid_run_bytes = 0u64;
+    let mut observed_growth_steps = 0u64;
+    let mut last_size = 0u64;
+    loop {
+        if let Ok(meta) = fs::metadata(&output) {
+            let len = meta.len();
+            if len > last_size {
+                observed_growth_steps += 1;
+                last_size = len;
+            }
+            if len > 0 {
+                observed_mid_run_bytes = observed_mid_run_bytes.max(len);
+            }
+        }
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "streaming capture failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["frames"], json!(120));
+
+    let exec = &receipt["execution"];
+    assert_eq!(exec["streaming_write"], json!(true));
+    assert_eq!(exec["max_in_flight_frames"], json!(4));
+    assert_eq!(exec["batches_executed"], json!(30));
+    assert!(
+        exec["disk_flushes"].as_u64().unwrap() >= 30,
+        "expected per-batch disk flushes during 120-frame capture: {exec}"
+    );
+    assert!(
+        exec["bytes_written_during_capture"].as_u64().unwrap() > 0,
+        "output bytes must be written to disk during capture: {exec}"
+    );
+    assert!(
+        observed_mid_run_bytes > 0 && observed_growth_steps >= 1,
+        "output file must exist and grow while capture runs (mid_run={observed_mid_run_bytes}, steps={observed_growth_steps})"
+    );
+    let reservations = exec["memory_reservations_made"].as_u64().unwrap();
+    let peak_reserved = exec["peak_reserved_bytes"].as_u64().unwrap();
+    let ceiling = exec["memory_ceiling_bytes"].as_u64().unwrap();
+    assert!(
+        reservations >= 30,
+        "every capture batch must be covered by a pre-allocation memory reservation: {exec}"
+    );
+    assert!(
+        peak_reserved > 0 && peak_reserved < ceiling,
+        "peak_reserved_bytes ({peak_reserved}) must stay inside active memory ceiling ({ceiling})"
+    );
+}
+
+/// Regression 7 (Finding 3): Source audio is genuinely captured, observed by
+/// silence automation (stopping on `audio_silence` while video remains bright),
+/// and muxed as a real decodable AAC audio track in the output MP4.
+#[test]
+fn source_audio_is_observed_by_silence_automation_and_muxed_into_output() {
+    use disc_library::media_pipeline::aac_lc::decode_audio;
+    use disc_library::media_pipeline::mp4::{read_sample, read_tracks};
+
+    let scratch = Scratch::new("audio-silence");
+    // 45 frames total: first 18 frames carry real 440 Hz tone, remaining 27
+    // frames carry digital silence while video content remains bright.
+    let source = letterboxed_audiovisual_source(&scratch.dir, "av-silence.mp4", 45, 18);
+
+    // Plan reports real source audio presence.
+    let plan = run_plan(&scratch.dir, &source);
+    assert_eq!(plan["audio"]["present"], json!(true));
+    assert_eq!(plan["audio"]["source"], json!("source_track"));
+    assert_eq!(plan["audio"]["codec"], json!("aac"));
+
+    // Capture with silence automation enabled and short end streak (6 frames).
+    let output = scratch.dir.join("av-captured.mp4");
+    let receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": output.to_string_lossy(),
+                "auto_start": false,
+                "auto_stop": true,
+                "auto_upscale": false,
+                "content_end_streak": 6,
+                "silence_threshold_db": -45.0,
+                "max_frames": 45,
+            })
+            .to_string(),
+        ],
+    );
+
+    // Automation must have stopped via audio_silence BEFORE reaching frame 45.
+    let events = receipt["automation"]["events"].as_array().unwrap();
+    assert_eq!(
+        events.last().unwrap()["cause"],
+        json!("audio_silence"),
+        "silence automation must fire on real source audio silence: {events:?}"
+    );
+    let recorded_frames = receipt["frames"].as_u64().unwrap();
+    assert!(
+        recorded_frames >= 18 && recorded_frames < 38,
+        "capture should stop shortly after 6 silent frames (got {recorded_frames})"
+    );
+
+    // Receipt reports real measured audio RMS (NOT -200) and encoded audio frames.
+    let audio = &receipt["audio"];
+    assert_eq!(audio["present"], json!(true));
+    assert_eq!(audio["source"], json!("source_track"));
+    assert!(audio["frames_written"].as_u64().unwrap() > 0);
+    assert!(
+        audio["peak_rms_db"].as_f64().unwrap() > -20.0,
+        "peak RMS must reflect the real 440 Hz source tone: {audio}"
+    );
+    assert!(
+        audio["silent_frames"].as_u64().unwrap() >= 6,
+        "silent frame count must reflect observed silence: {audio}"
+    );
+
+    // Reopen written MP4 and verify the muxed AAC audio track decodes to real sound.
+    let tracks = read_tracks(&output).expect("read written MP4 tracks");
+    let audio_track = tracks
+        .iter()
+        .find(|t| !t.is_video())
+        .expect("written MP4 must contain a real audio track");
+    assert_eq!(audio_track.codec, "mp4a");
+    assert!(!audio_track.sizes.is_empty());
+
+    let mut file = fs::File::open(&output).expect("open written MP4");
+    let mut raw_samples = Vec::with_capacity(audio_track.sizes.len());
+    for i in 0..audio_track.sizes.len() {
+        raw_samples.push(read_sample(&mut file, audio_track, i).expect("read AAC sample"));
+    }
+    let decoded = decode_audio(&raw_samples, usize::from(audio_track.channels.max(1)))
+        .expect("decode written AAC audio track");
+    assert!(!decoded.is_empty());
+    let peak = decoded.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(
+        peak > 0.1,
+        "decoded output audio track must carry the real source tone (peak={peak})"
+    );
+}
+
+/// Regression 8 (Finding 5): Automation streaks, `stop_after_seconds`,
+/// `motion_threshold` persistence, `silence_threshold_db`, `codec` (`h264`,
+/// `hevc`, `av1`), `container` (`mp4`, `mkv`, `mov`), `rate_control`,
+/// `keyframe_interval_seconds`, `audio_bitrate_kbps`, and `accelerators` are
+/// all runtime-configurable via settings, CLI, and MCP.
+#[test]
+fn runtime_configurable_automation_and_output_formats_work_via_cli_settings_and_mcp() {
+    use disc_library::media_pipeline::mp4::read_tracks;
+
+    let scratch = Scratch::new("runtime-config");
+    let source = letterboxed_audiovisual_source(&scratch.dir, "av-config.mp4", 40, 40);
+
+    // 1. Settings registry carries all new runtime descriptors and persists changes.
+    let described = cli(&scratch.dir, &["--settings-describe"]);
+    let rows = described.as_array().unwrap();
+    for (key, default) in [
+        ("cap.universal_auto.content_start_streak", json!(4)),
+        ("cap.universal_auto.content_end_streak", json!(45)),
+        ("cap.universal_auto.stop_after_seconds", json!(0)),
+        ("cap.universal_auto.motion_threshold", json!(0.02)),
+        ("cap.universal_auto.silence_threshold_db", json!(-50.0)),
+        ("cap.universal_auto.codec", json!("h264")),
+        ("cap.universal_auto.container", json!("mp4")),
+        ("cap.universal_auto.rate_control", json!("cbr")),
+        ("cap.universal_auto.keyframe_interval_seconds", json!(2)),
+        ("cap.universal_auto.audio_bitrate_kbps", json!(192)),
+        ("cap.universal_auto.accelerators", json!("auto")),
+    ] {
+        let row = rows
+            .iter()
+            .find(|r| r["key"] == json!(key))
+            .unwrap_or_else(|| panic!("missing setting descriptor {key}"));
+        assert_eq!(row["default"], default, "{key} default");
+    }
+
+    // Persist motion_threshold, content_start_streak, codec, rate_control, keyframe interval.
+    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.motion_threshold=0.07"]);
+    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.content_start_streak=2"]);
+    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.keyframe_interval_seconds=1"]);
+    cli(&scratch.dir, &["--settings-set", "cap.universal_auto.rate_control=vbr"]);
+    let plan = run_plan(&scratch.dir, &source);
+    assert!((plan["automation"]["motion_threshold"].as_f64().unwrap() - 0.07).abs() < 1e-4);
+    assert_eq!(plan["automation"]["content_start_streak"], json!(2));
+    assert_eq!(plan["output"]["keyframe_interval_seconds"], json!(1));
+    assert_eq!(plan["output"]["rate_control"], json!("vbr"));
+
+    // 2. Runtime stop_after_seconds stops capture with cause == "duration_limit".
+    let dur_out = scratch.dir.join("stop-after.mp4");
+    let dur_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": dur_out.to_string_lossy(),
+                "auto_start": true,
+                "auto_stop": true,
+                "auto_upscale": false,
+                "content_start_streak": 2,
+                "stop_after_seconds": 1,
+                "max_frames": 40,
+            })
+            .to_string(),
+        ],
+    );
+    let dur_events = dur_receipt["automation"]["events"].as_array().unwrap();
+    assert_eq!(dur_events.last().unwrap()["cause"], json!("duration_limit"));
+    assert_eq!(dur_receipt["automation"]["stop_after_seconds"], json!(1));
+
+    // 3. HEVC in MP4 with VBR and 1s keyframe interval.
+    let hevc_out = scratch.dir.join("hevc-out.mp4");
+    let hevc_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": hevc_out.to_string_lossy(),
+                "auto_start": false,
+                "auto_upscale": false,
+                "codec": "hevc",
+                "container": "mp4",
+                "rate_control": "vbr",
+                "keyframe_interval_seconds": 1,
+                "max_frames": 6,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(hevc_receipt["codec"], json!("hevc"));
+    assert_eq!(hevc_receipt["container"], json!("mp4"));
+    assert_eq!(hevc_receipt["rate_control"], json!("vbr"));
+    let hevc_tracks = read_tracks(&hevc_out).expect("read HEVC MP4 tracks");
+    assert!(hevc_tracks.iter().any(|t| t.is_video() && t.codec == "hvc1"));
+    assert!(hevc_tracks.iter().any(|t| !t.is_video() && t.codec == "mp4a"));
+
+    // 4. AV1 in MKV with CRF + AAC audio.
+    let av1_out = scratch.dir.join("av1-out.mkv");
+    let av1_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": av1_out.to_string_lossy(),
+                "auto_start": false,
+                "auto_upscale": false,
+                "codec": "av1",
+                "container": "mkv",
+                "rate_control": "crf",
+                "max_frames": 6,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(av1_receipt["codec"], json!("av1"));
+    assert_eq!(av1_receipt["container"], json!("mkv"));
+    assert_eq!(av1_receipt["rate_control"], json!("crf"));
+    let mkv_bytes = fs::read(&av1_out).expect("read MKV output");
+    assert_eq!(&mkv_bytes[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+    assert!(mkv_bytes.windows(5).any(|w| w == b"V_AV1"));
+    assert!(mkv_bytes.windows(5).any(|w| w == b"A_AAC"));
+
+    // 5. H.264 in QuickTime MOV with CQP.
+    let mov_out = scratch.dir.join("h264-out.mov");
+    let mov_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": mov_out.to_string_lossy(),
+                "auto_start": false,
+                "auto_upscale": false,
+                "codec": "h264",
+                "container": "mov",
+                "rate_control": "cqp",
+                "max_frames": 6,
+            })
+            .to_string(),
+        ],
+    );
+    assert_eq!(mov_receipt["container"], json!("mov"));
+    let mov_bytes = fs::read(&mov_out).expect("read MOV output");
+    assert_eq!(&mov_bytes[4..8], b"ftyp");
+    assert_eq!(&mov_bytes[8..12], b"qt  ");
+}
+
+/// Regression 9 (Finding 4): Hardware accelerators (GPU/NPU/media) are enabled
+/// and discovered by default without opt-in, YOLO wires ComputeMemoryMode::Yolo,
+/// and unavailable hardware falls back truthfully to multicore CPU.
+#[test]
+fn accelerators_enabled_by_default_with_yolo_compute_and_truthful_cpu_fallback() {
+    let scratch = Scratch::new("accelerators");
+    let source = letterboxed_source(&scratch.dir, "accel-source.mp4");
+
+    // 1. Default plan (no accelerators field): hardware accelerators enabled by default.
+    let plan = run_plan(&scratch.dir, &source);
+    assert_eq!(plan["accelerators"]["policy"], json!("auto"));
+    assert_eq!(plan["accelerators"]["enabled"], json!(true));
+    assert!(
+        !plan["accelerators"]["cpu_simd"].as_array().unwrap().is_empty(),
+        "CPU SIMD inventory must be reported"
+    );
+
+    // 2. YOLO capture with no opt-in: accelerators enabled + YOLO compute memory mode.
+    let yolo_out = scratch.dir.join("yolo-accel.mp4");
+    let yolo_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": yolo_out.to_string_lossy(),
+                "resource_profile": "yolo",
+                "auto_start": false,
+                "auto_upscale": false,
+                "max_frames": 8,
+            })
+            .to_string(),
+        ],
+    );
+    let yolo_exec = &yolo_receipt["execution"];
+    assert_eq!(yolo_exec["accelerators_enabled"], json!(true));
+    assert_eq!(yolo_exec["accelerator_policy"], json!("auto"));
+    assert_eq!(yolo_exec["compute_memory_mode"], json!("yolo"));
+    assert!(yolo_exec["encode_engine"].as_str().is_some());
+    assert!(yolo_exec["accelerator_fallbacks"].is_array());
+
+    // 3. Explicit cpu opt-out disables hardware accelerators cleanly.
+    let cpu_out = scratch.dir.join("cpu-only.mp4");
+    let cpu_receipt = cli(
+        &scratch.dir,
+        &[
+            "--universal-auto-capture",
+            &json!({
+                "action": "capture",
+                "source": source.to_string_lossy(),
+                "output": cpu_out.to_string_lossy(),
+                "accelerators": "cpu",
+                "auto_start": false,
+                "auto_upscale": false,
+                "max_frames": 8,
+            })
+            .to_string(),
+        ],
+    );
+    let cpu_exec = &cpu_receipt["execution"];
+    assert_eq!(cpu_exec["accelerators_enabled"], json!(false));
+    assert_eq!(cpu_exec["accelerator_policy"], json!("cpu"));
+    assert!(
+        cpu_exec["encode_engine"]
+            .as_str()
+            .unwrap()
+            .starts_with("cpu-"),
+        "explicit cpu policy must use CPU encoder: {cpu_exec}"
+    );
 }

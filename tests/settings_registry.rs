@@ -2051,3 +2051,110 @@ fn cineon_sequence_export_settings_validate_timeline_sources_and_orientations() 
         );
     }
 }
+
+#[test]
+fn tiff_sequence_settings_validate_bit_depth_step_resolution_and_neutral_compression() {
+    let mut reg = SettingsRegistry::new();
+
+    // Defaults must match TIFF 6.0 and the export backend.
+    assert_eq!(reg.get_int("tiff_sequence.bits_per_sample").unwrap(), 8);
+    assert_eq!(reg.get_int("tiff_sequence.step").unwrap(), 1);
+    assert_eq!(reg.get_int("tiff_sequence.resolution_unit").unwrap(), 2);
+    assert_eq!(reg.get_float("tiff_sequence.resolution_x").unwrap(), 0.0);
+    assert_eq!(reg.get_float("tiff_sequence.resolution_y").unwrap(), 0.0);
+    assert_eq!(reg.get_text("tiff_sequence.channel_bits").unwrap(), "");
+    assert_eq!(
+        reg.get_text("tiff_sequence.channel_sample_formats").unwrap(),
+        ""
+    );
+
+    // step = 0 and negative values must be rejected.
+    for bad_step in [-1, 0] {
+        assert!(
+            reg.set_user("tiff_sequence.step", SettingValue::Int(bad_step))
+                .is_err(),
+            "tiff_sequence.step must reject {bad_step}"
+        );
+    }
+    reg.set_user("tiff_sequence.step", SettingValue::Int(3))
+        .expect("positive step accepted");
+
+    // bits_per_sample accepts only 1, 8, 16, 32, 64 and rejects invalid widths like 2 or 10.
+    for bad_bits in [0, 2, 4, 10, 12, 24, 65] {
+        assert!(
+            reg.set_user("tiff_sequence.bits_per_sample", SettingValue::Int(bad_bits))
+                .is_err(),
+            "tiff_sequence.bits_per_sample must reject {bad_bits}"
+        );
+    }
+    for good_bits in [1, 8, 16, 32, 64] {
+        reg.set_user("tiff_sequence.bits_per_sample", SettingValue::Int(good_bits))
+            .unwrap_or_else(|e| panic!("bits_per_sample={good_bits} must succeed: {e}"));
+    }
+
+    // Resolution settings validate domain accurately.
+    for unit in [1, 2, 3] {
+        reg.set_user("tiff_sequence.resolution_unit", SettingValue::Int(unit))
+            .unwrap();
+    }
+    for bad_unit in [0, 4, -1] {
+        assert!(
+            reg.set_user("tiff_sequence.resolution_unit", SettingValue::Int(bad_unit))
+                .is_err()
+        );
+    }
+    reg.set_user("tiff_sequence.resolution_x", SettingValue::Float(300.0))
+        .unwrap();
+    reg.set_user("tiff_sequence.resolution_y", SettingValue::Float(200.0))
+        .unwrap();
+    assert!(reg
+        .set_user("tiff_sequence.resolution_x", SettingValue::Float(-1.0))
+        .is_err());
+    assert!(reg
+        .set_user("tiff_sequence.resolution_y", SettingValue::Float(f64::NAN))
+        .is_err());
+
+    // Per-channel bit widths and sample formats validate cleanly.
+    reg.set_user(
+        "tiff_sequence.channel_bits",
+        SettingValue::Text("5,6,5".into()),
+    )
+    .unwrap();
+    reg.set_user(
+        "tiff_sequence.channel_sample_formats",
+        SettingValue::Text("float,float,float,unsigned".into()),
+    )
+    .unwrap();
+    for bad_cb in ["0,8,8", "65", "8,,8", "abc"] {
+        assert!(reg
+            .set_user("tiff_sequence.channel_bits", SettingValue::Text(bad_cb.into()))
+            .is_err());
+    }
+    for bad_sf in ["bogus", "unsigned,,float"] {
+        assert!(reg
+            .set_user(
+                "tiff_sequence.channel_sample_formats",
+                SettingValue::Text(bad_sf.into())
+            )
+            .is_err());
+    }
+
+    // Neutral compression choice (R15): deflate_legacy accepted, unknown choices refused.
+    reg.set_user(
+        "tiff_sequence.compression",
+        SettingValue::Text("deflate_legacy".into()),
+    )
+    .expect("deflate_legacy accepted");
+    assert!(
+        reg.set_user(
+            "tiff_sequence.compression",
+            SettingValue::Text("unknown_codec".into())
+        )
+        .is_err(),
+        "unknown compression choice must not be accepted"
+    );
+    assert_eq!(
+        disc_library::tiff::Compression::labels(),
+        vec!["none", "lzw", "deflate", "deflate_legacy", "packbits"]
+    );
+}

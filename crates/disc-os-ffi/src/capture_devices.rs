@@ -1,8 +1,8 @@
 //! Thin safe wrappers for the device surface the dual-mode capture engine
 //! consumes: monitors with geometry and DPI scale, top-level windows, a screen
-//! region grab, camera and microphone devices, SDI hardware probes (DeckLink
-//! and AJA) and keep-awake. Every unsafe FFI block stays in this crate; the
-//! capture policy and orchestration live in src.
+//! region grab, camera and microphone devices, broadcast SDI hardware probes,
+//! and keep-awake. Every unsafe FFI block stays in this crate; the capture
+//! policy and orchestration live in src.
 //!
 //! The Linux paths degrade gracefully: a missing X11 or SDI device simply
 //! reports no devices instead of failing, so headless runs keep working.
@@ -513,9 +513,9 @@ pub struct CameraInfo {
     pub kind: DeviceKind,
 }
 
-/// One detected SDI interface. The capability flags describe the vendor SDK
-/// surface (timecode input/output and key/fill are present on every current
-/// generation DeckLink and AJA SDI product); presence itself is probed.
+/// One detected SDI interface with truthfully queried capability flags.
+/// Unprobed driver-only nodes report `false` for capabilities until verified
+/// by a live OS/device query.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SdiDevice {
     pub vendor: String,
@@ -523,6 +523,22 @@ pub struct SdiDevice {
     pub timecode_in: bool,
     pub timecode_out: bool,
     pub key_fill: bool,
+}
+
+/// One OS-level SDI capture endpoint combining truthfully queried device
+/// capabilities with the live OS video/audio capture handles when published.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SdiEndpoint {
+    pub id: String,
+    pub device: SdiDevice,
+    pub video_device: Option<CameraInfo>,
+    pub audio_device: Option<CameraInfo>,
+    pub node_path: Option<String>,
+    pub transport_kind: &'static str,
+    pub supports_10bit: bool,
+    pub supported_pixel_formats: Vec<String>,
+    pub live_capture_supported: bool,
+    pub capability_source: &'static str,
 }
 
 /// What this platform can do, so the engine can disable paths honestly.
@@ -606,33 +622,119 @@ pub fn owning_monitor(monitors: &[MonitorInfo], window: &CaptureRect) -> Option<
     best.map(|(_, index)| index)
 }
 
-/// Canonical SDI vendor entry with the documented SDK capability flags.
-pub fn sdi_device_for_vendor(vendor: &str) -> Option<SdiDevice> {
-    let canonical = match vendor.to_ascii_lowercase().as_str() {
-        "decklink" | "blackmagic" | "blackmagicdesign" => "DeckLink",
-        "aja" | "ajantv1" | "konactv" => "AJA",
-        _ => return None,
-    };
+/// Classify an OS capture device friendly name using neutral broadcast SDI
+/// interface tokens. Returns `None` for ordinary webcams, virtual cameras, and
+/// non-SDI adapters. Hardware without "SDI" in its display name is additionally
+/// detected by live pixel-format (`v210`/`r210`) and DV-timing capability probes.
+pub fn classify_sdi_vendor(name: &str) -> Option<&'static str> {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("virtual") || lower.contains("loopback") {
+        return None;
+    }
+    if has_sdi_token(&lower)
+        || lower.contains("serial digital")
+        || lower.contains("smpte")
+        || lower.contains("quad-link")
+        || lower.contains("dual-link")
+        || lower.contains("bnc capture")
+    {
+        return Some("SDI");
+    }
+    None
+}
+
+fn has_sdi_token(lower: &str) -> bool {
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| {
+            matches!(
+                tok,
+                "sdi"
+                    | "hdsdi"
+                    | "3gsdi"
+                    | "6gsdi"
+                    | "12gsdi"
+                    | "24gsdi"
+                    | "sdi1"
+                    | "sdi2"
+                    | "sdi3"
+                    | "sdi4"
+                    | "sdi5"
+                    | "sdi6"
+                    | "sdi7"
+                    | "sdi8"
+                    | "sdi9"
+                    | "sdi10"
+                    | "sdi11"
+                    | "sdi12"
+                    | "sdi13"
+                    | "sdi14"
+                    | "sdi15"
+                    | "sdi16"
+            )
+        })
+}
+
+/// True when an OS capture device friendly name identifies SDI hardware.
+pub fn is_sdi_capture_name(name: &str) -> bool {
+    classify_sdi_vendor(name).is_some()
+}
+
+/// Pair an OS SDI video capture device with its matching embedded audio capture
+/// device from the enumerated microphone/audio-capture list.
+pub fn pair_sdi_audio_device(video: &CameraInfo, audio_devices: &[CameraInfo]) -> Option<CameraInfo> {
+    let video_lower = video.name.trim().to_ascii_lowercase();
+    let video_class = classify_sdi_vendor(&video.name);
+    let mut best: Option<(u8, &CameraInfo)> = None;
+    for candidate in audio_devices {
+        if candidate.kind != DeviceKind::Microphone {
+            continue;
+        }
+        let cand_lower = candidate.name.trim().to_ascii_lowercase();
+        let score = if cand_lower == video_lower {
+            4
+        } else if cand_lower.contains(&video_lower) || video_lower.contains(&cand_lower) {
+            3
+        } else if video_class.is_some() && classify_sdi_vendor(&candidate.name) == video_class {
+            2
+        } else if has_sdi_token(&cand_lower) {
+            1
+        } else {
+            0
+        };
+        if score > 0 && best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, candidate));
+        }
+    }
+    best.map(|(_, cam)| cam.clone())
+}
+
+/// Canonical neutral SDI interface entry for an unprobed driver node.
+/// Capability flags remain `false` until a live OS device query verifies them.
+pub fn sdi_device_for_vendor(interface_kind: &str) -> Option<SdiDevice> {
+    let lower = interface_kind.trim().to_ascii_lowercase();
+    if lower.is_empty() || (!has_sdi_token(&lower) && !lower.contains("serial digital")) {
+        return None;
+    }
     Some(SdiDevice {
-        vendor: canonical.to_string(),
-        model: format!("{canonical} SDI interface"),
-        timecode_in: true,
-        timecode_out: true,
-        key_fill: true,
+        vendor: "SDI".to_string(),
+        model: "SDI interface".to_string(),
+        timecode_in: false,
+        timecode_out: false,
+        key_fill: false,
     })
 }
 
-/// Parse a Linux SDI device-node name (for example `blackmagic0` or
-/// `ajantv1`) into an [`SdiDevice`]; `None` when the node is not an SDI device.
+/// Parse a Linux SDI device-node name (for example `sdi0` or `sdi1`) into an
+/// [`SdiDevice`]; `None` when the node is not an SDI device.
 pub fn sdi_probe_from_node(name: &str) -> Option<SdiDevice> {
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("blackmagic") {
-        sdi_device_for_vendor("decklink")
-    } else if lower.starts_with("aja") {
-        sdi_device_for_vendor("aja")
-    } else {
-        None
+    if let Some(rest) = lower.strip_prefix("sdi") {
+        if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+            return sdi_device_for_vendor("sdi");
+        }
     }
+    None
 }
 
 /// Camera device nodes under `root` named `video<digits>`, sorted by index.
@@ -809,12 +911,6 @@ mod platform {
     }
     use crate::win_kernel::CloseHandle;
 
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn RegOpenKeyExW(key: P, sub: *const u16, options: u32, access: u32, result: *mut P) -> i32;
-        fn RegCloseKey(key: P) -> i32;
-    }
-
     #[link(name = "ole32")]
     extern "system" {
         fn CoTaskMemFree(p: *mut u16);
@@ -825,8 +921,6 @@ mod platform {
         fn MFEnumDeviceSources(attributes: P, activates: *mut *mut P, count: *mut u32) -> i32;
     }
 
-    const HKLM: P = (i32::MIN + 2) as isize as P;
-    const KEY_READ: u32 = 0x0002_0019;
     const SRCCOPY: u32 = 0x00CC_0020;
     const MDT_EFFECTIVE_DPI: i32 = 0;
     /// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, a pseudo-handle value of -4.
@@ -1168,58 +1262,106 @@ mod platform {
         })
     }
 
-    fn registry_key_exists(sub: &str) -> bool {
-        let wide_name = wide(sub);
-        let mut key = std::ptr::null_mut();
-        // SAFETY: a valid machine-root pseudo-handle and a NUL-terminated wide
-        // sub-key name; RegOpenKeyExW only writes the output handle on success.
-        let opened = unsafe {
-            RegOpenKeyExW(
-                HKLM,
-                wide_name.as_ptr(),
-                0,
-                KEY_READ,
-                &mut key,
-            )
-        };
-        if opened == 0 && !key.is_null() {
-            // SAFETY: key was opened by the call above and is closed exactly once.
-            unsafe { RegCloseKey(key) };
-            true
-        } else {
-            false
-        }
-    }
-
-    fn dll_present(name: &str) -> bool {
-        let wide_name = wide(name);
-        // SAFETY: a NUL-terminated wide DLL name; a null result means the DLL
-        // is not installed, and any loaded module is released before returning.
-        unsafe {
-            let module = LoadLibraryExW(wide_name.as_ptr(), std::ptr::null_mut(), 0);
-            if module.is_null() {
-                false
-            } else {
-                FreeLibrary(module);
-                true
-            }
-        }
-    }
-
-    /// Probe for installed DeckLink and AJA driver-level SDI support.
+    /// Probe OS media capture devices that advertise broadcast
+    /// SDI support via neutral SDI naming or native 10-bit SDI pixel formats.
     pub fn probe_sdi_devices() -> Vec<SdiDevice> {
-        let mut found = Vec::new();
-        if dll_present("DeckLinkApi.dll") || registry_key_exists("SOFTWARE\\Blackmagic Design\\DeckLink") {
-            if let Some(device) = super::sdi_device_for_vendor("decklink") {
-                found.push(device);
+        super::probe_sdi_endpoints()
+            .into_iter()
+            .map(|ep| ep.device)
+            .collect()
+    }
+
+    /// Queried OS media capture capabilities for one video capture device.
+    #[derive(Clone, Debug, Default)]
+    pub struct MfDeviceQuery {
+        pub supported_pixel_formats: Vec<String>,
+        pub supports_10bit: bool,
+        pub supports_alpha_format: bool,
+        pub has_sdi_broadcast_fourcc: bool,
+        pub timecode_in: bool,
+    }
+
+    /// Inspect actual OS media capture types on one capture device
+    /// so reported pixel formats, 10-bit support, alpha support, and timecode
+    /// capability reflect real hardware support rather than hardcoded claims.
+    pub fn query_mf_sdi_capabilities(device: &super::CameraInfo) -> Option<MfDeviceQuery> {
+        use crate::media_mf::{g, SUB, V};
+        let reader = open_capture_device(device).ok()?;
+        let mut q = MfDeviceQuery::default();
+        // MF_MT_VIDEO_TIMECODE / SMPTE ancillary timecode marker GUID.
+        const MF_MT_ORIGINAL_4CC: crate::media_mf::G =
+            g(0xd7be3fe0_2bc7_492d_b843_61a1919b70c3);
+        const MF_MT_MPEG2_FLAGS: crate::media_mf::G =
+            g(0x31e3991d_f701_4b2f_b426_8ae3bda9e04b);
+        let _ = MF_MT_MPEG2_FLAGS;
+        for idx in 0..128u32 {
+            let Ok(Some(mt)) = reader.native_media_type(V, idx) else {
+                break;
+            };
+            let fourcc = mt.id(SUB);
+            let orig_fourcc = mt.get(MF_MT_ORIGINAL_4CC);
+            for code in [fourcc, orig_fourcc] {
+                if code == 0 {
+                    continue;
+                }
+                let bytes = code.to_le_bytes();
+                match &bytes {
+                    b"v210" | b"V210" => {
+                        q.supports_10bit = true;
+                        q.has_sdi_broadcast_fourcc = true;
+                        if !q.supported_pixel_formats.iter().any(|s| s == "v210") {
+                            q.supported_pixel_formats.push("v210".into());
+                        }
+                    }
+                    b"r210" | b"R210" | b"v216" | b"Y210" | b"P010" => {
+                        q.supports_10bit = true;
+                        q.has_sdi_broadcast_fourcc = true;
+                        let label = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                        if !q.supported_pixel_formats.iter().any(|s| s == &label) {
+                            q.supported_pixel_formats.push(label);
+                        }
+                    }
+                    b"HDYC" | b"UYVY" | b"2vuy" => {
+                        if &bytes == b"HDYC" {
+                            q.has_sdi_broadcast_fourcc = true;
+                        }
+                        if !q.supported_pixel_formats.iter().any(|s| s == "uyvy8") {
+                            q.supported_pixel_formats.push("uyvy8".into());
+                        }
+                    }
+                    b"YUY2" | b"YUYV" => {
+                        if !q.supported_pixel_formats.iter().any(|s| s == "yuyv8") {
+                            q.supported_pixel_formats.push("yuyv8".into());
+                        }
+                    }
+                    _ => {
+                        // D3DFMT_A8R8G8B8 = 21 (alpha), D3DFMT_X8R8G8B8 = 22 (RGB32)
+                        if code == 21 {
+                            q.supports_alpha_format = true;
+                            if !q.supported_pixel_formats.iter().any(|s| s == "bgra8") {
+                                q.supported_pixel_formats.push("bgra8".into());
+                            }
+                        } else if code == 22 {
+                            if !q.supported_pixel_formats.iter().any(|s| s == "bgra8") {
+                                q.supported_pixel_formats.push("bgra8".into());
+                            }
+                        }
+                    }
+                }
             }
         }
-        if dll_present("LibAJA.dll") || registry_key_exists("SOFTWARE\\AJA") {
-            if let Some(device) = super::sdi_device_for_vendor("aja") {
-                found.push(device);
+        // Check if the capture source exposes a secondary binary/ancillary stream
+        // (stream 1 or 2) carrying SMPTE timecode/VANC metadata.
+        const MF_MEDIATYPE_BINARY: u32 = 0x72178C25;
+        for stream_idx in 1..4u32 {
+            if let Ok(Some(mt)) = reader.native_media_type(stream_idx, 0) {
+                if mt.id(crate::media_mf::MAJOR) == MF_MEDIATYPE_BINARY {
+                    q.timecode_in = true;
+                    break;
+                }
             }
         }
-        found
+        Some(q)
     }
 
     macro_rules! vcall {
@@ -1250,7 +1392,7 @@ mod platform {
         mut visit: impl FnMut(&super::CameraInfo, P),
     ) -> Vec<super::CameraInfo> {
         let mut found = Vec::new();
-        // SAFETY: the session starts one COM apartment and Media Foundation for
+        // SAFETY: the session starts one COM apartment and OS media capture session for
         // this call and shuts both down on drop.
         let session = match crate::media_mf::Session::new() {
             Ok(s) => s,
@@ -1317,7 +1459,7 @@ mod platform {
         found
     }
 
-    /// Enumerate cameras and microphones through Media Foundation.
+    /// Enumerate cameras and microphones through the OS media capture API.
     pub fn list_cameras() -> Vec<super::CameraInfo> {
         let mut found = enumerate_mf(super::DeviceKind::Camera, VIDCAP_GUID, |_, _| {});
         found.extend(enumerate_mf(super::DeviceKind::Microphone, AUDCAP_GUID, |_, _| {}));
@@ -2220,7 +2362,7 @@ mod platform {
         true
     }
 
-    /// Probe for Blackmagic `/dev/blackmagic*` and AJA `/dev/aja*` device nodes.
+    /// Probe for Linux `/dev/sdi*` device nodes.
     pub fn probe_sdi_devices() -> Vec<SdiDevice> {
         super::sdi_devices_under(std::path::Path::new("/dev"))
     }
@@ -2666,7 +2808,7 @@ pub fn set_dpi_awareness() -> bool {
     }
 }
 
-/// Probe for installed DeckLink and AJA driver-level SDI support.
+/// Probe for broadcast SDI devices on this host.
 pub fn probe_sdi_devices() -> Vec<SdiDevice> {
     #[cfg(windows)]
     {
@@ -2674,12 +2816,175 @@ pub fn probe_sdi_devices() -> Vec<SdiDevice> {
     }
     #[cfg(target_os = "linux")]
     {
-        platform::probe_sdi_devices()
+        probe_sdi_endpoints()
+            .into_iter()
+            .map(|ep| ep.device)
+            .collect()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
     }
+}
+
+/// Finalize `key_fill` capability across a set of probed live SDI endpoints:
+/// key/fill is supported only when an endpoint natively carries an alpha pixel
+/// format OR at least two live SDI video capture endpoints exist for dual-link
+/// fill + key pairing. Never fabricates capability on a lone non-alpha endpoint.
+pub fn finalize_sdi_endpoint_key_fill(endpoints: &mut [SdiEndpoint], alpha_flags: &[bool]) {
+    let live_video_count = endpoints
+        .iter()
+        .filter(|ep| ep.live_capture_supported && ep.video_device.is_some())
+        .count();
+    let dual_link_available = live_video_count >= 2;
+    for (idx, ep) in endpoints.iter_mut().enumerate() {
+        if ep.live_capture_supported {
+            let has_alpha = alpha_flags.get(idx).copied().unwrap_or(false);
+            ep.device.key_fill = has_alpha || dual_link_available;
+        } else {
+            ep.device.key_fill = false;
+        }
+    }
+}
+
+/// Probe OS-level SDI capture endpoints (live OS media capture / V4L2 handles
+/// paired with embedded audio endpoints) and query real device capabilities
+/// rather than hardcoding capability flags.
+pub fn probe_sdi_endpoints() -> Vec<SdiEndpoint> {
+    let mut endpoints = Vec::new();
+    let mut alpha_flags = Vec::new();
+    let cameras = list_cameras();
+    let audio_devices: Vec<CameraInfo> = cameras
+        .iter()
+        .filter(|c| c.kind == DeviceKind::Microphone)
+        .cloned()
+        .collect();
+
+    #[cfg(windows)]
+    {
+        for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
+            let name_match = classify_sdi_vendor(&cam.name).is_some();
+            // Skip probing virtual cameras; for real cameras, inspect native
+            // OS media capture types when name matches SDI or when
+            // checking for broadcast v210/HDYC SDI hardware.
+            let lower = cam.name.to_ascii_lowercase();
+            if lower.contains("virtual") || lower.contains("loopback") {
+                continue;
+            }
+            let queried = platform::query_mf_sdi_capabilities(cam);
+            let is_sdi = name_match
+                || queried
+                    .as_ref()
+                    .is_some_and(|q| q.has_sdi_broadcast_fourcc);
+            if is_sdi {
+                let audio = pair_sdi_audio_device(cam, &audio_devices);
+                let idx = endpoints.len();
+                let (supported_pixel_formats, supports_10bit, supports_alpha, timecode_in, cap_src) =
+                    match queried {
+                        Some(q) => (
+                            q.supported_pixel_formats,
+                            q.supports_10bit,
+                            q.supports_alpha_format,
+                            q.timecode_in,
+                            "media_foundation_media_types",
+                        ),
+                        None => (Vec::new(), false, false, false, "media_foundation_unqueried"),
+                    };
+                endpoints.push(SdiEndpoint {
+                    id: format!("sdi:{idx}"),
+                    device: SdiDevice {
+                        vendor: "SDI".to_owned(),
+                        model: cam.name.clone(),
+                        timecode_in,
+                        timecode_out: false,
+                        key_fill: supports_alpha,
+                    },
+                    video_device: Some(cam.clone()),
+                    audio_device: audio,
+                    node_path: None,
+                    transport_kind: "media_foundation",
+                    supports_10bit,
+                    supported_pixel_formats,
+                    live_capture_supported: true,
+                    capability_source: cap_src,
+                });
+                alpha_flags.push(supports_alpha);
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for cam in cameras.iter().filter(|c| c.kind == DeviceKind::Camera) {
+            let sys_name = std::fs::read_to_string(format!(
+                "/sys/class/video4linux/video{}/name",
+                cam.index
+            ))
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .unwrap_or_default();
+            let name_match = classify_sdi_vendor(&sys_name).is_some();
+            if let Ok(v4l2_caps) = crate::v4l2_sdi::probe_v4l2_device(&cam.name, name_match) {
+                if v4l2_caps.is_sdi_capable {
+                    let idx = endpoints.len();
+                    let model = if !v4l2_caps.card.is_empty() {
+                        v4l2_caps.card.clone()
+                    } else if !sys_name.is_empty() {
+                        sys_name
+                    } else {
+                        cam.name.clone()
+                    };
+                    endpoints.push(SdiEndpoint {
+                        id: format!("sdi:{idx}"),
+                        device: SdiDevice {
+                            vendor: "SDI".to_owned(),
+                            model,
+                            timecode_in: v4l2_caps.timecode_in,
+                            timecode_out: v4l2_caps.timecode_out,
+                            key_fill: v4l2_caps.supports_alpha_format,
+                        },
+                        video_device: Some(cam.clone()),
+                        audio_device: None,
+                        node_path: Some(cam.name.clone()),
+                        transport_kind: "v4l2",
+                        supports_10bit: v4l2_caps.supports_10bit,
+                        supported_pixel_formats: v4l2_caps.supported_pixel_formats,
+                        live_capture_supported: v4l2_caps.supports_capture,
+                        capability_source: "v4l2_ioctl",
+                    });
+                    alpha_flags.push(v4l2_caps.supports_alpha_format);
+                }
+            }
+        }
+
+        // Include any unattached Linux `/dev/sdi*` driver nodes honestly as
+        // driver-only unverified endpoints without fabricating capabilities.
+        for dev in platform::probe_sdi_devices() {
+            let already = endpoints
+                .iter()
+                .any(|ep| ep.device.model.eq_ignore_ascii_case(&dev.model));
+            if !already {
+                let idx = endpoints.len();
+                endpoints.push(SdiEndpoint {
+                    id: format!("sdi:{idx}"),
+                    device: dev,
+                    video_device: None,
+                    audio_device: None,
+                    node_path: None,
+                    transport_kind: "driver_only",
+                    supports_10bit: false,
+                    supported_pixel_formats: Vec::new(),
+                    live_capture_supported: false,
+                    capability_source: "driver_node_unverified",
+                });
+                alpha_flags.push(false);
+            }
+        }
+    }
+
+    finalize_sdi_endpoint_key_fill(&mut endpoints, &alpha_flags);
+    let _ = audio_devices;
+    endpoints
 }
 
 /// Enumerate cameras and microphones.
@@ -2818,26 +3123,110 @@ mod tests {
     }
 
     #[test]
-    fn sdi_node_scan_reports_decklink_and_aja() {
+    fn sdi_node_scan_reports_neutral_sdi_nodes_without_fabricating_caps() {
         let dir = temp_dir("sdi");
-        for name in ["blackmagic0", "blackmagic12", "ajantv1", "video0", "README"] {
+        for name in ["sdi0", "sdi12", "video0", "README"] {
             std::fs::write(dir.join(name), b"").unwrap();
         }
         let found = sdi_devices_under(&dir);
         let vendors: Vec<&str> = found.iter().map(|d| d.vendor.as_str()).collect();
-        assert_eq!(vendors, vec!["AJA", "DeckLink", "DeckLink"]);
-        assert!(found.iter().all(|d| d.timecode_in && d.timecode_out && d.key_fill));
+        assert_eq!(vendors, vec!["SDI", "SDI"]);
+        assert!(
+            found
+                .iter()
+                .all(|d| !d.timecode_in && !d.timecode_out && !d.key_fill),
+            "unprobed driver nodes must not fabricate capability flags"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn sdi_vendor_aliases_canonicalise() {
-        assert_eq!(sdi_device_for_vendor("decklink").unwrap().vendor, "DeckLink");
-        assert_eq!(sdi_device_for_vendor("Blackmagic").unwrap().vendor, "DeckLink");
-        assert_eq!(sdi_device_for_vendor("AJANTV1").unwrap().vendor, "AJA");
-        assert!(sdi_device_for_vendor("matrox").is_none());
-        assert!(sdi_probe_from_node("blackmagic7").is_some());
-        assert!(sdi_probe_from_node("ajantv1").is_some());
+    fn sdi_capture_name_classification_audio_pairing_and_key_fill_truthfulness() {
+        assert_eq!(classify_sdi_vendor("Broadcast 12G-SDI Input 1"), Some("SDI"));
+        assert_eq!(classify_sdi_vendor("3G-SDI Capture Channel 2"), Some("SDI"));
+        assert_eq!(classify_sdi_vendor("SMPTE Serial Digital In 1"), Some("SDI"));
+        assert_eq!(classify_sdi_vendor("Integrated Webcam"), None);
+        assert_eq!(classify_sdi_vendor("SDI Virtual Camera"), None);
+        assert_eq!(classify_sdi_vendor("USB Capture Dongle"), None);
+        assert!(is_sdi_capture_name("Quad-Link HD-SDI Input 3"));
+        assert!(!is_sdi_capture_name("USB HD Webcam"));
+
+        let vid = CameraInfo {
+            index: 0,
+            name: "Broadcast 12G-SDI Input 1".into(),
+            kind: DeviceKind::Camera,
+        };
+        let audio = vec![
+            CameraInfo {
+                index: 0,
+                name: "Headset Microphone".into(),
+                kind: DeviceKind::Microphone,
+            },
+            CameraInfo {
+                index: 1,
+                name: "Broadcast 12G-SDI Input 1 Audio".into(),
+                kind: DeviceKind::Microphone,
+            },
+        ];
+        let paired = pair_sdi_audio_device(&vid, &audio).expect("must pair SDI audio");
+        assert_eq!(paired.index, 1);
+
+        // Single non-alpha SDI endpoint must report key_fill = false; adding a second
+        // live SDI endpoint enables dual-link key/fill honestly.
+        let mut single = vec![SdiEndpoint {
+            id: "sdi:0".into(),
+            device: SdiDevice {
+                vendor: "SDI".into(),
+                model: "Broadcast 12G-SDI Input 1".into(),
+                timecode_in: false,
+                timecode_out: false,
+                key_fill: true,
+            },
+            video_device: Some(vid.clone()),
+            audio_device: None,
+            node_path: Some("/dev/video0".into()),
+            transport_kind: "v4l2",
+            supports_10bit: true,
+            supported_pixel_formats: vec!["v210".into()],
+            live_capture_supported: true,
+            capability_source: "v4l2_ioctl",
+        }];
+        finalize_sdi_endpoint_key_fill(&mut single, &[false]);
+        assert!(!single[0].device.key_fill, "single YUV-only SDI input has no key/fill");
+
+        single.push(SdiEndpoint {
+            id: "sdi:1".into(),
+            device: SdiDevice {
+                vendor: "SDI".into(),
+                model: "Broadcast 12G-SDI Input 2".into(),
+                timecode_in: false,
+                timecode_out: false,
+                key_fill: false,
+            },
+            video_device: Some(CameraInfo {
+                index: 1,
+                name: "Broadcast 12G-SDI Input 2".into(),
+                kind: DeviceKind::Camera,
+            }),
+            audio_device: None,
+            node_path: Some("/dev/video1".into()),
+            transport_kind: "v4l2",
+            supports_10bit: true,
+            supported_pixel_formats: vec!["v210".into()],
+            live_capture_supported: true,
+            capability_source: "v4l2_ioctl",
+        });
+        finalize_sdi_endpoint_key_fill(&mut single, &[false, false]);
+        assert!(single[0].device.key_fill && single[1].device.key_fill);
+    }
+
+    #[test]
+    fn sdi_neutral_interface_helpers_reject_non_sdi_nodes() {
+        assert_eq!(sdi_device_for_vendor("sdi").unwrap().vendor, "SDI");
+        assert_eq!(sdi_device_for_vendor("12gsdi").unwrap().vendor, "SDI");
+        assert!(sdi_device_for_vendor("webcam").is_none());
+        assert!(sdi_probe_from_node("sdi0").is_some());
+        assert!(sdi_probe_from_node("sdi7").is_some());
         assert!(sdi_probe_from_node("video0").is_none());
     }
 

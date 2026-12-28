@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:878fdf3106ab09dcf7ffbf93f1460718ce725531caa05a72fbc748c0b2115eaf",
+  "content_digest": "sha256:bfc437f07fd99341cd711151fd789175f70029b58c8f0edb7312ab2e35d70f4b",
   "controls": {
     "timeline_edl": {
       "label": "Timeline cuts",
@@ -262,6 +262,36 @@
         "alpha:choice:keep|premultiplied|straight|discard",
         "source_alpha:choice:auto|straight|premultiplied",
         "background:text"
+      ]
+    },
+    "tiff_sequence_export": {
+      "label": "TIFF sequence export",
+      "fields": [
+        "source:path",
+        "output:path",
+        "start:int",
+        "end:int",
+        "count:uint",
+        "step:uint",
+        "start_time_ms:uint",
+        "end_time_ms:uint",
+        "bits_per_sample:choice:1|8|16|32|64",
+        "sample_format:choice:unsigned|signed|float",
+        "channel_bits:text",
+        "channel_sample_formats:text",
+        "compression:choice:none|lzw|deflate|deflate_legacy|packbits",
+        "compression_level:uint",
+        "predictor:bool",
+        "planar:bool",
+        "big_tiff:bool",
+        "big_endian:bool",
+        "rows_per_strip:uint",
+        "pixel_format:choice:auto|gray|rgb|rgba|cmyk",
+        "resolution_x:float",
+        "resolution_y:float",
+        "resolution_unit:choice:1|2|3",
+        "workers:uint",
+        "overwrite:bool"
       ]
     },
     "cineon_sequence_export": {
@@ -595,13 +625,23 @@
         "fps:uint",
         "output_height:uint",
         "bitrate_kbps:uint",
+        "codec:choice:h264|hevc|av1",
+        "container:choice:mp4|mkv|mov",
+        "rate_control:choice:cbr|vbr|crf|cqp|lossless",
+        "keyframe_interval_seconds:uint",
+        "audio_bitrate_kbps:uint",
         "resource_profile:choice:standard|performance|yolo",
+        "accelerators:choice:auto|cpu|gpu|npu|media",
         "workers:uint",
         "queue_depth:uint",
         "lookahead:uint",
         "black_luma:uint",
         "min_area_fraction:float",
         "motion_threshold:float",
+        "silence_threshold_db:float",
+        "content_start_streak:uint",
+        "content_end_streak:uint",
+        "stop_after_seconds:uint",
         "auto_start:bool",
         "auto_stop:bool",
         "auto_crop:bool",
@@ -1436,7 +1476,8 @@
         "profiles_delete",
         "profiles_export",
         "profiles_import",
-        "profiles_apply"
+        "profiles_apply",
+        "profiles_switch"
       ],
       "fields": [
         "directory:path",
@@ -1754,6 +1795,11 @@
         "yolo:bool"
       ]
     },
+    "sdi_input": {
+      "label": "SDI input & key/fill",
+      "actions": ["probe", "status", "configure", "capture_frame", "record", "create_fixture", "register_scene"],
+      "fields": ["device:text", "key_device:text", "input_format:text", "key_fill_mode:choice:off|internal_key|external_key_fill|external_key_inverted|premultiplied_key_fill", "audio_channels:text", "timecode_source:choice:auto|rp188_vitc|rp188_ltc|ltc|free_run|record_run|off", "timecode_drop_frame:choice:auto|drop_frame|non_drop_frame", "start_timecode:text", "fixture_path:path", "key_fixture_path:path", "loop_fixture:bool", "backdrop_color:text", "output:path", "key_output:path", "audio_output:path", "width:uint", "height:uint", "fps_num:uint", "fps_den:uint", "frames:uint", "bitrate_kbps:uint", "pixel_format:choice:bgra8|uyvy8|v210|r210|y210|y212|bgra16", "include_key:bool", "embedded_audio_channels:uint", "scene:text", "layer:text", "source_id:text", "workers:uint", "yolo:bool", "key_fill_max_skew_ms:uint", "key_fill_sync_policy:choice:align|strict|nearest", "key_pts_offset_ms:int", "key_pts_drift_ms_per_frame:int"]
+    },
     "broadcast_capture": {
       "label": "Broadcast radio and podcast capture",
       "actions": [
@@ -1862,6 +1908,73 @@
         "pivot:float",
         "curve_points:list:channel.text|position.float|value.float",
         "keys:list:hue_low.float|hue_high.float|hue_softness.float|saturation_low.float|saturation_high.float|saturation_softness.float|luminance_low.float|luminance_high.float|luminance_softness.float|hue_turn.float|saturation.float|luminance.float"
+      ]
+    },
+    "caption_burn_in": {
+      "label": "Caption burn-in",
+      "actions": [
+        "report",
+        "preview",
+        "burn",
+        "inject",
+        "decode_cea",
+        "live_start",
+        "live_ingest",
+        "live_status",
+        "live_stop"
+      ],
+      "fields": [
+        "source:path",
+        "video:path",
+        "output:path",
+        "embedded_output:path",
+        "burned_output:path",
+        "sidecar_dir:path",
+        "connection:path",
+        "sidecars:text",
+        "format:choice:srt|vtt|ass|ttml|mp4",
+        "embed_subtitle:bool",
+        "burn_in:bool",
+        "cea_channel:choice:cc1|cc2|cc3|cc4|708",
+        "packet_hex:text",
+        "sei_hex:text",
+        "text:text",
+        "service:uint",
+        "duration_ms:uint",
+        "output_depth:choice:source|8|10|12|16",
+        "codec:choice:auto|h264|hevc|prores|prores_4444|prores_4444_xq|png",
+        "bitrate_kbps:uint",
+        "rate_control:choice:auto|crf|cqp|vbr|cbr|lossless",
+        "quality:uint",
+        "gop:uint",
+        "workers:uint",
+        "frame:uint",
+        "timestamp_ms:uint",
+        "width:uint",
+        "height:uint",
+        "font_size:uint",
+        "line_spacing:uint",
+        "position:choice:top|middle|bottom",
+        "anchor:choice:left|center|right",
+        "margin_x:uint",
+        "margin_y:uint",
+        "offset_x:int",
+        "offset_y:int",
+        "wrap_chars:uint",
+        "fill_color:text",
+        "fill_opacity:float",
+        "edge_color:text",
+        "edge_width:uint",
+        "edge_opacity:float",
+        "background_box:bool",
+        "background_color:text",
+        "background_opacity:float",
+        "box_padding_x:uint",
+        "box_padding_y:uint",
+        "canvas_color:text",
+        "strip_metadata:bool",
+        "overwrite:bool",
+        "yolo:bool"
       ]
     },
     "radio_recorder": {
@@ -2567,6 +2680,24 @@
         "genre:text",
         "match_genre:bool",
         "wishlist_dir:path"
+      ]
+    },
+    "jpeg_sequence": {
+      "label": "JPEG image sequence",
+      "fields": [
+        "source:path",
+        "output:path",
+        "mode:choice:baseline|progressive",
+        "subsampling:choice:444|422|420",
+        "color_range:choice:full|limited",
+        "quality:uint",
+        "restart_interval:uint",
+        "frame_start:uint",
+        "frame_count:uint",
+        "frame_rate:text",
+        "prefix:text",
+        "start_number:uint",
+        "digits:uint"
       ]
     }
   }

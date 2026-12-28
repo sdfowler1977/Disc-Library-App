@@ -604,6 +604,7 @@ impl App {
         a.load_cap_selection();
         a.mcp.update(&a.jobs);
         a.connect();
+        if let Err(e) = a.mcp.sync_remote(&a.studio_settings) { a.status = e; }
         a.refresh_playbooks_state();
         a.refresh_hotkeys_state();
         a.refresh_midi_state();
@@ -618,6 +619,9 @@ impl App {
             .find(|(idx, s)| *idx != init_active && s.3 > 0)
             .map(|(idx, _)| idx)
             .unwrap_or_else(|| init_active.min(init_scenes.len().saturating_sub(1)));
+        if let Some((preview_name, ..)) = init_scenes.get(a.pro_preview_scene) {
+            let _ = a.mcp.set_preview_scene(Some(preview_name));
+        }
         Ok(a)
     }
     #[cfg(test)]
@@ -651,7 +655,14 @@ impl App {
             Ok(result) if result["matched"] == true => {
                 let stroke = result["stroke"].as_str().unwrap_or("");
                 let ran = result["actions_run"].as_u64().unwrap_or(0);
-                self.status = format!("Hotkey {stroke} ran {ran} action(s).");
+                self.status = if result["builtin_action"] == "studio_status" {
+                    let state = &result["results"][0];
+                    format!("{} · Recording {} · Stream {} · {}",
+                        state["scene"]["name"].as_str().unwrap_or("Studio"),
+                        if state["capture"]["running"] == true { "on" } else { "off" },
+                        if state["stream"]["running"] == true { "on" } else { "off" },
+                        state["workspace"]["virtual_camera"]["status"].as_str().unwrap_or(""))
+                } else { format!("Hotkey {stroke} ran {ran} action(s).") };
                 true
             }
             Ok(_) => false,
@@ -665,12 +676,21 @@ impl App {
         let should_grab_global = self.hk_enabled
             && self.hk_suppress_source
             && self.hk_focus_policy != "focused";
-        let strokes: Vec<crate::hotkey_macros::KeyStroke> = self
+        let mut strokes: Vec<crate::hotkey_macros::KeyStroke> = self
             .hk_profile
             .bindings
             .iter()
             .map(|b| b.stroke.clone())
             .collect();
+        for action in crate::hotkey_macros::STUDIO_BINDINGS {
+            if let Ok(text) = self.studio_settings.get_text(&format!("hotkeys.{action}")) {
+                if let Ok(stroke) = crate::hotkey_macros::KeyStroke::parse(&text) {
+                    if !strokes.contains(&stroke) {
+                        strokes.push(stroke);
+                    }
+                }
+            }
+        }
         let registered = sync_global_hotkeys(self.win, &strokes, should_grab_global);
         if should_grab_global && !strokes.is_empty() && registered == 0 {
             self.status = "Background hotkeys unavailable. No shortcuts registered.".into();
@@ -1031,12 +1051,19 @@ impl App {
         // The compute devices are a live selection the shared document does
         // not carry, so they survive the reload.
         let devices = self.studio_settings.published_compute_devices().map(<[_]>::to_vec);
+        let workspace_changed = ["scene_collections.active_collection", "scene_collections.active_profile"]
+            .iter().any(|key| self.studio_settings.get_text(key).ok() != refreshed.get_text(key).ok());
         self.studio_settings = refreshed;
         self.sync_transition_selection();
         if let Some(devices) = devices {
             self.studio_settings.set_compute_devices(devices);
         }
         self.studio_settings_stamp = Some(stamp);
+        if workspace_changed {
+            if let Err(e) = self.mcp.studio_reload_scenes() { self.status = e; }
+        }
+        if let Err(e) = self.mcp.sync_remote(&self.studio_settings) { self.status = e; }
+        self.sync_platform_hotkeys();
         // The dock's collection list is scanned from the folder the snapshot
         // names, so a changed document invalidates the cached list.
         self.pro_collections_synced = None;
@@ -1329,6 +1356,14 @@ impl App {
 
     fn poll(&mut self) -> bool {
         let mut change = self.poll_library();
+        let recording = self.has_active_capture();
+        let streaming = self.mcp.studio_streaming();
+        if recording != self.capture_studio.recording() || streaming != self.capture_studio.streaming() {
+            let (packets, bytes) = self.mcp.replay_stats().unwrap_or_default();
+            self.capture_studio.sync_live_state(recording, streaming, packets, bytes);
+            crate::capture_studio_widgets::sync_tallies(&self.capture_studio, &mut self.stream_deck);
+            change = true;
+        }
         if let Some(mut session) = self.remote_window.take() {
             match session.step() {
                 Ok(None) => {
@@ -5326,6 +5361,142 @@ mod ui_tests {
                 .unwrap(),
             chosen_interchange
         );
+    }
+
+    #[test]
+    fn studio_remote_settings_reject_busy_port_and_keep_the_preview_in_sync() {
+        use std::net::{TcpListener, TcpStream};
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("studio-remote-settings");
+        let scenes = serde_json::json!({"version":1,"active":0,"scenes":[
+            {"name":"Front","width":128,"height":96,"layers":[{"name":"Red","source":{"kind":"color","id":"FF0000"}}]},
+            {"name":"Side","width":128,"height":96,"layers":[{"name":"Blue","source":{"kind":"color","id":"0000FF"}}]}
+        ]});
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+        let mut app = App::try_new(start(true)).unwrap();
+        app.action("capmode:professional").unwrap();
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let free = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        app.apply_studio_json_setting("studio.remote_port", &port.to_string()).unwrap();
+        app.apply_studio_json_setting("studio.remote_enabled", "true").unwrap();
+        app.apply_studio_json_setting("studio.remote_max_connections", "3").unwrap();
+        let error = app.apply_studio_json_setting("studio.remote_port",
+            &busy.local_addr().unwrap().port().to_string()).unwrap_err();
+        assert!(error.contains("Studio control unavailable"), "{error}");
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_int("studio.remote_port").unwrap(), i64::from(port));
+        assert_eq!(disk.get_int("studio.remote_max_connections").unwrap(), 3);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let mut canvas = Canvas::new(1200, 750);
+        for (name, index) in [("Front", 0), ("Side", 1)] {
+            app.mcp.set_preview_scene(Some(name)).unwrap();
+            app.draw(&mut canvas);
+            assert_eq!(app.pro_preview_scene, index);
+        }
+        for source in ["preview", "scene", "program"] {
+            let action = format!("pro:camera:{source}");
+            assert!(app.hits.iter().any(|hit| hit.action == action));
+            app.action(&action).unwrap();
+            let camera = app.mcp.studio_camera(serde_json::json!({})).unwrap();
+            assert_eq!(camera["source"], source);
+            assert_eq!(camera["enabled"], false);
+            if source == "scene" {
+                assert_eq!(camera["scene"], "Side");
+                app.mcp.set_preview_scene(Some("Front")).unwrap();
+                app.draw(&mut canvas);
+                assert_eq!(app.pro_preview_scene, 0);
+                assert_eq!(app.studio_settings.get_text("output.virtual_camera_scene").unwrap(), "Side");
+            }
+        }
+        app.apply_studio_json_setting("studio.remote_enabled", "false").unwrap();
+    }
+
+    #[test]
+    fn settings_ui_failed_camera_configuration_preserves_previous_settings() {
+        let _env_lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("settings-ui-camera-atomic");
+        let scenes = serde_json::json!({
+            "version": 1,
+            "active": 0,
+            "scenes": [
+                {"name": "Front", "width": 128, "height": 96, "layers": []},
+                {"name": "Side", "width": 128, "height": 96, "layers": []}
+            ]
+        });
+        fs::write(data.path.join("capture-scenes"), scenes.to_string()).unwrap();
+
+        let mut app = App::try_new(start(true)).expect("load app");
+        app.apply_studio_json_setting("output.virtual_camera_scene", "Front")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .unwrap();
+
+        let prev_status = app.status.clone();
+        let err = app
+            .apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .expect_err("nonexistent pinned scene must fail while camera is enabled");
+        assert!(err.contains("DoesNotExist"), "{err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_scene")
+                .unwrap(),
+            "Front"
+        );
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "scene"
+        );
+        assert!(app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        assert_eq!(app.status, prev_status);
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_scene").unwrap(), "Front");
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "scene");
+        assert!(disk.get_bool("output.virtual_camera_enabled").unwrap());
+
+        // Switching to "program", setting a missing scene name while inactive, then attempting
+        // to switch source back to "scene" must fail and keep "program" in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_source", "program")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_scene", "DoesNotExist")
+            .unwrap();
+        let source_err = app
+            .apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .expect_err("switching source to scene with missing target must fail");
+        assert!(source_err.contains("DoesNotExist"), "{source_err}");
+        assert_eq!(
+            app.studio_settings
+                .get_text("output.virtual_camera_source")
+                .unwrap(),
+            "program"
+        );
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert_eq!(disk.get_text("output.virtual_camera_source").unwrap(), "program");
+
+        // Disabling camera, switching source to scene with missing target, then trying to
+        // enable must fail and leave output.virtual_camera_enabled = false in UI and studio.json.
+        app.apply_studio_json_setting("output.virtual_camera_enabled", "false")
+            .unwrap();
+        app.apply_studio_json_setting("output.virtual_camera_source", "scene")
+            .unwrap();
+        let enable_err = app
+            .apply_studio_json_setting("output.virtual_camera_enabled", "true")
+            .expect_err("enabling camera with missing pinned scene must fail");
+        assert!(enable_err.contains("DoesNotExist"), "{enable_err}");
+        assert!(!app
+            .studio_settings
+            .get_bool("output.virtual_camera_enabled")
+            .unwrap());
+        let disk = crate::engine_cli::runtime_settings().unwrap();
+        assert!(!disk.get_bool("output.virtual_camera_enabled").unwrap());
     }
 
     #[test]

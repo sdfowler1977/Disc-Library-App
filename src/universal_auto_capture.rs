@@ -41,6 +41,8 @@ use crate::capture_select::{grab_frame, GrabbedFrame};
 use disc_os_ffi::capture_devices::{
     enumerate_monitors, enumerate_windows, CaptureRect, MonitorInfo, WindowInfo,
 };
+use crate::media_pipeline::aac::{AacEncoder, AacPcmStream};
+use crate::media_pipeline::av1::RealAv1Encoder;
 use crate::media_pipeline::color::{rgb24_to_yuv420p, yuv420p_to_rgb24};
 use crate::media_pipeline::compute::{parallel_map_scheduled, ComputeTopology};
 use crate::media_pipeline::h264::{
@@ -48,12 +50,16 @@ use crate::media_pipeline::h264::{
     RateControlMode, RealH264Encoder,
 };
 use crate::media_pipeline::hardware_decode::Av1VideoDecoder;
-use crate::media_pipeline::mp4::{read_sample, read_tracks, Mp4Track, Mp4Writer};
+use crate::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
+use crate::media_pipeline::mp4::{
+    read_sample, read_tracks, write_esds_aac, AudioTrackSpec, Mp4Brand, Mp4Track, Mp4Writer,
+};
 use crate::media_pipeline::mpeg2::Mpeg2Reader;
+use crate::media_pipeline::profile::Colour;
 use crate::media_pipeline::ps::{EsKind, PsDemuxer};
 use crate::media_pipeline::types::{MediaTags, MemoryPolicy};
 use crate::media_pipeline::SourceKind;
-use crate::memory_budget::{BudgetConfig, ResourceMode};
+use crate::memory_budget::{BudgetConfig, BudgetPolicy, DispatchLease, ResourceMode};
 use crate::screen_capture::frame::{col_black_ratio, row_black_ratio, Frame, Rect};
 use crate::screen_capture::upscale::{bgra_to_rgb24, rgb24_to_bgra};
 
@@ -61,6 +67,16 @@ pub type R<T> = Result<T, String>;
 
 /// The operation name, as the catalog, the CLI flag and the RPC tool carry it.
 pub const OPERATION: &str = "universal_auto_capture";
+
+/// Safe operational upper bounds that prevent integer overflow in frame-count,
+/// millisecond-clock, and media-timescale calculations.
+pub const MAX_FPS: u32 = 1_000;
+pub const MAX_DURATION_SECONDS: u32 = u32::MAX / 1_000;
+pub const MAX_OUTPUT_HEIGHT: u32 = 16_384;
+pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
+pub const MAX_KEYFRAME_INTERVAL_SECONDS: u32 = 600;
+pub const MIN_AUDIO_BITRATE_KBPS: u32 = 16;
+pub const MAX_AUDIO_BITRATE_KBPS: u32 = 2_304;
 
 /// The settings keys the operation reads its defaults from. They are visible
 /// in both modes because the automation they drive is shared.
@@ -74,9 +90,20 @@ pub const RESOURCE_PROFILE_KEY: &str = "cap.universal_auto.resource_profile";
 pub const WORKERS_KEY: &str = "cap.universal_auto.workers";
 pub const QUEUE_DEPTH_KEY: &str = "cap.universal_auto.queue_depth";
 pub const LOOKAHEAD_KEY: &str = "cap.universal_auto.lookahead";
+pub const CONTENT_START_STREAK_KEY: &str = "cap.universal_auto.content_start_streak";
+pub const CONTENT_END_STREAK_KEY: &str = "cap.universal_auto.content_end_streak";
+pub const STOP_AFTER_SECONDS_KEY: &str = "cap.universal_auto.stop_after_seconds";
+pub const MOTION_THRESHOLD_KEY: &str = "cap.universal_auto.motion_threshold";
+pub const SILENCE_THRESHOLD_DB_KEY: &str = "cap.universal_auto.silence_threshold_db";
+pub const CODEC_KEY: &str = "cap.universal_auto.codec";
+pub const CONTAINER_KEY: &str = "cap.universal_auto.container";
+pub const RATE_CONTROL_KEY: &str = "cap.universal_auto.rate_control";
+pub const KEYFRAME_INTERVAL_SECONDS_KEY: &str = "cap.universal_auto.keyframe_interval_seconds";
+pub const AUDIO_BITRATE_KBPS_KEY: &str = "cap.universal_auto.audio_bitrate_kbps";
+pub const ACCELERATORS_KEY: &str = "cap.universal_auto.accelerators";
 
 /// Every field the plan action accepts.
-pub const PLAN_FIELDS: [&str; 20] = [
+pub const PLAN_FIELDS: [&str; 30] = [
     "action",
     "mode",
     "source",
@@ -86,13 +113,23 @@ pub const PLAN_FIELDS: [&str; 20] = [
     "fps",
     "output_height",
     "bitrate_kbps",
+    "codec",
+    "container",
+    "rate_control",
+    "keyframe_interval_seconds",
+    "audio_bitrate_kbps",
     "resource_profile",
+    "accelerators",
     "workers",
     "queue_depth",
     "lookahead",
     "black_luma",
     "min_area_fraction",
     "motion_threshold",
+    "silence_threshold_db",
+    "content_start_streak",
+    "content_end_streak",
+    "stop_after_seconds",
     "auto_start",
     "auto_stop",
     "auto_crop",
@@ -101,7 +138,7 @@ pub const PLAN_FIELDS: [&str; 20] = [
 
 /// Every field the capture action accepts: the plan fields plus the output
 /// path, the recording limits and the manual crop insets.
-pub const CAPTURE_FIELDS: [&str; 27] = [
+pub const CAPTURE_FIELDS: [&str; 37] = [
     "action",
     "mode",
     "source",
@@ -111,13 +148,23 @@ pub const CAPTURE_FIELDS: [&str; 27] = [
     "fps",
     "output_height",
     "bitrate_kbps",
+    "codec",
+    "container",
+    "rate_control",
+    "keyframe_interval_seconds",
+    "audio_bitrate_kbps",
     "resource_profile",
+    "accelerators",
     "workers",
     "queue_depth",
     "lookahead",
     "black_luma",
     "min_area_fraction",
     "motion_threshold",
+    "silence_threshold_db",
+    "content_start_streak",
+    "content_end_streak",
+    "stop_after_seconds",
     "auto_start",
     "auto_stop",
     "auto_crop",
@@ -283,6 +330,416 @@ impl ResourceProfile {
     /// Resolve effective lookahead frames with an optional override.
     pub fn resolve_lookahead(self, requested: Option<usize>) -> usize {
         requested.unwrap_or_else(|| self.lookahead())
+    }
+
+    /// Compute runtime memory mode corresponding to this resource profile.
+    pub fn compute_memory_mode(self) -> disc_os_ffi::compute::ComputeMemoryMode {
+        match self {
+            ResourceProfile::Standard => disc_os_ffi::compute::ComputeMemoryMode::Standard,
+            ResourceProfile::Performance => disc_os_ffi::compute::ComputeMemoryMode::Performance,
+            ResourceProfile::Yolo => disc_os_ffi::compute::ComputeMemoryMode::Yolo,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Runtime output format & hardware accelerator policies (R4 / R16 / R20)
+// ---------------------------------------------------------------------------
+
+/// Runtime-configurable output video codec.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl OutputCodec {
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "h264" | "avc" => Ok(OutputCodec::H264),
+            "hevc" | "h265" => Ok(OutputCodec::Hevc),
+            "av1" => Ok(OutputCodec::Av1),
+            other => Err(format!(
+                "Unknown codec {other:?}; expected h264, hevc or av1"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            OutputCodec::H264 => "h264",
+            OutputCodec::Hevc => "hevc",
+            OutputCodec::Av1 => "av1",
+        }
+    }
+}
+
+/// Runtime-configurable output container format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputContainer {
+    #[default]
+    Mp4,
+    Mkv,
+    Mov,
+}
+
+impl OutputContainer {
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "mp4" => Ok(OutputContainer::Mp4),
+            "mkv" | "matroska" => Ok(OutputContainer::Mkv),
+            "mov" | "quicktime" => Ok(OutputContainer::Mov),
+            other => Err(format!(
+                "Unknown container {other:?}; expected mp4, mkv or mov"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            OutputContainer::Mp4 => "mp4",
+            OutputContainer::Mkv => "mkv",
+            OutputContainer::Mov => "mov",
+        }
+    }
+}
+
+/// Runtime-configurable encoder rate-control mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputRateControl {
+    #[default]
+    Cbr,
+    Vbr,
+    Crf,
+    Cqp,
+    Lossless,
+}
+
+impl OutputRateControl {
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "cbr" => Ok(OutputRateControl::Cbr),
+            "vbr" => Ok(OutputRateControl::Vbr),
+            "crf" => Ok(OutputRateControl::Crf),
+            "cqp" => Ok(OutputRateControl::Cqp),
+            "lossless" => Ok(OutputRateControl::Lossless),
+            other => Err(format!(
+                "Unknown rate_control {other:?}; expected cbr, vbr, crf, cqp or lossless"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            OutputRateControl::Cbr => "cbr",
+            OutputRateControl::Vbr => "vbr",
+            OutputRateControl::Crf => "crf",
+            OutputRateControl::Cqp => "cqp",
+            OutputRateControl::Lossless => "lossless",
+        }
+    }
+
+    pub fn to_encoder_mode(self) -> RateControlMode {
+        match self {
+            OutputRateControl::Cbr => RateControlMode::Cbr,
+            OutputRateControl::Vbr => RateControlMode::Vbr,
+            OutputRateControl::Crf => RateControlMode::Crf { crf: 21 },
+            OutputRateControl::Cqp => RateControlMode::Cqp { qp: 22 },
+            OutputRateControl::Lossless => RateControlMode::Lossless,
+        }
+    }
+
+    pub fn av1_base_q_idx(self, bitrate_kbps: u64, width: u32, height: u32, fps: u32) -> u8 {
+        match self {
+            OutputRateControl::Lossless => 0,
+            OutputRateControl::Cqp => 64,
+            OutputRateControl::Crf => 56,
+            OutputRateControl::Cbr | OutputRateControl::Vbr => {
+                let bpp = (bitrate_kbps as f64 * 1000.0)
+                    / (f64::from(width.max(1)) * f64::from(height.max(1)) * f64::from(fps.max(1)));
+                if bpp >= 0.45 {
+                    28
+                } else if bpp >= 0.20 {
+                    52
+                } else if bpp >= 0.08 {
+                    84
+                } else {
+                    124
+                }
+            }
+        }
+    }
+}
+
+/// Runtime output encoding parameters resolved from settings under request overrides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutputFormatOverrides {
+    pub codec: OutputCodec,
+    pub container: OutputContainer,
+    pub rate_control: OutputRateControl,
+    pub keyframe_interval_seconds: u32,
+    pub audio_bitrate_kbps: u32,
+}
+
+impl Default for OutputFormatOverrides {
+    fn default() -> Self {
+        Self {
+            codec: OutputCodec::H264,
+            container: OutputContainer::Mp4,
+            rate_control: OutputRateControl::Cbr,
+            keyframe_interval_seconds: 2,
+            audio_bitrate_kbps: 192,
+        }
+    }
+}
+
+/// Hardware accelerator scheduling policy (R4 / R20).
+///
+/// `Auto` is the default: every discovered, compatible GPU, NPU, and hardware
+/// media accelerator is probed, measured, and scheduled by default without
+/// requiring opt-in, with truthful deterministic multicore CPU fallback.
+/// `Cpu` allows the operator to explicitly disable hardware accelerators.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AcceleratorPolicy {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+    Npu,
+    Media,
+}
+
+impl AcceleratorPolicy {
+    pub fn parse(text: &str) -> R<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(AcceleratorPolicy::Auto),
+            "cpu" => Ok(AcceleratorPolicy::Cpu),
+            "gpu" => Ok(AcceleratorPolicy::Gpu),
+            "npu" => Ok(AcceleratorPolicy::Npu),
+            "media" => Ok(AcceleratorPolicy::Media),
+            other => Err(format!(
+                "Unknown accelerators policy {other:?}; expected auto, cpu, gpu, npu or media"
+            )),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            AcceleratorPolicy::Auto => "auto",
+            AcceleratorPolicy::Cpu => "cpu",
+            AcceleratorPolicy::Gpu => "gpu",
+            AcceleratorPolicy::Npu => "npu",
+            AcceleratorPolicy::Media => "media",
+        }
+    }
+
+    pub fn allows_hardware(self) -> bool {
+        self != AcceleratorPolicy::Cpu
+    }
+
+    pub fn allows_gpu(self) -> bool {
+        matches!(self, AcceleratorPolicy::Auto | AcceleratorPolicy::Gpu)
+    }
+
+    pub fn allows_npu(self) -> bool {
+        matches!(self, AcceleratorPolicy::Auto | AcceleratorPolicy::Npu)
+    }
+
+    pub fn allows_media(self) -> bool {
+        matches!(self, AcceleratorPolicy::Auto | AcceleratorPolicy::Media)
+    }
+}
+
+/// Discovered compute and media hardware inventory on the active host.
+#[derive(Clone, Debug)]
+pub struct AcceleratorInventory {
+    pub policy: AcceleratorPolicy,
+    pub compute_devices: Vec<Value>,
+    pub media_encoders: Vec<Value>,
+    pub cpu_simd: Vec<&'static str>,
+    pub gpu_available: bool,
+    pub npu_available: bool,
+    pub media_encoder_available: bool,
+    pub unified_memory: bool,
+    pub gpu_detail: String,
+    pub npu_detail: String,
+}
+
+impl AcceleratorInventory {
+    pub fn discover(policy: AcceleratorPolicy) -> Self {
+        let report = disc_os_ffi::compute::cached_probe()
+            .unwrap_or_else(disc_os_ffi::compute::probe);
+        let unified_memory = report.devices.iter().any(|dev| dev.unified);
+        let compute_devices: Vec<Value> = report
+            .devices
+            .iter()
+            .map(|dev| {
+                json!({
+                    "id": dev.id,
+                    "name": dev.name,
+                    "backend": dev.backend,
+                    "dedicated_bytes": dev.dedicated_bytes,
+                    "shared_bytes": dev.shared_bytes,
+                    "available_bytes": dev.available_bytes,
+                    "unified_memory": dev.unified,
+                })
+            })
+            .collect();
+        let gpu_available = report.gpu.is_ok();
+        let npu_available = report.npu.is_ok();
+        let gpu_detail = match &report.gpu {
+            Ok(s) | Err(s) => s.clone(),
+        };
+        let npu_detail = match &report.npu {
+            Ok(s) | Err(s) => s.clone(),
+        };
+
+        let mut media_encoders = Vec::new();
+        #[cfg(target_os = "linux")]
+        {
+            for fam in disc_os_ffi::media_linux::encoder_families() {
+                let codec = match fam.codec {
+                    disc_os_ffi::media_linux::VideoCodec::H264 => "h264",
+                    disc_os_ffi::media_linux::VideoCodec::Hevc => "hevc",
+                    disc_os_ffi::media_linux::VideoCodec::Av1 => "av1",
+                };
+                let pixel_format = match fam.pixel_format {
+                    disc_os_ffi::media_linux::PixelFormat::Nv12 => "nv12",
+                    disc_os_ffi::media_linux::PixelFormat::P010 => "p010",
+                };
+                let interface = match fam.interface {
+                    disc_os_ffi::media_linux::EncoderInterface::Nvenc => "nvenc",
+                    disc_os_ffi::media_linux::EncoderInterface::DriverLibrary => "vaapi",
+                    disc_os_ffi::media_linux::EncoderInterface::GraphicsInterface => "vulkan-video",
+                };
+                media_encoders.push(json!({
+                    "codec": codec,
+                    "pixel_format": pixel_format,
+                    "interface": interface,
+                }));
+            }
+        }
+        let media_encoder_available = !media_encoders.is_empty();
+        let cpu_simd = crate::hw_matrix::detect_cpu_simd_features();
+
+        Self {
+            policy,
+            compute_devices,
+            media_encoders,
+            cpu_simd,
+            gpu_available,
+            npu_available,
+            media_encoder_available,
+            unified_memory,
+            gpu_detail,
+            npu_detail,
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "policy": self.policy.name(),
+            "enabled": self.policy.allows_hardware(),
+            "unified_memory": self.unified_memory,
+            "cpu_simd": self.cpu_simd,
+            "gpu_available": self.gpu_available,
+            "npu_available": self.npu_available,
+            "media_encoder_available": self.media_encoder_available,
+            "gpu_detail": self.gpu_detail,
+            "npu_detail": self.npu_detail,
+            "compute_devices": self.compute_devices,
+            "media_encoders": self.media_encoders,
+        })
+    }
+}
+
+/// Verified compute accelerator selected after a real measured self-test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VerifiedComputeBackend {
+    Cpu,
+    Gpu,
+    Npu,
+}
+
+impl VerifiedComputeBackend {
+    fn verify(
+        inventory: &AcceleratorInventory,
+        policy: AcceleratorPolicy,
+        fallbacks: &mut Vec<String>,
+    ) -> Self {
+        if !policy.allows_hardware() {
+            fallbacks.push("Hardware accelerators disabled by explicit cpu policy".to_owned());
+            return VerifiedComputeBackend::Cpu;
+        }
+        // Build an 8x8 test gradient plane and a 3x3 identity convolution kernel
+        // to measure real execution and numerical equivalence before scheduling.
+        let mut test_plane = vec![0.0f32; 64];
+        for (i, slot) in test_plane.iter_mut().enumerate() {
+            *slot = (i as f32) / 63.0;
+        }
+        let identity = [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+
+        let try_backend = |is_npu: bool, label: &str, fallbacks: &mut Vec<String>| -> bool {
+            match disc_os_ffi::compute::convolve(is_npu, &test_plane, 8, 8, 1, 1, &identity) {
+                Ok(out) if out.len() == test_plane.len() => {
+                    let max_err = out
+                        .iter()
+                        .zip(test_plane.iter())
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    if max_err.is_finite() && max_err <= 1e-2 {
+                        true
+                    } else {
+                        fallbacks.push(format!(
+                            "{label} self-test numerical drift ({max_err:.4}); falling back to multicore CPU"
+                        ));
+                        false
+                    }
+                }
+                Ok(_) => {
+                    fallbacks.push(format!(
+                        "{label} self-test output size mismatch; falling back to multicore CPU"
+                    ));
+                    false
+                }
+                Err(err) => {
+                    fallbacks.push(format!(
+                        "{label} compute unavailable ({err}); falling back to multicore CPU"
+                    ));
+                    false
+                }
+            }
+        };
+
+        if policy.allows_npu() && inventory.npu_available {
+            if try_backend(true, "NPU", fallbacks) {
+                return VerifiedComputeBackend::Npu;
+            }
+        } else if policy == AcceleratorPolicy::Npu && !inventory.npu_available {
+            fallbacks.push(format!(
+                "NPU not discovered ({}); falling back to multicore CPU",
+                inventory.npu_detail
+            ));
+        }
+        if policy.allows_gpu() && inventory.gpu_available {
+            if try_backend(false, "GPU", fallbacks) {
+                return VerifiedComputeBackend::Gpu;
+            }
+        } else if policy == AcceleratorPolicy::Gpu && !inventory.gpu_available {
+            fallbacks.push(format!(
+                "GPU not discovered ({}); falling back to multicore CPU",
+                inventory.gpu_detail
+            ));
+        }
+        if policy == AcceleratorPolicy::Auto && !inventory.gpu_available && !inventory.npu_available {
+            fallbacks.push(
+                "No compatible GPU/NPU compute device active on host; using multicore CPU baseline"
+                    .to_owned(),
+            );
+        }
+        VerifiedComputeBackend::Cpu
     }
 }
 
@@ -619,11 +1076,37 @@ pub struct FrameSignal {
     pub audio_rms: f32,
 }
 
-/// Read one frame as a signal: does it carry content, and how much does it
-/// move. The motion measure downsamples by four pixels in each direction,
-/// which keeps the per-frame cost small without changing what the automation
-/// decisions see.
-pub fn frame_signal(frame: &Frame, previous: Option<&Frame>, scan: &BarScan) -> FrameSignal {
+/// Compute the RMS audio level in dBFS for a slice of normalized PCM samples.
+///
+/// Returns `None` when the slice is empty (meaning no audio sample window was
+/// supplied), `-180.0` for digital silence (which is above the `-199.0`
+/// no-audio sentinel so silence automation genuinely observes it), and
+/// `20 * log10(rms)` clamped to `[-180.0, 0.0]` otherwise.
+pub fn pcm_rms_dbfs(samples: &[f32]) -> Option<f32> {
+    if samples.is_empty() {
+        return None;
+    }
+    let mut sum_sq = 0.0f64;
+    for &s in samples {
+        let v = if s.is_finite() { f64::from(s) } else { 0.0 };
+        sum_sq += v * v;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    if rms <= 1e-9 {
+        Some(-180.0)
+    } else {
+        Some((20.0 * rms.log10()).clamp(-180.0, 0.0) as f32)
+    }
+}
+
+/// Read one frame as a signal together with its measured audio RMS level in
+/// dBFS (`None` when the source carries no audio).
+pub fn frame_signal_with_audio(
+    frame: &Frame,
+    previous: Option<&Frame>,
+    scan: &BarScan,
+    audio_rms_db: Option<f32>,
+) -> FrameSignal {
     let bars = detect_bars(frame, scan);
     let content_rect = bars.content_rect(frame.width, frame.height);
     let area = (content_rect.width as u64 * content_rect.height as u64) as f64;
@@ -638,14 +1121,25 @@ pub fn frame_signal(frame: &Frame, previous: Option<&Frame>, scan: &BarScan) -> 
     FrameSignal {
         content,
         motion,
-        audio_rms: -200.0,
+        audio_rms: audio_rms_db.unwrap_or(-200.0),
     }
 }
 
-/// True when a signal's audio reads as silence. A frame with no audio never
-/// reads as silence, so a video-only source cannot trigger the audio gate.
+/// Read one frame as a signal without an audio window (`audio_rms = -200.0`).
+pub fn frame_signal(frame: &Frame, previous: Option<&Frame>, scan: &BarScan) -> FrameSignal {
+    frame_signal_with_audio(frame, previous, scan, None)
+}
+
+/// True when a signal's audio reads as silence against an explicit threshold
+/// in dBFS. A frame with no audio (`audio_rms <= -199.0`) never reads as
+/// silence, so a genuinely video-only source cannot trigger the audio gate.
+pub fn audio_is_silent_at(signal: &FrameSignal, threshold_db: f32) -> bool {
+    signal.audio_rms > -199.0 && signal.audio_rms <= threshold_db
+}
+
+/// True when a signal's audio reads as silence against the default threshold.
 pub fn audio_is_silent(signal: &FrameSignal) -> bool {
-    signal.audio_rms > -199.0 && signal.audio_rms <= SILENCE_FLOOR_DB
+    audio_is_silent_at(signal, SILENCE_FLOOR_DB)
 }
 
 /// The mean absolute channel change between two frames, downsampled to every
@@ -701,6 +1195,8 @@ pub struct AutomationPolicy {
     pub min_area_fraction: f32,
     /// The motion level the content test reads, 0.0 to 1.0.
     pub motion_threshold: f32,
+    /// Audio RMS floor in dBFS below which audio counts as silence.
+    pub silence_threshold_db: f32,
 }
 
 impl AutomationPolicy {
@@ -717,6 +1213,7 @@ impl AutomationPolicy {
             black_luma: 25,
             min_area_fraction: 0.1,
             motion_threshold: 0.02,
+            silence_threshold_db: SILENCE_FLOOR_DB,
         }
     }
 
@@ -857,7 +1354,7 @@ impl SharedAutomation {
 
         self.frames += 1;
         self.idle_streak = if signal.content { 0 } else { self.idle_streak + 1 };
-        self.silent_streak = if audio_is_silent(signal) {
+        self.silent_streak = if audio_is_silent_at(signal, self.policy.silence_threshold_db) {
             self.silent_streak + 1
         } else {
             0
@@ -1306,8 +1803,9 @@ fn ladder_kbps(height: u32, fps: u32) -> u64 {
     ((base as f64) * scale * rate).round() as u64
 }
 
-/// The output the capture writes: a constant-frame-rate MP4 with H.264 video
-/// at the planned raster and bitrate, shaped by the active resource profile.
+/// The output the capture writes: a constant-frame-rate recording in the
+/// configured container, codec, rate control, keyframe interval, audio
+/// bitrate, and raster, shaped by the active resource profile.
 #[derive(Clone, Debug)]
 pub struct OutputPlan {
     /// The output width in pixels.
@@ -1318,11 +1816,11 @@ pub struct OutputPlan {
     pub fps: u32,
     /// The timing: always constant frame rate.
     pub timing: &'static str,
-    /// The container: always MP4.
+    /// The output container (`mp4`, `mkv`, `mov`).
     pub container: &'static str,
-    /// The codec: always H.264.
+    /// The output video codec (`h264`, `hevc`, `av1`).
     pub codec: &'static str,
-    /// The rate control: always constant bitrate.
+    /// The rate control mode (`cbr`, `vbr`, `crf`, `cqp`, `lossless`).
     pub rate_control: &'static str,
     /// The video bitrate in kbps (ladder floor or explicit override).
     pub bitrate_kbps: u64,
@@ -1332,6 +1830,8 @@ pub struct OutputPlan {
     pub bitrate_overridden: bool,
     /// The keyframe interval in seconds.
     pub keyframe_interval_seconds: u32,
+    /// The audio track encoding bitrate in kbps.
+    pub audio_bitrate_kbps: u32,
     /// The measured picture width the plan was built from.
     pub content_width: u32,
     /// The measured picture height the plan was built from.
@@ -1376,6 +1876,7 @@ impl OutputPlan {
             "ladder_bitrate_kbps": self.ladder_bitrate_kbps,
             "bitrate_overridden": self.bitrate_overridden,
             "keyframe_interval_seconds": self.keyframe_interval_seconds,
+            "audio_bitrate_kbps": self.audio_bitrate_kbps,
             "content_width": self.content_width,
             "content_height": self.content_height,
             "auto_upscale": self.auto_upscale,
@@ -1393,16 +1894,10 @@ impl OutputPlan {
     }
 }
 
-/// Build the output plan for one measured picture with full runtime controls.
-///
-/// When `auto_upscale` is true and `height_override` is absent, the height
-/// target is the smallest standard raster at or above the picture height so
-/// the plan never downscales. When `auto_upscale` is false and
-/// `height_override` is absent, the picture keeps its measured dimensions
-/// (rounded to even encoder-plane extents, scale = 1.0 when already even).
-/// `height_override` is honoured whenever it is at or above the picture
-/// height. `bitrate_override` replaces the computed ladder bitrate when set.
-pub fn build_output_plan(
+/// Build the output plan for one measured picture with full runtime format and
+/// resource controls.
+#[allow(clippy::too_many_arguments)]
+pub fn build_output_plan_with_format(
     content: (u32, u32),
     fps: u32,
     profile: ResourceProfile,
@@ -1410,13 +1905,47 @@ pub fn build_output_plan(
     height_override: Option<u32>,
     bitrate_override: Option<u32>,
     resources: ResourceOverrides,
+    format: OutputFormatOverrides,
 ) -> R<OutputPlan> {
     let (content_width, content_height) = content;
     if content_width == 0 || content_height == 0 {
         return Err("The measured picture is empty".to_owned());
     }
-    if fps == 0 {
-        return Err("The frame rate must be positive".to_owned());
+    if fps == 0 || fps > MAX_FPS {
+        return Err(format!(
+            "The frame rate {fps} is out of range; expected 1..={MAX_FPS}"
+        ));
+    }
+    if format.keyframe_interval_seconds == 0
+        || format.keyframe_interval_seconds > MAX_KEYFRAME_INTERVAL_SECONDS
+    {
+        return Err(format!(
+            "The keyframe_interval_seconds {} is out of range; expected 1..={MAX_KEYFRAME_INTERVAL_SECONDS}",
+            format.keyframe_interval_seconds
+        ));
+    }
+    if fps.checked_mul(format.keyframe_interval_seconds).is_none() {
+        return Err("keyframe_interval_seconds multiplied by fps overflows".to_owned());
+    }
+    if !(MIN_AUDIO_BITRATE_KBPS..=MAX_AUDIO_BITRATE_KBPS).contains(&format.audio_bitrate_kbps) {
+        return Err(format!(
+            "The audio_bitrate_kbps {} is out of range; expected {MIN_AUDIO_BITRATE_KBPS}..={MAX_AUDIO_BITRATE_KBPS}",
+            format.audio_bitrate_kbps
+        ));
+    }
+    if let Some(wanted) = height_override {
+        if wanted > MAX_OUTPUT_HEIGHT {
+            return Err(format!(
+                "The output_height {wanted} exceeds the maximum supported height {MAX_OUTPUT_HEIGHT}"
+            ));
+        }
+    }
+    if let Some(kbps) = bitrate_override {
+        if kbps > MAX_BITRATE_KBPS {
+            return Err(format!(
+                "The bitrate_kbps {kbps} exceeds the maximum supported bitrate {MAX_BITRATE_KBPS}"
+            ));
+        }
     }
     let height = match height_override {
         Some(wanted) if wanted >= content_height => wanted,
@@ -1430,17 +1959,31 @@ pub fn build_output_plan(
             .iter()
             .find(|raster| **raster >= content_height)
             .copied()
-            .unwrap_or_else(|| content_height.next_power_of_two()),
+            .unwrap_or_else(|| content_height.next_power_of_two().min(MAX_OUTPUT_HEIGHT)),
         None => content_height,
     };
-    let height = height.max(2) & !1;
-    let width = if height_override.is_none() && !auto_upscale {
+    let mut height = height.max(2) & !1;
+    let mut width = if height_override.is_none() && !auto_upscale {
         content_width.max(2) & !1
     } else {
         let scaled = f64::from(content_width) * f64::from(height) / f64::from(content_height);
+        if !scaled.is_finite() || scaled > f64::from(MAX_OUTPUT_HEIGHT * 2) {
+            return Err("Computed output width exceeds supported encoder raster limits".to_owned());
+        }
         (((scaled / 2.0).round()) as u32) * 2
     }
     .max(2);
+    // AV1 superblock coding requires multiples of 16; align upward so the
+    // output never downscales or crops the measured picture.
+    if format.codec == OutputCodec::Av1 {
+        width = ((width + 15) & !15).max(16);
+        height = ((height + 15) & !15).max(16);
+    }
+    if width.checked_mul(height).and_then(|p| p.checked_mul(4)).is_none() {
+        return Err(format!(
+            "Output raster {width}x{height} overflows pixel buffer size"
+        ));
+    }
     let scale = f64::from(height) / f64::from(content_height);
     let ladder = ladder_kbps(height, fps);
     let (bitrate_kbps, bitrate_overridden) = match bitrate_override {
@@ -1457,13 +2000,14 @@ pub fn build_output_plan(
         height,
         fps,
         timing: "cfr",
-        container: "mp4",
-        codec: "h264",
-        rate_control: "cbr",
+        container: format.container.name(),
+        codec: format.codec.name(),
+        rate_control: format.rate_control.name(),
         bitrate_kbps,
         ladder_bitrate_kbps: ladder,
         bitrate_overridden,
-        keyframe_interval_seconds: 2,
+        keyframe_interval_seconds: format.keyframe_interval_seconds,
+        audio_bitrate_kbps: format.audio_bitrate_kbps,
         content_width,
         content_height,
         auto_upscale,
@@ -1478,6 +2022,29 @@ pub fn build_output_plan(
         memory_uncapped: profile == ResourceProfile::Yolo,
         lookahead,
     })
+}
+
+/// Build the output plan for one measured picture using default codec/container
+/// format settings.
+pub fn build_output_plan(
+    content: (u32, u32),
+    fps: u32,
+    profile: ResourceProfile,
+    auto_upscale: bool,
+    height_override: Option<u32>,
+    bitrate_override: Option<u32>,
+    resources: ResourceOverrides,
+) -> R<OutputPlan> {
+    build_output_plan_with_format(
+        content,
+        fps,
+        profile,
+        auto_upscale,
+        height_override,
+        bitrate_override,
+        resources,
+        OutputFormatOverrides::default(),
+    )
 }
 
 /// Convenience wrapper building the automatic upscaling plan with profile defaults.
@@ -1996,23 +2563,35 @@ fn field_text(fields: &Map<String, Value>, key: &str) -> R<Option<String>> {
     }
 }
 
-/// Read one field of a request as a positive integer; None when absent.
+/// Read one field of a request as a positive 32-bit integer; None when absent.
+///
+/// Rejects zero, negative/fractional values, and any unsigned 64-bit value
+/// above `u32::MAX` instead of narrowing/wrapping.
 fn field_positive(fields: &Map<String, Value>, key: &str) -> R<Option<u32>> {
     match fields.get(key) {
         None => Ok(None),
         Some(value) => {
             let number = value
                 .as_u64()
-                .ok_or_else(|| format!("The {key} field must be a number"))?;
+                .ok_or_else(|| format!("The {key} field must be a positive integer"))?;
             if number == 0 {
                 return Err(format!("The {key} field must be positive"));
             }
-            Ok(Some(number as u32))
+            let narrowed = u32::try_from(number).map_err(|_| {
+                format!(
+                    "The {key} field value {number} exceeds the maximum supported value {}",
+                    u32::MAX
+                )
+            })?;
+            Ok(Some(narrowed))
         }
     }
 }
 
-/// Read one field of a request as a non-negative integer; None when absent.
+/// Read one field of a request as a non-negative 32-bit integer; None when absent.
+///
+/// Rejects negative/fractional values and any unsigned 64-bit value above
+/// `u32::MAX` instead of clamping or wrapping.
 fn field_non_negative(fields: &Map<String, Value>, key: &str) -> R<Option<u32>> {
     match fields.get(key) {
         None => Ok(None),
@@ -2020,12 +2599,18 @@ fn field_non_negative(fields: &Map<String, Value>, key: &str) -> R<Option<u32>> 
             let number = value
                 .as_u64()
                 .ok_or_else(|| format!("The {key} field must be a non-negative integer"))?;
-            Ok(Some(number.min(u64::from(u32::MAX)) as u32))
+            let narrowed = u32::try_from(number).map_err(|_| {
+                format!(
+                    "The {key} field value {number} exceeds the maximum supported value {}",
+                    u32::MAX
+                )
+            })?;
+            Ok(Some(narrowed))
         }
     }
 }
 
-/// Read one field of a request as a fraction; None when absent.
+/// Read one field of a request as a finite fraction in `[0.0, 1.0]`; None when absent.
 fn field_fraction(fields: &Map<String, Value>, key: &str) -> R<Option<f32>> {
     match fields.get(key) {
         None => Ok(None),
@@ -2033,9 +2618,63 @@ fn field_fraction(fields: &Map<String, Value>, key: &str) -> R<Option<f32>> {
             let number = value
                 .as_f64()
                 .ok_or_else(|| format!("The {key} field must be a number"))?;
+            if !number.is_finite() || !(0.0..=1.0).contains(&number) {
+                return Err(format!(
+                    "The {key} field value {number} must be between 0.0 and 1.0"
+                ));
+            }
             Ok(Some(number as f32))
         }
     }
+}
+
+/// Read one field of a request as a finite floating-point number within `[min, max]`.
+fn field_finite_f32(
+    fields: &Map<String, Value>,
+    key: &str,
+    min: f64,
+    max: f64,
+) -> R<Option<f32>> {
+    match fields.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let number = value
+                .as_f64()
+                .ok_or_else(|| format!("The {key} field must be a number"))?;
+            if !number.is_finite() || !(min..=max).contains(&number) {
+                return Err(format!(
+                    "The {key} field value {number} must be between {min} and {max}"
+                ));
+            }
+            Ok(Some(number as f32))
+        }
+    }
+}
+
+/// Validate a frame rate against safe clock/timescale bounds.
+fn validate_fps(fps: u32) -> R<u32> {
+    if fps == 0 || fps > MAX_FPS {
+        return Err(format!(
+            "The fps value {fps} is out of range; expected 1..={MAX_FPS}"
+        ));
+    }
+    Ok(fps)
+}
+
+/// Validate a duration in seconds against millisecond clock and frame-count
+/// overflow bounds (`seconds * 1000` and `seconds * fps` must both fit in u32).
+fn validate_duration_seconds(key: &str, seconds: u32, fps: u32) -> R<u32> {
+    if seconds > MAX_DURATION_SECONDS || seconds.checked_mul(1000).is_none() {
+        return Err(format!(
+            "The {key} value {seconds} exceeds the maximum supported duration {MAX_DURATION_SECONDS} seconds"
+        ));
+    }
+    seconds.checked_mul(fps).ok_or_else(|| {
+        format!(
+            "The {key} value {seconds} multiplied by fps {fps} overflows the maximum frame count"
+        )
+    })?;
+    Ok(seconds)
 }
 
 /// Parse a pinned region of the form `x,y,width,height`.
@@ -2051,15 +2690,21 @@ fn parse_region(text: &str) -> R<Rect> {
             .parse()
             .map_err(|_| format!("The region {text:?} carries a non-numeric part"))?;
     }
+    if numbers[0] < 0 || numbers[1] < 0 {
+        return Err("The region coordinates must be non-negative".to_owned());
+    }
     if numbers[2] <= 0 || numbers[3] <= 0 {
         return Err("The region must carry positive extents".to_owned());
     }
-    Ok(Rect::new(
-        numbers[0].max(0) as i32,
-        numbers[1].max(0) as i32,
-        numbers[2] as u32,
-        numbers[3] as u32,
-    ))
+    let x = i32::try_from(numbers[0])
+        .map_err(|_| "The region x coordinate exceeds supported range".to_owned())?;
+    let y = i32::try_from(numbers[1])
+        .map_err(|_| "The region y coordinate exceeds supported range".to_owned())?;
+    let width = u32::try_from(numbers[2])
+        .map_err(|_| "The region width exceeds supported range".to_owned())?;
+    let height = u32::try_from(numbers[3])
+        .map_err(|_| "The region height exceeds supported range".to_owned())?;
+    Ok(Rect::new(x, y, width, height))
 }
 
 /// The pinned target spec one request carries.
@@ -2113,6 +2758,31 @@ fn policy_for(mode: ModeSelection, fields: &Map<String, Value>) -> R<AutomationP
     if let Ok(value) = registry.get_float(MIN_AREA_FRACTION_KEY) {
         policy.min_area_fraction = value as f32;
     }
+    if let Ok(value) = registry.get_float(MOTION_THRESHOLD_KEY) {
+        policy.motion_threshold = value as f32;
+    }
+    if let Ok(value) = registry.get_float(SILENCE_THRESHOLD_DB_KEY) {
+        policy.silence_threshold_db = value as f32;
+    }
+    if let Ok(value) = registry.get_int(CONTENT_START_STREAK_KEY) {
+        if let Ok(v) = u32::try_from(value) {
+            if v > 0 {
+                policy.content_start_streak = v;
+            }
+        }
+    }
+    if let Ok(value) = registry.get_int(CONTENT_END_STREAK_KEY) {
+        if let Ok(v) = u32::try_from(value) {
+            if v > 0 {
+                policy.content_end_streak = v;
+            }
+        }
+    }
+    if let Ok(value) = registry.get_int(STOP_AFTER_SECONDS_KEY) {
+        if let Ok(v) = u32::try_from(value) {
+            policy.stop_after_seconds = v;
+        }
+    }
     if let Some(text) = field_text(fields, "resource_profile")? {
         // The profile is validated here so a bad name is refused before any
         // frame is read.
@@ -2122,13 +2792,30 @@ fn policy_for(mode: ModeSelection, fields: &Map<String, Value>) -> R<AutomationP
         let number = value
             .as_u64()
             .ok_or("The black_luma field must be a number")?;
-        policy.black_luma = (number as u64).min(255) as u8;
+        if number > 255 {
+            return Err(format!(
+                "The black_luma field value {number} exceeds the maximum luma 255"
+            ));
+        }
+        policy.black_luma = number as u8;
     }
     if let Some(value) = field_fraction(fields, "min_area_fraction")? {
         policy.min_area_fraction = value;
     }
     if let Some(value) = field_fraction(fields, "motion_threshold")? {
         policy.motion_threshold = value;
+    }
+    if let Some(value) = field_finite_f32(fields, "silence_threshold_db", -120.0, 0.0)? {
+        policy.silence_threshold_db = value;
+    }
+    if let Some(value) = field_positive(fields, "content_start_streak")? {
+        policy.content_start_streak = value;
+    }
+    if let Some(value) = field_positive(fields, "content_end_streak")? {
+        policy.content_end_streak = value;
+    }
+    if let Some(value) = field_non_negative(fields, "stop_after_seconds")? {
+        policy.stop_after_seconds = value;
     }
     for (key, target) in [
         ("auto_start", &mut policy.auto_start),
@@ -2159,6 +2846,91 @@ fn resource_profile_for(fields: &Map<String, Value>) -> R<ResourceProfile> {
         Some(text) => ResourceProfile::parse(&text),
         None => Ok(ResourceProfile::Standard),
     }
+}
+
+/// Runtime accelerator policy resolved from saved settings under explicit
+/// request field (`accelerators`), defaulting to `Auto` (hardware enabled by
+/// default without opt-in).
+fn accelerator_policy_for(fields: &Map<String, Value>) -> R<AcceleratorPolicy> {
+    if let Some(text) = field_text(fields, "accelerators")? {
+        return AcceleratorPolicy::parse(&text);
+    }
+    match crate::engine_cli::runtime_settings()
+        .ok()
+        .and_then(|registry| registry.get_text(ACCELERATORS_KEY).ok())
+        .filter(|text| !text.trim().is_empty())
+    {
+        Some(text) => AcceleratorPolicy::parse(&text),
+        None => Ok(AcceleratorPolicy::Auto),
+    }
+}
+
+/// Runtime output format overrides resolved from saved settings under explicit
+/// request fields (`codec`, `container`, `rate_control`,
+/// `keyframe_interval_seconds`, `audio_bitrate_kbps`).
+fn output_format_for(fields: &Map<String, Value>) -> R<OutputFormatOverrides> {
+    let mut format = OutputFormatOverrides::default();
+    if let Ok(registry) = crate::engine_cli::runtime_settings() {
+        if let Ok(text) = registry.get_text(CODEC_KEY) {
+            if !text.trim().is_empty() {
+                format.codec = OutputCodec::parse(&text)?;
+            }
+        }
+        if let Ok(text) = registry.get_text(CONTAINER_KEY) {
+            if !text.trim().is_empty() {
+                format.container = OutputContainer::parse(&text)?;
+            }
+        }
+        if let Ok(text) = registry.get_text(RATE_CONTROL_KEY) {
+            if !text.trim().is_empty() {
+                format.rate_control = OutputRateControl::parse(&text)?;
+            }
+        }
+        if let Ok(v) = registry.get_int(KEYFRAME_INTERVAL_SECONDS_KEY) {
+            if let Ok(u) = u32::try_from(v) {
+                if u > 0 {
+                    format.keyframe_interval_seconds = u;
+                }
+            }
+        }
+        if let Ok(v) = registry.get_int(AUDIO_BITRATE_KBPS_KEY) {
+            if let Ok(u) = u32::try_from(v) {
+                if u > 0 {
+                    format.audio_bitrate_kbps = u;
+                }
+            }
+        }
+    }
+    if let Some(text) = field_text(fields, "codec")? {
+        format.codec = OutputCodec::parse(&text)?;
+    }
+    if let Some(text) = field_text(fields, "container")? {
+        format.container = OutputContainer::parse(&text)?;
+    }
+    if let Some(text) = field_text(fields, "rate_control")? {
+        format.rate_control = OutputRateControl::parse(&text)?;
+    }
+    if let Some(v) = field_positive(fields, "keyframe_interval_seconds")? {
+        format.keyframe_interval_seconds = v;
+    }
+    if let Some(v) = field_positive(fields, "audio_bitrate_kbps")? {
+        format.audio_bitrate_kbps = v;
+    }
+    if format.keyframe_interval_seconds == 0
+        || format.keyframe_interval_seconds > MAX_KEYFRAME_INTERVAL_SECONDS
+    {
+        return Err(format!(
+            "The keyframe_interval_seconds value {} is out of range; expected 1..={MAX_KEYFRAME_INTERVAL_SECONDS}",
+            format.keyframe_interval_seconds
+        ));
+    }
+    if !(MIN_AUDIO_BITRATE_KBPS..=MAX_AUDIO_BITRATE_KBPS).contains(&format.audio_bitrate_kbps) {
+        return Err(format!(
+            "The audio_bitrate_kbps value {} is out of range; expected {MIN_AUDIO_BITRATE_KBPS}..={MAX_AUDIO_BITRATE_KBPS}",
+            format.audio_bitrate_kbps
+        ));
+    }
+    Ok(format)
 }
 
 /// Runtime resource overrides resolved from saved settings under explicit
@@ -2223,19 +2995,42 @@ fn measure_bars(frames: &[Frame], scan: &BarScan) -> (BarInsets, BarInsets, BarI
 
 /// Open and measure a source file or live desktop target once, returning the
 /// measured frames, optional live target, optional still-open source decoder,
-/// source format label, and detected source frame rate.
-fn open_and_measure(
+/// source format label, detected source frame rate, and optional memory lease
+/// covering the measured capture frames when a budget is active.
+fn open_and_measure_budgeted(
     source: Option<&Path>,
     spec: &TargetSpec,
     policy: &AutomationPolicy,
+    budget: Option<(&BudgetPolicy, bool)>,
 ) -> R<(
     Vec<Frame>,
     Option<LockedTarget>,
     Option<SourceDecoder>,
     Option<&'static str>,
     u32,
+    Vec<DispatchLease>,
 )> {
     let scan = policy.bar_scan();
+    let mut leases = Vec::new();
+    let reserve_frame = |frame: &Frame, leases: &mut Vec<DispatchLease>| -> R<()> {
+        if let Some((policy_budget, is_yolo)) = budget {
+            if !is_yolo {
+                let frame_bytes = u64::from(frame.width)
+                    .saturating_mul(u64::from(frame.height))
+                    .saturating_mul(4);
+                let lease =
+                    crate::memory_budget::reserve_dispatch(policy_budget, frame_bytes, None)
+                        .map_err(|err| {
+                            format!(
+                                "Measurement capture frame ({}x{}, {frame_bytes} bytes) exceeds active memory budget: {err}",
+                                frame.width, frame.height
+                            )
+                        })?;
+                leases.push(lease);
+            }
+        }
+        Ok(())
+    };
     if let Some(path) = source {
         let mut decoder = SourceDecoder::open(path)?;
         let format = decoder.format_name();
@@ -2243,14 +3038,17 @@ fn open_and_measure(
         let mut frames = Vec::new();
         while frames.len() < MEASURE_FRAMES {
             match decoder.next_frame()? {
-                Some(frame) => frames.push(frame),
+                Some(frame) => {
+                    reserve_frame(&frame, &mut leases)?;
+                    frames.push(frame);
+                }
                 None => break,
             }
         }
         if frames.is_empty() {
             return Err(format!("The source {} holds no pictures", path.display()));
         }
-        return Ok((frames, None, Some(decoder), Some(format), source_fps));
+        return Ok((frames, None, Some(decoder), Some(format), source_fps, leases));
     }
     let (monitors, windows) = enumerate_desktop()?;
     let sample = |rect: Rect| -> Option<Frame> {
@@ -2270,7 +3068,10 @@ fn open_and_measure(
                 index as u64 * 33,
                 grabbed.bgra,
             ) {
-                Ok(frame) => frames.push(frame),
+                Ok(frame) => {
+                    reserve_frame(&frame, &mut leases)?;
+                    frames.push(frame);
+                }
                 Err(_) => break,
             },
             Err(_) => break,
@@ -2282,7 +3083,1138 @@ fn open_and_measure(
             target.display_id
         ));
     }
-    Ok((frames, Some(target), None, None, 30))
+    Ok((frames, Some(target), None, None, 30, leases))
+}
+
+fn open_and_measure(
+    source: Option<&Path>,
+    spec: &TargetSpec,
+    policy: &AutomationPolicy,
+) -> R<(
+    Vec<Frame>,
+    Option<LockedTarget>,
+    Option<SourceDecoder>,
+    Option<&'static str>,
+    u32,
+)> {
+    let (frames, target, decoder, format, fps, _leases) =
+        open_and_measure_budgeted(source, spec, policy, None)?;
+    Ok((frames, target, decoder, format, fps))
+}
+
+// ---------------------------------------------------------------------------
+// Source audio capture, RMS observation, and streaming AAC encoding
+// ---------------------------------------------------------------------------
+
+enum AudioSource {
+    None,
+    File {
+        samples: Vec<f32>,
+        sample_rate: u32,
+        channels: usize,
+        _lease: Option<DispatchLease>,
+    },
+    #[cfg(target_os = "linux")]
+    LivePipeWire {
+        capture: disc_os_ffi::audio_desktop::DesktopCapture,
+        sample_rate: u32,
+        channels: usize,
+    },
+    #[cfg(target_os = "linux")]
+    LiveLinux {
+        capture: disc_os_ffi::audio_linux::LinuxAudioCapture,
+        sample_rate: u32,
+        channels: usize,
+    },
+}
+
+impl AudioSource {
+    fn open_for_file(
+        path: &Path,
+        budget: &BudgetPolicy,
+        is_yolo: bool,
+    ) -> Self {
+        let Ok(mut reader) = crate::footage::PrecisionVideoReader::open(path, 2) else {
+            return AudioSource::None;
+        };
+        if reader.header().audio_tracks == 0 {
+            return AudioSource::None;
+        }
+        let budget_cap = if is_yolo {
+            None
+        } else {
+            Some((budget.system_ceiling() / 4).max(16 * 1024 * 1024))
+        };
+        let Ok((soundtrack, _peak)) = reader.read_audio_track(0, budget_cap) else {
+            return AudioSource::None;
+        };
+        if soundtrack.samples.is_empty() || soundtrack.channels == 0 || soundtrack.sample_rate == 0
+        {
+            return AudioSource::None;
+        }
+        let bytes = (soundtrack.samples.len() * std::mem::size_of::<f32>()) as u64;
+        let lease = if is_yolo {
+            None
+        } else {
+            match crate::memory_budget::reserve_dispatch(budget, bytes, None) {
+                Ok(lease) => Some(lease),
+                Err(_) => return AudioSource::None,
+            }
+        };
+        AudioSource::File {
+            samples: soundtrack.samples,
+            sample_rate: soundtrack.sample_rate,
+            channels: soundtrack.channels,
+            _lease: lease,
+        }
+    }
+
+    fn probe_file_audio_info(path: &Path) -> Option<(u32, usize)> {
+        let mut reader = crate::footage::PrecisionVideoReader::open(path, 2).ok()?;
+        if reader.header().audio_tracks == 0 {
+            return None;
+        }
+        let (soundtrack, _) = reader.read_audio_track(0, None).ok()?;
+        if soundtrack.samples.is_empty() || soundtrack.channels == 0 || soundtrack.sample_rate == 0
+        {
+            return None;
+        }
+        Some((soundtrack.sample_rate, soundtrack.channels))
+    }
+
+    fn open_live(is_yolo: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(devices) = disc_os_ffi::audio_desktop::enumerate() {
+                if let Some(monitor) = devices
+                    .iter()
+                    .find(|d| {
+                        d.kind == disc_os_ffi::audio_desktop::DeviceKind::Monitor && d.is_default
+                    })
+                    .or_else(|| {
+                        devices
+                            .iter()
+                            .find(|d| d.kind == disc_os_ffi::audio_desktop::DeviceKind::Monitor)
+                    })
+                {
+                    let limit = if is_yolo {
+                        None
+                    } else {
+                        Some(48_000 * 2 * 2)
+                    };
+                    if let Ok(capture) =
+                        disc_os_ffi::audio_desktop::DesktopCapture::open(&[monitor.node_id], limit)
+                    {
+                        let sample_rate = capture.sample_rate().max(8_000);
+                        let channels = usize::from(capture.channels().max(1));
+                        return AudioSource::LivePipeWire {
+                            capture,
+                            sample_rate,
+                            channels,
+                        };
+                    }
+                }
+            }
+            if let Some(capture) =
+                disc_os_ffi::audio_linux::LinuxAudioCapture::open_loopback_channels(2)
+            {
+                let channels = usize::from(capture.channels().max(1));
+                return AudioSource::LiveLinux {
+                    capture,
+                    sample_rate: 48_000,
+                    channels,
+                };
+            }
+        }
+        let _ = is_yolo;
+        AudioSource::None
+    }
+
+    fn kind_label(&self) -> &'static str {
+        match self {
+            AudioSource::None => "none",
+            AudioSource::File { .. } => "source_track",
+            #[cfg(target_os = "linux")]
+            AudioSource::LivePipeWire { .. } | AudioSource::LiveLinux { .. } => "desktop_loopback",
+        }
+    }
+
+    fn format(&self) -> Option<(u32, usize)> {
+        match self {
+            AudioSource::None => None,
+            AudioSource::File {
+                sample_rate,
+                channels,
+                ..
+            } => Some((*sample_rate, *channels)),
+            #[cfg(target_os = "linux")]
+            AudioSource::LivePipeWire {
+                sample_rate,
+                channels,
+                ..
+            }
+            | AudioSource::LiveLinux {
+                sample_rate,
+                channels,
+                ..
+            } => Some((*sample_rate, *channels)),
+        }
+    }
+
+    fn window_for_frame(&mut self, pts_ms: u64, step_ms: u64) -> Option<Vec<f32>> {
+        match self {
+            AudioSource::None => None,
+            AudioSource::File {
+                samples,
+                sample_rate,
+                channels,
+                ..
+            } => {
+                let ch = (*channels).max(1);
+                let sr = u128::from(*sample_rate);
+                let start_frame = ((u128::from(pts_ms) * sr) / 1000) as usize;
+                let end_frame = ((u128::from(pts_ms.saturating_add(step_ms)) * sr) / 1000) as usize;
+                let start_idx = start_frame.saturating_mul(ch);
+                let end_idx = end_frame.saturating_mul(ch).min(samples.len());
+                if start_idx >= samples.len() || start_idx >= end_idx {
+                    None
+                } else {
+                    Some(samples[start_idx..end_idx].to_vec())
+                }
+            }
+            #[cfg(target_os = "linux")]
+            AudioSource::LivePipeWire { capture, .. } => match capture.read() {
+                Ok(pcm) if !pcm.is_empty() => Some(pcm),
+                _ => None,
+            },
+            #[cfg(target_os = "linux")]
+            AudioSource::LiveLinux { capture, .. } => {
+                let (_ch, bytes) = capture.read_multichannel_48k_pcm();
+                if bytes.len() < 2 {
+                    return None;
+                }
+                let mut pcm = Vec::with_capacity(bytes.len() / 2);
+                for pair in bytes.chunks_exact(2) {
+                    let s = i16::from_le_bytes([pair[0], pair[1]]);
+                    pcm.push(f32::from(s) / 32768.0);
+                }
+                Some(pcm)
+            }
+        }
+    }
+}
+
+struct AudioEncoderState {
+    stream: AacPcmStream,
+    source_label: &'static str,
+    source_rate: u32,
+    source_channels: usize,
+    target_rate: u32,
+    target_channels: u16,
+    bitrate_kbps: u32,
+    samples_encoded: u64,
+    frames_written: u64,
+    rms_sum: f64,
+    rms_count: u64,
+    peak_rms_db: Option<f32>,
+    silent_frames: u64,
+}
+
+impl AudioEncoderState {
+    fn new(
+        source_label: &'static str,
+        source_rate: u32,
+        source_channels: usize,
+        bitrate_kbps: u32,
+    ) -> Self {
+        let target_rate = AacEncoder::nearest_sample_rate(source_rate);
+        let target_channels: u16 = match source_channels {
+            1 | 2 | 3 | 4 | 5 | 6 | 8 => source_channels as u16,
+            _ => 2,
+        };
+        let encoder = AacEncoder::new(target_rate, target_channels, bitrate_kbps);
+        Self {
+            stream: AacPcmStream::new(encoder),
+            source_label,
+            source_rate,
+            source_channels,
+            target_rate,
+            target_channels,
+            bitrate_kbps,
+            samples_encoded: 0,
+            frames_written: 0,
+            rms_sum: 0.0,
+            rms_count: 0,
+            peak_rms_db: None,
+            silent_frames: 0,
+        }
+    }
+
+    fn record_rms(&mut self, rms_db: f32, silence_threshold_db: f32) {
+        self.rms_sum += f64::from(rms_db);
+        self.rms_count += 1;
+        self.peak_rms_db = Some(match self.peak_rms_db {
+            Some(prev) => prev.max(rms_db),
+            None => rms_db,
+        });
+        if rms_db > -199.0 && rms_db <= silence_threshold_db {
+            self.silent_frames += 1;
+        }
+    }
+
+    fn audio_specific_config(&self) -> [u8; 2] {
+        self.stream.audio_specific_config()
+    }
+
+    fn encode_f32(&mut self, pcm_f32: &[f32]) -> Vec<crate::media_pipeline::aac::EncodedAudioFrame> {
+        if pcm_f32.is_empty() {
+            return Vec::new();
+        }
+        let src_ch = self.source_channels.max(1);
+        let dst_ch = usize::from(self.target_channels);
+        let frames = pcm_f32.len() / src_ch;
+        if frames == 0 {
+            return Vec::new();
+        }
+        let mut i16_buf = Vec::with_capacity(frames * dst_ch);
+        if src_ch == dst_ch {
+            for &s in &pcm_f32[..frames * src_ch] {
+                i16_buf.push((f64::from(s.clamp(-1.0, 1.0)) * 32767.0).round() as i16);
+            }
+        } else {
+            for f in 0..frames {
+                let base = f * src_ch;
+                let left = pcm_f32[base];
+                let right = if src_ch > 1 { pcm_f32[base + 1] } else { left };
+                i16_buf.push((f64::from(left.clamp(-1.0, 1.0)) * 32767.0).round() as i16);
+                if dst_ch > 1 {
+                    i16_buf.push((f64::from(right.clamp(-1.0, 1.0)) * 32767.0).round() as i16);
+                }
+            }
+        }
+        let resampled = if self.source_rate != self.target_rate {
+            crate::media_pipeline::aac::resample_pcm_i16(
+                &i16_buf,
+                dst_ch,
+                self.source_rate,
+                self.target_rate,
+            )
+        } else {
+            i16_buf
+        };
+        self.samples_encoded += (resampled.len() / dst_ch) as u64;
+        self.stream.push(&resampled)
+    }
+
+    fn finish(&mut self) -> Vec<crate::media_pipeline::aac::EncodedAudioFrame> {
+        self.stream.finish()
+    }
+
+    fn to_json(&self) -> Value {
+        let mean_rms_db = if self.rms_count > 0 {
+            Some(((self.rms_sum / self.rms_count as f64) * 100.0).round() / 100.0)
+        } else {
+            None
+        };
+        json!({
+            "present": true,
+            "source": self.source_label,
+            "codec": "aac",
+            "sample_rate": self.target_rate,
+            "channels": self.target_channels,
+            "bitrate_kbps": self.bitrate_kbps,
+            "samples_encoded": self.samples_encoded,
+            "frames_written": self.frames_written,
+            "mean_rms_db": mean_rms_db,
+            "peak_rms_db": self.peak_rms_db.map(|v| (f64::from(v) * 100.0).round() / 100.0),
+            "silent_frames": self.silent_frames,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hardware + CPU video encoders and streaming container writers
+// ---------------------------------------------------------------------------
+
+fn yuv420p_to_nv12(y: &[u8], u: &[u8], v: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let y_len = width * height;
+    let uv_len = (width / 2) * (height / 2);
+    let mut out = Vec::with_capacity(y_len + uv_len * 2);
+    out.extend_from_slice(&y[..y_len.min(y.len())]);
+    if out.len() < y_len {
+        out.resize(y_len, 16);
+    }
+    for i in 0..uv_len {
+        out.push(u.get(i).copied().unwrap_or(128));
+        out.push(v.get(i).copied().unwrap_or(128));
+    }
+    out
+}
+
+enum ActiveVideoEncoder {
+    CpuH264 {
+        encoder: RealH264Encoder,
+        qp_min: u8,
+        qp_max: u8,
+    },
+    CpuHevc {
+        encoder: crate::legacy_footage::hevc::HevcPrecisionIntraEncoder,
+        qp_min: u8,
+        qp_max: u8,
+    },
+    CpuAv1 {
+        encoder: RealAv1Encoder,
+    },
+    #[cfg(target_os = "linux")]
+    HwNvenc {
+        encoder: disc_os_ffi::media_linux::NvencLiveVideoEncoder,
+        config_record: Vec<u8>,
+        codec: OutputCodec,
+    },
+    #[cfg(target_os = "linux")]
+    HwVulkan {
+        encoder: disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder,
+        config_record: Vec<u8>,
+        codec: OutputCodec,
+    },
+    #[cfg(target_os = "linux")]
+    HwVaapi {
+        encoder: disc_os_ffi::media_linux::VaapiLiveVideoEncoder,
+        config_record: Vec<u8>,
+        codec: OutputCodec,
+    },
+}
+
+struct EncodedVideoPacket {
+    sample: Vec<u8>,
+    keyframe: bool,
+    threads: usize,
+    elapsed_us: u64,
+}
+
+impl ActiveVideoEncoder {
+    fn open(
+        plan: &OutputPlan,
+        format: OutputFormatOverrides,
+        accel_policy: AcceleratorPolicy,
+        fallbacks: &mut Vec<String>,
+    ) -> R<Self> {
+        let gop = plan
+            .fps
+            .saturating_mul(plan.keyframe_interval_seconds)
+            .max(1);
+        let br_kbps = (plan.bitrate_kbps as u32).max(1);
+
+        // Try compatible hardware media encoders by default when allowed and
+        // measurement proves they produce a valid bitstream & config record.
+        #[cfg(target_os = "linux")]
+        if accel_policy.allows_media() && format.rate_control != OutputRateControl::Lossless {
+            use disc_os_ffi::media_linux::{
+                NvencLiveVideoEncoder, PixelFormat, VaapiLiveVideoEncoder, VideoCodec,
+            };
+            let hw_codec = match format.codec {
+                OutputCodec::H264 => VideoCodec::H264,
+                OutputCodec::Hevc => VideoCodec::Hevc,
+                OutputCodec::Av1 => VideoCodec::Av1,
+            };
+            let min_cfg_len = match format.codec {
+                OutputCodec::Av1 => 4usize,
+                OutputCodec::H264 | OutputCodec::Hevc => 11usize,
+            };
+            fn probe_hw<E>(
+                enc: &mut E,
+                width: u32,
+                height: u32,
+                fps: u32,
+                min_cfg_len: usize,
+                initial: Option<Vec<u8>>,
+                encode_fn: impl Fn(
+                    &mut E,
+                    &[u8],
+                    u64,
+                    u64,
+                    bool,
+                ) -> R<Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>>,
+                flush_fn: impl Fn(&mut E) -> R<Vec<disc_os_ffi::h264_annexb::EncodedVideoFrame>>,
+            ) -> Option<Vec<u8>> {
+                if let Some(cfg) = initial.filter(|c| c.len() >= min_cfg_len) {
+                    return Some(cfg);
+                }
+                let y_len = (width as usize) * (height as usize);
+                let mut probe_nv12 = vec![16u8; y_len + y_len / 2];
+                probe_nv12[y_len..].fill(128);
+                let dur_us = (1_000_000u64 / u64::from(fps.max(1))).max(1);
+                for i in 0..4u64 {
+                    if let Ok(frames) = encode_fn(enc, &probe_nv12, i * dur_us, dur_us, i == 0) {
+                        if let Some(cfg) = frames
+                            .into_iter()
+                            .find_map(|fr| fr.config_record)
+                            .filter(|c| c.len() >= min_cfg_len)
+                        {
+                            return Some(cfg);
+                        }
+                    }
+                }
+                flush_fn(enc).ok().and_then(|frames| {
+                    frames
+                        .into_iter()
+                        .find_map(|fr| fr.config_record)
+                        .filter(|c| c.len() >= min_cfg_len)
+                })
+            }
+
+            // 1. NVIDIA NVENC
+            if let Ok(mut enc) = NvencLiveVideoEncoder::open_codec(
+                hw_codec,
+                PixelFormat::Nv12,
+                plan.width,
+                plan.height,
+                plan.fps,
+                br_kbps,
+                gop,
+            ) {
+                let initial = enc.config_record();
+                if let Some(cfg) = probe_hw(
+                    &mut enc,
+                    plan.width,
+                    plan.height,
+                    plan.fps,
+                    min_cfg_len,
+                    initial,
+                    |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                    |e| e.flush_frames(),
+                ) {
+                    drop(enc);
+                    if let Ok(fresh) = NvencLiveVideoEncoder::open_codec(
+                        hw_codec,
+                        PixelFormat::Nv12,
+                        plan.width,
+                        plan.height,
+                        plan.fps,
+                        br_kbps,
+                        gop,
+                    ) {
+                        return Ok(ActiveVideoEncoder::HwNvenc {
+                            encoder: fresh,
+                            config_record: cfg,
+                            codec: format.codec,
+                        });
+                    }
+                }
+            }
+
+            // 2. Vulkan Video
+            if let Ok(mut enc) = disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                hw_codec,
+                PixelFormat::Nv12,
+                plan.width,
+                plan.height,
+                plan.fps,
+                br_kbps,
+                gop,
+            ) {
+                if let Some(cfg) = probe_hw(
+                    &mut enc,
+                    plan.width,
+                    plan.height,
+                    plan.fps,
+                    min_cfg_len,
+                    None,
+                    |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                    |e| e.flush_frames(),
+                ) {
+                    drop(enc);
+                    if let Ok(fresh) =
+                        disc_os_ffi::vulkan_video::VulkanVideoLiveEncoder::open_codec(
+                            hw_codec,
+                            PixelFormat::Nv12,
+                            plan.width,
+                            plan.height,
+                            plan.fps,
+                            br_kbps,
+                            gop,
+                        )
+                    {
+                        return Ok(ActiveVideoEncoder::HwVulkan {
+                            encoder: fresh,
+                            config_record: cfg,
+                            codec: format.codec,
+                        });
+                    }
+                }
+            }
+
+            // 3. VA-API
+            if let Ok(mut enc) = VaapiLiveVideoEncoder::open_codec(
+                hw_codec,
+                PixelFormat::Nv12,
+                plan.width,
+                plan.height,
+                plan.fps,
+                br_kbps,
+                gop,
+            ) {
+                if let Some(cfg) = probe_hw(
+                    &mut enc,
+                    plan.width,
+                    plan.height,
+                    plan.fps,
+                    min_cfg_len,
+                    None,
+                    |e, nv, pts, dur, k| e.encode_frame(nv, pts, dur, k),
+                    |e| e.flush_frames(),
+                ) {
+                    drop(enc);
+                    if let Ok(fresh) = VaapiLiveVideoEncoder::open_codec(
+                        hw_codec,
+                        PixelFormat::Nv12,
+                        plan.width,
+                        plan.height,
+                        plan.fps,
+                        br_kbps,
+                        gop,
+                    ) {
+                        return Ok(ActiveVideoEncoder::HwVaapi {
+                            encoder: fresh,
+                            config_record: cfg,
+                            codec: format.codec,
+                        });
+                    }
+                }
+            }
+            fallbacks.push(format!(
+                "No compatible hardware {} encoder verified on host; falling back to owned CPU encoder",
+                format.codec.name()
+            ));
+        } else if accel_policy.allows_media() && format.rate_control == OutputRateControl::Lossless
+        {
+            fallbacks.push(
+                "Lossless rate control requires owned CPU encoder; hardware media encoder bypassed"
+                    .to_owned(),
+            );
+        }
+
+        // Owned deterministic CPU encoder fallback for H.264 / HEVC / AV1.
+        match format.codec {
+            OutputCodec::H264 => {
+                let mut encoder_cfg = H264EncoderConfig::new(
+                    plan.width as usize,
+                    plan.height as usize,
+                    plan.fps,
+                    br_kbps,
+                );
+                encoder_cfg.rate_control = format.rate_control.to_encoder_mode();
+                encoder_cfg.max_bitrate_kbps = match format.rate_control {
+                    OutputRateControl::Cbr => Some(br_kbps),
+                    OutputRateControl::Vbr => Some(br_kbps.saturating_mul(3) / 2),
+                    _ => None,
+                };
+                encoder_cfg.keyframe_interval = gop;
+                encoder_cfg.qp_max = 51;
+                let qp_min = encoder_cfg.qp_min;
+                let qp_max = encoder_cfg.qp_max;
+                Ok(ActiveVideoEncoder::CpuH264 {
+                    encoder: RealH264Encoder::with_config(encoder_cfg),
+                    qp_min,
+                    qp_max,
+                })
+            }
+            OutputCodec::Hevc => {
+                let max_br = match format.rate_control {
+                    OutputRateControl::Cbr => Some(br_kbps),
+                    OutputRateControl::Vbr => Some(br_kbps.saturating_mul(3) / 2),
+                    _ => None,
+                };
+                let encoder = crate::legacy_footage::hevc::HevcPrecisionIntraEncoder::with_rate_control(
+                    plan.width as usize,
+                    plan.height as usize,
+                    (plan.fps, 1),
+                    8,
+                    disc_library::time_remap::ChromaSubsampling::Yuv420,
+                    disc_library::time_remap::ColorMetadata::default(),
+                    br_kbps,
+                    max_br,
+                    format.rate_control.to_encoder_mode(),
+                )?;
+                Ok(ActiveVideoEncoder::CpuHevc {
+                    encoder,
+                    qp_min: 10,
+                    qp_max: 51,
+                })
+            }
+            OutputCodec::Av1 => {
+                let base_q = format
+                    .rate_control
+                    .av1_base_q_idx(plan.bitrate_kbps, plan.width, plan.height, plan.fps);
+                let tile_cols_log2 = if plan.workers >= 4 {
+                    2
+                } else if plan.workers >= 2 {
+                    1
+                } else {
+                    0
+                };
+                let encoder = RealAv1Encoder::new(
+                    plan.width as usize,
+                    plan.height as usize,
+                    plan.fps,
+                    base_q,
+                    tile_cols_log2,
+                );
+                Ok(ActiveVideoEncoder::CpuAv1 { encoder })
+            }
+        }
+    }
+
+    fn engine_name(&self, threads_peak: usize) -> &'static str {
+        match self {
+            ActiveVideoEncoder::CpuH264 { .. }
+            | ActiveVideoEncoder::CpuHevc { .. }
+            | ActiveVideoEncoder::CpuAv1 { .. } => {
+                if threads_peak > 1 {
+                    "cpu-multicore"
+                } else {
+                    "cpu-single"
+                }
+            }
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwNvenc { .. } => "nvenc",
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwVulkan { .. } => "vulkan-video",
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwVaapi { .. } => "vaapi",
+        }
+    }
+
+    fn codec_fourccs(&self) -> ([u8; 4], [u8; 4], &'static str) {
+        let codec = match self {
+            ActiveVideoEncoder::CpuH264 { .. } => OutputCodec::H264,
+            ActiveVideoEncoder::CpuHevc { .. } => OutputCodec::Hevc,
+            ActiveVideoEncoder::CpuAv1 { .. } => OutputCodec::Av1,
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwNvenc { codec, .. }
+            | ActiveVideoEncoder::HwVulkan { codec, .. }
+            | ActiveVideoEncoder::HwVaapi { codec, .. } => *codec,
+        };
+        match codec {
+            OutputCodec::H264 => (*b"avc1", *b"avcC", "V_MPEG4/ISO/AVC"),
+            OutputCodec::Hevc => (*b"hvc1", *b"hvcC", "V_MPEGH/ISO/HEVC"),
+            OutputCodec::Av1 => (*b"av01", *b"av1C", "V_AV1"),
+        }
+    }
+
+    fn config_record(&self) -> Vec<u8> {
+        match self {
+            ActiveVideoEncoder::CpuH264 { encoder, .. } => encoder.avcc_record(),
+            ActiveVideoEncoder::CpuHevc { encoder, .. } => encoder.hvcc(),
+            ActiveVideoEncoder::CpuAv1 { encoder } => encoder.av1c_record(),
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwNvenc { config_record, .. }
+            | ActiveVideoEncoder::HwVulkan { config_record, .. }
+            | ActiveVideoEncoder::HwVaapi { config_record, .. } => config_record.clone(),
+        }
+    }
+
+    fn apply_lookahead_qp_bias(&mut self, qp_bias: i32) -> bool {
+        if qp_bias == 0 {
+            return false;
+        }
+        match self {
+            ActiveVideoEncoder::CpuH264 {
+                encoder,
+                qp_min,
+                qp_max,
+            } => {
+                let base_qp = i32::from(encoder.rate_ctrl.current_qp);
+                let target_qp =
+                    (base_qp + qp_bias).clamp(i32::from(*qp_min), i32::from(*qp_max)) as u8;
+                encoder.set_next_frame_qp_override(Some(target_qp));
+                true
+            }
+            ActiveVideoEncoder::CpuHevc {
+                encoder,
+                qp_min,
+                qp_max,
+            } => {
+                let base_qp = i32::from(encoder.last_qp());
+                let target_qp =
+                    (base_qp + qp_bias).clamp(i32::from(*qp_min), i32::from(*qp_max)) as u8;
+                encoder.set_next_qp_override(Some(target_qp));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn encode_frame(
+        &mut self,
+        topology: &ComputeTopology,
+        width: usize,
+        height: usize,
+        fps: u32,
+        y: &[u8],
+        u: &[u8],
+        v: &[u8],
+        pts_us: u64,
+        force_keyframe: bool,
+    ) -> R<Vec<EncodedVideoPacket>> {
+        let dur_us = (1_000_000u64 / u64::from(fps.max(1))).max(1);
+        match self {
+            ActiveVideoEncoder::CpuH264 { encoder, .. } => {
+                let (
+                    CompressedFrame {
+                        avcc_sample,
+                        keyframe,
+                        ..
+                    },
+                    receipt,
+                ) = encoder.encode_yuv420p(topology, y, u, v, pts_us, force_keyframe);
+                Ok(vec![EncodedVideoPacket {
+                    sample: avcc_sample,
+                    keyframe,
+                    threads: receipt.threads,
+                    elapsed_us: receipt.elapsed_us,
+                }])
+            }
+            ActiveVideoEncoder::CpuHevc { encoder, .. } => {
+                let t0 = std::time::Instant::now();
+                let (sample, _qp) = encoder.encode_yuv420p8_hvcc(y, u, v)?;
+                Ok(vec![EncodedVideoPacket {
+                    sample,
+                    keyframe: true,
+                    threads: 1,
+                    elapsed_us: t0.elapsed().as_micros() as u64,
+                }])
+            }
+            ActiveVideoEncoder::CpuAv1 { encoder } => {
+                let t0 = std::time::Instant::now();
+                let sample = encoder.encode_yuv420p(y, u, v, force_keyframe, true, 0xFF)?;
+                Ok(vec![EncodedVideoPacket {
+                    sample,
+                    keyframe: force_keyframe,
+                    threads: 1,
+                    elapsed_us: t0.elapsed().as_micros() as u64,
+                }])
+            }
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwNvenc { encoder, .. } => {
+                let t0 = std::time::Instant::now();
+                let nv12 = yuv420p_to_nv12(y, u, v, width, height);
+                let frames = encoder.encode_frame(&nv12, pts_us, dur_us, force_keyframe)?;
+                let elapsed = t0.elapsed().as_micros() as u64;
+                Ok(frames
+                    .into_iter()
+                    .map(|f| EncodedVideoPacket {
+                        sample: f.sample,
+                        keyframe: f.keyframe,
+                        threads: 1,
+                        elapsed_us: elapsed,
+                    })
+                    .collect())
+            }
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwVulkan { encoder, .. } => {
+                let t0 = std::time::Instant::now();
+                let nv12 = yuv420p_to_nv12(y, u, v, width, height);
+                let frames = encoder.encode_frame(&nv12, pts_us, dur_us, force_keyframe)?;
+                let elapsed = t0.elapsed().as_micros() as u64;
+                Ok(frames
+                    .into_iter()
+                    .map(|f| EncodedVideoPacket {
+                        sample: f.sample,
+                        keyframe: f.keyframe,
+                        threads: 1,
+                        elapsed_us: elapsed,
+                    })
+                    .collect())
+            }
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwVaapi { encoder, .. } => {
+                let t0 = std::time::Instant::now();
+                let nv12 = yuv420p_to_nv12(y, u, v, width, height);
+                let frames = encoder.encode_frame(&nv12, pts_us, dur_us, force_keyframe)?;
+                let elapsed = t0.elapsed().as_micros() as u64;
+                Ok(frames
+                    .into_iter()
+                    .map(|f| EncodedVideoPacket {
+                        sample: f.sample,
+                        keyframe: f.keyframe,
+                        threads: 1,
+                        elapsed_us: elapsed,
+                    })
+                    .collect())
+            }
+        }
+    }
+
+    fn flush(&mut self) -> R<Vec<EncodedVideoPacket>> {
+        match self {
+            ActiveVideoEncoder::CpuH264 { .. }
+            | ActiveVideoEncoder::CpuHevc { .. }
+            | ActiveVideoEncoder::CpuAv1 { .. } => Ok(Vec::new()),
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwNvenc { encoder, .. } => Ok(encoder
+                .flush_frames()?
+                .into_iter()
+                .map(|f| EncodedVideoPacket {
+                    sample: f.sample,
+                    keyframe: f.keyframe,
+                    threads: 1,
+                    elapsed_us: 0,
+                })
+                .collect()),
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwVulkan { encoder, .. } => Ok(encoder
+                .flush_frames()?
+                .into_iter()
+                .map(|f| EncodedVideoPacket {
+                    sample: f.sample,
+                    keyframe: f.keyframe,
+                    threads: 1,
+                    elapsed_us: 0,
+                })
+                .collect()),
+            #[cfg(target_os = "linux")]
+            ActiveVideoEncoder::HwVaapi { encoder, .. } => Ok(encoder
+                .flush_frames()?
+                .into_iter()
+                .map(|f| EncodedVideoPacket {
+                    sample: f.sample,
+                    keyframe: f.keyframe,
+                    threads: 1,
+                    elapsed_us: 0,
+                })
+                .collect()),
+        }
+    }
+}
+
+enum StreamingWriter {
+    /// Fragmented-while-recording MP4 finalized to faststart MP4. Every flush
+    /// appends durable `moof`+`mdat` boxes directly into `output` on disk.
+    Mp4 {
+        recorder: crate::crash_safe_mp4::Recorder,
+        frame_delta: u32,
+        has_audio: bool,
+    },
+    /// Streaming Matroska writer emitting clusters directly into `output`.
+    Mkv {
+        writer: MkvWriter,
+        has_audio: bool,
+        audio_samples_written: u64,
+        audio_rate: u32,
+    },
+    /// QuickTime `.mov` writer streaming samples to disk scratch files.
+    Mov {
+        writer: Mp4Writer,
+        audio_track: Option<usize>,
+    },
+}
+
+impl StreamingWriter {
+    fn open(
+        output: &Path,
+        container: OutputContainer,
+        plan: &OutputPlan,
+        video_encoder: &ActiveVideoEncoder,
+        audio: Option<&AudioEncoderState>,
+        is_yolo: bool,
+    ) -> R<Self> {
+        let (sample_fourcc, config_fourcc, mkv_codec_id) = video_encoder.codec_fourccs();
+        let video_cfg = video_encoder.config_record();
+        match container {
+            OutputContainer::Mp4 => {
+                let video_timescale = plan.fps.saturating_mul(1_000).max(1_000);
+                let mut tracks = vec![crate::crash_safe_mp4::Track::picture_with_codec(
+                    sample_fourcc,
+                    config_fourcc,
+                    plan.width,
+                    plan.height,
+                    video_timescale,
+                    *b"und",
+                    &video_cfg,
+                )];
+                let has_audio = if let Some(a) = audio {
+                    let esds =
+                        write_esds_aac(&a.audio_specific_config(), a.bitrate_kbps.saturating_mul(1000));
+                    tracks.push(crate::crash_safe_mp4::Track::sound(
+                        *b"mp4a",
+                        a.target_rate,
+                        a.target_channels,
+                        *b"und",
+                        &esds,
+                    ));
+                    true
+                } else {
+                    false
+                };
+                let recorder = crate::crash_safe_mp4::Recorder::create(output, &tracks)?;
+                Ok(StreamingWriter::Mp4 {
+                    recorder,
+                    frame_delta: 1_000,
+                    has_audio,
+                })
+            }
+            OutputContainer::Mkv => {
+                let default_duration_ns = (1_000_000_000u64 / u64::from(plan.fps.max(1))).max(1);
+                let mut tracks = vec![MkvTrackSpec {
+                    track_number: 1,
+                    codec_id: mkv_codec_id.to_owned(),
+                    codec_private: video_cfg,
+                    language: *b"und",
+                    name: "Picture".to_owned(),
+                    default_track: true,
+                    kind: MkvTrackKind::Video {
+                        width: plan.width,
+                        height: plan.height,
+                        default_duration_ns,
+                        colour: Colour::default(),
+                        bits_per_channel: 8,
+                    },
+                }];
+                let (has_audio, audio_rate) = if let Some(a) = audio {
+                    tracks.push(MkvTrackSpec {
+                        track_number: 2,
+                        codec_id: "A_AAC".to_owned(),
+                        codec_private: a.audio_specific_config().to_vec(),
+                        language: *b"und",
+                        name: "Sound".to_owned(),
+                        default_track: true,
+                        kind: MkvTrackKind::Audio {
+                            sample_rate: a.target_rate,
+                            channels: a.target_channels,
+                        },
+                    });
+                    (true, a.target_rate)
+                } else {
+                    (false, 48_000)
+                };
+                let file = std::fs::File::create(output).map_err(|e| {
+                    format!("Cannot create Matroska file {}: {e}", output.display())
+                })?;
+                let writer = MkvWriter::streaming(file, "", &tracks)?;
+                Ok(StreamingWriter::Mkv {
+                    writer,
+                    has_audio,
+                    audio_samples_written: 0,
+                    audio_rate,
+                })
+            }
+            OutputContainer::Mov => {
+                let mut writer = Mp4Writer::create(
+                    output,
+                    plan.width,
+                    plan.height,
+                    plan.fps,
+                    &MediaTags::default(),
+                    &[],
+                )?;
+                let _ = writer.set_yolo(is_yolo);
+                writer.set_brand(Mp4Brand::QuickTime);
+                writer.set_video_codec(sample_fourcc, config_fourcc, video_cfg);
+                let audio_track = audio.map(|a| {
+                    writer.add_audio(AudioTrackSpec::aac(
+                        "Sound",
+                        *b"und",
+                        a.target_rate,
+                        a.target_channels,
+                        a.audio_specific_config(),
+                    ))
+                });
+                Ok(StreamingWriter::Mov {
+                    writer,
+                    audio_track,
+                })
+            }
+        }
+    }
+
+    fn write_video(&mut self, pts_ms: u64, sample: &[u8], keyframe: bool) -> R<()> {
+        match self {
+            StreamingWriter::Mp4 {
+                recorder,
+                frame_delta,
+                ..
+            } => recorder.add_sample(
+                0,
+                &crate::crash_safe_mp4::Sample {
+                    data: sample,
+                    duration: *frame_delta,
+                    is_key: keyframe,
+                    composition_offset: 0,
+                },
+            ),
+            StreamingWriter::Mkv { writer, .. } => writer.write_block(1, pts_ms, keyframe, sample),
+            StreamingWriter::Mov { writer, .. } => writer.write_video_sample(sample, keyframe),
+        }
+    }
+
+    fn write_audio(&mut self, sample: &[u8], samples_per_channel: u32) -> R<()> {
+        match self {
+            StreamingWriter::Mp4 {
+                recorder,
+                has_audio,
+                ..
+            } => {
+                if !*has_audio {
+                    return Ok(());
+                }
+                recorder.add_sample(
+                    1,
+                    &crate::crash_safe_mp4::Sample {
+                        data: sample,
+                        duration: samples_per_channel.max(1),
+                        is_key: true,
+                        composition_offset: 0,
+                    },
+                )
+            }
+            StreamingWriter::Mkv {
+                writer,
+                has_audio,
+                audio_samples_written,
+                audio_rate,
+            } => {
+                if !*has_audio {
+                    return Ok(());
+                }
+                let pts_ms = (*audio_samples_written * 1000) / u64::from((*audio_rate).max(1));
+                *audio_samples_written += u64::from(samples_per_channel);
+                writer.write_block(2, pts_ms, true, sample)
+            }
+            StreamingWriter::Mov {
+                writer,
+                audio_track,
+            } => {
+                if let Some(track) = *audio_track {
+                    writer.write_audio_sample_with_duration(
+                        track,
+                        sample,
+                        samples_per_channel.max(1),
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn flush_to_disk(&mut self) -> R<()> {
+        match self {
+            StreamingWriter::Mp4 { recorder, .. } => recorder.flush_fragment(),
+            StreamingWriter::Mkv { writer, .. } => writer.flush(),
+            StreamingWriter::Mov { writer, .. } => writer.flush_scratches(),
+        }
+    }
+
+    fn finish(self, duration_ms: u64) -> R<()> {
+        match self {
+            StreamingWriter::Mp4 { recorder, .. } => {
+                recorder.finish()?;
+                Ok(())
+            }
+            StreamingWriter::Mkv { writer, .. } => writer.finish(Some(duration_ms)),
+            StreamingWriter::Mov { writer, .. } => writer.finish(),
+        }
+    }
 }
 
 /// The automation block of a receipt.
@@ -2295,6 +4227,10 @@ fn automation_json(policy: &AutomationPolicy, mode: ModeSelection, manual: bool)
         "content_start_streak": policy.content_start_streak,
         "content_end_streak": policy.content_end_streak,
         "stop_after_seconds": policy.stop_after_seconds,
+        "black_luma": policy.black_luma,
+        "min_area_fraction": policy.min_area_fraction,
+        "motion_threshold": policy.motion_threshold,
+        "silence_threshold_db": policy.silence_threshold_db,
         "manual_crop": manual,
         "shared": true,
         "mode": mode.name(),
@@ -2309,16 +4245,29 @@ fn plan_action(fields: &Map<String, Value>) -> R<Value> {
         None => ModeSelection::StandardAuto,
     };
     let profile = resource_profile_for(fields)?;
+    let accel_policy = accelerator_policy_for(fields)?;
     let resources = resource_overrides_for(fields)?;
+    let format = output_format_for(fields)?;
     let height_override = field_positive(fields, "output_height")?;
     let bitrate_override = field_positive(fields, "bitrate_kbps")?;
-    let fps_override = field_positive(fields, "fps")?;
+    let fps_override = match field_positive(fields, "fps")? {
+        Some(f) => Some(validate_fps(f)?),
+        None => None,
+    };
     let source = field_text(fields, "source")?.map(PathBuf::from);
     let spec = target_spec(fields)?;
     let policy = policy_for(mode, fields)?;
+    if policy.stop_after_seconds > 0 {
+        let check_fps = fps_override.unwrap_or(30);
+        validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, check_fps)?;
+    }
+
     let (frames, target, _decoder, source_format, source_fps) =
         open_and_measure(source.as_deref(), &spec, &policy)?;
-    let fps = fps_override.unwrap_or(source_fps);
+    let fps = validate_fps(fps_override.unwrap_or(source_fps))?;
+    if policy.stop_after_seconds > 0 {
+        validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, fps)?;
+    }
     let (bars, bars_min, bars_max) = measure_bars(&frames, &policy.bar_scan());
     let (width, height) = (frames[0].width, frames[0].height);
     let content = if policy.auto_crop {
@@ -2326,7 +4275,7 @@ fn plan_action(fields: &Map<String, Value>) -> R<Value> {
     } else {
         Rect::new(0, 0, width, height)
     };
-    let plan = build_output_plan(
+    let plan = build_output_plan_with_format(
         (content.width, content.height),
         fps,
         profile,
@@ -2334,7 +4283,28 @@ fn plan_action(fields: &Map<String, Value>) -> R<Value> {
         height_override,
         bitrate_override,
         resources,
+        format,
     )?;
+    let inventory = AcceleratorInventory::discover(accel_policy);
+    let source_audio_info = source
+        .as_deref()
+        .and_then(AudioSource::probe_file_audio_info);
+    let audio_json = match source_audio_info {
+        Some((sample_rate, channels)) => json!({
+            "present": true,
+            "source": "source_track",
+            "codec": "aac",
+            "sample_rate": AacEncoder::nearest_sample_rate(sample_rate),
+            "channels": channels,
+            "bitrate_kbps": format.audio_bitrate_kbps,
+        }),
+        None => json!({
+            "present": false,
+            "source": if source.is_some() { "none" } else { "desktop_loopback" },
+            "codec": "aac",
+            "bitrate_kbps": format.audio_bitrate_kbps,
+        }),
+    };
     Ok(json!({
         "operation": OPERATION,
         "action": "plan",
@@ -2354,6 +4324,8 @@ fn plan_action(fields: &Map<String, Value>) -> R<Value> {
             "measured_frames": frames.len(),
         },
         "output": plan.to_json(),
+        "audio": audio_json,
+        "accelerators": inventory.to_json(),
         "automation": automation_json(&policy, mode, false),
     }))
 }
@@ -2371,15 +4343,20 @@ fn manual_crop(fields: &Map<String, Value>) -> R<Option<BarInsets>> {
         if let Some(value) = fields.get(key) {
             let number = value
                 .as_u64()
-                .ok_or_else(|| format!("The {key} field must be a number"))?;
-            *slot = number as u32;
+                .ok_or_else(|| format!("The {key} field must be a non-negative integer"))?;
+            *slot = u32::try_from(number).map_err(|_| {
+                format!(
+                    "The {key} field value {number} exceeds the maximum supported value {}",
+                    u32::MAX
+                )
+            })?;
             any = true;
         }
     }
     Ok(if any { Some(insets) } else { None })
 }
 
-/// One prepared picture ready for lookahead analysis and H.264 encoding.
+/// One prepared picture ready for lookahead analysis and encoding.
 struct PreparedFrame {
     pts_ms: u64,
     y: Vec<u8>,
@@ -2448,8 +4425,39 @@ fn thumb_sad(a: &[u8; 256], b: &[u8; 256]) -> f64 {
     sum as f64 / 256.0
 }
 
+/// Measure spatial complexity using a verified GPU/NPU Sobel-like convolution
+/// kernel when available, falling back deterministically to CPU gradient math.
+fn measure_spatial_complexity(
+    y: &[u8],
+    width: usize,
+    height: usize,
+    thumb: &[u8; 256],
+    compute_backend: VerifiedComputeBackend,
+) -> (f64, bool) {
+    if compute_backend != VerifiedComputeBackend::Cpu {
+        let is_npu = compute_backend == VerifiedComputeBackend::Npu;
+        let plane: Vec<f32> = thumb.iter().map(|&v| f32::from(v)).collect();
+        let edge_kernel = [0.0f32, -1.0, 0.0, -1.0, 4.0, -1.0, 0.0, -1.0, 0.0];
+        if let Ok(edges) =
+            disc_os_ffi::compute::convolve(is_npu, &plane, 16, 16, 1, 1, &edge_kernel)
+        {
+            if edges.len() == 256 {
+                let mean = edges
+                    .iter()
+                    .map(|v| if v.is_finite() { f64::from(v.abs()) } else { 0.0 })
+                    .sum::<f64>()
+                    / 256.0;
+                return (mean, true);
+            }
+        }
+    }
+    (luma_spatial_complexity(y, width, height), false)
+}
+
 /// Prepare one captured picture (crop, fit/upscale, color-convert, and
-/// measure lookahead features). Runs concurrently across worker threads.
+/// measure lookahead features). Runs concurrently across worker threads and
+/// leverages verified GPU/NPU compute when available.
+#[allow(clippy::too_many_arguments)]
 fn prepare_frame(
     pts_ms: u64,
     frame: &Frame,
@@ -2459,7 +4467,8 @@ fn prepare_frame(
     min_area_fraction: f32,
     out_width: u32,
     out_height: u32,
-) -> R<PreparedFrame> {
+    compute_backend: VerifiedComputeBackend,
+) -> R<(PreparedFrame, bool)> {
     let mut picture = frame.clone();
     let crop_applied;
     let mut had_bars = false;
@@ -2467,8 +4476,8 @@ fn prepare_frame(
         let content = Rect::new(
             insets.left as i32,
             insets.top as i32,
-            picture.width.saturating_sub(insets.left + insets.right),
-            picture.height.saturating_sub(insets.top + insets.bottom),
+            picture.width.saturating_sub(insets.left.saturating_add(insets.right)),
+            picture.height.saturating_sub(insets.top.saturating_add(insets.bottom)),
         );
         if content.width >= 16 && content.height >= 16 {
             picture = sub_frame(&picture, content)?;
@@ -2502,24 +4511,28 @@ fn prepare_frame(
     picture = crate::screen_capture::basic::fit_to_encoder(&picture, out_width, out_height)?;
     let rgb = bgra_to_rgb24(&picture);
     let (y, u, v) = rgb24_to_yuv420p(&rgb, out_width as usize, out_height as usize)?;
-    let spatial_complexity = luma_spatial_complexity(&y, out_width as usize, out_height as usize);
     let thumb = luma_thumb_16x16(&y, out_width as usize, out_height as usize);
-    Ok(PreparedFrame {
-        pts_ms,
-        y,
-        u,
-        v,
-        crop_applied,
-        had_bars,
-        spatial_complexity,
-        thumb,
-    })
+    let (spatial_complexity, used_accel) =
+        measure_spatial_complexity(&y, out_width as usize, out_height as usize, &thumb, compute_backend);
+    Ok((
+        PreparedFrame {
+            pts_ms,
+            y,
+            u,
+            v,
+            crop_applied,
+            had_bars,
+            spatial_complexity,
+            thumb,
+        },
+        used_accel,
+    ))
 }
 
-/// The capture action: lock the target, run the shared automation over the
-/// real frames, crop, upscale (when enabled), and write one CFR MP4 under
-/// the active resource profile's real worker, queue, memory, and lookahead
-/// execution envelope.
+/// The capture action: lock the target, stream real video and audio frames
+/// directly through the shared automation, bounded pre-reserved batch
+/// preparation, hardware/CPU video & AAC audio encoders, and streaming disk
+/// writer under the active resource profile.
 fn capture_action(fields: &Map<String, Value>) -> R<Value> {
     let output = field_text(fields, "output")?
         .map(PathBuf::from)
@@ -2529,10 +4542,15 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
         None => ModeSelection::StandardAuto,
     };
     let profile = resource_profile_for(fields)?;
+    let accel_policy = accelerator_policy_for(fields)?;
     let resources = resource_overrides_for(fields)?;
+    let format = output_format_for(fields)?;
     let height_override = field_positive(fields, "output_height")?;
     let bitrate_override = field_positive(fields, "bitrate_kbps")?;
-    let fps_override = field_positive(fields, "fps")?;
+    let fps_override = match field_positive(fields, "fps")? {
+        Some(f) => Some(validate_fps(f)?),
+        None => None,
+    };
     let max_frames = field_positive(fields, "max_frames")?;
     let duration_seconds = field_positive(fields, "duration_seconds")?;
     let source = field_text(fields, "source")?.map(PathBuf::from);
@@ -2545,399 +4563,679 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
         policy.auto_crop = false;
     }
 
-    // Open and measure once so the plan and capture always agree and source
-    // files are never redundantly decoded.
-    let (frames, target, mut source_decoder, source_format, source_fps) =
-        open_and_measure(source.as_deref(), &spec, &policy)?;
-    let fps = fps_override.unwrap_or(source_fps);
-    let (bars, _, _) = measure_bars(&frames, &policy.bar_scan());
-    let (src_w, src_h) = (frames[0].width, frames[0].height);
-    let content = if let Some(insets) = manual {
-        let manual_rect = insets.content_rect(src_w, src_h);
-        if manual_rect.width >= 16 && manual_rect.height >= 16 {
-            manual_rect
-        } else {
-            Rect::new(0, 0, src_w, src_h)
-        }
-    } else if policy.auto_crop {
-        bars.content_rect(src_w, src_h)
-    } else {
-        Rect::new(0, 0, src_w, src_h)
-    };
-    let plan = build_output_plan(
-        (content.width, content.height),
-        fps,
-        profile,
-        policy.auto_upscale,
-        height_override,
-        bitrate_override,
-        resources,
-    )?;
-
-    // The shared automation runs over the real frames.
-    let mut automation = SharedAutomation::new(policy.clone());
-    let scan = policy.bar_scan();
-    let mut events: Vec<Value> = Vec::new();
-    // A policy with auto_start off never waits for a content streak: the
-    // capture request itself is the operator's start, and the manual start
-    // is the only start that policy ever sees. The automation stays
-    // available for everything else, in both modes.
-    if !policy.auto_start {
-        if let Some(event) = automation.begin(0) {
-            events.push(event.to_json(0));
-        }
+    // Validate duration limits early before opening media so overflowing inputs
+    // fail immediately with a scoped error and never panic on multiplication.
+    let early_fps = fps_override.unwrap_or(30);
+    if let Some(seconds) = duration_seconds {
+        validate_duration_seconds("duration_seconds", seconds, early_fps)?;
     }
-    let mut recorded: Vec<(u64, Frame)> = Vec::new();
-    let mut previous: Option<Frame> = None;
-    let mut pts_ms = 0u64;
-    let mut prefetched: VecDeque<Frame> = if source_decoder.is_some() {
-        VecDeque::from(frames)
-    } else {
-        VecDeque::new()
-    };
-    let grabber = target.as_ref().map(|t| LiveGrabber::new(t.rect));
-
-    // The recording limit: the request's own, else the live safety cap.
-    let limit = max_frames
-        .or_else(|| duration_seconds.map(|seconds| seconds * fps))
-        .or_else(|| grabber.as_ref().map(|_| LIVE_CAP_SECONDS * fps))
-        .map(u64::from);
-    let mut ended_by_limit = false;
-    let frame_step_ms = (1000 / u64::from(fps.max(1))).max(1);
-
-    loop {
-        let frame = if let Some(cached) = prefetched.pop_front() {
-            Some(cached)
-        } else {
-            match (&mut source_decoder, &grabber) {
-                (Some(decoder), _) => decoder.next_frame()?,
-                (None, Some(grabber)) => Some(grabber.next(pts_ms)?),
-                (None, None) => None,
-            }
-        };
-        let Some(mut frame) = frame else { break };
-        frame.pts_ms = pts_ms;
-        let signal = frame_signal(&frame, previous.as_ref(), &scan);
-        previous = Some(frame.clone());
-        for event in automation.observe(pts_ms, &signal) {
-            events.push(event.to_json(pts_ms));
-        }
-        if automation.running() {
-            recorded.push((pts_ms, frame));
-        }
-        pts_ms += frame_step_ms;
-        if let Some(limit) = limit {
-            if pts_ms / frame_step_ms >= limit {
-                ended_by_limit = true;
-                break;
-            }
-        }
-    }
-    // A source that ends while the recording runs stops it honestly: the
-    // content is over. A recording the request's own limit ended stopped by
-    // the operator who set that limit.
-    if automation.running() {
-        let cause = if ended_by_limit {
-            StopCause::Manual
-        } else {
-            StopCause::PlaybackEnded
-        };
-        let event = automation.stop(cause);
-        events.push(event.to_json(pts_ms));
-    }
-    if recorded.is_empty() {
-        return Err(
-            "The automation never saw playback content; nothing was recorded".to_owned(),
-        );
+    if policy.stop_after_seconds > 0 {
+        validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, early_fps)?;
     }
 
-    // Build topology and memory budget strictly from the active resource
-    // profile (R4 multicore baseline + R16 Standard/Performance/YOLO budgets).
+    // Build active resource budget BEFORE allocating capture or audio buffers.
     let shared_mem = crate::memory_budget::shared_policy();
     let profile_budget = BudgetConfig::new(profile.resource_mode()).to_policy(shared_mem.capacity);
-    let ceiling_override = if profile == ResourceProfile::Yolo {
-        None
-    } else {
-        Some(profile_budget.system_ceiling())
-    };
-    let mut topology = ComputeTopology::discover_with_memory(
-        shared_mem.capacity.system_total,
-        ceiling_override,
-        profile.memory_policy(),
-        false,
-    );
-    topology.default_workers = plan.workers;
+    let is_yolo = profile == ResourceProfile::Yolo;
 
-    // Configure the H.264 encoder in genuine CBR mode at the planned bitrate
-    // (either the ladder standard or the explicit bitrate_kbps override).
-    let mut encoder_cfg = H264EncoderConfig::new(
-        plan.width as usize,
-        plan.height as usize,
-        plan.fps,
-        plan.bitrate_kbps as u32,
-    );
-    encoder_cfg.rate_control = RateControlMode::Cbr;
-    encoder_cfg.max_bitrate_kbps = Some(plan.bitrate_kbps as u32);
-    encoder_cfg.keyframe_interval =
-        plan.fps.saturating_mul(plan.keyframe_interval_seconds).max(1);
-    encoder_cfg.qp_max = 51;
-    let mut encoder = RealH264Encoder::with_config(encoder_cfg.clone());
-
-    let mut writer = Mp4Writer::create(
-        &output,
-        plan.width,
-        plan.height,
-        plan.fps,
-        &MediaTags::default(),
-        &[],
-    )?;
-    writer.set_video_config(encoder.avcc_record());
-
-    let keyframe_every =
-        (u64::from(plan.fps.max(1)) * u64::from(plan.keyframe_interval_seconds)).max(1);
-    let batch_capacity = if plan.queue_uncapped {
-        recorded.len().max(1)
-    } else {
-        plan.queue_depth.max(1)
-    };
-    let lookahead_depth = plan.lookahead;
-
-    let mut written = 0u64;
-    let mut first_crop = Value::Null;
-    let mut crops = 0u64;
-    let mut batches_executed = 0usize;
-    let mut max_in_flight_frames = 0usize;
-    let mut prepare_threads_peak = 0usize;
-    let mut prepare_elapsed_us = 0u64;
-    let mut encode_threads_peak = 0usize;
-    let mut encode_elapsed_us = 0u64;
-    let mut lookahead_max_buffered = 0usize;
-    let mut lookahead_frames_analyzed = 0u64;
-    let mut lookahead_scene_cuts = 0u64;
-    let mut lookahead_qp_adjustments = 0u64;
-
-    let mut lookahead_queue: VecDeque<PreparedFrame> =
-        VecDeque::with_capacity(lookahead_depth.saturating_add(1));
-    let mut prev_encoded_thumb: Option<[u8; 256]> = None;
-
-    let encode_next_from_lookahead = |lookahead_queue: &mut VecDeque<PreparedFrame>,
-                                      prev_encoded_thumb: &mut Option<[u8; 256]>,
-                                      encoder: &mut RealH264Encoder,
-                                      writer: &mut Mp4Writer,
-                                      written: &mut u64,
-                                      first_crop: &mut Value,
-                                      crops: &mut u64,
-                                      encode_threads_peak: &mut usize,
-                                      encode_elapsed_us: &mut u64,
-                                      lookahead_max_buffered: &mut usize,
-                                      lookahead_frames_analyzed: &mut u64,
-                                      lookahead_scene_cuts: &mut u64,
-                                      lookahead_qp_adjustments: &mut u64|
-     -> R<()> {
-        let Some(cur) = lookahead_queue.pop_front() else {
-            return Ok(());
+    disc_os_ffi::compute::with_job_memory_mode(profile.compute_memory_mode(), || {
+        // Open and measure once under active budget leases so even the initial
+        // measurement capture frames stay inside the profile memory ceiling.
+        let (frames, target, mut source_decoder, source_format, source_fps, mut measure_leases) =
+            open_and_measure_budgeted(
+                source.as_deref(),
+                &spec,
+                &policy,
+                Some((&profile_budget, is_yolo)),
+            )?;
+        let fps = validate_fps(fps_override.unwrap_or(source_fps))?;
+        if let Some(seconds) = duration_seconds {
+            validate_duration_seconds("duration_seconds", seconds, fps)?;
+        }
+        if policy.stop_after_seconds > 0 {
+            validate_duration_seconds("stop_after_seconds", policy.stop_after_seconds, fps)?;
+        }
+        let (bars, _, _) = measure_bars(&frames, &policy.bar_scan());
+        let (src_w, src_h) = (frames[0].width, frames[0].height);
+        let content = if let Some(insets) = manual {
+            let manual_rect = insets.content_rect(src_w, src_h);
+            if manual_rect.width >= 16 && manual_rect.height >= 16 {
+                manual_rect
+            } else {
+                Rect::new(0, 0, src_w, src_h)
+            }
+        } else if policy.auto_crop {
+            bars.content_rect(src_w, src_h)
+        } else {
+            Rect::new(0, 0, src_w, src_h)
         };
-        let mut force_keyframe = *written % keyframe_every == 0;
-        if lookahead_depth > 0 {
-            let buffered_ahead = lookahead_queue.len().min(lookahead_depth);
-            *lookahead_max_buffered = (*lookahead_max_buffered).max(buffered_ahead);
-            *lookahead_frames_analyzed += 1;
-            if let Some(prev_thumb) = prev_encoded_thumb.as_ref() {
-                if thumb_sad(prev_thumb, &cur.thumb) >= 42.0 {
-                    force_keyframe = true;
-                    *lookahead_scene_cuts += 1;
-                }
-            }
-            if buffered_ahead > 0 {
-                let mut sum_complexity = cur.spatial_complexity;
-                for ahead in lookahead_queue.iter().take(buffered_ahead) {
-                    sum_complexity += ahead.spatial_complexity;
-                }
-                let mean = (sum_complexity / (buffered_ahead + 1) as f64).max(1e-3);
-                let ratio = cur.spatial_complexity / mean;
-                let qp_bias = if ratio >= 1.25 {
-                    -2i32
-                } else if ratio <= 0.75 {
-                    2i32
-                } else {
-                    0i32
-                };
-                if qp_bias != 0 {
-                    let base_qp = i32::from(encoder.rate_ctrl.current_qp);
-                    let target_qp = (base_qp + qp_bias)
-                        .clamp(i32::from(encoder_cfg.qp_min), i32::from(encoder_cfg.qp_max))
-                        as u8;
-                    encoder.set_next_frame_qp_override(Some(target_qp));
-                    *lookahead_qp_adjustments += 1;
-                }
-            }
-        }
-        let pts_us = cur.pts_ms * 1000;
-        let (
-            CompressedFrame {
-                avcc_sample,
-                keyframe: coded,
-                ..
-            },
-            enc_receipt,
-        ) = encoder.encode_yuv420p(&topology, &cur.y, &cur.u, &cur.v, pts_us, force_keyframe);
-        *encode_threads_peak = (*encode_threads_peak).max(enc_receipt.threads);
-        *encode_elapsed_us += enc_receipt.elapsed_us;
-        writer.write_video_sample(&avcc_sample, coded)?;
-        if *written == 0 {
-            *first_crop = cur.crop_applied;
-        }
-        if cur.had_bars {
-            *crops += 1;
-        }
-        *prev_encoded_thumb = Some(cur.thumb);
-        *written += 1;
-        Ok(())
-    };
+        let plan = build_output_plan_with_format(
+            (content.width, content.height),
+            fps,
+            profile,
+            policy.auto_upscale,
+            height_override,
+            bitrate_override,
+            resources,
+            format,
+        )?;
 
-    let bytes_per_prepared_frame = (u64::from(plan.width) * u64::from(plan.height) * 3 / 2)
-        .saturating_add(u64::from(plan.width) * u64::from(plan.height) * 4);
+        // Discover and measure available GPU, NPU, and media hardware
+        // accelerators by default (R4 / R16 / R20), with truthful CPU fallback.
+        let inventory = AcceleratorInventory::discover(accel_policy);
+        let mut accelerator_fallbacks = Vec::new();
+        let verified_compute =
+            VerifiedComputeBackend::verify(&inventory, accel_policy, &mut accelerator_fallbacks);
 
-    for batch in recorded.chunks(batch_capacity) {
-        let batch_bytes = bytes_per_prepared_frame.saturating_mul(batch.len() as u64);
-        let _batch_lease = if profile == ResourceProfile::Yolo {
+        let ceiling_override = if is_yolo {
             None
         } else {
-            Some(
-                crate::memory_budget::reserve_dispatch(&profile_budget, batch_bytes, None)
+            Some(profile_budget.system_ceiling())
+        };
+        let mut topology = ComputeTopology::discover_with_memory(
+            shared_mem.capacity.system_total,
+            ceiling_override,
+            profile.memory_policy(),
+            accel_policy.allows_hardware(),
+        );
+        topology.memory.unified_memory = inventory.unified_memory;
+        topology.default_workers = plan.workers;
+
+        // Open real source audio (from the media file track or live desktop
+        // loopback) so silence automation observes real RMS and the output
+        // carries the source audio track.
+        let mut audio_source = if let Some(ref path) = source {
+            AudioSource::open_for_file(path, &profile_budget, is_yolo)
+        } else {
+            AudioSource::open_live(is_yolo)
+        };
+        let mut audio_encoder = audio_source.format().map(|(sr, ch)| {
+            AudioEncoderState::new(audio_source.kind_label(), sr, ch, plan.audio_bitrate_kbps)
+        });
+
+        // Open active video encoder (measured hardware media encoder when
+        // available, else owned CPU encoder for H.264 / HEVC / AV1).
+        let mut video_encoder =
+            ActiveVideoEncoder::open(&plan, format, accel_policy, &mut accelerator_fallbacks)?;
+
+        let keyframe_every =
+            (u64::from(plan.fps.max(1)) * u64::from(plan.keyframe_interval_seconds)).max(1);
+        let lookahead_depth = plan.lookahead;
+
+        // Compute per-frame buffer sizes and reserve lookahead memory BEFORE
+        // allocating the lookahead queue or capture batches.
+        let bytes_per_raw_frame = u64::from(src_w)
+            .saturating_mul(u64::from(src_h))
+            .saturating_mul(4);
+        let bytes_per_yuv_frame = u64::from(plan.width)
+            .saturating_mul(u64::from(plan.height))
+            .saturating_mul(3)
+            / 2;
+        let bytes_per_prepared_frame = bytes_per_yuv_frame.saturating_add(
+            u64::from(plan.width)
+                .saturating_mul(u64::from(plan.height))
+                .saturating_mul(4),
+        );
+        let lookahead_reserve_bytes =
+            bytes_per_yuv_frame.saturating_mul(lookahead_depth as u64 + 1);
+        let mut memory_reservations_made = 0u64;
+        let mut peak_reserved_bytes = 0u64;
+
+        let _lookahead_lease = if is_yolo {
+            None
+        } else {
+            let lease =
+                crate::memory_budget::reserve_dispatch(&profile_budget, lookahead_reserve_bytes, None)
                     .map_err(|err| {
                         format!(
-                            "Capture batch of {} frames requires {batch_bytes} bytes under {} memory policy: {err}",
-                            batch.len(),
+                            "Lookahead buffer of {} frames requires {lookahead_reserve_bytes} bytes under {} memory policy: {err}",
+                            lookahead_depth + 1,
                             profile.name()
                         )
-                    })?,
-            )
+                    })?;
+            memory_reservations_made += 1;
+            peak_reserved_bytes = peak_reserved_bytes.max(lookahead_reserve_bytes);
+            Some(lease)
         };
-        let (prepared_results, prep_receipt) = parallel_map_scheduled(
-            &topology,
-            "universal_auto_capture.prepare_frames",
-            plan.requested_workers,
-            batch,
-            |&(pts, ref frame)| {
-                prepare_frame(
-                    pts,
-                    frame,
-                    manual,
-                    policy.auto_crop,
-                    &scan,
-                    policy.min_area_fraction,
-                    plan.width,
-                    plan.height,
-                )
-            },
-        );
-        batches_executed += 1;
-        max_in_flight_frames = max_in_flight_frames.max(batch.len());
-        prepare_threads_peak = prepare_threads_peak.max(prep_receipt.threads);
-        prepare_elapsed_us += prep_receipt.elapsed_us;
 
-        for result in prepared_results {
-            let prepared = result?;
-            lookahead_queue.push_back(prepared);
-            while lookahead_queue.len() > lookahead_depth {
-                encode_next_from_lookahead(
-                    &mut lookahead_queue,
-                    &mut prev_encoded_thumb,
-                    &mut encoder,
-                    &mut writer,
-                    &mut written,
-                    &mut first_crop,
-                    &mut crops,
-                    &mut encode_threads_peak,
-                    &mut encode_elapsed_us,
-                    &mut lookahead_max_buffered,
-                    &mut lookahead_frames_analyzed,
-                    &mut lookahead_scene_cuts,
-                    &mut lookahead_qp_adjustments,
-                )?;
+        // Bounded streaming batch capacity:
+        // - Standard/Performance use `plan.queue_depth` (clamped to fit the
+        //   active memory ceiling when automatic, or refusing if an explicit
+        //   override exceeds the ceiling).
+        // - YOLO streams in bounded high-throughput bursts so long captures
+        //   write continuously to disk without buffering gigabytes in RAM.
+        let per_frame_total_bytes = bytes_per_raw_frame.saturating_add(bytes_per_prepared_frame);
+        let mut batch_capacity = if plan.queue_uncapped {
+            (plan.workers * 8).max(lookahead_depth).max(64)
+        } else {
+            plan.queue_depth.max(1)
+        };
+        if !is_yolo && resources.queue_depth == 0 {
+            let available = profile_budget
+                .system_ceiling()
+                .saturating_sub(lookahead_reserve_bytes);
+            let max_fit = (available / per_frame_total_bytes.max(1)).max(1) as usize;
+            batch_capacity = batch_capacity.min(max_fit).max(1);
+        }
+
+        // The shared automation runs over the real frames.
+        let mut automation = SharedAutomation::new(policy.clone());
+        let scan = policy.bar_scan();
+        let mut events: Vec<Value> = Vec::new();
+        if !policy.auto_start {
+            if let Some(event) = automation.begin(0) {
+                events.push(event.to_json(0));
             }
         }
-    }
+        let mut previous: Option<Frame> = None;
+        let mut pts_ms = 0u64;
+        let mut prefetched: VecDeque<Frame> = if source_decoder.is_some() {
+            VecDeque::from(frames)
+        } else {
+            VecDeque::new()
+        };
+        let grabber = target.as_ref().map(|t| LiveGrabber::new(t.rect));
 
-    while !lookahead_queue.is_empty() {
-        encode_next_from_lookahead(
+        // Checked frame limit calculation (overflow already prevented above).
+        let limit: Option<u64> = if let Some(mf) = max_frames {
+            Some(u64::from(mf))
+        } else if let Some(seconds) = duration_seconds {
+            let frames_limit = seconds.checked_mul(fps).ok_or_else(|| {
+                format!(
+                    "The duration_seconds value {seconds} multiplied by fps {fps} overflows"
+                )
+            })?;
+            Some(u64::from(frames_limit))
+        } else if grabber.is_some() {
+            let live_limit = LIVE_CAP_SECONDS
+                .checked_mul(fps)
+                .ok_or("Live capture safety limit overflows")?;
+            Some(u64::from(live_limit))
+        } else {
+            None
+        };
+        let mut ended_by_limit = false;
+        let frame_step_ms = (1000 / u64::from(fps.max(1))).max(1);
+
+        let mut writer: Option<StreamingWriter> = None;
+        let mut written = 0u64;
+        let mut first_crop = Value::Null;
+        let mut crops = 0u64;
+        let mut batches_executed = 0usize;
+        let mut max_in_flight_frames = 0usize;
+        let mut prepare_threads_peak = 0usize;
+        let mut prepare_elapsed_us = 0u64;
+        let mut encode_threads_peak = 0usize;
+        let mut encode_elapsed_us = 0u64;
+        let mut lookahead_max_buffered = 0usize;
+        let mut lookahead_frames_analyzed = 0u64;
+        let mut lookahead_scene_cuts = 0u64;
+        let mut lookahead_qp_adjustments = 0u64;
+        let mut compute_accel_frames = 0u64;
+        let mut disk_flushes = 0u64;
+        let mut bytes_written_during_capture = 0u64;
+        let mut first_recorded_pts_ms: Option<u64> = None;
+        let mut last_recorded_pts_ms: Option<u64> = None;
+
+        let mut lookahead_queue: VecDeque<PreparedFrame> =
+            VecDeque::with_capacity(lookahead_depth.saturating_add(1));
+        let mut prev_encoded_thumb: Option<[u8; 256]> = None;
+
+        // Reusable bounded batch buffer + its pre-allocated budget lease.
+        let mut raw_batch: Vec<(u64, Frame)> = Vec::new();
+        let mut active_batch_lease: Option<DispatchLease> = None;
+        let mut active_batch_reserved = 0u64;
+
+        let encode_one = |lookahead_queue: &mut VecDeque<PreparedFrame>,
+                          prev_encoded_thumb: &mut Option<[u8; 256]>,
+                          video_encoder: &mut ActiveVideoEncoder,
+                          writer: &mut StreamingWriter,
+                          written: &mut u64,
+                          first_crop: &mut Value,
+                          crops: &mut u64,
+                          encode_threads_peak: &mut usize,
+                          encode_elapsed_us: &mut u64,
+                          lookahead_max_buffered: &mut usize,
+                          lookahead_frames_analyzed: &mut u64,
+                          lookahead_scene_cuts: &mut u64,
+                          lookahead_qp_adjustments: &mut u64|
+         -> R<()> {
+            let Some(cur) = lookahead_queue.pop_front() else {
+                return Ok(());
+            };
+            let mut force_keyframe = *written % keyframe_every == 0;
+            if lookahead_depth > 0 {
+                let buffered_ahead = lookahead_queue.len().min(lookahead_depth);
+                *lookahead_max_buffered = (*lookahead_max_buffered).max(buffered_ahead);
+                *lookahead_frames_analyzed += 1;
+                if let Some(prev_thumb) = prev_encoded_thumb.as_ref() {
+                    if thumb_sad(prev_thumb, &cur.thumb) >= 42.0 {
+                        force_keyframe = true;
+                        *lookahead_scene_cuts += 1;
+                    }
+                }
+                if buffered_ahead > 0 {
+                    let mut sum_complexity = cur.spatial_complexity;
+                    for ahead in lookahead_queue.iter().take(buffered_ahead) {
+                        sum_complexity += ahead.spatial_complexity;
+                    }
+                    let mean = (sum_complexity / (buffered_ahead + 1) as f64).max(1e-3);
+                    let ratio = cur.spatial_complexity / mean;
+                    let qp_bias = if ratio >= 1.25 {
+                        -2i32
+                    } else if ratio <= 0.75 {
+                        2i32
+                    } else {
+                        0i32
+                    };
+                    if video_encoder.apply_lookahead_qp_bias(qp_bias) {
+                        *lookahead_qp_adjustments += 1;
+                    }
+                }
+            }
+            let pts_us = cur.pts_ms * 1000;
+            let packets = video_encoder.encode_frame(
+                &topology,
+                plan.width as usize,
+                plan.height as usize,
+                plan.fps,
+                &cur.y,
+                &cur.u,
+                &cur.v,
+                pts_us,
+                force_keyframe,
+            )?;
+            for pkt in packets {
+                *encode_threads_peak = (*encode_threads_peak).max(pkt.threads);
+                *encode_elapsed_us += pkt.elapsed_us;
+                writer.write_video(cur.pts_ms, &pkt.sample, pkt.keyframe)?;
+                if *written == 0 {
+                    *first_crop = cur.crop_applied.clone();
+                }
+                if cur.had_bars {
+                    *crops += 1;
+                }
+                *written += 1;
+            }
+            *prev_encoded_thumb = Some(cur.thumb);
+            Ok(())
+        };
+
+        let flush_batch = |raw_batch: &mut Vec<(u64, Frame)>,
+                               active_batch_lease: &mut Option<DispatchLease>,
+                               active_batch_reserved: &mut u64,
+                               lookahead_queue: &mut VecDeque<PreparedFrame>,
+                               prev_encoded_thumb: &mut Option<[u8; 256]>,
+                               video_encoder: &mut ActiveVideoEncoder,
+                               writer: &mut Option<StreamingWriter>,
+                               written: &mut u64,
+                               first_crop: &mut Value,
+                               crops: &mut u64,
+                               batches_executed: &mut usize,
+                               max_in_flight_frames: &mut usize,
+                               prepare_threads_peak: &mut usize,
+                               prepare_elapsed_us: &mut u64,
+                               encode_threads_peak: &mut usize,
+                               encode_elapsed_us: &mut u64,
+                               lookahead_max_buffered: &mut usize,
+                               lookahead_frames_analyzed: &mut u64,
+                               lookahead_scene_cuts: &mut u64,
+                               lookahead_qp_adjustments: &mut u64,
+                               compute_accel_frames: &mut u64,
+                               disk_flushes: &mut u64,
+                               bytes_written_during_capture: &mut u64|
+         -> R<()> {
+            if raw_batch.is_empty() {
+                return Ok(());
+            }
+            let batch_len = raw_batch.len();
+            let (prepared_results, prep_receipt) = parallel_map_scheduled(
+                &topology,
+                "universal_auto_capture.prepare_frames",
+                plan.requested_workers,
+                raw_batch.as_slice(),
+                |&(pts, ref frame)| {
+                    prepare_frame(
+                        pts,
+                        frame,
+                        manual,
+                        policy.auto_crop,
+                        &scan,
+                        policy.min_area_fraction,
+                        plan.width,
+                        plan.height,
+                        verified_compute,
+                    )
+                },
+            );
+            // Release raw capture frames immediately before encoding & writing.
+            raw_batch.clear();
+            *batches_executed += 1;
+            *max_in_flight_frames = (*max_in_flight_frames).max(batch_len);
+            *prepare_threads_peak = (*prepare_threads_peak).max(prep_receipt.threads);
+            *prepare_elapsed_us += prep_receipt.elapsed_us;
+
+            let w = writer.as_mut().ok_or("Streaming writer not initialized")?;
+            for result in prepared_results {
+                let (prepared, used_accel) = result?;
+                if used_accel {
+                    *compute_accel_frames += 1;
+                }
+                lookahead_queue.push_back(prepared);
+                while lookahead_queue.len() > lookahead_depth {
+                    encode_one(
+                        lookahead_queue,
+                        prev_encoded_thumb,
+                        video_encoder,
+                        w,
+                        written,
+                        first_crop,
+                        crops,
+                        encode_threads_peak,
+                        encode_elapsed_us,
+                        lookahead_max_buffered,
+                        lookahead_frames_analyzed,
+                        lookahead_scene_cuts,
+                        lookahead_qp_adjustments,
+                    )?;
+                }
+            }
+            // Flush encoded samples directly to disk during capture so the
+            // output file grows while capture is running.
+            w.flush_to_disk()?;
+            *disk_flushes += 1;
+            if let Ok(meta) = std::fs::metadata(&output) {
+                *bytes_written_during_capture = (*bytes_written_during_capture).max(meta.len());
+            }
+            *active_batch_lease = None;
+            *active_batch_reserved = 0;
+            Ok(())
+        };
+
+        // Main streaming capture loop: captures one frame + its audio window
+        // at a time, observes real audio RMS in automation, reserves batch
+        // memory BEFORE buffering, and encodes/flushes to disk per batch.
+        loop {
+            let frame = if let Some(cached) = prefetched.pop_front() {
+                if !measure_leases.is_empty() {
+                    measure_leases.remove(0);
+                }
+                Some(cached)
+            } else {
+                match (&mut source_decoder, &grabber) {
+                    (Some(decoder), _) => decoder.next_frame()?,
+                    (None, Some(grabber)) => Some(grabber.next(pts_ms)?),
+                    (None, None) => None,
+                }
+            };
+            let Some(mut frame) = frame else { break };
+            frame.pts_ms = pts_ms;
+
+            let audio_window = audio_source.window_for_frame(pts_ms, frame_step_ms);
+            let audio_rms_db = audio_window.as_deref().and_then(pcm_rms_dbfs);
+            if let (Some(ref mut aenc), Some(rms_db)) = (&mut audio_encoder, audio_rms_db) {
+                aenc.record_rms(rms_db, policy.silence_threshold_db);
+            }
+
+            let signal = frame_signal_with_audio(&frame, previous.as_ref(), &scan, audio_rms_db);
+            previous = Some(frame.clone());
+            let frame_events = automation.observe(pts_ms, &signal);
+            let stopped_now = frame_events
+                .iter()
+                .any(|e| matches!(e, AutomationEvent::Stopped(_)));
+            for event in frame_events {
+                events.push(event.to_json(pts_ms));
+            }
+
+            if automation.running() {
+                if first_recorded_pts_ms.is_none() {
+                    first_recorded_pts_ms = Some(pts_ms);
+                }
+                last_recorded_pts_ms = Some(pts_ms);
+
+                // Lazily open the streaming writer on the first recorded frame
+                // so a zero-content run leaves no stray file, while any real
+                // capture begins writing to disk immediately.
+                if writer.is_none() {
+                    writer = Some(StreamingWriter::open(
+                        &output,
+                        format.container,
+                        &plan,
+                        &video_encoder,
+                        audio_encoder.as_ref(),
+                        is_yolo,
+                    )?);
+                }
+
+                // Acquire memory reservation BEFORE allocating/pushing capture
+                // frames into the active batch buffer.
+                if active_batch_lease.is_none() && !is_yolo {
+                    let reserve_bytes = per_frame_total_bytes.saturating_mul(batch_capacity as u64);
+                    let lease = crate::memory_budget::reserve_dispatch(
+                        &profile_budget,
+                        reserve_bytes,
+                        None,
+                    )
+                    .map_err(|err| {
+                        format!(
+                            "Capture batch of {batch_capacity} frames requires {reserve_bytes} bytes under {} memory policy: {err}",
+                            profile.name()
+                        )
+                    })?;
+                    memory_reservations_made += 1;
+                    active_batch_reserved = reserve_bytes;
+                    peak_reserved_bytes =
+                        peak_reserved_bytes.max(lookahead_reserve_bytes.saturating_add(reserve_bytes));
+                    active_batch_lease = Some(lease);
+                }
+                if raw_batch.capacity() < batch_capacity {
+                    raw_batch.reserve(batch_capacity - raw_batch.len());
+                }
+                raw_batch.push((pts_ms, frame));
+
+                // Stream-encode and write the frame's audio window immediately.
+                if let (Some(ref mut aenc), Some(ref pcm), Some(ref mut w)) =
+                    (&mut audio_encoder, &audio_window, &mut writer)
+                {
+                    for aframe in aenc.encode_f32(pcm) {
+                        w.write_audio(&aframe.data, aframe.samples_per_channel)?;
+                        aenc.frames_written += 1;
+                    }
+                }
+
+                if raw_batch.len() >= batch_capacity {
+                    flush_batch(
+                        &mut raw_batch,
+                        &mut active_batch_lease,
+                        &mut active_batch_reserved,
+                        &mut lookahead_queue,
+                        &mut prev_encoded_thumb,
+                        &mut video_encoder,
+                        &mut writer,
+                        &mut written,
+                        &mut first_crop,
+                        &mut crops,
+                        &mut batches_executed,
+                        &mut max_in_flight_frames,
+                        &mut prepare_threads_peak,
+                        &mut prepare_elapsed_us,
+                        &mut encode_threads_peak,
+                        &mut encode_elapsed_us,
+                        &mut lookahead_max_buffered,
+                        &mut lookahead_frames_analyzed,
+                        &mut lookahead_scene_cuts,
+                        &mut lookahead_qp_adjustments,
+                        &mut compute_accel_frames,
+                        &mut disk_flushes,
+                        &mut bytes_written_during_capture,
+                    )?;
+                }
+            }
+
+            pts_ms += frame_step_ms;
+            if stopped_now {
+                break;
+            }
+            if let Some(limit) = limit {
+                if pts_ms / frame_step_ms >= limit {
+                    ended_by_limit = true;
+                    break;
+                }
+            }
+        }
+
+        if automation.running() {
+            let cause = if ended_by_limit {
+                StopCause::Manual
+            } else {
+                StopCause::PlaybackEnded
+            };
+            let event = automation.stop(cause);
+            events.push(event.to_json(pts_ms));
+        }
+
+        if first_recorded_pts_ms.is_none() {
+            return Err(
+                "The automation never saw playback content; nothing was recorded".to_owned(),
+            );
+        }
+
+        // Flush any remaining partial batch and drain lookahead + encoder tails.
+        flush_batch(
+            &mut raw_batch,
+            &mut active_batch_lease,
+            &mut active_batch_reserved,
             &mut lookahead_queue,
             &mut prev_encoded_thumb,
-            &mut encoder,
+            &mut video_encoder,
             &mut writer,
             &mut written,
             &mut first_crop,
             &mut crops,
+            &mut batches_executed,
+            &mut max_in_flight_frames,
+            &mut prepare_threads_peak,
+            &mut prepare_elapsed_us,
             &mut encode_threads_peak,
             &mut encode_elapsed_us,
             &mut lookahead_max_buffered,
             &mut lookahead_frames_analyzed,
             &mut lookahead_scene_cuts,
             &mut lookahead_qp_adjustments,
+            &mut compute_accel_frames,
+            &mut disk_flushes,
+            &mut bytes_written_during_capture,
         )?;
-    }
 
-    writer.finish()?;
-    let bytes = std::fs::metadata(&output)
-        .map(|m| m.len())
-        .map_err(|e| format!("Cannot read the written file: {e}"))?;
-    // The recording's duration is the span its own frames cover - the first
-    // recorded picture to the last - not the counter the decoder ran to.
-    let duration_ms = match (recorded.first(), recorded.last()) {
-        (Some((first, _)), Some((last, _))) => last.saturating_sub(*first),
-        _ => 0,
-    };
+        let mut active_writer = writer.ok_or("Streaming writer not initialized")?;
+        while !lookahead_queue.is_empty() {
+            encode_one(
+                &mut lookahead_queue,
+                &mut prev_encoded_thumb,
+                &mut video_encoder,
+                &mut active_writer,
+                &mut written,
+                &mut first_crop,
+                &mut crops,
+                &mut encode_threads_peak,
+                &mut encode_elapsed_us,
+                &mut lookahead_max_buffered,
+                &mut lookahead_frames_analyzed,
+                &mut lookahead_scene_cuts,
+                &mut lookahead_qp_adjustments,
+            )?;
+        }
+        for pkt in video_encoder.flush()? {
+            encode_threads_peak = encode_threads_peak.max(pkt.threads);
+            encode_elapsed_us += pkt.elapsed_us;
+            active_writer.write_video(
+                last_recorded_pts_ms.unwrap_or(0),
+                &pkt.sample,
+                pkt.keyframe,
+            )?;
+            written += 1;
+        }
+        if let Some(ref mut aenc) = audio_encoder {
+            for aframe in aenc.finish() {
+                active_writer.write_audio(&aframe.data, aframe.samples_per_channel)?;
+                aenc.frames_written += 1;
+            }
+        }
+        active_writer.flush_to_disk()?;
+        disk_flushes += 1;
+        if let Ok(meta) = std::fs::metadata(&output) {
+            bytes_written_during_capture = bytes_written_during_capture.max(meta.len());
+        }
 
-    // The receipt carries the same automation block the plan publishes -
-    // every toggle the recording actually ran under - with this recording's
-    // runtime state merged in.
-    let mut automation_receipt = automation_json(&policy, mode, manual.is_some());
-    automation_receipt["events"] = json!(events);
-    automation_receipt["frames_recorded"] = json!(automation.frames_recorded());
-    automation_receipt["started"] = json!(automation.started());
+        let duration_ms = match (first_recorded_pts_ms, last_recorded_pts_ms) {
+            (Some(first), Some(last)) => last.saturating_sub(first),
+            _ => 0,
+        };
+        active_writer.finish(duration_ms.max(frame_step_ms))?;
 
-    let prepare_engine = if prepare_threads_peak > 1 {
-        "cpu-multicore"
-    } else {
-        "cpu-single"
-    };
+        let bytes = std::fs::metadata(&output)
+            .map(|m| m.len())
+            .map_err(|e| format!("Cannot read the written file: {e}"))?;
 
-    Ok(json!({
-        "operation": OPERATION,
-        "action": "capture",
-        "mode": mode.name(),
-        "resource_profile": profile.name(),
-        "service_agnostic": true,
-        "source_format": source_format,
-        "target": target.as_ref().map(LockedTarget::to_json).unwrap_or(Value::Null),
-        "output": output.to_string_lossy(),
-        "bytes": bytes,
-        "frames": written,
-        "duration_ms": duration_ms,
-        "fps": plan.fps,
-        "timing": plan.timing,
-        "container": plan.container,
-        "bars": {
-            "median": bars.to_json(),
-            "first_crop": first_crop,
-            "cropped_frames": crops,
-        },
-        "output_plan": plan.to_json(),
-        "execution": {
+        let mut automation_receipt = automation_json(&policy, mode, manual.is_some());
+        automation_receipt["events"] = json!(events);
+        automation_receipt["frames_recorded"] = json!(automation.frames_recorded());
+        automation_receipt["started"] = json!(automation.started());
+
+        let prepare_engine = if compute_accel_frames > 0 {
+            match verified_compute {
+                VerifiedComputeBackend::Npu => "npu",
+                VerifiedComputeBackend::Gpu => "gpu",
+                VerifiedComputeBackend::Cpu => {
+                    if prepare_threads_peak > 1 {
+                        "cpu-multicore"
+                    } else {
+                        "cpu-single"
+                    }
+                }
+            }
+        } else if prepare_threads_peak > 1 {
+            "cpu-multicore"
+        } else {
+            "cpu-single"
+        };
+        let encode_engine = video_encoder.engine_name(encode_threads_peak);
+        let audio_receipt = match audio_encoder {
+            Some(ref aenc) => aenc.to_json(),
+            None => json!({
+                "present": false,
+                "source": "none",
+                "codec": "none",
+                "frames_written": 0,
+                "samples_encoded": 0,
+            }),
+        };
+
+        let execution_receipt = json!({
             "resource_profile": profile.name(),
+            "accelerator_policy": accel_policy.name(),
+            "accelerators_enabled": accel_policy.allows_hardware(),
+            "compute_memory_mode": profile.name(),
             "cpu_cores": plan.cpu_cores,
             "planned_workers": plan.workers,
             "requested_workers": plan.requested_workers,
             "prepare_threads_peak": prepare_threads_peak,
             "prepare_engine": prepare_engine,
+            "encode_engine": encode_engine,
             "encode_threads_peak": encode_threads_peak,
             "prepare_elapsed_us": prepare_elapsed_us,
             "encode_elapsed_us": encode_elapsed_us,
+            "compute_accel_frames": compute_accel_frames,
+            "accelerator_fallbacks": accelerator_fallbacks,
             "queue_depth_configured": plan.queue_depth,
             "queue_uncapped": plan.queue_uncapped,
             "memory_uncapped": plan.memory_uncapped,
             "memory_ceiling_bytes": topology.memory.resident_ceiling_bytes,
+            "peak_reserved_bytes": peak_reserved_bytes,
+            "memory_reservations_made": memory_reservations_made,
+            "streaming_write": true,
+            "disk_flushes": disk_flushes,
+            "bytes_written_during_capture": bytes_written_during_capture,
             "batches_executed": batches_executed,
             "max_in_flight_frames": max_in_flight_frames,
             "lookahead_configured": lookahead_depth,
@@ -2945,9 +5243,37 @@ fn capture_action(fields: &Map<String, Value>) -> R<Value> {
             "lookahead_frames_analyzed": lookahead_frames_analyzed,
             "lookahead_scene_cuts": lookahead_scene_cuts,
             "lookahead_qp_adjustments": lookahead_qp_adjustments,
-        },
-        "automation": automation_receipt,
-    }))
+        });
+
+        Ok(json!({
+            "operation": OPERATION,
+            "action": "capture",
+            "mode": mode.name(),
+            "resource_profile": profile.name(),
+            "service_agnostic": true,
+            "source_format": source_format,
+            "target": target.as_ref().map(LockedTarget::to_json).unwrap_or(Value::Null),
+            "output": output.to_string_lossy(),
+            "bytes": bytes,
+            "frames": written,
+            "duration_ms": duration_ms,
+            "fps": plan.fps,
+            "timing": plan.timing,
+            "container": plan.container,
+            "codec": plan.codec,
+            "rate_control": plan.rate_control,
+            "bars": {
+                "median": bars.to_json(),
+                "first_crop": first_crop,
+                "cropped_frames": crops,
+            },
+            "output_plan": plan.to_json(),
+            "audio": audio_receipt,
+            "accelerators": inventory.to_json(),
+            "execution": execution_receipt,
+            "automation": automation_receipt,
+        }))
+    })
 }
 
 /// The operation entry: the action decides what runs.
@@ -3297,11 +5623,138 @@ mod tests {
         assert!(allowed_fields("plan").is_ok());
         assert!(allowed_fields("capture").is_ok());
         assert!(allowed_fields("render").is_err());
-        for field in ["action", "mode", "source", "output", "crop_top"] {
+        for field in [
+            "action",
+            "mode",
+            "source",
+            "output",
+            "crop_top",
+            "codec",
+            "container",
+            "rate_control",
+            "keyframe_interval_seconds",
+            "audio_bitrate_kbps",
+            "accelerators",
+            "content_start_streak",
+            "content_end_streak",
+            "stop_after_seconds",
+            "silence_threshold_db",
+            "motion_threshold",
+        ] {
             assert!(
                 PLAN_FIELDS.contains(&field) || CAPTURE_FIELDS.contains(&field),
                 "{field} must appear in an allowlist"
             );
         }
+    }
+
+    #[test]
+    fn numeric_inputs_reject_overflow_and_narrowing_without_panicking() {
+        // field_positive must never narrow u64 -> u32.
+        let mut map = Map::new();
+        map.insert("fps".into(), json!(4_294_967_326u64));
+        assert!(field_positive(&map, "fps").is_err());
+        map.insert("fps".into(), json!(0u64));
+        assert!(field_positive(&map, "fps").is_err());
+        map.insert("fps".into(), json!(30u64));
+        assert_eq!(field_positive(&map, "fps").unwrap(), Some(30));
+
+        // field_non_negative must reject values above u32::MAX instead of clamping.
+        let mut nn = Map::new();
+        nn.insert("workers".into(), json!(4_294_967_326u64));
+        assert!(field_non_negative(&nn, "workers").is_err());
+        nn.insert("workers".into(), json!(0u64));
+        assert_eq!(field_non_negative(&nn, "workers").unwrap(), Some(0));
+
+        // Duration validation rejects u32::MAX without overflowing or panicking.
+        assert!(validate_duration_seconds("duration_seconds", u32::MAX, 30).is_err());
+        assert!(validate_duration_seconds("duration_seconds", u32::MAX, 1).is_err());
+        assert!(validate_duration_seconds("duration_seconds", 60, 30).is_ok());
+
+        // FPS bounds reject 0 and excessive rates.
+        assert!(validate_fps(0).is_err());
+        assert!(validate_fps(MAX_FPS + 1).is_err());
+        assert_eq!(validate_fps(60).unwrap(), 60);
+
+        // Fractions reject NaN, negative, and > 1.0.
+        let mut frac = Map::new();
+        frac.insert("motion_threshold".into(), json!(1.5));
+        assert!(field_fraction(&frac, "motion_threshold").is_err());
+        frac.insert("motion_threshold".into(), json!(-0.1));
+        assert!(field_fraction(&frac, "motion_threshold").is_err());
+        frac.insert("motion_threshold".into(), json!(0.25));
+        assert_eq!(field_fraction(&frac, "motion_threshold").unwrap(), Some(0.25));
+
+        // Region parser rejects negative coords and u32 overflow.
+        assert!(parse_region("-1,0,100,100").is_err());
+        assert!(parse_region("0,0,5000000000,100").is_err());
+    }
+
+    #[test]
+    fn pcm_rms_dbfs_and_configurable_automation_thresholds_work() {
+        assert_eq!(pcm_rms_dbfs(&[]), None);
+        let silence = vec![0.0f32; 1024];
+        let silent_db = pcm_rms_dbfs(&silence).expect("silence has dB value");
+        assert!(silent_db > -199.0 && silent_db <= -50.0);
+
+        // Full-scale sine wave has RMS = 1/sqrt(2) ~= -3.01 dBFS.
+        let tone: Vec<f32> = (0..1024)
+            .map(|i| (2.0 * std::f32::consts::PI * i as f32 / 32.0).sin())
+            .collect();
+        let tone_db = pcm_rms_dbfs(&tone).expect("tone has dB value");
+        assert!(tone_db > -4.0 && tone_db < -2.0, "got {tone_db}");
+
+        // Custom start/end streaks, silence threshold, and stop_after_seconds.
+        let mut policy = AutomationPolicy::standard_auto();
+        policy.content_start_streak = 2;
+        policy.content_end_streak = 3;
+        policy.silence_threshold_db = -35.0;
+        let mut auto = SharedAutomation::new(policy);
+
+        let loud = FrameSignal {
+            content: true,
+            motion: 0.1,
+            audio_rms: tone_db,
+        };
+        assert!(auto.observe(0, &loud).is_empty());
+        assert_eq!(auto.observe(33, &loud), vec![AutomationEvent::Started]);
+
+        let quiet = FrameSignal {
+            content: true,
+            motion: 0.1,
+            audio_rms: -40.0,
+        };
+        assert!(auto.observe(66, &quiet).is_empty());
+        assert!(auto.observe(99, &quiet).is_empty());
+        assert_eq!(
+            auto.observe(132, &quiet),
+            vec![AutomationEvent::Stopped(StopCause::AudioSilence)]
+        );
+    }
+
+    #[test]
+    fn accelerator_policy_and_output_format_enums_parse_and_default_truthfully() {
+        assert_eq!(AcceleratorPolicy::default(), AcceleratorPolicy::Auto);
+        assert!(AcceleratorPolicy::Auto.allows_hardware());
+        assert!(!AcceleratorPolicy::Cpu.allows_hardware());
+        assert_eq!(
+            ResourceProfile::Yolo.compute_memory_mode(),
+            disc_os_ffi::compute::ComputeMemoryMode::Yolo
+        );
+        assert_eq!(OutputCodec::parse("hevc").unwrap(), OutputCodec::Hevc);
+        assert_eq!(OutputCodec::parse("av1").unwrap(), OutputCodec::Av1);
+        assert!(OutputCodec::parse("vp2").is_err());
+        assert_eq!(OutputContainer::parse("mkv").unwrap(), OutputContainer::Mkv);
+        assert_eq!(OutputContainer::parse("mov").unwrap(), OutputContainer::Mov);
+        assert!(OutputContainer::parse("flv").is_err());
+        assert_eq!(
+            OutputRateControl::parse("vbr").unwrap(),
+            OutputRateControl::Vbr
+        );
+        assert_eq!(
+            OutputRateControl::parse("crf").unwrap(),
+            OutputRateControl::Crf
+        );
+        assert!(OutputRateControl::parse("bogus").is_err());
     }
 }
