@@ -1167,6 +1167,7 @@ pub fn start_capture_with_container(
                         disc_os_ffi::audio_linux::LinuxAudioCapture::open_device(dev, dev)
                     }
                     crate::container_recording::AudioTrackSource::MixBus(_) => None,
+                    crate::container_recording::AudioTrackSource::Derived => None,
                 })
                 .collect();
         #[cfg(not(target_os = "linux"))]
@@ -1243,7 +1244,7 @@ pub fn start_capture_with_container(
             if let Some(cap) = extra {
                 let pcm = cap.read_stereo_48k_pcm();
                 if !pcm.is_empty() {
-                    let _ = sink.push_extra_audio_i16_le(idx, &pcm);
+                    sink.push_extra_audio_i16_le(idx, &pcm)?;
                 }
             }
         }

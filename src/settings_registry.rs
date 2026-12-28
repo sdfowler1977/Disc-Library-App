@@ -2924,6 +2924,299 @@ pub fn built_in_descriptors() -> Vec<SettingDescriptor> {
             BOTH_MODES,
             1,
         ),
+        // The extra speech-boost track: whether it is written, how far speech
+        // is lifted, which band carries it, how far the rest is pulled down,
+        // how speech is recognised, and the front-end the track runs through.
+        descriptor(
+            "speech_boost.enabled",
+            "Write the extra speech track",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.boost_db",
+            "Speech lift",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(6.0),
+            Rule::GainDb,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.band_center_hz",
+            "Dialogue band centre",
+            ValueType::Float,
+            Unit::Hertz,
+            SettingValue::Float(1_800.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.band_width_hz",
+            "Dialogue band width",
+            ValueType::Float,
+            Unit::Hertz,
+            SettingValue::Float(2_400.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.reduction_db",
+            "Pull-down around speech",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(9.0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.band_low_hz",
+            "Band-split low edge",
+            ValueType::Float,
+            Unit::Hertz,
+            SettingValue::Float(120.0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.band_high_hz",
+            "Band-split high edge",
+            ValueType::Float,
+            Unit::Hertz,
+            SettingValue::Float(8_000.0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.gate_floor_db",
+            "Speech gate floor",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-6.0),
+            Rule::GainDb,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.gate_ceiling_db",
+            "Speech gate ceiling",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(6.0),
+            Rule::GainDb,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.analysis_ms",
+            "Speech analysis window",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(10.0),
+            Rule::LimiterAttackMs,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.modulation_window_ms",
+            "Speech modulation window",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(120.0),
+            Rule::LimiterReleaseMs,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.modulation_floor",
+            "Speech modulation evidence floor",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(0.08),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.modulation_ceiling",
+            "Speech modulation evidence ceiling",
+            ValueType::Float,
+            Unit::Ratio,
+            SettingValue::Float(0.25),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.attack_ms",
+            "Speech gate attack",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(20.0),
+            Rule::LimiterAttackMs,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.release_ms",
+            "Speech gate release",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(200.0),
+            Rule::LimiterReleaseMs,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.rumble_cutoff_hz",
+            "Rumble cut-off (zero keeps the track)",
+            ValueType::Float,
+            Unit::Hertz,
+            SettingValue::Float(0.0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.hum_frequency_hz",
+            "Hum notch (zero keeps the track)",
+            ValueType::Float,
+            Unit::Hertz,
+            SettingValue::Float(0.0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.hum_harmonics",
+            "Hum notch harmonics",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(2),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.hum_resonance",
+            "Hum notch resonance",
+            ValueType::Float,
+            Unit::Level,
+            SettingValue::Float(20.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.presence_frequency_hz",
+            "Presence peak (zero keeps the track)",
+            ValueType::Float,
+            Unit::Hertz,
+            SettingValue::Float(0.0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.presence_gain_db",
+            "Presence peak gain",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(0.0),
+            Rule::GainDb,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.trim_db",
+            "Extra track trim",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(0.0),
+            Rule::GainDb,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.limit",
+            "Speech track true-peak limiter",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(true),
+            Rule::Boolean,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.ceiling_db",
+            "Speech track true-peak ceiling",
+            ValueType::Float,
+            Unit::Decibels,
+            SettingValue::Float(-1.0),
+            Rule::SoundLevel,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.limiter_attack_ms",
+            "Speech track limiter attack",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(0.5),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.limiter_release_ms",
+            "Speech track limiter release",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(120.0),
+            Rule::Positive,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.limiter_lookahead_ms",
+            "Speech track limiter look-ahead",
+            ValueType::Float,
+            Unit::Milliseconds,
+            SettingValue::Float(5.0),
+            Rule::NonNegative,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.name",
+            "Extra track name",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text("Speech Boost".into()),
+            Rule::Text,
+            BOTH_MODES,
+            2,
+        ),
+        descriptor(
+            "speech_boost.language",
+            "Extra track language",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("eng".into()),
+            Rule::AudioTrackLanguages,
+            BOTH_MODES,
+            2,
+        ),
         // The disc: where the files go and what the drive does.
         descriptor(
             "disc.movie_folder",
@@ -3651,6 +3944,27 @@ pub const TIMECODE_SLATE_CODECS: [&str; 6] = [
 
 /// The H.264 video rate-control modes the timecode burn-in supports.
 pub const TIMECODE_SLATE_RATE_CONTROLS: [&str; 5] = ["auto", "crf", "cqp", "vbr", "cbr"];
+
+/// The truecolour pixel depths a Targa sequence may be written at.
+pub const TGA_SEQUENCE_BIT_DEPTHS: [&str; 2] = ["24", "32"];
+
+/// The corners a Targa sequence may place the first stored pixel row at.
+pub const TGA_SEQUENCE_ORIGINS: [&str; 2] = ["bottom_left", "top_left"];
+
+/// The directions a Targa sequence may run the pixels of one stored row.
+pub const TGA_SEQUENCE_ORDERS: [&str; 2] = ["left_right", "right_left"];
+
+/// The ways Targa sequence colour may relate to the alpha channel.
+pub const TGA_SEQUENCE_ALPHA_MODES: [&str; 5] = [
+    "keep",
+    "opaque",
+    "straight",
+    "premultiplied",
+    "discard",
+];
+
+/// The ways a source may store colour against its own alpha channel.
+pub const TGA_SEQUENCE_SOURCE_ALPHA_MODES: [&str; 3] = ["auto", "straight", "premultiplied"];
 
 /// Bounded legacy input aliases for `scene_collections.export_format` and
 /// export requests so existing `studio.json` files and scripts continue to
@@ -5470,6 +5784,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "pcx_sequence",
+        "PCX image sequence export and import (action, source, output, pixel_format, compression, alpha, frame_start, frame_count, frame_rate, prefix, start_number, digits, overwrite)",
+        "{}",
+    ),
+    (
         "jpeg_sequence",
         "JPEG image sequence export (source, output, mode, subsampling, color_range, quality, restart_interval, frame_start, frame_count, frame_rate, prefix, start_number, digits)",
         "{}",
@@ -5599,6 +5918,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "audio_route",
         "Multi-bus routing and stem export across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (sources, buses, format, stem_format, bitrate_kbps)",
         r#"{"buses":[],"format":"auto","stem_format":"auto"}"#,
+    ),
+    (
+        "speech_boost",
+        "An extra audio track with speech lifted inside the dialogue band and the noise and music around speech pulled down, held under a true-peak ceiling and written beside the source tracks it was derived from (enabled, name, language, boost_db, band_center_hz, band_width_hz, reduction_db, band_low_hz, band_high_hz, gate_floor_db, gate_ceiling_db, analysis_ms, modulation_window_ms, modulation_floor, modulation_ceiling, attack_ms, release_ms, rumble_cutoff_hz, hum_frequency_hz, hum_harmonics, hum_resonance, presence_frequency_hz, presence_gain_db, trim_db, limit, ceiling_db, limiter_attack_ms, limiter_release_ms, limiter_lookahead_ms, track, format, bitrate_kbps)",
+        r#"{"enabled":true,"boost_db":6,"reduction_db":9,"limit":true,"ceiling_db":-1,"format":"auto"}"#,
     ),
     (
         "live_voice_chain",
@@ -5868,6 +6192,16 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "video_capture_device",
         "Native video capture device source for UVC webcams, HDMI and USB capture cards and analogue grabbers (list, configure, controls, set_control, start, stop, status; device, width, height, pixel_format, frame_rate, input, control, value, output, container, video_codec, bitrate_kbps, duration_ms)",
+        r#"{}"#,
+    ),
+    (
+        "png_sequence",
+        "PNG image-sequence export: every requested frame of a movie becomes a numbered PNG file through the native PNG encoder (source, output directory, colour type RGB or RGBA, bit depth 8 or 16, compression level 0 to 9, automatic or named row filter, Adam7 interlacing, worker threads, reader frame cache capacity, file name pattern, frame range and frame rate)",
+        r#"{}"#,
+    ),
+    (
+        "tga_sequence_export",
+        "Targa image-sequence export from a media or still source, or from a timeline edit (source, timeline, reels, output path template or directory, frame range, frame rate, 24 or 32 bit truecolour with alpha, run-length compression, image origin and pixel order, numbering padding and start number, background colour, workers)",
         r#"{}"#,
     ),
 ];
@@ -6544,6 +6878,52 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
     entries.push(descriptor(
         "webp_sequence.digits", "Digits the written WebP file names carry", ValueType::Int, Unit::None,
         SettingValue::Int(4), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.pixel_format", "Pixel format the written PCX pictures carry", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rgb24".into()),
+        Rule::Choice(&["palette8", "rgb24", "rgba32"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.compression", "Way the written PCX picture data is stored", ValueType::Text, Unit::Choice,
+        SettingValue::Text("rle".into()),
+        Rule::Choice(&["rle", "none"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.alpha", "Alpha channel of the PCX sequence", ValueType::Text, Unit::Choice,
+        SettingValue::Text("keep".into()),
+        Rule::Choice(&["keep", "discard"]),
+        BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.frame_start", "First picture of the PCX sequence", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.frame_count", "Pictures of the PCX sequence (zero writes every picture that follows)", ValueType::Int, Unit::None,
+        SettingValue::Int(0), Rule::NonNegativeU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.frame_rate", "Rate the PCX sequence runs at (empty keeps the rate of the source)", ValueType::Text, Unit::FramesPerSecond,
+        SettingValue::Text(String::new()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.prefix", "Prefix of the written PCX file names", ValueType::Text, Unit::None,
+        SettingValue::Text("frame".into()), Rule::Text, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.start_number", "Number the first written PCX file name carries", ValueType::Int, Unit::None,
+        SettingValue::Int(1), Rule::PositiveU32, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.digits", "Digits the written PCX file names carry", ValueType::Int, Unit::None,
+        SettingValue::Int(4), Rule::BoundedInt { min: 1, max: 250 }, BOTH_MODES, 2,
+    ));
+    entries.push(descriptor(
+        "pcx_sequence.overwrite", "Replace a file the operation wrote before", ValueType::Bool, Unit::None,
+        SettingValue::Bool(false), Rule::Boolean, BOTH_MODES, 2,
     ));
     entries.push(descriptor(
         "jpeg_sequence.mode", "JPEG sequence stream kind", ValueType::Text, Unit::Choice,
@@ -8370,6 +8750,99 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    // The PNG image-sequence export's settings. The source and the output
+    // directory are request fields, so they carry no descriptor here; the
+    // encoding decisions below are what an operator can persist.
+    entries.push(descriptor(
+        "png_sequence.colour_type",
+        "PNG sequence colour type (RGB or RGBA; the source decides when unset)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("rgb".into()),
+        Rule::Choice(&["rgb", "rgba"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.bit_depth",
+        "PNG sequence bit depth (8 or 16; the source decides when unset)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("8".into()),
+        Rule::Choice(&["8", "16"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.compression_level",
+        "PNG sequence DEFLATE compression level (0 to 9)",
+        ValueType::Int,
+        Unit::Level,
+        SettingValue::Int(6),
+        Rule::BoundedInt { min: 0, max: 9 },
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.row_filter",
+        "PNG sequence row filter (auto lets the encoder choose)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("auto".into()),
+        Rule::Choice(&["auto", "none", "sub", "up", "avg", "paeth"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.interlace",
+        "PNG sequence interlacing (none or Adam7)",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("none".into()),
+        Rule::Choice(&["none", "adam7"]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.workers",
+        "PNG sequence encoder worker threads (zero picks from the host)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.read_cache_frames",
+        "PNG sequence reader frame cache capacity (zero follows the active resource mode)",
+        ValueType::Int,
+        Unit::Count,
+        SettingValue::Int(0),
+        Rule::NonNegativeU32,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.name_pattern",
+        "PNG sequence file name pattern (index, frame or time placeholders)",
+        ValueType::Text,
+        Unit::None,
+        SettingValue::Text("frame_{index:05}.png".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "png_sequence.frame_rate",
+        "PNG sequence frame rate for the time placeholder (for example 24 or 24000/1001)",
+        ValueType::Text,
+        Unit::FramesPerSecond,
+        SettingValue::Text("24".into()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
     // Internet radio recording, scheduled capture, and media hub defaults.
     const RADIO_PODCAST_OUTPUT_FORMATS: &[&str] = &crate::radio_podcast::AUDIO_OUTPUT_FORMATS;
     entries.push(descriptor(
@@ -9182,6 +9655,142 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         (
             "timecode_slate.gop",
             "Video keyframe interval in frames (0 = rounded frame rate)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.source",
+            "Media or still picture the Targa sequence is read from",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.timeline",
+            "Timeline edit the Targa sequence is read from",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.output",
+            "Path template or directory the Targa pictures are written to",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.number_padding",
+            "Digits the frame number is padded to",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(4),
+            Rule::BoundedInt { min: 1, max: 20 },
+        ),
+        (
+            "tga_sequence_export.start_number",
+            "Number the first Targa picture carries",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::AnyInt,
+        ),
+        (
+            "tga_sequence_export.frame_start",
+            "First frame of the sequence (zero-based)",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.frame_end",
+            "Last frame of the sequence, or zero for the end of the source",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.frame_count",
+            "Number of frames in the sequence, or zero for the end of the source",
+            ValueType::Int,
+            Unit::Count,
+            SettingValue::Int(0),
+            Rule::NonNegativeU32,
+        ),
+        (
+            "tga_sequence_export.frame_rate",
+            "Frame rate the sequence is written at, as a fraction or a decimal (empty follows the source)",
+            ValueType::Text,
+            Unit::None,
+            SettingValue::Text(String::new()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.bit_depth",
+            "Truecolour pixel depth of every Targa picture",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("32".into()),
+            Rule::Choice(&TGA_SEQUENCE_BIT_DEPTHS),
+        ),
+        (
+            "tga_sequence_export.alpha",
+            "Way exported colour relates to the alpha channel",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("keep".into()),
+            Rule::Choice(&TGA_SEQUENCE_ALPHA_MODES),
+        ),
+        (
+            "tga_sequence_export.source_alpha",
+            "Way the source stores colour against its own alpha channel",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("auto".into()),
+            Rule::Choice(&TGA_SEQUENCE_SOURCE_ALPHA_MODES),
+        ),
+        (
+            "tga_sequence_export.rle",
+            "Write the pictures with run-length compression",
+            ValueType::Bool,
+            Unit::None,
+            SettingValue::Bool(false),
+            Rule::Boolean,
+        ),
+        (
+            "tga_sequence_export.origin",
+            "Corner the first stored pixel row belongs to",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("bottom_left".into()),
+            Rule::Choice(&TGA_SEQUENCE_ORIGINS),
+        ),
+        (
+            "tga_sequence_export.order",
+            "Direction the pixels of one stored row run in",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("left_right".into()),
+            Rule::Choice(&TGA_SEQUENCE_ORDERS),
+        ),
+        (
+            "tga_sequence_export.background",
+            "Colour a discarded alpha channel composites over",
+            ValueType::Text,
+            Unit::Choice,
+            SettingValue::Text("#000000".into()),
+            Rule::Text,
+        ),
+        (
+            "tga_sequence_export.workers",
+            "Worker count the export runs at (zero for the host CPU count)",
             ValueType::Int,
             Unit::Count,
             SettingValue::Int(0),
@@ -10982,12 +11591,16 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("ab_compare.")
         || key == "alpha_channel_export"
         || key.starts_with("alpha_channel_export.")
+        || key == "png_sequence"
+        || key.starts_with("png_sequence.")
         || key == "tiff_sequence_export"
         || key.starts_with("tiff_sequence.")
         || key == "cineon_sequence_export"
         || key.starts_with("cineon_sequence_export.")
         || key == "webp_sequence"
         || key.starts_with("webp_sequence.")
+        || key == "pcx_sequence"
+        || key.starts_with("pcx_sequence.")
         || key == "jpeg_sequence"
         || key.starts_with("jpeg_sequence.")
         || key == "qoi_sequence"
@@ -10998,6 +11611,8 @@ pub fn setting_category(key: &str) -> &'static str {
         || key == "motion_graphics"
         || key == "preview_viewport"
         || key.starts_with("timecode_slate.")
+        || key == "tga_sequence_export"
+        || key.starts_with("tga_sequence_export.")
         || key == "animated_gif"
         || key.starts_with("animated_gif.")
     {
