@@ -44,6 +44,8 @@ pub enum PcmDepth {
     Bits24,
     /// Thirty two bit IEEE 754 floating-point samples, written as `fl32`.
     Float32,
+    /// Sixty four bit IEEE 754 floating-point samples, written as `fl64`.
+    Float64,
 }
 
 impl PcmDepth {
@@ -54,6 +56,7 @@ impl PcmDepth {
             Self::Bits16 => 16,
             Self::Bits24 => 24,
             Self::Float32 => 32,
+            Self::Float64 => 64,
         }
     }
 }
@@ -94,6 +97,11 @@ const PCM_FORMATS: &[PcmFormat] = &[
         depth: PcmDepth::Float32,
         order: PcmOrder::Big,
     },
+    PcmFormat {
+        entry: b"fl64",
+        depth: PcmDepth::Float64,
+        order: PcmOrder::Big,
+    },
 ];
 
 impl PcmFormat {
@@ -106,7 +114,10 @@ impl PcmFormat {
 
     fn from_entry(code: &[u8; 4], children: &[u8]) -> Option<Self> {
         let mut fmt = *PCM_FORMATS.iter().find(|fmt| fmt.entry == code)?;
-        if matches!(fmt.depth, PcmDepth::Bits24 | PcmDepth::Float32) {
+        if matches!(
+            fmt.depth,
+            PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+        ) {
             // QuickTime stores enda either directly or under wave.
             let enda = find_box(children, b"enda")
                 .or_else(|| find_box(children, b"wave").and_then(|wave| find_box(wave, b"enda")));
@@ -145,6 +156,48 @@ impl PcmFormat {
                     f32::from_le_bytes([b[0], b[1], b[2], b[3]])
                 }
                 (PcmDepth::Float32, PcmOrder::Big) => f32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+                (PcmDepth::Float64, PcmOrder::Little) => {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
+                }
+                (PcmDepth::Float64, PcmOrder::Big) => {
+                    f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
+                }
+            }
+        }));
+        Ok(())
+    }
+
+    pub fn decode_f64(self, raw: &[u8], channels: usize, samples: &mut Vec<f64>) -> R<()> {
+        let width = usize::from(self.depth.bits() / 8);
+        if channels == 0 || raw.len() % (channels * width) != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        samples.extend(raw.chunks_exact(width).map(|b| {
+            match (self.depth, self.order) {
+                (PcmDepth::Bits16, PcmOrder::Little) => {
+                    f64::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0
+                }
+                (PcmDepth::Bits16, PcmOrder::Big) => {
+                    f64::from(i16::from_be_bytes([b[0], b[1]])) / 32768.0
+                }
+                (PcmDepth::Bits24, PcmOrder::Little) => {
+                    f64::from(i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) / 8388608.0
+                }
+                (PcmDepth::Bits24, PcmOrder::Big) => {
+                    f64::from(i32::from_be_bytes([b[0], b[1], b[2], 0]) >> 8) / 8388608.0
+                }
+                (PcmDepth::Float32, PcmOrder::Little) => {
+                    f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                }
+                (PcmDepth::Float32, PcmOrder::Big) => {
+                    f64::from(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+                }
+                (PcmDepth::Float64, PcmOrder::Little) => {
+                    f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                }
+                (PcmDepth::Float64, PcmOrder::Big) => {
+                    f64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+                }
             }
         }));
         Ok(())
@@ -155,6 +208,10 @@ impl PcmFormat {
             match (self.depth, self.order) {
                 (PcmDepth::Float32, PcmOrder::Little) => bytes.extend(sample.to_le_bytes()),
                 (PcmDepth::Float32, PcmOrder::Big) => bytes.extend(sample.to_be_bytes()),
+                (PcmDepth::Float64, PcmOrder::Little) => {
+                    bytes.extend(f64::from(sample).to_le_bytes())
+                }
+                (PcmDepth::Float64, PcmOrder::Big) => bytes.extend(f64::from(sample).to_be_bytes()),
                 _ => {
                     let n = self.depth.quantize(sample);
                     match (self.depth, self.order) {
@@ -168,7 +225,36 @@ impl PcmFormat {
                         (PcmDepth::Bits24, PcmOrder::Big) => {
                             bytes.extend_from_slice(&n.to_be_bytes()[1..])
                         }
-                        (PcmDepth::Float32, _) => unreachable!(),
+                        (PcmDepth::Float32 | PcmDepth::Float64, _) => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
+    fn encode_f64(self, samples: &[f64], bytes: &mut Vec<u8>) {
+        for &sample in samples {
+            match (self.depth, self.order) {
+                (PcmDepth::Float64, PcmOrder::Little) => bytes.extend(sample.to_le_bytes()),
+                (PcmDepth::Float64, PcmOrder::Big) => bytes.extend(sample.to_be_bytes()),
+                (PcmDepth::Float32, PcmOrder::Little) => {
+                    bytes.extend((sample as f32).to_le_bytes())
+                }
+                (PcmDepth::Float32, PcmOrder::Big) => bytes.extend((sample as f32).to_be_bytes()),
+                _ => {
+                    let n = self.depth.quantize(sample as f32);
+                    match (self.depth, self.order) {
+                        (PcmDepth::Bits16, PcmOrder::Little) => {
+                            bytes.extend((n as i16).to_le_bytes())
+                        }
+                        (PcmDepth::Bits16, PcmOrder::Big) => bytes.extend((n as i16).to_be_bytes()),
+                        (PcmDepth::Bits24, PcmOrder::Little) => {
+                            bytes.extend_from_slice(&n.to_le_bytes()[..3])
+                        }
+                        (PcmDepth::Bits24, PcmOrder::Big) => {
+                            bytes.extend_from_slice(&n.to_be_bytes()[1..])
+                        }
+                        (PcmDepth::Float32 | PcmDepth::Float64, _) => unreachable!(),
                     }
                 }
             }
@@ -182,7 +268,7 @@ impl PcmDepth {
         match self {
             Self::Bits16 => ((sample * 32768.0).round() as i32).clamp(-32768, 32767),
             Self::Bits24 => ((sample * 8388608.0).round() as i32).clamp(-8388608, 8388607),
-            Self::Float32 => ((f64::from(sample) * 2147483648.0).round() as i64)
+            Self::Float32 | Self::Float64 => ((f64::from(sample) * 2147483648.0).round() as i64)
                 .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
         }
     }
@@ -829,6 +915,26 @@ impl Mp4Writer {
         for chunk in samples.chunks(4096 * channels) {
             bytes.clear();
             format.encode(chunk, &mut bytes);
+            self.write_audio_sample_with_duration(track, &bytes, (chunk.len() / channels) as u32)?;
+        }
+        Ok(())
+    }
+
+    /// Write 64-bit IEEE floating-point interleaved PCM with the same descriptor used by stsd.
+    pub fn write_pcm_samples_f64(&mut self, track: usize, samples: &[f64]) -> R<()> {
+        let spec = &self.audio.get(track).ok_or("Unknown audio track")?.spec;
+        let AudioCodec::Pcm { depth } = spec.codec else {
+            return Err("Expected a PCM track".into());
+        };
+        let channels = usize::from(spec.channels);
+        if channels == 0 || samples.len() % channels != 0 {
+            return Err("PCM data ends in a partial sample frame".into());
+        }
+        let format = PcmFormat::output(depth);
+        let mut bytes = Vec::new();
+        for chunk in samples.chunks(4096 * channels) {
+            bytes.clear();
+            format.encode_f64(chunk, &mut bytes);
             self.write_audio_sample_with_duration(track, &bytes, (chunk.len() / channels) as u32)?;
         }
         Ok(())
@@ -1687,7 +1793,10 @@ impl Mp4Writer {
             }
             AudioCodec::Pcm { depth } => {
                 let fmt = PcmFormat::output(*depth);
-                let cfg = if matches!(fmt.depth, PcmDepth::Bits24 | PcmDepth::Float32) {
+                let cfg = if matches!(
+                    fmt.depth,
+                    PcmDepth::Bits24 | PcmDepth::Float32 | PcmDepth::Float64
+                ) {
                     let flag = u16::from(fmt.order == PcmOrder::Little);
                     box_wrap(b"enda", &flag.to_be_bytes())
                 } else {
@@ -2513,6 +2622,18 @@ impl Mp4Track {
         for index in 0..self.sizes.len() {
             read_sample_into(file, self, index, &mut packet)?;
             format.decode(&packet, usize::from(self.channels), &mut samples)?;
+        }
+        Ok(samples)
+    }
+
+    /// Decode complete PCM frames directly from their packets into 64-bit floats.
+    pub fn read_pcm_samples_f64(&self, file: &mut File) -> R<Vec<f64>> {
+        let format = self.pcm.ok_or("Missing or invalid PCM descriptor")?;
+        let mut samples = Vec::new();
+        let mut packet = Vec::new();
+        for index in 0..self.sizes.len() {
+            read_sample_into(file, self, index, &mut packet)?;
+            format.decode_f64(&packet, usize::from(self.channels), &mut samples)?;
         }
         Ok(samples)
     }
@@ -4289,6 +4410,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b"sowt"
             | b"twos"
             | b"fl32"
+            | b"fl64"
             | b"in24"
             | b"in32"
     ) {
@@ -4322,8 +4444,9 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
         pcm = PcmFormat::from_entry(&code, &body[child_offset..]);
         if let Some(fmt) = pcm {
             pcm_frame_bytes = u32::from(fmt.depth.bits() / 8) * u32::from(channels);
-        } else if matches!(&code, b"lpcm" | b"fl32" | b"in32") && pcm_frame_bytes == 0 {
+        } else if matches!(&code, b"lpcm" | b"fl32" | b"fl64" | b"in32") && pcm_frame_bytes == 0 {
             let bps = match &code {
+                b"fl64" => 8,
                 b"in32" | b"fl32" => 4,
                 _ => u32::from(sample_bits.max(16) / 8),
             };
@@ -4706,6 +4829,30 @@ mod tests {
             );
             let mut encoded = vec![];
             format.encode(&samples, &mut encoded);
+            assert_eq!(encoded, bytes);
+        }
+
+        let f64_vals = [-0.0f64, 1.25f64, -1.125f64, 0.12345678901234566f64, 1.0e-12f64];
+        let f64_be: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let f64_le: Vec<u8> = f64_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        for (children, bytes) in [
+            (Vec::new(), f64_be.as_slice()),
+            (box_wrap(b"enda", &[0, 0]), f64_be.as_slice()),
+            (box_wrap(b"enda", &[0, 1]), f64_le.as_slice()),
+            (
+                box_wrap(b"wave", &box_wrap(b"enda", &[0, 1])),
+                f64_le.as_slice(),
+            ),
+        ] {
+            let format = PcmFormat::from_entry(b"fl64", &children).unwrap();
+            let mut decoded = Vec::new();
+            format.decode_f64(bytes, 1, &mut decoded).unwrap();
+            assert_eq!(decoded.len(), f64_vals.len());
+            for (got, want) in decoded.iter().zip(&f64_vals) {
+                assert_eq!(got.to_bits(), want.to_bits());
+            }
+            let mut encoded = vec![];
+            format.encode_f64(&decoded, &mut encoded);
             assert_eq!(encoded, bytes);
         }
     }

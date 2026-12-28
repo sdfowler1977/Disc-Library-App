@@ -287,6 +287,22 @@ struct Spectrum {
     scratch_im: Vec<f64>,
 }
 
+#[derive(Clone, Copy)]
+enum AudioSamples<'a> {
+    F32(&'a [f32]),
+    F64(&'a [f64]),
+}
+
+impl<'a> AudioSamples<'a> {
+    #[inline]
+    fn get(self, index: usize) -> f64 {
+        match self {
+            Self::F32(s) => f64::from(s[index]),
+            Self::F64(s) => s[index],
+        }
+    }
+}
+
 impl Spectrum {
     fn new(opt: &Options, rate: u32) -> R<Spectrum> {
         let n = opt.fft_size as usize;
@@ -312,7 +328,7 @@ impl Spectrum {
     /// values and its spectrogram column.
     fn frame(
         &mut self,
-        samples: &[f32],
+        samples: AudioSamples<'_>,
         ch: usize,
         total: usize,
         start: usize,
@@ -333,11 +349,22 @@ impl Spectrum {
                 let mut peak = 0f32;
                 for at in a..b {
                     let base = at * ch;
-                    let mut sum = 0f32;
-                    for c in 0..ch {
-                        sum += samples[base + c];
+                    match samples {
+                        AudioSamples::F32(s) => {
+                            let mut sum = 0f32;
+                            for c in 0..ch {
+                                sum += s[base + c];
+                            }
+                            peak = peak.max((sum / ch as f32).abs());
+                        }
+                        AudioSamples::F64(s) => {
+                            let mut sum = 0f64;
+                            for c in 0..ch {
+                                sum += s[base + c];
+                            }
+                            peak = peak.max(((sum / ch as f64).abs()) as f32);
+                        }
                     }
-                    peak = peak.max((sum / ch as f32).abs());
                 }
                 env[x] = peak.min(1.0);
             }
@@ -351,7 +378,7 @@ impl Spectrum {
                 let base = at * ch;
                 let mut sum = 0f64;
                 for c in 0..ch {
-                    sum += samples[base + c] as f64;
+                    sum += samples.get(base + c);
                 }
                 sum / ch as f64
             } else {
@@ -778,9 +805,12 @@ fn fits_pcm24(samples: &[f32]) -> bool {
 fn select_pcm_depth(
     source_pcm_bits: Option<u16>,
     source_pcm_float: bool,
+    has_f64_samples: bool,
     samples: &[f32],
 ) -> PcmDepth {
-    if source_pcm_float {
+    if has_f64_samples || (source_pcm_float && source_pcm_bits == Some(64)) {
+        PcmDepth::Float64
+    } else if source_pcm_float {
         PcmDepth::Float32
     } else if source_pcm_bits == Some(16) && fits_pcm16(samples) {
         PcmDepth::Bits16
@@ -796,6 +826,7 @@ fn pcm_codec_name(depth: PcmDepth) -> &'static str {
         PcmDepth::Bits16 => "sowt",
         PcmDepth::Bits24 => "in24",
         PcmDepth::Float32 => "fl32",
+        PcmDepth::Float64 => "fl64",
     }
 }
 
@@ -840,6 +871,9 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         || audio.samples.len() % ch != 0
         || rate == 0
         || audio.samples.iter().any(|s| !s.is_finite())
+        || audio.source_f64_samples.as_ref().is_some_and(|s| {
+            s.len() != audio.samples.len() || s.iter().any(|v| !v.is_finite())
+        })
     {
         return Err("The sound file contains no usable audio".into());
     }
@@ -898,9 +932,15 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     writer.set_color_info(1, 1, 1, false);
 
     // Preserve the soundtrack bit-for-bit: keep 16-bit integer sources at 16
-    // bits (`sowt`), 24-bit-compatible integer sources at 24 bits (`in24`), and
-    // Float32 or higher-precision sources as 32-bit IEEE float (`fl32`).
-    let depth = select_pcm_depth(audio.source_pcm_bits, audio.source_pcm_float, &audio.samples);
+    // bits (`sowt`), 24-bit-compatible integer sources at 24 bits (`in24`),
+    // Float32 sources as 32-bit IEEE float (`fl32`), and Float64 sources as
+    // 64-bit IEEE float (`fl64`).
+    let depth = select_pcm_depth(
+        audio.source_pcm_bits,
+        audio.source_pcm_float,
+        audio.source_f64_samples.is_some(),
+        &audio.samples,
+    );
     let audio_codec = pcm_codec_name(depth);
     let audio_index = writer.add_audio(AudioTrackSpec::pcm(
         "Sound",
@@ -909,7 +949,20 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
         ch as u16,
         depth,
     ));
-    writer.write_pcm_samples(audio_index, &audio.samples)?;
+    if depth == PcmDepth::Float64 {
+        if let Some(ref f64_samples) = audio.source_f64_samples {
+            writer.write_pcm_samples_f64(audio_index, f64_samples)?;
+        } else {
+            writer.write_pcm_samples(audio_index, &audio.samples)?;
+        }
+    } else {
+        writer.write_pcm_samples(audio_index, &audio.samples)?;
+    }
+
+    let analysis_samples = match audio.source_f64_samples.as_deref() {
+        Some(f64_samples) => AudioSamples::F64(f64_samples),
+        None => AudioSamples::F32(&audio.samples),
+    };
 
     let width = w as usize;
     let height = h as usize;
@@ -936,7 +989,7 @@ pub(crate) fn operation(input: &Value) -> R<Value> {
     for index in 0..frames {
         let start = frame_start(index, rate, opt.fps, opt.denominator, total);
         let end = frame_start(index + 1, rate, opt.fps, opt.denominator, total);
-        let (env, bars, col) = spectrum.frame(&audio.samples, ch, total, start, end, width);
+        let (env, bars, col) = spectrum.frame(analysis_samples, ch, total, start, end, width);
 
         let target = (start as u64) / samples_per_col;
         let cap = target.min(shown + 1024);
@@ -1133,21 +1186,49 @@ mod tests {
     }
 
     #[test]
-    fn select_pcm_depth_preserves_float32_and_exact_integer_samples() {
+    fn select_pcm_depth_preserves_float32_float64_and_exact_integer_samples() {
         let pcm16: Vec<f32> = [-32768i16, -1, 0, 1, 32767]
             .into_iter()
             .map(|v| f32::from(v) / 32768.0)
             .collect();
-        assert_eq!(select_pcm_depth(Some(16), false, &pcm16), PcmDepth::Bits16);
-        assert_eq!(select_pcm_depth(None, false, &pcm16), PcmDepth::Bits24);
+        assert_eq!(
+            select_pcm_depth(Some(16), false, false, &pcm16),
+            PcmDepth::Bits16
+        );
+        assert_eq!(
+            select_pcm_depth(None, false, false, &pcm16),
+            PcmDepth::Bits24
+        );
 
         // A Float32 source always keeps Float32 even on simple sample values.
-        assert_eq!(select_pcm_depth(None, true, &pcm16), PcmDepth::Float32);
+        assert_eq!(
+            select_pcm_depth(Some(32), true, false, &pcm16),
+            PcmDepth::Float32
+        );
+        assert_eq!(
+            select_pcm_depth(None, true, false, &pcm16),
+            PcmDepth::Float32
+        );
+
+        // A Float64 source always keeps Float64 even on simple sample values.
+        assert_eq!(
+            select_pcm_depth(Some(64), true, true, &pcm16),
+            PcmDepth::Float64
+        );
+        assert_eq!(
+            select_pcm_depth(Some(64), true, false, &pcm16),
+            PcmDepth::Float64
+        );
+        assert_eq!(
+            select_pcm_depth(None, false, true, &pcm16),
+            PcmDepth::Float64
+        );
+        assert_eq!(pcm_codec_name(PcmDepth::Float64), "fl64");
 
         // Non-24-bit-grid values (float precision, headroom > 1.0, -0.0) stay Float32.
         for sample in [0.12345679f32, 1.25f32, -1.5f32, 1.0e-9f32, -0.0f32] {
             assert_eq!(
-                select_pcm_depth(None, false, &[sample]),
+                select_pcm_depth(None, false, false, &[sample]),
                 PcmDepth::Float32,
                 "sample {sample:?} must stay Float32"
             );

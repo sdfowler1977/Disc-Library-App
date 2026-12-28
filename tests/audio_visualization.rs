@@ -424,6 +424,44 @@ fn stereo_float32_wave(path: &Path, rate: u32, frames: usize) -> Vec<f32> {
     samples
 }
 
+/// Write a stereo 64-bit IEEE float WAV with full 53-bit significand precision,
+/// sub-f32 magnitudes, headroom above 1.0, and negative zero.
+fn stereo_float64_wave(path: &Path, rate: u32, frames: usize) -> Vec<f64> {
+    let mut samples: Vec<f64> = (0..frames)
+        .flat_map(|i| {
+            let t = i as f64 / rate as f64;
+            let left = (t * 440.0 * std::f64::consts::TAU).sin() * 0.43219876543210987
+                + (t * 1117.3 * std::f64::consts::TAU).sin() * 0.12345678901234567;
+            let right = (t * 659.25 * std::f64::consts::TAU).cos() * 0.37123456789012345
+                + 1.2345678901234567e-12;
+            [left, right]
+        })
+        .collect();
+    if samples.len() >= 8 {
+        samples[0] = -0.0;
+        samples[1] = 1.2500000000000002;
+        samples[2] = -1.1250000000000002;
+        samples[3] = 1.0e-12;
+        samples[4] = 1.0e-45;
+        samples[5] = 0.12345678901234566;
+        samples[6] = -0.9876543210987654;
+        samples[7] = std::f64::consts::FRAC_1_SQRT_2;
+    }
+    let size = (samples.len() * 8) as u32;
+    let mut wave = b"RIFF".to_vec();
+    wave.extend((size + 36).to_le_bytes());
+    wave.extend(b"WAVEfmt \x10\0\0\0\x03\0\x02\0");
+    wave.extend(rate.to_le_bytes());
+    wave.extend((rate * 16).to_le_bytes());
+    wave.extend(b"\x10\0\x40\0data");
+    wave.extend(size.to_le_bytes());
+    for sample in &samples {
+        wave.extend(sample.to_le_bytes());
+    }
+    fs::write(path, wave).unwrap();
+    samples
+}
+
 #[test]
 fn minimum_height_with_default_title_renders_cleanly_without_panicking() {
     let stage = Stage::new("min-height");
@@ -503,6 +541,94 @@ fn float32_soundtrack_survives_bitwise_in_mp4_and_mov() {
             "{filename}: Float32 soundtrack must round-trip bitwise identically"
         );
     }
+}
+
+#[test]
+fn float64_soundtrack_survives_bitwise_in_mp4_mov_and_reingest() {
+    let stage = Stage::new("float64");
+    let dir = &stage.0;
+    let rate = 44_100u32;
+    let frames = 4_410usize;
+    let source = dir.join("float64.wav");
+    let expected = stereo_float64_wave(&source, rate, frames);
+
+    // Confirm the fixture genuinely exercises 64-bit precision beyond f32.
+    let f32_truncations = expected
+        .iter()
+        .filter(|&&v| f64::from(v as f32).to_bits() != v.to_bits())
+        .count();
+    assert!(
+        f32_truncations > frames,
+        "fixture must contain samples not representable in f32: {f32_truncations}"
+    );
+
+    let mut mp4_out = None;
+    for (filename, expected_codec) in [("out.mp4", "h264"), ("out.mov", "prores")] {
+        let output = dir.join(filename);
+        let request = json!({
+            "source": source,
+            "output": output,
+            "width": 64,
+            "height": 48,
+            "fps": 10,
+        });
+        let receipt = stage.cli(&["--audio-visualization", &request.to_string()]);
+        assert_eq!(receipt["codec"], expected_codec, "{receipt}");
+        assert_eq!(receipt["audio_track"], "fl64", "{receipt}");
+        assert_eq!(receipt["audio_samples"], frames as u64);
+
+        let tracks = mp4::read_tracks(&output).unwrap();
+        let sound = tracks.iter().find(|t| t.is_audio()).unwrap();
+        assert_eq!(sound.codec, "fl64");
+        assert_eq!((sound.sample_rate, sound.channels), (rate, 2));
+        assert!(!sound.pcm_little_endian);
+        let pcm_format = sound.pcm.expect("fl64 track exposes PcmFormat");
+        assert_eq!(pcm_format.depth, mp4::PcmDepth::Float64);
+
+        let mut file = fs::File::open(&output).unwrap();
+        let decoded = sound.read_pcm_samples_f64(&mut file).unwrap();
+        assert_eq!(decoded.len(), expected.len());
+        let mismatches = decoded
+            .iter()
+            .zip(&expected)
+            .filter(|(got, want)| got.to_bits() != want.to_bits())
+            .count();
+        assert_eq!(
+            mismatches, 0,
+            "{filename}: Float64 soundtrack must round-trip bitwise identically"
+        );
+        if filename == "out.mp4" {
+            mp4_out = Some(output);
+        }
+    }
+
+    // Re-ingesting the emitted fl64 MP4 into a second visualization MOV must
+    // preserve every Float64 bit without dropping to f32.
+    let reingest_out = dir.join("reingest.mov");
+    let request = json!({
+        "source": mp4_out.unwrap(),
+        "output": reingest_out,
+        "width": 64,
+        "height": 48,
+        "fps": 10,
+    });
+    let receipt = stage.cli(&["--audio-visualization", &request.to_string()]);
+    assert_eq!(receipt["audio_track"], "fl64", "{receipt}");
+    let tracks = mp4::read_tracks(&reingest_out).unwrap();
+    let sound = tracks.iter().find(|t| t.is_audio()).unwrap();
+    assert_eq!(sound.codec, "fl64");
+    let mut file = fs::File::open(&reingest_out).unwrap();
+    let decoded = sound.read_pcm_samples_f64(&mut file).unwrap();
+    assert_eq!(decoded.len(), expected.len());
+    let mismatches = decoded
+        .iter()
+        .zip(&expected)
+        .filter(|(got, want)| got.to_bits() != want.to_bits())
+        .count();
+    assert_eq!(
+        mismatches, 0,
+        "re-ingested fl64 MOV must preserve Float64 soundtrack bitwise identically"
+    );
 }
 
 #[test]

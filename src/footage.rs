@@ -973,11 +973,12 @@ fn read_mp4_inner(
             sound
         } else if matches!(
             track.codec.as_str(),
-            "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+            "sowt" | "twos" | "fl32" | "fl64" | "in24" | "in32" | "lpcm"
         ) {
             let raw = read_mp4_track_contiguous(&mut file, track)?;
             let ch = usize::from(track.channels.max(1));
             let rate = track.sample_rate.max(1);
+            let mut f64_samples: Option<Vec<f64>> = None;
             let pcm: Vec<f32> = match track.codec.as_str() {
                 "sowt" => raw
                     .chunks_exact(2)
@@ -1001,16 +1002,39 @@ fn read_mp4_inner(
                     .chunks_exact(4)
                     .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
                     .collect(),
+                "fl64" => {
+                    let exact: Vec<f64> = raw
+                        .chunks_exact(8)
+                        .map(|c| {
+                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                            if track.pcm_little_endian {
+                                f64::from_le_bytes(arr)
+                            } else {
+                                f64::from_be_bytes(arr)
+                            }
+                        })
+                        .collect();
+                    let narrowed = exact.iter().map(|&v| v as f32).collect();
+                    f64_samples = Some(exact);
+                    narrowed
+                }
                 _ => raw
                     .chunks_exact(4)
-                    .map(|c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .map(|c| {
+                        if track.pcm_little_endian {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        }
+                    })
                     .collect(),
             };
             let mut sound = Soundtrack::new(rate, ch, pcm);
             sound.source_pcm_bits = Some(match track.codec.as_str() {
-                "in24" => 24, "in32" | "fl32" => 32, _ => 16,
+                "in24" => 24, "in32" | "fl32" => 32, "fl64" => 64, _ => 16,
             });
-            sound.source_pcm_float = track.codec == "fl32";
+            sound.source_pcm_float = matches!(track.codec.as_str(), "fl32" | "fl64");
+            sound.source_f64_samples = f64_samples;
             sound
         } else {
             return Err(format!(
@@ -1468,17 +1492,20 @@ pub(crate) fn read_mp4_audio_track(
         sound
     } else if matches!(
         track.codec.as_str(),
-        "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+        "sowt" | "twos" | "fl32" | "fl64" | "in24" | "in32" | "lpcm"
     ) {
         let ch = usize::from(track.channels.max(1));
         let rate = track.sample_rate.max(1);
         let sample_width = match track.codec.as_str() {
             "sowt" | "twos" | "lpcm" => 2usize,
             "in24" => 3usize,
+            "fl64" => 8usize,
             _ => 4usize,
         };
         let mut pcm: Vec<f32> = Vec::new();
+        let mut f64_samples: Option<Vec<f64>> = (track.codec == "fl64").then(Vec::new);
         let codec_name = track.codec.as_str();
+        let little_endian = track.pcm_little_endian;
         let read_b = stream_mp4_track_chunks(&mut file, track, 64 * 1024, sample_width, |raw| {
             match codec_name {
                 "sowt" => {
@@ -1511,15 +1538,40 @@ pub(crate) fn read_mp4_audio_track(
                         );
                     }
                 }
+                "fl64" => {
+                    pcm.reserve(raw.len() / 8);
+                    if let Some(buf) = f64_samples.as_mut() {
+                        buf.reserve(raw.len() / 8);
+                        for c in raw.chunks_exact(8) {
+                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                            let v = if little_endian {
+                                f64::from_le_bytes(arr)
+                            } else {
+                                f64::from_be_bytes(arr)
+                            };
+                            buf.push(v);
+                            pcm.push(v as f32);
+                        }
+                    }
+                }
                 _ => {
                     pcm.reserve(raw.len() / 4);
                     for c in raw.chunks_exact(4) {
-                        pcm.push(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
+                        let v = if little_endian {
+                            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                        } else {
+                            f32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                        };
+                        pcm.push(v);
                     }
                 }
             }
             let live = (pcm.len() as u64)
                 .saturating_mul(std::mem::size_of::<f32>() as u64)
+                .saturating_add(
+                    f64_samples.as_ref().map_or(0, |b| b.len() as u64)
+                        .saturating_mul(std::mem::size_of::<f64>() as u64),
+                )
                 .saturating_add(raw.len() as u64);
             decode_peak_bytes = decode_peak_bytes.max(live);
             if let Some(limit) = budget_bytes {
@@ -1534,9 +1586,10 @@ pub(crate) fn read_mp4_audio_track(
         bytes_read = bytes_read.saturating_add(read_b);
         let mut sound = Soundtrack::new(rate, ch, pcm);
         sound.source_pcm_bits = Some(match track.codec.as_str() {
-            "in24" => 24, "in32" | "fl32" => 32, _ => 16,
+            "in24" => 24, "in32" | "fl32" => 32, "fl64" => 64, _ => 16,
         });
-        sound.source_pcm_float = track.codec == "fl32";
+        sound.source_pcm_float = matches!(track.codec.as_str(), "fl32" | "fl64");
+        sound.source_f64_samples = f64_samples;
         sound
     } else {
         return Err(format!(
@@ -4352,7 +4405,7 @@ pub(crate) fn write_rgba_mkv_with_audio(
                 mp4::AudioCodec::Pcm { depth } => (
                     match depth {
                         mp4::PcmDepth::Bits24 => "A_PCM/INT/BIG",
-                        mp4::PcmDepth::Float32 => "A_PCM/FLOAT/IEEE",
+                        mp4::PcmDepth::Float32 | mp4::PcmDepth::Float64 => "A_PCM/FLOAT/IEEE",
                         mp4::PcmDepth::Bits16 => "A_PCM/INT/LIT",
                     },
                     Vec::new(),

@@ -117,7 +117,11 @@ fn validate_soundtracks_in_order(tracks: &mut Vec<Soundtrack>) -> Result<(), Str
         if tr.frames() == 0 || tr.channels == 0 || tr.sample_rate == 0 {
             return Err(format!("Audio track {} is empty", idx + 1));
         }
-        if tr.samples.iter().any(|v| !v.is_finite()) {
+        if tr.samples.iter().any(|v| !v.is_finite())
+            || tr.source_f64_samples.as_ref().is_some_and(|s| {
+                s.len() != tr.samples.len() || s.iter().any(|v| !v.is_finite())
+            })
+        {
             return Err(format!("Audio track {} contains nonfinite samples", idx + 1));
         }
         tr.name = clean_track_name(&tr.name);
@@ -284,11 +288,12 @@ pub(crate) fn decode_movie_audio(
             pcm_to_soundtrack(alac::decode_alac_packets(&track.alac_cookie, &pkts)?)
         } else if matches!(
             track.codec.as_str(),
-            "sowt" | "twos" | "fl32" | "in24" | "in32" | "lpcm"
+            "sowt" | "twos" | "fl32" | "fl64" | "in24" | "in32" | "lpcm"
         ) {
             let raw = crate::footage::read_mp4_track_contiguous(&mut file, track)?;
             let ch = usize::from(track.channels.max(1));
             let rate = track.sample_rate.max(1);
+            let mut f64_samples: Option<Vec<f64>> = None;
             let pcm: Vec<f32> = match track.codec.as_str() {
                 "sowt" => raw
                     .chunks_exact(2)
@@ -313,6 +318,22 @@ pub(crate) fn decode_movie_audio(
                     .chunks_exact(4)
                     .map(|c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f32 / 2_147_483_648.0)
                     .collect(),
+                "fl64" => {
+                    let exact: Vec<f64> = raw
+                        .chunks_exact(8)
+                        .map(|c| {
+                            let arr = [c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]];
+                            if track.pcm_little_endian {
+                                f64::from_le_bytes(arr)
+                            } else {
+                                f64::from_be_bytes(arr)
+                            }
+                        })
+                        .collect();
+                    let narrowed = exact.iter().map(|&v| v as f32).collect();
+                    f64_samples = Some(exact);
+                    narrowed
+                }
                 _ => raw
                     .chunks_exact(4)
                     .map(|c| {
@@ -325,7 +346,14 @@ pub(crate) fn decode_movie_audio(
                     .collect(),
             };
             let mut sound = Soundtrack::new(rate, ch, pcm);
-            sound.source_pcm_float = track.codec == "fl32";
+            if track.codec == "fl64" {
+                sound.source_pcm_float = true;
+                sound.source_pcm_bits = Some(64);
+                sound.source_f64_samples = f64_samples;
+            } else if track.codec == "fl32" {
+                sound.source_pcm_float = true;
+                sound.source_pcm_bits = Some(32);
+            }
             sound
         } else {
             return Err(format!("Unsupported MP4 audio codec {}", track.codec));
