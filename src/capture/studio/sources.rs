@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, Receiver},
     Arc,
 };
@@ -24,14 +24,15 @@ use super::stream::{RistStreamSource, SrtStreamSource};
 use super::encoder::PacketKind;
 use crate::media_pipeline::color::yuv420p_to_rgb24;
 use crate::media_pipeline::h264::BaselineH264Decoder;
-use std::time::Duration;
+use crate::web_page::{PageAudio, WebPageRequest};
+use std::time::{Duration, Instant};
 
 #[path = "application_audio.rs"]
 pub(super) mod application_audio;
 
 /// The kinds of input a Studio scene layer can name (full Studio source set
-/// including pure-Rust markup/SVG, Game Capture, Image/Slideshow, Text, Nested Scene,
-/// and Group sources, plus broadcast SDI, SRT, Network, and WHEP inputs).
+/// including pure-Rust web page, markup/SVG, Game Capture, Image/Slideshow, Text,
+/// Nested Scene, and Group sources, plus broadcast SDI, SRT, Network, and WHEP inputs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     /// A monitor region grab (Display Capture).
@@ -76,6 +77,9 @@ pub enum SourceKind {
     NetworkStream,
     /// A live WebRTC WHEP viewer (`draft-ietf-wish-whep`) or WHIP ingest (RFC 9725) feed.
     WhepStream,
+    /// A web page, local HTML document or image URL drawn in this process by
+    /// the studio's own document engine.
+    WebPage,
 }
 
 impl SourceKind {
@@ -103,6 +107,7 @@ impl SourceKind {
             SourceKind::Rist => "rist",
             SourceKind::NetworkStream => "network_stream",
             SourceKind::WhepStream => "whep_stream",
+            SourceKind::WebPage => "web_page",
         }
     }
 
@@ -129,11 +134,12 @@ impl SourceKind {
             "rist" => SourceKind::Rist,
             "network_stream" => SourceKind::NetworkStream,
             "whep_stream" => SourceKind::WhepStream,
+            "web_page" | "web-page" | "webpage" => SourceKind::WebPage,
             _ => return None,
         })
     }
 
-    pub const ALL: [SourceKind; 21] = [
+    pub const ALL: [SourceKind; 22] = [
         SourceKind::Screen,
         SourceKind::Window,
         SourceKind::GameCapture,
@@ -155,6 +161,7 @@ impl SourceKind {
         SourceKind::Rist,
         SourceKind::NetworkStream,
         SourceKind::WhepStream,
+        SourceKind::WebPage,
     ];
 }
 
@@ -693,6 +700,187 @@ pub struct ColorSource {
 impl FrameSource for ColorSource {
     fn read_frame(&mut self) -> R<Option<Frame>> {
         Ok(Some(Frame::solid(self.color, self.width, self.height, self.pts_ms)))
+    }
+}
+
+/// Fold one page's sound to the stereo 48 kHz PCM the studio mixer carries:
+/// a page's sound must never stall the mix on a rate the studio does not hold.
+fn stereo_48k_pcm(audio: &PageAudio) -> Vec<i16> {
+    let channels = audio.channels;
+    if channels == 0 || audio.sample_rate == 0 { return Vec::new(); }
+    let frames = audio.samples.len() / channels;
+    if channels == 0 || frames == 0 {
+        return Vec::new();
+    }
+    let mut stereo = vec![0.0f32; frames * 2];
+    for frame in 0..frames {
+        let base = frame * channels;
+        match channels {
+            1 => {
+                stereo[frame * 2] = audio.samples[base];
+                stereo[frame * 2 + 1] = audio.samples[base];
+            }
+            2 => {
+                stereo[frame * 2] = audio.samples[base];
+                stereo[frame * 2 + 1] = audio.samples[base + 1];
+            }
+            _ => {
+                let mut left = 0.0;
+                let mut right = 0.0;
+                for channel in 0..channels {
+                    let value = audio.samples[base + channel];
+                    if channel % 2 == 0 {
+                        left += value;
+                    } else {
+                        right += value;
+                    }
+                }
+                let half = (channels + 1) / 2;
+                stereo[frame * 2] = left / half as f32;
+                stereo[frame * 2 + 1] = right / half as f32;
+            }
+        }
+    }
+    if audio.sample_rate == 48_000 {
+        return stereo
+            .iter()
+            .map(|sample| (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16)
+            .collect();
+    }
+    let total = stereo.len() / 2 * 48_000 / audio.sample_rate as usize;
+    let mut out = vec![0i16; total * 2];
+    for frame in 0..total {
+        let position = frame as f64 * audio.sample_rate as f64 / 48_000.0;
+        let first = position.floor() as usize;
+        let next = (first + 1).min(frames - 1);
+        let fraction = (position - first as f64) as f32;
+        for channel in 0..2 {
+            let low = stereo[first * 2 + channel];
+            let high = stereo[next * 2 + channel];
+            out[frame * 2 + channel] =
+                ((low + (high - low) * fraction).clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+        }
+    }
+    out
+}
+
+/// A web page source: the studio's own document engine draws the page the
+/// layer names inside this process. A page that asks for a refresh interval
+/// is re-read once that interval has passed in real time; a page carrying
+/// sound hands it to the mixer as the stereo 48 kHz PCM the studio carries.
+pub struct WebPageFrameSource {
+    request: WebPageRequest,
+    clock: Arc<AtomicU64>,
+    picture: Frame,
+    rendered_at: Instant,
+    pending: Option<Receiver<R<(Frame, Option<Vec<i16>>)>>>,
+    audio: Option<Vec<i16>>,
+    audio_at: u64,
+}
+
+fn frame_interval_for_fps(fps: u32) -> Duration {
+    let nanos = (1_000_000_000u64 / u64::from(fps.max(1))).max(1);
+    Duration::from_nanos(nanos)
+}
+
+impl WebPageFrameSource {
+    /// Effective Studio refresh cadence combining `refresh_ms` with the
+    /// source's per-source `fps`. Zero `refresh_ms` draws once; otherwise the
+    /// source refreshes no faster than `max(refresh_ms, 1 / fps)`.
+    pub fn refresh_interval(&self) -> Option<Duration> {
+        if self.request.refresh_ms == 0 {
+            return None;
+        }
+        let fps_interval = frame_interval_for_fps(self.request.fps);
+        let refresh_interval = Duration::from_millis(self.request.refresh_ms);
+        Some(refresh_interval.max(fps_interval))
+    }
+
+    /// Draw the page the request names and take up the frame source.
+    pub fn open(request: WebPageRequest, clock: Arc<AtomicU64>) -> R<Self> {
+        let page = crate::web_page::render(&request)?;
+        let picture = Frame::from_bgra(
+            request.width,
+            request.height,
+            clock.load(Ordering::Relaxed),
+            page.bgra,
+        )?;
+        let audio = page.audio.as_ref().map(stereo_48k_pcm);
+        Ok(Self {
+            request,
+            clock,
+            picture,
+            rendered_at: Instant::now(),
+            pending: None,
+            audio,
+            audio_at: 0,
+        })
+    }
+
+    // A single outstanding fetch per source. Never join a slow worker on
+    // the capture thread. A failed fetch leaves the last frame and audio live.
+    fn refresh(&mut self) {
+        if let Some(rx) = &self.pending {
+            let result = match rx.try_recv() {
+                Ok(result) => result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err("page refresh worker stopped".into()),
+            };
+            self.pending = None;
+            self.rendered_at = Instant::now();
+            match result {
+                Ok((frame, audio)) => {
+                    self.picture = frame;
+                    if self.audio != audio {
+                        self.audio = audio;
+                        self.audio_at = 0;
+                    }
+                }
+                Err(error) => eprintln!("Web page refresh failed: {error}"),
+            }
+        } else if let Some(interval) = self
+            .refresh_interval()
+            .filter(|interval| self.rendered_at.elapsed() >= *interval)
+        {
+            let _ = interval;
+            let request = self.request.clone();
+            let policy = crate::memory_budget::shared_system_policy();
+            let limits = crate::web_page::effective_resource_limits(&request, &policy);
+            let rx = crate::web_page::scheduler::submit_background(limits.max_workers, move || {
+                crate::web_page::render(&request).and_then(|page| {
+                    let frame = Frame::from_bgra(page.width, page.height, 0, page.bgra)?;
+                    Ok((frame, page.audio.as_ref().map(stereo_48k_pcm)))
+                })
+            });
+            self.pending = Some(rx);
+        }
+    }
+}
+
+impl FrameSource for WebPageFrameSource {
+    fn read_frame(&mut self) -> R<Option<Frame>> {
+        self.refresh();
+        let pts = self.clock.load(Ordering::Relaxed);
+        let mut frame = self.picture.clone();
+        frame.pts_ms = pts;
+        Ok(Some(frame))
+    }
+
+    fn take_audio(&mut self, pts_ms: u64) -> R<Option<super::super::analysis::AudioChunk>> {
+        let Some(audio) = self.audio.as_ref() else {
+            return Ok(None);
+        };
+        if audio.is_empty() || pts_ms <= self.audio_at {
+            return Ok(None);
+        }
+        let start = self.audio_at.saturating_mul(96).min(audio.len() as u64) as usize;
+        let end = pts_ms.saturating_mul(96).min(audio.len() as u64) as usize;
+        self.audio_at = pts_ms;
+        Ok(Some(super::super::analysis::AudioChunk {
+            sample_rate: 48_000,
+            channels: 2,
+            samples: audio[start..end].to_vec(),
+        }))
     }
 }
 
@@ -1520,4 +1708,414 @@ mod tests {
         assert!(note.contains("no window to follow"), "{note}");
         assert!(sources.contains("game_capture:any_fullscreen"));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn web_page_refresh_survives_failure_and_recovers() {
+    let path = std::env::temp_dir().join(format!("page-refresh-{}.html",std::process::id()));
+    let write = |color: &str| std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap();
+    write("red");
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut source = WebPageFrameSource::open(WebPageRequest {
+        url:path.display().to_string(), width:8, height:8, refresh_ms:1, ..Default::default()
+    },clock.clone()).unwrap();
+    let first = source.picture.clone();
+    for (color,changed) in [("",false),("blue",true)] {
+        if changed { write(color); } else { std::fs::write(&path,b"broken").unwrap(); }
+        source.rendered_at = Instant::now() - Duration::from_secs(1);
+        clock.store(42,Ordering::Relaxed);
+        let frame = source.read_frame().unwrap().unwrap();
+        assert_eq!(frame.pts_ms,42);
+        assert_eq!(frame.bgra,first.bgra);
+        assert!(source.pending.is_some());
+        let start = Instant::now();
+        while source.pending.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+            source.read_frame().unwrap();
+        }
+        assert_eq!(source.picture.bgra != first.bgra,changed);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+#[cfg(test)]
+#[test]
+fn web_page_fps_controls_studio_refresh_cadence() {
+    let path = std::env::temp_dir().join(format!(
+        "page-fps-cadence-{}.html",
+        std::process::id()
+    ));
+    let write = |color: &str| {
+        std::fs::write(&path, format!("<body style='background:{color}'></body>")).unwrap()
+    };
+    write("red");
+    let clock = Arc::new(AtomicU64::new(0));
+    let url = path.display().to_string();
+
+    let once = WebPageFrameSource::open(
+        WebPageRequest {
+            url: url.clone(),
+            width: 8,
+            height: 8,
+            fps: 30,
+            refresh_ms: 0,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(once.refresh_interval(), None);
+
+    let capped_by_refresh_ms = WebPageFrameSource::open(
+        WebPageRequest {
+            url: url.clone(),
+            width: 8,
+            height: 8,
+            fps: 60,
+            refresh_ms: 1_000,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        capped_by_refresh_ms.refresh_interval(),
+        Some(Duration::from_millis(1_000))
+    );
+
+    let mut slow = WebPageFrameSource::open(
+        WebPageRequest {
+            url: url.clone(),
+            width: 8,
+            height: 8,
+            fps: 2,
+            refresh_ms: 10,
+            ..Default::default()
+        },
+        clock.clone(),
+    )
+    .unwrap();
+    let mut fast = WebPageFrameSource::open(
+        WebPageRequest {
+            url,
+            width: 8,
+            height: 8,
+            fps: 50,
+            refresh_ms: 10,
+            ..Default::default()
+        },
+        clock,
+    )
+    .unwrap();
+    assert_eq!(slow.refresh_interval(), Some(Duration::from_millis(500)));
+    assert_eq!(fast.refresh_interval(), Some(Duration::from_millis(20)));
+
+    let initial_bgra = slow.picture.bgra.clone();
+    assert_eq!(fast.picture.bgra, initial_bgra);
+
+    // Update the document on disk and advance both sources by 60 ms:
+    // past refresh_ms (10 ms) and fast's 50 fps interval (20 ms),
+    // but well inside slow's 2 fps interval (500 ms).
+    write("blue");
+    let sixty_ms_ago = Instant::now() - Duration::from_millis(60);
+    slow.rendered_at = sixty_ms_ago;
+    fast.rendered_at = sixty_ms_ago;
+
+    slow.read_frame().unwrap();
+    fast.read_frame().unwrap();
+
+    assert!(
+        slow.pending.is_none(),
+        "2 fps source must not start a refresh after only 60 ms"
+    );
+    assert_eq!(
+        slow.picture.bgra, initial_bgra,
+        "2 fps source must retain previous frame before 500 ms elapses"
+    );
+    assert!(
+        fast.pending.is_some(),
+        "50 fps source must start a refresh once 60 ms >= 20 ms"
+    );
+
+    let start = Instant::now();
+    while fast.pending.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(1));
+        fast.read_frame().unwrap();
+    }
+    assert_ne!(
+        fast.picture.bgra, initial_bgra,
+        "50 fps source must update to the new blue page"
+    );
+
+    // Now advance the slow 2 fps source past 500 ms and confirm it refreshes.
+    slow.rendered_at = Instant::now() - Duration::from_millis(520);
+    slow.read_frame().unwrap();
+    assert!(
+        slow.pending.is_some(),
+        "2 fps source must refresh once 500 ms elapses"
+    );
+    let start = Instant::now();
+    while slow.pending.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        thread::sleep(Duration::from_millis(1));
+        slow.read_frame().unwrap();
+    }
+    assert_eq!(
+        slow.picture.bgra, fast.picture.bgra,
+        "2 fps source must converge to the updated blue page once its cadence permits"
+    );
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn multiple_web_page_sources_share_scheduler_instead_of_spawning_per_source() {
+    use std::time::SystemTime;
+    let suffix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("dl-shared-web-sources-{suffix}"));
+    let _ = std::fs::create_dir_all(&dir);
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut sources = Vec::new();
+    let mut paths = Vec::new();
+    for idx in 0..8usize {
+        let p = dir.join(format!("page-{idx}.html"));
+        std::fs::write(
+            &p,
+            "<!DOCTYPE html><html><body style='margin:0;background:#ff0000'></body></html>",
+        )
+        .unwrap();
+        let src = WebPageFrameSource::open(
+            WebPageRequest {
+                url: p.to_str().unwrap().to_owned(),
+                width: 8,
+                height: 8,
+                fps: 60,
+                refresh_ms: 10,
+                max_workers: 2,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap();
+        paths.push(p);
+        sources.push(src);
+    }
+
+    for p in &paths {
+        std::fs::write(
+            p,
+            "<!DOCTYPE html><html><body style='margin:0;background:#00ff00'></body></html>",
+        )
+        .unwrap();
+    }
+
+    let before = crate::web_page::scheduler::stats();
+    let stale = Instant::now() - Duration::from_millis(100);
+    for src in &mut sources {
+        src.rendered_at = stale;
+        src.read_frame().unwrap();
+        assert!(src.pending.is_some());
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut any_pending = false;
+        for src in &mut sources {
+            src.read_frame().unwrap();
+            if src.pending.is_some() {
+                any_pending = true;
+            }
+        }
+        if !any_pending {
+            break;
+        }
+        assert!(Instant::now() < deadline, "scheduled refreshes timed out");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    let after = crate::web_page::scheduler::stats();
+    assert!(
+        after.completed_jobs >= before.completed_jobs + 8,
+        "all 8 source refreshes must execute on the shared scheduler: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.spawned_workers.saturating_sub(before.spawned_workers) <= 2,
+        "shared scheduler with max_workers=2 must not spawn one thread per source: before={before:?}, after={after:?}"
+    );
+    for src in &sources {
+        // Green in BGRA = [0, 255, 0, 255]
+        assert_eq!(&src.picture.bgra[..4], &[0, 255, 0, 255]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_resource_bearing_web_page_refreshes_do_not_deadlock() {
+    use std::time::SystemTime;
+    let suffix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("dl-nested-web-resources-{suffix}"));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let make_bmp = |r: u8, g: u8, b: u8| -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&58u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(&40u32.to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&1i32.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&24u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&2835i32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&[b, g, r, 0]);
+        out
+    };
+
+    std::fs::write(dir.join("imported.css"), "body { margin: 0; padding: 0; }").unwrap();
+    std::fs::write(
+        dir.join("theme.css"),
+        "@import \"imported.css\"; html, body { background: #ff0000; }",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("layout.css"),
+        ".row { display: flex; } .bg { width: 16px; height: 16px; background-image: url(\"bg.bmp\"); }",
+    )
+    .unwrap();
+    std::fs::write(dir.join("icon1.bmp"), make_bmp(255, 0, 0)).unwrap();
+    std::fs::write(dir.join("icon2.bmp"), make_bmp(0, 255, 0)).unwrap();
+    std::fs::write(dir.join("bg.bmp"), make_bmp(0, 0, 255)).unwrap();
+    std::fs::write(dir.join("child.css"), "html, body { margin: 0; background: #ffff00; }").unwrap();
+    std::fs::write(
+        dir.join("frame.html"),
+        "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"child.css\"></head>\
+         <body><img src=\"icon1.bmp\" width=\"8\" height=\"8\"><img src=\"icon2.bmp\" width=\"8\" height=\"8\"></body></html>",
+    )
+    .unwrap();
+
+    let clock = Arc::new(AtomicU64::new(0));
+    let mut sources = Vec::new();
+    for idx in 0..6usize {
+        let p = dir.join(format!("rich-{idx}.html"));
+        std::fs::write(
+            &p,
+            "<!DOCTYPE html><html><head>\
+             <link rel=\"stylesheet\" href=\"theme.css\">\
+             <link rel=\"stylesheet\" href=\"layout.css\">\
+             </head><body><div class=\"row\">\
+             <img src=\"icon1.bmp\" width=\"16\" height=\"16\">\
+             <img src=\"icon2.bmp\" width=\"16\" height=\"16\">\
+             <div class=\"bg\"></div>\
+             <iframe src=\"frame.html\" width=\"16\" height=\"16\"></iframe>\
+             </div></body></html>",
+        )
+        .unwrap();
+        let src = WebPageFrameSource::open(
+            WebPageRequest {
+                url: p.to_str().unwrap().to_owned(),
+                width: 64,
+                height: 16,
+                fps: 60,
+                refresh_ms: 10,
+                transparent: false,
+                max_workers: 2,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap();
+        sources.push(src);
+    }
+
+    // Mutate external stylesheet & bitmap resources and trigger multiple rounds of
+    // concurrent background refreshes where every refresh calls nested run_batch
+    // for stylesheets, @import, images, background-image, and iframe subdocuments.
+    for round in 0..3u8 {
+        let (r, g, b) = match round {
+            0 => (0u8, 255u8, 0u8),
+            1 => (0u8, 0u8, 255u8),
+            _ => (255u8, 0u8, 255u8),
+        };
+        std::fs::write(
+            dir.join("theme.css"),
+            format!("@import \"imported.css\"; html, body {{ background: #{r:02x}{g:02x}{b:02x}; }}"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("icon1.bmp"), make_bmp(r, g, b)).unwrap();
+        std::fs::write(dir.join("bg.bmp"), make_bmp(r, g, b)).unwrap();
+
+        let stale = Instant::now() - Duration::from_millis(100);
+        for src in &mut sources {
+            src.rendered_at = stale;
+            src.read_frame().unwrap();
+            assert!(src.pending.is_some());
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut any_pending = false;
+            for src in &mut sources {
+                src.read_frame().unwrap();
+                if src.pending.is_some() {
+                    any_pending = true;
+                }
+            }
+            if !any_pending {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "concurrent resource-bearing refreshes deadlocked or timed out on round {round}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+
+        for src in &sources {
+            // Pixel (4, 4) sits inside icon1.bmp (BGRA = [b, g, r, 255])
+            let off = (4 * 64 + 4) * 4;
+            assert_eq!(
+                &src.picture.bgra[off..off + 4],
+                &[b, g, r, 255],
+                "round {round}: icon1 external bitmap must render after concurrent refresh"
+            );
+            // Pixel (36, 4) sits inside .bg background-image (BGRA = [b, g, r, 255])
+            let bg_off = (4 * 64 + 36) * 4;
+            assert_eq!(
+                &src.picture.bgra[bg_off..bg_off + 4],
+                &[b, g, r, 255],
+                "round {round}: external CSS background-image must render after concurrent refresh"
+            );
+        }
+    }
+
+    // Verify helper panic inside run_batch propagates cleanly instead of deadlocking.
+    let panic_res = std::panic::catch_unwind(|| {
+        crate::web_page::scheduler::run_batch(Some(2), vec![0usize, 1, 2, 3], |i| {
+            if i == 1 {
+                panic!("synthetic batch item failure");
+            }
+            i * 2
+        })
+    });
+    assert!(
+        panic_res.is_err(),
+        "helper panic must propagate without deadlocking run_batch"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

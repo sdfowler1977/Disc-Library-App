@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:e76fc47b06a74eb38fdce129d1fc9e74edfc0653a376b478e3da3a6c87318d3a",
+  "content_digest": "sha256:0e4bf52bf8c7d55e6786b86e2bfcb6df1b08575aac016fd0ecf0f07e97c2c180",
   "controls": {
     "rolling_shutter": {
       "label": "Rolling shutter",
@@ -31,6 +31,40 @@
         "bitrate_kbps:uint",
         "frame:uint",
         "timestamp_ms:float"
+      ]
+    },
+    "web_page": {
+      "label": "Web page source",
+      "actions": [
+        "status",
+        "negotiate",
+        "migrate",
+        "inspect",
+        "render"
+      ],
+      "fields": [
+        "source_descriptor:text",
+        "schema:text",
+        "url:text",
+        "width:uint",
+        "height:uint",
+        "fps:uint",
+        "css:text",
+        "refresh_ms:uint",
+        "transparent:bool",
+        "refreshes:uint",
+        "max_http_bytes:uint",
+        "fetch_timeout_ms:uint",
+        "max_input_bytes:uint",
+        "max_refreshes:uint",
+        "max_workers:uint",
+        "javascript:bool",
+        "max_js_ops:uint",
+        "js_timeout_ms:uint",
+        "js_time_advance_ms:uint",
+        "max_js_string_bytes:uint",
+        "max_js_iterable_items:uint",
+        "output:path"
       ]
     },
     "timeline_edl": {
@@ -107,6 +141,42 @@
         "inverted:bool",
         "blend:choice:normal|multiply|screen|overlay|darken|lighten|add|difference",
         "bitrate_kbps:uint"
+      ]
+    },
+    "auto_reframe": {
+      "label": "Automatic reframe",
+      "fields": [
+        "source:path",
+        "output:path",
+        "aspect:choice:9:16|1:1|4:5|16:9|3:4|4:3|21:9|2:3",
+        "fill:choice:crop|blur",
+        "container:choice:auto|mp4|mkv",
+        "tracking_speed:float",
+        "smoothing:float",
+        "safe_margin:float",
+        "output_width:uint",
+        "output_height:uint",
+        "bitrate_kbps:uint",
+        "blur_radius:uint",
+        "tightest_share:float",
+        "subject_share:float",
+        "grid_columns:uint",
+        "grid_cell_min:uint",
+        "grid_cell_max:uint",
+        "skin_cb_min:uint",
+        "skin_cb_max:uint",
+        "skin_cr_min:uint",
+        "skin_cr_max:uint",
+        "histogram_bins:uint",
+        "histogram_sample_limit:uint",
+        "motion_weight:float",
+        "saliency_weight:float",
+        "person_weight:float",
+        "center_prior:float",
+        "cut_distance_percent:uint",
+        "cut_change_percent:uint",
+        "cut_block_level:uint",
+        "keyframes:list:time_ms.uint|center_x.float|center_y.float|width.float|height.float"
       ]
     },
     "chroma_key": {
@@ -1144,7 +1214,7 @@
     },
     "source_switch": {
       "fields": [
-        "kind:choice:screen|window|game|game_capture|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|browser|scene|group|sdi|color|srt|rist|network_stream|whep_stream",
+        "kind:choice:screen|window|game|game_capture|camera|microphone|audio_input|audio_output|app_audio|media|image|slideshow|text|browser|scene|group|sdi|color|srt|rist|network_stream|whep_stream|web_page",
         "source_id:text",
         "layer:text",
         "scene:text"

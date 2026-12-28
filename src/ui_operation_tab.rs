@@ -1504,6 +1504,175 @@ fn format_whep_studio_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_web_page_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("");
+    match action {
+        "" | "status" => {
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let limits = &response["effective_limits"];
+            let fmt_opt = |v: &OperationValue, unit: &str| -> String {
+                match v.as_u64() {
+                    Some(n) => format!("{n}{unit}"),
+                    None => "uncapped".to_owned(),
+                }
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Web page source ({mode}): HTTP {}, timeout {}, input {}, refreshes {}, workers {}, JS ops {}, JS timeout {}, JS string {}, JS iterable {}",
+                    fmt_opt(&limits["max_http_bytes"], " B"),
+                    fmt_opt(&limits["fetch_timeout_ms"], " ms"),
+                    fmt_opt(&limits["max_input_bytes"], " B"),
+                    fmt_opt(&limits["max_refreshes"], ""),
+                    fmt_opt(&limits["max_workers"], ""),
+                    fmt_opt(&limits["max_js_ops"], ""),
+                    fmt_opt(&limits["js_timeout_ms"], " ms"),
+                    fmt_opt(&limits["max_js_string_bytes"], " B"),
+                    fmt_opt(&limits["max_js_iterable_items"], ""),
+                ),
+            );
+        }
+        "inspect" => {
+            let document = &response["document"];
+            let width = document["width"].as_u64().unwrap_or(0);
+            let height = document["height"].as_u64().unwrap_or(0);
+            if width > 0 || height > 0 {
+                push_wrapped(
+                    &mut lines,
+                    format!("Web page document: {width} by {height} pixels"),
+                );
+            } else {
+                let elements = response["elements"].as_u64().unwrap_or(0);
+                let boxes = response["boxes"].as_u64().unwrap_or(0);
+                let scripts = response["scripts"].as_u64().unwrap_or(0);
+                let scripts_executed = response["scripts_executed"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "Web page document: {elements} element(s), {boxes} box(es), {scripts_executed}/{scripts} script(s) executed"
+                    ),
+                );
+            }
+            for picture in document["pictures"]
+                .as_array()
+                .or_else(|| response["pictures"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+            for media in document["media"]
+                .as_array()
+                .or_else(|| response["media"].as_array())
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                let source = media["source"].as_str().unwrap_or("media");
+                let element = media["element"].as_str().unwrap_or("");
+                let decoded = media["decoded"].as_bool().unwrap_or(false);
+                let seconds = media["seconds"].as_f64().unwrap_or(0.0);
+                let state = if decoded {
+                    format!("loaded, {seconds:.1} s")
+                } else {
+                    "not loaded".to_owned()
+                };
+                push_wrapped(
+                    &mut lines,
+                    format!("Media {source} ({element}): {state}"),
+                );
+            }
+            if let Some(audio) = document["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            for err in response["script_errors"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Script error: {msg}"));
+                }
+            }
+            if let Some(status) = response["status"].as_str().filter(|s| !s.is_empty()) {
+                lines.push(status.to_owned());
+            }
+        }
+        "render" => {
+            let frames = response["frames"]
+                .as_u64()
+                .or_else(|| response["refreshes"].as_u64())
+                .unwrap_or(0);
+            let width = response["width"].as_u64().unwrap_or(0);
+            let height = response["height"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Rendered {frames} frame(s) at {width} by {height}"),
+            );
+            if let Some(scripts) = response["scripts"].as_u64().filter(|&n| n > 0) {
+                let ran = response["scripts_executed"].as_u64().unwrap_or(0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Scripts executed: {ran}/{scripts}"),
+                );
+            }
+            for err in response["script_errors"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+            {
+                if let Some(msg) = err.as_str().filter(|s| !s.is_empty()) {
+                    push_wrapped(&mut lines, format!("Script error: {msg}"));
+                }
+            }
+            if response["transparent"].as_bool().unwrap_or(false) {
+                lines.push("Transparency: on".to_owned());
+            }
+            if let Some(out) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {out}"));
+            }
+            if let Some(audio) = response["audio"].as_object() {
+                let rate = audio["sample_rate"].as_u64().unwrap_or(0);
+                let channels = audio["channels"].as_u64().unwrap_or(0);
+                let seconds = audio["seconds"].as_f64().unwrap_or(0.0);
+                push_wrapped(
+                    &mut lines,
+                    format!("Page sound: {rate} Hz, {channels} channel(s), {seconds:.1} s"),
+                );
+            }
+            for picture in response["pictures"].as_array().map(Vec::as_slice).unwrap_or(&[]) {
+                let source = picture["source"].as_str().unwrap_or("picture");
+                let decoded = picture["decoded"].as_bool().unwrap_or(false);
+                let state = if decoded { "drawn" } else { "not drawn" };
+                let reason = picture["reason"].as_str().unwrap_or("");
+                let detail = if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({reason})")
+                };
+                push_wrapped(&mut lines, format!("Picture {source}: {state}{detail}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_accel_kernels_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     let action = response["action"].as_str().unwrap_or("scan");
@@ -4964,6 +5133,40 @@ fn format_vhs_restore_lines(response: &OperationValue) -> Vec<String> {
     }
     if audio_count > 0 {
         lines.push(format!("Audio tracks preserved: {audio_count}"));
+    }
+    lines
+}
+
+fn format_auto_reframe_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let width = response["width"].as_u64().unwrap_or(0);
+    let height = response["height"].as_u64().unwrap_or(0);
+    let shape = response["shape"].as_str().unwrap_or("Vertical");
+    let aspect = response["aspect"].as_str().unwrap_or("9:16");
+    let frames = response["frames"].as_u64().unwrap_or(0);
+    let container = response["container"]
+        .as_str()
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| "MP4".to_owned());
+    lines.push(format!(
+        "Reframed to {shape} ({aspect})  ·  {container}  ·  {width}x{height}  ·  {frames} pictures"
+    ));
+    if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+        push_wrapped(&mut lines, format!("Output: {output}"));
+    }
+    lines.push(format!(
+        "Scene changes: {}  ·  Cut tightness: {:.2}",
+        response["cuts"].as_u64().unwrap_or(0),
+        response["average_tightness"].as_f64().unwrap_or(0.0),
+    ));
+    let sound = response["audio_tracks"].as_u64();
+    let markers = response["chapters"].as_u64();
+    if sound.is_some() || markers.is_some() {
+        lines.push(format!(
+            "Sound tracks kept: {}  ·  Chapters kept: {}",
+            sound.unwrap_or(0),
+            markers.unwrap_or(0),
+        ));
     }
     lines
 }
@@ -8727,6 +8930,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "web_page" {
+            let lines = format_web_page_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "radio_podcast" && matches!(resp["action"].as_str(), Some("status" | "record_station" | "podcast_refresh")) {
             let mut lines = Vec::new();
             let act = resp["action"].as_str().unwrap_or("status");
@@ -8843,6 +9052,12 @@ fn operation_result_lines(
         }
         if kind == "vhs_restore" {
             let lines = format_vhs_restore_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "auto_reframe" {
+            let lines = format_auto_reframe_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -9133,6 +9348,7 @@ fn operation_result_lines(
                 | "layout_scaling"
                 | "vhs_calibration"
                 | "vhs_restore"
+                | "auto_reframe"
                 | "legacy_intake"
                 | "radio_podcast"
                 | "restore_presets"
@@ -10659,6 +10875,7 @@ impl OperationPanel {
                 | "disc_mastering"
                 | "whep_studio"
                 | "sdi_input"
+                | "web_page"
                 | "radio_podcast"
                 | "iso_archive"
                 | "midi_control"
@@ -10677,7 +10894,7 @@ impl OperationPanel {
             values.insert("role".into(), self.role.into());
         }
         for spec in self.visible_fields() {
-            let mut parts = spec.split(':');
+            let mut parts = spec.splitn(3, ':');
             let key = parts.next().unwrap_or("");
             let kind = parts.next().unwrap_or("text");
             if self.kind == "photo_slideshow" && key == "controls" {
@@ -12703,6 +12920,34 @@ impl App {
                     self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
+            if value == "web_page" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (field, dotted_key, default_on) in [
+                    ("transparent", "web_page.transparent", true),
+                    ("javascript", "web_page.javascript", true),
+                ] {
+                    let mut effective = configured[field].as_bool().unwrap_or(default_on);
+                    let mut configured_any =
+                        origin != crate::settings_registry::Origin::BuiltInDefault
+                            && configured.get(field).is_some();
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(field.into());
+                    }
+                    self.operation.bool_defaults.insert(field.into(), effective);
+                }
+            }
             if value == "loudness_normalizer" {
                 let settings = crate::engine_cli::runtime_settings()?;
                 let saved = settings.get_text(value).map_err(|e| e.to_string())?;
@@ -12907,6 +13152,39 @@ impl App {
                         configured[key].as_bool().unwrap_or(default_on),
                     );
                 }
+            }
+            if value == "auto_reframe" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in crate::auto_reframe::DEFAULT_FIELDS {
+                    if key == "keyframes" {
+                        continue;
+                    }
+                    let text = match configured.get(key) {
+                        Some(OperationValue::String(raw)) => Some(raw.clone()),
+                        Some(OperationValue::Number(raw)) => Some(raw.to_string()),
+                        _ => None,
+                    };
+                    if let Some(text) = text {
+                        self.operation.fields.insert(key.into(), text);
+                    }
+                }
+                // The one-click choices carry their own defaults, so the
+                // panel is ready to run without a single choice being made.
+                self.operation
+                    .fields
+                    .entry("aspect".into())
+                    .or_insert_with(|| "9:16".into());
+                self.operation
+                    .fields
+                    .entry("fill".into())
+                    .or_insert_with(|| "crop".into());
+                self.operation
+                    .fields
+                    .entry("container".into())
+                    .or_insert_with(|| "auto".into());
             }
             if value == "video_stabilizer" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -15186,6 +15464,10 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("web_page", "negotiate") => "Negotiate",
+                ("web_page", "migrate") => "Migrate",
+                ("web_page", "inspect") => "Inspect",
+                ("web_page", "render") => "Render",
                 ("recording_recovery_prompt", "list") => "List",
                 ("recording_recovery_prompt", "recover") => "Recover",
                 ("recording_recovery_prompt", "keep_partial") => "Keep partial",
@@ -15379,7 +15661,7 @@ impl App {
         let start = self.operation.field_page * 9;
         let visible = fields.len().saturating_sub(start).min(9);
         for (i, spec) in fields.iter().skip(start).take(visible).enumerate() {
-            let parts: Vec<_> = spec.split(':').collect();
+            let parts: Vec<_> = spec.splitn(3, ':').collect();
             let key = parts[0];
             let kind = parts.get(1).copied().unwrap_or("text");
             let fx = x + 24 + (i % 3) as i32 * (col + 8);
@@ -16622,6 +16904,7 @@ impl App {
                                     | "layout_scaling"
                                     | "vhs_calibration"
                                     | "vhs_restore"
+                                    | "auto_reframe"
                                     | "legacy_intake"
                                     | "radio_podcast"
                                     | "restore_presets"
@@ -27201,6 +27484,97 @@ mod operation_tests {
         );
         let cea708_lines = format_captions_lines(&samples[7]);
         assert!(cea708_lines[0].contains("Decoded CEA-708"), "{cea708_lines:?}");
+    }
+    #[test]
+    fn the_reframe_panel_keeps_the_ratio_in_its_shape_choices() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("auto-reframe-choices");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:auto_reframe").unwrap();
+        app.draw(&mut canvas);
+        // A shape is named by its ratio, so the choice keeps the colon that
+        // names it.
+        assert!(
+            app.hits
+                .iter()
+                .any(|hit| hit.action == "op:choice:aspect:1:1"),
+            "the shape choices keep their ratio: {:?}",
+            app.hits
+                .iter()
+                .map(|hit| hit.action.clone())
+                .collect::<Vec<_>>()
+        );
+        app.action("op:choice:aspect:1:1").unwrap();
+        let payload: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(payload["aspect"], "1:1");
+        assert_eq!(payload["fill"], "crop");
+        assert_eq!(payload["container"], "auto");
+        // Verify detector parameters and container are exposed across field pages
+        // and serialize into a payload that passes strict CLI validation.
+        let mut discovered = std::collections::BTreeSet::new();
+        for page in 0..8 {
+            let _ = app.action(&format!("op:fields:{page}"));
+            app.draw(&mut canvas);
+            for hit in &app.hits {
+                if let Some(rest) = hit.action.strip_prefix("op:field:") {
+                    discovered.insert(rest.to_owned());
+                } else if let Some(rest) = hit.action.strip_prefix("op:choice:") {
+                    if let Some((field, _)) = rest.split_once(':') {
+                        discovered.insert(field.to_owned());
+                    }
+                }
+            }
+        }
+        for required in [
+            "container",
+            "tightest_share",
+            "subject_share",
+            "grid_columns",
+            "grid_cell_min",
+            "grid_cell_max",
+            "skin_cb_min",
+            "skin_cb_max",
+            "skin_cr_min",
+            "skin_cr_max",
+            "histogram_bins",
+            "histogram_sample_limit",
+            "motion_weight",
+            "saliency_weight",
+            "person_weight",
+            "center_prior",
+            "cut_distance_percent",
+            "cut_change_percent",
+            "cut_block_level",
+            "blur_radius",
+            "bitrate_kbps",
+        ] {
+            assert!(
+                discovered.contains(required),
+                "auto_reframe UI must expose {required}; saw {discovered:?}"
+            );
+        }
+        let src_path = _data.path.join("in.mp4");
+        std::fs::write(&src_path, b"placeholder").unwrap();
+        let out_path = _data.path.join("out.mkv");
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
+        app.action("op:field:source").unwrap();
+        app.input(&src_path.to_string_lossy());
+        app.action("op:field:output").unwrap();
+        app.input(&out_path.to_string_lossy());
+        app.action("op:choice:container:mkv").unwrap();
+        app.operation.fields.insert("output_width".into(), "10000".into());
+        app.operation.fields.insert("tightest_share".into(), "0.35".into());
+        app.operation.fields.insert("motion_weight".into(), "2.0".into());
+        let raw_payload = app.operation.payload().unwrap();
+        let parsed = crate::engine_cli::operation_input("auto_reframe", &raw_payload, true)
+            .expect("UI auto_reframe payload with detector params must validate");
+        assert_eq!(parsed["container"], "mkv");
+        assert_eq!(parsed["output_width"], 10000);
+        assert_eq!(parsed["tightest_share"], 0.35);
+        assert_eq!(parsed["motion_weight"], 2.0);
     }
 
     #[test]
