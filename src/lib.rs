@@ -16,6 +16,7 @@ pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod stream_health;
+pub mod jpeg;
 pub mod jpeg2000;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
