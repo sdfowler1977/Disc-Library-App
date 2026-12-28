@@ -223,24 +223,33 @@ fn mdct_2048_sine(prev: &[f64; 1024], cur: &[f64; 1024]) -> [f64; 1024] {
     out
 }
 
+// The 32 kHz table has the most bands. The stream's actual sample rate
+// determines the band boundaries used for both quantization and coding.
+const LONG_BANDS: usize = SWB_OFFSET_1024_32.len() - 1;
+
 struct QuantizedChannel {
+    bands: &'static [usize],
     max_sfb: usize,
     global_gain: u8,
-    sfb_cb: [u8; 49],
-    sfb_sf: [u8; 49],
+    sfb_cb: [u8; LONG_BANDS],
+    sfb_sf: [u8; LONG_BANDS],
     quants: [i32; 1024],
 }
 
-fn evaluate_quantize(mdct: &[f64; 1024], base_sf: i32, min_sf: i32) -> (QuantizedChannel, usize) {
+fn evaluate_quantize(
+    mdct: &[f64; 1024],
+    base_sf: i32,
+    min_sf: i32,
+    bands: &'static [usize],
+) -> (QuantizedChannel, usize) {
     let mut quants = [0i32; 1024];
-    let mut sfb_cb = [0u8; 49];
-    let mut sfb_sf = [0u8; 49];
+    let mut sfb_cb = [0u8; LONG_BANDS];
+    let mut sfb_sf = [0u8; LONG_BANDS];
     let mut max_sfb = 0usize;
     let mut spectral_bits = 0usize;
 
-    for sfb in 0..49 {
-        let start = SWB_OFFSET_1024_48[sfb];
-        let end = SWB_OFFSET_1024_48[sfb + 1];
+    for (sfb, band) in bands.windows(2).enumerate() {
+        let (start, end) = (band[0], band[1]);
         let mut band_peak = 0.0f64;
         for &x in &mdct[start..end] {
             band_peak = band_peak.max(x.abs());
@@ -323,6 +332,7 @@ fn evaluate_quantize(mdct: &[f64; 1024], base_sf: i32, min_sf: i32) -> (Quantize
 
     (
         QuantizedChannel {
+            bands,
             max_sfb,
             global_gain: first_sf,
             sfb_cb,
@@ -333,17 +343,18 @@ fn evaluate_quantize(mdct: &[f64; 1024], base_sf: i32, min_sf: i32) -> (Quantize
     )
 }
 
-fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel {
+fn quantize_channel(mdct: &[f64; 1024], target_bits: usize, bands: &'static [usize]) -> QuantizedChannel {
     let mut peak = 0.0f64;
     for &x in mdct.iter() {
         peak = peak.max(x.abs());
     }
     if peak < 1e-3 {
         return QuantizedChannel {
+            bands,
             max_sfb: 0,
             global_gain: 0,
-            sfb_cb: [0; 49],
-            sfb_sf: [0; 49],
+            sfb_cb: [0; LONG_BANDS],
+            sfb_sf: [0; LONG_BANDS],
             quants: [0; 1024],
         };
     }
@@ -356,10 +367,10 @@ fn quantize_channel(mdct: &[f64; 1024], target_bits: usize) -> QuantizedChannel 
     // whose exact ICS bit count fits within `target_bits`.
     let mut lo = min_sf;
     let mut hi = 235i32;
-    let (mut best, _) = evaluate_quantize(mdct, hi, min_sf);
+    let (mut best, _) = evaluate_quantize(mdct, hi, min_sf, bands);
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
-        let (qc, bits) = evaluate_quantize(mdct, mid, min_sf);
+        let (qc, bits) = evaluate_quantize(mdct, mid, min_sf, bands);
         if bits <= target_bits {
             best = qc;
             hi = mid - 1;
@@ -375,7 +386,7 @@ fn write_ics_info(bw: &mut AacBitWriter, max_sfb: usize) {
     bw.write_bit(false); // ics_reserved_bit
     bw.write_bits(0, 2); // window_sequence = ONLY_LONG_SEQUENCE
     bw.write_bit(false); // window_shape = sine (0)
-    bw.write_bits((max_sfb.min(49)) as u32, 6);
+    bw.write_bits(max_sfb as u32, 6);
     bw.write_bit(false); // predictor_data_present = 0
 }
 
@@ -434,8 +445,8 @@ fn write_ics(bw: &mut AacBitWriter, qc: &QuantizedChannel, common_window: bool, 
     // 4. spectral_data (Codebook 11)
     for sfb in 0..max_sfb {
         if qc.sfb_cb[sfb] == 11 {
-            let start = SWB_OFFSET_1024_48[sfb];
-            let end = SWB_OFFSET_1024_48[sfb + 1];
+            let start = qc.bands[sfb];
+            let end = qc.bands[sfb + 1];
             let mut k = start;
             while k < end {
                 let x = qc.quants[k];
@@ -528,7 +539,7 @@ fn write_aac_fill_to_target(bw: &mut AacBitWriter, target_frame_bytes: usize) {
 }
 
 /// Encode one 1024-sample frame of interleaved PCM using overlap-add MDCT state `prev_pcm`.
-pub(crate) fn encode_aac_lc_frame(
+pub fn encode_aac_lc_frame(
     chunk: &[i16],
     prev_pcm: &mut [[f64; 1024]],
     channels: usize,
@@ -537,7 +548,7 @@ pub(crate) fn encode_aac_lc_frame(
 ) -> Vec<u8> {
     let sr = sample_rate.max(8_000) as usize;
     let total_frame_bits = ((bitrate_kbps as usize) * 1000 * 1024) / sr;
-    encode_aac_lc_frame_with_target_bits(chunk, prev_pcm, channels, total_frame_bits)
+    encode_aac_lc_frame_with_target_bits(chunk, prev_pcm, channels, sample_rate, total_frame_bits)
 }
 
 /// Encode one 1024-sample AAC-LC frame targeting `total_frame_bits` (with ISO 14496-3 `ID_FIL`
@@ -546,6 +557,7 @@ pub(crate) fn encode_aac_lc_frame_with_target_bits(
     chunk: &[i16],
     prev_pcm: &mut [[f64; 1024]],
     channels: usize,
+    sample_rate: u32,
     total_frame_bits: usize,
 ) -> Vec<u8> {
     let target_frame_bytes = total_frame_bits / 8;
@@ -554,6 +566,7 @@ pub(crate) fn encode_aac_lc_frame_with_target_bits(
         .saturating_sub(element_overhead)
         / channels.max(1);
 
+    let bands = swb_tables_for_rate(sample_rate).0;
     let mut qcs = Vec::with_capacity(channels);
     for c in 0..channels {
         let mut cur = [0.0f64; 1024];
@@ -562,7 +575,7 @@ pub(crate) fn encode_aac_lc_frame_with_target_bits(
         }
         let mdct = mdct_2048_sine(&prev_pcm[c], &cur);
         prev_pcm[c] = cur;
-        qcs.push(quantize_channel(&mdct, per_ch_bits));
+        qcs.push(quantize_channel(&mdct, per_ch_bits, bands));
     }
 
     let mut bw = AacBitWriter::new();
@@ -1902,10 +1915,6 @@ pub fn validate_aac_lc_config(config: &[u8]) -> Result<(u32, u16), String> {
     Ok((rate, channels))
 }
 
-pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
-    decode_audio_with_rate(samples, channels, 48_000)
-}
-
 /// Stateful streaming AAC-LC packet decoder that decodes one raw access unit at
 /// a time directly into a caller-supplied PCM buffer without holding the entire
 /// compressed track in memory simultaneously.
@@ -1921,6 +1930,7 @@ pub struct AacLcStreamDecoder {
 }
 
 impl AacLcStreamDecoder {
+    /// Initialize a streaming AAC-LC decoder for `channels` channels at `sample_rate` Hz.
     pub fn new(channels: usize, sample_rate: u32) -> Result<Self, String> {
         let layout: &'static [usize] = match channels {
             1 => &[0],
@@ -1950,6 +1960,7 @@ impl AacLcStreamDecoder {
         (self.states.len() * std::mem::size_of::<ChannelState>()) as u64
     }
 
+    /// Decode one raw AAC-LC access unit and append `1024 * channels` interleaved PCM samples to `output`.
     pub fn decode_frame(&mut self, bytes: &[u8], output: &mut Vec<f32>) -> Result<(), String> {
         let stride = 1024 * self.channels;
         let offset = output.len();
@@ -2124,6 +2135,10 @@ impl AacLcStreamDecoder {
         }
         Ok(())
     }
+}
+
+pub fn decode_audio(samples: &[Vec<u8>], channels: usize) -> Result<Vec<f32>, String> {
+    decode_audio_with_rate(samples, channels, 48_000)
 }
 
 pub fn decode_audio_with_rate(

@@ -5,6 +5,10 @@ fn main() {
     println!("cargo:rerun-if-changed=design");
     if std::env::var("TARGET").unwrap().ends_with("windows-msvc") {
         println!("cargo:rustc-link-arg={}", dir.join("movie.res").display());
+        // Without an execution level, Windows can misidentify test names
+        // such as media_dispatch as installers and refuse an ordinary run.
+        println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
+        println!("cargo:rustc-link-arg-tests=/MANIFESTUAC:level='asInvoker'");
     }
     // Compile UI slot names and labels into the native renderer. The rest
     // of each design file is editable layout and accessibility metadata.

@@ -135,6 +135,14 @@ pub fn resize_window(win: H, target_w: u32, target_h: u32, margin: u32) {
     );
     ffi::set_window_size(win, cw.max(1) as i32, ch.max(1) as i32, 0xcf0000);
 }
+pub fn focus_window(win: H) {
+    if win == 0 {
+        return;
+    }
+    ffi::show_window(win, 9);
+    ffi::set_foreground_window(win);
+    ffi::set_focus(win);
+}
 pub fn pick(w: H, folder: bool, title: &str) -> Option<PathBuf> {
     {
         let obj = ffi::create_file_open_dialog()?;

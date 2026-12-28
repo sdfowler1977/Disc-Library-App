@@ -6,10 +6,11 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
-mod asf;
-mod bink;
-mod dv;
-mod smacker;
+pub(crate) mod asf;
+pub(crate) mod bink;
+pub(crate) mod dv;
+pub(crate) mod smacker;
+pub(crate) mod matroska_stream;
 pub(crate) mod hevc;
 
 fn u16le(data: &[u8], at: usize) -> Result<u16, String> {
@@ -200,7 +201,7 @@ fn picture_span(mut span: MediaSpan, expected: Option<usize>, budget: &ParseBudg
     Ok(span)
 }
 
-fn frame_rgb<const CHANNELS: usize>(
+pub(crate) fn frame_rgb<const CHANNELS: usize>(
     data: &[u8],
     width: usize,
     height: usize,
@@ -828,8 +829,8 @@ fn ebml_integer(file: &mut File, span: MediaSpan) -> Result<u64, String> {
 }
 
 struct MatroskaHeader {
+    segment: MediaSpan,
     tracks: Vec<MkvTrack>,
-    clusters: Vec<MediaSpan>,
     scale: u64,
     duration_ticks: Option<f64>,
 }
@@ -837,9 +838,18 @@ struct MatroskaHeader {
 fn scan_matroska_header_and_clusters(
     file: &mut File, budget: &mut ParseBudget,
 ) -> Result<MatroskaHeader, String> {
+    matroska_header(file, budget, None)
+}
+
+fn matroska_header(
+    file: &mut File,
+    budget: &mut ParseBudget,
+    mut streaming_lease: Option<(&mut disc_library::memory_budget::BudgetLease, bool)>,
+) -> Result<MatroskaHeader, String> {
     let file_len = file.metadata().map_err(|e| e.to_string())?.len();
     let mut header = MatroskaHeader {
-        tracks: Vec::new(), clusters: Vec::new(), scale: 1_000_000, duration_ticks: None,
+        segment: MediaSpan { start: 0, end: 0 },
+        tracks: Vec::new(), scale: 1_000_000, duration_ticks: None,
     };
     let mut top = 0;
     while top < file_len {
@@ -848,10 +858,12 @@ fn scan_matroska_header_and_clusters(
         if id != 0x1853_8067 {
             continue;
         }
+        header.segment = segment;
         let mut pos = segment.start;
         while pos < segment.end {
             let (id, mut body, unknown) = ebml_field(file, pos, segment.end)?;
             if streaming && id == 0x1A45_DFA3 {
+                header.segment.end = pos;
                 break;
             }
             match id {
@@ -875,6 +887,15 @@ fn scan_matroska_header_and_clusters(
                 })?,
                 0x1654_AE6B => ebml_fields(file, body, |file, key, entry| {
                     if key == 0xAE {
+                        if let Some((lease, yolo)) = &mut streaming_lease {
+                            // Track fields may be live alongside their decoded strings.
+                            // Include geometric Vec growth, but never charge media spans.
+                            let bytes = (entry.len()? as u64).checked_mul(2)
+                                .and_then(|n| n.checked_add(2 * size_of::<MkvTrack>() as u64))
+                                .and_then(|n| n.checked_add(lease.reserved_bytes()))
+                                .ok_or("Matroska track storage overflow")?;
+                            lease.resize("video_stabilizer:mkv_tracks", bytes, *yolo)?;
+                        }
                         let track = read_mkv_track(file, entry, budget)?;
                         if track.number == 0 || header.tracks.iter().any(|t| t.number == track.number) {
                             return Err("Invalid or duplicate Matroska track number".into());
@@ -885,21 +906,8 @@ fn scan_matroska_header_and_clusters(
                 })?,
                 0x1F43_B675 => {
                     if unknown {
-                        // Unknown-sized clusters end at a sibling, never at a
-                        // byte pattern inside the compressed payload.
-                        let mut cursor = body.start;
-                        while cursor < body.end {
-                            let (key, child, _) = ebml_field(file, cursor, body.end)?;
-                            if matches!(key, 0x1A45_DFA3 | 0x1853_8067 | 0x114D_9B74 | 0x1549_A966
-                                | 0x1654_AE6B | 0x1F43_B675 | 0x1C53_BB6B | 0x1941_A469
-                                | 0x1043_A770 | 0x1254_C367) {
-                                body.end = cursor;
-                                break;
-                            }
-                            cursor = child.end;
-                        }
+                        body = cluster_extent(file, body)?;
                     }
-                    budget.push(&mut header.clusters, body)?;
                 }
                 _ => {}
             }
@@ -911,6 +919,23 @@ fn scan_matroska_header_and_clusters(
         return Ok(header);
     }
     Err("Matroska has no Segment".into())
+}
+
+fn cluster_extent(file: &mut File, mut body: MediaSpan) -> Result<MediaSpan, String> {
+    // Unknown-sized clusters end at a sibling, never at a
+    // byte pattern inside the compressed payload.
+    let mut cursor = body.start;
+    while cursor < body.end {
+        let (key, child, _) = ebml_field(file, cursor, body.end)?;
+        if matches!(key, 0x1A45_DFA3 | 0x1853_8067 | 0x114D_9B74 | 0x1549_A966
+            | 0x1654_AE6B | 0x1F43_B675 | 0x1C53_BB6B | 0x1941_A469
+            | 0x1043_A770 | 0x1254_C367) {
+            body.end = cursor;
+            break;
+        }
+        cursor = child.end;
+    }
+    Ok(body)
 }
 
 // Lacing has a one-byte count minus one. Read only its length table, even
@@ -988,8 +1013,7 @@ fn block_layout<R: Read>(reader: &mut BoundedReader<R>) -> Result<BlockLayout, S
     })
 }
 
-#[cfg(test)]
-fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
+pub(crate) fn block_frames(p: &[u8]) -> Result<(u64, i16, Vec<&[u8]>), String> {
     let mut reader = BoundedReader::new(p, p.len());
     let layout = block_layout(&mut reader)?;
     let mut start = p.len() - reader.remaining();
@@ -1036,88 +1060,115 @@ fn matroska_packets(
     file: &mut File, header: &MatroskaHeader,
     mut visit: impl FnMut(&mut File, MkvPacket) -> Result<(), String>,
 ) -> Result<(), String> {
-    for &cluster in &header.clusters {
-        let mut base = 0;
-        ebml_fields(file, cluster, |file, id, body| {
-            if id == 0xE7 {
-                base = ebml_integer(file, body)?;
-                return Ok(());
-            }
-            let mut duration = None;
-            let mut referenced = false;
-            let block = match id {
-                0xA3 => body,
-                0xA0 => {
-                    let mut found = None;
-                    ebml_fields(file, body, |file, key, value| {
-                        match key {
-                            0xA1 => {
-                                if found.replace(value).is_some() {
-                                    return Err("BlockGroup contains multiple Blocks".into());
-                                }
-                            }
-                            0x9B => {
-                                let ticks = ebml_integer(file, value)?;
-                                let ns = ticks.checked_mul(header.scale).ok_or("Matroska duration overflow")?;
-                                if duration.replace(ns).is_some() {
-                                    return Err("BlockGroup contains multiple durations".into());
-                                }
-                            }
-                            0xFB => referenced = true,
-                            _ => {}
-                        }
-                        Ok(())
-                    })?;
-                    found.ok_or("BlockGroup has no Block")?
-                }
-                _ => return Ok(()),
-            };
-            let mut reader = block.reader(file)?;
-            let layout = block_layout(&mut reader)?;
-            let mut pos = block.end - reader.remaining() as u64;
-            let start = (i128::from(base) + i128::from(layout.relative))
-                .checked_mul(i128::from(header.scale)).ok_or("Matroska timestamp overflow")?;
-            let keyframe = if id == 0xA3 { layout.flags & 0x80 != 0 } else { !referenced };
-            for (lace, &size) in layout.lengths[..layout.count].iter().enumerate() {
-                let end = pos.checked_add(size as u64).ok_or("Matroska packet offset overflow")?;
-                visit(file, MkvPacket {
-                    track: layout.track,
-                    span: MediaSpan { start: pos, end },
-                    keyframe: keyframe && lace == 0,
-                    block_start_ns: start,
-                    block_duration_ns: duration,
-                    lace,
-                    count: layout.count,
-                })?;
-                pos = end;
-            }
-            Ok(())
-        })?;
+    let mut cursor = matroska_stream::PacketCursor::new(header);
+    while let Some(packet) = cursor.advance(file, header)? {
+        visit(file, packet)?;
     }
     Ok(())
 }
 
+// One block's fixed-size lace table is enough to resume between packets.
+struct BlockPackets {
+    layout: BlockLayout,
+    pos: u64,
+    start: i128,
+    duration: Option<u64>,
+    keyframe: bool,
+    lace: usize,
+}
+
+impl Iterator for BlockPackets {
+    type Item = MkvPacket;
+
+    fn next(&mut self) -> Option<MkvPacket> {
+        let lace = self.lace;
+        if lace == self.layout.count {
+            return None;
+        }
+        // block_layout has verified that the sum is exactly the remaining span.
+        let end = self.pos + self.layout.lengths[lace] as u64;
+        let packet = MkvPacket {
+            track: self.layout.track,
+            span: MediaSpan { start: self.pos, end },
+            keyframe: self.keyframe && lace == 0,
+            block_start_ns: self.start,
+            block_duration_ns: self.duration,
+            lace,
+            count: self.layout.count,
+        };
+        self.lace += 1;
+        self.pos = end;
+        Some(packet)
+    }
+}
+
+fn matroska_block(
+    file: &mut File, id: u64, body: MediaSpan, base: u64, scale: u64,
+) -> Result<Option<BlockPackets>, String> {
+    let mut duration = None;
+    let mut referenced = false;
+    let block = match id {
+        0xA3 => body,
+        0xA0 => {
+            let mut found = None;
+            ebml_fields(file, body, |file, key, value| {
+                match key {
+                    0xA1 => {
+                        if found.replace(value).is_some() {
+                            return Err("BlockGroup contains multiple Blocks".into());
+                        }
+                    }
+                    0x9B => {
+                        let ticks = ebml_integer(file, value)?;
+                        let ns = ticks.checked_mul(scale).ok_or("Matroska duration overflow")?;
+                        if duration.replace(ns).is_some() {
+                            return Err("BlockGroup contains multiple durations".into());
+                        }
+                    }
+                    0xFB => referenced = true,
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            found.ok_or("BlockGroup has no Block")?
+        }
+        _ => return Ok(None),
+    };
+    let mut reader = block.reader(file)?;
+    let layout = block_layout(&mut reader)?;
+    let pos = block.end - reader.remaining() as u64;
+    let start = (i128::from(base) + i128::from(layout.relative))
+        .checked_mul(i128::from(scale)).ok_or("Matroska timestamp overflow")?;
+    let keyframe = if id == 0xA3 { layout.flags & 0x80 != 0 } else { !referenced };
+    Ok(Some(BlockPackets { layout, pos, start, duration, keyframe, lace: 0 }))
+}
+
 #[derive(Default)]
-struct MkvTrack {
-    number: u64,
-    kind: u64,
-    codec: String,
-    private: Vec<u8>,
-    width: usize,
-    height: usize,
-    channels: usize,
-    rate: u32,
+pub(crate) struct MkvTrack {
+    pub(crate) number: u64,
+    pub(crate) kind: u64,
+    pub(crate) codec: String,
+    pub(crate) private: Vec<u8>,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) channels: usize,
+    pub(crate) rate: u32,
     output_rate: u32,
     depth: u64,
-    default_duration: u64,
+    pub(crate) default_duration: u64,
     codec_delay: u64,
-    language: [u8; 3],
-    name: String,
-    default_track: bool,
+    pub(crate) language: [u8; 3],
+    pub(crate) name: String,
+    pub(crate) default_track: bool,
     uncompressed_fourcc: [u8; 4],
-    color: Option<disc_library::time_remap::ColorMetadata>,
+    pub(crate) color: Option<disc_library::time_remap::ColorMetadata>,
     video_bits_per_channel: u8,
-    colour: MatroskaColour,
+    pub(crate) color_primaries: Option<u8>,
+    pub(crate) transfer_characteristics: Option<u8>,
+    pub(crate) matrix_coefficients: Option<u8>,
+    pub(crate) color_range: Option<u8>,
+    pub(crate) bits_per_channel: Option<u8>,
+    pub(crate) colour: MatroskaColour,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1203,29 +1254,43 @@ impl MkvTrack {
                                 0x55B1 => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.matrix = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.matrix_coefficients = Some(v);
+                                    }
                                     col.matrix_coefficients = u16::try_from(n).map_err(|_| "Invalid matrix")?;
                                     seen = true;
                                 }
                                 0x55B2 => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.bits_per_channel = Some(n);
-                                    self.video_bits_per_channel = u8::try_from(n).map_err(|_| "Invalid bit depth")?;
+                                    let v = u8::try_from(n).map_err(|_| "Invalid bit depth")?;
+                                    self.bits_per_channel = Some(v);
+                                    self.video_bits_per_channel = v;
                                 }
                                 0x55B9 => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.range = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.color_range = Some(v);
+                                    }
                                     col.full_range = n == 2;
                                     seen = true;
                                 }
                                 0x55BA => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.transfer = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.transfer_characteristics = Some(v);
+                                    }
                                     col.transfer_characteristics = u16::try_from(n).map_err(|_| "Invalid transfer")?;
                                     seen = true;
                                 }
                                 0x55BB => {
                                     let n = ebml_uint(cval)?;
                                     self.colour.primaries = Some(n);
+                                    if let Ok(v) = u8::try_from(n) {
+                                        self.color_primaries = Some(v);
+                                    }
                                     col.primaries = u16::try_from(n).map_err(|_| "Invalid primaries")?;
                                     seen = true;
                                 }
@@ -1289,8 +1354,7 @@ impl MkvTrack {
     }
 }
 
-#[cfg(test)]
-fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
+pub(crate) fn mkv_track(data: &[u8]) -> Result<MkvTrack, String> {
     let mut track = MkvTrack::initial();
     let mut has_bcp47 = false;
     elements(data, 0, data.len(), |id, p| track.field(id, p, &mut has_bcp47))?;
@@ -1414,7 +1478,7 @@ fn matroska_timeline(
 }
 
 impl MkvTrack {
-    fn fourcc(&self) -> [u8; 4] {
+    pub(crate) fn fourcc(&self) -> [u8; 4] {
         if self.uncompressed_fourcc != [0; 4] {
             self.uncompressed_fourcc
         } else {
@@ -1591,7 +1655,7 @@ fn mkv_aac_format(config: [u8; 2]) -> Result<(u32, u16), String> {
     }
     Ok((rate, channels))
 }
-fn mkv_avc_colour(
+pub(crate) fn mkv_avc_colour(
     decoder: &crate::media_pipeline::h264::BaselineH264Decoder,
     colour: MatroskaColour,
     width: usize,
@@ -1637,15 +1701,141 @@ fn mkv_avc_colour(
     (matrix, full_range)
 }
 fn read_matroska(path: &Path) -> Result<Clip, String> {
-    read_matroska_inner(path, true, true)
+    Ok(read_matroska_inner(path, true, true, false)?.0)
 }
 
 pub(crate) fn read_matroska_picture_only(path: &Path) -> Result<Clip, String> {
-    read_matroska_inner(path, true, false)
+    Ok(read_matroska_inner(path, true, false, false)?.0)
 }
 
 pub(crate) fn read_matroska_audio_only(path: &Path) -> Result<Vec<Soundtrack>, String> {
     read_matroska_audio_tracks(path, &mut ParseBudget::system())
+}
+
+pub(crate) fn read_matroska_rgba(
+    path: &Path,
+    decode_sound: bool,
+) -> Result<crate::footage::RgbaClip, String> {
+    let (clip, rgba_frames) = read_matroska_inner(path, true, decode_sound, true)?;
+    let frames = match rgba_frames {
+        Some(frames) => frames,
+        None => {
+            let mut budget = ParseBudget::system();
+            let frame_bytes = picture_bytes(clip.width, clip.height, 4)?;
+            budget.claim(
+                frame_bytes
+                    .checked_mul(clip.frames.len())
+                    .ok_or("Matroska RGBA clip size overflow")?,
+            )?;
+            let mut out = Vec::new();
+            budget.reserve(&mut out, clip.frames.len())?;
+            for rgb in clip.frames {
+                let mut rgba = Vec::new();
+                rgba.try_reserve_exact(frame_bytes)
+                    .map_err(|_| "Matroska RGBA frame allocation failed")?;
+                for p in rgb.chunks_exact(3) {
+                    rgba.extend_from_slice(&[p[0], p[1], p[2], 255]);
+                }
+                out.push(rgba);
+            }
+            out
+        }
+    };
+    Ok(crate::footage::RgbaClip {
+        width: clip.width,
+        height: clip.height,
+        fps: clip.fps,
+        frames,
+        audio: clip.audio,
+    })
+}
+
+fn ffv1_planes_to_rgb_and_rgba(
+    y: &[u8],
+    u: &[u8],
+    v: &[u8],
+    alpha: Option<&[u8]>,
+    width: usize,
+    height: usize,
+    cfg: &crate::media_pipeline::ffv1::Ffv1Config,
+    colour: MatroskaColour,
+    keep_rgba: bool,
+) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let count = width
+        .checked_mul(height)
+        .ok_or("Matroska FFV1 dimensions overflow")?;
+    if cfg.log2_h_chroma_subsample == 0 && cfg.log2_v_chroma_subsample == 0 {
+        let mut rgb = Vec::new();
+        if !keep_rgba {
+            rgb.try_reserve_exact(count.checked_mul(3).ok_or("Matroska FFV1 RGB size overflow")?)
+                .map_err(|_| "Matroska FFV1 RGB allocation failed")?;
+        }
+        let mut rgba = if keep_rgba {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(count.checked_mul(4).ok_or("Matroska FFV1 RGBA size overflow")?)
+                .map_err(|_| "Matroska FFV1 RGBA allocation failed")?;
+            Some(buf)
+        } else {
+            None
+        };
+        let studio_range = colour.range == Some(1);
+        for i in 0..count {
+            let (yv, cb, cr) = if studio_range {
+                (
+                    (f64::from(y[i]) - 16.0) / 219.0,
+                    (f64::from(u[i]) - 128.0) / 224.0,
+                    (f64::from(v[i]) - 128.0) / 224.0,
+                )
+            } else {
+                (
+                    f64::from(y[i]) / 255.0,
+                    f64::from(u[i]) / 255.0 - 0.5,
+                    f64::from(v[i]) / 255.0 - 0.5,
+                )
+            };
+            let r = (yv + 1.5748 * cr).clamp(0.0, 1.0);
+            let b = (yv + 1.8556 * cb).clamp(0.0, 1.0);
+            let g = ((yv - 0.2126 * r - 0.0722 * b) / 0.7152).clamp(0.0, 1.0);
+            let rb = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+            let gb = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+            let bb = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+            if let Some(ref mut out) = rgba {
+                let ab = alpha.map_or(255, |plane| plane[i]);
+                out.extend_from_slice(&[rb, gb, bb, ab]);
+            } else {
+                rgb.extend_from_slice(&[rb, gb, bb]);
+            }
+        }
+        Ok((rgb, rgba))
+    } else if cfg.log2_h_chroma_subsample == 1 && cfg.log2_v_chroma_subsample == 1 {
+        let matrix = colour
+            .matrix
+            .and_then(|m| u16::try_from(m).ok())
+            .filter(|&m| m != 2)
+            .unwrap_or(1);
+        let full_range = colour.range == Some(2);
+        let rgb = crate::media_pipeline::color::yuv420p_matrix_to_rgb24(
+            y, u, v, width, height, matrix, full_range,
+        )?;
+        let rgba = if keep_rgba {
+            let mut out = Vec::new();
+            out.try_reserve_exact(count.checked_mul(4).ok_or("Matroska FFV1 RGBA size overflow")?)
+                .map_err(|_| "Matroska FFV1 RGBA allocation failed")?;
+            for (i, px) in rgb.chunks_exact(3).enumerate() {
+                let ab = alpha.map_or(255, |plane| plane[i]);
+                out.extend_from_slice(&[px[0], px[1], px[2], ab]);
+            }
+            Some(out)
+        } else {
+            None
+        };
+        Ok((if keep_rgba { Vec::new() } else { rgb }, rgba))
+    } else {
+        Err(format!(
+            "Unsupported Matroska FFV1 chroma subsampling {}x{}",
+            cfg.log2_h_chroma_subsample, cfg.log2_v_chroma_subsample
+        ))
+    }
 }
 
 fn read_matroska_audio_tracks(path: &Path, budget: &mut ParseBudget) -> Result<Vec<Soundtrack>, String> {
@@ -2129,16 +2319,21 @@ fn read_matroska_inner(
     path: &Path,
     decode_video: bool,
     decode_sound: bool,
-) -> Result<Clip, String> {
+    keep_rgba: bool,
+) -> Result<(Clip, Option<Vec<Vec<u8>>>), String> {
     let mut budget = ParseBudget::system();
     let mut file = File::open(path).map_err(|e| e.to_string())?;
     let header = scan_matroska_header_and_clusters(&mut file, &mut budget)?;
     let mut frames = Vec::new();
+    let mut rgba_frames: Option<Vec<Vec<u8>>> = None;
     let (width, height, fps) = if let Some(video) = header.tracks.iter().find(|t| decode_video && t.kind == 1) {
         let timeline = matroska_timeline(&mut file, &header, video, &mut budget, |_| Ok(()))?;
-        let bytes = picture_bytes(video.width, video.height, 3)?;
+        let channels = if keep_rgba && video.codec == "V_FFV1" { 4 } else { 3 };
+        let bytes = picture_bytes(video.width, video.height, channels)?;
         budget.claim(bytes.checked_mul(timeline.frames.len()).ok_or("Matroska clip size overflow")?)?;
-        budget.reserve(&mut frames, timeline.frames.len())?;
+        if !(keep_rgba && video.codec == "V_FFV1") {
+            budget.reserve(&mut frames, timeline.frames.len())?;
+        }
         let mut shape = None;
         match video.codec.as_str() {
             "V_MPEG4/ISO/AVC" => {
@@ -2162,6 +2357,48 @@ fn read_matroska_inner(
                 shape = Some((width, height));
                 frames = decoded;
             }
+            "V_FFV1" => {
+                let w = video.width;
+                let h = video.height;
+                if w == 0 || h == 0 {
+                    return Err("Matroska FFV1 track has no picture geometry".into());
+                }
+                shape = Some((w, h));
+                let mut decoded_rgba = if keep_rgba {
+                    let mut out = Vec::new();
+                    budget.reserve(&mut out, timeline.frames.len())?;
+                    Some(out)
+                } else {
+                    None
+                };
+                for &(off, len, _) in &timeline.frames {
+                    let packet = MediaSpan { start: off, end: off + len as u64 }.read(&mut file, &budget)?;
+                    let (y, u, v, alpha_opt, cfg) =
+                        crate::media_pipeline::ffv1::decode_ffv1_frame_with_alpha(
+                            &video.private,
+                            &packet,
+                            w,
+                            h,
+                        )?;
+                    let (rgb, rgba) = ffv1_planes_to_rgb_and_rgba(
+                        &y,
+                        &u,
+                        &v,
+                        alpha_opt.as_deref(),
+                        w,
+                        h,
+                        &cfg,
+                        video.colour,
+                        keep_rgba,
+                    )?;
+                    if let (Some(ref mut out), Some(rgba)) = (&mut decoded_rgba, rgba) {
+                        out.push(rgba);
+                    } else {
+                        frames.push(rgb);
+                    }
+                }
+                rgba_frames = decoded_rgba;
+            }
             "V_UNCOMPRESSED" => {
                 let color = video.color.unwrap_or_else(disc_library::time_remap::ColorMetadata::bt709);
                 shape = Some((video.width, video.height));
@@ -2182,7 +2419,11 @@ fn read_matroska_inner(
             other => return Err(format!("Unsupported Matroska video codec {other}")),
         }
         let (w, h) = shape.ok_or("Matroska has no picture geometry")?;
-        display_order(&mut frames, &timeline.order, &mut budget.clone())?;
+        if let Some(ref mut rgba) = rgba_frames {
+            display_order(rgba, &timeline.order, &mut budget.clone())?;
+        } else {
+            display_order(&mut frames, &timeline.order, &mut budget.clone())?;
+        }
         (w, h, timeline.fps)
     } else if decode_sound && header.tracks.iter().any(|t| t.kind == 2) {
         (0, 0, (0, 1))
@@ -2192,7 +2433,7 @@ fn read_matroska_inner(
     let audio = if decode_sound {
         read_matroska_audio_tracks(path, &mut budget)?
     } else { Vec::new() };
-    Ok(Clip { width, height, fps, frames, audio })
+    Ok((Clip { width, height, fps, frames, audio }, rgba_frames))
 }
 
 fn display_order<T>(frames: &mut [T], order: &[usize], budget: &mut ParseBudget) -> Result<(), String> {
@@ -2850,6 +3091,33 @@ pub(crate) fn probe_matroska_precision_index(path: &Path) -> Result<MkvPrecision
             false,
             fallback_color,
         ),
+        "V_QUICKTIME" => {
+            // The QuickTime ImageDescription carries the ProRes fourcc behind
+            // the atom size and type.
+            let code = video
+                .private
+                .get(4..8)
+                .and_then(|v| <[u8; 4]>::try_from(v).ok())
+                .unwrap_or(fourcc);
+            match disc_library::mezzanine_codecs::ProResProfile::from_fourcc(&code) {
+                Some(profile) => (
+                    profile.bit_depth(),
+                    if profile.is_444() {
+                        disc_library::time_remap::ChromaSubsampling::Yuv444
+                    } else {
+                        disc_library::time_remap::ChromaSubsampling::Yuv422
+                    },
+                    profile.is_444(),
+                    fallback_color,
+                ),
+                None => {
+                    return Err(format!(
+                        "Unsupported Matroska ProRes FourCC {}",
+                        String::from_utf8_lossy(&code)
+                    ));
+                }
+            }
+        }
         "V_UNCOMPRESSED" => match &fourcc {
             b"b64a" => (
                 16u8,
@@ -3585,6 +3853,40 @@ mod tests {
         data.extend(element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &track)));
         data.extend_from_slice(clusters);
         data
+    }
+
+    #[test]
+    fn matroska_stream_skips_payloads_and_rewinds_when_tracks_follow_clusters() {
+        // More cluster descriptors than the whole header budget could hold.
+        let mut data = vec![0x18, 0x53, 0x80, 0x67, 0xff];
+        for i in 0..512u64 {
+            let mut body = element(&[0xe7], &(i * 41_666_666).to_be_bytes());
+            let mut block = vec![0x81, 0, 0, 0x80];
+            block.extend([i as u8; 8]);
+            body.extend(element(&[0xa3], &block));
+            data.extend(element(&[0x1f, 0x43, 0xb6, 0x75], &body));
+        }
+        data.extend_from_slice(&raw_matroska(&[])[5..]);
+        let path = media_path("late-tracks.mkv");
+        std::fs::write(&path, data).unwrap();
+        let mut file = File::open(&path).unwrap();
+        let mut budget = ParseBudget::new(2048);
+        let header = scan_matroska_header_and_clusters(&mut file, &mut budget).unwrap();
+        let mut count = 0;
+        matroska_packets(&mut file, &header, |_, _| {
+            count += 1;
+            Ok(())
+        }).unwrap();
+        assert_eq!(count, 512);
+
+        let mut stream = matroska_stream::Stream::open(&path, false).unwrap();
+        let timing = stream.timing(true).unwrap();
+        assert_eq!((timing.pictures, timing.largest), (512, 8));
+        for i in 0..512 {
+            let packet = stream.next_video().unwrap().unwrap();
+            assert_eq!(stream.read(packet).unwrap(), &[i as u8; 8]);
+        }
+        assert!(stream.next_video().unwrap().is_none());
     }
 
     #[test]
