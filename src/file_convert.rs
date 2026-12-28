@@ -1568,7 +1568,7 @@ fn decode_audio(audio: &ExtractedAudio) -> R<DecodedPcm> {
             })
         }
         ExtractedAudio::Ac3(raw) => {
-            let pcm = ac3::decode_pcm(raw)?;
+            let pcm = ac3::decode_pcm(raw)?.into_wave();
             let ch = pcm.channels.max(1);
             let samples_per_ch = pcm.planes.first().map(|p| p.len()).unwrap_or(0);
             let mut native = Vec::with_capacity(samples_per_ch * ch);
@@ -3384,20 +3384,37 @@ fn convert_audio_only(
     }
 
     match fmt {
-        TargetFormat::Ac3 => match extracted {
-            ExtractedAudio::Ac3(raw) => {
-                fs::write(&req.output, &raw).map_err(|e| format!("Write AC-3: {e}"))?;
-                progress(1.0)?;
-                Ok(format!(
-                    "Dolby Digital AC-3 extracted ({} KB)",
-                    raw.len() / 1024
-                ))
+        TargetFormat::Ac3 => {
+            let (stream, method) = match extracted {
+                ExtractedAudio::Ac3(raw)
+                    if req.loudness_lufs.is_none()
+                        && req.audio_restore == AudioRestorePreset::Off => (raw, "extracted"),
+                audio => {
+                    let decoded = decode_audio(&audio)?;
+                    let (rate, channels, samples) = if req.loudness_lufs.is_some()
+                        || req.audio_restore != AudioRestorePreset::Off
+                    {
+                        let (rate, channels, _, pcm, _) =
+                            finalize_pcm(decoded, 24, req.loudness_lufs, req.audio_restore)?;
+                        let samples = pcm.into_iter().map(|s| s as f32 / 8_388_608.0).collect();
+                        (rate, channels, samples)
+                    } else {
+                        (decoded.sample_rate, decoded.channels, decoded.float_samples)
+                    };
+                    progress(0.6)?;
+                    let channels = usize::from(channels);
+                    let bitrate = ac3::resolve_bitrate_kbps(channels, req.audio_bitrate_kbps);
+                    (ac3::encode_pcm(&samples, channels, rate, bitrate)?, "encoded")
+                }
+            };
+            let check = ac3::validate_stream(&stream)?;
+            if check.crc_errors != 0 {
+                return Err(format!("AC-3 integrity errors in {} frames", check.crc_errors));
             }
-            _ => Err(
-                "Source audio is not Dolby Digital AC-3; convert to .flac, .wav, or .m4a instead"
-                    .into(),
-            ),
-        },
+            fs::write(&req.output, &stream).map_err(|e| format!("Write AC-3: {e}"))?;
+            progress(1.0)?;
+            Ok(format!("AC-3 {method} ({} frames, {} kbps)", check.frames, check.bit_rate_kbps))
+        }
         TargetFormat::Wav => {
             let decoded = decode_audio(&extracted)?;
             progress(0.6)?;

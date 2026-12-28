@@ -5911,6 +5911,28 @@ fn format_disc_mastering_lines(response: &OperationValue) -> Vec<String> {
 
 fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
+    let recipe = |lines: &mut Vec<String>, plan: &OperationValue| {
+        let Some(format) = plan["output_format"].as_str() else { return };
+        let mut parts = vec![format.to_ascii_uppercase()];
+        for key in ["video_codec", "rate_control", "frame_rate", "encoder", "chaptering"] {
+            if let Some(value) = plan[key].as_str().filter(|v| *v != "none" && *v != "audio") {
+                parts.push(match key {
+                    "frame_rate" => format!("{value} fps"),
+                    "chaptering" => format!("{value} chapters"),
+                    _ => value.replace('_', " "),
+                });
+            }
+        }
+        for (key, label) in [("crf", "CRF"), ("cqp", "QP"),
+            ("target_bitrate_kbps", "Target kbps"), ("max_bitrate_kbps", "Peak kbps"),
+            ("audio_resync_ms", "Audio offset (ms)"), ("audio_speed_ratio", "Speed")]
+        {
+            if plan[key].is_number() {
+                parts.push(format!("{label} {}", plan[key]));
+            }
+        }
+        push_wrapped(lines, parts.join("  ·  "));
+    };
     let peer = match (response["peer_access"].as_bool(), response["peer_ready"].as_bool()) {
         (Some(false), _) => "Peer access off",
         (_, Some(true)) => "Peer ready",
@@ -5953,6 +5975,7 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
                     item["subject"].as_str(),
                 ) {
                     push_wrapped(&mut lines, format!("Pending: {subject} ({pid})"));
+                    recipe(&mut lines, &item["plan"]);
                 }
             }
             for item in response["plans_in_force"].as_array().into_iter().flatten() {
@@ -5970,6 +5993,7 @@ fn format_autopilot_lines(response: &OperationValue) -> Vec<String> {
             if let Some(receipt) = response["receipt"].as_str() {
                 push_wrapped(&mut lines, receipt);
             }
+            recipe(&mut lines, &response["plan"]);
             if let Some(status) = response["status"].as_str() {
                 let source = response["source"].as_str().unwrap_or("deterministic");
                 push_wrapped(
@@ -9310,6 +9334,12 @@ impl App {
                 self.operation.result = format!("{field} is set in saved operation settings; change that setting to edit it here");
                 return Ok(());
             }
+            if self.operation.kind == "autopilot" && field == "constant_frame_rate"
+                && self.operation.field(field) == "false"
+            {
+                self.operation.fields.remove(field);
+                return Ok(());
+            }
             let next = if self.operation.effective_bool(field) {
                 "false"
             } else {
@@ -9334,7 +9364,8 @@ impl App {
                 // reviewed proposal with fields from a previous request.
                 if self.operation.action != value {
                     let last = self.operation.last_response.as_ref();
-                    let id = last.and_then(|r| r["proposal_id"].as_str()).map(str::to_owned);
+                    let id = last.filter(|r| r["status"] == "pending_acceptance")
+                        .and_then(|r| r["proposal_id"].as_str()).map(str::to_owned);
                     let subject = last.and_then(|r| r["subject"].as_str()).map(str::to_owned);
                     self.operation.fields.clear();
                     self.operation.output.clear();
@@ -10564,7 +10595,8 @@ impl App {
             ("autopilot", "propose") => "Measure a source and stage a reviewable proposal without writing to the library.",
             ("autopilot", "accept") => "Accept or edit a pending proposal to authorize deterministic execution.",
             ("autopilot", "execute") => "Convert and verify media through the multicore and hardware-accelerated pipeline.",
-            ("autopilot", "undo") => "Restore the previous plan. Autopilot removes only an empty folder it created.",
+            ("autopilot", "plan") => "Save a measured recipe. Leave fields blank for automatic choices. Peer suggestions require review.",
+            ("autopilot", "undo") => "Restore the previous plan. Completed exports stay in place.",
             ("preview_viewport", "compare") => "Choose two videos or pictures (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Set compare align to match different sizes.",
             ("preview_viewport", "transform") => "Choose a video or picture (MP4, MKV, MPEG-2, PNG, PAM, PPM, BMP). Leave output blank for interactive preview.",
             ("preview_viewport", "guides") => "Choose a video or picture, or enter width and height to calculate broadcast safe-area guides.",
@@ -10949,13 +10981,22 @@ impl App {
                     &format!("Edit list   ·   {rows} rows"),
                     0,
                 );
-            } else if self.operation.kind == "autopilot" && key == "peer_access" {
-                let enabled = self.operation.effective_bool(key);
-                c.txt(fx, fy, col, "Peer access for this plan", 14, true, SOFT);
+            } else if self.operation.kind == "autopilot" && kind == "bool" {
+                let label = match key {
+                    "peer_access" => "Peer access for this plan",
+                    "constant_frame_rate" => "Constant frame rate",
+                    "execute" => "Export after filing",
+                    _ => key,
+                };
+                let state = match (key, self.operation.field(key)) {
+                    ("constant_frame_rate", "") => "Use plan",
+                    _ if self.operation.effective_bool(key) => "On",
+                    _ => "Off",
+                };
+                c.txt(fx, fy, col, label, 14, true, SOFT);
                 self.btn(
-                    c, fx, fy + 22, col, 35, "op:toggle:peer_access",
-                    if enabled { "On" } else { "Off" },
-                    if enabled { 2 } else { 0 },
+                    c, fx, fy + 22, col, 35, &format!("op:toggle:{key}"),
+                    state, if state == "On" { 2 } else { 0 },
                 );
             } else if kind == "bool" {
                 self.btn(
@@ -11337,6 +11378,8 @@ impl App {
             } else if self.operation.kind == "autopilot" {
                 match self.operation.action {
                     "propose" => "Stage proposal",
+                    "accept" if self.operation.effective_bool("execute") => "Accept and export",
+                    "plan" if self.operation.effective_bool("execute") => "Save and export",
                     "accept" => "Accept plan",
                     "execute" => "Convert media",
                     "plan" => "Save plan",
@@ -12894,6 +12937,7 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         let staged = app.operation.last_response.clone().expect(&app.operation.result);
         assert_eq!(staged["status"], "pending_acceptance");
+        assert!(format_autopilot_lines(&staged).iter().any(|line| line.contains("MP4") && line.contains("h264")));
         app.action("op:action:accept").unwrap();
         assert_eq!(app.operation.field("proposal_id"), staged["proposal_id"].as_str().unwrap());
         let fields = app.operation.visible_fields();
@@ -12907,6 +12951,11 @@ mod operation_tests {
             "op:toggle:constant_frame_rate", "op:toggle:execute"] {
             assert!(reached.contains(action), "{action}");
         }
+        for expected in [Some(true), Some(false), None] {
+            app.action("op:toggle:constant_frame_rate").unwrap();
+            let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+            assert_eq!(request["constant_frame_rate"].as_bool(), expected);
+        }
         app.action("op:choice:rate_control:crf").unwrap();
         app.action("op:field:crf").unwrap();
         app.input("19.7");
@@ -12919,6 +12968,11 @@ mod operation_tests {
         let output = data.path.join("Reviewed.mp4");
         app.action("op:field:output").unwrap();
         app.input(output.to_str().unwrap());
+        app.draw(&mut canvas);
+        if let Some(root) = std::env::var_os("DISC_AUTOPILOT_SNAPSHOTS") {
+            let path = PathBuf::from(root).join("review.png");
+            canvas.save_snapshot(path.to_str().unwrap(), "Review");
+        }
         execute(&mut app, &mut canvas);
         let saved = app.operation.last_response.as_ref().expect(&app.operation.result);
         assert_eq!(saved["execution"]["verified"], true);

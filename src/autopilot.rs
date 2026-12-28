@@ -566,6 +566,7 @@ impl ComputeAssessment {
 
     /// Construct a deterministic CPU-only compute profile (for explicit CPU
     /// fallback tests and verification).
+    #[cfg(test)]
     pub fn cpu_only(cpu_cores: usize) -> Self {
         let cores = cpu_cores.max(1);
         Self {
@@ -587,6 +588,7 @@ impl ComputeAssessment {
     }
 
     /// Construct a deterministic hardware-accelerated compute profile (for tests).
+    #[cfg(test)]
     pub fn with_hardware(cpu_cores: usize, accelerator: &str, platform: &str) -> Self {
         let cores = cpu_cores.max(1);
         Self {
@@ -716,15 +718,31 @@ pub fn parse_frame_rate(raw: &str) -> Option<(u32, u32)> {
         }
         return None;
     }
-    let val: f64 = trimmed.parse().ok()?;
-    if !val.is_finite() || val <= 0.0 || val * 1_000.0 > u32::MAX as f64 {
+    // Decimal rates must survive review and serialization without rounding
+    // to thousandths. Reduce before narrowing to the container clock widths.
+    let (mantissa, exponent) = match trimmed.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i32>().ok()?),
+        None => (trimmed, 0),
+    };
+    let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let fraction = fraction.trim_end_matches('0');
+    if !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
         return None;
     }
-    let scaled = (val * 1_000.0).round() as u32;
-    if scaled == 0 {
-        return None;
+    let mut n: u128 = format!("{whole}{fraction}").parse().ok()?;
+    if n == 0 { return None; }
+    let places = i32::try_from(fraction.len()).ok()?.checked_sub(exponent)?;
+    let scale = 10u128.checked_pow(places.unsigned_abs())?;
+    let d = if places > 0 { scale } else {
+        n = n.checked_mul(scale)?;
+        1
+    };
+    let (mut a, mut b) = (n, d);
+    while b != 0 {
+        (a, b) = (b, a % b);
     }
-    Some((scaled, 1_000))
+    Some((u32::try_from(n / a).ok()?, u32::try_from(d / a).ok()?))
 }
 
 fn format_frame_rate(fps: (u32, u32)) -> String {
@@ -1126,6 +1144,20 @@ pub fn validate_plan_semantics(
     }
     if parse_rate_control(&plan.rate_control).is_none() {
         return Err(format!("Unsupported rate_control {:?}", plan.rate_control));
+    }
+    if plan.output_format.is_audio_only() {
+        if plan.video_codec != "none" || plan.rate_control != "audio"
+            || plan.constant_frame_rate || plan.frame_rate.is_some()
+            || plan.crf_tenths.is_some() || plan.cqp.is_some()
+            || plan.max_bitrate_kbps.is_some() || plan.target_bitrate_kbps.is_some()
+            || plan.audio_resync_ms.is_some() || plan.audio_speed_ratio_ppm.is_some()
+            || plan.encoder == EncoderProfile::Hardware || plan.target != Target::Keep
+            || plan.chaptering != Chaptering::None
+        {
+            return Err("Video export and synchronization controls require a video output".into());
+        }
+    } else if plan.video_codec == "none" || plan.rate_control == "audio" {
+        return Err("Video output requires a video codec and video rate control".into());
     }
     if !plan.output_format.is_audio_only() {
         if matches!(plan.video_codec.as_str(), "hevc" | "av1")
@@ -1696,7 +1728,7 @@ fn context(
          output_format is one of {formats}. \
          video_codec is one of h264, h264_intra, hevc or av1. \
          rate_control is one of vbr_1pass, vbr_2pass, cbr, cqp or crf. \
-         chapter_interval_minutes is a whole number from 1 to 60. \
+         chapter_interval_minutes is a positive 16-bit whole number. \
          label is a short name for the finished work. \
          Respect measured media capabilities and never downscale below source height. \
          Leave out any key you have no answer for. \
@@ -1767,94 +1799,21 @@ fn refine(
     let body = object(answer).ok_or("The answer carried no JSON object")?;
     let value: Value =
         serde_json::from_str(body).map_err(|e| format!("The answer is not JSON: {e}"))?;
-    let fields = value.as_object().ok_or("The answer is not a JSON object")?;
-    let mut plan = baseline.clone();
-    for (key, item) in fields {
-        match key.as_str() {
-            "source_class" => {
-                plan.source_class = SourceClass::parse(&text(item)?)
-                    .ok_or("The answer named an unknown source class")?
-            }
-            "tier" => {
-                plan.tier = Tier::parse(&text(item)?).ok_or("The answer named an unknown tier")?
-            }
-            "target" => {
-                plan.target =
-                    Target::parse(&text(item)?).ok_or("The answer named an unknown target")?
-            }
-            "chaptering" => {
-                plan.chaptering = Chaptering::parse(&text(item)?)
-                    .ok_or("The answer named an unknown chaptering mode")?
-            }
-            "encoder" => {
-                plan.encoder = EncoderProfile::parse(&text(item)?)
-                    .ok_or("The answer named an unknown encoder")?
-            }
-            "output_format" => {
-                plan.output_format = OutputFormat::parse(&text(item)?)
-                    .ok_or("The answer named an unknown output format")?
-            }
-            "chapter_interval_minutes" => {
-                let number = item
-                    .as_u64()
-                    .ok_or("The answer put a non-number in the chapter interval")?;
-                plan.chapter_interval_minutes = number.clamp(1, 60) as u16;
-            }
-            "label" => plan.label = clean_label(&text(item)?),
-            "video_codec" => {
-                plan.video_codec = parse_video_codec(&text(item)?)
-                    .ok_or("The answer named an unknown video_codec")?
-                    .to_owned();
-            }
-            "rate_control" => {
-                plan.rate_control = parse_rate_control(&text(item)?)
-                    .ok_or("The answer named an unknown rate_control")?
-                    .to_owned();
-            }
-            "target_bitrate_kbps" => {
-                let n = item
-                    .as_u64()
-                    .ok_or("The answer put a non-number in target_bitrate_kbps")?;
-                plan.target_bitrate_kbps = Some(u32::try_from(n).map_err(|_| "Bitrate exceeds the supported range")?);
-            }
-            "max_bitrate_kbps" => {
-                let n = item
-                    .as_u64()
-                    .ok_or("The answer put a non-number in max_bitrate_kbps")?;
-                plan.max_bitrate_kbps = Some(u32::try_from(n).map_err(|_| "Bitrate exceeds the supported range")?);
-            }
-            "crf" => {
-                let f = item
-                    .as_f64()
-                    .ok_or("The answer put a non-number in crf")?;
-                if !f.is_finite() || !(0.0..=51.0).contains(&f) {
-                    return Err("The answer put an out-of-range crf".to_owned());
-                }
-                plan.crf_tenths = Some((f * 10.0).round() as u16);
-            }
-            "cqp" => {
-                let q = item
-                    .as_u64()
-                    .ok_or("The answer put a non-number in cqp")?;
-                if q > 51 {
-                    return Err("The answer put an out-of-range cqp".to_owned());
-                }
-                plan.cqp = Some(q as u8);
-            }
-            "constant_frame_rate" => {
-                plan.constant_frame_rate = item
-                    .as_bool()
-                    .ok_or("The answer put a non-boolean in constant_frame_rate")?;
-            }
-            "frame_rate" => {
-                plan.frame_rate = Some(
-                    parse_frame_rate(&text(item)?)
-                        .ok_or("The answer named an invalid frame_rate")?,
-                );
-            }
-            _ => {}
+    let mut fields = value.as_object().ok_or("The answer is not a JSON object")?.clone();
+    // A peer may suggest recipe edits only. Validate and normalize these exactly
+    // as interactive edits, without allowing it to request files or execution.
+    for key in fields.keys() {
+        if matches!(key.as_str(), "action" | "source" | "peer_access" | "execute"
+            | "subject" | "proposal_id" | "output" | "audio_sync_reference")
+        {
+            return Err(format!("The answer cannot set {key}"));
         }
     }
+    fields.insert("action".into(), json!("propose"));
+    validate_fields(&fields, false)?;
+    let format = value["output_format"].as_str().and_then(OutputFormat::parse);
+    let mut plan = baseline.clone();
+    apply_plan_overrides(&mut plan, &value, format)?;
     validate_plan_semantics(obs, &plan, compute)?;
     Ok(plan)
 }
@@ -1890,12 +1849,6 @@ fn object(text: &str) -> Option<&str> {
     None
 }
 
-fn text(value: &Value) -> Result<String, String> {
-    value
-        .as_str()
-        .map(String::from)
-        .ok_or_else(|| "The answer put a non-text value in a choice".to_owned())
-}
 
 fn source_class(obs: &Observation) -> SourceClass {
     match obs.survey.as_ref().and_then(|s| s.era) {
@@ -1923,8 +1876,8 @@ fn tier(obs: &Observation) -> Tier {
 fn target(obs: &Observation, tier: Tier) -> Target {
     match obs.height() {
         None => Target::Frame1080,
-        Some(height) if height >= 2160 => Target::Keep,
-        Some(height) if height >= 1080 => Target::Frame1080,
+        Some(height) if height > 1080 => Target::Keep,
+        Some(1080) => Target::Frame1080,
         _ => match tier {
             Tier::Archival => Target::Frame2160,
             Tier::Faithful => Target::Frame1080,
@@ -2921,8 +2874,8 @@ pub(crate) fn input_properties() -> Value {
         "passes": {"type":"integer", "enum":[1,2]},
         "crf": {"type":"number", "minimum":0, "maximum":51},
         "cqp": {"type":"integer", "minimum":0, "maximum":51},
-        "audio_resync_ms": {"type":"integer"},
-        "audio_speed_ratio": {"type":"number"},
+        "audio_resync_ms": {"type":"integer", "minimum":-3_600_000, "maximum":3_600_000},
+        "audio_speed_ratio": {"type":"number", "minimum":0.5, "maximum":2.0},
     });
     for key in ["source", "proposal_id", "subject", "output", "output_format",
         "source_class", "tier", "target", "chaptering", "encoder", "label",
@@ -3157,13 +3110,35 @@ fn apply_plan_overrides(
         edits.push("encoder");
     }
     if let Some(fmt) = requested_format {
+        let was_audio = plan.output_format.is_audio_only();
         plan.output_format = fmt;
-        if fmt.is_audio_only() {
+        if fmt.is_audio_only() && !was_audio {
+            // Strip inherited video settings when switching to soundtrack export.
+            // Explicit edits still have to be meaningful for the new format.
+            if input.get("target").is_none() { plan.target = Target::Keep; }
+            if input.get("encoder").is_none() { plan.encoder = EncoderProfile::Software; }
+            if input.get("chaptering").is_none() { plan.chaptering = Chaptering::None; }
             plan.video_codec = "none".to_owned();
             plan.rate_control = "audio".to_owned();
             plan.constant_frame_rate = false;
+            plan.frame_rate = None;
+            plan.crf_tenths = None;
+            plan.cqp = None;
+            plan.target_bitrate_kbps = None;
+            plan.max_bitrate_kbps = None;
+            plan.audio_resync_ms = None;
+            plan.audio_speed_ratio_ppm = None;
+        } else if !fmt.is_audio_only() && was_audio {
+            plan.video_codec = "h264".to_owned();
+            plan.rate_control = "vbr_1pass".to_owned();
+            plan.constant_frame_rate = true;
         }
         edits.push("output_format");
+    }
+    if plan.output_format.is_audio_only()
+        && (input.get("passes").is_some() || input.get("audio_sync_reference").is_some())
+    {
+        return Err("Video passes and synchronization require a video output".into());
     }
     if let Some(v) = input["label"].as_str().filter(|s| !s.trim().is_empty()) {
         plan.label = clean_label(v);
@@ -3184,6 +3159,9 @@ fn apply_plan_overrides(
         edits.push("rate_control");
     }
     if let Some(passes) = input["passes"].as_u64() {
+        if passes == 2 && (input.get("crf").is_some() || input.get("cqp").is_some()) {
+            return Err("Two passes require variable bitrate control".into());
+        }
         if passes == 2 && !matches!(plan.rate_control.as_str(), "vbr_1pass" | "vbr_2pass" | "vbr") {
             return Err("Two passes require variable bitrate control".into());
         }
@@ -3240,9 +3218,16 @@ fn apply_plan_overrides(
     }
     if let Some(cfr) = input["constant_frame_rate"].as_bool() {
         plan.constant_frame_rate = cfr;
+        if !cfr {
+            plan.frame_rate = None;
+        }
         edits.push("constant_frame_rate");
     }
     if let Some(v) = input["frame_rate"].as_str().filter(|s| !s.is_empty()) {
+        if input["constant_frame_rate"] == false {
+            return Err("An explicit frame rate requires constant_frame_rate".into());
+        }
+        plan.constant_frame_rate = true;
         plan.frame_rate = Some(parse_frame_rate(v).ok_or("Invalid frame_rate")?);
         edits.push("frame_rate");
     }
@@ -3262,6 +3247,18 @@ fn apply_plan_overrides(
 
 /// Execute the same effective request on every surface.
 pub fn operation(input: &Value) -> R<Value> {
+    // Resolve relative inputs once, before saving a document that can be
+    // accepted by another process running from a different directory.
+    let mut request = input.clone();
+    for key in ["source", "output", "audio_sync_reference"] {
+        if let Some(raw) = request[key].as_str().filter(|s| !s.trim().is_empty()) {
+            if Path::new(raw).is_relative() {
+                request[key] = json!(std::path::absolute(raw)
+                    .map_err(|e| format!("Cannot resolve {key}: {e}"))?);
+            }
+        }
+    }
+    let input = &request;
     let consult = input["peer_access"]
         .as_bool()
         .ok_or("Invalid peer access setting")?;
@@ -3557,42 +3554,9 @@ fn file_plan(
     if let Some(basis) = learned_basis {
         document["learned_basis"] = json!(basis);
     }
-    let kept = decision_path(&decision.subject);
-    if let Err(error) = write_json(&kept, &document) {
-        engine.undo().map_err(|rollback| {
-            format!("Cannot save the decision: {error}. Undo failed: {rollback}")
-        })?;
-        return Err(format!("Cannot save the decision document: {error}"));
-    }
-    document["decision_document"] = json!(kept);
-
-    if run_now {
-        let src_path = source.ok_or("Autopilot execute requires a readable source file")?;
-        let sync_ref = input["audio_sync_reference"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        let (exec, quality) = run_execution_pipeline(
-            Path::new(src_path),
-            &obs,
-            &decision.plan,
-            &decision.destination,
-            input["output"].as_str().filter(|p| !p.trim().is_empty()).map(Path::new),
-            sync_ref.as_deref(),
-            &compute,
-        )?;
-        let default_base = AutopilotAdvisor::propose_for_compute(&obs, &compute);
-        record_measured_quality_in_history(
-            &mut document,
-            &obs,
-            &default_base,
-            &decision.plan,
-            &quality,
-        );
-        document["execution"] = exec;
-        write_json(&kept, &document).map_err(|e| format!("Cannot save execution details: {e}"))?;
-    }
-    Ok(document)
+    let baseline = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+    finish_decision(&mut engine, input, document, &obs, &decision.plan, &baseline,
+        &decision.destination, &compute, run_now, None)
 }
 
 fn find_staged_proposal(
@@ -3600,7 +3564,7 @@ fn find_staged_proposal(
     subject: Option<&str>,
 ) -> R<(PathBuf, Value)> {
     if let Some(id) = proposal_id.filter(|s| !s.trim().is_empty()) {
-        if id.contains('/') || id.contains('\\') || id.contains("..") {
+        if !id.starts_with("proposal-") || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
             return Err("Invalid proposal_id".into());
         }
         let path = proposal_path(id);
@@ -3707,215 +3671,160 @@ fn accept_staged(
         "reason": "Recipe history updates only after verified execution measures the actual output artifact",
     });
 
-    let kept = decision_path(&decision.subject);
-    if let Err(error) = write_json(&kept, &document) {
-        let _ = engine.undo();
-        return Err(format!("Cannot save the accepted decision document: {error}"));
-    }
-    if let Err(error) = relocate_to_review(&staged_path, &queue::home(), "accepted-proposals") {
-        let undone = engine.undo()?;
-        if let Some(previous) = undone.previous_document {
-            write_json(&kept, &previous)?;
-        } else {
-            relocate_to_review(&kept, &queue::home(), "decisions")?;
-        }
-        return Err(format!("Cannot archive the accepted proposal: {error}"));
-    }
-    document["decision_document"] = json!(kept);
-
-    if run_now {
-        let src_path = source_file
-            .as_deref()
-            .ok_or("Autopilot execute requires a readable source file")?;
-        let sync_ref = input["audio_sync_reference"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
-        let (exec, quality) = run_execution_pipeline(
-            Path::new(src_path),
-            &obs,
-            &decision.plan,
-            &decision.destination,
-            input["output"].as_str().filter(|p| !p.trim().is_empty()).map(Path::new),
-            sync_ref.as_deref(),
-            &compute,
-        )?;
-        record_measured_quality_in_history(
-            &mut document,
-            &obs,
-            &baseline,
-            &decision.plan,
-            &quality,
-        );
-        document["execution"] = exec;
-        write_json(&kept, &document).map_err(|e| format!("Cannot save execution details: {e}"))?;
-    }
-    Ok(document)
+    finish_decision(&mut engine, input, document, &obs, &decision.plan, &baseline,
+        &decision.destination, &compute, run_now, Some(&staged_path))
 }
 
 fn execute_operation(input: &Value, requested_format: Option<OutputFormat>) -> R<Value> {
-    let explicit_source = input["source"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(str::to_owned);
-    let explicit_subject = input["subject"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(clean_label);
-    let explicit_output = input["output"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
-    let sync_ref = input["audio_sync_reference"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    let source = input["source"].as_str().filter(|s| !s.trim().is_empty());
+    let subject = input["subject"].as_str().filter(|s| !s.trim().is_empty());
+    let mut engine = engine();
+    engine.lock_history()?;
+    let key = subject.map(clean_label).or_else(|| source.map(|src| {
+        let path = Path::new(src);
+        resolve_unique_label_for_source(&label_from_path(path), path)
+    })).ok_or("Autopilot execute requires a 'subject' or 'source' file")?;
 
-    let mut eng = engine();
-    eng.lock_history()?;
-    let inferred_subject = explicit_subject.clone().or_else(|| {
-        explicit_source.as_deref().map(|s| {
-            let p = Path::new(s);
-            let base = label_from_path(p);
-            resolve_unique_label_for_source(&base, p)
-        })
-    });
-
-    // R13 safeguard: refuse to auto-execute if an unaccepted AI proposal is pending.
-    if let Some(ref subj) = inferred_subject {
-        for (_, doc) in list_pending_proposal_files() {
-            if doc["subject"].as_str() == Some(subj.as_str())
-                && doc["source"].as_str() == Some("refined")
-            {
-                let pid = doc["proposal_id"].as_str().unwrap_or("pending");
-                return Err(format!(
-                    "Pending AI proposal {pid} for {subj:?} requires explicit user acceptance before execution (run action 'accept' first)"
-                ));
-            }
+    // Only a filed recipe may supply execution settings. Pending suggestions
+    // cannot override, or block execution of, an already reviewed recipe.
+    let kept = decision_path(&key);
+    let existing = match fs::read(&kept) {
+        Ok(bytes) => Some(serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| format!("Cannot read the filed decision for {key:?}: {e}"))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("Cannot read the filed decision for {key:?}: {e}")),
+    };
+    let saved = existing.as_ref().and_then(|d| d["file"].as_str());
+    if let (Some(requested), Some(saved)) = (source, saved) {
+        if !same_source_path(Path::new(requested), Path::new(saved)) {
+            return Err("Source does not match the filed subject".into());
         }
     }
-
+    let Some(src) = source.or(saved) else {
+        if list_pending_proposal_files().iter().any(|(_, p)| p["subject"] == key) {
+            return Err(format!("Pending proposal for {key:?} requires explicit acceptance"));
+        }
+        return Err(format!("No filed source for {key:?}. Supply a source file"));
+    };
+    let src = src.to_owned();
+    let mut obs = Observation::probe_file(Path::new(&src))?;
+    obs.label = key.clone();
     let compute = ComputeAssessment::measure();
-    let (subject, source_path, obs, mut plan, baseline_plan, destination, existing_doc) =
-        if let Some(ref subj) = inferred_subject {
-            let doc_path = decision_path(subj);
-            let existing_matches_source = if doc_path.is_file() {
-                fs::read_to_string(&doc_path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                    .map(|doc| {
-                        let same_file = match (explicit_source.as_deref(), doc["file"].as_str()) {
-                            (Some(req_src), Some(doc_src)) => {
-                                same_source_path(Path::new(req_src), Path::new(doc_src))
-                            }
-                            _ => true,
-                        };
-                        (same_file, doc)
-                    })
-            } else {
-                None
-            };
-            if let Some((true, doc)) = existing_matches_source {
-                let filed_plan = Plan::from_value(&doc["plan"])
-                    .ok_or_else(|| format!("Filed decision for {subj:?} has no valid plan"))?;
-                let src = explicit_source
-                    .clone()
-                    .or_else(|| doc["file"].as_str().map(str::to_owned))
-                    .ok_or_else(|| {
-                        format!("Filed decision for {subj:?} has no source file; supply 'source'")
-                    })?;
-                let mut obs = Observation::probe_file(Path::new(&src))?;
-                obs.label = filed_plan.label.clone();
-                let base_plan = Plan::from_value(&doc["baseline"])
-                    .unwrap_or_else(|| AutopilotAdvisor::propose_for_compute(&obs, &compute));
-                let dest = doc["destination"]
-                    .as_str()
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| library_root().join(filed_plan.destination()));
-                (
-                    subj.clone(),
-                    PathBuf::from(src),
-                    obs,
-                    filed_plan,
-                    base_plan,
-                    dest,
-                    Some(doc),
-                )
-            } else {
-                let src = explicit_source
-                    .clone()
-                    .ok_or("Autopilot execute requires either a filed subject or a source file")?;
-                let mut obs = Observation::probe_file(Path::new(&src))?;
-                obs.label = resolve_unique_label_for_source(subj, Path::new(&src));
-                let mut det_plan = AutopilotAdvisor::propose_for_compute(&obs, &compute);
-                let det_base = det_plan.clone();
-                let _ = apply_plan_overrides(&mut det_plan, input, requested_format)?;
-                det_plan.label = resolve_unique_label_for_source(&det_plan.label, Path::new(&src));
-                obs.label = det_plan.label.clone();
-                let decision = eng.accept_proposal(
-                    &obs,
-                    det_plan,
-                    DecisionSource::Deterministic,
-                    None,
-                    &compute,
-                )?;
-                let mut doc = report(&eng, &decision, false, None, &compute);
-                doc["action"] = json!("execute");
-                doc["file"] = json!(src);
-                doc["subject"] = json!(decision.subject);
-                if let Err(error) = write_json(&decision_path(&decision.subject), &doc) {
-                    eng.undo()?;
-                    return Err(format!("Cannot save the decision document: {error}"));
-                }
-                (
-                    decision.subject,
-                    PathBuf::from(src),
-                    obs,
-                    decision.plan,
-                    det_base,
-                    decision.destination,
-                    Some(doc),
-                )
-            }
-        } else {
-            return Err("Autopilot execute requires a 'subject' or 'source' file".into());
-        };
-
-    let _ = apply_plan_overrides(&mut plan, input, requested_format)?;
+    let default = AutopilotAdvisor::propose_for_compute(&obs, &compute);
+    let baseline = existing.as_ref().and_then(|doc| Plan::from_value(&doc["baseline"]))
+        .unwrap_or_else(|| default.clone());
+    let mut plan = match &existing {
+        Some(doc) => Plan::from_value(&doc["plan"])
+            .ok_or_else(|| format!("Filed decision for {key:?} has no valid plan"))?,
+        None => AutopilotAdvisor::apply_learned_history(&obs, default, &compute, &load_history()).0,
+    };
+    let edits = apply_plan_overrides(&mut plan, input, requested_format)?;
+    plan.label = resolve_unique_label_for_source(&plan.label, Path::new(&src));
+    obs.label = plan.label.clone();
     validate_plan_semantics(&obs, &plan, &compute)?;
 
-    let (execution, quality) = run_execution_pipeline(
-        &source_path,
-        &obs,
-        &plan,
-        &destination,
-        explicit_output.as_deref(),
-        sync_ref.as_deref(),
-        &compute,
-    )?;
-
-    let kept = decision_path(&subject);
-    let mut document = existing_doc.unwrap_or_else(|| json!({}));
+    // An edit changes the plan in force and must have its own undo entry.
+    // A plain execution of the existing recipe does not create another filing.
+    let mut document = existing.unwrap_or(Value::Null);
+    let destination = if document["plan"] == plan.to_value() && saved_source_matches(&document, &src) {
+        document["destination"].as_str().map(PathBuf::from)
+            .unwrap_or_else(|| engine.library_root().join(plan.destination()))
+    } else {
+        let decision = engine.accept_proposal(&obs, plan, DecisionSource::Deterministic, None, &compute)?;
+        plan = decision.plan.clone();
+        document = report(&engine, &decision, false, None, &compute);
+        document["peer_access"] = json!(false);
+        document["baseline"] = baseline.to_value();
+        document["user_edits"] = json!(edits);
+        document["changes"] = json!(diff_plans(&baseline, &plan).iter()
+            .map(PlanDiff::to_value).collect::<Vec<_>>());
+        decision.destination
+    };
     document["action"] = json!("execute");
-    document["status"] = json!("executed");
-    document["subject"] = json!(subject);
-    document["file"] = json!(source_path.display().to_string());
-    document["destination"] = json!(destination.display().to_string());
-    document["plan"] = plan.to_value();
+    document["file"] = json!(src);
+    document["subject"] = json!(plan.label);
     document["compute"] = compute.to_value();
-    // Record real measured execution quality delta in R18 RecipeHistory only
-    // when fidelity was genuinely measured; never record fabricated scores.
-    record_measured_quality_in_history(&mut document, &obs, &baseline_plan, &plan, &quality);
-    document["execution"] = execution.clone();
-    document["receipt"] = json!(format!(
-        "executed {} -> {} ({} bytes, verified)",
-        subject,
-        execution["output_path"].as_str().unwrap_or_default(),
-        execution["bytes"].as_u64().unwrap_or(0)
-    ));
-    write_json(&kept, &document)
-        .map_err(|e| format!("Cannot update decision document after execution: {e}"))?;
+    finish_decision(&mut engine, input, document, &obs, &plan, &baseline,
+        &destination, &compute, true, None)
+}
+
+fn saved_source_matches(document: &Value, source: &str) -> bool {
+    document["file"].as_str().is_some_and(|p| same_source_path(Path::new(p), Path::new(source)))
+}
+
+/// Keep the writer lock through publication and rollback. Failed conversions
+/// must leave both a previous decision and a pending proposal available.
+#[allow(clippy::too_many_arguments)]
+fn finish_decision(
+    engine: &mut Engine,
+    input: &Value,
+    mut document: Value,
+    obs: &Observation,
+    plan: &Plan,
+    baseline: &Plan,
+    destination: &Path,
+    compute: &ComputeAssessment,
+    run_now: bool,
+    staged: Option<&Path>,
+) -> R<Value> {
+    let kept = decision_path(&plan.label);
+    let new_filing = !engine.decisions().is_empty();
+    if new_filing {
+        if let Err(error) = write_json(&kept, &document) {
+            engine.undo().map_err(|e| format!("Cannot save decision: {error}. Undo failed: {e}"))?;
+            return Err(format!("Cannot save the decision document: {error}"));
+        }
+    }
+    let mut archived = None;
+    let result = (|| -> R<_> {
+        if let Some(path) = staged {
+            let review = relocate_to_review(path, &queue::home(), "accepted-proposals")?
+                .ok_or("The pending proposal disappeared before acceptance")?;
+            archived = Some((review, path));
+        }
+        if !run_now {
+            return Ok(None);
+        }
+        let source = document["file"].as_str().ok_or("Execution requires a readable source file")?;
+        let path = |key: &str| input[key].as_str().filter(|s| !s.trim().is_empty()).map(Path::new);
+        run_execution_pipeline(Path::new(source), obs, plan, destination,
+            path("output"), path("audio_sync_reference"), compute).map(Some)
+    })();
+    let result = match result {
+        Ok(result) => result,
+        Err(mut error) => {
+            if new_filing {
+                let rollback = engine.undo().and_then(|undone| match undone.previous_document {
+                    Some(previous) => write_json(&kept, &previous),
+                    None => relocate_to_review(&kept, &queue::home(), "decisions").map(|_| ()),
+                });
+                if let Err(e) = rollback {
+                    error.push_str(&format!(". Cannot restore the previous filing: {e}"));
+                }
+            }
+            if let Some((review, path)) = archived {
+                if let Err(e) = fs::rename(&review, path) {
+                    error.push_str(&format!(". Cannot restore proposal from {}: {e}", review.display()));
+                }
+            }
+            return Err(error);
+        }
+    };
     document["decision_document"] = json!(kept);
+    if let Some((execution, quality)) = result {
+        if document["action"] == "execute" {
+            document["status"] = json!("executed");
+            document["receipt"] = json!(format!("executed {} -> {} ({} bytes, verified)",
+                plan.label, execution["output_path"].as_str().unwrap_or_default(), execution["bytes"]));
+        }
+        record_measured_quality_in_history(&mut document, obs, baseline, plan, &quality);
+        document["execution"] = execution;
+        // Media is already verified and published. Failure to update the
+        // descriptive record must not turn a successful export into a retry.
+        if let Err(error) = write_json(&kept, &document) {
+            document["document_error"] = json!(error);
+        }
+    }
     Ok(document)
 }
 
@@ -4058,16 +3967,29 @@ fn verify_output_artifact(
         return Err(format!("Output file is empty: {}", output.display()));
     }
     let probed = file_intake::probe(output)?;
-    if probed.container == file_intake::Container::Unknown {
-        return Err(format!(
-            "Output file {} did not parse as a valid media container",
-            output.display()
-        ));
+    use file_intake::{AudioCodec, Container};
+    let expected = match plan.output_format {
+        OutputFormat::Mp4 | OutputFormat::Mov | OutputFormat::M4a => Container::IsoBaseMedia,
+        OutputFormat::Mkv => Container::Matroska,
+        OutputFormat::Wav => Container::Wave,
+        OutputFormat::Flac => Container::Flac,
+        OutputFormat::Ac3 => Container::Elementary,
+    };
+    if probed.container != expected {
+        return Err(format!("Expected {} output, found {}", expected.name(), probed.container.name()));
     }
     if plan.output_format.is_audio_only() {
         let audio = probed
             .audio
             .ok_or("Verified audio output contains no readable audio stream")?;
+        if !matches!((plan.output_format, audio.codec),
+            (OutputFormat::M4a, AudioCodec::Aac)
+            | (OutputFormat::Ac3, AudioCodec::Ac3)
+            | (OutputFormat::Wav, AudioCodec::Pcm)
+            | (OutputFormat::Flac, AudioCodec::Flac))
+        {
+            return Err(format!("Unexpected audio codec {}", audio.codec.name()));
+        }
         if audio.sample_rate.unwrap_or(0) == 0 || audio.channels.unwrap_or(0) == 0 {
             return Err("Verified audio output reported invalid sample rate or channels".into());
         }
@@ -4091,6 +4013,9 @@ fn verify_output_artifact(
         });
     }
 
+    if obs.has_audio() && probed.audio.is_none() {
+        return Err("The video export lost the source soundtrack".into());
+    }
     // Deep ISO BMFF verification for MP4/MOV outputs (bitstream codec, keyframes,
     // CFR stts timing, average bitrate, and A/V sync diagnostics).
     let mut video_frames = None;
@@ -4139,6 +4064,49 @@ fn verify_output_artifact(
                 .map(|t| t.delta_vs_video_ms)
                 .max_by_key(|d| d.abs());
         }
+    } else if plan.output_format == OutputFormat::Mkv {
+        let budget = crate::memory_budget::shared_status();
+        let limit = (!budget.mode.is_yolo()).then_some(budget.headroom_system);
+        let track = crate::media_pipeline::mkv::index_mkv_video_streaming(output, limit)?
+            .ok_or("No Matroska video samples")?;
+        let expected_codec = match plan.video_codec.as_str() {
+            "h264" | "h264_intra" => "V_MPEG4/ISO/AVC",
+            "hevc" => "V_MPEGH/ISO/HEVC",
+            "av1" => "V_AV1",
+            _ => return Err("Invalid Matroska video codec".into()),
+        };
+        if track.codec_id != expected_codec {
+            return Err(format!("Expected {expected_codec}, found {}", track.codec_id));
+        }
+        let frames = track.packets.len();
+        let mut times = Vec::with_capacity(frames);
+        let mut total = 0u64;
+        let mut keys = 0usize;
+        for packet in &track.packets {
+            if packet.byte_len == 0 || packet.file_offset.saturating_add(packet.byte_len) > bytes {
+                return Err("Invalid Matroska video packet bounds".into());
+            }
+            total = total.checked_add(packet.byte_len).ok_or("Video packet size overflow")?;
+            keys += usize::from(packet.keyframe);
+            times.push(packet.timestamp_ms);
+        }
+        times.sort_unstable();
+        let first = *times.first().ok_or("No Matroska video frames")?;
+        let (n, d) = probed.video.and_then(|v| v.fps).unwrap_or(track.fps);
+        if n == 0 || d == 0 {
+            return Err("Missing Matroska video timing".into());
+        }
+        let frame_ms = f64::from(d) * 1000.0 / f64::from(n);
+        let duration_ms = (times[frames - 1] - first) as f64 + frame_ms;
+        video_frames = Some(frames);
+        video_keyframes = Some(keys);
+        all_intra_verified = Some(keys == frames);
+        measured_fps = Some(frames as f64 * 1000.0 / duration_ms);
+        measured_video_bitrate_kbps = Some((total as f64 * 8.0 / duration_ms).round() as u32);
+        // Block timecodes are quantized to milliseconds.
+        constant_frame_rate_verified = Some(times.windows(2).all(|pair| {
+            ((pair[1] - pair[0]) as f64 - frame_ms).abs() <= 1.0
+        }));
     }
 
     let (video_width, video_height, video_codec) = if let Some(video) = probed.video {
@@ -5395,7 +5363,7 @@ fn build_convert_request(
             passes: Some(passes),
             crf: plan.crf_tenths.map(|t| f32::from(t) / 10.0),
             cqp: plan.cqp,
-            frame_rate: plan.frame_rate.or_else(|| obs.fps()),
+            frame_rate: plan.constant_frame_rate.then(|| plan.frame_rate.or_else(|| obs.fps())).flatten(),
             constant_frame_rate: plan.constant_frame_rate,
             hardware_encoder: Some(!force_software && plan.encoder == EncoderProfile::Hardware),
             keyframe_interval: if effective_codec == "h264_intra" {
@@ -5620,6 +5588,7 @@ fn run_execution_pipeline(
     // audio resync and re-verify before accepting.
     if matches!(active_plan.output_format, OutputFormat::Mp4 | OutputFormat::Mov)
         && active_plan.audio_resync_ms.is_none()
+        && active_plan.audio_speed_ratio_ppm.is_none()
         && audio_sync_reference.is_none()
     {
         if let Some(drift_ms) = verified.max_av_drift_ms {
@@ -5887,6 +5856,11 @@ fn proposal_path(id: &str) -> PathBuf {
 
 fn decision_path_in(base: &Path, subject: &str) -> PathBuf {
     let key = safe_path_component(subject, 5);
+    // The learning database shares this directory. A media title must never
+    // be able to replace it, including on a case-insensitive volume.
+    if windows_case_eq(&key, "recipe-history") {
+        return base.join("decisions").join(format!("{key}.json"));
+    }
     base.join(format!("{key}.json"))
 }
 
@@ -6124,6 +6098,26 @@ mod tests {
         assert_eq!(plan.target, Target::Frame1080);
         assert_eq!(plan.chaptering, Chaptering::Scene);
         assert_eq!(plan.destination(), "Movies/Field Notes");
+    }
+
+    #[test]
+    fn intermediate_picture_sizes_and_decimal_clocks_survive_review() {
+        let obs = Observation::measured("Screen", Origin::File, media(
+            file_intake::Container::Matroska, file_intake::VideoCodec::H264,
+            2560, 1440, Some(false), Some(12_000), 1_000_000,
+        ));
+        let cpu = ComputeAssessment::cpu_only(4);
+        let mut plan = AutopilotAdvisor::propose_for_compute(&obs, &cpu);
+        assert_eq!(plan.target, Target::Keep);
+        apply_plan_overrides(&mut plan, &json!({"frame_rate":"24.01250"}), None).unwrap();
+        assert_eq!(plan.frame_rate, Some((1921, 80)));
+        assert_eq!(parse_frame_rate("2.40125e1"), plan.frame_rate);
+        assert_eq!(parse_frame_rate("0.0001"), Some((1, 10_000)));
+        assert_eq!(parse_frame_rate("1e99999"), None);
+        assert_eq!(parse_frame_rate("29.97"), Some((30_000, 1_001)));
+        assert_eq!(Plan::from_value(&plan.to_value()), Some(plan.clone()));
+        validate_plan_semantics(&obs, &plan, &cpu).unwrap();
+        assert!(apply_plan_overrides(&mut plan, &json!({"passes":2,"cqp":18}), None).is_err());
     }
 
     #[test]
@@ -6559,14 +6553,20 @@ mod tests {
     }
 
     #[test]
-    fn a_number_outside_the_bounds_is_clamped() {
+    fn a_peer_interval_uses_the_full_recipe_range() {
         let (peer, _seen) = Peer::new(&chat("{\"chapter_interval_minutes\":900}"));
         let registry = registry();
         let ai = AiRouter::new(&registry, &peer);
         let obs = tape();
         let baseline = AutopilotAdvisor::propose_deterministic(&obs);
         let verified = AutopilotAdvisor::refine_with_ai(&obs, baseline, &ai);
-        assert_eq!(verified.proposal.chapter_interval_minutes, 60);
+        assert_eq!(verified.source, DecisionSource::Refined);
+        assert_eq!(verified.proposal.chapter_interval_minutes, 900);
+        let (peer, _) = Peer::new(&chat("{\"chapter_interval_minutes\":65536}"));
+        let ai = AiRouter::new(&registry, &peer);
+        let rejected = AutopilotAdvisor::refine_with_ai(&obs, verified.proposal, &ai);
+        assert_eq!(rejected.source, DecisionSource::Deterministic);
+        assert!(rejected.fallback.unwrap().contains("chapter_interval_minutes"));
     }
 
     #[test]

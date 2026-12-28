@@ -10,12 +10,12 @@ Use resources/list and resources/read for **movie://queue**. To stream changes, 
 
 ## Autopilot
 
-Use **Operations → Autopilot** or `--autopilot status` to inspect active plans, pending proposals, verified output artifacts, and measured compute topology. To stage a reviewable proposal without writing to the library, pass `propose`; to accept (and optionally edit or execute) a pending proposal, pass `accept`; to run deterministic multicore and hardware-accelerated media conversion and verification, pass `execute`.
+Use **Operations → Autopilot** or `--autopilot status` to inspect filed plans, pending proposals, export records, and measured compute topology. The CLI and served operation take the same JSON arguments. Choose `propose` to review a recipe before filing it. Use the returned `proposal_id` with `accept` to apply edits. Set `execute` to true to export immediately, or use the `execute` action later with the filed subject.
 
 ```json
 {"action":"propose","source":"recording.m2v","peer_access":true}
-{"action":"accept","proposal_id":"proposal-...","output_format":"mp4","execute":true}
-{"action":"execute","subject":"recording","output_format":"mp4"}
+{"action":"accept","proposal_id":"proposal-...","target":"keep","output_format":"mp4"}
+{"action":"execute","subject":"recording","output":"review.mov","frame_rate":"24000/1001","crf":19.7}
 {"action":"plan","source":"recording.m2v","peer_access":false}
 ```
 
@@ -25,7 +25,11 @@ For ACP `session/prompt` and A2A `message/send`, send the command as the text of
 {"operation":"autopilot","arguments":{"action":"plan","source":"recording.m2v","peer_access":false}}
 ```
 
-The source path must be readable on the machine running the operation. Every AI-refined proposal is validated against measured media and hardware capabilities and staged as `pending_acceptance` until explicitly accepted via `accept`. Execution writes and independently verifies the finished media artifact (SHA-256, container/stream re-probe, and semantic repair fallback) while leaving the source unchanged. Use `{"action":"undo"}` to reverse the most recent filing; undo preserves existing folders, produced media files, and any files added after planning.
+The machine running the operation must be able to read the source. Relative paths resolve when the request arrives. Peer suggestions remain `pending_acceptance` until explicitly accepted. A new pending suggestion leaves an already filed recipe available. Use `plan` to file a local recipe directly. If a peer refines that recipe, `plan` returns the proposal for review.
+
+Video exports support MP4, MOV and MKV. Soundtrack exports support WAV, FLAC, M4A and AC-3. The output extension selects the container and must agree with any explicit `output_format`. Leave the frame rate blank to inherit the recipe. For a specific cadence, enter a decimal or a fraction such as `30000/1001`. Existing outputs are never replaced.
+
+The engine stages media beside the requested destination and checks the container and tracks before publication. The response includes the output path, size, SHA-256 and any measured quality metrics. If conversion fails, the previous filing and pending proposal remain available for retry. An edit made during execution creates a reversible filing. Use `{"action":"undo"}` to restore the preceding recipe. Undo preserves exported media and user files.
 
 Set the default under **Settings → Disc, Tape & Compute** or with `--settings-set 'autopilot={"peer_access":false}'`. An explicit request takes precedence over `DISC_LIBRARY_AUTOPILOT_PEER_ACCESS` and the saved preference. If peer access is off or no peer can answer, the local deterministic advisor chooses the plan using the measured host compute topology.
 
