@@ -4143,6 +4143,80 @@ fn format_music_video_rip_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_audio_ducking_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let ducking = &response["ducking"];
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Ducking: threshold {:.1} dB  ·  ratio {}  ·  amount {:.1} dB  ·  attack {:.0} ms  ·  release {:.0} ms  ·  hold {:.0} ms",
+                    ducking["threshold_db"].as_f64().unwrap_or(0.0),
+                    ducking["ratio"].as_f64().unwrap_or(0.0),
+                    ducking["amount_db"].as_f64().unwrap_or(0.0),
+                    ducking["attack_ms"].as_f64().unwrap_or(0.0),
+                    ducking["release_ms"].as_f64().unwrap_or(0.0),
+                    ducking["hold_ms"].as_f64().unwrap_or(0.0),
+                ),
+            );
+            let tracks = response["max_output_tracks"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Recording tracks: 1..={tracks}  ·  roles: key, ducked"),
+            );
+        }
+        "duck" | "route" => {
+            if let Some(output) = response["output"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, format!("Output: {output}"));
+            }
+            let preserved = if response["audio_preserved"].as_bool().unwrap_or(false) {
+                "  ·  audio preserved"
+            } else {
+                ""
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} ch @ {} Hz  ·  {:.1}s{preserved}",
+                    response["format"]
+                        .as_str()
+                        .unwrap_or("wav")
+                        .to_ascii_uppercase(),
+                    response["channels"].as_u64().unwrap_or(0),
+                    response["sample_rate"].as_u64().unwrap_or(0),
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                ),
+            );
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let number = track["track"].as_u64().unwrap_or(0);
+                    let sources = track["sources"].as_array().map(|s| s.len()).unwrap_or(0);
+                    let ducked = track["ducked_frames"].as_u64().unwrap_or(0);
+                    let reduction = track["max_reduction_db"].as_f64().unwrap_or(0.0);
+                    let lufs = track["loudness_lufs"].as_f64().unwrap_or(-70.0);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Track {number}: {sources} source(s)  ·  {lufs:.1} LUFS  ·  ducked {ducked} frames  ·  max reduction {reduction:.1} dB"
+                        ),
+                    );
+                }
+            }
+            if response["monitor"]["written"].as_bool() == Some(true) {
+                if let Some(path) = response["monitor"]["path"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                {
+                    push_wrapped(&mut lines, format!("Monitor: {path}"));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 /// The panel lines of one scene-cut scan: what was measured, every cut with
 /// the evidence behind it, the chapters, the black and freeze runs, and the
 /// files one export wrote.
@@ -9465,6 +9539,12 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "audio_ducking" {
+            let lines = format_audio_ducking_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "loudness_normalizer" {
             let lines = format_loudness_normalizer_lines(resp);
             if !lines.is_empty() {
@@ -9803,6 +9883,7 @@ fn operation_result_lines(
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "cd_rip"
                 | "radio_hub"
@@ -10658,6 +10739,40 @@ impl OperationPanel {
                 let key = field.split(':').next().unwrap_or("");
                 music_video_rip_allows(self.action, key)
             });
+        } else if self.kind == "audio_ducking" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "action"
+                            | "threshold_db"
+                            | "ratio"
+                            | "amount_db"
+                            | "attack_ms"
+                            | "release_ms"
+                            | "hold_ms"
+                            | "max_output_tracks"
+                    ),
+                    _ => matches!(
+                        key,
+                        "action"
+                            | "sources"
+                            | "output"
+                            | "tracks_dir"
+                            | "monitor"
+                            | "format"
+                            | "bitrate_kbps"
+                            | "threshold_db"
+                            | "ratio"
+                            | "amount_db"
+                            | "attack_ms"
+                            | "release_ms"
+                            | "hold_ms"
+                            | "max_output_tracks"
+                    ),
+                }
+            });
         } else if self.kind == "desktop_audio_loopback" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -11499,6 +11614,7 @@ impl OperationPanel {
                 | "output_projector"
                 | "audio_track_splitter"
                 | "music_video_rip"
+                | "audio_ducking"
                 | "desktop_audio_loopback"
                 | "spectral_audio_editor"
                 | "cd_rip"
@@ -13288,6 +13404,7 @@ impl App {
                 || value == "game_capture"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "audio_ducking"
                 || value == "cd_rip"
                 || value == "radio_recorder"
                 || value == "podcast_manager"
@@ -13624,6 +13741,49 @@ impl App {
                     }
                     self.operation.bool_defaults.insert(key.into(), effective);
                 }
+            }
+            if value == "audio_ducking" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue =
+                    serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for key in [
+                    "threshold_db",
+                    "ratio",
+                    "amount_db",
+                    "attack_ms",
+                    "release_ms",
+                    "hold_ms",
+                ] {
+                    let mut effective = configured[key].as_f64().unwrap_or(0.0);
+                    let dotted_key = format!("audio_ducking.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(number) = dotted_val.as_float() {
+                                effective = number;
+                            }
+                        }
+                    }
+                    self.operation
+                        .fields
+                        .insert(key.into(), format!("{effective}"));
+                }
+                let mut effective_tracks = configured["max_output_tracks"]
+                    .as_u64()
+                    .unwrap_or(crate::audio_ducking::DEFAULT_OUTPUT_TRACKS as u64);
+                if let Ok((dotted_val, dotted_origin)) =
+                    settings.get_with_origin("audio_ducking.max_output_tracks")
+                {
+                    if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(number) = dotted_val.as_int().and_then(|v| u64::try_from(v).ok())
+                        {
+                            effective_tracks = number;
+                        }
+                    }
+                }
+                self.operation
+                    .fields
+                    .insert("max_output_tracks".into(), format!("{effective_tracks}"));
             }
             if value == "web_page" {
                 let settings = crate::engine_cli::runtime_settings()?;
@@ -16136,6 +16296,8 @@ impl App {
                 (_, "resume") => "Resume",
                 (_, "toggle") => "Toggle",
                 (_, "status") => "Status",
+                ("audio_ducking", "duck") => "Duck",
+                ("audio_ducking", "route") => "Route",
                 ("library_export", "scan") => "Scan",
                 ("library_export", "read") => "Read",
                 ("library_export", "export") => "Export",
@@ -27553,6 +27715,106 @@ mod operation_tests {
                 app.operation.result
             );
         }
+    }
+
+    #[test]
+    fn audio_ducking_configures_max_output_tracks_above_six_through_operations_panel() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("ops-audio-ducking-max-tracks");
+        let voice_flac = data.path.join("voice.flac");
+        let music_flac = data.path.join("music.flac");
+        let make_track = |hz: f64, amp: f32| disc_library::audio_codecs::PcmTrack {
+            sample_rate: 48_000,
+            channels: 1,
+            samples: (0..48_000usize)
+                .map(|i| {
+                    (2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() as f32 * amp
+                })
+                .collect(),
+            language: *b"eng",
+            name: "Main".to_owned(),
+        };
+        fs::write(
+            &voice_flac,
+            disc_library::audio_codecs::flac::encode_flac(&make_track(440.0, 0.4)).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &music_flac,
+            disc_library::audio_codecs::flac::encode_flac(&make_track(220.0, 0.35)).unwrap(),
+        )
+        .unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:audio_ducking").unwrap();
+        assert_eq!(
+            app.operation.fields.get("max_output_tracks").map(String::as_str),
+            Some("6")
+        );
+
+        // Configure max_output_tracks=12 directly in the Operations UI and check status.
+        app.operation.fields.insert("max_output_tracks".into(), "12".into());
+        execute(&mut app, &mut canvas);
+        let status_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(status_json["action"], "status");
+        assert_eq!(status_json["max_output_tracks"], 12);
+        let (status_lines, _) = operation_result_lines(
+            "audio_ducking",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("audio_ducking status formats human-readable lines");
+        assert!(
+            status_lines.iter().any(|l| l.contains("1..=12")),
+            "status UI lines should reflect max_output_tracks=12: {status_lines:?}"
+        );
+
+        // Switch to duck action, route music to track 10 (> 6), and prove the stem is written.
+        app.action("op:action:duck").unwrap();
+        app.operation.fields.insert("max_output_tracks".into(), "12".into());
+        app.action("op:list:sources").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(voice_flac.to_str().unwrap());
+        app.action("op:cell:role").unwrap();
+        app.input("key");
+        app.action("op:cell:track").unwrap();
+        app.input("1");
+        app.action("op:row").unwrap();
+        app.action("op:cell:source").unwrap();
+        app.input(music_flac.to_str().unwrap());
+        app.action("op:cell:role").unwrap();
+        app.input("ducked");
+        app.action("op:cell:track").unwrap();
+        app.input("10");
+        app.action("op:row").unwrap();
+        app.action("op:row-close").unwrap();
+
+        let out_wav = data.path.join("ducked_10.wav");
+        let stems_dir = data.path.join("stems_10");
+        app.operation.output.clear();
+        app.action("op:field:output").unwrap();
+        app.input(out_wav.to_str().unwrap());
+        app.action("op:field:tracks_dir").unwrap();
+        app.input(stems_dir.to_str().unwrap());
+        execute(&mut app, &mut canvas);
+
+        let duck_json: OperationValue =
+            serde_json::from_str(&app.operation.result).expect(&app.operation.result);
+        assert_eq!(duck_json["action"], "duck");
+        assert_eq!(duck_json["max_output_tracks"], 12);
+        assert_eq!(duck_json["audio_preserved"], true);
+        assert!(out_wav.is_file(), "program output wav must be written");
+        assert!(
+            stems_dir.join("track_01.wav").is_file(),
+            "track 1 stem must be written"
+        );
+        assert!(
+            stems_dir.join("track_10.wav").is_file(),
+            "track 10 stem (> 6) must be written through GUI"
+        );
     }
 
     #[test]

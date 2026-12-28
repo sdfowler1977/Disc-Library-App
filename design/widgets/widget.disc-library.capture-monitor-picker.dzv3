@@ -78,9 +78,11 @@
     "capture.monitor.focus",
     "capture.crop.overlay",
     "capture.source.selection",
-    "capture.dpi.framing"
+    "capture.dpi.framing",
+    "capture.window.method",
+    "capture.pointer"
   ],
-  "content_digest": "sha256:651245157e7cb0c21297a76b05c26427290e251d0b6ef6087f10038e45f3203b",
+  "content_digest": "sha256:7739c77db04cfcb5e5bb6e6dd9d3f7405b4a06438fb867ff59915224ffd90d35",
   "data_contracts": [
     "capture.monitor.focus",
     "capture.crop.bounds"
@@ -638,6 +640,92 @@
             "stable_id": "6d83a154-2b79-4c8e-91f3-50a7c62e89b5",
             "type": "component.v3.control.toggle",
             "widget_class": "toggle"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.window-method",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 180,
+              "order": 4,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_window_method",
+              "control": "segmented",
+              "field": "capture.window_method",
+              "label": "Capture method",
+              "options": [
+                "auto",
+                "wgc",
+                "dxgi_dwm",
+                "bitblt",
+                "print_window",
+                "x11_ximage",
+                "x11_composite",
+                "wayland_pipewire"
+              ],
+              "summary": "Choose the window and display capture backend with automatic fallback.",
+              "title": "Capture method"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Choose the window and display capture backend with automatic fallback.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Capture method",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "radiogroup",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "4e19c382-7b41-48f0-926d-15f83a9c4b0e",
+            "type": "component.v3.control.selector",
+            "widget_class": "selector"
+          },
+          {
+            "children": [],
+            "id": "control.disc-library.capture-monitor-picker.capture-cursor",
+            "layout": {
+              "container_queries": "required",
+              "minimum_height_dip": 18,
+              "minimum_width_dip": 76,
+              "order": 5,
+              "overflow": "clip",
+              "placement": "fill",
+              "slot": "content",
+              "translation_expansion_percent": 100
+            },
+            "properties": {
+              "binding": "cap_capture_cursor",
+              "control": "switch",
+              "field": "capture.capture_cursor",
+              "label": "Capture pointer",
+              "off_state": "Pointer: Off",
+              "on_state": "Pointer: On",
+              "summary": "Include or exclude the mouse pointer across every capture method.",
+              "title": "Capture pointer"
+            },
+            "semantics": {
+              "chart_or_scene_alternative": "not_applicable",
+              "description": "Include or exclude the mouse pointer across every capture method.",
+              "focusable": true,
+              "keyboard_operation": "complete",
+              "name": "Capture pointer",
+              "non_drag_alternative": "required",
+              "protected": false,
+              "role": "switch",
+              "status_announcements": "required"
+            },
+            "slot": "content",
+            "stable_id": "7a52d019-6c34-4e8b-a103-8d471e6c2f95",
+            "type": "component.v3.control.switch",
+            "widget_class": "switch"
           }
         ],
         "id": "content.disc-library.capture-monitor-picker.region",
@@ -880,7 +968,9 @@
             "crop",
             "assist",
             "dpi_framing",
-            "region_mode"
+            "region_mode",
+            "window_method",
+            "capture_cursor"
           ],
           "format": "labelled_values",
           "keyboard_hint": "Enter: apply · Esc: reset",
