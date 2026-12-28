@@ -10,6 +10,7 @@ use disc_library::media_pipeline::compute::ComputeTopology;
 use disc_library::media_pipeline::h264::{
     BaselineH264Decoder, H264EncoderConfig, RateControlMode, RealH264Encoder,
 };
+use disc_library::media_pipeline::mkv::{MkvTrackKind, MkvTrackSpec, MkvWriter};
 use disc_library::media_pipeline::mp4::{self, AudioTrackSpec, Mp4Writer};
 use disc_library::media_pipeline::prores::{ProResEncoder, ProResProfile};
 use disc_library::media_pipeline::types::{MediaTags, MemoryPolicy};
@@ -42,8 +43,10 @@ struct Scratch(PathBuf);
 impl Scratch {
     fn new(label: &str) -> Self {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let path = base
             .join("scene-cut-scratch")
             .join(format!("{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
@@ -890,14 +893,40 @@ fn the_served_surface_advertises_and_runs_the_operation() {
             "the closed schema names {expected}"
         );
     }
-    // SC-04: MCP schema bounds match the core validation ranges exactly.
+    // SC-04: MCP schema bounds match the core validation ranges exactly, with
+    // inherent domain bounds preserved and zero artificial ceilings.
     assert_eq!(properties["action"]["enum"], json!(["analyze", "export", "cut"]));
     assert_eq!(properties["block_size"]["minimum"], json!(2));
-    assert_eq!(properties["block_size"]["maximum"], json!(128));
+    assert!(
+        properties["block_size"].get("maximum").is_none(),
+        "block_size carries no artificial maximum: {}",
+        properties["block_size"]
+    );
     assert_eq!(properties["adaptive_window"]["minimum"], json!(2));
-    assert_eq!(properties["adaptive_window"]["maximum"], json!(4096));
+    assert!(
+        properties["adaptive_window"].get("maximum").is_none(),
+        "adaptive_window carries no artificial maximum: {}",
+        properties["adaptive_window"]
+    );
+    for uncapped in [
+        "workers",
+        "max_frames",
+        "cut_margin_percent",
+        "cut_gap_frames",
+        "black_min_frames",
+        "freeze_min_frames",
+    ] {
+        assert_eq!(properties[uncapped]["minimum"], json!(0));
+        assert!(
+            properties[uncapped].get("maximum").is_none(),
+            "{uncapped} carries no artificial maximum: {}",
+            properties[uncapped]
+        );
+    }
     assert_eq!(properties["block_change_percent"]["minimum"], json!(0));
     assert_eq!(properties["block_change_percent"]["maximum"], json!(100));
+    assert_eq!(properties["histogram_bins"]["minimum"], json!(4));
+    assert_eq!(properties["histogram_bins"]["maximum"], json!(256));
     assert!(
         schema["allOf"].is_array(),
         "action-specific schema constraints are advertised: {schema}"
@@ -1555,4 +1584,407 @@ fn scene_cut_decodes_and_cuts_prores_v210_p016_and_b64a_mp4_sources() {
     let v210_report = analyze(&data, &v210_path);
     assert_eq!(v210_report["frames"], json!(FRAMES));
     assert_eq!(array_of(&v210_report, "cuts").len(), 2);
+}
+
+// ---------------------------------------------------------------------------
+// Regression tests for single-worker completeness, streaming re-encode memory
+// budgeting, and removal of artificial hard ceilings.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn single_worker_scans_full_multi_chunk_intra_mp4_and_multi_gop_matroska() {
+    let scratch = Scratch::new("single-worker-all-paths");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // 1. Intra-only ProRes MOV spanning 60 frames (3 chunks > INTRA_CHUNK_FRAMES=24).
+    let prores_frames = 60usize;
+    let prores_path = root.join("prores_60f.mov");
+    {
+        let mut enc = ProResEncoder::new(WIDTH, HEIGHT, ProResProfile::Hq).with_fps((FPS, 1));
+        let mut writer = Mp4Writer::create(
+            &prores_path,
+            WIDTH as u32,
+            HEIGHT as u32,
+            FPS,
+            &MediaTags::default(),
+            &[],
+        )
+        .unwrap();
+        writer.set_video_codec(*b"apch", [0; 4], Vec::new());
+        let chroma = vec![128u8; (WIDTH / 2) * (HEIGHT / 2)];
+        for idx in 0..prores_frames {
+            let lv: u8 = match idx / 20 {
+                0 => 220,
+                1 => 120,
+                _ => 24,
+            };
+            let y = vec![lv; WIDTH * HEIGHT];
+            let sample = enc.encode_yuv420p(&y, &chroma, &chroma);
+            writer.write_video_sample(&sample, true).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+    let prores_single = scan(
+        &data,
+        &json!({ "action": "analyze", "source": prores_path, "workers": 1 }),
+    );
+    let prores_parallel = scan(
+        &data,
+        &json!({ "action": "analyze", "source": prores_path, "workers": 0 }),
+    );
+    assert_eq!(prores_single["frames"], json!(prores_frames));
+    assert_eq!(prores_single["cuts"], prores_parallel["cuts"]);
+    assert_eq!(prores_single["chapters"], prores_parallel["chapters"]);
+    assert_eq!(array_of(&prores_single, "cuts").len(), 2);
+
+    // 2. Multi-GOP Matroska (.mkv) H.264 stream (64 frames = 4 GOPs of 16 frames).
+    let mkv_frames = 64usize;
+    let mkv_path = root.join("multi_gop_64f.mkv");
+    {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut config = H264EncoderConfig::new(WIDTH, HEIGHT, FPS, 2_000);
+        config.rate_control = RateControlMode::Cqp { qp: 6 };
+        config.keyframe_interval = 16;
+        config.b_frames = 0;
+        let mut encoder = RealH264Encoder::with_config(config);
+        let track = MkvTrackSpec {
+            track_number: 1,
+            codec_id: "V_MPEG4/ISO/AVC".into(),
+            codec_private: encoder.avcc_record(),
+            language: *b"und",
+            name: "Picture".into(),
+            default_track: true,
+            kind: MkvTrackKind::Video {
+                width: WIDTH as u32,
+                height: HEIGHT as u32,
+                default_duration_ns: 40_000_000,
+                colour: Default::default(),
+                bits_per_channel: 8,
+            },
+        };
+        let mut writer = MkvWriter::create(&mkv_path, "", &[track]).unwrap();
+        let chroma = vec![128u8; (WIDTH / 2) * (HEIGHT / 2)];
+        let frame_us = 1_000_000 / u64::from(FPS);
+        for idx in 0..mkv_frames {
+            let lv: u8 = match idx / 16 {
+                0 => 220,
+                1 => 140,
+                2 => 48,
+                _ => 200,
+            };
+            let luma = vec![lv; WIDTH * HEIGHT];
+            let mut batch = encoder.encode_picture(
+                &topology,
+                &luma,
+                &chroma,
+                &chroma,
+                (idx as u64) * frame_us,
+                idx % 16 == 0,
+            );
+            batch.append(&mut encoder.flush_pictures(&topology));
+            for (coded, _) in &batch {
+                writer
+                    .write_block(1, coded.pts_us / 1000, coded.keyframe, &coded.avcc_sample)
+                    .unwrap();
+            }
+        }
+        writer
+            .finish(Some((mkv_frames as u64) * 1000 / u64::from(FPS)))
+            .unwrap();
+    }
+    let mkv_single = scan(
+        &data,
+        &json!({ "action": "analyze", "source": mkv_path, "workers": 1 }),
+    );
+    let mkv_parallel = scan(
+        &data,
+        &json!({ "action": "analyze", "source": mkv_path, "workers": 0 }),
+    );
+    assert_eq!(mkv_single["frames"], json!(mkv_frames));
+    assert_eq!(mkv_single["cuts"], mkv_parallel["cuts"]);
+    assert_eq!(mkv_single["chapters"], mkv_parallel["chapters"]);
+    assert_eq!(array_of(&mkv_single, "cuts").len(), 3);
+
+    // Also verify streaming re-encode cutting on the Matroska source.
+    let mkv_cut_dir = root.join("mkv_cut_segments");
+    let mkv_cut = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": mkv_path,
+            "output": mkv_cut_dir,
+            "cut_mode": "segments",
+            "stream_copy": false,
+        }),
+    );
+    let segs = array_of(&mkv_cut, "segments");
+    assert_eq!(segs.len(), 4);
+    let total_cut_frames: u64 = segs.iter().map(|s| s["frames"].as_u64().unwrap()).sum();
+    assert_eq!(total_cut_frames, mkv_frames as u64);
+}
+
+#[test]
+fn reencode_cut_streams_within_tight_memory_budget_and_keeps_yolo_uncapped() {
+    let scratch = Scratch::new("cut-budget-streaming");
+    let root = scratch.path();
+    let data = scratch.data();
+
+    // Build a 160x128, 120-frame H.264 + AAC MP4 with 3 scenes (cuts at 40 and 80)
+    // and GOP=30 so cuts are non-keyframe-aligned, exercising streaming re-encode.
+    // Full-clip RGB24 materialization would need 120 * 160 * 128 * 3 = 7,372,800 bytes (~7.0 MiB).
+    let w = 160usize;
+    let h = 128usize;
+    let total_frames = 120usize;
+    let source = root.join("long_120f_av.mp4");
+    {
+        let topology = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut config = H264EncoderConfig::new(w, h, FPS, 1_500);
+        config.rate_control = RateControlMode::Cqp { qp: 10 };
+        config.keyframe_interval = 30;
+        config.b_frames = 0;
+        let mut encoder = RealH264Encoder::with_config(config);
+        let frame_us = 1_000_000 / u64::from(FPS);
+        let mut writer =
+            Mp4Writer::create(&source, w as u32, h as u32, FPS, &MediaTags::default(), &[])
+                .unwrap();
+        writer.set_video_config(encoder.avcc_record());
+        let aac = AacEncoder::new(48_000, 2, 128);
+        let audio_id = writer.add_audio(AudioTrackSpec::aac(
+            "Main",
+            *b"eng",
+            aac.sample_rate,
+            aac.channels,
+            aac.audio_specific_config(),
+        ));
+        let chroma = vec![128u8; (w / 2) * (h / 2)];
+        for idx in 0..total_frames {
+            let lv: u8 = if idx < 40 {
+                220
+            } else if idx < 80 {
+                128
+            } else {
+                20
+            };
+            let luma = vec![lv; w * h];
+            let mut batch = encoder.encode_picture(
+                &topology,
+                &luma,
+                &chroma,
+                &chroma,
+                (idx as u64) * frame_us,
+                idx % 30 == 0,
+            );
+            batch.append(&mut encoder.flush_pictures(&topology));
+            for (coded, _) in &batch {
+                writer
+                    .write_video_sample_at(&coded.avcc_sample, coded.keyframe, 0)
+                    .unwrap();
+            }
+        }
+        let total_audio_frames = ((total_frames * 48_000) / FPS as usize).div_ceil(1024) * 1024;
+        let mut pcm = Vec::with_capacity(total_audio_frames * 2);
+        for n in 0..total_audio_frames {
+            let s = ((2.0 * std::f32::consts::PI * 440.0 * (n as f32) / 48_000.0).sin() * 6000.0)
+                as i16;
+            pcm.push(s);
+            pcm.push(s);
+        }
+        for encoded in aac.encode_pcm(&pcm, 0) {
+            writer.write_audio_sample(audio_id, &encoded.data).unwrap();
+        }
+        writer.finish().unwrap();
+    }
+
+    // 1. Standard mode with 2 MiB ceiling (< 1/3 of full-clip RGB24's 7.37 MiB!).
+    // Streaming re-encode keeps peak memory O(1) and succeeds cleanly for both
+    // segments and chaptered modes while preserving audio and metadata hygiene.
+    settings_set(&data, "memory_budget.mode=standard");
+    settings_set(&data, "memory_budget.ceiling_bytes=2097152");
+
+    let seg_dir = root.join("streamed_segments");
+    let seg_report = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": source,
+            "output": seg_dir,
+            "cut_mode": "segments",
+            "stream_copy": false,
+            "workers": 1,
+        }),
+    );
+    let segs = array_of(&seg_report, "segments");
+    assert_eq!(segs.len(), 3, "three streamed re-encode segments: {segs:?}");
+    let mut sum_frames = 0u64;
+    for seg in &segs {
+        assert_eq!(seg["method"], json!("reencode"));
+        let seg_frames = seg["frames"].as_u64().unwrap();
+        sum_frames += seg_frames;
+        let seg_path = PathBuf::from(seg["path"].as_str().unwrap());
+        assert_clean_mp4_metadata(&seg_path);
+        let tracks = mp4::read_tracks(&seg_path).expect("segment parses");
+        let video = tracks.iter().find(|t| t.is_video()).expect("segment video");
+        let audio = tracks.iter().find(|t| &t.handler == b"soun").expect("segment audio");
+        assert_eq!(video.sizes.len() as u64, seg_frames);
+        assert!(!audio.sizes.is_empty(), "streamed re-encode preserves audio");
+    }
+    assert_eq!(sum_frames, total_frames as u64);
+
+    let chap_file = root.join("streamed_chaptered.mp4");
+    let chap_report = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": source,
+            "output": chap_file,
+            "cut_mode": "chaptered",
+            "stream_copy": false,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(array_of(&chap_report, "segments")[0]["method"], json!("reencode"));
+    assert_clean_mp4_metadata(&chap_file);
+    let reanalyzed = scan(
+        &data,
+        &json!({ "action": "analyze", "source": chap_file, "workers": 1 }),
+    );
+    assert_eq!(reanalyzed["frames"], json!(total_frames));
+
+    // 2. Standard mode with a ceiling large enough for single-worker scan (~125 KB)
+    // but smaller than the cut lease (~640 KB): cutting must truthfully refuse
+    // against the memory budget and leave zero staging or target files behind.
+    settings_set(&data, "memory_budget.ceiling_bytes=250000");
+    let ok_scan = scan(
+        &data,
+        &json!({ "action": "analyze", "source": source, "workers": 1 }),
+    );
+    assert_eq!(ok_scan["frames"], json!(total_frames));
+
+    let refused_dir = root.join("budget_refused_segments");
+    let refused = cli_fails(
+        &data,
+        &[
+            "--scene-cut",
+            json!({
+                "action": "cut",
+                "source": source,
+                "output": refused_dir,
+                "cut_mode": "segments",
+                "stream_copy": false,
+                "workers": 1,
+            })
+            .to_string()
+            .as_str(),
+        ],
+        &[],
+    );
+    assert!(
+        refused.contains("memory budget") || refused.contains("resident memory"),
+        "Standard mode must refuse re-encode cut when lease exceeds ceiling: {refused}"
+    );
+    let remaining_files = fs::read_dir(&refused_dir)
+        .map(|it| it.count())
+        .unwrap_or(0);
+    assert_eq!(
+        remaining_files, 0,
+        "refused cut must leave zero partial or staging files behind"
+    );
+
+    // 3. Switch to YOLO mode with the exact same tiny 250 KB ceiling: YOLO stays uncapped.
+    settings_set(&data, "memory_budget.mode=yolo");
+    let yolo_dir = root.join("yolo_uncapped_segments");
+    let yolo_report = scan(
+        &data,
+        &json!({
+            "action": "cut",
+            "source": source,
+            "output": yolo_dir,
+            "cut_mode": "segments",
+            "stream_copy": false,
+            "workers": 1,
+        }),
+    );
+    assert_eq!(array_of(&yolo_report, "segments").len(), 3);
+}
+
+#[test]
+fn runtime_and_persisted_settings_accept_values_above_removed_arbitrary_ceilings() {
+    let scratch = Scratch::new("no-artificial-caps");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = three_field_fixture(root);
+
+    // 1. CLI request accepts values above the previously hard-coded ceilings
+    // (block_size > 128, adaptive_window > 4096, run/gap > 1_000_000,
+    // cut_margin_percent > 10_000, workers > 4096).
+    let report = scan(
+        &data,
+        &json!({
+            "action": "analyze",
+            "source": source,
+            "block_size": 256,
+            "adaptive_window": 10_000,
+            "cut_gap_frames": 2_000_000,
+            "black_min_frames": 2_000_000,
+            "freeze_min_frames": 2_000_000,
+            "cut_margin_percent": 25_000,
+            "workers": 8_192,
+        }),
+    );
+    assert_eq!(report["frames"], json!(FRAMES));
+    assert_eq!(report["settings"]["block_size"], json!(256));
+    assert_eq!(report["settings"]["adaptive_window"], json!(10_000));
+    assert_eq!(report["settings"]["cut_gap_frames"], json!(2_000_000));
+    assert_eq!(report["settings"]["black_min_frames"], json!(2_000_000));
+    assert_eq!(report["settings"]["freeze_min_frames"], json!(2_000_000));
+    assert_eq!(report["settings"]["cut_margin_percent"], json!(25_000));
+    assert_eq!(report["settings"]["workers"], json!(8_192));
+
+    // 2. Settings registry (dotted & whole JSON) accepts the same values.
+    for kv in [
+        "scene_cut.block_size=256",
+        "scene_cut.adaptive_window=10000",
+        "scene_cut.cut_gap_frames=2000000",
+        "scene_cut.black_min_frames=2000000",
+        "scene_cut.freeze_min_frames=2000000",
+        "scene_cut.cut_margin_percent=25000",
+        "scene_cut.workers=8192",
+    ] {
+        settings_set(&data, kv);
+    }
+    settings_set(
+        &data,
+        r#"scene_cut={"block_size":512,"adaptive_window":65536,"cut_gap_frames":3000000}"#,
+    );
+
+    // 3. MCP server accepts the same values without artificial schema rejection.
+    let server = Server::start(&data);
+    let reply = server.call(
+        "scene_cut",
+        json!({
+            "action": "analyze",
+            "source": source,
+            "block_size": 256,
+            "adaptive_window": 10_000,
+            "cut_gap_frames": 2_000_000,
+            "black_min_frames": 2_000_000,
+            "freeze_min_frames": 2_000_000,
+            "cut_margin_percent": 25_000,
+        }),
+    );
+    assert_eq!(reply["isError"], json!(false), "MCP accepts uncapped settings: {reply}");
+    let mcp_report = call_answer(&reply);
+    assert_eq!(mcp_report["frames"], json!(FRAMES));
+
+    // 4. Inherent domain bounds remain strictly enforced.
+    for invalid in [
+        "scene_cut.block_size=1",
+        "scene_cut.adaptive_window=1",
+        "scene_cut.histogram_bins=257",
+        "scene_cut.black_threshold=256",
+        "scene_cut.block_change_percent=101",
+    ] {
+        let _ = cli_fails(&data, &["--settings-set", invalid], &[]);
+    }
 }

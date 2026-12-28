@@ -7562,10 +7562,6 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                 });
             } else if name == "scene_cut" {
                 entry["inputSchema"]["additionalProperties"] = json!(false);
-                let mut workers = json!({"type": "integer", "minimum": 0});
-                if !crate::memory_budget::shared_config().mode.is_yolo() {
-                    workers["maximum"] = json!(crate::scene_cut::MAX_WORKERS);
-                }
                 entry["inputSchema"]["properties"] = json!({
                     "input": {"type": ["object", "string"]},
                     "action": {"type": "string", "enum": ["analyze", "export", "cut"]},
@@ -7579,8 +7575,8 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                         "maximum": crate::scene_cut::MAX_BITRATE_KBPS
                     },
                     "stream_copy": {"type": "boolean"},
-                    "workers": workers,
-                    "max_frames": {"type": "integer", "minimum": 0, "maximum": i64::MAX},
+                    "workers": {"type": "integer", "minimum": 0},
+                    "max_frames": {"type": "integer", "minimum": 0},
                     "histogram_bins": {
                         "type": "integer",
                         "minimum": crate::scene_cut::MIN_HISTOGRAM_BINS,
@@ -7588,39 +7584,21 @@ pub(crate) fn operation_tool(name: &str, description: &str, defaults: &str) -> V
                     },
                     "block_size": {
                         "type": "integer",
-                        "minimum": crate::scene_cut::MIN_BLOCK_EDGE,
-                        "maximum": crate::scene_cut::MAX_BLOCK_EDGE
+                        "minimum": crate::scene_cut::MIN_BLOCK_EDGE
                     },
                     "block_delta": {"type": "integer", "minimum": 0, "maximum": 255},
                     "block_change_percent": {"type": "integer", "minimum": 0, "maximum": 100},
                     "adaptive_window": {
                         "type": "integer",
-                        "minimum": crate::scene_cut::MIN_ADAPTIVE_WINDOW,
-                        "maximum": crate::scene_cut::MAX_ADAPTIVE_WINDOW
+                        "minimum": crate::scene_cut::MIN_ADAPTIVE_WINDOW
                     },
-                    "cut_margin_percent": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": crate::scene_cut::MAX_CUT_MARGIN_PERCENT
-                    },
-                    "cut_gap_frames": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": crate::scene_cut::MAX_RUN_FRAMES
-                    },
+                    "cut_margin_percent": {"type": "integer", "minimum": 0},
+                    "cut_gap_frames": {"type": "integer", "minimum": 0},
                     "black_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
                     "black_spread": {"type": "integer", "minimum": 0, "maximum": 255},
-                    "black_min_frames": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": crate::scene_cut::MAX_RUN_FRAMES
-                    },
+                    "black_min_frames": {"type": "integer", "minimum": 0},
                     "freeze_threshold": {"type": "integer", "minimum": 0, "maximum": 255},
-                    "freeze_min_frames": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": crate::scene_cut::MAX_RUN_FRAMES
-                    }
+                    "freeze_min_frames": {"type": "integer", "minimum": 0}
                 });
                 entry["inputSchema"]["allOf"] = crate::net::scene_cut_constraints();
             } else if matches!(

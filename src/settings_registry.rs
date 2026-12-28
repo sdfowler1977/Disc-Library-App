@@ -1589,6 +1589,7 @@ fn bound_for(rule: &Rule) -> UpperBound {
             value: SettingValue::Int(i64::from(u32::MAX)),
             quantity: "a 32-bit unsigned count",
         },
+        Rule::BoundedInt { max: i64::MAX, .. } => UpperBound::Unbounded,
         Rule::BoundedInt { min, max } => UpperBound::PhysicalMaximum {
             value: SettingValue::Int(*max),
             quantity: match *min {
@@ -5501,7 +5502,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(96),
-        Rule::BoundedInt { min: 2, max: 4096 },
+        Rule::BoundedInt {
+            min: 2,
+            max: i64::MAX,
+        },
         BOTH_MODES,
         1,
     ));
@@ -5511,10 +5515,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(4000),
-        Rule::BoundedInt {
-            min: 1,
-            max: u32::MAX as i64,
-        },
+        Rule::PositiveU32,
         BOTH_MODES,
         1,
     ));
@@ -5524,10 +5525,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(1),
-        Rule::BoundedInt {
-            min: 0,
-            max: 1_000_000,
-        },
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -5577,7 +5575,10 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(16),
-        Rule::BoundedInt { min: 2, max: 128 },
+        Rule::BoundedInt {
+            min: 2,
+            max: i64::MAX,
+        },
         BOTH_MODES,
         1,
     ));
@@ -5587,10 +5588,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(12),
-        Rule::BoundedInt {
-            min: 0,
-            max: 1_000_000,
-        },
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -5600,10 +5598,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(250),
-        Rule::BoundedInt {
-            min: 0,
-            max: 10_000,
-        },
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -5623,10 +5618,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(2),
-        Rule::BoundedInt {
-            min: 0,
-            max: 1_000_000,
-        },
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -5659,7 +5651,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(0),
-        Rule::NonNegativeU32,
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
@@ -5679,7 +5671,7 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ValueType::Int,
         Unit::None,
         SettingValue::Int(0),
-        Rule::NonNegativeU32,
+        Rule::NonNegative,
         BOTH_MODES,
         1,
     ));
