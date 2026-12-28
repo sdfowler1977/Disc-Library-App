@@ -8844,6 +8844,21 @@ impl App for Desktop {
     fn operation_error(&self, name: &str, request: &V, error: String) -> String {
         crate::engine_cli::operation_error(name, request, error)
     }
+    fn dispatch_cancellable(
+        &self,
+        k: &str,
+        x: &V,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> R<V> {
+        if k == "watch_folder_auto_convert" {
+            let merged = crate::engine_cli::operation_fields(k, x, false)?;
+            return crate::watch_folder_convert_live::operation_with_stop(&merged, Some(cancel));
+        }
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("Cancelled".into());
+        }
+        self.dispatch(k, x)
+    }
     fn dispatch(&self, k: &str, x: &V) -> R<V> {
         if crate::settings_registry::OPERATIONS.iter().any(|op| op.0 == k) {
             // The network layer has removed the envelope. Resolve and validate

@@ -10,6 +10,40 @@ pub fn publish_no_replace(part: &Path, end: &Path) -> Result<(), String> {
     atomic_move_no_replace(part, end).map_err(|e| e.to_string())
 }
 
+/// Set or clear the Windows hidden attribute (`FILE_ATTRIBUTE_HIDDEN`) on a file or directory.
+#[cfg(windows)]
+pub fn set_hidden_attribute(path: &Path, hidden: bool) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFileAttributesW(name: *const u16) -> u32;
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: wide is a NUL-terminated UTF-16 buffer valid for the duration of both calls.
+    let current = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let updated = if hidden {
+        current | FILE_ATTRIBUTE_HIDDEN
+    } else {
+        let cleared = current & !FILE_ATTRIBUTE_HIDDEN;
+        if cleared == 0 {
+            FILE_ATTRIBUTE_NORMAL
+        } else {
+            cleared
+        }
+    };
+    if unsafe { SetFileAttributesW(wide.as_ptr(), updated) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+}
+
 /// Atomically publish part to end without replacing an existing file (Linux).
 #[cfg(target_os = "linux")]
 pub fn rename_noreplace(part: &Path, end: &Path) -> Result<bool, String> {

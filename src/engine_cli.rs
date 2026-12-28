@@ -6026,6 +6026,7 @@ pub fn operation_arguments(name: &str, args: &[String]) -> R<String> {
             | "premiere_ingest"
             | "per_app_audio"
             | "broadcast_capture"
+            | "watch_folder_auto_convert"
     ) {
         return Err("Expected a JSON object".into());
     }
@@ -6833,8 +6834,31 @@ pub fn operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, false, None)
 }
 
+pub fn operation_cancellable(
+    name: &str,
+    input: &str,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> R<Value> {
+    match name {
+        "watch_folder_auto_convert" => {
+            let x = operation_input(name, input, false)?;
+            crate::watch_folder_convert_live::operation_with_stop(&x, Some(cancel))
+        }
+        _ => execute_operation(name, input, false, None),
+    }
+}
+
 pub fn gui_operation(name: &str, input: &str) -> R<Value> {
     execute_operation(name, input, true, None)
+}
+
+pub fn gui_watch_folder_auto_convert(
+    input: &str,
+    stop: &std::sync::atomic::AtomicBool,
+    on_progress: &mut (dyn FnMut(Value) + Send),
+) -> R<Value> {
+    let x = operation_input("watch_folder_auto_convert", input, true)?;
+    crate::watch_folder_convert_live::watch_gui_stream(&x, stop, on_progress)
 }
 
 pub fn gui_photo_slideshow(input: &str, progress: &crate::photo_slideshow::Progress) -> R<Value> {
@@ -6879,6 +6903,44 @@ pub(crate) fn operation_error(name: &str, request: &Value, error: String) -> Str
             validate_strict_operation_fields(name, fields),
         "preview_viewport" => crate::preview_viewport::validate_request_fields(request),
         "per_app_audio" => crate::per_app_audio::validate_request(request),
+        "watch_folder_auto_convert" => {
+            let action_check = match request.get("action").and_then(Value::as_str) {
+                Some(action) => {
+                    let trimmed = action.trim();
+                    if !trimmed.is_empty()
+                        && !matches!(
+                            trimmed,
+                            "status"
+                                | "list"
+                                | "scan"
+                                | "run"
+                                | "watch"
+                                | "stop"
+                                | "cancel"
+                                | "retry"
+                        )
+                    {
+                        Err(format!(
+                            "Unknown watch-folder auto-convert action \"{trimmed}\"; use status, list, scan, run, watch, stop, cancel or retry"
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                None => Ok(()),
+            };
+            action_check.and_then(|()| {
+                if let Some(profile) = request.get("delivery_profile").and_then(Value::as_str) {
+                    let trimmed = profile.trim();
+                    if !trimmed.is_empty()
+                        && crate::delivery_profiles::PlaybackProfile::from_id(trimmed).is_none()
+                    {
+                        return Err(format!("Unknown delivery profile \"{trimmed}\""));
+                    }
+                }
+                Ok(())
+            })
+        }
         "time_remap" => {
             let mut normalized = fields.clone();
             if let Some(source) = normalized.remove("source_path") {
@@ -7090,8 +7152,12 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
     } else {
         String::new()
     };
-    let named_request_keys: Vec<String> =
-        if gui && matches!(name, "restore_presets" | "midi_control" | "premiere_ingest") {
+    let named_request_keys: Vec<String> = if gui
+        && matches!(
+            name,
+            "restore_presets" | "midi_control" | "premiere_ingest" | "watch_folder_auto_convert"
+        )
+    {
         explicit.keys().cloned().collect()
     } else {
         Vec::new()
@@ -7311,6 +7377,7 @@ pub(crate) fn operation_fields(name: &str, request: &Value, gui: bool) -> R<Valu
         // mastering and routing once the user has configured them.
         "audio_loudness" | "audio_mastering" | "audio_route" => Some("audio."),
         "disc_mastering" => Some("burn."),
+        "watch_folder_auto_convert" => Some("watch_folder_auto_convert."),
         "radio_recorder" if !targets_radio_recorder_store(&explicit) => Some("radio."),
         "podcast_manager" => Some("podcast."),
         "premiere_ingest" => Some("premiere_ingest."),
@@ -8072,6 +8139,7 @@ pub(crate) fn run_operation(
             register_stabilizer_host();
             crate::video_stabilizer::operation(&x)
         }
+        "watch_folder_auto_convert" => crate::watch_folder_convert_live::operation(&x),
         "midi_control" => midi_control_operation(&x),
         "timecode_slate" => crate::timecode_slate::operation(&x),
         // The live actions reach the recording running in this process; the

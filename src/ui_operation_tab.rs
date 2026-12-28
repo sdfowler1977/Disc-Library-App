@@ -7035,6 +7035,12 @@ fn operation_result_lines(
                 return Some((lines, "Results"));
             }
         }
+        if kind == "watch_folder_auto_convert" {
+            let lines = format_watch_folder_convert_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if matches!(kind, "audio_loudness" | "audio_mastering" | "audio_route") {
             let lines = format_audio_operation_lines(kind, resp);
             if !lines.is_empty() {
@@ -7145,6 +7151,7 @@ fn operation_result_lines(
                 | "audio_mastering"
                 | "audio_route"
                 | "disc_mastering"
+                | "watch_folder_auto_convert"
                 | "premiere_ingest"
         ) {
             let mut lines = Vec::new();
@@ -7318,6 +7325,15 @@ struct OperationPanel {
     progress_rx: Option<Receiver<crate::disc_mastering::MasteringProgress>>,
     progress: Option<crate::disc_mastering::MasteringProgress>,
     movie: Option<std::sync::Arc<crate::photo_slideshow::Progress>>,
+    watch_folder_stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    watch_folder_progress_rx: Option<Receiver<OperationValue>>,
+}
+impl Drop for OperationPanel {
+    fn drop(&mut self) {
+        if let Some(stop) = &self.watch_folder_stop {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 impl Default for OperationPanel {
     fn default() -> Self {
@@ -7389,6 +7405,8 @@ impl Default for OperationPanel {
             progress_rx: None,
             progress: None,
             movie: None,
+            watch_folder_stop: None,
+            watch_folder_progress_rx: None,
         }
     }
 }
@@ -8025,6 +8043,26 @@ impl OperationPanel {
                     _ => true,
                 }
             });
+        } else if self.kind == "watch_folder_auto_convert" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "stop" => false,
+                    "cancel" | "retry" => key == "id",
+                    "watch" => key != "id",
+                    "scan" => !matches!(
+                        key,
+                        "id"
+                            | "duration_ms"
+                            | "poll_ms"
+                            | "workers"
+                            | "backoff_floor_ms"
+                            | "backoff_ceiling_ms"
+                            | "backoff_growth"
+                    ),
+                    _ => !matches!(key, "duration_ms" | "id"),
+                }
+            });
         } else if self.kind == "midi_control" {
             fields.retain(|spec| {
                 let key = spec.split(':').next().unwrap_or_default();
@@ -8181,6 +8219,7 @@ impl OperationPanel {
                 | "midi_control"
                 | "premiere_ingest"
                 | "broadcast_capture"
+                | "watch_folder_auto_convert"
         ) || self.kind == "legacy_intake"
             || (self.kind == "restore_presets" && !restore_presets_tape_mode)
         {
@@ -8951,6 +8990,23 @@ impl App {
             if let Some(movie) = &self.operation.movie { movie.cancel(); }
             return Ok(());
         }
+        if key == "op:stop-watch-folder" {
+            if let Some(stop) = &self.operation.watch_folder_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Stopping watch…".into();
+            }
+            return Ok(());
+        }
+        if key == "op:action:stop"
+            && self.operation.kind == "watch_folder_auto_convert"
+            && self.operation.running
+        {
+            if let Some(stop) = &self.operation.watch_folder_stop {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+                self.operation.result = "Stopping watch…".into();
+                return Ok(());
+            }
+        }
         if self.operation.running && !key.starts_with("op:jobs:") {
             self.operation.result = "An operation is running".into();
             return Ok(());
@@ -9251,6 +9307,7 @@ impl App {
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
+                || value == "watch_folder_auto_convert"
                 || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"
@@ -9456,6 +9513,40 @@ impl App {
                         key.into(),
                         configured[key].as_bool().unwrap_or(default_on),
                     );
+                }
+            }
+            if value == "watch_folder_auto_convert" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                for (key, default_on) in [
+                    ("move_originals", false),
+                    ("include_subfolders", true),
+                ] {
+                    let dotted_key = format!("watch_folder_auto_convert.{key}");
+                    let mut effective = default_on;
+                    let mut configured_any = false;
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
+                }
+                if let Ok((profile_val, profile_origin)) =
+                    settings.get_with_origin("watch_folder_auto_convert.delivery_profile")
+                {
+                    if profile_origin != crate::settings_registry::Origin::BuiltInDefault {
+                        if let Some(profile) = profile_val.as_text() {
+                            self.operation
+                                .fields
+                                .insert("delivery_profile".into(), profile.to_owned());
+                        }
+                    }
                 }
             }
             if value == "cd_rip" {
@@ -9714,6 +9805,8 @@ impl App {
             self.operation.preview = None;
             self.operation.progress = None;
             self.operation.progress_rx = None;
+            self.operation.watch_folder_stop = None;
+            self.operation.watch_folder_progress_rx = None;
             self.operation.result.clear();
             self.operation.field_page = 0;
             self.operation.dynamic_editing.clear();
@@ -10021,7 +10114,7 @@ impl App {
             let movie = matches!(self.operation.kind, "photo_slideshow" | "video_stabilizer") && field == "output";
             let folder = color_report || timecode_report || movie || matches!(
                 field,
-                "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir"
+                "directory" | "folder" | "source_folder" | "search_folder" | "relink_search_folder" | "root" | "destination" | "stems_dir" | "output_dir" | "folders"
             )
                 || (self.operation.kind == "dvd_nav" && field == "source")
                 || (self.operation.kind == "network_delivery" && field == "output")
@@ -10077,6 +10170,8 @@ impl App {
             self.operation.last_response = None;
             self.operation.progress = None;
             self.operation.progress_rx = None;
+            self.operation.watch_folder_stop = None;
+            self.operation.watch_folder_progress_rx = None;
             self.operation.picture_frame = None;
             self.operation.picture_open = false;
             self.operation.menu_frame = None;
@@ -10122,6 +10217,21 @@ impl App {
                     let result = crate::engine_cli::gui_disc_mastering(&payload, &mut |p| {
                         let _ = prog_tx.send(p);
                     });
+                    let _ = tx.send(result);
+                });
+            } else if name == "watch_folder_auto_convert" && self.operation.action == "watch" {
+                let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let (prog_tx, prog_rx) = mpsc::channel();
+                self.operation.watch_folder_stop = Some(stop.clone());
+                self.operation.watch_folder_progress_rx = Some(prog_rx);
+                thread::spawn(move || {
+                    let result = crate::engine_cli::gui_watch_folder_auto_convert(
+                        &payload,
+                        &stop,
+                        &mut |snapshot| {
+                            let _ = prog_tx.send(snapshot);
+                        },
+                    );
                     let _ = tx.send(result);
                 });
             } else if name == "preview_viewport" {
@@ -10554,6 +10664,15 @@ impl App {
                 self.operation.progress = Some(update);
             }
         }
+        if let Some(wrx) = &self.operation.watch_folder_progress_rx {
+            let mut latest = None;
+            while let Ok(snapshot) = wrx.try_recv() {
+                latest = Some(snapshot);
+            }
+            if let Some(snapshot) = latest {
+                self.operation.last_response = Some(snapshot);
+            }
+        }
         if let Some(rx) = &self.operation.receiver {
             let result = match rx.try_recv() {
                 Ok(value) => Some(value),
@@ -10565,6 +10684,8 @@ impl App {
             if let Some(result) = result {
                 self.operation.running = false;
                 self.operation.movie = None;
+                self.operation.watch_folder_stop = None;
+                self.operation.watch_folder_progress_rx = None;
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
@@ -11976,6 +12097,8 @@ impl App {
         );
         if self.operation.movie.is_some() {
             self.btn(c, x + 198, submit_y, 160, 40, "op:cancel-movie", "Cancel export", 0);
+        } else if self.operation.watch_folder_stop.is_some() {
+            self.btn(c, x + 198, submit_y, 160, 40, "op:stop-watch-folder", "Stop watch", 0);
         } else if self.operation.kind == "color_scopes" && self.operation.action == "grade" {
             let label = if self.operation.color_preview_rx.is_some() { "Updating preview…" }
                 else if self.operation.color_frames.is_some() { "View grade + scopes" }
@@ -13000,6 +13123,227 @@ fn format_scene_collections_lines(value: &OperationValue) -> Vec<String> {
                 push_wrapped(&mut lines, format!("Scene collections action: {other}"));
             }
         }
+    }
+    lines
+}
+
+fn format_watch_folder_convert_lines(value: &OperationValue) -> Vec<String> {
+    fn counts_line(counts: &OperationValue) -> Option<String> {
+        if !counts.is_object() {
+            return None;
+        }
+        Some(format!(
+            "Queue: {} queued  ·  {} running  ·  {} completed  ·  {} failed  ·  {} cancelled",
+            counts["queued"].as_u64().unwrap_or(0),
+            counts["running"].as_u64().unwrap_or(0),
+            counts["completed"].as_u64().unwrap_or(0),
+            counts["failed"].as_u64().unwrap_or(0),
+            counts["cancelled"].as_u64().unwrap_or(0),
+        ))
+    }
+    fn job_line(job: &OperationValue) -> String {
+        if let Some(summary) = job["summary"].as_str() {
+            return summary.to_owned();
+        }
+        let id = job["id"].as_u64().unwrap_or(0);
+        let state = job["state"].as_str().unwrap_or("done");
+        let kind = job["kind"].as_str().unwrap_or("file");
+        let source = job["source"].as_str().unwrap_or("?");
+        let mut line = format!("#{id} {state}  ·  {kind}  ·  {source}");
+        if let Some(output) = job["output"].as_str().filter(|text| !text.is_empty()) {
+            line.push_str(&format!("  ->  {output}"));
+        }
+        if let Some(moved) = job["moved_original"].as_str().filter(|text| !text.is_empty()) {
+            line.push_str(&format!("  ·  original moved to {moved}"));
+        }
+        if let Some(error) = job["error"].as_str().filter(|text| !text.is_empty()) {
+            line.push_str(&format!("  ·  {error}"));
+        }
+        line
+    }
+    let mut lines = Vec::new();
+    if value["action"].as_str() == Some("stop") {
+        let state = if value["stopped"].as_bool().unwrap_or(false) {
+            "stopped"
+        } else if value["active"].as_bool().unwrap_or(false) {
+            "stopping (finishing active job)"
+        } else {
+            "not active"
+        };
+        push_wrapped(&mut lines, format!("Watch: {state}"));
+        if let Some(log) = value["watch_log"].as_str().filter(|text| !text.is_empty()) {
+            push_wrapped(&mut lines, format!("Watch log: {log}"));
+        }
+        if let Some(watch) = value.get("watch").filter(|item| item.is_object()) {
+            let rounds = watch["rounds"].as_u64().unwrap_or(0);
+            let idle = watch["idle_rounds"].as_u64().unwrap_or(0);
+            let jobs = watch["totals"]["jobs"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Summary: {rounds} round(s) ({idle} idle)  ·  {jobs} job(s)"),
+            );
+            if let Some(summary) = watch["last_scan"]["summary"].as_str() {
+                push_wrapped(&mut lines, format!("Last scan: {summary}"));
+            }
+        }
+        if let Some(line) = counts_line(&value["counts"]) {
+            push_wrapped(&mut lines, line);
+        }
+        return lines;
+    }
+    if value["workers"].is_number() && value["folders"].is_array() {
+        let folders = value["folders"].as_array().map_or(0, Vec::len);
+        let profile = value["delivery_profile"].as_str().unwrap_or("-");
+        let workers = value["workers"].as_u64().unwrap_or(0);
+        let mode = value["resource_mode"].as_str().unwrap_or("-");
+        push_wrapped(
+            &mut lines,
+            format!(
+                "Watch folders: {folders}  ·  Profile: {profile}  ·  Workers: {workers} ({mode})"
+            ),
+        );
+        if let (Some(floor), Some(ceiling), Some(growth)) = (
+            value["backoff_floor_ms"].as_u64(),
+            value["backoff_ceiling_ms"].as_u64(),
+            value["backoff_growth"].as_f64(),
+        ) {
+            push_wrapped(
+                &mut lines,
+                format!("Retry backoff: {floor}..{ceiling} ms  ·  growth x{growth}"),
+            );
+        }
+        if let Some(reconcile_ms) = value["reconcile_interval_ms"].as_u64() {
+            let reconcile_label = if reconcile_ms == 0 {
+                "metadata-only".to_owned()
+            } else {
+                format!("{reconcile_ms} ms")
+            };
+            push_wrapped(&mut lines, format!("Fingerprint reconcile: {reconcile_label}"));
+        }
+        if let Some(output) = value["output_dir"].as_str() {
+            push_wrapped(&mut lines, format!("Output: {output}"));
+        }
+        if let Some(queue) = value["queue"].as_str() {
+            push_wrapped(&mut lines, format!("Queue: {queue}"));
+        }
+        if let Some(log) = value["watch_log"].as_str().filter(|text| !text.is_empty()) {
+            push_wrapped(&mut lines, format!("Watch log: {log}"));
+        }
+        if let Some(watch) = value.get("watch").filter(|item| item.is_object()) {
+            let state = if watch["active"].as_bool().unwrap_or(false) {
+                "active"
+            } else {
+                "idle"
+            };
+            let rounds = watch["rounds"].as_u64().unwrap_or(0);
+            let idle = watch["idle_rounds"].as_u64().unwrap_or(0);
+            let jobs = watch["totals"]["jobs"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Watch: {state}  ·  {rounds} round(s) ({idle} idle)  ·  {jobs} job(s)"),
+            );
+            if let Some(summary) = watch["last_scan"]["summary"].as_str() {
+                push_wrapped(&mut lines, format!("Last scan: {summary}"));
+            }
+        }
+        if let Some(line) = counts_line(&value["counts"]) {
+            push_wrapped(&mut lines, line);
+        }
+        return lines;
+    }
+    for (key, label) in [("cancelled", "Cancelled"), ("retried", "Retried")] {
+        let Some(ids) = value[key].as_array() else {
+            continue;
+        };
+        let mut ids: Vec<u64> = ids.iter().filter_map(|id| id.as_u64()).collect();
+        ids.sort_unstable();
+        if ids.is_empty() {
+            push_wrapped(&mut lines, format!("{label}: no jobs"));
+        } else {
+            let listed: Vec<String> = ids.iter().map(|id| format!("#{id}")).collect();
+            push_wrapped(
+                &mut lines,
+                format!("{label}: {} job(s)  ·  {}", ids.len(), listed.join(", ")),
+            );
+        }
+        if let Some(line) = counts_line(&value["counts"]) {
+            push_wrapped(&mut lines, line);
+        }
+        return lines;
+    }
+    if let Some(rounds) = value["rounds"].as_u64() {
+        let idle = value["idle_rounds"].as_u64().unwrap_or(0);
+        let jobs = value["totals"]["jobs"].as_u64().unwrap_or(0);
+        let completed = value["totals"]["completed"].as_u64().unwrap_or(0);
+        let failed = value["totals"]["failed"].as_u64().unwrap_or(0);
+        let prefix = if value["active"].as_bool() == Some(true) {
+            "Watch: active  ·  "
+        } else {
+            "Watch: "
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "{prefix}{rounds} round(s) ({idle} idle)  ·  {jobs} job(s) ({completed} completed, {failed} failed)"
+            ),
+        );
+    }
+    if let Some(log) = value["watch_log"].as_str().filter(|text| !text.is_empty()) {
+        push_wrapped(&mut lines, format!("Watch log: {log}"));
+    }
+    if let Some(scans) = value["scans"].as_array() {
+        for (index, scan) in scans.iter().enumerate() {
+            if let Some(summary) = scan["summary"].as_str() {
+                let round = scan["round"].as_u64().unwrap_or((index + 1) as u64);
+                push_wrapped(&mut lines, format!("Scan round {round}: {summary}"));
+            }
+        }
+    } else if let Some(summary) = value["last_scan"]["summary"].as_str() {
+        push_wrapped(&mut lines, format!("Last scan: {summary}"));
+    }
+    if let Some(scan) = value.get("scan") {
+        if let Some(summary) = scan["summary"].as_str() {
+            push_wrapped(&mut lines, summary.to_owned());
+        }
+        for (key, label) in [
+            ("duplicates", "Duplicate"),
+            ("partial", "Partial"),
+            ("unsupported", "Unsupported"),
+            ("settling", "Settling"),
+        ] {
+            if let Some(paths) = scan[key].as_array().filter(|items| !items.is_empty()) {
+                let listed: Vec<&str> = paths.iter().filter_map(|path| path.as_str()).collect();
+                push_wrapped(&mut lines, format!("{label}: {}", listed.join(", ")));
+            }
+        }
+        if let Some(renamed) = scan["renamed"].as_array().filter(|items| !items.is_empty()) {
+            for entry in renamed {
+                let id = entry["id"].as_u64().unwrap_or(0);
+                let path = entry["path"].as_str().unwrap_or("?");
+                push_wrapped(&mut lines, format!("Renamed: job #{id} now at {path}"));
+            }
+        }
+        if let Some(unreadable) = scan["unreadable"].as_array().filter(|items| !items.is_empty()) {
+            for entry in unreadable {
+                let path = entry["path"].as_str().unwrap_or("?");
+                let error = entry["error"].as_str().unwrap_or("unreadable");
+                push_wrapped(&mut lines, format!("Unreadable: {path}: {error}"));
+            }
+        }
+    }
+    if let Some(jobs) = value["jobs"].as_array() {
+        if jobs.is_empty() {
+            push_wrapped(&mut lines, "Queue: no jobs".to_owned());
+        } else {
+            for job in jobs {
+                push_wrapped(&mut lines, job_line(job));
+            }
+        }
+    } else if let Some(last_job) = value.get("last_job").filter(|item| item.is_object()) {
+        push_wrapped(&mut lines, format!("Last job: {}", job_line(last_job)));
+    }
+    if let Some(line) = counts_line(&value["counts"]) {
+        push_wrapped(&mut lines, line);
     }
     lines
 }
@@ -19466,6 +19810,416 @@ mod operation_tests {
         let list_lines = format_scene_collections_lines(&samples[0]);
         assert!(list_lines.iter().any(|l| l.contains("Studio Main")), "{list_lines:?}");
         assert!(list_lines.iter().any(|l| l.contains("Stream 1440p")), "{list_lines:?}");
+    }
+
+    #[test]
+    fn watch_folder_auto_convert_results_format_labeled_lines_without_raw_json() {
+        let counts = serde_json::json!({
+            "queued": 2,
+            "running": 0,
+            "completed": 5,
+            "failed": 1,
+            "cancelled": 0
+        });
+        let samples = vec![
+            serde_json::json!({
+                "queue": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json",
+                "counts": counts,
+                "max_attempts": 3,
+                "backoff_floor_ms": 250,
+                "backoff_ceiling_ms": 30000,
+                "backoff_growth": 2.0,
+                "resource_mode": "Performance",
+                "workers": 2,
+                "delivery_profile": "living-room-1080p",
+                "folders": ["/home/user/inbox", "/home/user/captures"],
+                "output_dir": "/home/user/out"
+            }),
+            serde_json::json!({"jobs": [], "counts": counts}),
+            serde_json::json!({
+                "jobs": [
+                    {"id": 1, "summary": "#1 completed /in/a.mp4 -> /out/a.mp4"},
+                    {"id": 2, "state": "failed", "kind": "Video", "source": "/in/b.mp4", "output": "/out/b.mp4", "error": "decode failed"}
+                ],
+                "counts": counts
+            }),
+            serde_json::json!({
+                "scan": {
+                    "summary": "watch scan: 4 file(s) seen, 2 finished, 1 enqueued, 1 duplicate(s), 0 rename(s), 1 partial, 0 unsupported, 1 still settling",
+                    "seen": 4,
+                    "finished": 2,
+                    "enqueued": 1,
+                    "duplicates": ["/in/copy.mp4"],
+                    "renamed": [{"id": 3, "path": "/in/renamed.mp4"}],
+                    "partial": ["/in/d.part"],
+                    "unsupported": [],
+                    "settling": ["/in/e.mp4"],
+                    "unreadable": [{"path": "/in/f.mp4", "error": "permission denied"}]
+                },
+                "counts": counts
+            }),
+            serde_json::json!({
+                "scan": {
+                    "summary": "watch scan: 0 file(s) seen, 0 finished, 0 enqueued, 0 duplicate(s), 0 rename(s), 0 partial, 0 unsupported, 0 still settling",
+                    "seen": 0,
+                    "finished": 0,
+                    "enqueued": 0,
+                    "duplicates": [],
+                    "renamed": [],
+                    "partial": [],
+                    "unsupported": [],
+                    "settling": [],
+                    "unreadable": []
+                },
+                "jobs": [{"id": 1, "state": "completed", "kind": "Video", "source": "/in/a.mp4", "output": "/out/a.mp4", "moved_original": "/archive/a.mp4"}],
+                "counts": counts
+            }),
+            serde_json::json!({
+                "scans": [{"summary": "watch scan: 1 file(s) seen, 1 finished, 1 enqueued, 0 duplicate(s), 0 rename(s), 0 partial, 0 unsupported, 0 still settling", "enqueued": 1, "duplicates": 0, "renamed": 0}],
+                "jobs": [{"id": 4, "state": "cancelled", "kind": "Audio", "source": "/in/song.wav", "output": "/out/song.m4a"}],
+                "counts": counts
+            }),
+            serde_json::json!({"cancelled": [1, 2], "counts": counts}),
+            serde_json::json!({"retried": [], "counts": counts}),
+            serde_json::json!({
+                "streaming": true,
+                "watch_log": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json.events.jsonl",
+                "rounds": 120,
+                "idle_rounds": 118,
+                "totals": {"logged_scans": 2, "enqueued": 1, "renamed": 0, "jobs": 1, "completed": 1, "failed": 0, "cancelled": 0, "requeued": 0},
+                "last_scan": {"round": 120, "summary": "watch scan: 1 file(s) seen, 1 finished, 0 enqueued, 1 duplicate(s), 0 rename(s), 0 partial, 0 unsupported, 0 still settling"},
+                "last_job": {"id": 1, "state": "completed", "kind": "video", "source": "/in/a.mp4", "output": "/out/a.mp4"},
+                "counts": counts
+            }),
+            serde_json::json!({
+                "queue": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json",
+                "watch_log": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json.events.jsonl",
+                "counts": counts,
+                "max_attempts": 3,
+                "resource_mode": "YOLO",
+                "workers": 8,
+                "delivery_profile": "archival-master",
+                "folders": ["/home/user/inbox"],
+                "output_dir": "/home/user/out",
+                "watch": {
+                    "active": true,
+                    "rounds": 45,
+                    "idle_rounds": 43,
+                    "totals": {"jobs": 2},
+                    "last_scan": {"summary": "watch scan: 2 file(s) seen, 2 finished, 0 enqueued, 2 duplicate(s), 0 rename(s), 0 partial, 0 unsupported, 0 still settling"}
+                }
+            }),
+            serde_json::json!({
+                "action": "stop",
+                "queue": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json",
+                "watch_log": "/home/user/.local/share/disc-library/watch-folder-convert-queue.json.events.jsonl",
+                "was_active": true,
+                "stop_requested": true,
+                "stopped": true,
+                "active": false,
+                "watch": {
+                    "active": false,
+                    "rounds": 14,
+                    "idle_rounds": 12,
+                    "totals": {"jobs": 1},
+                    "last_scan": {"summary": "watch scan: 1 file(s) seen, 1 finished, 0 enqueued, 1 duplicate(s), 0 rename(s), 0 partial, 0 unsupported, 0 still settling"}
+                },
+                "counts": counts
+            }),
+        ];
+        for sample in &samples {
+            let lines = format_watch_folder_convert_lines(sample);
+            assert!(!lines.is_empty(), "empty lines for {sample}");
+            for line in &lines {
+                assert!(
+                    line.chars().count() <= 108,
+                    "over-wide line {line:?} for {sample}"
+                );
+                assert!(
+                    !line.contains('{'),
+                    "raw JSON brace leaked into {line:?} for {sample}"
+                );
+            }
+        }
+        let status_lines = format_watch_folder_convert_lines(&samples[0]);
+        assert!(
+            status_lines[0].starts_with("Watch folders: 2"),
+            "{status_lines:?}"
+        );
+        assert!(
+            status_lines
+                .iter()
+                .any(|l| l.contains("living-room-1080p")),
+            "{status_lines:?}"
+        );
+        assert!(
+            status_lines
+                .iter()
+                .any(|l| l.starts_with("Queue: 2 queued")),
+            "{status_lines:?}"
+        );
+        let empty_list = format_watch_folder_convert_lines(&samples[1]);
+        assert!(
+            empty_list.iter().any(|l| l.contains("no jobs")),
+            "{empty_list:?}"
+        );
+        let job_lines = format_watch_folder_convert_lines(&samples[2]);
+        assert!(
+            job_lines
+                .iter()
+                .any(|l| l.starts_with("#1 completed")),
+            "{job_lines:?}"
+        );
+        assert!(
+            job_lines
+                .iter()
+                .any(|l| l.contains("decode failed")),
+            "{job_lines:?}"
+        );
+        let scan_lines = format_watch_folder_convert_lines(&samples[3]);
+        assert!(scan_lines[0].starts_with("watch scan:"), "{scan_lines:?}");
+        assert!(
+            scan_lines
+                .iter()
+                .any(|l| l.starts_with("Duplicate: ")),
+            "{scan_lines:?}"
+        );
+        assert!(
+            scan_lines
+                .iter()
+                .any(|l| l.starts_with("Renamed: job #3")),
+            "{scan_lines:?}"
+        );
+        assert!(
+            scan_lines
+                .iter()
+                .any(|l| l.contains("permission denied")),
+            "{scan_lines:?}"
+        );
+        let moved_lines = format_watch_folder_convert_lines(&samples[4]);
+        assert!(
+            moved_lines
+                .iter()
+                .any(|l| l.contains("original moved to")),
+            "{moved_lines:?}"
+        );
+        let watch_lines = format_watch_folder_convert_lines(&samples[5]);
+        assert!(
+            watch_lines
+                .iter()
+                .any(|l| l.starts_with("Scan round 1: ")),
+            "{watch_lines:?}"
+        );
+        let cancel_lines = format_watch_folder_convert_lines(&samples[6]);
+        assert!(
+            cancel_lines[0].starts_with("Cancelled: 2 job(s)"),
+            "{cancel_lines:?}"
+        );
+        let retry_lines = format_watch_folder_convert_lines(&samples[7]);
+        assert!(
+            retry_lines
+                .iter()
+                .any(|l| l.contains("Retried: no jobs")),
+            "{retry_lines:?}"
+        );
+        let stream_lines = format_watch_folder_convert_lines(&samples[8]);
+        assert!(
+            stream_lines
+                .iter()
+                .any(|l| l.contains("120 round(s) (118 idle)")),
+            "{stream_lines:?}"
+        );
+        assert!(
+            stream_lines
+                .iter()
+                .any(|l| l.starts_with("Watch log: ")),
+            "{stream_lines:?}"
+        );
+        assert!(
+            stream_lines
+                .iter()
+                .any(|l| l.starts_with("Last job: #1 completed")),
+            "{stream_lines:?}"
+        );
+        let live_status_lines = format_watch_folder_convert_lines(&samples[9]);
+        assert!(
+            live_status_lines
+                .iter()
+                .any(|l| l.contains("Watch: active") && l.contains("45 round(s)")),
+            "{live_status_lines:?}"
+        );
+        let stop_lines = format_watch_folder_convert_lines(&samples[10]);
+        assert!(
+            stop_lines.iter().any(|l| l == "Watch: stopped"),
+            "{stop_lines:?}"
+        );
+        assert!(
+            status_lines
+                .iter()
+                .any(|l| l.contains("Retry backoff: 250..30000 ms")),
+            "{status_lines:?}"
+        );
+        let err_lines = operation_result_lines(
+            "watch_folder_auto_convert",
+            None,
+            "Error: needs folders",
+        )
+        .expect("error details");
+        assert_eq!(err_lines.1, "Details");
+        assert_eq!(err_lines.0[0], "Error: needs folders");
+    }
+
+    #[test]
+    fn watch_folder_auto_convert_gui_indefinite_watch_shows_live_progress_stops_and_configures_backoff() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("watch-folder-gui-stop-backoff");
+        let inbox = data.path.join("inbox");
+        let out = data.path.join("out");
+        fs::create_dir_all(&inbox).unwrap();
+        fs::create_dir_all(&out).unwrap();
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 800);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:watch_folder_auto_convert").unwrap();
+
+        // Configure folder, output, profile, poll, settle, reconcile, and custom retry backoff via GUI fields.
+        for (field, val) in [
+            ("folders", inbox.display().to_string()),
+            ("output_dir", out.display().to_string()),
+            ("settle_ms", "0".to_owned()),
+            ("poll_ms", "20".to_owned()),
+            ("reconcile_interval_ms", "45000".to_owned()),
+            ("backoff_floor_ms", "120".to_owned()),
+            ("backoff_ceiling_ms", "2400".to_owned()),
+            ("backoff_growth", "1.5".to_owned()),
+        ] {
+            app.action(&format!("op:field:{field}")).unwrap();
+            app.input(&val);
+        }
+        app.action("op:choice:delivery_profile:archival-master").unwrap();
+
+        // 1. Run status through GUI and confirm custom backoff & reconcile parameters are applied.
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let status = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("status response");
+        assert_eq!(status["reconcile_interval_ms"], serde_json::json!(45_000), "{status}");
+        assert_eq!(status["backoff_floor_ms"], serde_json::json!(120), "{status}");
+        assert_eq!(status["backoff_ceiling_ms"], serde_json::json!(2400), "{status}");
+        assert_eq!(status["backoff_growth"], serde_json::json!(1.5), "{status}");
+
+        // 2. Start an indefinite watch (no duration_ms) in GUI.
+        app.action("op:action:watch").unwrap();
+        app.action("op:execute").unwrap();
+        assert!(app.operation.running, "watch should be running");
+        assert!(
+            app.operation.watch_folder_stop.is_some(),
+            "watch_folder_stop handle should be armed"
+        );
+
+        // Wait for live progress snapshot to appear while the watch is running.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            app.draw(&mut canvas);
+            if app
+                .operation
+                .last_response
+                .as_ref()
+                .is_some_and(|v| v["active"] == true && v["rounds"].as_u64().unwrap_or(0) >= 1)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:stop-watch-folder"),
+            "GUI must render Stop watch button while indefinite watch is running"
+        );
+        let live_snap = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("live progress snapshot")
+            .clone();
+        assert_eq!(live_snap["active"], serde_json::json!(true), "{live_snap}");
+
+        // Drop a real PCM WAV file while the GUI watch is running and verify live progress updates.
+        // Stage with `.part` then rename atomically so a `settle_ms = 0` poll cannot observe a half-written WAV.
+        let wav_path = inbox.join("gui-tone.wav");
+        let wav_part = inbox.join("gui-tone.wav.part");
+        {
+            use std::io::Write;
+            let frames = 2048u32;
+            let data_bytes = frames * 2 * 2;
+            let mut f = fs::File::create(&wav_part).unwrap();
+            f.write_all(b"RIFF").unwrap();
+            f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+            f.write_all(b"WAVEfmt ").unwrap();
+            f.write_all(&16u32.to_le_bytes()).unwrap();
+            f.write_all(&1u16.to_le_bytes()).unwrap();
+            f.write_all(&2u16.to_le_bytes()).unwrap();
+            f.write_all(&48_000u32.to_le_bytes()).unwrap();
+            f.write_all(&(48_000u32 * 4).to_le_bytes()).unwrap();
+            f.write_all(&4u16.to_le_bytes()).unwrap();
+            f.write_all(&16u16.to_le_bytes()).unwrap();
+            f.write_all(b"data").unwrap();
+            f.write_all(&data_bytes.to_le_bytes()).unwrap();
+            for i in 0..frames {
+                let sample = ((i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin()
+                    * 12_000.0) as i16;
+                f.write_all(&sample.to_le_bytes()).unwrap();
+                f.write_all(&sample.to_le_bytes()).unwrap();
+            }
+            f.flush().unwrap();
+        }
+        fs::rename(&wav_part, &wav_path).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline {
+            app.draw(&mut canvas);
+            if app
+                .operation
+                .last_response
+                .as_ref()
+                .is_some_and(|v| v["totals"]["completed"].as_u64().unwrap_or(0) >= 1)
+            {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let after_job = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("live job progress")
+            .clone();
+        assert_eq!(
+            after_job["totals"]["completed"],
+            serde_json::json!(1),
+            "GUI live progress should report completed job: {after_job}"
+        );
+        assert!(out.join("gui-tone.m4a").is_file(), "converted audio missing");
+
+        // 3. Click Stop watch in GUI while watch is still running.
+        app.action("op:stop-watch-folder").unwrap();
+        let stop_deadline = Instant::now() + Duration::from_secs(5);
+        while app.operation.running && Instant::now() < stop_deadline {
+            app.draw(&mut canvas);
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(!app.operation.running, "GUI watch should stop promptly");
+        assert!(app.operation.watch_folder_stop.is_none());
+        let stopped = app
+            .operation
+            .last_response
+            .as_ref()
+            .expect("final watch_stopped receipt");
+        assert_eq!(stopped["event"], serde_json::json!("watch_stopped"), "{stopped}");
+        assert_eq!(stopped["stopped"], serde_json::json!(true), "{stopped}");
+        assert_eq!(stopped["totals"]["completed"], serde_json::json!(1), "{stopped}");
     }
 
     #[test]

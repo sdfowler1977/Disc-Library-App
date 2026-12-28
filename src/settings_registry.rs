@@ -918,6 +918,8 @@ pub enum Rule {
     AnyFloat,
     /// A number larger than zero.
     Positive,
+    /// A finite multiplier of at least 1.0 (unbounded above).
+    AtLeastOne,
     /// A positive count that fits in an unsigned 32-bit integer.
     PositiveU32,
     /// A count of zero or more that fits in an unsigned 32-bit integer.
@@ -1022,6 +1024,15 @@ impl Rule {
                 }
                 SettingValue::Float(v) if !v.is_finite() || *v <= 0.0 => {
                     Err("the value must be a finite number larger than zero".to_owned())
+                }
+                _ => Ok(()),
+            },
+            Rule::AtLeastOne => match value {
+                SettingValue::Int(v) if *v < 1 => {
+                    Err("the value must be at least 1".to_owned())
+                }
+                SettingValue::Float(v) if !v.is_finite() || *v < 1.0 => {
+                    Err("the value must be a finite number of at least 1.0".to_owned())
                 }
                 _ => Ok(()),
             },
@@ -4862,6 +4873,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         "{}",
     ),
     (
+        "watch_folder_auto_convert",
+        "Watch folders and convert finished video, audio and disc-image files to a delivery profile (status, list, scan, run, watch, stop, cancel, retry; folders, output_dir, delivery_profile, move_originals, settle_ms, include_subfolders, workers, max_attempts, scan_depth, poll_ms, reconcile_interval_ms, backoff_floor_ms, backoff_ceiling_ms, backoff_growth)",
+        r#"{}"#,
+    ),
+    (
         "radio_recorder",
         "Internet radio station recording, multi-station capture, ICY track splitting, wishlist matching, history, and scheduled radio recordings (status, stations_list, station_add, station_remove, record_station, record_multi, wishlist_list, wishlist_add, wishlist_remove, schedule_list, schedule_add, schedule_remove, schedule_run_due, history)",
         "{}",
@@ -8156,6 +8172,124 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         BOTH_MODES,
         1,
     ));
+    for (key, label, unit, default, rule) in [
+        ("watch_folder_auto_convert.workers", "Workers (zero uses available CPU and resource policy)", Unit::Count, 0, Rule::NonNegativeU32),
+        ("watch_folder_auto_convert.max_attempts", "Maximum conversion attempts", Unit::Count, 3, Rule::PositiveU32),
+        ("watch_folder_auto_convert.scan_depth", "Subfolder depth (zero includes all levels)", Unit::Count, 0, Rule::NonNegativeU32),
+        ("watch_folder_auto_convert.poll_ms", "Polling interval in milliseconds (zero follows settling)", Unit::Milliseconds, 0, Rule::NonNegativeU32),
+    ] {
+        entries.push(descriptor(key, label, ValueType::Int, unit, SettingValue::Int(default), rule, BOTH_MODES, 1));
+    }
+    // Watch-folder auto-convert: the folders the queue watches, where the
+    // converted files land, the delivery profile every conversion carries,
+    // the settle window a file must stand still for, and whether the
+    // originals are moved aside once a conversion succeeds.
+    entries.push(descriptor(
+        "watch_folder_auto_convert.folders",
+        "Folders to watch (blank follows disc.watch_folder)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.output_dir",
+        "Converted output folder (blank uses the data folder's watch-folder-convert)",
+        ValueType::Text,
+        Unit::Folder,
+        SettingValue::Text(String::new()),
+        Rule::Text,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.delivery_profile",
+        "Delivery profile every conversion carries",
+        ValueType::Text,
+        Unit::Choice,
+        SettingValue::Text("living-room-1080p".into()),
+        Rule::Choice(&[
+            "archival-master",
+            "home-theater-4k-hdr",
+            "living-room-1080p",
+            "portable",
+            "8k-ready",
+        ]),
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.move_originals",
+        "Move originals aside once a conversion succeeds",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(false),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.settle_ms",
+        "Settle window a file must stand still for, in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(2000),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.include_subfolders",
+        "Watch subfolders of every watched folder",
+        ValueType::Bool,
+        Unit::None,
+        SettingValue::Bool(true),
+        Rule::Boolean,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.reconcile_interval_ms",
+        "Fingerprint reconciliation interval in milliseconds (zero relies on filesystem change metadata only)",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(300_000),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.backoff_floor_ms",
+        "Retry backoff floor in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(250),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.backoff_ceiling_ms",
+        "Retry backoff ceiling in milliseconds",
+        ValueType::Int,
+        Unit::Milliseconds,
+        SettingValue::Int(30_000),
+        Rule::NonNegative,
+        BOTH_MODES,
+        1,
+    ));
+    entries.push(descriptor(
+        "watch_folder_auto_convert.backoff_growth",
+        "Retry backoff growth multiplier (1.0 or higher)",
+        ValueType::Float,
+        Unit::Ratio,
+        SettingValue::Float(2.0),
+        Rule::AtLeastOne,
+        BOTH_MODES,
+        1,
+    ));
 }
 
 /// The settings the MIDI control-surface mapping carries.
@@ -8291,6 +8425,7 @@ pub fn setting_category(key: &str) -> &'static str {
         || key.starts_with("hardware_decode.")
         || key.starts_with("network_delivery.")
         || key.starts_with("output_projector.")
+        || key.starts_with("watch_folder_auto_convert.")
     {
         "disc_tape_compute"
     } else {
