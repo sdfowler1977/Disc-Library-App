@@ -35,7 +35,14 @@ use crate::color_scopes::media::{adler32, zlib_decompress};
 use crate::footage::{PrecisionFrame, PrecisionVideoReader};
 use crate::media_pipeline::mp4::{Mp4Brand, Mp4Writer};
 use crate::media_pipeline::MediaTags;
+use crate::memory_budget::{
+    self, BudgetConfig, BudgetLease, BudgetPolicy, Ceiling, MemoryCapacity, ResourceMode,
+    UNBOUNDED_CEILING,
+};
 use crate::timeline_edl::{Rational, Timeline, TrackKind};
+
+/// Bytes per mebibyte for `memory_budget_mb`.
+const BYTES_PER_MIB: u64 = 1 << 20;
 
 /// The extension every frame of the sequence is written under.
 pub const EXTENSION: &str = "ff";
@@ -58,6 +65,8 @@ pub const CONFIG_FIELDS: &[&str] = &[
     "digits",
     "overwrite",
     "workers",
+    "queue_depth",
+    "memory_budget_mb",
     "yolo",
 ];
 
@@ -68,7 +77,15 @@ pub const SOURCE_FIELDS: &[&str] = &["source", "output"];
 pub const TIMELINE_FIELDS: &[&str] = &["timeline", "timeline_text", "sources", "source", "output"];
 
 /// The fields the import reads.
-pub const IMPORT_FIELDS: &[&str] = &["source", "output", "overwrite", "fps", "denominator"];
+pub const IMPORT_FIELDS: &[&str] = &[
+    "source",
+    "output",
+    "overwrite",
+    "fps",
+    "denominator",
+    "memory_budget_mb",
+    "yolo",
+];
 
 /// The largest number of bytes a stored DEFLATE block carries.
 const STORED_BLOCK: usize = 65_535;
@@ -227,9 +244,16 @@ pub struct SequenceConfig {
     pub digits: u32,
     /// Whether a file that is already there may be written again.
     pub overwrite: bool,
-    /// The number of threads that write the frames, zero for every core.
+    /// The number of threads that write the frames, zero for automatic
+    /// R16 mode-proportional sizing.
     pub workers: usize,
-    /// Whether the run is uncapped.
+    /// In-flight frame queue depth for export, zero for automatic sizing
+    /// bounded by the active RAM budget; uncapped in YOLO mode.
+    pub queue_depth: usize,
+    /// Optional explicit resident system-memory budget in MiB; zero follows
+    /// the active R16 memory budget policy, and YOLO mode lifts the cap.
+    pub memory_budget_mb: u64,
+    /// Whether the run lifts software thread, queue, and memory caps.
     pub yolo: bool,
 }
 
@@ -249,6 +273,8 @@ impl Default for SequenceConfig {
             digits: 4,
             overwrite: false,
             workers: 0,
+            queue_depth: 0,
+            memory_budget_mb: 0,
             yolo: false,
         }
     }
@@ -419,6 +445,28 @@ pub fn config_from_request(fields: &Map<String, Value>) -> Result<SequenceConfig
             return Err(format!("workers {workers} is larger than this machine can hold"));
         }
         config.workers = workers as usize;
+    }
+    if let Some(value) = fields.get("queue_depth") {
+        let queue_depth = value
+            .as_u64()
+            .ok_or("queue_depth must be the in-flight frame queue depth")?;
+        if queue_depth > usize::MAX as u64 {
+            return Err(format!(
+                "queue_depth {queue_depth} is larger than this machine can hold"
+            ));
+        }
+        config.queue_depth = queue_depth as usize;
+    }
+    if let Some(value) = fields.get("memory_budget_mb") {
+        let budget_mb = value
+            .as_u64()
+            .ok_or("memory_budget_mb must be the resident memory budget in MiB")?;
+        if budget_mb.checked_mul(BYTES_PER_MIB).is_none() {
+            return Err(format!(
+                "memory_budget_mb {budget_mb} overflows byte accounting"
+            ));
+        }
+        config.memory_budget_mb = budget_mb;
     }
     if let Some(value) = fields.get("yolo") {
         config.yolo = value
@@ -935,8 +983,8 @@ struct Reader {
 
 impl Reader {
     /// Opens a source and reads its header.
-    fn open(path: &Path) -> Result<Reader, String> {
-        let reader = PrecisionVideoReader::open(path, 8)
+    fn open(path: &Path, cache_frames: usize) -> Result<Reader, String> {
+        let reader = PrecisionVideoReader::open(path, cache_frames.max(2))
             .map_err(|e| format!("{}: {e}", path.display()))?;
         let header = reader.header().clone();
         if header.frame_count == 0 {
@@ -1011,18 +1059,257 @@ fn frame_range(config: &SequenceConfig, available: u64) -> Result<(u64, u64), St
     Ok((config.frame_start, last))
 }
 
-/// The number of threads that write the frames. A worker count above the
-/// number of cores of the host is bounded to the host, and uncapped in YOLO
-/// mode.
-fn worker_count(config: &SequenceConfig) -> usize {
-    let host = thread::available_parallelism().map_or(1, |count| count.get());
-    if config.workers == 0 {
-        host
-    } else if config.yolo {
+/// Approximate MatchFinder hash-table working memory per active worker when
+/// DEFLATE compression is enabled (`head` + `prev`).
+fn worker_deflate_scratch_bytes(compression: u32) -> u64 {
+    if compression == 0 {
+        0
+    } else {
+        (((1usize << HASH_BITS) + WINDOW) * std::mem::size_of::<usize>()) as u64
+    }
+}
+
+/// Resolved runtime R16 resource policy and worker budget for one operation.
+#[derive(Clone, Copy, Debug)]
+struct ResolvedResources {
+    mode: ResourceMode,
+    budget_config: BudgetConfig,
+    policy: BudgetPolicy,
+    overrides_shared: bool,
+    workers: usize,
+}
+
+impl ResolvedResources {
+    fn resolve(config: &SequenceConfig) -> Self {
+        // CPU-only measurement of host system RAM; never probes GPUs/NPUs.
+        Self::resolve_with_capacity(
+            config,
+            memory_budget::measure_system(),
+            memory_budget::host_cpu_cores(),
+        )
+    }
+
+    fn resolve_with_capacity(
+        config: &SequenceConfig,
+        capacity: MemoryCapacity,
+        host_cores: usize,
+    ) -> Self {
+        let shared = memory_budget::effective_config();
+        let mode = if config.yolo {
+            ResourceMode::Yolo
+        } else {
+            shared.mode
+        };
+        let ceiling = if mode.is_yolo() {
+            Ceiling::Uncapped
+        } else if config.memory_budget_mb > 0 {
+            let local_bytes = config.memory_budget_mb.saturating_mul(BYTES_PER_MIB);
+            let effective_bytes = match shared.ceiling {
+                Ceiling::Bytes(shared_bytes) => local_bytes.min(shared_bytes),
+                Ceiling::Auto | Ceiling::Uncapped => local_bytes,
+            };
+            Ceiling::Bytes(effective_bytes)
+        } else {
+            shared.ceiling
+        };
+        let budget_config = BudgetConfig {
+            mode,
+            ceiling,
+            reserve: shared.reserve,
+        };
+        let overrides_shared = config.yolo || config.memory_budget_mb > 0;
+        let policy = budget_config.to_policy(capacity);
+        let workers = resolve_workers(config, mode, host_cores);
+        Self {
+            mode,
+            budget_config,
+            policy,
+            overrides_shared,
+            workers,
+        }
+    }
+
+    fn is_yolo(&self) -> bool {
+        self.mode.is_yolo()
+    }
+
+    fn system_ceiling(&self) -> u64 {
+        self.policy.system_ceiling()
+    }
+
+    fn memory_budget_bytes(&self) -> Option<u64> {
+        let ceiling = self.system_ceiling();
+        if ceiling == UNBOUNDED_CEILING {
+            None
+        } else {
+            Some(ceiling)
+        }
+    }
+}
+
+/// Resolves the worker count for `config` under `mode` on a host exposing
+/// `host_cores` logical cores:
+/// - An explicit user-requested worker count (`config.workers > 0`) is honored
+///   without clamping per R16.
+/// - Automatic sizing (`config.workers == 0`) follows R16 mode-proportional
+///   scaling: 50% of measured usable cores (minimum 2 on multicore hosts) in
+///   Standard mode, and all available cores in Performance and YOLO modes.
+fn resolve_workers(config: &SequenceConfig, mode: ResourceMode, host_cores: usize) -> usize {
+    if config.workers > 0 {
         config.workers
     } else {
-        config.workers.min(host)
+        memory_budget::auto_parallel_encodes(mode, host_cores)
     }
+}
+
+/// Chooses the `PrecisionVideoReader` frame cache depth from the resolved R16
+/// policy without imposing a hardcoded low cap in YOLO mode.
+fn reader_cache_frames(resources: &ResolvedResources, config: &SequenceConfig) -> usize {
+    if resources.is_yolo() {
+        let base = if config.queue_depth > 0 {
+            config.queue_depth
+        } else {
+            resources.workers.saturating_mul(2)
+        };
+        return base.max(8);
+    }
+    let ceiling = resources.system_ceiling();
+    if ceiling != UNBOUNDED_CEILING && ceiling < 64 * BYTES_PER_MIB {
+        2
+    } else if config.queue_depth > 0 {
+        config.queue_depth.max(2)
+    } else {
+        resources.workers.max(2)
+    }
+}
+
+/// Queue strategy for frame dispatch between the reader and encoder workers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueMode {
+    /// Bounded backpressure queue sized from `queue_depth` (or automatic
+    /// `workers * 2`) and constrained by the active R16 RAM budget.
+    Bounded(usize),
+    /// Uncapped queue used in YOLO mode.
+    Unbounded,
+}
+
+/// Unified sender over a bounded `sync_channel` or an uncapped `channel`.
+enum FrameSender {
+    Bounded(mpsc::SyncSender<Frame>),
+    Unbounded(mpsc::Sender<Frame>),
+}
+
+impl FrameSender {
+    fn send(&self, frame: Frame) -> Result<(), mpsc::SendError<Frame>> {
+        match self {
+            FrameSender::Bounded(tx) => tx.send(frame),
+            FrameSender::Unbounded(tx) => tx.send(frame),
+        }
+    }
+}
+
+/// Planned worker, queue, and memory-reservation sizing for an export run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExportPlan {
+    /// Effective worker count reported for the run.
+    workers: usize,
+    /// Actual concurrent worker threads spawned (bounded by frame count).
+    spawned_workers: usize,
+    /// Bounded or uncapped queue strategy.
+    queue_mode: QueueMode,
+    /// Resident bytes reserved in the R16 ledger for this run (`0` in YOLO).
+    reserved_bytes: u64,
+    /// Active resident memory ceiling in bytes (`None` when unbounded / YOLO).
+    memory_budget_bytes: Option<u64>,
+}
+
+/// Plans workers, queue capacity, and resident memory budget for an export.
+fn plan_export(
+    config: &SequenceConfig,
+    resources: &ResolvedResources,
+    width: usize,
+    height: usize,
+    count: u64,
+) -> Result<ExportPlan, String> {
+    let raw_frame_bytes = u64::try_from(width)
+        .ok()
+        .and_then(|w| u64::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|pixels| pixels.checked_mul(8))
+        .ok_or("the picture is too large for resident memory accounting")?;
+    let per_worker_bytes = raw_frame_bytes
+        .saturating_mul(3)
+        .saturating_add(worker_deflate_scratch_bytes(config.compression));
+    let count_usize = usize::try_from(count.max(1)).unwrap_or(usize::MAX);
+
+    if resources.is_yolo() {
+        let workers = resources.workers.max(1);
+        let spawned_workers = workers.min(count_usize);
+        return Ok(ExportPlan {
+            workers,
+            spawned_workers,
+            queue_mode: QueueMode::Unbounded,
+            reserved_bytes: 0,
+            memory_budget_bytes: None,
+        });
+    }
+
+    let ceiling = resources.system_ceiling();
+    let memory_budget_bytes = resources.memory_budget_bytes();
+    let min_working_bytes = per_worker_bytes.saturating_add(raw_frame_bytes);
+    if ceiling != UNBOUNDED_CEILING && min_working_bytes > ceiling {
+        return Err(format!(
+            "farbfeld_sequence export requires at least {min_working_bytes} bytes of resident memory for {width}x{height} frames, which exceeds the active {} memory budget of {ceiling} bytes",
+            resources.mode.label()
+        ));
+    }
+
+    let mut workers = resources.workers.max(1);
+    let mut spawned_workers = workers.min(count_usize);
+    if ceiling != UNBOUNDED_CEILING {
+        let max_workers_by_ram =
+            usize::try_from(ceiling.saturating_sub(raw_frame_bytes) / per_worker_bytes.max(1))
+                .unwrap_or(usize::MAX)
+                .max(1);
+        if spawned_workers > max_workers_by_ram {
+            if config.workers > 0 {
+                let required = per_worker_bytes
+                    .saturating_mul(spawned_workers as u64)
+                    .saturating_add(raw_frame_bytes);
+                return Err(format!(
+                    "farbfeld_sequence export with {workers} requested workers requires {required} bytes of resident memory, which exceeds the active {} memory budget of {ceiling} bytes; lower workers, raise memory_budget_mb, or enable yolo",
+                    resources.mode.label()
+                ));
+            }
+            workers = max_workers_by_ram;
+            spawned_workers = workers.min(count_usize);
+        }
+    }
+
+    let workers_bytes = per_worker_bytes.saturating_mul(spawned_workers as u64);
+    let desired_queue = if config.queue_depth > 0 {
+        config.queue_depth
+    } else {
+        spawned_workers.saturating_mul(2).max(1)
+    };
+    let effective_queue = if ceiling == UNBOUNDED_CEILING {
+        desired_queue.max(1)
+    } else {
+        let queue_budget = ceiling.saturating_sub(workers_bytes);
+        let max_queue_by_ram = usize::try_from(queue_budget / raw_frame_bytes.max(1))
+            .unwrap_or(usize::MAX)
+            .max(1);
+        desired_queue.min(max_queue_by_ram).max(1)
+    };
+    let reserved_bytes =
+        workers_bytes.saturating_add(raw_frame_bytes.saturating_mul(effective_queue as u64));
+
+    Ok(ExportPlan {
+        workers,
+        spawned_workers,
+        queue_mode: QueueMode::Bounded(effective_queue),
+        reserved_bytes,
+        memory_budget_bytes,
+    })
 }
 
 /// The outcome of writing the sequence.
@@ -1037,16 +1324,19 @@ struct Written {
     first_file: String,
     /// The name of the last file that was written.
     last_file: String,
+    /// The export resource plan used for the run.
+    plan: ExportPlan,
 }
 
 /// Writes the frames of the sequence into the output folder.
 ///
-/// The frames are read one at a time and written by a bounded pool of
-/// threads, so the work spreads over the cores of the machine without the
-/// whole sequence being held in memory.
+/// The frames are read one at a time and written by a worker pool governed by
+/// the active R16 RAM budget and queue policy (bounded under Standard and
+/// Performance modes, uncapped in YOLO mode).
 fn write_sequence(
     output: &Path,
     config: &SequenceConfig,
+    resources: &ResolvedResources,
     width: usize,
     height: usize,
     mut frames: impl FnMut(u64) -> Result<Vec<u16>, String>,
@@ -1063,16 +1353,33 @@ fn write_sequence(
             u64::MAX
         ));
     }
+    let plan = plan_export(config, resources, width, height, count)?;
+    let _local_budget = resources
+        .overrides_shared
+        .then(|| memory_budget::enter_local_config(resources.budget_config));
+    let _lease = BudgetLease::reserve(
+        "farbfeld_sequence.export",
+        plan.reserved_bytes,
+        resources.is_yolo(),
+    )?;
     fs::create_dir_all(output).map_err(|e| format!("{}: {e}", output.display()))?;
-    let workers = worker_count(config).max(1).min(count.max(1) as usize);
-    let (sender, receiver) = mpsc::sync_channel::<Frame>(workers * 2);
+    let (sender, receiver) = match plan.queue_mode {
+        QueueMode::Bounded(capacity) => {
+            let (tx, rx) = mpsc::sync_channel::<Frame>(capacity);
+            (FrameSender::Bounded(tx), rx)
+        }
+        QueueMode::Unbounded => {
+            let (tx, rx) = mpsc::channel::<Frame>();
+            (FrameSender::Unbounded(tx), rx)
+        }
+    };
     let receiver = Mutex::new(receiver);
     let failed = AtomicBool::new(false);
     let written = Mutex::new(Vec::with_capacity(count as usize));
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let failure = &failure;
     thread::scope(|scope| {
-        for _ in 0..workers {
+        for _ in 0..plan.spawned_workers {
             let receiver = &receiver;
             let failed = &failed;
             let written = &written;
@@ -1163,6 +1470,7 @@ fn write_sequence(
         stored,
         first_file: frame_file_name(&config.prefix, first, config.digits),
         last_file: frame_file_name(&config.prefix, last, config.digits),
+        plan,
     })
 }
 
@@ -1239,7 +1547,9 @@ fn export_source(
     if !source.is_file() {
         return Err(format!("{} is not a file", source.display()));
     }
-    let mut reader = Reader::open(source)?;
+    let resources = ResolvedResources::resolve(config);
+    let cache_frames = reader_cache_frames(&resources, config);
+    let mut reader = Reader::open(source, cache_frames)?;
     let source_rate = reader.fps;
     let sequence_rate = if config.fps_num == 0 {
         source_rate
@@ -1255,6 +1565,7 @@ fn export_source(
     let written = write_sequence(
         output,
         config,
+        &resources,
         width,
         height,
         |index| {
@@ -1263,6 +1574,10 @@ fn export_source(
         },
         count,
     )?;
+    let (queue_depth_json, queue_uncapped) = match written.plan.queue_mode {
+        QueueMode::Bounded(capacity) => (json!(capacity), false),
+        QueueMode::Unbounded => (json!(null), true),
+    };
     Ok(json!({
         "operation": "farbfeld_sequence",
         "action": "export",
@@ -1288,8 +1603,14 @@ fn export_source(
         "digits": config.digits,
         "first_file": written.first_file,
         "last_file": written.last_file,
-        "workers": worker_count(config),
-        "yolo": config.yolo,
+        "workers": written.plan.workers,
+        "queue_depth": queue_depth_json,
+        "queue_uncapped": queue_uncapped,
+        "memory_budget_mb": config.memory_budget_mb,
+        "memory_budget_bytes": written.plan.memory_budget_bytes,
+        "reserved_bytes": written.plan.reserved_bytes,
+        "resource_mode": resources.mode.key(),
+        "yolo": resources.is_yolo(),
     }))
 }
 
@@ -1300,6 +1621,8 @@ fn export_timeline(
     sources: &BTreeMap<String, PathBuf>,
     output: &Path,
 ) -> Result<Value, String> {
+    let resources = ResolvedResources::resolve(config);
+    let cache_frames = reader_cache_frames(&resources, config);
     let mut readers: BTreeMap<String, Reader> = BTreeMap::new();
     let mut width = 0usize;
     let mut height = 0usize;
@@ -1315,7 +1638,7 @@ fn export_timeline(
             let path = sources.get(&clip.reel).ok_or_else(|| {
                 format!("the reel {} has no source file", clip.reel)
             })?;
-            let reader = Reader::open(path)?;
+            let reader = Reader::open(path, cache_frames)?;
             width = width.max(reader.width);
             height = height.max(reader.height);
             source_rates.insert(clip.reel.clone(), reader.fps);
@@ -1339,6 +1662,7 @@ fn export_timeline(
     let written = write_sequence(
         output,
         config,
+        &resources,
         width,
         height,
         |index| {
@@ -1364,6 +1688,10 @@ fn export_timeline(
         },
         count,
     )?;
+    let (queue_depth_json, queue_uncapped) = match written.plan.queue_mode {
+        QueueMode::Bounded(capacity) => (json!(capacity), false),
+        QueueMode::Unbounded => (json!(null), true),
+    };
     Ok(json!({
         "operation": "farbfeld_sequence",
         "action": "export_timeline",
@@ -1387,8 +1715,14 @@ fn export_timeline(
         "digits": config.digits,
         "first_file": written.first_file,
         "last_file": written.last_file,
-        "workers": worker_count(config),
-        "yolo": config.yolo,
+        "workers": written.plan.workers,
+        "queue_depth": queue_depth_json,
+        "queue_uncapped": queue_uncapped,
+        "memory_budget_mb": config.memory_budget_mb,
+        "memory_budget_bytes": written.plan.memory_budget_bytes,
+        "reserved_bytes": written.plan.reserved_bytes,
+        "resource_mode": resources.mode.key(),
+        "yolo": resources.is_yolo(),
     }))
 }
 
@@ -1426,12 +1760,48 @@ fn clip_at(timeline: &Timeline, time: Rational) -> Option<(String, Rational)> {
     None
 }
 
-/// The farbfeld pictures of a folder or of one file, in the order they are
-/// read back.
-///
-/// A movie holds one picture size, so a folder that mixes sizes is refused
-/// rather than padded.
-fn read_sequence(source: &Path) -> Result<(Vec<PathBuf>, Vec<FarbfeldFile>), String> {
+/// Reads the 16-byte farbfeld header of `path` and returns `(width, height)`.
+fn read_header(path: &Path) -> Result<(u32, u32), String> {
+    use std::io::Read;
+
+    let mut file = fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut header = [0u8; 16];
+    let mut filled = 0usize;
+    while filled < header.len() {
+        let got = file
+            .read(&mut header[filled..])
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        if got == 0 {
+            return Err(format!(
+                "{} is shorter than a farbfeld header",
+                path.display()
+            ));
+        }
+        filled += got;
+    }
+    if &header[0..8] != b"farbfeld" {
+        return Err(format!(
+            "{} does not open with the farbfeld magic",
+            path.display()
+        ));
+    }
+    let width = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    let height = u32::from_be_bytes([header[12], header[13], header[14], header[15]]);
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "{} carries a {}x{} picture",
+            path.display(),
+            width,
+            height
+        ));
+    }
+    Ok((width, height))
+}
+
+/// Collects the sorted farbfeld file paths from a folder or single file and
+/// validates that every header carries matching non-zero dimensions without
+/// loading every picture into memory at once.
+fn collect_sequence_files(source: &Path) -> Result<(Vec<PathBuf>, u32, u32), String> {
     let files = if source.is_dir() {
         let mut entries: Vec<PathBuf> = fs::read_dir(source)
             .map_err(|e| format!("{}: {e}", source.display()))?
@@ -1457,30 +1827,54 @@ fn read_sequence(source: &Path) -> Result<(Vec<PathBuf>, Vec<FarbfeldFile>), Str
     } else {
         return Err(format!("{} is neither a file nor a folder", source.display()));
     };
-    let mut pictures = Vec::with_capacity(files.len());
-    for path in &files {
-        pictures.push(read(path)?);
-    }
-    let (width, height) = (pictures[0].width, pictures[0].height);
-    for (index, picture) in pictures.iter().enumerate() {
-        if (picture.width, picture.height) != (width, height) {
+    let (width, height) = read_header(&files[0])?;
+    for path in &files[1..] {
+        let (file_width, file_height) = read_header(path)?;
+        if (file_width, file_height) != (width, height) {
             return Err(format!(
                 "{} carries a {}x{} picture while the first carries {width}x{height}",
-                files[index].display(),
-                picture.width,
-                picture.height
+                path.display(),
+                file_width,
+                file_height
             ));
         }
     }
-    Ok((files, pictures))
+    Ok((files, width, height))
 }
 
-/// Reads the farbfeld pictures back into a source movie.
+/// Reads the farbfeld pictures back into a source movie one frame at a time
+/// under the active R16 resident memory budget.
 ///
 /// The movie is written uncompressed as sixteen bit red, green, blue and alpha
 /// samples, so every sample of every picture survives the round trip exactly.
 fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Result<Value, String> {
-    let (files, pictures) = read_sequence(source)?;
+    let (files, width, height) = collect_sequence_files(source)?;
+    let resources = ResolvedResources::resolve(config);
+    let raw_frame_bytes = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|pixels| pixels.checked_mul(8))
+        .ok_or("the farbfeld picture is too large for resident memory accounting")?;
+    let import_working_bytes = raw_frame_bytes.saturating_mul(3);
+    let ceiling = resources.system_ceiling();
+    if !resources.is_yolo() && ceiling != UNBOUNDED_CEILING && import_working_bytes > ceiling {
+        return Err(format!(
+            "farbfeld_sequence import requires {import_working_bytes} bytes of resident memory for {width}x{height} frames, which exceeds the active {} memory budget of {ceiling} bytes",
+            resources.mode.label()
+        ));
+    }
+    let _local_budget = resources
+        .overrides_shared
+        .then(|| memory_budget::enter_local_config(resources.budget_config));
+    let reserved_bytes = if resources.is_yolo() {
+        0
+    } else {
+        import_working_bytes
+    };
+    let _lease = BudgetLease::reserve(
+        "farbfeld_sequence.import",
+        reserved_bytes,
+        resources.is_yolo(),
+    )?;
     if output.exists() {
         if !config.overwrite {
             return Err(format!(
@@ -1490,41 +1884,71 @@ fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Res
         }
         fs::remove_file(output).map_err(|e| format!("{}: {e}", output.display()))?;
     }
-    let (width, height) = (pictures[0].width, pictures[0].height);
     let rate = if config.fps_num == 0 {
         (25, 1)
     } else {
         config.rate()
     };
-    let mut writer = Mp4Writer::create_exclusive(output, width, height, rate.0, &MediaTags::default(), &[])
-        .map_err(|e| format!("{}: {e}", output.display()))?;
+    let mut writer =
+        Mp4Writer::create_exclusive(output, width, height, rate.0, &MediaTags::default(), &[])
+            .map_err(|e| format!("{}: {e}", output.display()))?;
     writer.set_brand(Mp4Brand::QuickTime);
     writer.set_video_codec(*b"b64a", [0; 4], Vec::new());
-    writer
-        .set_picture_rate(rate.0, rate.1)
-        .map_err(|e| format!("{}: {e}", output.display()))?;
+    if let Err(e) = writer.set_picture_rate(rate.0, rate.1) {
+        drop(writer);
+        let _ = fs::remove_file(output);
+        return Err(format!("{}: {e}", output.display()));
+    }
     let mut bytes = 0u64;
-    for file in &pictures {
+    for path in &files {
+        let file = match read(path) {
+            Ok(file) => file,
+            Err(error) => {
+                drop(writer);
+                let _ = fs::remove_file(output);
+                return Err(error);
+            }
+        };
+        if (file.width, file.height) != (width, height) {
+            drop(writer);
+            let _ = fs::remove_file(output);
+            return Err(format!(
+                "{} carries a {}x{} picture while the first carries {width}x{height}",
+                path.display(),
+                file.width,
+                file.height
+            ));
+        }
         // The movie stores alpha first and then red, green and blue, while the
         // farbfeld file stores red, green, blue and alpha; the footage packer
         // already carries that order.
-        let picture = file.picture()?;
+        let picture = match file.picture() {
+            Ok(picture) => picture,
+            Err(error) => {
+                drop(writer);
+                let _ = fs::remove_file(output);
+                return Err(error);
+            }
+        };
         let sample = crate::footage::pack_b64a(&picture);
-        writer
-            .write_video_sample(&sample, true)
-            .map_err(|e| format!("{}: {e}", output.display()))?;
+        if let Err(e) = writer.write_video_sample(&sample, true) {
+            drop(writer);
+            let _ = fs::remove_file(output);
+            return Err(format!("{}: {e}", output.display()));
+        }
         bytes += sample.len() as u64;
     }
-    writer
-        .finish()
-        .map_err(|e| format!("{}: {e}", output.display()))?;
+    if let Err(e) = writer.finish() {
+        let _ = fs::remove_file(output);
+        return Err(format!("{}: {e}", output.display()));
+    }
     Ok(json!({
         "operation": "farbfeld_sequence",
         "action": "import",
         "source": source.to_string_lossy(),
         "output": output.to_string_lossy(),
         "files": files.len(),
-        "frames": pictures.len(),
+        "frames": files.len(),
         "bytes": bytes,
         "width": width,
         "height": height,
@@ -1534,11 +1958,17 @@ fn import_sequence(config: &SequenceConfig, source: &Path, output: &Path) -> Res
         "fps": format!("{}/{}", rate.0, rate.1),
         "first_file": files.first().map(|path| path.to_string_lossy()).unwrap_or_default(),
         "last_file": files.last().map(|path| path.to_string_lossy()).unwrap_or_default(),
+        "memory_budget_mb": config.memory_budget_mb,
+        "memory_budget_bytes": resources.memory_budget_bytes(),
+        "reserved_bytes": reserved_bytes,
+        "resource_mode": resources.mode.key(),
+        "yolo": resources.is_yolo(),
     }))
 }
 
 /// The answer of the status action.
 fn status(config: &SequenceConfig) -> Value {
+    let resources = ResolvedResources::resolve(config);
     json!({
         "operation": "farbfeld_sequence",
         "action": "status",
@@ -1559,7 +1989,13 @@ fn status(config: &SequenceConfig) -> Value {
         "digits": config.digits,
         "overwrite": config.overwrite,
         "workers": config.workers,
-        "yolo": config.yolo,
+        "effective_workers": resources.workers,
+        "queue_depth": config.queue_depth,
+        "queue_uncapped": resources.is_yolo(),
+        "memory_budget_mb": config.memory_budget_mb,
+        "memory_budget_bytes": resources.memory_budget_bytes(),
+        "resource_mode": resources.mode.key(),
+        "yolo": resources.is_yolo(),
     })
 }
 
@@ -1873,14 +2309,117 @@ mod tests {
     }
 
     #[test]
-    fn the_worker_count_is_bounded_to_the_host_outside_yolo_mode() {
-        let host = thread::available_parallelism().map_or(1, |count| count.get());
+    fn explicit_workers_are_honored_and_auto_workers_scale_with_r16_mode() {
         let mut config = SequenceConfig::default();
-        config.workers = host + 4;
-        assert_eq!(worker_count(&config), host);
+        config.workers = 12;
+        assert_eq!(
+            resolve_workers(&config, ResourceMode::Standard, 8),
+            12,
+            "explicit user-requested worker counts are honored without clamping in Standard mode"
+        );
+        assert_eq!(
+            resolve_workers(&config, ResourceMode::Performance, 8),
+            12,
+            "explicit user-requested worker counts are honored without clamping in Performance mode"
+        );
         config.yolo = true;
-        assert_eq!(worker_count(&config), host + 4);
+        assert_eq!(
+            resolve_workers(&config, ResourceMode::Yolo, 8),
+            12,
+            "explicit user-requested worker counts are honored in YOLO mode"
+        );
+
         config.workers = 0;
-        assert_eq!(worker_count(&config), host);
+        assert_eq!(
+            resolve_workers(&config, ResourceMode::Standard, 8),
+            4,
+            "automatic Standard workers scale to 50% of measured usable cores"
+        );
+        assert_eq!(
+            resolve_workers(&config, ResourceMode::Standard, 1),
+            1,
+            "single-core hosts keep one worker"
+        );
+        assert_eq!(
+            resolve_workers(&config, ResourceMode::Performance, 8),
+            8,
+            "automatic Performance workers use all measured usable cores"
+        );
+        assert_eq!(
+            resolve_workers(&config, ResourceMode::Yolo, 8),
+            8,
+            "automatic YOLO workers use all measured usable cores"
+        );
+    }
+
+    #[test]
+    fn queue_and_ram_budget_plan_enforces_standard_50_percent_and_uncaps_yolo() {
+        let _lock = crate::overrides::test_env_lock();
+        let _guard = memory_budget::enter_local_config(BudgetConfig::new(ResourceMode::Standard));
+        let host_32g = MemoryCapacity::new(32u64 << 30, 24u64 << 30, 0, 0, false);
+
+        // Standard mode enforces 50% of measured 32 GiB host RAM (16 GiB) and
+        // honors a configured queue_depth that fits within the budget.
+        let mut config = SequenceConfig::default();
+        config.queue_depth = 12;
+        let standard = ResolvedResources::resolve_with_capacity(&config, host_32g, 8);
+        assert_eq!(standard.mode, ResourceMode::Standard);
+        assert_eq!(standard.memory_budget_bytes(), Some(16u64 << 30));
+        assert_eq!(standard.workers, 4);
+        let plan = plan_export(&config, &standard, 64, 32, 20).expect("standard plan fits");
+        assert_eq!(plan.queue_mode, QueueMode::Bounded(12));
+        assert!(plan.reserved_bytes > 0);
+        assert!(plan.reserved_bytes <= (16u64 << 30));
+
+        // Tight RAM ceiling bounds the in-flight queue to stay inside the budget.
+        // For 256x256 frames (512 KiB/frame) with compression=0 (0 scratch):
+        // 1 worker uses 3 * 512 KiB = 1.5 MiB; under a 3 MiB budget, 1.5 MiB
+        // remains for the queue => at most 3 queued frames.
+        let mut tight = SequenceConfig::default();
+        tight.compression = 0;
+        tight.workers = 1;
+        tight.queue_depth = 16;
+        tight.memory_budget_mb = 3;
+        let tight_res = ResolvedResources::resolve_with_capacity(&tight, host_32g, 8);
+        assert_eq!(tight_res.memory_budget_bytes(), Some(3 * BYTES_PER_MIB));
+        let tight_plan = plan_export(&tight, &tight_res, 256, 256, 20).expect("tight plan fits");
+        assert_eq!(tight_plan.queue_mode, QueueMode::Bounded(3));
+        assert!(tight_plan.reserved_bytes <= 3 * BYTES_PER_MIB);
+
+        // A frame whose minimum working set exceeds the active RAM budget is
+        // refused cleanly in Standard mode, and succeeds uncapped in YOLO mode.
+        let mut too_small = SequenceConfig::default();
+        too_small.compression = 0;
+        too_small.memory_budget_mb = 1;
+        let small_res = ResolvedResources::resolve_with_capacity(&too_small, host_32g, 8);
+        let err = plan_export(&too_small, &small_res, 512, 512, 4)
+            .expect_err("512x512 frame working set exceeds 1 MiB Standard budget");
+        assert!(
+            err.contains("memory budget"),
+            "refusal explains the memory budget: {err}"
+        );
+
+        too_small.yolo = true;
+        let yolo_res = ResolvedResources::resolve_with_capacity(&too_small, host_32g, 8);
+        assert_eq!(yolo_res.mode, ResourceMode::Yolo);
+        assert_eq!(yolo_res.workers, 8);
+        assert_eq!(yolo_res.memory_budget_bytes(), None);
+        let yolo_plan =
+            plan_export(&too_small, &yolo_res, 512, 512, 4).expect("YOLO lifts memory and queue caps");
+        assert_eq!(yolo_plan.queue_mode, QueueMode::Unbounded);
+        assert_eq!(yolo_plan.memory_budget_bytes, None);
+        assert_eq!(yolo_plan.reserved_bytes, 0);
+    }
+
+    #[test]
+    fn queue_depth_and_memory_budget_mb_are_read_from_the_request() {
+        let mut fields = Map::new();
+        fields.insert("queue_depth".into(), json!(9));
+        fields.insert("memory_budget_mb".into(), json!(256));
+        fields.insert("yolo".into(), json!(true));
+        let config = config_from_request(&fields).expect("request fields parse");
+        assert_eq!(config.queue_depth, 9);
+        assert_eq!(config.memory_budget_mb, 256);
+        assert!(config.yolo);
     }
 }

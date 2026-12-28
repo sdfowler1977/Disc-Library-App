@@ -1422,12 +1422,16 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
     );
     assert_eq!(properties["sources"]["type"], json!("object"));
     assert_eq!(properties["timeline_text"]["format"], json!("multiline"));
+    assert_eq!(properties["queue_depth"]["type"], json!("integer"));
+    assert_eq!(properties["memory_budget_mb"]["type"], json!("integer"));
+    assert_eq!(properties["yolo"]["type"], json!("boolean"));
 
     let answer = server.call(
         "farbfeld_sequence",
         json!({
             "source": source.to_string_lossy(),
             "output": output.to_string_lossy(),
+            "queue_depth": 6,
         }),
     );
     let text = answer["content"]
@@ -1440,10 +1444,42 @@ fn the_served_surface_writes_the_farbfeld_sequence() {
         panic!("the answer is JSON: {e}: {text}");
     });
     assert_eq!(result["frames"], json!(FRAMES as u64));
+    assert_eq!(result["queue_depth"], json!(6));
+    assert_eq!(result["queue_uncapped"], json!(false));
+    assert_eq!(result["resource_mode"], json!("standard"));
+    assert!(
+        result["memory_budget_bytes"].as_u64().unwrap_or(0) > 0,
+        "Standard mode reports measured 50% RAM ceiling"
+    );
     assert_eq!(files_in(&output).len(), FRAMES, "the served export wrote its files");
 
     let file = read_farbfeld(&output.join("frame0001.ff"));
     assert_eq!(file.samples, fixture_samples(0), "the served export keeps every sample");
+
+    let yolo_output = root.join("out-yolo");
+    let yolo_answer = server.call(
+        "farbfeld_sequence",
+        json!({
+            "source": source.to_string_lossy(),
+            "output": yolo_output.to_string_lossy(),
+            "yolo": true,
+        }),
+    );
+    let yolo_text = yolo_answer["content"]
+        .as_array()
+        .expect("the yolo answer carries content")
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<String>();
+    let yolo_result: Value = serde_json::from_str(&yolo_text).unwrap_or_else(|e| {
+        panic!("the yolo answer is JSON: {e}: {yolo_text}");
+    });
+    assert_eq!(yolo_result["frames"], json!(FRAMES as u64));
+    assert_eq!(yolo_result["yolo"], json!(true));
+    assert_eq!(yolo_result["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_result["queue_uncapped"], json!(true));
+    assert_eq!(yolo_result["queue_depth"], json!(null));
+    assert_eq!(yolo_result["memory_budget_bytes"], json!(null));
 }
 
 #[test]
@@ -1557,6 +1593,9 @@ fn the_operations_widget_carries_the_farbfeld_sequence_control_and_a_valid_diges
         "digits",
         "overwrite",
         "workers",
+        "queue_depth",
+        "memory_budget_mb",
+        "yolo",
     ] {
         assert!(
             fields.contains(&field.to_owned()),
@@ -1574,5 +1613,128 @@ fn the_operations_widget_carries_the_farbfeld_sequence_control_and_a_valid_diges
     assert_eq!(
         declared, computed,
         "operations.dzv3 content_digest must match sha256 of canonical sorted-key JSON"
+    );
+}
+
+#[test]
+fn yolo_setting_ram_budget_and_configurable_queue_work_end_to_end() {
+    let scratch = Scratch::new("r16-yolo-ram-queue");
+    let root = scratch.path();
+    let data = scratch.data();
+    let source = root.join("source.mov");
+    write_uncompressed_rgba(&source, &fixture_pictures());
+
+    // 1. Registering and toggling farbfeld_sequence.yolo, queue_depth, and
+    // memory_budget_mb via CLI settings works and propagates to status.
+    let set_queue = cli_ok(&data, &["--settings-set", "farbfeld_sequence.queue_depth=5"]);
+    assert_eq!(set_queue["key"], json!("farbfeld_sequence.queue_depth"));
+    assert_eq!(set_queue["value"], json!(5));
+
+    let set_budget = cli_ok(
+        &data,
+        &["--settings-set", "farbfeld_sequence.memory_budget_mb=64"],
+    );
+    assert_eq!(
+        set_budget["key"],
+        json!("farbfeld_sequence.memory_budget_mb")
+    );
+    assert_eq!(set_budget["value"], json!(64));
+
+    let standard_status = farbfeld(&data, json!({"action": "status"}));
+    assert_eq!(standard_status["yolo"], json!(false));
+    assert_eq!(standard_status["resource_mode"], json!("standard"));
+    assert_eq!(standard_status["queue_depth"], json!(5));
+    assert_eq!(standard_status["queue_uncapped"], json!(false));
+    assert_eq!(standard_status["memory_budget_mb"], json!(64));
+    assert_eq!(
+        standard_status["memory_budget_bytes"],
+        json!(64u64 << 20)
+    );
+
+    // 2. Standard export honors configured queue_depth and explicit worker count
+    // without clamping.
+    let host_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let requested_workers = host_cores + 2;
+    let out_standard = root.join("out-standard");
+    let exported = farbfeld(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_standard.to_string_lossy(),
+            "workers": requested_workers,
+        }),
+    );
+    assert_eq!(exported["frames"], json!(FRAMES as u64));
+    assert_eq!(exported["workers"], json!(requested_workers));
+    assert_eq!(exported["queue_depth"], json!(5));
+    assert_eq!(exported["queue_uncapped"], json!(false));
+    assert_eq!(exported["resource_mode"], json!("standard"));
+    assert!(exported["reserved_bytes"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(files_in(&out_standard).len(), FRAMES);
+
+    // 3. Scoped RAM budget refusal: a tight resident ceiling refuses Standard
+    // export cleanly without writing any files, while YOLO lifts the cap.
+    let _ = cli_ok(
+        &data,
+        &["--settings-set", "farbfeld_sequence.memory_budget_mb=0"],
+    );
+    let _ = cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=4096"]);
+    let out_refused = root.join("out-refused");
+    let error = cli_fails(
+        &data,
+        &[
+            "--farbfeld-sequence",
+            &json!({
+                "source": source.to_string_lossy(),
+                "output": out_refused.to_string_lossy(),
+            })
+            .to_string(),
+        ],
+    );
+    assert!(
+        error.contains("memory budget"),
+        "tight RAM ceiling refuses Standard export cleanly: {error}"
+    );
+    assert!(
+        !out_refused.exists(),
+        "refused export under RAM budget writes no folder or files"
+    );
+
+    // Enabling farbfeld_sequence.yolo via settings registry lifts memory and
+    // queue caps and uses all available CPU cores when workers=0.
+    let set_yolo = cli_ok(&data, &["--settings-set", "farbfeld_sequence.yolo=true"]);
+    assert_eq!(set_yolo["key"], json!("farbfeld_sequence.yolo"));
+    assert_eq!(set_yolo["value"], json!(true));
+
+    let yolo_status = farbfeld(&data, json!({"action": "status"}));
+    assert_eq!(yolo_status["yolo"], json!(true));
+    assert_eq!(yolo_status["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_status["queue_uncapped"], json!(true));
+    assert_eq!(yolo_status["memory_budget_bytes"], json!(null));
+    assert_eq!(yolo_status["effective_workers"], json!(host_cores));
+
+    let out_yolo = root.join("out-yolo");
+    let yolo_exported = farbfeld(
+        &data,
+        json!({
+            "source": source.to_string_lossy(),
+            "output": out_yolo.to_string_lossy(),
+        }),
+    );
+    assert_eq!(yolo_exported["frames"], json!(FRAMES as u64));
+    assert_eq!(yolo_exported["yolo"], json!(true));
+    assert_eq!(yolo_exported["resource_mode"], json!("yolo"));
+    assert_eq!(yolo_exported["queue_uncapped"], json!(true));
+    assert_eq!(yolo_exported["queue_depth"], json!(null));
+    assert_eq!(yolo_exported["memory_budget_bytes"], json!(null));
+    assert_eq!(yolo_exported["workers"], json!(host_cores));
+    assert_eq!(files_in(&out_yolo).len(), FRAMES);
+    let first = read_farbfeld(&out_yolo.join("frame0001.ff"));
+    assert_eq!(
+        first.samples,
+        fixture_samples(0),
+        "YOLO export writes identical lossless samples"
     );
 }
