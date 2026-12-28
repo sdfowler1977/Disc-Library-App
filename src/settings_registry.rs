@@ -5249,6 +5249,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"amount":1,"radius":1,"threshold":0}"#,
     ),
     (
+        "auto_reframe",
+        "Reframe a picture to another shape while keeping the subject in view (source, output, aspect, fill, container, tracking speed, smoothing, safe margin, output dimensions, bitrate, blur radius, detector tuning, keyframes)",
+        r#"{}"#,
+    ),
+    (
         "chroma_key",
         "Chroma, luma and spill keying (source, output, key_color, space, similarity, smoothness, choke, feather, preview, workers, bitrate_kbps)",
         "{}",

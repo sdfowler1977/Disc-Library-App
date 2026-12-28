@@ -153,6 +153,8 @@ pub mod media_pipeline {
     pub mod ps;
     #[path = "quality.rs"]
     pub mod quality;
+    #[path = "reframe.rs"]
+    pub mod reframe;
     #[path = "scale.rs"]
     pub mod scale;
     #[path = "source.rs"]
