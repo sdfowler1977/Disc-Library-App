@@ -1,8 +1,11 @@
 //! Caller-facing interfaces used by the desktop, command, and integration surfaces.
 extern crate self as disc_library;
 pub mod capture_playbooks;
+pub mod replay_buffer;
+pub mod capture_tray_replay;
 pub mod recording_pause;
 pub mod transport_srt;
+pub mod transport_rist;
 pub mod stream;
 pub mod hotkey_macros;
 pub mod layout_scaling;
@@ -13,6 +16,7 @@ pub mod projector_limits;
 pub mod denoise_grain;
 pub mod streaming_outputs;
 pub mod stream_health;
+pub mod jpeg2000;
 pub mod capture_studio_widgets;
 pub mod hdr_replay_widgets;
 pub mod monitor_picker;
@@ -35,6 +39,8 @@ pub mod tape_media;
 pub mod vhs_restore;
 pub mod vhs_tbc;
 pub mod live_chapter_markers;
+pub mod midi_control;
+pub mod midi_file;
 pub mod media_organizer;
 pub mod media_hub;
 pub mod motion_graphics;
@@ -45,6 +51,7 @@ pub mod audio_track_splitter;
 pub mod radio_recorder;
 pub mod broadcast_capture;
 pub mod captions_engine;
+pub mod cd_rip;
 pub mod disc_mastering;
 pub mod disc_filesystem;
 pub mod hevc_av1;
@@ -52,6 +59,7 @@ pub mod hdr_color;
 pub mod color_scopes;
 pub mod overrides;
 pub mod pgs_subtitles;
+pub mod premiere_ingest;
 #[path = "legacy_footage"]
 mod hevc_root {
     pub mod hevc;
@@ -83,6 +91,8 @@ pub mod media_pipeline {
     pub mod containers;
     #[path = "deinterlace.rs"]
     pub mod deinterlace;
+    #[path = "dv.rs"]
+    pub mod dv;
     #[path = "ffv1.rs"]
     pub mod ffv1;
     #[path = "flv1.rs"]

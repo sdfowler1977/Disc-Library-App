@@ -331,6 +331,453 @@ fn format_crash_safe_recover_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_radio_recorder_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            let stations = response["stations_count"].as_u64().unwrap_or(0);
+            let schedules = response["schedules_count"].as_u64().unwrap_or(0);
+            let active = response["active_schedules"].as_u64().unwrap_or(0);
+            let due = response["due_schedules"].as_u64().unwrap_or(0);
+            let wishlist = response["wishlist_count"].as_u64().unwrap_or(0);
+            let history = response["history_count"].as_u64().unwrap_or(0);
+            let fmt = response["output_format"].as_str().unwrap_or("source");
+            let dir = response["default_output_dir"].as_str().unwrap_or("");
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let sched_active = response["scheduler"]["active"].as_bool().unwrap_or(false);
+            let sched_label = if sched_active {
+                let ms = response["scheduler"]["poll_interval_ms"].as_u64().unwrap_or(0);
+                format!("active ({}s)", (ms / 1000).max(1))
+            } else {
+                "manual/standby".to_owned()
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Radio recorder  ·  Stations: {stations}  ·  Schedules: {schedules} ({active} active, {due} due)"),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Wishlist: {wishlist}  ·  History: {history}  ·  Format: {fmt}  ·  Mode: {mode}  ·  Auto: {sched_label}"),
+            );
+            if !dir.is_empty() {
+                push_wrapped(&mut lines, format!("Output folder: {dir}"));
+            }
+        }
+        "stations_list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Saved stations: {count}"));
+            if let Some(arr) = response["stations"].as_array() {
+                for st in arr.iter().take(12) {
+                    let id = st["id"].as_str().unwrap_or("");
+                    let name = st["name"].as_str().unwrap_or("");
+                    let genre = st["genre"].as_str().unwrap_or("");
+                    let url = st["url"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("{name} [{id}] ({genre}) — {url}"));
+                }
+            }
+        }
+        "station_add" => {
+            let st = &response["station"];
+            let name = st["name"].as_str().unwrap_or("Station");
+            let id = st["id"].as_str().unwrap_or("");
+            let genre = st["genre"].as_str().unwrap_or("");
+            let url = st["url"].as_str().unwrap_or("");
+            let total = response["stations_count"].as_u64().unwrap_or(0);
+            let genre_tag = if genre.is_empty() { String::new() } else { format!(" ({genre})") };
+            push_wrapped(
+                &mut lines,
+                format!("Saved station: {name} [{id}]{genre_tag}  ·  Total stations: {total}"),
+            );
+            if !url.is_empty() {
+                push_wrapped(&mut lines, format!("Stream URL: {url}"));
+            }
+        }
+        "station_remove" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let total = response["stations_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Removed station [{id}]  ·  Remaining stations: {total}"),
+            );
+        }
+        "record_station" => {
+            let name = response["station_name"].as_str().unwrap_or("Radio");
+            let tracks = response["tracks_written"].as_u64().unwrap_or(0);
+            let bytes = response["total_audio_bytes"].as_u64().unwrap_or(0);
+            let wl = response["wishlist_matches"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recorded {name}  ·  Tracks: {tracks}  ·  Audio: {}  ·  Wishlist hits: {wl}",
+                    format_byte_count(bytes)
+                ),
+            );
+            if let Some(arr) = response["tracks"].as_array() {
+                for t in arr.iter().take(8) {
+                    let title = t["title"].as_str().unwrap_or("Track");
+                    let path = t["path"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("Track: {title} -> {path}"));
+                }
+            }
+        }
+        "record_multi" => {
+            let req = response["requested"].as_u64().unwrap_or(0);
+            let ok = response["succeeded"].as_u64().unwrap_or(0);
+            let fail = response["failed"].as_u64().unwrap_or(0);
+            let par = response["parallel_limit"].as_u64().unwrap_or(1);
+            push_wrapped(
+                &mut lines,
+                format!("Multi-station capture: {ok}/{req} succeeded ({fail} failed, parallel limit {par})"),
+            );
+        }
+        "wishlist_list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Radio wishlist items: {count}"));
+            if let Some(arr) = response["items"].as_array() {
+                for item in arr.iter().take(12) {
+                    let id = item["id"].as_str().unwrap_or("");
+                    let query = item["query"].as_str().unwrap_or("");
+                    let hits = item["match_count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("{query} [{id}] — {hits} match(es)"));
+                }
+            }
+        }
+        "wishlist_add" => {
+            let item = &response["item"];
+            let id = item["id"].as_str().unwrap_or("");
+            let query = item["query"].as_str().unwrap_or("");
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Added wishlist rule: {query} [{id}]  ·  Total rules: {total}"),
+            );
+        }
+        "wishlist_remove" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Removed wishlist rule [{id}]  ·  Remaining: {total}"),
+            );
+        }
+        "schedule_list" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Scheduled radio recordings: {count}"));
+            if let Some(arr) = response["schedules"].as_array() {
+                for sc in arr.iter().take(12) {
+                    let name = sc["name"].as_str().unwrap_or("");
+                    let rec = sc["recurrence"].as_str().unwrap_or("once");
+                    let next = sc["next_run_utc"].as_str().unwrap_or("");
+                    let dur = sc["duration_seconds"].as_u64().unwrap_or(0);
+                    let on = if sc["enabled"].as_bool().unwrap_or(false) { "on" } else { "off" };
+                    push_wrapped(&mut lines, format!("{name} ({rec}, {dur}s, {on}) — next {next}"));
+                }
+            }
+        }
+        "schedule_add" => {
+            let sc = &response["schedule"];
+            let name = sc["name"].as_str().unwrap_or("Schedule");
+            let id = sc["id"].as_str().unwrap_or("");
+            let rec = sc["recurrence"].as_str().unwrap_or("once");
+            let next = sc["next_run_utc"].as_str().unwrap_or("");
+            let dur = sc["duration_seconds"].as_u64().unwrap_or(0);
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Saved radio schedule: {name} [{id}] ({rec}, {dur}s)  ·  Total: {total}"),
+            );
+            if !next.is_empty() {
+                push_wrapped(&mut lines, format!("Next run (UTC): {next}"));
+            }
+        }
+        "schedule_remove" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let total = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Removed radio schedule [{id}]  ·  Remaining: {total}"),
+            );
+        }
+        "schedule_run_due" => {
+            let ran = response["executed_count"].as_u64().unwrap_or(0);
+            let ok = response["succeeded"].as_u64().unwrap_or(0);
+            let fail = response["failed"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Due schedules executed: {ran}  ·  Succeeded: {ok}  ·  Failed: {fail}"),
+            );
+        }
+        "history" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Recorded track history: {count}"));
+            if let Some(arr) = response["entries"].as_array() {
+                for e in arr.iter().take(10) {
+                    let st = e["station_name"].as_str().unwrap_or("");
+                    let title = e["title"].as_str().unwrap_or("");
+                    let ts = e["recorded_utc"].as_str().unwrap_or("");
+                    push_wrapped(&mut lines, format!("{ts}  ·  {st}: {title}"));
+                }
+            }
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Radio recorder action completed: {other}"));
+        }
+    }
+    lines
+}
+
+fn format_podcast_manager_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("status");
+    match action {
+        "status" => {
+            let subs = response["subscriptions_count"].as_u64().unwrap_or(0);
+            let eps = response["total_episodes"].as_u64().unwrap_or(0);
+            let dl = response["downloaded_episodes"].as_u64().unwrap_or(0);
+            let due = response["due_refreshes"].as_u64().unwrap_or(0);
+            let poll = response["poll_interval_minutes"].as_u64().unwrap_or(60);
+            let fmt = response["output_format"].as_str().unwrap_or("source");
+            let sched_active = response["scheduler"]["active"].as_bool().unwrap_or(false);
+            let sched_label = if sched_active {
+                let ms = response["scheduler"]["poll_interval_ms"].as_u64().unwrap_or(0);
+                format!("active ({}s)", (ms / 1000).max(1))
+            } else {
+                "manual/standby".to_owned()
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Podcast manager  ·  Subscriptions: {subs}  ·  Episodes: {eps} ({dl} downloaded)  ·  Due polls: {due}"),
+            );
+            push_wrapped(
+                &mut lines,
+                format!("Default poll: {poll} min  ·  Format: {fmt}  ·  Auto: {sched_label}"),
+            );
+        }
+        "list_subscriptions" => {
+            let count = response["count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Podcast subscriptions: {count}"));
+            if let Some(arr) = response["subscriptions"].as_array() {
+                for s in arr.iter().take(12) {
+                    let id = s["id"].as_str().unwrap_or("");
+                    let title = s["title"].as_str().unwrap_or("");
+                    let eps = s["episodes_count"].as_u64().unwrap_or(0);
+                    let dl = s["downloaded_count"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("{title} [{id}] — {eps} episodes ({dl} saved)"));
+                }
+            }
+        }
+        "subscribe" => {
+            let id = response["subscription_id"].as_str().unwrap_or("");
+            let title = response["title"].as_str().unwrap_or("");
+            let eps = response["episodes_count"].as_u64().unwrap_or(0);
+            push_wrapped(&mut lines, format!("Subscribed: {title} [{id}]  ·  Episodes: {eps}"));
+        }
+        "unsubscribe" => {
+            let id = response["removed_id"].as_str().unwrap_or("");
+            let left = response["subscriptions_count"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Unsubscribed [{id}] (downloaded files preserved)  ·  Remaining feeds: {left}"),
+            );
+        }
+        "refresh" => {
+            let count = response["refreshed_count"].as_u64().unwrap_or(0);
+            let new_eps = response["new_episodes_total"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Refreshed {count} feed(s)  ·  New episodes found: {new_eps}"),
+            );
+        }
+        "episodes" => {
+            let title = response["title"].as_str().unwrap_or("Podcast");
+            let count = response["count"].as_u64().unwrap_or(0);
+            let total = response["total"].as_u64().unwrap_or(count);
+            push_wrapped(&mut lines, format!("{title}  ·  Showing {count} of {total} episodes"));
+            if let Some(arr) = response["episodes"].as_array() {
+                for (i, ep) in arr.iter().take(10).enumerate() {
+                    let etitle = ep["title"].as_str().unwrap_or("Episode");
+                    let saved = if ep["local_path"].as_str().is_some_and(|p| !p.is_empty()) {
+                        "saved"
+                    } else {
+                        "remote"
+                    };
+                    push_wrapped(&mut lines, format!("#{i} {etitle} ({saved})"));
+                }
+            }
+        }
+        "download_episode" => {
+            let title = response["episode_title"].as_str().unwrap_or("");
+            let path = response["path"].as_str().unwrap_or("");
+            let bytes = response["bytes"].as_u64().unwrap_or(0);
+            let fmt = response["format"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Downloaded: {title} ({fmt}, {}) -> {path}", format_byte_count(bytes)),
+            );
+        }
+        "schedule_set" => {
+            let title = response["title"].as_str().unwrap_or("Podcast");
+            let poll = response["poll_interval_minutes"].as_u64().unwrap_or(60);
+            let auto_dl = if response["auto_download"].as_bool().unwrap_or(false) { "on" } else { "off" };
+            let next = response["next_refresh_utc"].as_str().unwrap_or("");
+            push_wrapped(
+                &mut lines,
+                format!("Podcast schedule updated: {title}  ·  Poll: {poll} min  ·  Auto-download: {auto_dl}"),
+            );
+            if !next.is_empty() {
+                push_wrapped(&mut lines, format!("Next poll (UTC): {next}"));
+            }
+        }
+        "schedule_run_due" => {
+            let ran = response["executed_count"].as_u64().unwrap_or(0);
+            let dl = response["total_downloaded"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("Due podcast polls run: {ran}  ·  Episodes downloaded: {dl}"),
+            );
+        }
+        other => {
+            push_wrapped(&mut lines, format!("Podcast manager action completed: {other}"));
+        }
+    }
+    lines
+}
+
+fn format_recording_recovery_prompt_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let audio_summary = |value: u64| {
+        if value == 1 {
+            "  ·  1 audio track".to_owned()
+        } else {
+            format!("  ·  {value} audio tracks")
+        }
+    };
+    match response["action"].as_str().unwrap_or("list") {
+        "list" => {
+            let recordings = response["recordings"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if let Some(warnings) = response["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(OperationValue::as_str) {
+                    push_wrapped(&mut lines, format!("Warning: {warning}"));
+                }
+            }
+            if recordings.is_empty() {
+                push_wrapped(&mut lines, "No unfinished recordings found");
+            } else {
+                let noun = if recordings.len() == 1 { "recording" } else { "recordings" };
+                push_wrapped(&mut lines, format!("{} unfinished {noun}", recordings.len()));
+            }
+            for recording in recordings {
+                let path = recording["path"].as_str().unwrap_or("(recording)");
+                let container = recording["container"].as_str().unwrap_or("?");
+                let state = recording["state"].as_str().unwrap_or("?");
+                let size = recording["size_bytes"].as_u64().unwrap_or(0);
+                let duration = recording["duration_ms"].as_u64().unwrap_or(0);
+                let audio = recording["audio_tracks"].as_u64().unwrap_or(0);
+                let state_label = match state {
+                    "partial" => "Partial",
+                    "uncertain_completion" => "Completion uncertain",
+                    other => other,
+                };
+                let journal_note = if recording["orphan"].as_bool().unwrap_or(false) {
+                    "  ·  Found by folder scan"
+                } else {
+                    ""
+                };
+                push_wrapped(&mut lines, format!("File: {path}"));
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "State: {state_label}  ·  Container: {container}  ·  Size: {}  ·  Duration: {} ({duration} ms){}{journal_note}",
+                        format_byte_count(size),
+                        format_duration_ms(duration),
+                        audio_summary(audio),
+                    ),
+                );
+                if let Some(tracks) = recording["tracks"].as_array() {
+                    for (idx, track) in tracks.iter().enumerate() {
+                        let kind = track["kind"].as_str().unwrap_or("?");
+                        let codec = track["codec"].as_str().unwrap_or("?");
+                        let language = track["language"].as_str().unwrap_or("");
+                        let samples = track["samples"].as_u64().unwrap_or(0);
+                        let language_note = if language.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  ·  language {language}")
+                        };
+                        push_wrapped(
+                            &mut lines,
+                            format!("Track {}: {kind} {codec}  ·  {samples} sample(s){language_note}", idx + 1),
+                        );
+                    }
+                }
+            }
+        }
+        "recover" => {
+            let path = response["path"].as_str().unwrap_or("(recording)");
+            let recovered = response["recovered"].as_bool().unwrap_or(false);
+            let verified = response["verified"].as_bool().unwrap_or(false);
+            let container = response["container"].as_str().unwrap_or("?");
+            let state = response["state"].as_str().unwrap_or("?");
+            let size = response["size_bytes"].as_u64().unwrap_or(0);
+            let duration = response["duration_ms"].as_u64().unwrap_or(0);
+            let audio = response["audio_tracks"].as_u64().unwrap_or(0);
+            let dropped = response["dropped_bytes"].as_u64().unwrap_or(0);
+            let dropped_note = if dropped > 0 {
+                format!("  ·  Dropped: {}", format_byte_count(dropped))
+            } else {
+                String::new()
+            };
+            push_wrapped(&mut lines, format!("File: {path}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "Recovery: {}  ·  Verified: {verified}  ·  Container: {container}  ·  State: {state}  ·  Size: {}  ·  Duration: {} ({duration} ms){}{}",
+                    if recovered {
+                        "Recovered"
+                    } else {
+                        "File unchanged"
+                    },
+                    format_byte_count(size),
+                    format_duration_ms(duration),
+                    audio_summary(audio),
+                    dropped_note,
+                ),
+            );
+            if let Some(note) = response["container_note"].as_str() {
+                push_wrapped(&mut lines, note);
+            }
+        }
+        "keep_partial" => {
+            let path = response["path"].as_str().unwrap_or("(recording)");
+            let size = response["size_bytes"].as_u64().unwrap_or(0);
+            push_wrapped(
+                &mut lines,
+                format!("File: {path}  ·  Kept exactly as it is  ·  Size: {}", format_byte_count(size)),
+            );
+        }
+        "discard" => {
+            let path = response["path"].as_str().unwrap_or("(recording)");
+            let review = response["review_path"].as_str().unwrap_or("(review area)");
+            push_wrapped(&mut lines, format!("File: {path}"));
+            push_wrapped(&mut lines, format!("Moved to the review area: {review}"));
+        }
+        "restore" => {
+            let review = response["path"].as_str().unwrap_or("(review area)");
+            let restored_to = response["restored_to"].as_str().unwrap_or("(original path)");
+            push_wrapped(
+                &mut lines,
+                format!("Restored {review} back to {restored_to}"),
+            );
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_recording_pause_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     for line in crate::recording_pause::format_operation_lines(response) {
@@ -1561,6 +2008,17 @@ fn format_stream_health_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+/// Turn a JPEG 2000 / Motion JPEG 2000 result into contract-bound lines for
+/// the Operations panel via `widget.disc-library.jpeg2000-codec` (`jpeg2000_widgets`).
+fn format_jpeg2000_lines(response: &OperationValue) -> Vec<String> {
+    let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_operation_json(response);
+    let mut lines = Vec::new();
+    for line in view.render_lines() {
+        push_wrapped(&mut lines, line);
+    }
+    lines
+}
+
 /// Turn a chapter marker result into the lines the operations page shows.
 fn format_live_chapter_marker_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
@@ -2536,6 +2994,205 @@ fn format_output_projector_lines(response: &OperationValue) -> Vec<String> {
     lines
 }
 
+fn format_cd_rip_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            if let Some(formats) = response["output_formats"].as_array() {
+                let summary = formats
+                    .iter()
+                    .filter_map(OperationValue::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                push_wrapped(&mut lines, format!("Output formats: {summary}"));
+            }
+            let summary = format!(
+                "{}  ·  {}  ·  {} Hz / {} ch  ·  tags {}  ·  track sheet {}  ·  {} ({}x verify, {} rereads, jitter {}, block {} / transfer {} frames)",
+                response["output_format"].as_str().unwrap_or("flac"),
+                response["name_template"].as_str().unwrap_or(""),
+                response["sample_rate"].as_u64().unwrap_or(0),
+                response["channels"].as_u64().unwrap_or(0),
+                if response["write_tags"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                if response["write_track_sheet"].as_bool().unwrap_or(false) { "on" } else { "off" },
+                response["extraction_mode"].as_str().unwrap_or("secure"),
+                response["verify_reads"].as_u64().unwrap_or(2),
+                response["max_rereads"].as_u64().unwrap_or(8),
+                if response["jitter_correction"].as_bool().unwrap_or(true) { "on" } else { "off" },
+                response["block_frames"].as_u64().unwrap_or(75),
+                response["transfer_frames"].as_u64().unwrap_or(26),
+            );
+            push_wrapped(&mut lines, summary);
+            let layout = response["library_layout"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Library layout: {layout}"));
+        }
+        "drives" => {
+            let drives = response["drives"].as_array().cloned().unwrap_or_default();
+            if drives.is_empty() {
+                push_wrapped(&mut lines, "No optical drives found");
+            } else {
+                push_wrapped(&mut lines, format!("{} optical drive(s):", drives.len()));
+                for drive in &drives {
+                    push_wrapped(
+                        &mut lines,
+                        format!("  {}", drive["path"].as_str().unwrap_or("—")),
+                    );
+                }
+            }
+        }
+        "inspect" => {
+            let summary = format!(
+                "{}  ·  {}  ·  {} track(s)  ·  {}",
+                response["album"].as_str().unwrap_or("—"),
+                response["artist"].as_str().unwrap_or("—"),
+                response["tracks"].as_array().map_or(0, Vec::len),
+                format_duration_ms(response["duration_ms"].as_u64().unwrap_or(0)),
+            );
+            push_wrapped(&mut lines, summary);
+            let source = response["source"].as_str().unwrap_or("");
+            let kind = response["source_kind"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Source: {source}  ·  {kind}"));
+            let cd_text = &response["cd_text"];
+            if cd_text["present"].as_bool().unwrap_or(false) {
+                push_wrapped(
+                    &mut lines,
+                    format!(
+                        "CD-TEXT: {} pack(s)  ·  {}",
+                        cd_text["pack_count"].as_u64().unwrap_or(0),
+                        cd_text["convention"].as_str().unwrap_or("mmc"),
+                    ),
+                );
+            } else {
+                let reason = cd_text["reason"].as_str().unwrap_or("the disc carries none");
+                push_wrapped(&mut lines, format!("CD-TEXT: none  ·  {reason}"));
+            }
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let number = track["number"].as_u64().unwrap_or(0);
+                    let title = track["title"].as_str().unwrap_or("");
+                    let performer = track["performer"].as_str().unwrap_or("");
+                    let start = track["start_msf"].as_str().unwrap_or("");
+                    let end = track["end_msf"].as_str().unwrap_or("");
+                    push_wrapped(
+                        &mut lines,
+                        format!("Track {number}: {title}  ·  {performer}  ·  {start}-{end}"),
+                    );
+                }
+            }
+        }
+        "cdtext" => {
+            let cd_text = &response["cd_text"];
+            if !cd_text["present"].as_bool().unwrap_or(false) {
+                let reason = cd_text["reason"].as_str().unwrap_or("the disc carries none");
+                push_wrapped(&mut lines, format!("No CD-TEXT  ·  {reason}"));
+                return lines;
+            }
+            let summary = format!(
+                "{} pack(s)  ·  {}  ·  tracks {}-{}",
+                cd_text["pack_count"].as_u64().unwrap_or(0),
+                cd_text["convention"].as_str().unwrap_or("mmc"),
+                cd_text["first_track"].as_u64().unwrap_or(0),
+                cd_text["last_track"].as_u64().unwrap_or(0),
+            );
+            push_wrapped(&mut lines, summary);
+            if let Some(packs) = cd_text["packs"].as_array() {
+                for pack in packs {
+                    let kind = pack["kind"].as_str().unwrap_or("");
+                    let track = pack["track"].as_u64().unwrap_or(0);
+                    let text = pack["text"].as_str().unwrap_or("");
+                    let valid = pack["checkword_valid"].as_bool().unwrap_or(false);
+                    push_wrapped(
+                        &mut lines,
+                        format!(
+                            "Pack {kind}  ·  track {track}  ·  {}",
+                            if valid { text.to_owned() } else { format!("{text} (bad checkword)") }
+                        ),
+                    );
+                }
+            }
+        }
+        "rip" => {
+            let rip_status = response["status"].as_str().unwrap_or("completed");
+            let failed = response["failed"].as_u64().unwrap_or(0);
+            let summary = format!(
+                "{}  ·  {}  ·  {} ({} written, {} failed)  ·  {} as {}",
+                response["album"].as_str().unwrap_or("—"),
+                response["artist"].as_str().unwrap_or("—"),
+                rip_status,
+                response["written"].as_u64().unwrap_or(0),
+                failed,
+                format_byte_count(response["bytes"].as_u64().unwrap_or(0)),
+                response["output_format"].as_str().unwrap_or("flac"),
+            );
+            push_wrapped(&mut lines, summary);
+            push_wrapped(
+                &mut lines,
+                format!("Library folder: {}", response["output_dir"].as_str().unwrap_or("")),
+            );
+            if let Some(sec) = response.get("secure_extraction").and_then(|v| v.as_object()) {
+                let requested = sec.get("transfer_frames").and_then(OperationValue::as_u64);
+                let effective = sec
+                    .get("effective_transfer_frames")
+                    .and_then(OperationValue::as_u64);
+                if let (Some(req), Some(eff)) = (requested, effective) {
+                    if eff < req {
+                        let reductions = sec
+                            .get("constraint_reductions")
+                            .and_then(OperationValue::as_u64)
+                            .unwrap_or(0);
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Drive transfer size: requested {req} frames, driver limited to {eff} frames ({reductions} adjustment(s))"
+                            ),
+                        );
+                    }
+                }
+            }
+            if let Some(tracks) = response["tracks"].as_array() {
+                for track in tracks {
+                    let number = track["number"].as_u64().unwrap_or(0);
+                    let title = track["title"].as_str().unwrap_or("");
+                    let track_status = track["status"].as_str().unwrap_or("completed");
+                    if track_status == "failed" {
+                        let reason = track["error"].as_str().unwrap_or("read failed");
+                        push_wrapped(
+                            &mut lines,
+                            format!("Track {number}: {title}  ·  FAILED: {reason}"),
+                        );
+                    } else {
+                        let output = track["output"].as_str().unwrap_or("");
+                        let secure_note = track.get("secure").and_then(|s| s.as_object()).map(|s| {
+                            let mode = s.get("mode").and_then(OperationValue::as_str).unwrap_or("secure");
+                            let verified = s.get("verified").and_then(OperationValue::as_bool).unwrap_or(false);
+                            let verification = if verified { "verified" } else { "unverified" };
+                            let rereads = s.get("rereads").and_then(OperationValue::as_u64).unwrap_or(0);
+                            let jitter = s.get("jitter_corrections").and_then(OperationValue::as_u64).unwrap_or(0);
+                            format!("  ·  {mode} ({verification}), rereads {rereads}, jitter {jitter}")
+                        }).unwrap_or_default();
+                        push_wrapped(
+                            &mut lines,
+                            format!(
+                                "Track {number}: {title}  ·  {}{secure_note}",
+                                format_byte_count(track["bytes"].as_u64().unwrap_or(0))
+                            ),
+                        );
+                        push_wrapped(&mut lines, format!("  {output}"));
+                    }
+                }
+            }
+            if let Some(sheet) = response["track_sheet"].as_str().filter(|s| !s.is_empty()) {
+                let status = response["track_sheet_status"].as_str().unwrap_or("written");
+                push_wrapped(&mut lines, format!("Track sheet ({status}): {sheet}"));
+            } else if let Some(err) = response["track_sheet_error"].as_str().filter(|s| !s.is_empty()) {
+                let status = response["track_sheet_status"].as_str().unwrap_or("failed");
+                push_wrapped(&mut lines, format!("Track sheet ({status}): {err}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
 fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
     let mut lines = Vec::new();
     match response["action"].as_str().unwrap_or("") {
@@ -2641,6 +3298,152 @@ fn format_audio_track_splitter_lines(response: &OperationValue) -> Vec<String> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 push_wrapped(&mut lines, format!("Codec formats: {summary}"));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
+/// The lines the Premiere ingest panel shows after a run.
+fn format_premiere_ingest_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    match response["action"].as_str().unwrap_or("") {
+        "status" => {
+            let codecs = response["codecs"].as_array().map_or(0, Vec::len);
+            let presets = response["presets"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!("Premiere ingest: {codecs} codec(s)  ·  {presets} preset(s)"),
+            );
+            let mode = response["resource_mode"].as_str().unwrap_or("standard");
+            let workers = response["workers"].as_u64().unwrap_or(0);
+            let mkv_limit = if response["mkv_metadata_limit_lifted"]
+                .as_bool()
+                .unwrap_or(false)
+            {
+                "uncapped".to_owned()
+            } else {
+                format!(
+                    "{} bytes",
+                    response["mkv_metadata_limit_bytes"].as_u64().unwrap_or(0)
+                )
+            };
+            push_wrapped(
+                &mut lines,
+                format!("Resource mode: {mode}  ·  {workers} worker(s)  ·  MKV metadata: {mkv_limit}"),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "analyze" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Analyzed: {input}"));
+            let rate = if response["variable_frame_rate"].as_bool().unwrap_or(false) {
+                "variable frame rate"
+            } else {
+                "constant frame rate"
+            };
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {} frames",
+                    response["container"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}  ·  {:.1}s",
+                    rate,
+                    response["nominal_frame_rate"].as_str().unwrap_or(""),
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                ),
+            );
+        }
+        "plan" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Planned: {input}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} output frames  ·  {} dropped  ·  {} duplicated",
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                    response["dropped_frames"].as_u64().unwrap_or(0),
+                    response["duplicated_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(note) = response["note"].as_str().filter(|s| !s.is_empty()) {
+                push_wrapped(&mut lines, note.to_owned());
+            }
+        }
+        "render" | "proxy" => {
+            let output = response["output"].as_str().unwrap_or("");
+            let label = if response["action"].as_str() == Some("proxy") {
+                "Proxy"
+            } else {
+                "Rendered"
+            };
+            push_wrapped(&mut lines, format!("{label}: {output}"));
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {}x{}  ·  {}  ·  {} frames",
+                    response["codec_label"].as_str().unwrap_or(""),
+                    response["width"].as_u64().unwrap_or(0),
+                    response["height"].as_u64().unwrap_or(0),
+                    response["frame_rate"].as_str().unwrap_or(""),
+                    response["output_frames"].as_u64().unwrap_or(0),
+                ),
+            );
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{:.1}s  ·  {} kbps  ·  {} bit  ·  {} bytes",
+                    response["duration_ms"].as_u64().unwrap_or(0) as f64 / 1000.0,
+                    response["bitrate_kbps"].as_u64().unwrap_or(0),
+                    response["bit_depth"].as_u64().unwrap_or(0),
+                    response["bytes"].as_u64().unwrap_or(0),
+                ),
+            );
+            if let Some(path) = response["proxy"]["output"].as_str() {
+                push_wrapped(&mut lines, format!("Linked proxy · {path}"));
+            }
+            if let Some(directory) = response["stems"]["output_dir"].as_str() {
+                let count = response["stems"]["files"].as_array().map_or(0, Vec::len);
+                push_wrapped(&mut lines, format!("{count} WAV files · {directory}"));
+            }
+            if response["action"].as_str() == Some("proxy") {
+                push_wrapped(
+                    &mut lines,
+                    format!("Scale: {}", response["proxy_scale"].as_str().unwrap_or("")),
+                );
+            }
+        }
+        "split" => {
+            let input = response["input"].as_str().unwrap_or("");
+            push_wrapped(&mut lines, format!("Split: {input}"));
+            let files = response["files"].as_array().map_or(0, Vec::len);
+            push_wrapped(
+                &mut lines,
+                format!(
+                    "{}  ·  {} track(s)  ·  {} file(s)",
+                    response["layout"].as_str().unwrap_or(""),
+                    response["tracks"].as_u64().unwrap_or(0),
+                    files,
+                ),
+            );
+            if let Some(list) = response["files"].as_array() {
+                for file in list {
+                    let name = file["file"].as_str().unwrap_or("");
+                    let channels = file["channels"].as_u64().unwrap_or(0);
+                    push_wrapped(&mut lines, format!("  {name}  ·  {channels} channel(s)"));
+                }
             }
         }
         _ => {}
@@ -3579,6 +4382,102 @@ fn streaming_target_line(target: &OperationValue) -> String {
         "  ·  no stream key"
     };
     format!("{name} ({id})  ·  {protocol}  ·  {state}{enabled}{key}")
+}
+
+fn format_transport_rist_lines(response: &OperationValue) -> Vec<String> {
+    let mut lines = Vec::new();
+    let action = response["action"].as_str().unwrap_or("inspect");
+    let profile = response["profile"]
+        .as_str()
+        .or_else(|| response["config"]["profile"].as_str())
+        .unwrap_or("main");
+    let enc = response["encryption"]
+        .as_str()
+        .or_else(|| response["config"]["encryption"].as_str())
+        .unwrap_or("none");
+    push_wrapped(
+        &mut lines,
+        format!("RIST {action}  ·  profile: {profile}  ·  encryption: {enc}"),
+    );
+    if let Some(cfg) = response["config"].as_object() {
+        let buf = cfg.get("buffer_ms").and_then(OperationValue::as_u64).unwrap_or(200);
+        let mtu = cfg.get("mtu").and_then(OperationValue::as_u64).unwrap_or(1316);
+        let tunnel = cfg
+            .get("tunnel_mode")
+            .and_then(OperationValue::as_str)
+            .unwrap_or("reduced_overhead");
+        let nack = cfg
+            .get("nack_mode")
+            .and_then(OperationValue::as_str)
+            .unwrap_or("range");
+        push_wrapped(
+            &mut lines,
+            format!("Buffer: {buf} ms  ·  MTU: {mtu} B  ·  Tunnel: {tunnel}  ·  NACK: {nack}"),
+        );
+    }
+    if let Some(reachable) = response["reachable"].as_bool() {
+        let status = if reachable { "reachable" } else { "unreachable" };
+        let responses = response["responses_received"].as_u64().unwrap_or(0);
+        let rtt_str = match response["rtt_ms"].as_f64() {
+            Some(ms) => format!("{ms:.2} ms"),
+            None => "unknown".to_string(),
+        };
+        let elapsed = response["elapsed_ms"].as_f64().unwrap_or(0.0);
+        push_wrapped(
+            &mut lines,
+            format!("Probe: {status} ({responses} responses)  ·  RTT: {rtt_str}  ·  Elapsed: {elapsed:.1} ms"),
+        );
+    } else if let Some(obs) = response["observations"].as_str() {
+        let active = response["active_sessions"].as_u64().unwrap_or(0);
+        let completed = response["completed_sessions"].as_u64().unwrap_or(0);
+        push_wrapped(
+            &mut lines,
+            format!("Sessions: {active} active, {completed} completed  ·  Observations: {obs}"),
+        );
+    }
+    if let Some(bytes) = response["bytes"].as_u64() {
+        let pkts = response["packet_count"].as_u64().unwrap_or(0);
+        push_wrapped(&mut lines, format!("Transferred: {bytes} bytes ({pkts} RTP packets)"));
+    } else if let Some(count) = response["count"].as_u64() {
+        push_wrapped(&mut lines, format!("Live media packets: {count}"));
+    }
+    if let Some(stats) = response["stats"].as_object() {
+        let rtx = stats
+            .get("retransmitted_packets")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let rec = stats
+            .get("recovered_packets")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let nacks_s = stats
+            .get("nacks_sent")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let nacks_r = stats
+            .get("nacks_received")
+            .and_then(OperationValue::as_u64)
+            .unwrap_or(0);
+        let rtt = stats
+            .get("rtt_ms")
+            .and_then(OperationValue::as_f64)
+            .unwrap_or(0.0);
+        let jitter = stats
+            .get("jitter_ms")
+            .and_then(OperationValue::as_f64)
+            .unwrap_or(0.0);
+        let qual_display = match stats.get("quality_percent").and_then(OperationValue::as_f64) {
+            Some(q) => format!("{q:.1}%"),
+            None => "unknown".to_string(),
+        };
+        push_wrapped(
+            &mut lines,
+            format!(
+                "ARQ: rtx={rtx} recovered={rec} nacks={nacks_s}/{nacks_r}  ·  RTT: {rtt:.1} ms  ·  Jitter: {jitter:.1} ms  ·  Quality: {qual_display}"
+            ),
+        );
+    }
+    lines
 }
 
 fn format_streaming_outputs_lines(response: &OperationValue) -> Vec<String> {
@@ -5443,6 +6342,24 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "recording_recovery_prompt" {
+            let lines = format_recording_recovery_prompt_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "radio_recorder" {
+            let lines = format_radio_recorder_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "podcast_manager" {
+            let lines = format_podcast_manager_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
         if kind == "workload_scheduler" {
             let lines = format_workload_scheduler_lines(resp);
             if !lines.is_empty() {
@@ -5487,6 +6404,18 @@ fn operation_result_lines(
         }
         if kind == "audio_track_splitter" {
             let lines = format_audio_track_splitter_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "cd_rip" {
+            let lines = format_cd_rip_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Details"));
+            }
+        }
+        if kind == "premiere_ingest" {
+            let lines = format_premiere_ingest_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
             }
@@ -5539,10 +6468,22 @@ fn operation_result_lines(
                 return Some((lines, "Details"));
             }
         }
+        if kind == "transport_rist" {
+            let lines = format_transport_rist_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Transport"));
+            }
+        }
         if kind == "stream_health" {
             let lines = format_stream_health_lines(resp);
             if !lines.is_empty() {
                 return Some((lines, "Details"));
+            }
+        }
+        if kind == "jpeg2000" {
+            let lines = format_jpeg2000_lines(resp);
+            if !lines.is_empty() {
+                return Some((lines, "Readout"));
             }
         }
         if kind == "live_chapter_markers" {
@@ -5600,6 +6541,14 @@ fn operation_result_lines(
         }
     }
     if let Some(err) = raw_result.strip_prefix("Error: ") {
+        if kind == "jpeg2000" {
+            let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_error(err);
+            let mut lines = Vec::new();
+            for line in view.render_lines() {
+                push_wrapped(&mut lines, line);
+            }
+            return Some((lines, "Readout"));
+        }
         if kind == "drive_health" {
             let (cond, detail) = if let Some(rest) = err.strip_prefix("Drive health unavailable: ") {
                 ("unavailable", rest)
@@ -5618,6 +6567,9 @@ fn operation_result_lines(
                 | "drive_watch"
                 | "replay_save"
                 | "crash_safe_recover"
+                | "recording_recovery_prompt"
+                | "radio_recorder"
+                | "podcast_manager"
                 | "studio_status"
                 | "hw_encoder_tuning"
                 | "workload_scheduler"
@@ -5629,6 +6581,7 @@ fn operation_result_lines(
                 | "photo_slideshow"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "cd_rip"
                 | "radio_recorder"
                 | "radio_hub"
                 | "podcast_hub"
@@ -5642,7 +6595,9 @@ fn operation_result_lines(
                 | "color_scopes"
                 | "timecode_slate"
                 | "streaming_outputs"
+                | "transport_rist"
                 | "stream_health"
+                | "jpeg2000"
                 | "recording_pause"
                 | "scene_collections"
                 | "audio_loudness"
@@ -5650,11 +6605,22 @@ fn operation_result_lines(
                 | "audio_route"
                 | "disc_mastering"
                 | "watch_folder_auto_convert"
+                | "premiere_ingest"
         ) {
             let mut lines = Vec::new();
             push_wrapped(&mut lines, format!("Error: {err}"));
             return Some((lines, "Details"));
         }
+    }
+    if kind == "jpeg2000" && response.is_none() && raw_result.is_empty() {
+        let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
+            &crate::jpeg2000::Jpeg2000Config::default(),
+        );
+        let mut lines = Vec::new();
+        for line in view.render_lines() {
+            push_wrapped(&mut lines, line);
+        }
+        return Some((lines, "Readout"));
     }
     None
 }
@@ -5957,6 +6923,99 @@ impl OperationPanel {
                     _ => key == "directory",
                 }
             });
+        } else if self.kind == "recording_recovery_prompt" {
+            // The list action scans everything; the decision actions name one
+            // recording.
+            fields.retain(|field| *field == "path:path" && self.action != "list");
+        } else if self.kind == "radio_recorder" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "schedule_list" | "wishlist_list" | "history" => false,
+                    "stations_list" => matches!(key, "query" | "genre" | "country"),
+                    "station_add" => matches!(key, "id" | "name" | "url" | "genre" | "country"),
+                    "station_remove" | "schedule_remove" => matches!(key, "id" | "station_id"),
+                    "wishlist_remove" => key == "id",
+                    "record_multi" => matches!(
+                        key,
+                        "station_ids"
+                            | "output_dir"
+                            | "output_format"
+                            | "duration_seconds"
+                            | "split_on_metadata"
+                            | "write_tags"
+                            | "max_parallel_stations"
+                    ),
+                    "record_station" => matches!(
+                        key,
+                        "station_id"
+                            | "name"
+                            | "url"
+                            | "output_dir"
+                            | "output_format"
+                            | "duration_seconds"
+                            | "split_on_metadata"
+                            | "write_tags"
+                    ),
+                    "schedule_add" => matches!(
+                        key,
+                        "id"
+                            | "name"
+                            | "station_id"
+                            | "url"
+                            | "start_utc"
+                            | "duration_seconds"
+                            | "recurrence"
+                            | "output_dir"
+                            | "output_format"
+                            | "split_on_metadata"
+                            | "write_tags"
+                            | "enabled"
+                    ),
+                    "schedule_run_due" => matches!(key, "now_utc" | "duration_seconds"),
+                    "wishlist_add" => matches!(key, "id" | "query" | "artist" | "title"),
+                    _ => true,
+                }
+            });
+        } else if self.kind == "podcast_manager" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "list_subscriptions" => false,
+                    "subscribe" => matches!(
+                        key,
+                        "feed_url"
+                            | "output_dir"
+                            | "output_format"
+                            | "poll_interval_minutes"
+                            | "auto_download"
+                            | "max_episodes_retained"
+                    ),
+                    "unsubscribe" | "refresh" => key == "subscription_id",
+                    "episodes" => matches!(key, "subscription_id" | "downloaded_only"),
+                    "download_episode" => matches!(
+                        key,
+                        "subscription_id"
+                            | "guid"
+                            | "episode_index"
+                            | "output_dir"
+                            | "output_format"
+                            | "write_tags"
+                    ),
+                    "schedule_set" => matches!(
+                        key,
+                        "subscription_id"
+                            | "poll_interval_minutes"
+                            | "auto_download"
+                            | "auto_download_limit"
+                            | "max_episodes_retained"
+                            | "output_format"
+                            | "schedule_enabled"
+                    ),
+                    "schedule_run_due" => matches!(key, "now_utc" | "write_tags"),
+                    _ => true,
+                }
+            });
         } else if self.kind == "preview_viewport" {
             fields.retain(|field| crate::preview_viewport::accepts_field(
                 self.action, field.split(':').next().unwrap_or_default()
@@ -6023,6 +7082,44 @@ impl OperationPanel {
                     _ => false,
                 }
             });
+        } else if self.kind == "cd_rip" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" | "drives" => false,
+                    "inspect" | "cdtext" => matches!(
+                        key,
+                        "source" | "album" | "artist" | "genre" | "year"
+                    ),
+                    "rip" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "tracks"
+                            | "output_format"
+                            | "name_template"
+                            | "write_tags"
+                            | "write_track_sheet"
+                            | "include_pregap"
+                            | "overwrite"
+                            | "bitrate_kbps"
+                            | "extraction_mode"
+                            | "verify_reads"
+                            | "max_rereads"
+                            | "jitter_correction"
+                            | "overlap_frames"
+                            | "read_offset_samples"
+                            | "abort_on_unrecoverable"
+                            | "block_frames"
+                            | "transfer_frames"
+                            | "album"
+                            | "artist"
+                            | "genre"
+                            | "year"
+                    ),
+                    _ => false,
+                }
+            });
         } else if self.kind == "audio_track_splitter" {
             fields.retain(|field| {
                 let key = field.split(':').next().unwrap_or("");
@@ -6069,6 +7166,11 @@ impl OperationPanel {
                     ),
                     _ => false,
                 }
+            });
+        } else if self.kind == "premiere_ingest" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                crate::premiere_ingest::IngestRequest::accepts(self.action, key)
             });
         } else if self.kind == "captions" {
             fields.retain(|field| {
@@ -6172,6 +7274,99 @@ impl OperationPanel {
                     ),
                     "evaluate" | "window" => matches!(key, "destination" | "window"),
                     "clear" | "reset" => matches!(key, "destination"),
+                    _ => false,
+                }
+            });
+        } else if self.kind == "jpeg2000" {
+            fields.retain(|field| {
+                let key = field.split(':').next().unwrap_or("");
+                match self.action {
+                    "status" => matches!(
+                        key,
+                        "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                            | "output_format"
+                    ),
+                    "probe" => key == "source",
+                    "encode_image" | "transcode" => matches!(
+                        key,
+                        "source"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_image" => matches!(key, "source" | "output" | "workers" | "yolo"),
+                    "encode_video" => matches!(
+                        key,
+                        "source"
+                            | "sources"
+                            | "output"
+                            | "mode"
+                            | "container"
+                            | "decomposition_levels"
+                            | "codeblock_width"
+                            | "codeblock_height"
+                            | "tile_width"
+                            | "tile_height"
+                            | "progression_order"
+                            | "quality_layers"
+                            | "quantization_step"
+                            | "compression_ratio"
+                            | "color_transform"
+                            | "guard_bits"
+                            | "workers"
+                            | "yolo"
+                            | "fps_num"
+                            | "fps_den"
+                            | "bit_depth"
+                            | "signed_components"
+                    ),
+                    "decode_video" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "output"
+                            | "frame_start"
+                            | "frame_count"
+                            | "output_format"
+                            | "workers"
+                            | "yolo"
+                    ),
+                    "verify" => matches!(key, "source" | "reference" | "workers" | "yolo"),
                     _ => false,
                 }
             });
@@ -6301,6 +7496,24 @@ impl OperationPanel {
                     _ => !matches!(key, "duration_ms" | "id"),
                 }
             });
+        } else if self.kind == "midi_control" {
+            fields.retain(|spec| {
+                let key = spec.split(':').next().unwrap_or_default();
+                match self.action {
+                    "devices" | "state" | "profiles" | "actions" | "learn_cancel" => false,
+                    "profile_save" => key == "name",
+                    "profile_delete" | "profile_activate" => key == "name",
+                    "profile_export" => matches!(key, "name" | "path"),
+                    "profile_import" => key == "path",
+                    "bind" => matches!(key, "profile" | "trigger" | "target"),
+                    "unbind" => matches!(key, "profile" | "trigger"),
+                    "learn_start" => matches!(key, "profile" | "target" | "learn_timeout_ms"),
+                    "feedback" => matches!(key, "enabled" | "lights" | "note_hold_ms"),
+                    "run" => matches!(key, "bytes" | "path" | "note_hold_ms"),
+                    "listen" => matches!(key, "duration_ms" | "learn_timeout_ms" | "note_hold_ms"),
+                    _ => false,
+                }
+            });
         }
         if self.kind == "color_scopes" {
             if let Ok(allowed) = crate::color_scopes::allowed_fields_for_action(self.action) {
@@ -6388,6 +7601,7 @@ impl OperationPanel {
         if matches!(
             self.kind,
             "transport_srt"
+                | "transport_rist"
                 | "render_queue"
                 | "dvd_nav"
                 | "dvd_remote"
@@ -6398,7 +7612,10 @@ impl OperationPanel {
                 | "per_app_audio"
                 | "output_projector"
                 | "audio_track_splitter"
+                | "cd_rip"
+                | "recording_recovery_prompt"
                 | "radio_recorder"
+                | "podcast_manager"
                 | "radio_hub"
                 | "podcast_hub"
                 | "audiobook_hub"
@@ -6408,10 +7625,13 @@ impl OperationPanel {
                 | "timecode_slate"
                 | "streaming_outputs"
                 | "stream_health"
+                | "jpeg2000"
                 | "live_chapter_markers"
                 | "scene_collections"
                 | "disc_mastering"
                 | "whep_studio"
+                | "midi_control"
+                | "premiere_ingest"
                 | "broadcast_capture"
                 | "watch_folder_auto_convert"
         ) || self.kind == "legacy_intake"
@@ -6419,7 +7639,7 @@ impl OperationPanel {
         {
             values.insert("action".into(), self.action.into());
         }
-        if self.kind == "transport_srt" {
+        if self.kind == "transport_srt" || self.kind == "transport_rist" {
             values.insert("role".into(), self.role.into());
         }
         for spec in self.visible_fields() {
@@ -6452,6 +7672,17 @@ impl OperationPanel {
                 continue;
             }
             let value = match kind {
+                "text" if self.kind == "radio_recorder" && key == "station_ids" => {
+                    let ids: Vec<_> = raw.split([',', ';'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| OperationValue::String(s.to_owned()))
+                        .collect();
+                    if ids.is_empty() {
+                        return Err("Enter station IDs separated by commas.".into());
+                    }
+                    OperationValue::Array(ids)
+                }
                 "choice" if self.kind == "color_scopes" && key == "output_depth" => OperationValue::from(
                     raw.parse::<u64>().map_err(|_| "output_depth must be 8 or 16")?,
                 ),
@@ -6500,6 +7731,9 @@ impl OperationPanel {
                         } else {
                             OperationValue::String(raw.trim().to_owned())
                         }
+                    } else if self.kind == "premiere_ingest" && key == "frame_rate" {
+                        crate::premiere_ingest::cfr::resolve_rate(raw)?;
+                        OperationValue::String(raw.trim().to_owned())
                     } else if self.kind == "vhs_restore" && key == "hum" {
                         let lower = raw.trim().to_ascii_lowercase();
                         if matches!(lower.as_str(), "auto" | "off" | "none") {
@@ -6560,6 +7794,45 @@ impl OperationPanel {
                     "scan" => matches!(key, "root" | "directory"),
                     "save" => matches!(key, "source" | "destination" | "file_name" | "directory"),
                     "report" | "recover" | "status" => key == "directory",
+                    _ => false,
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            if self.kind == "cd_rip" {
+                let keep = match self.action {
+                    "status" | "drives" => false,
+                    "inspect" | "cdtext" => matches!(
+                        key,
+                        "source" | "album" | "artist" | "genre" | "year"
+                    ),
+                    "rip" => matches!(
+                        key,
+                        "source"
+                            | "output_dir"
+                            | "tracks"
+                            | "output_format"
+                            | "name_template"
+                            | "write_tags"
+                            | "write_track_sheet"
+                            | "include_pregap"
+                            | "overwrite"
+                            | "bitrate_kbps"
+                            | "extraction_mode"
+                            | "verify_reads"
+                            | "max_rereads"
+                            | "jitter_correction"
+                            | "overlap_frames"
+                            | "read_offset_samples"
+                            | "abort_on_unrecoverable"
+                            | "block_frames"
+                            | "transfer_frames"
+                            | "album"
+                            | "artist"
+                            | "genre"
+                            | "year"
+                    ),
                     _ => false,
                 };
                 if !keep {
@@ -6813,6 +8086,24 @@ impl OperationPanel {
                 } else { values.insert(key.clone(), OperationValue::Array(rows.clone())); }
             }
         }
+        if self.kind == "cd_rip" {
+            // The track list is edited as a table of rows, so the payload
+            // carries the track numbers themselves rather than the rows.
+            if let Some(OperationValue::Array(rows)) = values.remove("tracks") {
+                let mut numbers: Vec<OperationValue> = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let number = match &row {
+                        OperationValue::Object(object) => object
+                            .get("number")
+                            .cloned()
+                            .ok_or("Enter the track number")?,
+                        other => other.clone(),
+                    };
+                    numbers.push(number);
+                }
+                values.insert("tracks".into(), OperationValue::Array(numbers));
+            }
+        }
         if self.kind == "interchange_atoms" {
             if let Some(rate) = values.remove("timecode_rate") {
                 let mut timecode = serde_json::Map::new();
@@ -6966,6 +8257,42 @@ impl OperationPanel {
     }
 }
 impl App {
+    fn offer_recording_recovery(&mut self) -> R<()> {
+        if !crate::recording_recovery_prompt::prompt_enabled() {
+            return Ok(());
+        }
+        let response = crate::recording_recovery_prompt::list()?;
+        let count = response["recordings"].as_array().map_or(0, Vec::len);
+        if count > 0 {
+            self.operation_action("op:kind:recording_recovery_prompt")?;
+            self.page = Page::Operations;
+            self.set_recovery_selection(&response);
+            self.operation.result = format_recording_recovery_prompt_lines(&response).join("\n");
+            self.operation.last_response = Some(response);
+            self.status = if count == 1 {
+                "One unfinished recording needs a decision.".into()
+            } else {
+                format!("{count} unfinished recordings need a decision.")
+            };
+        } else if let Some(warning) = response["warnings"][0].as_str() {
+            self.status = format!("Recording recovery: {warning}");
+        }
+        Ok(())
+    }
+
+    fn set_recovery_selection(&mut self, response: &OperationValue) {
+        self.operation.fields.remove("path");
+        let next = match response["action"].as_str() {
+            Some("list") => response["recordings"][0]["path"].as_str(),
+            Some("discard") => response["review_path"].as_str(),
+            Some("restore") => response["restored_to"].as_str(),
+            _ => None,
+        };
+        if let Some(path) = next {
+            self.operation.fields.insert("path".into(), path.to_owned());
+        }
+    }
+
     fn remote_key(&mut self, key: usize, repeated: bool) -> bool {
         if self.page != Page::Operations || self.operation.kind != "dvd_remote"
             || self.operation.action != "press" || !self.operation.editing.is_empty()
@@ -7174,6 +8501,15 @@ impl App {
             self.operation.steps_page = page.parse().map_err(|_| "Invalid step page")?;
             return Ok(());
         }
+        if let Some(index) = key.strip_prefix("op:recording:") {
+            let index = index.parse::<usize>().map_err(|_| "Invalid recording")?;
+            let path = self.operation.last_response.as_ref()
+                .filter(|_| self.operation.kind == "recording_recovery_prompt")
+                .and_then(|r| r["recordings"][index]["path"].as_str())
+                .ok_or("Choose an unfinished recording")?.to_owned();
+            self.operation.fields.insert("path".into(), path);
+            return Ok(());
+        }
         if let Some(page) = key.strip_prefix("op:jobs:") {
             self.operation.job_page = page.parse().map_err(|_| "Invalid page")?;
             return Ok(());
@@ -7344,6 +8680,9 @@ impl App {
             self.operation.action = if value == "transport_srt" {
                 self.operation.role = "caller";
                 "send"
+            } else if value == "transport_rist" {
+                self.operation.role = "caller";
+                "inspect"
             } else if value == "dvd_nav" {
                 "play"
             } else if value == "network_delivery" {
@@ -7353,17 +8692,23 @@ impl App {
                 || value == "per_app_audio"
                 || value == "output_projector"
                 || value == "audio_track_splitter"
+                || value == "cd_rip"
                 || value == "radio_recorder"
+                || value == "podcast_manager"
                 || value == "radio_hub"
                 || value == "podcast_hub"
                 || value == "audiobook_hub"
                 || value == "recording_pause"
                 || value == "live_chapter_markers"
                 || value == "watch_folder_auto_convert"
+                || value == "premiere_ingest"
                 || value == "radio_podcast"
                 || value == "stream_health"
+                || value == "jpeg2000"
             {
                 "status"
+            } else if value == "recording_recovery_prompt" {
+                "list"
             } else if value == "preview_viewport" || value == "dvd_remote" {
                 "inspect"
             } else if value == "color_scopes" {
@@ -7378,6 +8723,8 @@ impl App {
                 "list"
             } else if value == "disc_mastering" {
                 "master_iso"
+            } else if value == "midi_control" {
+                "devices"
             } else {
                 "render"
             };
@@ -7391,6 +8738,13 @@ impl App {
             };
             self.operation.bool_defaults.clear();
             self.operation.configured_bools.clear();
+            if value == "midi_control" {
+                // The feedback switch belongs to the mapping. The panel
+                // shows it as on so an untouched request never switches the
+                // feedback off.
+                self.operation.bool_defaults.insert("enabled".into(), true);
+                self.operation.bool_defaults.insert("lights".into(), true);
+            }
             if value == "time_remap" {
                 let cfr = self
                     .operation
@@ -7549,6 +8903,37 @@ impl App {
                                 .insert("delivery_profile".into(), profile.to_owned());
                         }
                     }
+                }
+            }
+            if value == "cd_rip" {
+                let settings = crate::engine_cli::runtime_settings()?;
+                let saved = settings.get_text(value).map_err(|e| e.to_string())?;
+                let (_, origin) = settings.get_with_origin(value).map_err(|e| e.to_string())?;
+                let configured: OperationValue = serde_json::from_str(&saved).map_err(|e| e.to_string())?;
+                for (key, default_on) in [
+                    ("write_tags", true),
+                    ("write_track_sheet", true),
+                    ("include_pregap", false),
+                    ("overwrite", false),
+                    ("jitter_correction", true),
+                    ("abort_on_unrecoverable", false),
+                ] {
+                    let mut effective = configured[key].as_bool().unwrap_or(default_on);
+                    let mut configured_any = origin != crate::settings_registry::Origin::BuiltInDefault
+                        && configured.get(key).is_some();
+                    let dotted_key = format!("cd_rip.{key}");
+                    if let Ok((dotted_val, dotted_origin)) = settings.get_with_origin(&dotted_key) {
+                        if dotted_origin != crate::settings_registry::Origin::BuiltInDefault {
+                            if let Some(flag) = dotted_val.as_bool() {
+                                effective = flag;
+                                configured_any = true;
+                            }
+                        }
+                    }
+                    if configured_any {
+                        self.operation.configured_bools.insert(key.into());
+                    }
+                    self.operation.bool_defaults.insert(key.into(), effective);
                 }
             }
             if value == "vhs_calibration" {
@@ -7792,6 +9177,15 @@ impl App {
         }
         if let Some(rest) = key.strip_prefix("op:choice:") {
             let (field, choice) = rest.split_once(':').ok_or("Invalid choice")?;
+            if self.operation.kind == "premiere_ingest" && field == "frame_rate" {
+                if !crate::premiere_ingest::FRAME_RATE_CHOICES.contains(&choice) {
+                    return Err("Unknown choice".into());
+                }
+                self.operation
+                    .fields
+                    .insert(field.to_owned(), choice.to_owned());
+                return Ok(());
+            }
             let spec = widget_list(self.operation.kind, "fields")
                 .into_iter()
                 .find(|s| s.starts_with(&format!("{field}:choice:")))
@@ -7900,6 +9294,9 @@ impl App {
                 "scan" => "scan",
                 "report" => "report",
                 "save" => "save",
+                "keep_partial" => "keep_partial",
+                "discard" => "discard",
+                "restore" => "restore",
                 "measure" => "measure",
                 "grade" => "grade",
                 "export_lut" => "export_lut",
@@ -7951,6 +9348,25 @@ impl App {
                 },
             };
             self.operation.action_explicit = true;
+            return Ok(());
+        }
+        if let Some(cmd) = key.strip_prefix("op:jpeg2000:") {
+            let op_action = crate::jpeg2000_widgets::command_to_operation_action(cmd)
+                .ok_or_else(|| format!("Unknown jpeg2000 widget command '{cmd}'"))?;
+            self.operation.kind = "jpeg2000";
+            self.operation.action = op_action;
+            self.operation.action_explicit = true;
+            self.operation.field_page = 0;
+            if !self.operation.source.trim().is_empty() {
+                return self.action("op:execute");
+            }
+            self.operation.editing = "source";
+            self.operation.dynamic_editing.clear();
+            let view = crate::jpeg2000_widgets::Jpeg2000WidgetView::from_config(
+                &crate::jpeg2000::Jpeg2000Config::default(),
+            );
+            self.operation.last_response = None;
+            self.operation.result = view.render_lines().join("\n");
             return Ok(());
         }
         if let Some(value) = key.strip_prefix("op:role:") {
@@ -8325,6 +9741,8 @@ impl App {
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
                 _ => "Click to enter".to_owned(),
             }
+        } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
+            "Source or fps (e.g. 24)".to_owned()
         } else {
             "Click to enter".to_owned()
         };
@@ -8332,7 +9750,8 @@ impl App {
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
         let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
-        let entry_width = if browse {
+        let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
+        let entry_width = if browse || rate_presets {
             w - 76
         } else {
             w
@@ -8386,6 +9805,22 @@ impl App {
                 35,
                 &format!("op:pick:{key}"),
                 "Browse",
+                0,
+            );
+        } else if rate_presets {
+            let presets = crate::premiere_ingest::FRAME_RATE_CHOICES;
+            let next = presets
+                .iter()
+                .position(|&option| option == value)
+                .map_or(0, |i| (i + 1) % presets.len());
+            self.btn(
+                c,
+                x + w - 70,
+                y + 22,
+                70,
+                35,
+                &format!("op:choice:frame_rate:{}", presets[next]),
+                "Preset ›",
                 0,
             );
         }
@@ -8525,6 +9960,9 @@ impl App {
                 self.operation.refreshing = false;
                 self.operation.result = match result {
                     Ok(v) => {
+                        if self.operation.kind == "recording_recovery_prompt" {
+                            self.set_recovery_selection(&v);
+                        }
                         self.operation.last_response = Some(v.clone());
                         let job = v["jobs"]
                             .as_array()
@@ -8563,8 +10001,12 @@ impl App {
                             format_captions_lines(&v).join("\n")
                         } else if self.operation.kind == "streaming_outputs" {
                             format_streaming_outputs_lines(&v).join("\n")
+                        } else if self.operation.kind == "transport_rist" {
+                            format_transport_rist_lines(&v).join("\n")
                         } else if self.operation.kind == "stream_health" {
                             format_stream_health_lines(&v).join("\n")
+                        } else if self.operation.kind == "jpeg2000" {
+                            format_jpeg2000_lines(&v).join("\n")
                         } else {
                             serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
                         }
@@ -9102,7 +10544,10 @@ impl App {
                 let gap = 6;
                 let bw = (usable - (cols as i32 - 1) * gap) / cols as i32;
                 (cols, bw, 30, bw + gap, 36)
-            } else if self.operation.kind == "dvd_remote" && actions.len() > 5 {
+            } else if (self.operation.kind == "dvd_remote"
+                || self.operation.kind == "transport_rist")
+                && actions.len() > 5
+            {
                 let usable = (width - 48).max(560);
                 let cols = actions.len().min(8);
                 let gap = 6;
@@ -9193,6 +10638,32 @@ impl App {
                 ("captions", "fix_overlaps") => "Fix overlaps",
                 ("captions", "layout") => "Layout",
                 ("captions", "decode_cea") => "Decode CEA",
+                ("recording_recovery_prompt", "list") => "List",
+                ("recording_recovery_prompt", "recover") => "Recover",
+                ("recording_recovery_prompt", "keep_partial") => "Keep partial",
+                ("recording_recovery_prompt", "discard") => "Discard",
+                ("recording_recovery_prompt", "restore") => "Restore",
+                ("radio_recorder", "stations_list") => "Stations",
+                ("radio_recorder", "station_add") => "Add station",
+                ("radio_recorder", "station_remove") => "Remove",
+                ("radio_recorder", "record_station") => "Record",
+                ("radio_recorder", "record_multi") => "Record group",
+                ("radio_recorder", "schedule_list") => "Schedules",
+                ("radio_recorder", "schedule_add") => "Add sched",
+                ("radio_recorder", "schedule_remove") => "Del sched",
+                ("radio_recorder", "schedule_run_due") => "Run due",
+                ("radio_recorder", "wishlist_list") => "Wishlist",
+                ("radio_recorder", "wishlist_add") => "Add wish",
+                ("radio_recorder", "wishlist_remove") => "Remove wish",
+                ("radio_recorder", "history") => "History",
+                ("podcast_manager", "list_subscriptions") => "Feeds",
+                ("podcast_manager", "subscribe") => "Subscribe",
+                ("podcast_manager", "unsubscribe") => "Unsub",
+                ("podcast_manager", "refresh") => "Refresh",
+                ("podcast_manager", "episodes") => "Episodes",
+                ("podcast_manager", "download_episode") => "Download",
+                ("podcast_manager", "schedule_set") => "Schedule",
+                ("podcast_manager", "schedule_run_due") => "Run due",
                 ("timecode_slate", "burn") => "Burn in",
                 ("timecode_slate", "slate") => "Slate card",
                 ("timecode_slate", "guides") => "Safe areas",
@@ -9235,6 +10706,13 @@ impl App {
                 ("disc_mastering", "list_burners") => "Burners",
                 ("disc_mastering", "burn_disc") => "Burn disc",
                 ("disc_mastering", "burn_audio_cd") => "Burn Audio CD",
+                ("jpeg2000", "probe") => "Probe",
+                ("jpeg2000", "encode_image") => "Encode img",
+                ("jpeg2000", "decode_image") => "Decode img",
+                ("jpeg2000", "encode_video") => "Encode vid",
+                ("jpeg2000", "decode_video") => "Decode vid",
+                ("jpeg2000", "transcode") => "Transcode",
+                ("jpeg2000", "verify") => "Verify",
                 _ => *a,
             };
             self.btn(
@@ -9248,8 +10726,8 @@ impl App {
                 if self.operation.action == *a { 2 } else { 0 },
             );
         }
-        if self.operation.kind == "transport_srt" {
-            for (i, role) in widget_list("transport_srt", "roles").iter().enumerate() {
+        if self.operation.kind == "transport_srt" || self.operation.kind == "transport_rist" {
+            for (i, role) in widget_list(self.operation.kind, "roles").iter().enumerate() {
                 self.btn(
                     c,
                     x + 24 + i as i32 * 145,
@@ -9262,14 +10740,31 @@ impl App {
                 );
             }
         }
+        let selection = self.operation.last_response.as_ref()
+            .filter(|_| self.operation.kind == "recording_recovery_prompt")
+            .and_then(|r| r["recordings"].as_array())
+            .and_then(|rows| {
+                let path = self.operation.field("path");
+                let index = rows.iter().position(|row| row["path"] == path)?;
+                let name = std::path::Path::new(path).file_name()?.to_string_lossy().into_owned();
+                Some((index, rows.len(), name))
+            });
         let action_rows = actions.len().div_ceil(action_cols) as i32;
         if self.operation.kind == "time_remap" {
             c.txt(x + 24, 233, width - 48,
                 "A ratio of 0.5 halves the duration. A ratio of 2 doubles it. Speed points override the constant ratio.",
                 14, false, SOFT);
         }
-        let top = if self.operation.kind == "transport_srt" {
+        let top = if self.operation.kind == "transport_srt" || self.operation.kind == "transport_rist" {
             316
+        } else if let Some((index, total, name)) = selection {
+            let previous = format!("op:recording:{}", index.saturating_sub(1));
+            let next = format!("op:recording:{}", index + 1);
+            self.btn(c, x + 24, 264, 40, 32, if index > 0 { &previous } else { "" }, "‹", 0);
+            self.btn(c, x + 72, 264, 40, 32, if index + 1 < total { &next } else { "" }, "›", 0);
+            c.txt(x + 124, 270, width - 148,
+                &format!("Selected {} of {total}   ·   {name}", index + 1), 14, true, WHITE);
+            308
         } else if action_rows > 1 {
             216 + action_rows * action_row_step + if compact_actions { 8 } else { 12 }
         } else {
@@ -9656,6 +11151,12 @@ impl App {
                         "millis" => "Time (ms)", "menu_title" => "Title set (zero for disc menu)",
                         "menu_number" => "Menu number", _ => key,
                     }.to_owned()
+                } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
+                    "Frame rate (fps or num/den)".to_owned()
+                } else if self.operation.kind == "premiere_ingest"
+                    && key == "mkv_metadata_limit_bytes"
+                {
+                    "MKV metadata limit (bytes, 0=uncapped)".to_owned()
                 } else { key.replace('_', " ") };
                 self.operation_field(c, fx, fy, col, key, &label);
             }
@@ -9765,6 +11266,27 @@ impl App {
                 "Preview output",
                 0,
             );
+        }
+        if self.operation.kind == "jpeg2000" {
+            for (idx, cmd) in crate::jpeg2000_widgets::JPEG2000_WIDGET_COMMANDS
+                .iter()
+                .enumerate()
+            {
+                let label = crate::jpeg2000_widgets::command_label(cmd).unwrap_or(cmd);
+                let action_key = format!("op:jpeg2000:{cmd}");
+                let selected = crate::jpeg2000_widgets::command_to_operation_action(cmd)
+                    .is_some_and(|a| self.operation.action == a);
+                self.btn(
+                    c,
+                    x + 198 + idx as i32 * 168,
+                    submit_y,
+                    160,
+                    40,
+                    if self.operation.running { "" } else { &action_key },
+                    label,
+                    if selected { 2 } else { 0 },
+                );
+            }
         }
         if self.operation.kind == "dvd_remote" {
             let win_label = if self.remote_window.is_some() {
@@ -10039,6 +11561,7 @@ impl App {
                                     | "drive_health"
                                     | "replay_save"
                                     | "crash_safe_recover"
+                                    | "recording_recovery_prompt"
                                     | "recording_pause"
                                     | "studio_status"
                                     | "hw_encoder_tuning"
@@ -10057,6 +11580,7 @@ impl App {
                                     | "color_scopes"
                                     | "timecode_slate"
                                     | "streaming_outputs"
+                                    | "transport_rist"
                                     | "disc_mastering"
                                     | "live_chapter_markers"
                                     | "audio_loudness"
@@ -13062,6 +14586,65 @@ mod operation_tests {
         assert!(sent["packet_count"].as_u64().unwrap() > 0);
         assert_eq!(sent["bytes"], receiver.join().unwrap().unwrap()["bytes"]);
         assert_eq!(fs::read(received).unwrap(), fs::read(source).unwrap());
+    }
+
+    #[test]
+    fn recording_recovery_prompt_launch_selection_and_decisions() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("recovery-panel");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        let first = data.path.join("first.ts");
+        let second = data.path.join("second.ts");
+        let mut stream = vec![0u8; 376];
+        stream[0] = 0x47;
+        stream[188] = 0x47;
+        fs::write(&first, &stream).unwrap();
+        fs::write(&second, &stream).unwrap();
+        let config = data.path.join("studio.json");
+        let settings = |enabled| serde_json::json!({"overrides": {
+            "recording.recovery_prompt_enabled": enabled,
+            "recording_recovery_prompt": serde_json::json!({"path": first}).to_string(),
+        }}).to_string();
+        fs::write(&config, settings(false)).unwrap();
+        app.offer_recording_recovery().unwrap();
+        assert!(app.page != Page::Operations);
+        fs::write(&config, settings(true)).unwrap();
+        app.offer_recording_recovery().unwrap();
+        assert!(app.page == Page::Operations);
+        assert_eq!(app.operation.kind, "recording_recovery_prompt");
+        assert_eq!(app.operation.action, "list");
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["count"], 2);
+        assert_eq!(app.operation.field("path"), first.to_str().unwrap());
+        app.draw(&mut canvas);
+        for key in crate::recording_recovery_prompt::ACTIONS {
+            assert!(app.hits.iter().any(|hit| hit.action == format!("op:action:{key}")));
+        }
+        assert!(app.hits.iter().any(|hit| hit.action == "op:recording:1"));
+        if let Some(path) = std::env::var_os("RECOVERY_PANEL_SNAPSHOT") {
+            fs::write(path, crate::snapshot_png::encode(1200, 750, canvas.data(), &[])).unwrap();
+        }
+        app.action("op:recording:1").unwrap();
+        app.action("op:action:discard").unwrap();
+        let request: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(request, serde_json::json!({"action":"discard","path":second}));
+        execute(&mut app, &mut canvas);
+        assert!(first.exists() && !second.exists(), "{}", app.operation.result);
+        app.action("op:action:restore").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(fs::read(&second).unwrap(), stream);
+        app.action("op:action:keep_partial").unwrap();
+        execute(&mut app, &mut canvas);
+        app.action("op:action:list").unwrap();
+        assert_eq!(app.operation.payload().unwrap(), r#"{"action":"list"}"#);
+        execute(&mut app, &mut canvas);
+        let response = app.operation.last_response.as_ref().unwrap();
+        assert_eq!(response["count"], 1);
+        assert_eq!(response["recordings"][0]["path"], first.to_str().unwrap());
+        let lines = format_recording_recovery_prompt_lines(response);
+        assert!(lines.iter().any(|line| line == "1 unfinished recording"));
+        assert!(lines.iter().any(|line| line.contains("first.ts")));
+        assert!(lines.iter().all(|l| !l.starts_with('{')));
     }
 
     #[test]
@@ -16159,6 +17742,10 @@ mod operation_tests {
         app.action("op:action:add").unwrap();
         app.draw(&mut canvas);
         assert!(app.hits.iter().any(|h| h.action == "op:choice:protocol:whip"));
+        assert!(
+            app.hits.iter().any(|h| h.action == "op:choice:protocol:rist"),
+            "streaming_outputs Operations tab must offer segmented RIST protocol button"
+        );
         app.action("op:choice:protocol:whip").unwrap();
         app.action("op:field:id").unwrap();
         app.input("stage");
@@ -18556,6 +20143,186 @@ mod operation_tests {
     }
 
     #[test]
+    fn transport_rist_operations_tab_exposes_controls_executes_inspect_and_hides_passphrase() {
+        let _lock = crate::overrides::test_env_lock();
+        crate::overrides::clear_cli_overrides();
+        let _data = crate::overrides::TestDataDir::new("transport-rist-ops-tab");
+
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("operations_page").unwrap();
+        app.draw(&mut canvas);
+
+        let index = operation_names()
+            .iter()
+            .position(|name| *name == "transport_rist")
+            .expect("transport_rist listed in Operations");
+        let target_page = index / 4;
+        for step in 1..=target_page {
+            app.action(&format!("op:page:{step}")).unwrap();
+        }
+        app.action("op:kind:transport_rist").unwrap();
+        app.draw(&mut canvas);
+        assert_eq!(app.operation.kind, "transport_rist");
+        assert_eq!(app.operation.action, "inspect");
+        assert_eq!(app.operation.role, "caller");
+
+        for expected in [
+            "op:action:send",
+            "op:action:receive",
+            "op:action:listen",
+            "op:action:live-send",
+            "op:action:live-receive",
+            "op:action:inspect",
+            "op:role:caller",
+            "op:role:listener",
+            "op:role:rendezvous",
+        ] {
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "missing transport_rist button {expected}"
+            );
+        }
+
+        let secret = "gui_rist_secret_token_9988";
+        app.action("op:choice:profile:main").unwrap();
+        app.action("op:choice:encryption:aes256").unwrap();
+        app.action("op:field:passphrase").unwrap();
+        app.input(secret);
+        app.action("op:field:url").unwrap();
+        app.input("rist://127.0.0.1:1968?buffer=180");
+        execute(&mut app, &mut canvas);
+
+        assert!(
+            !app.operation.result.contains(secret),
+            "GUI result must never expose RIST passphrase"
+        );
+        let (lines, heading) = operation_result_lines(
+            "transport_rist",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("transport_rist renders formatted lines");
+        assert_eq!(heading, "Transport");
+        assert!(lines[0].contains("RIST inspect"), "lines={lines:?}");
+        assert!(lines[0].contains("aes256"), "lines={lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("180 ms")),
+            "lines should show configured buffer_ms: {lines:?}"
+        );
+
+        // Verify stats action renders truthful 'unknown' link quality when zero packets observed.
+        app.action("op:action:stats").unwrap();
+        execute(&mut app, &mut canvas);
+        let (stats_lines, _) = operation_result_lines(
+            "transport_rist",
+            app.operation.last_response.as_ref(),
+            &app.operation.result,
+        )
+        .expect("transport_rist stats renders formatted lines");
+        assert!(
+            stats_lines.iter().any(|l| l.contains("Quality: unknown")),
+            "empty RIST stats in UI must display Quality: unknown, got: {stats_lines:?}"
+        );
+    }
+
+    #[test]
+    fn radio_recorder_and_podcast_manager_operations_ui_render_and_execute_cleanly() {
+        let _lock = crate::overrides::test_env_lock();
+        let _data = crate::overrides::TestDataDir::new("radio-podcast-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1200, 750);
+        app.action("cfg:set:radio.output_format:m4b").unwrap();
+        app.action("cfg:set:podcast.output_format:m4b").unwrap();
+        app.action("operations_page").unwrap();
+
+        // 1. Radio recorder: select kind, add station, check status, render panel & verify hits.
+        app.action("op:kind:radio_recorder").unwrap();
+        assert_eq!(app.operation.kind, "radio_recorder");
+        app.action("op:action:station_add").unwrap();
+        app.action("op:field:id").unwrap();
+        app.input("ui-jazz-fm");
+        app.action("op:field:name").unwrap();
+        app.input("UI Jazz Horizon");
+        app.action("op:field:url").unwrap();
+        app.input("http://127.0.0.1:9/stream");
+        app.action("op:field:genre").unwrap();
+        app.input("Jazz");
+        execute(&mut app, &mut canvas);
+        let add_resp = app.operation.last_response.as_ref().expect("station_add response");
+        assert_eq!(add_resp["station"]["id"], "ui-jazz-fm", "{}", app.operation.result);
+        let (add_lines, _) = operation_result_lines(
+            "radio_recorder",
+            Some(add_resp),
+            &app.operation.result,
+        )
+        .expect("radio_recorder station_add formatted lines");
+        assert!(add_lines.iter().any(|l| l.contains("UI Jazz Horizon")), "{add_lines:?}");
+        assert!(add_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{add_lines:?}");
+
+        app.action("op:action:record_multi").unwrap();
+        app.action("op:field:station_ids").unwrap();
+        app.input("ui-jazz-fm, second-station");
+        let multi: OperationValue = serde_json::from_str(&app.operation.payload().unwrap()).unwrap();
+        assert_eq!(multi["station_ids"], serde_json::json!(["ui-jazz-fm", "second-station"]));
+        assert_eq!(multi["action"], "record_multi");
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let status_resp = app.operation.last_response.as_ref().expect("radio status response");
+        assert_eq!(status_resp["stations_count"], 1, "{status_resp}");
+        assert_eq!(status_resp["output_format"], "m4b", "{status_resp}");
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:action:station_add"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:record_station"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:schedule_add"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:wishlist_add"));
+        assert!(canvas.data().iter().any(|&b| b != 0), "radio canvas must not be blank");
+        if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("radio-recorder-panel.png"),
+                crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
+
+        // 2. Podcast manager: select kind, run status, render panel & verify hits and lines.
+        app.action("op:kind:podcast_manager").unwrap();
+        assert_eq!(app.operation.kind, "podcast_manager");
+        app.action("op:action:status").unwrap();
+        execute(&mut app, &mut canvas);
+        let pod_resp = app.operation.last_response.as_ref().expect("podcast status response");
+        assert_eq!(pod_resp["subscriptions_count"], 0, "{pod_resp}");
+        assert_eq!(pod_resp["output_format"], "m4b", "{pod_resp}");
+        let (pod_lines, _) = operation_result_lines(
+            "podcast_manager",
+            Some(pod_resp),
+            &app.operation.result,
+        )
+        .expect("podcast_manager status formatted lines");
+        assert!(pod_lines.iter().any(|l| l.contains("Podcast manager")), "{pod_lines:?}");
+        assert!(pod_lines.iter().all(|l| !l.trim_start().starts_with('{')), "{pod_lines:?}");
+
+        app.action("op:action:subscribe").unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:action:subscribe"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:download_episode"));
+        assert!(app.hits.iter().any(|h| h.action == "op:action:schedule_set"));
+        assert!(app.hits.iter().any(|h| h.action == "op:field:feed_url"));
+        assert!(canvas.data().iter().any(|&b| b != 0), "podcast canvas must not be blank");
+        if let Some(dir) = std::env::var_os("RADIO_PODCAST_PANEL_SNAPSHOT_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join("podcast-manager-panel.png"),
+                crate::snapshot_png::encode(1200, 750, canvas.data(), &[]),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn timecode_slate_gui_respects_live_overrides_and_formats_results_and_errors() {
         let _lock = crate::overrides::test_env_lock();
         let data = crate::overrides::TestDataDir::new("timecode-slate-ui-e2e");
@@ -18859,6 +20626,310 @@ mod operation_tests {
         assert_eq!(res2["atoms"]["timecode"]["hours"], 2);
         assert_eq!(res2["horizontal"], 16);
         assert_eq!(res2["vertical"], 9);
+    }
+
+    #[test]
+    fn premiere_ingest_gui_accepts_preset_and_arbitrary_rational_frame_rates() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("premiere-ingest-gui-fps");
+        let ppm = data.path.join("src.ppm");
+        let mut bytes = b"P6\n64 32\n255\n".to_vec();
+        for y in 0..32u8 {
+            for x in 0..64u8 {
+                bytes.extend_from_slice(&[x.wrapping_mul(4), y.wrapping_mul(8), 64]);
+            }
+        }
+        std::fs::write(&ppm, bytes).unwrap();
+        let movie = data.path.join("gui-ingest-source.mp4");
+        crate::engine_cli::operation(
+            "photo_slideshow",
+            &serde_json::json!({
+                "images": [ppm],
+                "output": movie,
+                "width": 64,
+                "height": 32,
+                "fps": 24,
+                "duration_ms": 500
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Settings tab accepts arbitrary rational rates AND cycles preset choices.
+        let mut app = App::new(start(true));
+        app.action("cfg:set:premiere_ingest.frame_rate:12.5").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            "12.5"
+        );
+        app.action("cfg:set:premiere_ingest.frame_rate:24000/1001")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            "24000/1001"
+        );
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:0").is_err());
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:-12.5").is_err());
+        assert!(app.action("cfg:set:premiere_ingest.frame_rate:nan").is_err());
+        app.action("cfg:cycle:premiere_ingest.frame_rate").unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_text("premiere_ingest.frame_rate")
+                .unwrap(),
+            crate::premiere_ingest::FRAME_RATE_CHOICES[0]
+        );
+
+        // Operations panel: select preset choice via op:choice:frame_rate:...
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        app.action("op:action:plan").unwrap();
+        app.action("op:field:input").unwrap();
+        app.input(movie.to_str().unwrap());
+        app.action("op:choice:frame_rate:23.976").unwrap();
+        let payload_preset = app.operation.payload().unwrap();
+        let res_preset =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_preset).unwrap();
+        assert_eq!(res_preset["frame_rate"], "24000/1001");
+
+        // Operations panel: enter arbitrary decimal and fractional rates via op:field:frame_rate.
+        for (typed, expected_key) in [("12.5", "25/2"), ("24000/1001", "24000/1001")] {
+            app.operation.fields.remove("frame_rate");
+            app.action("op:field:frame_rate").unwrap();
+            app.input(typed);
+            let payload = app.operation.payload().unwrap();
+            let res = crate::engine_cli::gui_operation("premiere_ingest", &payload).unwrap();
+            assert_eq!(res["frame_rate"], expected_key, "typed={typed}: {res}");
+        }
+
+        // Operations panel refuses invalid frame rates cleanly.
+        for bad in ["0", "-5", "nan", "inf", "24/0", "twelve"] {
+            app.operation.fields.remove("frame_rate");
+            app.action("op:field:frame_rate").unwrap();
+            app.input(bad);
+            assert!(
+                app.operation.payload().is_err(),
+                "GUI must refuse invalid frame rate {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn premiere_ingest_gui_configures_mkv_metadata_limit_and_lifts_in_yolo() {
+        use crate::media_pipeline::compute::ComputeTopology;
+        use crate::media_pipeline::h264::{H264EncoderConfig, RealH264Encoder};
+        use crate::media_pipeline::mkv::{write_mkv, MkvPacket, MkvVideoTrack};
+        use crate::media_pipeline::types::MemoryPolicy;
+
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("premiere-ingest-gui-mkv-limit");
+        let mkv_path = data.path.join("gui-meta.mkv");
+
+        let topo = ComputeTopology::discover(MemoryPolicy::Standard, false);
+        let mut cfg = H264EncoderConfig::new(64, 32, 25, 1_000);
+        cfg.keyframe_interval = 25;
+        let mut enc = RealH264Encoder::with_config(cfg);
+        let y = vec![96u8; 64 * 32];
+        let u = vec![128u8; 32 * 16];
+        let v = vec![128u8; 32 * 16];
+        let (coded, _) = enc.encode_yuv420p(&topo, &y, &u, &v, 0, true);
+        let video_spec = MkvVideoTrack {
+            codec_id: "V_MPEG4/ISO/AVC".to_owned(),
+            codec_private: enc.avcc_record(),
+            width: 64,
+            height: 32,
+            fps: (25, 1),
+            packets: vec![MkvPacket {
+                timestamp_ms: 0,
+                duration_ms: 40,
+                keyframe: true,
+                data: coded.avcc_sample,
+            }],
+        };
+        write_mkv(&mkv_path, Some(&video_spec), &[]).unwrap();
+
+        // Settings tab configures premiere_ingest.mkv_metadata_limit_bytes and rejects negatives.
+        let mut app = App::new(start(true));
+        assert!(app
+            .action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:-1")
+            .is_err());
+        app.action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:32")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("premiere_ingest.mkv_metadata_limit_bytes")
+                .unwrap(),
+            32
+        );
+        app.action("cfg:set:premiere_ingest.mkv_metadata_limit_bytes:0")
+            .unwrap();
+        assert_eq!(
+            app.studio_settings
+                .get_int("premiere_ingest.mkv_metadata_limit_bytes")
+                .unwrap(),
+            0
+        );
+
+        // Operations panel enforces configured limit in Standard mode and lifts it in YOLO mode.
+        app.action("operations_page").unwrap();
+        app.action("op:kind:premiere_ingest").unwrap();
+        app.action("op:action:analyze").unwrap();
+        app.action("op:field:input").unwrap();
+        app.input(mkv_path.to_str().unwrap());
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.action("op:field:mkv_metadata_limit_bytes").unwrap();
+        app.input("16");
+        let payload_refused = app.operation.payload().unwrap();
+        let err = crate::engine_cli::gui_operation("premiere_ingest", &payload_refused)
+            .expect_err("16-byte limit must refuse MKV Tracks element");
+        assert!(err.contains("16-byte limit"), "{err}");
+
+        // Switching to YOLO mode in the GUI lifts the 16-byte limit.
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        let payload_yolo = app.operation.payload().unwrap();
+        let res_yolo =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_yolo).unwrap();
+        assert_eq!(res_yolo["frames"], 1);
+
+        // Setting 0 in Standard mode also lifts the limit.
+        app.action("op:choice:resource_mode:standard").unwrap();
+        app.operation.fields.remove("mkv_metadata_limit_bytes");
+        app.action("op:field:mkv_metadata_limit_bytes").unwrap();
+        app.input("0");
+        let payload_zero = app.operation.payload().unwrap();
+        let res_zero =
+            crate::engine_cli::gui_operation("premiere_ingest", &payload_zero).unwrap();
+        assert_eq!(res_zero["frames"], 1);
+
+        // Status formatting shows the Matroska metadata limit cleanly.
+        app.action("op:action:status").unwrap();
+        app.action("op:choice:resource_mode:yolo").unwrap();
+        let status_payload = app.operation.payload().unwrap();
+        let status_res =
+            crate::engine_cli::gui_operation("premiere_ingest", &status_payload).unwrap();
+        let lines = format_premiere_ingest_lines(&status_res);
+        assert!(
+            lines.iter().any(|l| l.contains("MKV metadata: uncapped")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn jpeg2000_operations_panel_wires_widget_declaration_and_actions() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("jpeg2000-widget-ui");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1280, 820);
+
+        // 1. Validate shipped .dzv3 widget declaration & switch to jpeg2000 in Operations.
+        crate::jpeg2000_widgets::validate_shipped_declaration().unwrap();
+        app.action("operations_page").unwrap();
+        app.action("op:kind:jpeg2000").unwrap();
+        assert_eq!(app.operation.kind, "jpeg2000");
+
+        // 2. Initial unprobed readout comes directly from jpeg2000_widgets::from_config.
+        let (init_lines, init_title) = operation_result_lines("jpeg2000", None, "")
+            .expect("jpeg2000 must render initial unprobed widget readout");
+        assert_eq!(init_title, "Readout");
+        let init_joined = init_lines.join("\n");
+        assert!(init_joined.contains("State: unprobed"), "{init_joined}");
+        assert!(init_joined.contains("[Structure]"), "{init_joined}");
+        assert!(init_joined.contains("[Precision]"), "{init_joined}");
+        assert!(init_joined.contains("[Cleanliness]"), "{init_joined}");
+
+        // 3. Painting the Operations panel exposes both declared widget buttons as hit targets.
+        app.draw(&mut canvas);
+        for cmd in crate::jpeg2000_widgets::JPEG2000_WIDGET_COMMANDS {
+            let expected = format!("op:jpeg2000:{cmd}");
+            assert!(
+                app.hits.iter().any(|h| h.action == expected),
+                "Operations panel missing declared jpeg2000 widget button {expected}"
+            );
+        }
+
+        // 4. Write a real 12-bit RGBA lossless JP2 file and trigger both declared widget commands.
+        let img = crate::jpeg2000::J2kImage {
+            width: 32,
+            height: 24,
+            components: (0..4)
+                .map(|c| crate::jpeg2000::Component {
+                    width: 32,
+                    height: 24,
+                    bit_depth: 12,
+                    signed: false,
+                    xrsiz: 1,
+                    yrsiz: 1,
+                    role: if c == 3 {
+                        crate::jpeg2000::ChannelRole::Alpha
+                    } else {
+                        crate::jpeg2000::ChannelRole::Color((c + 1) as u16)
+                    },
+                    samples: (0..32 * 24)
+                        .map(|i| ((i * (c + 3) * 17) % 4096) as i64)
+                        .collect(),
+                })
+                .collect(),
+            color_space: crate::jpeg2000::ColorSpace::Srgb,
+        };
+        let jp2_bytes =
+            crate::jpeg2000::encode_jp2(&img, &crate::jpeg2000::CodestreamEncodeParams::default())
+                .unwrap();
+        let jp2_path = data.path.join("sample_12bit_rgba.jp2");
+        std::fs::write(&jp2_path, &jp2_bytes).unwrap();
+
+        app.operation.source = jp2_path.to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.action, "probe");
+        assert!(
+            app.operation.result.contains("State: lossless"),
+            "probe_media should bind lossless state: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("[Structure]")
+                && app.operation.result.contains("[Precision]")
+                && app.operation.result.contains("[Cleanliness]"),
+            "probe_media should bind all 3 contracts: {}",
+            app.operation.result
+        );
+        assert!(
+            app.operation.result.contains("12u/12u/12u/12u"),
+            "probe_media must report exact 12-bit RGBA precision: {}",
+            app.operation.result
+        );
+
+        app.action("op:jpeg2000:verify_roundtrip").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert_eq!(app.operation.action, "verify");
+        assert!(
+            app.operation.result.contains("clean playback-only"),
+            "verify_roundtrip must report clean playback-only metadata: {}",
+            app.operation.result
+        );
+
+        // 5. Scoped failure (missing source) reports State: unavailable locally without
+        // breaking subsequent valid operations.
+        app.operation.source = data.path.join("does-not-exist.jp2").to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        let (err_lines, _) = operation_result_lines("jpeg2000", None, &app.operation.result)
+            .expect("error readout must format via jpeg2000_widgets");
+        let err_joined = err_lines.join("\n");
+        assert!(err_joined.contains("State: unavailable"), "{err_joined}");
+
+        // Recovery on valid source works immediately after scoped failure.
+        app.operation.source = jp2_path.to_string_lossy().into_owned();
+        app.action("op:jpeg2000:probe_media").unwrap();
+        wait_for_operation(&mut app, &mut canvas);
+        assert!(
+            app.operation.result.contains("State: lossless"),
+            "recovery after scoped failure failed: {}",
+            app.operation.result
+        );
     }
 
     #[test]

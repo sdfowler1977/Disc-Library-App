@@ -53,8 +53,8 @@ use crate::screen_capture::studio::recorder::{
     LiveCaptureControl, LiveVideoEncoder, StreamEncoderSettings,
 };
 use crate::screen_capture::studio::stream::{
-    Endpoint, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec, SrtStreamSink,
-    StreamTracks,
+    Endpoint, RistStreamSink, RtmpAudioMode, RtmpStreamMetadata, RtmpStreamSink, RtmpVideoCodec,
+    SrtStreamSink, StreamTracks,
 };
 use crate::screen_capture::studio::whip::{WhipEncoderFeedback, WhipStreamSink};
 
@@ -394,6 +394,10 @@ enum ProductTransport {
         sink: SrtStreamSink,
         aac_tracks: Vec<AacPcmStream>,
     },
+    Rist {
+        sink: RistStreamSink,
+        aac_tracks: Vec<AacPcmStream>,
+    },
     Whip(WhipStreamSink),
 }
 
@@ -402,6 +406,7 @@ impl ProductTransport {
         match self {
             Self::Rtmp(rtmp) => rtmp.wire_bytes_sent(),
             Self::Srt { sink, .. } => sink.wire_bytes_sent(),
+            Self::Rist { sink, .. } => sink.wire_bytes_sent(),
             Self::Whip(whip) => whip.wire_bytes_sent(),
         }
     }
@@ -411,7 +416,7 @@ impl ProductTransport {
             return 0;
         }
         match self {
-            Self::Rtmp(_) | Self::Srt { .. } => configured,
+            Self::Rtmp(_) | Self::Srt { .. } | Self::Rist { .. } => configured,
             // RFC 9725 WHIP negotiates a single bundled WebRTC m=audio track.
             Self::Whip(_) => 1,
         }
@@ -424,6 +429,7 @@ impl ProductTransport {
         match self {
             Self::Rtmp(rtmp) => rtmp.telemetry_counters(local_tx_bitrate_kbps),
             Self::Srt { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
+            Self::Rist { sink, .. } => sink.telemetry_counters(local_tx_bitrate_kbps),
             Self::Whip(whip) => whip.telemetry_counters(local_tx_bitrate_kbps),
         }
     }
@@ -434,6 +440,9 @@ impl ProductTransport {
                 let _ = rtmp.finish();
             }
             Self::Srt { sink, .. } => {
+                let _ = sink.finish();
+            }
+            Self::Rist { sink, .. } => {
                 let _ = sink.finish();
             }
             Self::Whip(whip) => {
@@ -1015,6 +1024,23 @@ impl ProductDestinationSink {
                 }
                 ProductTransport::Srt { sink, aac_tracks }
             }
+            StreamProtocol::Rist => {
+                let sink = RistStreamSink::connect_with_passphrase(
+                    &endpoint,
+                    tracks,
+                    &target.stream_key,
+                    timeout,
+                )?;
+                let mut aac_tracks = Vec::with_capacity(target.audio_tracks as usize);
+                for _ in 0..target.audio_tracks {
+                    aac_tracks.push(AacPcmStream::new(AacEncoder::new(
+                        48_000,
+                        2,
+                        audio_bitrate_kbps,
+                    )));
+                }
+                ProductTransport::Rist { sink, aac_tracks }
+            }
             StreamProtocol::Whip => {
                 let feedback = Arc::new(Mutex::new(WhipEncoderFeedback::default()));
                 let fallback_bearer =
@@ -1092,6 +1118,7 @@ impl ProductDestinationSink {
                     match &mut self.transport {
                         ProductTransport::Rtmp(rtmp) => rtmp.write_packet(&cfg_pkt)?,
                         ProductTransport::Srt { sink, .. } => sink.write_packet(&cfg_pkt)?,
+                        ProductTransport::Rist { sink, .. } => sink.write_packet(&cfg_pkt)?,
                         ProductTransport::Whip(whip) => whip.write_packet(&cfg_pkt)?,
                     }
                     self.config_sent = true;
@@ -1119,6 +1146,42 @@ impl ProductDestinationSink {
                     })?;
                 }
                 ProductTransport::Srt { sink, .. } => {
+                    let payload = match encoded.codec {
+                        LiveVideoCodec::H264 => {
+                            let param_sets = if encoded.keyframe {
+                                if let Some((sps, pps)) = self.encoder.software_sps_pps() {
+                                    vec![sps.to_vec(), pps.to_vec()]
+                                } else {
+                                    self.cached_config_record
+                                        .as_deref()
+                                        .map(avcc_extract_parameter_sets)
+                                        .unwrap_or_default()
+                                }
+                            } else {
+                                Vec::new()
+                            };
+                            length_prefixed_to_annex_b(&encoded.sample, &param_sets)
+                        }
+                        LiveVideoCodec::Hevc => {
+                            let param_sets = if encoded.keyframe {
+                                self.cached_config_record
+                                    .as_deref()
+                                    .map(hvcc_extract_parameter_sets)
+                                    .unwrap_or_default()
+                            } else {
+                                Vec::new()
+                            };
+                            length_prefixed_to_annex_b(&encoded.sample, &param_sets)
+                        }
+                        LiveVideoCodec::Av1 => encoded.sample,
+                    };
+                    sink.write_packet(&Packet {
+                        kind: video_kind,
+                        pts_ms,
+                        bytes: payload,
+                    })?;
+                }
+                ProductTransport::Rist { sink, .. } => {
                     let payload = match encoded.codec {
                         LiveVideoCodec::H264 => {
                             let param_sets = if encoded.keyframe {
@@ -1206,7 +1269,7 @@ impl ProductDestinationSink {
                     Vec::new()
                 };
                 if !retained.is_empty() {
-                    let mut by_track: BTreeMap<usize, Vec<Vec<u8>>> = BTreeMap::new();
+                    let mut by_track: BTreeMap<u32, Vec<Vec<u8>>> = BTreeMap::new();
                     for (track_idx, _pts, bytes) in retained {
                         by_track.entry(track_idx).or_default().push(bytes);
                     }
@@ -1215,7 +1278,7 @@ impl ProductDestinationSink {
                         let mut out = Vec::with_capacity(track_count);
                         for track_idx in 0..track_count {
                             let buf = by_track
-                                .get(&track_idx)
+                                .get(&(track_idx as u32))
                                 .filter(|list| !list.is_empty())
                                 .map(|list| {
                                     let chosen = &list[(sequence as usize) % list.len()];
@@ -1431,6 +1494,33 @@ impl FrameSink for ProductDestinationSink {
                         }
                     }
                 }
+                ProductTransport::Rist { sink, aac_tracks } => {
+                    for (track_idx, track_pcm) in tracks_pcm.iter().enumerate() {
+                        let Some(aac) = aac_tracks.get_mut(track_idx) else {
+                            continue;
+                        };
+                        let samples: Vec<i16> = track_pcm
+                            .chunks_exact(2)
+                            .map(|p| i16::from_le_bytes([p[0], p[1]]))
+                            .collect();
+                        for aac_frame in aac.push(&samples) {
+                            let aac_pts_ms = aac_frame.pts_us / 1_000;
+                            if track_idx == 0 {
+                                sink.write_packet(&Packet {
+                                    kind: PacketKind::Audio,
+                                    pts_ms: aac_pts_ms,
+                                    bytes: aac_frame.data,
+                                })?;
+                            } else {
+                                sink.send_aux_audio(
+                                    track_idx as u8,
+                                    aac_pts_ms,
+                                    aac_frame.data,
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1567,6 +1657,19 @@ fn build_endpoint(target: &TargetRecord, bitrate_kbps: u32) -> R<Endpoint> {
             stream_id: stream_target.application,
             mode: Some("caller".to_string()),
         }),
+        StreamProtocol::Rist => {
+            let full_url = if lower_url.starts_with("rist://") {
+                target.url.trim().to_string()
+            } else if stream_target.application.is_empty() {
+                format!("rist://{}:{}", stream_target.host, stream_target.port)
+            } else {
+                format!(
+                    "rist://{}:{}/{}",
+                    stream_target.host, stream_target.port, stream_target.application
+                )
+            };
+            Endpoint::parse(&full_url)
+        }
         StreamProtocol::Whip => {
             // Respect explicit URL scheme: `whip://` is plain HTTP (including
             // loopback/LAN); `whips://` and `https://` are TLS even on loopback
