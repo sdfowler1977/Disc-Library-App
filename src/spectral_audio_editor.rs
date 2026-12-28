@@ -484,6 +484,7 @@ fn now_ms() -> i64 {
 // ---------------------------------------------------------------------------
 
 /// Runtime-selected CPU vector/scalar ISA kernel used by the FFT engine.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FftIsa {
@@ -1605,6 +1606,7 @@ pub const DEFAULT_SPECTROGRAM_COLUMNS: usize = 128;
 pub const DEFAULT_SPECTROGRAM_ROWS: usize = 128;
 
 /// Analyse one track's spectrogram with the default serialized resolution.
+#[allow(dead_code)]
 pub fn analyze(
     track: &Soundtrack,
     settings: &SpectralEditorSettings,
@@ -2062,6 +2064,7 @@ pub const MAX_RIFF_DATA_BYTES: u64 = u32::MAX as u64 - 36;
 /// Build an IEEE 32-bit float WAV header, automatically promoting to EBU Tech
 /// 3306 RF64 (`RF64` + `ds64`) when the sample payload exceeds the 32-bit RIFF
 /// size range. Returns `(header_bytes, data_bytes, is_rf64)`.
+#[allow(dead_code)]
 pub fn build_wav_header(
     sample_rate: u32,
     channels: usize,
@@ -4149,7 +4152,7 @@ mod tests {
         );
         let mut canvas = Canvas::new(960, 480);
         surface.draw(&mut canvas, 20, 20, 760, 300);
-        let (px, py, pw, ph) = surface.plot_rect;
+        let (_px, _py, pw, ph) = surface.plot_rect;
         assert!(pw > 200 && ph > 100);
         let before_pixels = canvas.data().to_vec();
         // Verify heatmap rendered multiple distinct colors (signal bands vs floor).

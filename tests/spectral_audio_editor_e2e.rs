@@ -1230,7 +1230,11 @@ fn served_mcp_carries_the_operation() {
         .unwrap_or_else(|| panic!("the spectral audio editor is served: {}", tools.len()));
     let schema = &tool["inputSchema"];
     assert_eq!(schema["additionalProperties"], json!(false));
-    assert_eq!(schema["required"], json!(["source"]));
+    assert_eq!(schema["oneOf"][0]["required"], json!(["source"]));
+    assert_eq!(
+        schema["oneOf"][1]["properties"]["input"]["anyOf"][0]["required"],
+        json!(["source"])
+    );
     assert_eq!(
         schema["properties"]["action"]["enum"],
         json!([
@@ -1626,14 +1630,8 @@ fn mono_cli_multicore_resolution_and_memory_budget_end_to_end() {
     // 3. R16 memory budget enforcement through the real CLI: a tight Standard
     // ceiling refuses the uncapped analysis cleanly, and switching to YOLO lifts
     // software budget caps so the exact same command succeeds.
-    let _ = cli_ok(
-        &data,
-        &[
-            "--settings-set",
-            r#"memory_budget={"mode":"standard","ceiling_bytes":65536}"#,
-        ],
-        &[],
-    );
+    let _ = cli_ok(&data, &["--settings-set", "memory_budget.mode=standard"], &[]);
+    let _ = cli_ok(&data, &["--settings-set", "memory_budget.ceiling_bytes=65536"], &[]);
     let refused = cli_fails(
         &data,
         &[
@@ -1653,11 +1651,7 @@ fn mono_cli_multicore_resolution_and_memory_budget_end_to_end() {
         "expected truthful R16 memory budget refusal, got: {refused}"
     );
 
-    let _ = cli_ok(
-        &data,
-        &["--settings-set", r#"memory_budget={"mode":"yolo"}"#],
-        &[],
-    );
+    let _ = cli_ok(&data, &["--settings-set", "memory_budget.mode=yolo"], &[]);
     let yolo_ok = cli_ok(
         &data,
         &[
