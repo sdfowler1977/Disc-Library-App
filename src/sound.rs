@@ -462,6 +462,10 @@ pub(crate) fn validate_saved_audio_operation_defaults(
             let _ = parse_speech_boost_settings(&x)?;
             Ok(())
         }
+        "spoken_language" => {
+            let _ = parse_spoken_language_request(&x)?;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -838,6 +842,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         "audio_mastering" => return audio_mastering_operation(x),
         "audio_route" => return audio_route_operation(x),
         "speech_boost" => return speech_boost_operation(x),
+        "spoken_language" => return spoken_language_operation(x),
         "audio_ducking" => return audio_ducking_operation(x),
         "live_voice_chain" => return live_voice_chain_operation(x),
         _ => {}
@@ -1634,6 +1639,231 @@ fn speech_boost_operation(x: &Value) -> Result<Value, String> {
                 .clone(),
         );
     save_program_preserving_order(x, &out_program, &defaults, &[], detail)
+}
+
+/// The parameters every spoken-language request carries.
+struct SpokenLanguageRequest {
+    sources: Vec<String>,
+    track: Option<usize>,
+    minimum_confidence: f64,
+    analysis_seconds: f64,
+    preferred: Vec<String>,
+    policy: disc_library::spoken_language::selection::MismatchPolicy,
+    policy_name: String,
+    report: Option<String>,
+}
+
+/// Read the parameters of a spoken-language request.
+fn parse_spoken_language_request(x: &Value) -> Result<SpokenLanguageRequest, String> {
+    const CTX: &str = "spoken_language";
+    let mut sources: Vec<String> = Vec::new();
+    if let Some(path) = optional_str(x, "source")? {
+        refuse_parent_dir_segments(path, "source")?;
+        sources.push(path.to_owned());
+    }
+    if let Some(list) = x.get("sources").and_then(Value::as_array) {
+        for entry in list {
+            let path = entry
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .ok_or("sources must name each source file as a path")?;
+            refuse_parent_dir_segments(path, "sources")?;
+            sources.push(path.to_owned());
+        }
+    }
+    let minimum_confidence = number(
+        x,
+        "minimum_confidence",
+        disc_library::spoken_language::default_minimum_confidence(),
+    )?;
+    if !(0.0..=1.0).contains(&minimum_confidence) {
+        return Err("Invalid minimum_confidence: must be between zero and one".into());
+    }
+    let analysis_seconds = number(x, "analysis_seconds", 60.0)?;
+    if analysis_seconds < 0.0 {
+        return Err("Invalid analysis_seconds: must not be negative".into());
+    }
+    let policy_name = optional_str(x, "mismatch_policy")?
+        .unwrap_or(disc_library::spoken_language::selection::DEFAULT_MISMATCH_POLICY)
+        .to_owned();
+    let policy = disc_library::spoken_language::selection::policy_from_name(&policy_name)?;
+    let preferred: Vec<String> = optional_str(x, "preferred_languages")?
+        .unwrap_or("")
+        .split([',', ';', ' '])
+        .map(str::trim)
+        .filter(|code| !code.is_empty())
+        .map(|code| disc_library::spoken_language::selection::normalize_code(code))
+        .filter(|code| !code.is_empty())
+        .collect();
+    let report = optional_str(x, "report")?.map(str::to_owned);
+    if let Some(path) = report.as_deref() {
+        refuse_parent_dir_segments(path, "report")?;
+    }
+    Ok(SpokenLanguageRequest {
+        sources,
+        track: optional_usize(x, "track", CTX)?,
+        minimum_confidence,
+        analysis_seconds,
+        preferred,
+        policy,
+        policy_name,
+        report,
+    })
+}
+
+/// Validate one published field of the spoken-language family.
+pub(crate) fn validate_spoken_language_field(field: &str, value: &Value) -> Result<(), String> {
+    match field {
+        "check" => {
+            if value.as_bool().is_none() {
+                return Err("Invalid check: must be true or false".into());
+            }
+            Ok(())
+        }
+        "minimum_confidence" => {
+            let number = value
+                .as_f64()
+                .ok_or("minimum_confidence must be a number")?;
+            if !(0.0..=1.0).contains(&number) {
+                return Err("Invalid minimum_confidence: must be between zero and one".into());
+            }
+            Ok(())
+        }
+        "analysis_seconds" => {
+            let number = value.as_f64().ok_or("analysis_seconds must be a number")?;
+            if number < 0.0 {
+                return Err("Invalid analysis_seconds: must not be negative".into());
+            }
+            Ok(())
+        }
+        "mismatch_policy" => {
+            let raw = value.as_str().ok_or("mismatch_policy must be a name")?;
+            disc_library::spoken_language::selection::policy_from_name(raw).map(|_| ())
+        }
+        other => Err(format!("Unknown spoken_language field {other:?}")),
+    }
+}
+
+/// The spoken-language reading: identify the language of each audio track from
+/// the audio itself, report the confidence behind that answer and the stretches
+/// of the source that carry it, and name the tracks whose spoken language
+/// disagrees with the tag the container gives them.
+fn spoken_language_operation(x: &Value) -> Result<Value, String> {
+    use disc_library::spoken_language as spoken;
+    let request = parse_spoken_language_request(x)?;
+    if request.sources.is_empty() {
+        return Err("Name a source file, or a list of source files, to read".into());
+    }
+    let mut sources = Vec::new();
+    for source_path in &request.sources {
+        let (program, _) = read_media_container_order(Path::new(source_path))?;
+        if program.audio.is_empty() {
+            return Err(format!("The source {source_path} carries no audio track"));
+        }
+        if let Some(wanted) = request.track {
+            if wanted >= program.audio.len() {
+                return Err(format!(
+                    "The source {source_path} carries {} audio tracks, so track {wanted} is not one of them",
+                    program.audio.len()
+                ));
+            }
+        }
+        let mut readings: Vec<spoken::TrackLanguage> = Vec::new();
+        let mut tracks = Vec::new();
+        for (index, track) in program.audio.iter().enumerate() {
+            if let Some(wanted) = request.track {
+                if wanted != index {
+                    continue;
+                }
+            }
+            let channels = track.channels.max(1) as usize;
+            let window = if request.analysis_seconds > 0.0 {
+                let frames = (request.analysis_seconds * track.sample_rate as f64) as usize;
+                let samples = frames.saturating_mul(channels);
+                &track.samples[..samples.min(track.samples.len())]
+            } else {
+                &track.samples[..]
+            };
+            let report = spoken::analyze_samples(
+                window,
+                channels,
+                track.sample_rate,
+                request.minimum_confidence,
+            );
+            let reading = spoken::TrackLanguage {
+                track: index,
+                declared: String::from_utf8_lossy(&track.language).trim().to_owned(),
+                detected: report.language,
+                confidence: report.confidence,
+                uncertain: report.uncertain,
+            };
+            tracks.push(json!({
+                "track": index,
+                "declared": reading.declared,
+                "detected": report.language,
+                "language_name": report.language_name,
+                "confidence": report.confidence,
+                "uncertain": report.uncertain,
+                "reason": report.reason,
+                "speech_seconds": report.speech_seconds,
+                "music_seconds": report.music_seconds,
+                "silence_seconds": report.silence_seconds,
+                "analyzed_seconds": report.analyzed_seconds,
+                "syllables": report.syllables,
+                "candidates": report.candidates,
+                "segments": report.segments,
+            }));
+            readings.push(reading);
+        }
+        let choice = spoken::selection::choose_track(
+            &readings,
+            &request.preferred,
+            request.policy,
+            request.minimum_confidence,
+        );
+        sources.push(json!({
+            "source": source_path,
+            "tracks": tracks,
+            "leading_track": choice.leading,
+            "matches_preference": choice.matches_preference,
+            "may_truncate": choice.may_truncate,
+            "mismatched_tracks": choice.mismatched,
+            "order": choice.order,
+            "reason": choice.reason,
+        }));
+    }
+    let document = json!({
+        "detector": spoken::DETECTOR,
+        "mismatch_policy": request.policy_name,
+        "preferred_languages": request.preferred,
+        "minimum_confidence": request.minimum_confidence,
+        "analysis_seconds": request.analysis_seconds,
+        "sources": sources,
+    });
+    if let Some(path) = request.report.as_deref() {
+        write_spoken_language_report(Path::new(path), &document)?;
+    }
+    Ok(document)
+}
+
+/// Write the spoken-language report as one JSON document.
+fn write_spoken_language_report(path: &Path, document: &Value) -> Result<(), String> {
+    if path.exists() || path.symlink_metadata().is_ok() {
+        return Err(format!(
+            "the report must be a new path: {} already exists or is a dangling symlink",
+            path.display()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|error| format!("Cannot create the report directory: {error}"))?;
+        }
+    }
+    let bytes =
+        serde_json::to_vec_pretty(document).map_err(|error| format!("Cannot write the report: {error}"))?;
+    std::fs::write(path, bytes).map_err(|error| format!("Cannot write the report: {error}"))?;
+    Ok(())
 }
 
 /// Multi-bus routing: every source file is a track on the desk, routed onto
@@ -3158,4 +3388,70 @@ fn media_operation(name: &str, x: &Value) -> Result<Value, String> {
         _ => return Err("Unknown media operation".into()),
     };
     media_save(x, &result, &sources)
+}
+
+#[cfg(test)]
+mod spoken_language_probe {
+    use super::*;
+
+    /// Every fixture is read from its own audio.
+    ///
+    /// The readings are printed so a change in the models can be seen at a
+    /// glance, and the properties that must hold whatever the models say
+    /// are asserted: silence and music are given no language, and speech
+    /// is given one.
+    #[test]
+    fn every_fixture_is_read_from_its_own_audio() {
+        let dir = std::path::Path::new("tests/fixtures/spoken_language");
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+            .filter(|name| name.ends_with(".mp3"))
+            .collect();
+        names.sort();
+        assert!(!names.is_empty(), "the fixtures are there");
+        for name in names {
+            let (program, _) = read_media_container_order(&dir.join(&name)).unwrap();
+            let track = &program.audio[0];
+            let channels = track.channels.max(1) as usize;
+            let report = disc_library::spoken_language::analyze_samples(
+                &track.samples,
+                channels,
+                track.sample_rate,
+                disc_library::spoken_language::default_minimum_confidence(),
+            );
+            let candidates: Vec<String> = report
+                .candidates
+                .iter()
+                .map(|entry| format!("{}:{:.3}", entry.language, entry.confidence))
+                .collect();
+            println!(
+                "{name}: {} conf={:.4} uncertain={} reason={} syll={} speech={:.1} [{}]",
+                report.language,
+                report.confidence,
+                report.uncertain,
+                report.reason,
+                report.syllables,
+                report.speech_seconds,
+                candidates.join(" ")
+            );
+            if name.starts_with("silence") || name.starts_with("instrumental") {
+                assert_eq!(report.language, "und", "{name} carries no speech");
+                assert!(report.uncertain, "{name} is not certain of anything");
+                assert_eq!(report.reason, "not_enough_speech", "{name} holds no speech");
+                continue;
+            }
+            assert_ne!(report.language, "und", "{name} speaks a language");
+            assert!(report.confidence > 0.0, "{name} holds some belief");
+            assert!(
+                ["identified", "close_candidates", "low_confidence"].contains(&report.reason),
+                "{name} carries a known reason: {}",
+                report.reason
+            );
+            assert!(
+                report.candidates.len() >= 2,
+                "{name} is measured against every known language"
+            );
+        }
+    }
 }

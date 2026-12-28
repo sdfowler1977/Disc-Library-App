@@ -13,6 +13,7 @@ pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::radiance_hdr;
 pub use disc_library::render_delay_filter;
+pub use disc_library::spoken_language;
 
 #[path = "../src/settings_registry.rs"]
 mod settings_registry;

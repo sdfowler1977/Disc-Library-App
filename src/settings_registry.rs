@@ -6302,6 +6302,11 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
         r#"{"enabled":true,"boost_db":6,"reduction_db":9,"limit":true,"ceiling_db":-1,"format":"auto"}"#,
     ),
     (
+        "spoken_language",
+        "Identify the spoken language of audio tracks from the audio itself, with the measured confidence behind the answer, the stretches of the source that carry it and the tracks whose spoken language disagrees with their container tag (source, sources, track, report, minimum_confidence, analysis_seconds, preferred_languages, mismatch_policy)",
+        r#"{"minimum_confidence":0.303650,"analysis_seconds":60,"mismatch_policy":"preserve_all"}"#,
+    ),
+    (
         "live_voice_chain",
         "Live voice chain for podcasts, streaming and gaming: noise suppression, sibilance control, loudness ride and true-peak limiting across audio and media formats: WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF, OGG, Opus, MP4, MKV, MOV (voice_preset, voice_suppression_enabled, voice_suppression_strength, voice_suppression_adaptation, voice_suppression_quality, voice_de_esser_enabled, voice_de_esser_split_hz, voice_de_esser_amount_db, voice_loudness_enabled, voice_target_lufs, voice_ceiling_dbtp, voice_limiter_release_ms, voice_limiter_lookahead_ms, voice_suppression_speech_presence, voice_de_esser_threshold_db, voice_de_esser_max_reduction_db, voice_de_esser_quality, voice_de_esser_attack_ms, voice_de_esser_release_ms, voice_de_esser_mix, voice_ride_ms, voice_max_boost_db, voice_max_cut_db, voice_limiter_attack_ms, track, downmix, format, bitrate_kbps)",
         r#"{"voice_preset":"podcast","format":"auto"}"#,
@@ -11370,6 +11375,12 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
             &["ask", "auto_side_by_side", "auto_replace", "always_side_by_side"],
         ),
         (
+            "disc.spoken_language_mismatch_policy",
+            "What to do when a track's spoken language disagrees with its container tag (Preserve all keeps every track, Prefer detected leads with the track that speaks the wanted language, Keep tagged trusts the container)",
+            "preserve_all",
+            &["preserve_all", "prefer_detected", "keep_tagged"],
+        ),
+        (
             "vhs.tbc_line_lock",
             "Time base corrector line lock",
             "standard",
@@ -11526,6 +11537,11 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ),
         ("disc.prefer_widescreen", "Prefer widescreen DVD aspect", true),
         ("disc.multi_language_audio", "Save multiple audio language tracks", true),
+        (
+            "disc.spoken_language_check",
+            "Read the spoken language of audio tracks before choosing one",
+            true,
+        ),
         ("disc.keep_subtitles", "Preserve disc subtitle tracks", true),
         (
             "disc.auto_damage_recovery",
@@ -11704,6 +11720,20 @@ fn studio_entries(entries: &mut Vec<SettingDescriptor>) {
         ("stream_health.send_buffer_step_down_percent", "Send-buffer percent that steps the ladder down (zero does not watch it)", 80.0, Unit::None, Rule::Percentage),
         ("stream_health.send_buffer_step_up_percent", "Send-buffer percent that holds the ladder up", 40.0, Unit::None, Rule::Percentage),
         ("jpeg2000.quantization_step", "JPEG 2000 lossy base quantization step", 0.25, Unit::None, Rule::Positive),
+        (
+            "disc.spoken_language_minimum_confidence",
+            "Share of the posterior a language reading must hold before it may contradict a track's tag",
+            crate::spoken_language::default_minimum_confidence(),
+            Unit::None,
+            Rule::Fraction,
+        ),
+        (
+            "disc.spoken_language_analysis_seconds",
+            "How much of each audio track to read for the language reading",
+            60.0,
+            Unit::Seconds,
+            Rule::Positive,
+        ),
         ("jpeg2000.compression_ratio", "JPEG 2000 lossy target compression ratio (zero uses quantization step)", 0.0, Unit::Ratio, Rule::NonNegative),
     ];
     for &(key, label, value, unit, rule) in studio_floats {
