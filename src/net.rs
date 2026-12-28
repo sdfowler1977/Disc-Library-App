@@ -2390,6 +2390,28 @@ fn reply(s: &mut TcpStream, status: &str, h: &str, b: &[u8]) -> R<()> {
     Ok(())
 }
 type Subs = Mutex<std::collections::HashSet<String>>;
+
+// A library scan or a folder of NFO documents may exceed a transfer chunk.
+// Grow only as bytes arrive. Never allocate from a peer's length alone.
+fn read_rpc_bytes(mut reader: impl Read, prefix: &[u8]) -> R<Vec<u8>> {
+    let mut budget = disc_library::parse_budget::ParseBudget::system();
+    let mut bytes = Vec::new();
+    budget.reserve(&mut bytes, prefix.len())?;
+    bytes.extend_from_slice(prefix);
+    let mut buffer = [0u8; 16384];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(n) => {
+                budget.reserve(&mut bytes, n)?;
+                bytes.extend_from_slice(&buffer[..n]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 /// Whether an endpoint is served right now.
 ///
 /// The app's own switch and the live listener mask must both have the endpoint
@@ -2455,7 +2477,8 @@ fn serve(
         return reply(&mut s, "403 Forbidden", "", b"Access denied");
     }
     let len = get("Content-Length").parse::<usize>().unwrap_or(0);
-    if len > 6 * 1024 * 1024 || !get("Transfer-Encoding").is_empty() {
+    let rpc_body = matches!(req.path, Some("/mcp" | "/acp" | "/a2a")) && req.method == Some("POST");
+    if (!rpc_body && len > 6 * 1024 * 1024) || !get("Transfer-Encoding").is_empty() {
         return reply(
             &mut s,
             "413 Payload Too Large",
@@ -2466,10 +2489,22 @@ fn serve(
     if get("Expect").eq_ignore_ascii_case("100-continue") {
         s.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").s()?
     }
-    let mut b = vec![0; len];
     let have = len.min(data.len() - start);
-    b[..have].copy_from_slice(&data[start..start + have]);
-    s.read_exact(&mut b[have..]).s()?;
+    let b = if rpc_body {
+        if disc_library::parse_budget::ParseBudget::system().check(len).is_err() {
+            return reply(&mut s, "413 Payload Too Large", "", b"Request exceeds available memory");
+        }
+        let body = read_rpc_bytes((&mut s).take((len - have) as u64), &data[start..start + have])?;
+        if body.len() != len {
+            return Err("Incomplete request body".into());
+        }
+        body
+    } else {
+        let mut body = vec![0; len];
+        body[..have].copy_from_slice(&data[start..start + have]);
+        s.read_exact(&mut body[have..]).s()?;
+        body
+    };
     if !live.load(Relaxed) {
         return Err("Listener disabled".into());
     }
@@ -3124,8 +3159,13 @@ impl Client {
         };
         write!(s,"{verb} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nAccept: application/json, text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n{session}{headers}\r\n",self.addr,self.key,b.len()).s()?;
         s.write_all(b).s()?;
-        let mut v = vec![];
-        s.take(8 * 1024 * 1024).read_to_end(&mut v).s()?;
+        let mut v = if matches!(path, "/mcp" | "/acp" | "/a2a") {
+            read_rpc_bytes(s, &[])?
+        } else {
+            let mut bytes = Vec::new();
+            s.take(8 * 1024 * 1024).read_to_end(&mut bytes).s()?;
+            bytes
+        };
         let mut h = [httparse::EMPTY_HEADER; 32];
         let mut resp = httparse::Response::new(&mut h);
         let httparse::Status::Complete(off) = resp.parse(&v).s()? else {
@@ -3153,7 +3193,8 @@ impl Client {
                 *self.session.lock().unwrap() = id.to_owned()
             }
         }
-        Ok(v[off..].to_vec())
+        v.drain(..off);
+        Ok(v)
     }
     pub fn rpc(&self, method: &str, p: V) -> R<V> {
         let mut m = json!({"jsonrpc":"2.0","method":method,"params":p});

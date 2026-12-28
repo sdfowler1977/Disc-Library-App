@@ -6530,8 +6530,26 @@ fn operation_result_lines(
             }
             for key in ["items", "documents", "plans", "files"] {
                 for row in resp[key].as_array().into_iter().flatten() {
+                    if let (Some(title), Some(kind)) = (row["title"].as_str(), row["kind"].as_str()) {
+                        let mut description = format!("{title} \u{b7} {kind}");
+                        if let (Some(season), Some(episode)) = (row["season"].as_u64(), row["episode"].as_u64()) {
+                            description.push_str(&format!(" \u{b7} S{season:02}E{episode:02}"));
+                        }
+                        if let (Some(width), Some(height)) = (row["cover"]["width"].as_u64(), row["cover"]["height"].as_u64()) {
+                            description.push_str(&format!(" \u{b7} cover {width} \u{d7} {height}"));
+                        }
+                        push_wrapped(&mut lines, description);
+                    }
                     if let Some(path) = row.get("written").or_else(||row.get("path")).and_then(OperationValue::as_str) {
                         push_wrapped(&mut lines, path.to_owned());
+                    }
+                    if let Some(nfo) = row["nfo"].as_str() {
+                        push_wrapped(&mut lines, format!("NFO \u{b7} {nfo}"));
+                    }
+                    for art in row["art"].as_array().into_iter().flatten() {
+                        if let (Some(role), Some(path)) = (art["role"].as_str(), art["path"].as_str()) {
+                            push_wrapped(&mut lines, format!("{role} \u{b7} {path}"));
+                        }
                     }
                     for write in row["writes"].as_array().into_iter().flatten() {
                         if let Some(path) = write["path"].as_str() {
@@ -6761,6 +6779,7 @@ struct OperationPanel {
     timeout: String,
     fields: BTreeMap<String, String>,
     remap_defaults: OperationValue,
+    library_defaults: OperationValue,
     bool_defaults: BTreeMap<String, bool>,
     configured_bools: BTreeSet<String>,
     steps: Vec<OperationValue>,
@@ -6829,6 +6848,7 @@ impl Default for OperationPanel {
             timeout: String::new(),
             fields: BTreeMap::new(),
             remap_defaults: OperationValue::Null,
+            library_defaults: OperationValue::Null,
             bool_defaults: BTreeMap::new(),
             configured_bools: BTreeSet::new(),
             steps: crate::planner::pipeline_steps(None).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default(),
@@ -7674,6 +7694,12 @@ impl OperationPanel {
             }
             let raw = match (self.kind, key, self.field(key)) {
                 ("per_app_audio", "bitrate_kbps", "") => self.field("default_bitrate"),
+                // In-place editing and dry runs must follow the visible switches,
+                // even if settings changed after the panel was opened.
+                ("library_export", _, "") if kind == "bool" => {
+                    values.insert(key.to_owned(), self.effective_bool(key).into());
+                    continue;
+                }
                 (_, _, raw) => raw,
             };
             if raw.is_empty() {
@@ -8663,6 +8689,13 @@ impl App {
                 .enumerate()
                 .find(|(_, entry)| *entry == value)
                 .ok_or("Unknown operation")?;
+            if self.operation.kind == "library_export" && selected != "library_export" {
+                // An export folder must never become the next operation's media file.
+                self.operation.source.clear();
+                self.operation.output.clear();
+                self.operation.workers.clear();
+                self.operation.library_defaults = OperationValue::Null;
+            }
             if self.operation.kind == "output_projector" && selected != "output_projector" {
                 // A projector source names a live target, not a path, and
                 // must not reach another operation's source field.
@@ -8962,8 +8995,8 @@ impl App {
                 self.operation.output.clear();
                 self.operation.workers.clear();
                 let configured = crate::engine_cli::operation_input(value, r#"{"action":"export"}"#, true)?;
-                for (key, fallback) in [("dry_run", false), ("embed", false), ("xml_indent", true)] {
-                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().unwrap_or(fallback));
+                for key in ["dry_run", "embed", "xml_indent"] {
+                    self.operation.bool_defaults.insert(key.into(), configured[key].as_bool().ok_or("Invalid library switch")?);
                 }
                 if let Some(kinds) = configured.get("kinds") {
                     let selected = if let Some(list) = kinds.as_array() {
@@ -8973,9 +9006,10 @@ impl App {
                     };
                     self.operation.fields.insert("kinds".into(), selected);
                 }
-                for (key, fallback) in [("target", "kodi"), ("collision", "rename")] {
-                    self.operation.fields.insert(key.into(), configured[key].as_str().unwrap_or(fallback).into());
+                for key in ["target", "collision"] {
+                    self.operation.fields.insert(key.into(), configured[key].as_str().ok_or("Invalid library choice")?.into());
                 }
+                self.operation.library_defaults = configured;
             }
             if value == "per_app_audio" {
                 // This operation always starts with application audio. Leave
@@ -9131,7 +9165,7 @@ impl App {
         }
         if let Some(page) = key.strip_prefix("op:fields:") {
             self.operation.field_page = page.parse::<usize>().map_err(|_| "Invalid field page")?;
-            if self.operation.kind == "per_app_audio" {
+            if matches!(self.operation.kind, "per_app_audio" | "library_export") {
                 self.operation.editing = "";
                 self.operation.dynamic_editing.clear();
             }
@@ -9726,6 +9760,21 @@ impl App {
                 "audio_resync_horizon_ms" => "Default   5000".to_owned(),
                 _ => "Click to enter".to_owned(),
             }
+        } else if self.operation.kind == "library_export" {
+            let default = &self.operation.library_defaults[key];
+            match key {
+                "workers" if default == 0 => "Automatic".into(),
+                "root" => "Library folder".into(),
+                "source" if self.operation.action == "read" => "NFO file".into(),
+                "source" => "Media file".into(),
+                "art" => "Cover image".into(),
+                "output" if self.operation.action == "embed_art" => "Blank edits the source".into(),
+                "output" => "Output folder".into(),
+                _ if default.is_number() => format!("Default   {default}"),
+                _ if default.is_string() => format!("Default   {}", default.as_str().unwrap_or_default()),
+                _ if key.ends_with("_template") || key.ends_with("_name") => "Use layout default".into(),
+                _ => "Use media metadata".into(),
+            }
         } else if self.operation.kind == "premiere_ingest" && key == "frame_rate" {
             "Source or fps (e.g. 24)".to_owned()
         } else {
@@ -9734,7 +9783,8 @@ impl App {
         let path_field = widget_list(self.operation.kind, "fields")
             .iter()
             .any(|spec| *spec == format!("{key}:path"));
-        let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow");
+        let browse = path_field && (key != "output" || self.operation.kind == "photo_slideshow"
+            || (self.operation.kind == "library_export" && self.operation.action != "embed_art"));
         let rate_presets = self.operation.kind == "premiere_ingest" && key == "frame_rate";
         let entry_width = if browse || rate_presets {
             w - 76
@@ -10873,6 +10923,9 @@ impl App {
                     .to_owned()
                 } else {
                     match (self.operation.kind, key) {
+                        ("library_export", "target") => "Library layout".into(),
+                        ("library_export", "kinds") => "Media types (blank includes all)".into(),
+                        ("library_export", "collision") => "Existing files".into(),
                         ("preview_viewport", "fit") => "Framing".to_owned(),
                         ("preview_viewport", "compare_mode") => "Comparison".to_owned(),
                         ("preview_viewport", "compare_align") => "Dimension align".to_owned(),
@@ -10924,6 +10977,7 @@ impl App {
                 }
                 let compact_segmented =
                     (self.operation.kind == "streaming_outputs" && key == "protocol")
+                    || (self.operation.kind == "library_export" && key == "collision")
                     || (self.operation.kind == "preview_viewport" && key == "fit");
                 if choices.len() > 3 && !compact_segmented {
                     let current = self.operation.field(key);
@@ -11048,7 +11102,19 @@ impl App {
                     );
                 }
             } else {
-                let label = if self.operation.kind == "preview_viewport" {
+                let label = if self.operation.kind == "library_export" {
+                    match key {
+                        "root" => "Library folder".into(),
+                        "source" if self.operation.action == "read" => "Metadata file".into(),
+                        "source" => "Source media".into(),
+                        "art" => "Artwork".into(),
+                        "output" if self.operation.action == "embed_art" => "Output file".into(),
+                        "output" => "Output folder".into(),
+                        "workers" => "Workers".into(),
+                        "showtitle" => "Show title".into(),
+                        _ => key.replace('_', " ").replace("nfo", "NFO"),
+                    }
+                } else if self.operation.kind == "preview_viewport" {
                     match key {
                         "source" => "Source media or image",
                         "source_a" => "Before media or image",
@@ -11216,6 +11282,16 @@ impl App {
                 "Stop all recordings"
             } else if self.operation.kind == "photo_slideshow" {
                 "Export movie"
+            } else if self.operation.kind == "library_export" {
+                match self.operation.action {
+                    "export" if self.operation.effective_bool("dry_run") => "Preview export",
+                    "export" => "Export library",
+                    "read" => "Read metadata",
+                    "embed_art" if self.operation.output.is_empty() => "Update source",
+                    "embed_art" => "Save with art",
+                    "extract_art" => "Extract artwork",
+                    _ => "Scan library",
+                }
             } else {
                 "Run operation"
             },
@@ -19137,6 +19213,10 @@ mod operation_tests {
         let mut app = App::new(start(true));
         let mut canvas = Canvas::new(1440, 900);
         app.action("operations_page").unwrap();
+        let page = operation_names().iter().position(|&name| name == "library_export").unwrap() / 4;
+        app.action(&format!("op:page:{page}")).unwrap();
+        app.draw(&mut canvas);
+        assert!(app.hits.iter().any(|h| h.action == "op:kind:library_export"));
         app.action("op:kind:library_export").unwrap();
         app.draw(&mut canvas);
         for action in crate::library_export::ACTIONS {
@@ -19144,13 +19224,35 @@ mod operation_tests {
             assert!(app.hits.iter().any(|h| h.action == command), "{command}");
             app.action(&command).unwrap();
             assert_eq!(app.operation.action, action);
+            app.draw(&mut canvas);
+            assert!(app.hits.iter().any(|h| h.action == "op:execute"));
+            assert_eq!(app.hits.iter().any(|h| h.action == "op:pick:output"),
+                matches!(action, "export" | "extract_art"));
         }
         app.action("op:action:scan").unwrap();
         app.action("op:field:root").unwrap();
         app.input(root.to_str().unwrap());
+        app.action("op:choice:kinds:episode").unwrap();
+        execute(&mut app, &mut canvas);
+        assert_eq!(app.operation.last_response.as_ref().unwrap()["count"], 0);
+        app.action("op:choice:kinds:movie").unwrap();
         execute(&mut app, &mut canvas);
         assert_eq!(app.operation.last_response.as_ref().unwrap()["count"], 1);
         app.action("op:action:export").unwrap();
+        app.draw(&mut canvas);
+        for policy in crate::library_export::COLLISIONS {
+            assert!(app.hits.iter().any(|h| h.action == format!("op:choice:collision:{policy}")));
+        }
+        let fields = app.operation.visible_fields();
+        for page in 1..fields.len().div_ceil(9) {
+            let next = format!("op:fields:{page}");
+            assert!(app.hits.iter().any(|h| h.action == next));
+            app.action(&next).unwrap();
+            app.draw(&mut canvas);
+        }
+        assert!(app.hits.iter().any(|h| h.action == "op:field:banner_name"));
+        app.action("op:fields:0").unwrap();
+        app.draw(&mut canvas);
         app.action("op:field:output").unwrap();
         app.input(output.to_str().unwrap());
         app.action("op:choice:target:kodi").unwrap();
@@ -19163,6 +19265,7 @@ mod operation_tests {
         execute(&mut app, &mut canvas);
         let nfo = output.join("Film (2025)").join("movie.nfo");
         assert!(nfo.is_file(), "{}", app.operation.result);
+        assert!(!fs::read_to_string(&nfo).unwrap().contains("\n  <title>"));
         let (lines, _) = operation_result_lines("library_export", app.operation.last_response.as_ref(), &app.operation.result).unwrap();
         assert!(lines[0].contains("1 written"), "{lines:?}");
         if let Ok(path) = std::env::var("DISC_LIBRARY_PANEL_SNAPSHOT") {

@@ -4626,7 +4626,7 @@ pub const OPERATIONS: &[(&str, &str, &str)] = &[
     (
         "library_export",
         "Offline library metadata and cover art export (scan, read, export, extract_art or embed_art, with root, source, art, target, kinds, workers, output, collision, dry_run, embed, xml_indent, title, year, plot, genre, studio, director, actors, rating, showtitle, season, episode, folder and NFO templates and art names)",
-        "{}",
+        r#"{"target":"kodi","collision":"rename","workers":0,"dry_run":false,"embed":false,"xml_indent":true}"#,
     ),
     (
         "midi_control",

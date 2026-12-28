@@ -322,6 +322,8 @@ fn png_fixture(width: u32, height: u32) -> Vec<u8> {
 
 fn jpeg_fixture(width: u16, height: u16) -> Vec<u8> {
     let mut out = vec![0xFF, 0xD8];
+    out.extend_from_slice(&[0xff, 0xdb, 0, 67, 0]);
+    out.extend_from_slice(&[1; 64]);
     // SOF0 with one component: marker, length (2 + 1 + 2 + 2 + 1 + 3),
     // precision, height, width, component count and one component record.
     out.push(0xFF);
@@ -332,8 +334,21 @@ fn jpeg_fixture(width: u16, height: u16) -> Vec<u8> {
     out.extend_from_slice(&width.to_be_bytes());
     out.push(1);
     out.extend_from_slice(&[1, 0x11, 0]);
+    // Neutral grayscale. Each block codes DC difference zero and end of
+    // block, both using a one-bit Huffman code, then the scan pads with ones.
+    for table in [0, 0x10] {
+        out.extend_from_slice(&[0xff, 0xc4, 0, 20, table, 1]);
+        out.extend_from_slice(&[0; 16]);
+    }
+    out.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]);
+    let bits = 2 * usize::from(width.div_ceil(8)) * usize::from(height.div_ceil(8));
+    out.resize(out.len() + bits / 8, 0);
+    if bits % 8 != 0 {
+        out.push(0xff >> (bits % 8));
+    }
     out.push(0xFF);
     out.push(0xD9);
+    disc_library::preview_stills::decode_jpeg_bytes(&out, 0).expect("decodable JPEG cover");
     out
 }
 
@@ -625,6 +640,7 @@ fn mkv_fixture(
         let attached = ebml_attachment(name, mime, bytes);
         ebml_master(&mut segment, ATTACHMENTS_ID, &attached);
     }
+    ebml_master(&mut segment, 0x1f43_b675, &[0xe7, 0x81, 0]);
     ebml_master(&mut segment, TAGS_ID, &vec![0x31; 96]);
 
     let mut seek_body = Vec::new();
@@ -1152,7 +1168,17 @@ fn embed_art_converges_matroska_index_positions() {
     // Attachments element converges to the new position.
     let replace = library.join("cover.mkv");
     let old_cover = jpeg_fixture(8, 8);
-    let replace_original = mkv_fixture(Some(("cover.mkv", "image/jpeg", &old_cover)), 50, 60);
+    let mut attachment = Vec::new();
+    ebml_master(
+        &mut attachment,
+        ATTACHMENTS_ID,
+        &ebml_attachment("cover.mkv", "image/jpeg", &old_cover),
+    );
+    let replace_original = mkv_fixture(
+        Some(("cover.mkv", "image/jpeg", &old_cover)),
+        0,
+        attachment.len() as u64,
+    );
     fs::write(&replace, &replace_original).unwrap();
     let cover_b = png_fixture(20, 20);
     let art_b = library.join("cover-b.png");
@@ -1167,24 +1193,19 @@ fn embed_art_converges_matroska_index_positions() {
         1,
         "the same-named attachment must be replaced, not duplicated"
     );
-    let seg_delta =
-        mkv_segment_size(&replace_rewritten) as i64 - mkv_segment_size(&replace_original) as i64;
-    // The segment body grows by the attachment replacement plus the Cues
-    // element's own growth (the cue position value 60→1333 widens its
-    // integer encoding by 1 byte). The cue position only shifts by the
-    // primary attachment delta, not by the Cues element's growth.
-    let delta = seg_delta - 1;
     let seek_b = ebml_find(&replace_rewritten, SEEK_POSITION_ID);
     assert_eq!(
         ebml_payload_u64(&replace_rewritten, seek_b[0].0, seek_b[0].1),
-        50,
-        "the seek position points at segment-info before the attachment and stays put"
+        0,
+        "the attachment starts at the beginning of the segment"
     );
     let cue_b = ebml_find(&replace_rewritten, CUE_CLUSTER_POSITION_ID);
+    let position = ebml_payload_u64(&replace_rewritten, cue_b[0].0, cue_b[0].1) as usize;
+    let cluster = ebml_find(&replace_rewritten, SEGMENT_ID)[0].0 + position;
     assert_eq!(
-        ebml_payload_u64(&replace_rewritten, cue_b[0].0, cue_b[0].1),
-        60 + delta as u64,
-        "the cue position must converge past the grown attachment"
+        &replace_rewritten[cluster..cluster + 4],
+        &0x1f43_b675u32.to_be_bytes(),
+        "the widened cue position must point to the actual cluster"
     );
     let extracted_b = cli_ok(
         library,
@@ -2104,4 +2125,293 @@ fn non_cover_attachments_and_back_pictures_survive() {
     let bytes = fs::read(&flac).unwrap();
     assert!(bytes.windows(back.len()).any(|w| w == back));
     assert_eq!(flac_picture_count(&bytes), 2);
+}
+
+#[test]
+fn export_embeds_the_poster_without_changing_decoded_video() {
+    use disc_library::media_pipeline::{mkv, mpeg2};
+    let scratch = ScratchDir::new("video");
+    let root = scratch.library();
+    let media = root.join("Concert (2025).mkv");
+    let track = mkv::MkvTrackSpec {
+        track_number: 1,
+        codec_id: "V_MPEG2".into(),
+        codec_private: vec![],
+        language: *b"und",
+        name: "Video".into(),
+        default_track: true,
+        kind: mkv::MkvTrackKind::Video {
+            width: 64,
+            height: 48,
+            default_duration_ns: 33_366_667,
+            colour: Default::default(),
+            bits_per_channel: 8,
+        },
+    };
+    let mut mux = mkv::MkvWriter::create(&media, "Concert", &[track]).unwrap();
+    let mut frames = Vec::new();
+    for (ms, luma_level) in [(0, 55), (33, 160), (67, 90)] {
+        let packet = mpeg2::generate_mpeg2_clip(&mpeg2::Mpeg2ClipSpec {
+            width: 64,
+            height: 48,
+            frame_count: 1,
+            aspect: mpeg2::VideoAspect::Ratio4x3,
+            telecined: false,
+            letterboxed: false,
+            luma_level,
+        });
+        mux.write_block(1, ms, true, &packet).unwrap();
+        frames.push(packet);
+    }
+    mux.finish(Some(100)).unwrap();
+    let poster = png_fixture(30, 44);
+    fs::write(root.join("poster.png"), &poster).unwrap();
+    let output = scratch.join("metadata");
+    let report = cli_ok(
+        root,
+        &json!({"action":"export","root":root,
+        "output":output,"embed":true,"poster_name":"{title}-poster"}),
+    );
+    assert_eq!(report["written"], 3, "{report}");
+    let nfo = read_text(&output.join("Concert (2025)/movie.nfo"));
+    assert!(nfo.contains("Concert-poster.png"));
+    assert_eq!(
+        fs::read(output.join("Concert (2025)/Concert-poster.png")).unwrap(),
+        poster
+    );
+    let restored = mkv::read_mkv_media(&media).unwrap();
+    assert_eq!(restored.blocks.len(), frames.len());
+    for (block, expected) in restored.blocks.iter().zip(frames) {
+        assert_eq!(block.data, expected);
+        let decoded = mpeg2::decode_mpeg2(&block.data).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].y, mpeg2::decode_mpeg2(&expected).unwrap()[0].y);
+    }
+    assert_eq!(
+        disc_library::library_export::mkv_cover(&fs::read(media).unwrap())
+            .unwrap()
+            .unwrap()
+            .bytes,
+        poster
+    );
+}
+
+#[test]
+fn failed_embedding_releases_names_before_the_next_item() {
+    let scratch = ScratchDir::new("reservation");
+    let root = scratch.library();
+    let output = scratch.join("output");
+    let bad = root.join("Bad.mkv");
+    let good = root.join("Good.mkv");
+    fs::write(&bad, b"invalid").unwrap();
+    fs::write(&good, minimal_mkv()).unwrap();
+    let image = png_fixture(7, 8);
+    fs::write(root.join("poster.png"), &image).unwrap();
+    let mut request = json!({"action":"export","root":root,"output":output,
+        "title":"Shared","collision":"fail","embed":true,"dry_run":true,"workers":2});
+    let preview = cli_ok(root, &request);
+    assert_eq!(preview["errors"].as_array().unwrap().len(), 1, "{preview}");
+    assert_eq!(preview["plans"][0]["writes"], json!([]));
+    assert_eq!(preview["planned"], 3);
+    assert!(!output.exists());
+    assert_eq!(fs::read(&good).unwrap(), minimal_mkv());
+    request["dry_run"] = json!(false);
+    let actual = cli_ok(root, &request);
+    assert_eq!(actual["success"], false);
+    assert_eq!(actual["errors"], preview["errors"]);
+    assert_eq!(actual["written"], preview["planned"]);
+    assert_eq!(actual["plans"][0]["writes"], json!([]));
+    assert_eq!(fs::read(&bad).unwrap(), b"invalid");
+    assert!(output.join("Shared/movie.nfo").is_file());
+    assert_eq!(fs::read(output.join("Shared/poster.png")).unwrap(), image);
+    assert_eq!(
+        disc_library::library_export::mkv_cover(&fs::read(good).unwrap())
+            .unwrap()
+            .unwrap()
+            .bytes,
+        image
+    );
+}
+
+#[test]
+fn paired_client_reads_full_metadata_and_served_art_respects_settings() {
+    use disc_library::audio_codecs::{flac, PcmTrack};
+    let scratch = ScratchDir::new("paired-client");
+    let root = scratch.library();
+    let harness = ServeHarness::start(scratch.path());
+    let pair = scratch.join("local.peer");
+    fs::write(
+        &pair,
+        format!("127.0.0.1:{}\n{}", harness.port, harness.key.trim()),
+    )
+    .unwrap();
+    let file = root.join("Live.flac");
+    let audio = flac::encode_flac(&PcmTrack::new(48000, 1, vec![0.125; 2048])).unwrap();
+    fs::write(&file, &audio).unwrap();
+    let jpg = jpeg_fixture(64, 32);
+    let picture = scratch.join("cover.jpg");
+    fs::write(&picture, &jpg).unwrap();
+    let embed = harness.call_tool(
+        "library_export",
+        json!({"action":"embed_art","source":file,"art":picture}),
+    );
+    assert_eq!(embed["isError"], false, "{embed}");
+    assert_eq!(
+        flac::decode_flac(&fs::read(&file).unwrap()).unwrap(),
+        flac::decode_flac(&audio).unwrap()
+    );
+    let saved = harness.call_tool(
+        "settings_set",
+        json!({"key":"library_export","value":json!({"collision":"fail","workers":2}).to_string()}),
+    );
+    assert_eq!(saved["isError"], false, "{saved}");
+    let request = json!({"action":"extract_art","source":file});
+    let extract = harness.call_tool("library_export", request.clone());
+    assert_eq!(extract["isError"], false, "{extract}");
+    assert_eq!(fs::read(root.join("Live-poster.jpg")).unwrap(), jpg);
+    let rejected = harness.call_tool(
+        "settings_set",
+        json!({"key":"library_export","value":json!({"output":root}).to_string()}),
+    );
+    assert_eq!(rejected["isError"], true);
+    let conflict = harness.call_tool("library_export", request);
+    assert_eq!(conflict["isError"], true, "{conflict}");
+    assert_eq!(conflict["structuredContent"]["written"], 0);
+    // The request and the text + structured result both exceed the previous
+    // HTTP transfer limits. The served client must return the entire plot.
+    let plot = "Concert ".repeat(800_000);
+    fs::write(root.join("Live.mkv"), minimal_mkv()).unwrap();
+    let output = scratch.join("catalog");
+    let report = harness.call_tool(
+        "library_export",
+        json!({"action":"export","root":root,
+        "output":output,"plot":plot}),
+    );
+    assert_eq!(report["isError"], false, "{report}");
+    let read = json!({"action":"read","source":output.join("Live/movie.nfo")});
+    let response = bin_cmd(scratch.path())
+        .arg("--studio")
+        .arg(&pair)
+        .args(["library_export", &read.to_string()])
+        .output()
+        .unwrap();
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let result = parse_stdout(&response);
+    assert_eq!(result["count"], 1);
+    let restored = doc_find(&result["documents"][0]["document"], "plot").unwrap()["text"]
+        .as_str()
+        .unwrap();
+    assert_eq!(restored.len(), plot.len());
+    assert!(restored == plot);
+}
+
+#[test]
+fn served_folder_read_keeps_valid_documents_and_accepts_wide_text() {
+    let scratch = ScratchDir::new("documents");
+    let root = scratch.library();
+    let xml = r#"<Movie><title>Concert</title><originalTitle>Été</originalTitle><ratings><rating><value>1</value></rating><rating default="true"><value>8.12345678901</value></rating></ratings></Movie>"#;
+    let mut wide = vec![0xff, 0xfe];
+    wide.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+    fs::write(root.join("Concert.nfo"), wide).unwrap();
+    fs::write(root.join("Broken.nfo"), b"<movie>").unwrap();
+    fs::write(root.join("Concert.mkv"), minimal_mkv()).unwrap();
+    let harness = ServeHarness::start(scratch.path());
+    let partial = harness.call_tool(
+        "library_export",
+        json!({"action":"read","root":root,"workers":2}),
+    );
+    assert_eq!(partial["isError"], true, "{partial}");
+    let result = &partial["structuredContent"];
+    assert_eq!(result["count"], 1, "{partial}");
+    assert_eq!(
+        doc_text(&result["documents"][0]["document"], "originalTitle"),
+        "Été"
+    );
+    assert!(result["errors"][0].as_str().unwrap().contains("Broken.nfo"));
+    let output = scratch.join("sidecars");
+    let published = harness.call_tool(
+        "library_export",
+        json!({"action":"export","root":root,"output":output}),
+    );
+    assert_eq!(published["isError"], false, "{published}");
+    let nfo = read_text(&output.join("Concert/movie.nfo"));
+    assert!(nfo.contains("<originaltitle>Été</originaltitle>"), "{nfo}");
+    assert!(nfo.contains("<rating>8.12345678901</rating>"), "{nfo}");
+    assert_eq!(
+        harness.call_tool("settings_get", json!({"key":"library_export"}))["isError"],
+        false
+    );
+}
+
+#[test]
+fn mp4_offset_promotion_includes_table_growth_and_keeps_other_pictures() {
+    use disc_library::library_export::{mp4_cover, mp4_embed};
+    let mut input = mp4_fixture(Some(("image/png", &png_fixture(2, 2))));
+    let second = mp4_data_box("image/jpeg", &jpeg_fixture(8, 8));
+    for name in [b"moov", b"udta", b"meta", b"ilst", b"covr"] {
+        let at = input.windows(4).position(|w| w == name).unwrap() - 4;
+        let end = at + 4;
+        let size = u32::from_be_bytes(input[at..end].try_into().unwrap());
+        input[at..end].copy_from_slice(&(size + second.len() as u32).to_be_bytes());
+        if name == b"covr" {
+            let insert = at + size as usize;
+            input.splice(insert..insert, second.iter().copied());
+        }
+    }
+    let offset = input.windows(4).position(|w| w == b"stco").unwrap() + 12;
+    let old = u32::MAX - 10;
+    input[offset..offset + 4].copy_from_slice(&old.to_be_bytes());
+    let png = png_fixture(36, 29);
+    let cover = mp4_cover(&mp4_fixture(Some(("image/png", &png))))
+        .unwrap()
+        .unwrap();
+    let changed = mp4_embed(&input, &cover).unwrap();
+    let offset = changed.windows(4).position(|w| w == b"co64").unwrap() + 12;
+    let new = u64::from_be_bytes(changed[offset..offset + 8].try_into().unwrap());
+    assert_eq!(new, u64::from(old) + (changed.len() - input.len()) as u64);
+    assert!(changed.windows(second.len()).any(|w| w == second));
+    assert_eq!(mp4_cover(&changed).unwrap().unwrap().bytes, png);
+}
+
+#[test]
+fn corrupt_pictures_and_truncated_indexes_do_not_replace_media() {
+    let scratch = ScratchDir::new("invalid-metadata");
+    let root = scratch.library();
+    let art = root.join("picture.png");
+    let file = root.join("Movie.mkv");
+    let mut png = png_fixture(5, 5);
+    png[20] ^= 1;
+    fs::write(&art, &png).unwrap();
+    fs::write(&file, minimal_mkv()).unwrap();
+    let request = json!({"action":"embed_art","source":file,"art":art});
+    assert!(cli_err(root, &request).contains("checksum"));
+    assert_eq!(fs::read(&file).unwrap(), minimal_mkv());
+    fs::write(&art, png_fixture(5, 5)).unwrap();
+    for kind in [SEEK_HEAD_ID, CUES_ID] {
+        let mut body = Vec::new();
+        ebml_master(&mut body, kind, &[0x00]);
+        let mut broken = ebml_header();
+        ebml_master(&mut broken, SEGMENT_ID, &body);
+        fs::write(&file, &broken).unwrap();
+        cli_err(root, &request);
+        assert_eq!(fs::read(&file).unwrap(), broken);
+    }
+    let mut attachments = Vec::new();
+    ebml_master(&mut attachments, 0xbf, &crc32(&[]).to_le_bytes());
+    let mut body = Vec::new();
+    ebml_master(&mut body, ATTACHMENTS_ID, &attachments);
+    let mut valid = ebml_header();
+    ebml_master(&mut valid, SEGMENT_ID, &body);
+    fs::write(&file, valid).unwrap();
+    cli_ok(root, &request);
+    let changed = fs::read(file).unwrap();
+    let (start, end) = ebml_find(&changed, ATTACHMENTS_ID)[0];
+    assert_eq!(
+        &changed[start + 2..start + 6],
+        &crc32(&changed[start + 6..end]).to_le_bytes()
+    );
 }

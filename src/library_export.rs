@@ -31,7 +31,7 @@ const DISC_STRUCTURE_DIRS: &[&str] = &["BDMV", "VIDEO_TS", "SDVD", "HVDVD_TS"];
 const NFO_EXTENSION: &str = "nfo";
 
 const SCAN_FIELDS: &[&str] = &["action", "root", "source", "kinds", "workers"];
-const READ_FIELDS: &[&str] = &["action", "root", "source"];
+const READ_FIELDS: &[&str] = &["action", "root", "source", "workers"];
 const EXTRACT_FIELDS: &[&str] = &["action", "root", "source", "output", "workers", "collision"];
 const EMBED_FIELDS: &[&str] = &["action", "source", "art", "output"];
 const EXPORT_FIELDS: &[&str] = &[
@@ -144,7 +144,7 @@ const TITLE_NOISE_TOKENS: &[&str] = &[
     "german",
     "english",
     "readnfo",
-    "UNRATED",
+    "unrated",
 ];
 
 // ---------------------------------------------------------------------------
@@ -786,6 +786,23 @@ impl<'a> XmlReader<'a> {
 /// instructions, a document type declaration and a byte order mark are
 /// accepted and discarded.
 pub fn parse_xml(bytes: &[u8]) -> R<XmlNode> {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        if bytes.len() % 2 != 0 {
+            return Err("Truncated UTF-16 in XML".into());
+        }
+        let decode = if bytes[0] == 0xff {
+            u16::from_le_bytes
+        } else {
+            u16::from_be_bytes
+        };
+        let units = bytes[2..]
+            .chunks_exact(2)
+            .map(|pair| decode([pair[0], pair[1]]));
+        let text = char::decode_utf16(units)
+            .collect::<Result<String, _>>()
+            .map_err(|_| "Invalid UTF-16 in XML")?;
+        return parse_xml(text.as_bytes());
+    }
     if !std::str::from_utf8(bytes)
         .map_err(|_| "Invalid UTF-8 in XML")?
         .chars()
@@ -863,6 +880,30 @@ impl Cover {
 
     fn picture(bytes: Vec<u8>) -> R<Self> {
         let mime = image_mime(&bytes).ok_or("The file is not a picture")?;
+        match mime {
+            "image/png" => validate_png(&bytes)?,
+            "image/jpeg" => {
+                let mut markers = bytes.windows(2);
+                if !markers.any(|w| w == [0xff, 0xda]) || !markers.any(|w| w == [0xff, 0xd9]) {
+                    return Err("Missing JPEG scan or end marker".into());
+                }
+            }
+            "image/gif" if !bytes[4..].contains(&0x3b) => return Err("Missing GIF trailer".into()),
+            "image/bmp"
+                if bytes.len() < 26
+                    || u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize
+                        >= bytes.len() =>
+            {
+                return Err("Missing bitmap pixels".into());
+            }
+            "image/webp"
+                if u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize
+                    > bytes.len() - 8 =>
+            {
+                return Err("Truncated picture container".into());
+            }
+            _ => {}
+        }
         let cover = build_cover(mime.into(), bytes);
         if cover.width == 0 || cover.height == 0 {
             return Err("The cover is not a picture with valid dimensions".into());
@@ -878,6 +919,28 @@ impl Cover {
             "height": self.height,
         })
     }
+}
+
+fn validate_png(bytes: &[u8]) -> R<()> {
+    let mut at = 8;
+    let mut pixels = false;
+    while at < bytes.len() {
+        let len = read_u32_be(bytes, at).ok_or("Missing PNG length")? as usize;
+        let end = at + 8 + len;
+        let chunk = bytes.get(at + 4..end).ok_or("Truncated PNG data")?;
+        if read_u32_be(bytes, end) != Some(crate::snapshot_png::crc32(chunk)) {
+            return Err("Invalid PNG checksum".into());
+        }
+        match &chunk[..4] {
+            b"IHDR" if at == 8 && len == 13 => {}
+            _ if at == 8 => return Err("Invalid PNG header".into()),
+            b"IDAT" => pixels |= len > 0,
+            b"IEND" if len == 0 && pixels => return Ok(()),
+            _ => {}
+        }
+        at = end + 4;
+    }
+    Err("Missing PNG pixels or end marker".into())
 }
 
 fn image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -905,8 +968,7 @@ fn read_u32_be(bytes: &[u8], at: usize) -> Option<u32> {
         .map(|slice| u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
-/// Reads picture dimensions from a PNG or JPEG header. Other formats report
-/// zero, which the formats treat as "unknown" rather than as an error.
+/// Read the encoded dimensions without expanding the raster.
 fn image_dimensions(bytes: &[u8]) -> (u32, u32) {
     if bytes.len() >= 13 && bytes.starts_with(b"GIF8") {
         return (
@@ -920,16 +982,16 @@ fn image_dimensions(bytes: &[u8]) -> (u32, u32) {
             i32::from_le_bytes(bytes[22..26].try_into().unwrap()).unsigned_abs(),
         );
     }
-    if bytes.len() >= 30 && bytes.starts_with(b"RIFF") {
+    if bytes.len() >= 25 && bytes.starts_with(b"RIFF") {
         let le = |p| u16::from_le_bytes([bytes[p], bytes[p + 1]]) as u32;
         match &bytes[12..16] {
-            b"VP8X" => {
+            b"VP8X" if bytes.len() >= 30 => {
                 return (
                     1 + le(24) + ((bytes[26] as u32) << 16),
                     1 + le(27) + ((bytes[29] as u32) << 16),
                 )
             }
-            b"VP8 " => return (le(26) & 0x3fff, le(28) & 0x3fff),
+            b"VP8 " if bytes.len() >= 30 => return (le(26) & 0x3fff, le(28) & 0x3fff),
             b"VP8L" => {
                 return (
                     1 + (le(21) & 0x3fff),
@@ -962,7 +1024,7 @@ fn image_dimensions(bytes: &[u8]) -> (u32, u32) {
             };
             let start_segment =
                 matches!(marker, 0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF);
-            if start_segment {
+            if start_segment && length >= 8 && index + 2 + length <= bytes.len() {
                 // A start-of-frame segment carries the sample precision and
                 // then the picture height and width, two bytes each after the
                 // segment length field.
@@ -1020,71 +1082,57 @@ fn mp4_box_type(data: &[u8], start: usize) -> Option<[u8; 4]> {
     Some(kind)
 }
 
-fn mp4_child_range(
-    data: &[u8],
-    start: usize,
-    end: usize,
-    kind: &[u8; 4],
-) -> Option<(usize, usize)> {
-    let mut cursor = start;
-    while cursor + 8 <= end {
-        let box_end = mp4_box_end(data, cursor)?;
-        if box_end > end {
-            return None;
-        }
-        if mp4_box_type(data, cursor)? == *kind {
-            // A `meta` box carries version and flags before its children.
-            let body = mp4_body(data, cursor) + if kind == b"meta" { 4 } else { 0 };
-            if body > box_end {
-                return None;
-            }
-            return Some((body, box_end));
-        }
-        cursor = box_end;
-    }
-    None
-}
-
-/// Finds the embedded cover in an MP4: `moov > udta > meta > ilst > covr`.
-pub fn mp4_cover(data: &[u8]) -> R<Option<Cover>> {
+fn mp4_child<'a>(data: &'a [u8], kind: &[u8; 4]) -> R<Option<&'a [u8]>> {
     let mut cursor = 0;
-    let mut moov = None;
-    while cursor + 8 <= data.len() {
-        let Some(end) = mp4_box_end(data, cursor) else {
-            break;
-        };
-        if mp4_box_type(data, cursor) == Some(*b"moov") {
-            moov = Some((mp4_body(data, cursor), end));
-            break;
+    while cursor < data.len() {
+        let end = mp4_box_end(data, cursor).ok_or("Truncated MP4 metadata box")?;
+        if mp4_box_type(data, cursor) == Some(*kind) {
+            let start = mp4_body(data, cursor) + if kind == b"meta" { 4 } else { 0 };
+            return data
+                .get(start..end)
+                .map(Some)
+                .ok_or_else(|| "Truncated MP4 metadata header".into());
         }
         cursor = end;
     }
-    let Some((moov_start, moov_end)) = moov else {
+    Ok(None)
+}
+
+/// A missing optional atom means no artwork. A broken atom is a read error.
+pub fn mp4_cover(data: &[u8]) -> R<Option<Cover>> {
+    let Some(movie) = mp4_child(data, b"moov")? else {
         return Ok(None);
     };
-    let Some((udta_start, udta_end)) = mp4_child_range(data, moov_start, moov_end, b"udta") else {
-        return Ok(None);
-    };
-    let Some((meta_start, meta_end)) = mp4_child_range(data, udta_start, udta_end, b"meta") else {
-        return Ok(None);
-    };
-    let Some((ilst_start, ilst_end)) = mp4_child_range(data, meta_start, meta_end, b"ilst") else {
-        return Ok(None);
-    };
-    let Some((covr_start, covr_end)) = mp4_child_range(data, ilst_start, ilst_end, b"covr") else {
-        return Ok(None);
-    };
-    let Some((body, end)) = mp4_child_range(data, covr_start, covr_end, b"data") else {
-        return Ok(None);
-    };
-    let bytes = data.get(body + 8..end).ok_or("Truncated MP4 cover")?;
-    Cover::picture(bytes.to_vec()).map(Some)
+    let user_data = mp4_child(movie, b"udta")?;
+    for parent in user_data.into_iter().chain([movie]) {
+        let Some(meta) = mp4_child(parent, b"meta")? else {
+            continue;
+        };
+        let Some(list) = mp4_child(meta, b"ilst")? else {
+            continue;
+        };
+        let Some(cover) = mp4_child(list, b"covr")? else {
+            continue;
+        };
+        let payload = mp4_child(cover, b"data")?.ok_or("Missing MP4 picture data")?;
+        let bytes = payload.get(8..).ok_or("Truncated MP4 cover")?;
+        return Cover::picture(bytes.to_vec()).map(Some);
+    }
+    Ok(None)
 }
 
 fn iso_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(body.len() + 8);
-    out.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
-    out.extend_from_slice(kind);
+    let mut out = Vec::new();
+    if let Ok(size) = u32::try_from(body.len() + 8) {
+        out.reserve(body.len() + 8);
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(kind);
+    } else {
+        out.reserve(body.len() + 16);
+        out.extend_from_slice(&1u32.to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(&(body.len() as u64 + 16).to_be_bytes());
+    }
     out.extend_from_slice(body);
     out
 }
@@ -1108,58 +1156,95 @@ fn mp4_data_indicator(mime: &str) -> u32 {
     }
 }
 
-fn mp4_covr_atom(cover: &Cover) -> Vec<u8> {
+fn mp4_covr_atom(cover: &Cover, original: &[u8]) -> R<Vec<u8>> {
     // Type in the low 24 bits of the first word, followed by a zero locale.
     let mut body = vec![0; 4];
     body.extend_from_slice(&cover.bytes);
-    let data = iso_full_box(b"data", 0, mp4_data_indicator(&cover.mime), &body);
-    iso_box(b"covr", &data)
+    let mut data = iso_full_box(b"data", 0, mp4_data_indicator(&cover.mime), &body);
+    // The first picture is the displayed cover. Additional pictures and
+    // auxiliary fields in this atom must survive replacement.
+    let mut replaced = false;
+    let mut at = 0;
+    while at < original.len() {
+        let end = mp4_box_end(original, at).ok_or("Truncated MP4 artwork")?;
+        if !replaced && mp4_box_type(original, at) == Some(*b"data") {
+            replaced = true;
+        } else {
+            data.extend_from_slice(&original[at..end]);
+        }
+        at = end;
+    }
+    Ok(iso_box(b"covr", &data))
 }
 
 /// Shifts every sample chunk offset in a `moov` body by `delta` bytes so a
 /// rewritten file keeps pointing at the right samples. The offset tables sit
 /// inside `trak > mdia > minf > stbl`, so the walk descends through the
 /// container boxes.
-fn mp4_shift_chunk_offsets(body: &mut [u8], boundary: u64, delta: i64, level: usize) -> R<()> {
+fn mp4_shift_chunk_offsets(body: &[u8], boundary: u64, delta: i64, level: usize) -> R<Vec<u8>> {
+    let mut out = Vec::new();
     let mut cursor = 0;
     while cursor < body.len() {
         let end = mp4_box_end(body, cursor).ok_or("Truncated MP4 container")?;
         let kind = mp4_box_type(body, cursor).ok_or("Missing MP4 box type")?;
         let start = mp4_body(body, cursor);
-        let payload = &mut body[start..end];
+        let payload = &body[start..end];
         if matches!(&kind, b"stco" | b"co64") {
             let count = read_u32_be(payload, 4).ok_or("Truncated chunk table")? as usize;
             let width = if &kind == b"stco" { 4 } else { 8 };
             let table = payload
-                .get_mut(8..8 + count * width)
+                .get(8..8 + count * width)
                 .ok_or("Truncated chunk offsets")?;
-            for slot in table.chunks_exact_mut(width) {
+            let shifted = |slot: &[u8]| -> R<u64> {
                 let mut bytes = [0; 8];
                 bytes[8 - width..].copy_from_slice(slot);
                 let old = u64::from_be_bytes(bytes);
                 if old >= boundary {
-                    let new = old
-                        .checked_add_signed(delta)
-                        .ok_or("MP4 chunk offset overflow")?;
-                    if width == 4 && new > u32::MAX as u64 {
-                        return Err("MP4 chunk offset needs a 64-bit table".into());
+                    old.checked_add_signed(delta)
+                        .ok_or_else(|| "MP4 chunk offset overflow".into())
+                } else {
+                    Ok(old)
+                }
+            };
+            let mut new_width = width;
+            if width == 4 {
+                for slot in table.chunks_exact(width) {
+                    if shifted(slot)? > u32::MAX as u64 {
+                        new_width = 8;
+                        break;
                     }
-                    slot.copy_from_slice(&new.to_be_bytes()[8 - width..]);
                 }
             }
+            let mut updated = payload[..8].to_vec();
+            updated
+                .try_reserve_exact(count * new_width)
+                .map_err(|e| e.to_string())?;
+            for slot in table.chunks_exact(width) {
+                updated.extend_from_slice(&shifted(slot)?.to_be_bytes()[8 - new_width..]);
+            }
+            updated.extend_from_slice(&payload[8 + table.len()..]);
+            out.extend(iso_box(
+                if new_width == 8 { b"co64" } else { b"stco" },
+                &updated,
+            ));
         } else if [*b"trak", *b"mdia", *b"minf", *b"stbl"].get(level) == Some(&kind) {
-            mp4_shift_chunk_offsets(payload, boundary, delta, level + 1)?;
+            out.extend(iso_box(
+                &kind,
+                &mp4_shift_chunk_offsets(payload, boundary, delta, level + 1)?,
+            ));
+        } else {
+            out.extend_from_slice(&body[cursor..end]);
         }
         cursor = end;
     }
-    Ok(())
+    Ok(out)
 }
 
 // Replace only the metadata path. Refuse malformed child spans before the
 // staged file can replace the original, preserving all unrelated bytes.
 fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], cover: &Cover) -> R<Vec<u8>> {
     let Some((next, rest)) = chain.split_first() else {
-        return Ok(mp4_covr_atom(cover));
+        return mp4_covr_atom(cover, body);
     };
     let mut cursor = 0;
     let mut result = Vec::new();
@@ -1204,22 +1289,38 @@ fn mp4_metadata(body: &[u8], chain: &[[u8; 4]], cover: &Cover) -> R<Vec<u8>> {
 }
 
 fn mp4_movie(movie: &[u8], boundary: u64, cover: &Cover) -> R<Vec<u8>> {
-    if movie
-        .len()
-        .saturating_add(cover.bytes.len())
-        .saturating_add(128)
-        > u32::MAX as usize
-    {
-        return Err("MP4 metadata exceeds the compact box representation".into());
+    let original = &movie[mp4_body(movie, 0)..];
+    let hierarchy = [*b"udta", *b"meta", *b"ilst", *b"covr"];
+    let has_cover = |mut data: &[u8]| -> R<bool> {
+        for kind in &hierarchy[1..] {
+            let Some(child) = mp4_child(data, kind)? else {
+                return Ok(false);
+            };
+            data = child;
+        }
+        Ok(true)
+    };
+    let direct = !mp4_child(original, b"udta")?
+        .map(has_cover)
+        .transpose()?
+        .unwrap_or(false)
+        && has_cover(original)?;
+    let body = mp4_metadata(original, &hierarchy[usize::from(direct)..], cover)?;
+    // Each promoted table can move another track across the 32-bit boundary.
+    // Start with compact tables and always shift from the original offsets.
+    // Once headers are normalized, subsequent passes only widen tables.
+    let mut delta = 0;
+    loop {
+        let updated = iso_box(
+            b"moov",
+            &mp4_shift_chunk_offsets(&body, boundary, delta, 0)?,
+        );
+        let actual = updated.len() as i64 - movie.len() as i64;
+        if actual == delta {
+            return Ok(updated);
+        }
+        delta = actual;
     }
-    let mut body = mp4_metadata(
-        &movie[mp4_body(movie, 0)..],
-        &[*b"udta", *b"meta", *b"ilst", *b"covr"],
-        cover,
-    )?;
-    let delta = body.len() as i64 + 8 - movie.len() as i64;
-    mp4_shift_chunk_offsets(&mut body, boundary, delta, 0)?;
-    Ok(iso_box(b"moov", &body))
 }
 
 // -- Matroska ---------------------------------------------------------------
@@ -1321,10 +1422,11 @@ fn ebml_children(data: &[u8], start: usize, end: usize) -> R<Vec<EbmlNode>> {
     }
     while cursor < end {
         let (id, _) = ebml_vint(data, cursor, true).ok_or("Invalid Matroska element id")?;
-        let (payload, mut next, unknown) =
+        let (payload, next, unknown) =
             ebml_element_end(data, cursor).ok_or("Invalid Matroska size")?;
         if unknown {
-            next = crate::media_pipeline::mkv::find_unknown_ebml_end(id as u32, data, payload, end);
+            // Segment and cluster boundaries are handled by the streaming reader.
+            return Err("Open-ended Matroska metadata element".into());
         }
         if next > end || next <= cursor || payload > next {
             return Err("Truncated Matroska element".into());
@@ -1446,159 +1548,49 @@ fn ebml_encode_size_fixed(value: u64, width: usize) -> R<Vec<u8>> {
     Ok(raw[8 - width..8].to_vec())
 }
 
-/// Rewrites a Matroska `SeekHead` body so every `Seek` (`0x4DBB`) ->
-/// `SeekPosition` (`0x53AC`) shifts according to `shift_for`, then returns
-/// the whole `SeekHead` element.
-fn mkv_rewrite_seek_head(body: &[u8], shift_for: &dyn Fn(u64) -> R<i64>) -> R<Vec<u8>> {
-    let mut out_body = Vec::with_capacity(body.len() + 16);
-    let mut cursor = 0;
-    while cursor < body.len() {
-        let Some((id, id_end)) = ebml_vint(body, cursor, true) else {
-            break;
-        };
-        let Some((size, body_start, unknown)) = ebml_size(body, id_end) else {
-            break;
-        };
-        let elem_end = if unknown {
-            body.len()
-        } else {
-            body_start + size
-        };
-        if elem_end > body.len() {
-            return Err("A Matroska SeekHead child is truncated".into());
+// CRC-32, when present, is the first child and covers its following siblings.
+// Refresh from the inside out so a parent's checksum includes its edited children.
+fn refresh_ebml_crc(body: &mut [u8]) -> R<()> {
+    if body.first() == Some(&0xbf) {
+        let (start, end, unknown) = ebml_element_end(body, 0).ok_or("Invalid Matroska CRC")?;
+        if unknown || end > body.len() || end - start != 4 {
+            return Err("Invalid Matroska CRC length".into());
         }
-        if id == SEEK_ID {
-            let mut seek_out = Vec::with_capacity(elem_end - body_start + 8);
-            let mut scur = body_start;
-            while scur < elem_end {
-                let Some((sid, sid_end)) = ebml_vint(body, scur, true) else {
-                    break;
-                };
-                let Some((ssz, sbody, sunknown)) = ebml_size(body, sid_end) else {
-                    break;
-                };
-                let send = if sunknown { elem_end } else { sbody + ssz };
-                if send > elem_end {
-                    return Err("A Matroska Seek entry is truncated".into());
-                }
-                if sid == SEEK_POSITION_ID {
-                    let old_pos = ebml_uint_payload(&body[sbody..send])?;
-                    let delta = shift_for(old_pos)?;
-                    let moved = i128::from(old_pos) + i128::from(delta);
-                    if moved < 0 || moved > i128::from(u64::MAX) {
-                        return Err("A shifted Matroska SeekPosition moved out of range".into());
-                    }
-                    ebml_write_uint(&mut seek_out, SEEK_POSITION_ID, moved as u64);
-                } else {
-                    seek_out.extend_from_slice(&body[scur..send]);
-                }
-                if sunknown {
-                    break;
-                }
-                scur = send;
-            }
-            ebml_write_master(&mut out_body, SEEK_ID, &seek_out);
-        } else {
-            out_body.extend_from_slice(&body[cursor..elem_end]);
-        }
-        if unknown {
-            break;
-        }
-        cursor = elem_end;
+        let crc = crate::snapshot_png::crc32(&body[end..]);
+        body[start..end].copy_from_slice(&crc.to_le_bytes());
     }
-    let mut out = Vec::with_capacity(out_body.len() + 8);
-    ebml_write_master(&mut out, SEEK_HEAD_ID, &out_body);
-    Ok(out)
+    Ok(())
 }
 
-/// Rewrites a Matroska `Cues` body so every `CuePoint` (`0xBB`) ->
-/// `CueTrackPositions` (`0xB7`) -> `CueClusterPosition` (`0xF1`) shifts
-/// according to `shift_for`, then returns the whole `Cues` element.
-fn mkv_rewrite_cues(body: &[u8], shift_for: &dyn Fn(u64) -> R<i64>) -> R<Vec<u8>> {
-    let mut out_body = Vec::with_capacity(body.len() + 32);
-    let mut cursor = 0;
-    while cursor < body.len() {
-        let Some((id, id_end)) = ebml_vint(body, cursor, true) else {
-            break;
-        };
-        let Some((size, body_start, unknown)) = ebml_size(body, id_end) else {
-            break;
-        };
-        let elem_end = if unknown {
-            body.len()
-        } else {
-            body_start + size
-        };
-        if elem_end > body.len() {
-            return Err("A Matroska Cues child is truncated".into());
-        }
-        if id == CUE_POINT_ID {
-            let mut point_out = Vec::with_capacity(elem_end - body_start + 8);
-            let mut pcur = body_start;
-            while pcur < elem_end {
-                let Some((pid, pid_end)) = ebml_vint(body, pcur, true) else {
-                    break;
-                };
-                let Some((psz, pbody, punknown)) = ebml_size(body, pid_end) else {
-                    break;
-                };
-                let pend = if punknown { elem_end } else { pbody + psz };
-                if pend > elem_end {
-                    return Err("A Matroska CuePoint is truncated".into());
-                }
-                if pid == CUE_TRACK_POSITIONS_ID {
-                    let mut track_out = Vec::with_capacity(pend - pbody + 8);
-                    let mut tcur = pbody;
-                    while tcur < pend {
-                        let Some((tid, tid_end)) = ebml_vint(body, tcur, true) else {
-                            break;
-                        };
-                        let Some((tsz, tbody, tunknown)) = ebml_size(body, tid_end) else {
-                            break;
-                        };
-                        let tend = if tunknown { pend } else { tbody + tsz };
-                        if tend > pend {
-                            return Err("A Matroska CueTrackPositions is truncated".into());
-                        }
-                        if tid == CUE_CLUSTER_POSITION_ID {
-                            let old_pos = ebml_uint_payload(&body[tbody..tend])?;
-                            let delta = shift_for(old_pos)?;
-                            let moved = i128::from(old_pos) + i128::from(delta);
-                            if moved < 0 || moved > i128::from(u64::MAX) {
-                                return Err(
-                                    "A shifted Matroska CueClusterPosition moved out of range"
-                                        .into(),
-                                );
-                            }
-                            ebml_write_uint(&mut track_out, CUE_CLUSTER_POSITION_ID, moved as u64);
-                        } else {
-                            track_out.extend_from_slice(&body[tcur..tend]);
-                        }
-                        if tunknown {
-                            break;
-                        }
-                        tcur = tend;
-                    }
-                    ebml_write_master(&mut point_out, CUE_TRACK_POSITIONS_ID, &track_out);
-                } else {
-                    point_out.extend_from_slice(&body[pcur..pend]);
-                }
-                if punknown {
-                    break;
-                }
-                pcur = pend;
+// Walk only the defined index hierarchy. Preserve unknown siblings verbatim
+// and refuse broken spans instead of silently truncating the index.
+fn mkv_index(id: u64, body: &[u8], shift_for: &dyn Fn(u64) -> R<i64>) -> R<Vec<u8>> {
+    let mut updated = Vec::with_capacity(body.len());
+    for child in ebml_children(body, 0, body.len())? {
+        let payload = ebml_payload(body, &child);
+        match (id, child.id) {
+            (SEEK_HEAD_ID, SEEK_ID)
+            | (CUES_ID, CUE_POINT_ID)
+            | (CUE_POINT_ID, CUE_TRACK_POSITIONS_ID)
+            | (CUE_TRACK_POSITIONS_ID, 0xdb) => {
+                updated.extend(mkv_index(child.id, payload, shift_for)?);
             }
-            ebml_write_master(&mut out_body, CUE_POINT_ID, &point_out);
-        } else {
-            out_body.extend_from_slice(&body[cursor..elem_end]);
+            (SEEK_ID, SEEK_POSITION_ID)
+            | (CUE_TRACK_POSITIONS_ID, CUE_CLUSTER_POSITION_ID)
+            | (CUE_TRACK_POSITIONS_ID, 0xea)
+            | (0xdb, 0x97 | 0xeb) => {
+                let old = ebml_uint_payload(payload)?;
+                let moved = old
+                    .checked_add_signed(shift_for(old)?)
+                    .ok_or("A shifted Matroska index position is out of range")?;
+                ebml_write_uint(&mut updated, child.id, moved);
+            }
+            _ => updated.extend_from_slice(&body[child.start..child.end]),
         }
-        if unknown {
-            break;
-        }
-        cursor = elem_end;
     }
-    let mut out = Vec::with_capacity(out_body.len() + 8);
-    ebml_write_master(&mut out, CUES_ID, &out_body);
+    refresh_ebml_crc(&mut updated)?;
+    let mut out = Vec::new();
+    ebml_write_master(&mut out, id, &updated);
     Ok(out)
 }
 
@@ -1774,6 +1766,9 @@ fn segment(reader: &mut (impl Read + Seek), len: usize, indices: bool) -> R<Segm
             }
             match id {
                 ATTACHMENTS_ID => {
+                    if seg.attachments.is_some() {
+                        return Err("Multiple Matroska attachment lists".into());
+                    }
                     seg.attachments = Some((at, next, range(reader, start, next)?));
                     if !indices {
                         break;
@@ -1919,6 +1914,7 @@ fn mkv_edits(seg: Segment, cover: &Cover, file_name: &str) -> R<Vec<Edit>> {
         .ok_or("No free attachment identifier")?;
     ebml_write_uint(&mut new_attached_file, 0x46ae, uid);
     ebml_write_master(&mut attachments_body, ATTACHED_FILE_ID, &new_attached_file);
+    refresh_ebml_crc(&mut attachments_body)?;
     let mut primary_element = Vec::with_capacity(attachments_body.len() + 8);
     ebml_write_vint(&mut primary_element, ATTACHMENTS_ID);
     ebml_write_size(&mut primary_element, attachments_body.len());
@@ -1959,14 +1955,14 @@ fn mkv_edits(seg: Segment, cover: &Cover, file_name: &str) -> R<Vec<Edit>> {
         let mut next_seek_deltas = Vec::with_capacity(seek_bodies.len());
         let mut next_seek_edits = Vec::with_capacity(seek_bodies.len());
         for (start, end, body) in &seek_bodies {
-            let updated = mkv_rewrite_seek_head(body, &shift_for)?;
+            let updated = mkv_index(SEEK_HEAD_ID, body, &shift_for)?;
             next_seek_deltas.push(updated.len() as i64 - (end - start) as i64);
             next_seek_edits.push((*start, *end, updated));
         }
         let mut next_cues_deltas = Vec::with_capacity(cues_bodies.len());
         let mut next_cues_edits = Vec::with_capacity(cues_bodies.len());
         for (start, end, body) in &cues_bodies {
-            let updated = mkv_rewrite_cues(body, &shift_for)?;
+            let updated = mkv_index(CUES_ID, body, &shift_for)?;
             next_cues_deltas.push(updated.len() as i64 - (end - start) as i64);
             next_cues_edits.push((*start, *end, updated));
         }
@@ -2077,14 +2073,24 @@ fn front_block(data: &[u8], block: &FlacBlock) -> bool {
 /// Finds the embedded cover in a FLAC file.
 pub fn flac_cover(data: &[u8]) -> R<Option<Cover>> {
     let (blocks, _) = flac_blocks(data)?;
+    let mut invalid = false;
     for block in blocks.iter().filter(|b| front_block(data, b)).chain(
         blocks
             .iter()
             .filter(|b| b.kind == FLAC_PICTURE_BLOCK && !front_block(data, b)),
     ) {
+        let body = &data[block.start + 4..block.end];
+        if read_u32_be(body, 4) == Some(3) && body.get(8..11) == Some(b"-->") {
+            // A URL reference isn't embedded art. Never resolve it over the network.
+            continue;
+        }
         if let Some(cover) = flac_picture_payload(data, block) {
             return Ok(Some(cover));
         }
+        invalid = true;
+    }
+    if invalid {
+        return Err("Invalid or unsupported FLAC picture data".into());
     }
     Ok(None)
 }
@@ -2113,7 +2119,7 @@ fn flac_picture_block(cover: &Cover, last: bool) -> Vec<u8> {
         "image/bmp" if cover.bytes.len() >= 30 => {
             u16::from_le_bytes([cover.bytes[28], cover.bytes[29]]) as u32
         }
-        "image/gif" => u32::from((cover.bytes[10] & 7) + 1),
+        "image/gif" if cover.bytes.len() > 10 => u32::from((cover.bytes[10] & 7) + 1),
         "image/jpeg" => cover
             .bytes
             .windows(10)
@@ -2626,7 +2632,10 @@ fn metadata_from_nfo(node: &XmlNode) -> Metadata {
     if let Some(title) = node.text_of("title") {
         meta.title = title;
     }
-    if let Some(title) = node.text_of("originaltitle") {
+    if let Some(title) = node
+        .text_of("originaltitle")
+        .or_else(|| node.text_of("originalTitle"))
+    {
         meta.original_title = Some(title);
     }
     if let Some(year) = node
@@ -2674,8 +2683,22 @@ fn metadata_from_nfo(node: &XmlNode) -> Metadata {
             .filter(|role| !role.is_empty());
         meta.actors.push((name, role));
     }
+    let nested_rating = node.find("ratings").and_then(|ratings| {
+        let ratings = ratings.find_all("rating");
+        ratings
+            .iter()
+            .copied()
+            .find(|rating| {
+                rating.attributes.iter().any(|(key, value)| {
+                    key == "default" && (value == "1" || value.eq_ignore_ascii_case("true"))
+                })
+            })
+            .or_else(|| ratings.first().copied())
+            .and_then(|rating| rating.text_of("value"))
+    });
     if let Some(rating) = node
         .text_of("rating")
+        .or(nested_rating)
         .or_else(|| node.text_of("value"))
         .and_then(|value| value.parse::<f64>().ok())
     {
@@ -3250,12 +3273,30 @@ fn resolve_destination(
     claimed: &mut Claims,
 ) -> R<(PathBuf, &'static str)> {
     let key = path_key(destination);
+    if key
+        .ancestors()
+        .skip(1)
+        .any(|parent| claimed.contains(parent))
+    {
+        return Err(format!(
+            "A planned file blocks the directory for {}",
+            destination.display()
+        ));
+    }
+    let planned_dir = |path: &Path, claims: &Claims| {
+        use std::ops::Bound::{Excluded, Unbounded};
+        claims
+            .range::<Path, _>((Excluded(path), Unbounded))
+            .next()
+            .is_some_and(|file| file.starts_with(path))
+    };
     let existing = inspect(destination)?;
-    if existing.is_none() && claimed.insert(key.clone()) {
+    let directory = planned_dir(&key, claimed);
+    if existing.is_none() && !directory && claimed.insert(key.clone()) {
         return Ok((destination.to_owned(), "write"));
     }
     match policy {
-        "skip" if !existing.is_some_and(|m| !m.is_file()) => {
+        "skip" if !directory && !existing.is_some_and(|m| !m.is_file()) => {
             return Ok((destination.to_owned(), "skip"))
         }
         "overwrite" if !claimed.contains(&key) && destination.is_file() => {
@@ -3287,7 +3328,11 @@ fn resolve_destination(
     let mut counter = 1u64;
     loop {
         let candidate = destination.with_file_name(format!("{stem} ({counter}){extension}"));
-        if inspect(&candidate)?.is_none() && claimed.insert(path_key(&candidate)) {
+        let candidate_key = path_key(&candidate);
+        if inspect(&candidate)?.is_none()
+            && !planned_dir(&candidate_key, claimed)
+            && claimed.insert(candidate_key)
+        {
             return Ok((candidate, "rename"));
         }
         counter = counter
@@ -3480,34 +3525,39 @@ fn run_scan(fields: &Map<String, Value>) -> R<Value> {
 }
 
 fn run_read(fields: &Map<String, Value>) -> R<Value> {
-    let source = text(fields, "source")?;
-    let root = text(fields, "root")?;
+    let source = text(fields, "source")?
+        .or(text(fields, "root")?)
+        .map(PathBuf::from)
+        .ok_or("The library export read needs a source or a root")?;
+    let workers = integer(fields, "workers")?.unwrap_or(0);
+    let folder = source.is_dir();
     let mut paths: Vec<PathBuf> = Vec::new();
-    if let Some(source) = source {
-        let path = PathBuf::from(source);
-        if path.is_dir() {
-            collect_nfo_files(&path, &mut paths)?;
-        } else {
-            paths.push(path);
-        }
-    } else if let Some(root) = root {
-        collect_nfo_files(&PathBuf::from(root), &mut paths)?;
+    if folder {
+        collect_nfo_files(&source, &mut paths)?;
     } else {
-        return Err("The library export read needs a source or a root".into());
+        paths.push(source);
     }
     paths.sort();
-    let documents = parallel_map(&paths, 0, |_, path| {
+    let mut documents = Vec::new();
+    let mut errors = Vec::new();
+    for result in parallel_map(&paths, workers, |_, path| {
         let bytes = read_file(path)?;
         let document = parse_xml(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(json!({"path":path, "bytes":bytes.len(), "document":node_to_json(&document)}))
-    })
-    .into_iter()
-    .collect::<R<Vec<_>>>()?;
+    }) {
+        match result {
+            Ok(document) => documents.push(document),
+            Err(error) if folder => errors.push(error),
+            Err(error) => return Err(error),
+        }
+    }
     Ok(json!({
         "operation": "library_export",
         "action": "read",
         "documents": documents,
         "count": documents.len(),
+        "success": errors.is_empty(),
+        "errors": errors,
     }))
 }
 
@@ -3576,7 +3626,10 @@ fn run_extract_art(fields: &Map<String, Value>) -> R<Value> {
             if action == "skip" {
                 return Ok(None);
             }
-            write_file(&target, &cover.bytes, action == "overwrite")?;
+            if let Err(error) = write_file(&target, &cover.bytes, action == "overwrite") {
+                claimed.remove(&path_key(&target));
+                return Err(error);
+            }
             Ok(Some(
                 json!({"path":item.path, "written":target, "bytes":cover.bytes.len(),
                 "format":cover.mime, "action":action}),
@@ -3617,14 +3670,15 @@ fn run_embed_art(fields: &Map<String, Value>) -> R<Value> {
         Some(output) => PathBuf::from(output),
         None => source.clone(),
     };
-    if inspect(&target)?.is_some() {
+    let replace = inspect(&target)?.is_some();
+    if replace {
         if let Some(art) = art {
             if canonical_of(Path::new(&art))? == canonical_of(&target)? {
                 return Err("The output cannot replace the artwork file".into());
             }
         }
     }
-    embed_into(&source, &cover, &target, false)?;
+    plan_embedding(&source, &cover)?.publish(&target, replace)?;
     Ok(json!({
         "operation": "library_export",
         "action": "embed_art",
@@ -3637,7 +3691,26 @@ fn run_embed_art(fields: &Map<String, Value>) -> R<Value> {
     }))
 }
 
-fn embed_into(source: &Path, cover: &Cover, target: &Path, dry_run: bool) -> R<u64> {
+struct MediaEdit {
+    file: std::fs::File,
+    len: usize,
+    edits: Vec<Edit>,
+    size: usize,
+}
+
+impl MediaEdit {
+    fn publish(mut self, target: &Path, replace: bool) -> R<()> {
+        publish(target, replace, |out| {
+            copy_edits(&mut self.file, out, self.len, &self.edits)?;
+            if out.stream_position().map_err(|e| e.to_string())? != self.size as u64 {
+                return Err("The staged output length differs from the edit plan".into());
+            }
+            Ok(())
+        })
+    }
+}
+
+fn plan_embedding(source: &Path, cover: &Cover) -> R<MediaEdit> {
     let mut file = std::fs::File::open(source).map_err(|e| e.to_string())?;
     let len = file.metadata().map_err(|e| e.to_string())?.len() as usize;
     let edits = match extension_of(source).as_str() {
@@ -3665,16 +3738,12 @@ fn embed_into(source: &Path, cover: &Cover, target: &Path, dry_run: bool) -> R<u
     for (start, end, new) in &edits {
         size = size - (end - start) + new.len();
     }
-    if !dry_run {
-        publish(target, true, |out| {
-            copy_edits(&mut file, out, len, &edits)?;
-            if out.stream_position().map_err(|e| e.to_string())? != size as u64 {
-                return Err("The staged output length differs from the edit plan".into());
-            }
-            Ok(())
-        })?;
-    }
-    Ok(size as u64)
+    Ok(MediaEdit {
+        file,
+        len,
+        edits,
+        size,
+    })
 }
 
 fn run_export(fields: &Map<String, Value>) -> R<Value> {
@@ -3746,6 +3815,8 @@ fn run_export(fields: &Map<String, Value>) -> R<Value> {
         let mut writes = Vec::new();
         let mut errors = Vec::new();
         let mut title = item.derived.title.clone();
+        // Only published (or successfully previewed) paths survive a failed item.
+        let mut reservations = BTreeSet::new();
         let operation = (|| -> R<()> {
             let (meta, art) = result?;
             title.clone_from(&meta.title);
@@ -3765,6 +3836,9 @@ fn run_export(fields: &Map<String, Value>) -> R<Value> {
                     }
                     let path = safe_child(&export_root, relative)?;
                     let (path, action) = resolve_destination(&path, &policy, &mut claimed)?;
+                    if action != "skip" {
+                        reservations.insert(path_key(&path));
+                    }
                     pending.push((path.clone(), action, kind, bytes, note));
                     Ok(path)
                 };
@@ -3816,7 +3890,14 @@ fn run_export(fields: &Map<String, Value>) -> R<Value> {
                     "episode metadata".into(),
                 )?;
             }
-            // Validate every path and collision for this item before publishing it.
+            // Validate the container too, before publishing any of its sidecars.
+            let media_edit = if embed && item.path.is_file() {
+                art.get("poster")
+                    .map(|cover| plan_embedding(&item.path, cover))
+                    .transpose()?
+            } else {
+                None
+            };
             for (path, action, kind, bytes, note) in pending {
                 if action == "skip" {
                     skipped += 1;
@@ -3826,26 +3907,29 @@ fn run_export(fields: &Map<String, Value>) -> R<Value> {
                         write_file(&path, &bytes, action == "overwrite")?;
                         written += 1;
                     }
+                    reservations.remove(&path_key(&path));
                 }
                 writes.push(json!({"path":path,"kind":kind,"action":action,"bytes":bytes.len(),"note":note}));
             }
             if episode {
                 shows.insert(show_key);
             }
-            if embed && item.path.is_file() {
-                if let Some(cover) = art.get("poster") {
-                    let size = embed_into(&item.path, cover, &item.path, dry_run)?;
-                    planned += 1;
-                    if !dry_run {
-                        written += 1;
-                    }
-                    writes.push(json!({"path":item.path, "kind":"embed", "action":if dry_run {"plan"} else {"write"},
-                        "bytes":size, "note":"embedded cover"}));
+            if let Some(edit) = media_edit {
+                let size = edit.size;
+                planned += 1;
+                if !dry_run {
+                    edit.publish(&item.path, true)?;
+                    written += 1;
                 }
+                writes.push(json!({"path":item.path, "kind":"embed", "action":if dry_run {"plan"} else {"write"},
+                    "bytes":size, "note":"embedded cover"}));
             }
             Ok(())
         })();
         if let Err(error) = operation {
+            for key in reservations {
+                claimed.remove(&key);
+            }
             all_errors.push(format!("{}: {error}", item.path.display()));
             errors.push(error);
         }
@@ -3873,5 +3957,59 @@ pub fn operation(input: &Value) -> R<Value> {
         "extract_art" => run_extract_art(fields),
         "embed_art" => run_embed_art(fields),
         other => Err(format!("Unknown library export action {other:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picture_in_movie_metadata_stays_in_its_original_location() {
+        let image =
+            |pixel| Cover::picture(crate::snapshot_png::encode(3, 2, &[pixel; 6], &[])).unwrap();
+        let original = image(0x557799);
+        let replacement = image(0x557788);
+        let list = iso_box(b"ilst", &mp4_covr_atom(&original, &[]).unwrap());
+        let movie = iso_box(b"moov", &iso_full_box(b"meta", 0, 0, &list));
+        assert_eq!(mp4_cover(&movie).unwrap().unwrap().bytes, original.bytes);
+        let output = mp4_embed(&movie, &replacement).unwrap();
+        assert_eq!(
+            mp4_cover(&output).unwrap().unwrap().bytes,
+            replacement.bytes
+        );
+        assert!(
+            mp4_child(mp4_child(&output, b"moov").unwrap().unwrap(), b"udta")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(mp4_embed(&output, &replacement).unwrap(), output);
+    }
+
+    #[test]
+    fn metadata_paths_reject_traversal_and_keep_unicode_and_precision() {
+        let text = "<movie><title>Fête / Nuit</title><rating>8.123456789123</rating></movie>";
+        let mut bytes = vec![0xfe, 0xff];
+        bytes.extend(text.encode_utf16().flat_map(u16::to_be_bytes));
+        let metadata = metadata_from_nfo(&parse_xml(&bytes).unwrap());
+        let values = template_values(&metadata, "movie", "kodi");
+        assert_eq!(render_template("{title}", &values).unwrap(), "Fête _ Nuit");
+        assert_eq!(format_rating(metadata.rating.unwrap()), "8.123456789123");
+        assert!(safe_child(Path::new("."), Path::new("../outside.nfo")).is_err());
+        assert!(render_template("{missing}", &values).is_err());
+        bytes.pop();
+        assert!(parse_xml(&bytes).is_err());
+    }
+
+    #[test]
+    fn library_defaults_cannot_supply_a_destination_or_trigger_an_action() {
+        for key in ["source", "art", "root", "output", "action"] {
+            let mut fields = Map::new();
+            fields.insert(key.into(), json!("export"));
+            assert!(validate_defaults(&fields).is_err(), "{key}");
+        }
+        let defaults = json!({"workers":0,"dry_run":true,"kinds":["movie","disc"]});
+        validate_defaults(defaults.as_object().unwrap()).unwrap();
+        assert!(operation(&json!({"action":"scan","dry_run":true})).is_err());
     }
 }
