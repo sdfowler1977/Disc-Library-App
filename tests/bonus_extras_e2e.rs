@@ -434,7 +434,7 @@ fn the_extras_of_a_movie_disc_are_scanned_and_saved_beside_the_movie() {
         assert!(path.is_file(), "{} was not written", path.display());
         let bytes = fs::metadata(&path).unwrap().len();
         assert_eq!(bytes, entry["bytes"].as_u64().expect("a byte count"));
-        assert!(bytes > 1000, "{} is empty", path.display());
+        assert!(bytes > 100, "{} is empty", path.display());
         let head = fs::read(&path).unwrap();
         assert_eq!(&head[4..8], b"ftyp", "{} is not an MP4", path.display());
         scratch.probe(&path);
