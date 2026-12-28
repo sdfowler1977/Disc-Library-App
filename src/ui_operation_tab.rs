@@ -4257,7 +4257,6 @@ fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
         response["target_quality"], response["minimum_quality"].as_f64().unwrap_or_default(),
         response["mean_quality"].as_f64().unwrap_or_default()
     ));
-    push_wrapped(&mut lines, format!("Saved to {}", response["output"].as_str().unwrap_or_default()));
     for scene in response["scenes"].as_array().into_iter().flatten() {
         lines.push(format!(
             "Scene {}  ·  {} frames  ·  QP {}  ·  Minimum {:.4}  ·  {} bytes{}",
@@ -4266,6 +4265,7 @@ fn format_target_quality_lines(response: &OperationValue) -> Vec<String> {
             if scene["target_met"] == false { "  ·  Below target" } else { "" }
         ));
     }
+    push_wrapped(&mut lines, format!("Saved to {}", response["output"].as_str().unwrap_or_default()));
     lines
 }
 
@@ -10008,7 +10008,7 @@ fn operation_result_lines(
             }
         }
         if kind == "target_quality_encoding" {
-            return Some((format_target_quality_lines(resp), "Target quality"));
+            return Some((format_target_quality_lines(resp), "QP"));
         }
         if kind == "scene_cut" {
             let lines = format_scene_cut_lines(resp);
@@ -17788,6 +17788,12 @@ impl App {
         }
         if fields.len() > 9 {
             let pages = fields.len().div_ceil(9);
+            let quality = self.operation.kind == "target_quality_encoding";
+            if quality {
+                c.txt(x + width - 307, top - 33, 125,
+                    &format!("Fields {} of {pages}", self.operation.field_page + 1),
+                    13, false, SOFT);
+            }
             let previous_fields =
                 format!("op:fields:{}", self.operation.field_page.saturating_sub(1));
             let next_fields = format!("op:fields:{}", self.operation.field_page + 1);
@@ -17802,7 +17808,7 @@ impl App {
                 } else {
                     ""
                 },
-                "Fields ‹",
+                if quality { "Back" } else { "Fields ‹" },
                 0,
             );
             self.btn(
@@ -17816,7 +17822,7 @@ impl App {
                 } else {
                     ""
                 },
-                "Fields ›",
+                if quality { "Next" } else { "Fields ›" },
                 0,
             );
         }
@@ -18423,7 +18429,8 @@ impl App {
                         .take(per_page)
                         .enumerate()
                     {
-                        let color = if line.starts_with("Condition: unavailable")
+                        let color = if line.starts_with("Below target")
+                            || line.starts_with("Condition: unavailable")
                             || line.starts_with("Condition: unmeasured")
                             || line.starts_with("Fault:")
                             || line.starts_with("Error:")
@@ -32869,15 +32876,50 @@ mod operation_tests {
         assert_eq!(response["output_bytes"], fs::metadata(&output).unwrap().len());
         assert!(app.operation.result.contains("QP") && app.operation.result.contains("Minimum"));
         assert_eq!(app.operation.preview.as_ref(), Some(&output));
-        if let Ok(path) = std::env::var("DISC_LIBRARY_QUALITY_PANEL_PNG") {
-            let (w,h) = (canvas.w as usize, canvas.h as usize);
-            fs::write(path, crate::snapshot_png::encode(w, h, canvas.data(), &[])).unwrap();
-        }
+        let screenshot = |canvas: &mut Canvas| {
+            if let Ok(path) = std::env::var("DISC_LIBRARY_QUALITY_PANEL_PNG") {
+                let (w, h) = (canvas.w as usize, canvas.h as usize);
+                fs::write(path, crate::snapshot_png::encode(w, h, canvas.data(), &[])).unwrap();
+            }
+        };
+        screenshot(&mut canvas);
+        let mut short = Canvas::new(1440, 810);
+        app.draw(&mut short);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:1"));
+        app.action("op:jobs:1").unwrap();
+        app.draw(&mut short);
+        assert!(app.hits.iter().any(|hit| hit.action == "op:jobs:0"));
+        let before = fs::read(&output).unwrap();
+        app.action("op:toggle:overwrite").unwrap();
         app.action("op:execute").unwrap();
         assert!(app.operation.quality.is_some());
         app.action("op:cancel-encode").unwrap();
         wait_for_operation(&mut app, &mut canvas);
         assert!(app.operation.quality.is_none() && app.operation.last_response.is_none());
+        assert!(app.operation.result.contains("cancelled"), "{}", app.operation.result);
+        assert_eq!(before, fs::read(output).unwrap());
+
+        // Optionally exercise the same controls on a local movie as well.
+        if let Ok(movie) = std::env::var("DISC_LIBRARY_QUALITY_MOVIE") {
+            let mut panel = App::new(start(true));
+            let destination = data.path.join("scenes.mp4");
+            panel.action("operations_page").unwrap();
+            panel.action("op:kind:target_quality_encoding").unwrap();
+            for (field, value) in [
+                ("source", movie.as_str()), ("output", destination.to_str().unwrap()),
+                ("target_quality", "80"), ("min_qp", "9"), ("max_qp", "27"),
+                ("qp_step", "3"), ("workers", "4"),
+            ] {
+                panel.action(&format!("op:field:{field}")).unwrap();
+                panel.input(value);
+            }
+            execute(&mut panel, &mut canvas);
+            let report = panel.operation.last_response.as_ref().expect(&panel.operation.result);
+            assert_eq!(report["target_met"], true);
+            assert_eq!(report["output_bytes"], fs::metadata(destination).unwrap().len());
+            println!("{report}");
+            screenshot(&mut canvas);
+        }
     }
 
     #[test]
