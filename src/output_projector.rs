@@ -3701,7 +3701,7 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
             return Err(disc_library::projector_limits::monitor_index_refusal(index, displays.len()));
         }
         settings
-            .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(index))
+            .set_user(KEY_DEFAULT_MONITOR, SettingValue::Int(i128::from(index)))
             .map_err(|e| e.to_string())?;
         written.push(KEY_DEFAULT_MONITOR.to_owned());
         values.insert("default_monitor".to_owned(), json!(index));
@@ -3716,7 +3716,7 @@ fn action_configure(fields: &Map<String, Value>) -> R<Value> {
                 return Err(format!("{key} {edge} is out of range (1..={MAX_WINDOW_EDGE})"));
             }
             settings
-                .set_user(key, SettingValue::Int(edge))
+                .set_user(key, SettingValue::Int(i128::from(edge)))
                 .map_err(|e| e.to_string())?;
             written.push(key.to_owned());
             values.insert(field.to_owned(), json!(edge));
