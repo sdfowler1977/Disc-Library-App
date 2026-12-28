@@ -119,6 +119,7 @@ mod projector_window;
 mod quality;
 mod recipe_history;
 mod restoration;
+mod video_capture_device;
 mod vhs_calibration;
 mod grain_dither;
 mod footage;

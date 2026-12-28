@@ -8592,6 +8592,7 @@ fn merged_operation_fields(name: &str, request: &Value, gui: bool, defaults: boo
         // surface starts on.
         "midi_control" => Some("midi."),
         "broadcast_capture" => Some("broadcast_capture."),
+        "video_capture_device" => Some("video_capture_device."),
         // The sound settings carry the output format, bitrate, delivery
         // loudness, peak ceiling and limiter timing; they drive loudness,
         // mastering and routing once the user has configured them.
@@ -9611,6 +9612,7 @@ fn run_operation_inner(
         }
         "conversion_profiles" => crate::conversion_profiles::operation(&x, |_, _| Ok(())),
         "restore_presets" => crate::restore_presets::operation(&x),
+        "video_capture_device" => crate::video_capture_device::operation(&x),
         "color_scopes" => {
             sync_memory_budget_settings()?;
             register_scope_codecs();

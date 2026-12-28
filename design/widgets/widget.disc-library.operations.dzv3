@@ -4,7 +4,7 @@
   "id": "widget.disc-library.operations",
   "surface_identity": "page.disc-library.operations",
   "title": "Operations",
-  "content_digest": "sha256:5eeb11ef869496dffea7364d77901c70bfa738f0fd7fa580eb4777b5ee3e55c9",
+  "content_digest": "sha256:6020db5a5bd1e4a12c63a1c64a6d13b1375a3732004b3c7d6447792dbf34371b",
   "controls": {
     "web_page": {
       "label": "Web page source",
@@ -1902,6 +1902,11 @@
         "timeout_ms:uint",
         "data_dir:path"
       ]
+    },
+    "video_capture_device": {
+      "label": "Video capture device",
+      "actions": ["list", "configure", "controls", "set_control", "start", "stop", "status"],
+      "fields": ["device:text", "width:uint", "height:uint", "pixel_format:choice:yuyv|uyvy|nv12|nv21|nv16|nv61|yu12|yv12|rgb24|bgr24|rgb32|bgr32|mjpeg", "frame_rate:text", "input:uint", "control:choice:brightness|contrast|saturation|hue|gamma|sharpness|gain|auto_gain|backlight|white_balance|auto_white_balance|red_balance|blue_balance|exposure|auto_exposure|exposure_bias|focus|auto_focus|iris|zoom|power_line_frequency|horizontal_flip|vertical_flip|privacy", "value:int", "output:path", "container:choice:mp4|mkv|webm|mov|ts", "video_codec:choice:auto|h264|hevc|av1", "bitrate_kbps:uint", "duration_ms:uint"]
     },
     "color_scopes": {
       "label": "Colour grading",
