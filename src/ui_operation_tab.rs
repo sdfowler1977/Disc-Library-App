@@ -25439,4 +25439,112 @@ mod operation_tests {
         app.action("op:spectral-close").unwrap();
         assert!(!app.operation.spectral_open);
     }
+
+    #[test]
+    fn game_capture_form_serializes_selected_action_and_capture_fields() {
+        let _lock = crate::overrides::test_env_lock();
+        let data = crate::overrides::TestDataDir::new("game-capture-controls");
+        let mut app = App::new(start(true));
+        let mut canvas = Canvas::new(1440, 900);
+        app.action("operations_page").unwrap();
+        app.action("op:kind:game_capture").unwrap();
+        app.draw(&mut canvas);
+
+        assert_eq!(app.operation.action, "status");
+        let status_payload = app.operation.payload().unwrap();
+        let status_json: OperationValue = serde_json::from_str(&status_payload).unwrap();
+        assert_eq!(
+            status_json.get("action").and_then(OperationValue::as_str),
+            Some("status"),
+            "game_capture status action must be serialized: {status_payload}"
+        );
+        crate::engine_cli::operation_input("game_capture", &status_payload, true)
+            .expect("status payload must pass CLI validation");
+
+        app.action("op:action:list_targets").unwrap();
+        app.draw(&mut canvas);
+        let list_payload = app.operation.payload().unwrap();
+        let list_json: OperationValue = serde_json::from_str(&list_payload).unwrap();
+        assert_eq!(
+            list_json.get("action").and_then(OperationValue::as_str),
+            Some("list_targets"),
+            "game_capture list_targets action must be serialized: {list_payload}"
+        );
+        crate::engine_cli::operation_input("game_capture", &list_payload, true)
+            .expect("list_targets payload must pass CLI validation");
+
+        app.action("op:action:capture").unwrap();
+        app.draw(&mut canvas);
+        // Navigate to the fields page carrying output/width/height if paginated.
+        let mut saw_output = app.hits.iter().any(|h| h.action == "op:field:output");
+        if !saw_output {
+            app.action("op:fields:1").unwrap();
+            app.draw(&mut canvas);
+            saw_output = app.hits.iter().any(|h| h.action == "op:field:output");
+        }
+        assert!(saw_output, "capture action must expose the output field");
+
+        let out_path = data.path.join("ui-game-capture.png");
+        let out_str = out_path.to_string_lossy().into_owned();
+        app.action("op:field:output").unwrap();
+        app.input(&out_str);
+        app.action("op:field:width").unwrap();
+        app.input("320");
+        app.action("op:field:height").unwrap();
+        app.input("240");
+        app.draw(&mut canvas);
+
+        let capture_payload = app.operation.payload().unwrap();
+        let capture_json: OperationValue = serde_json::from_str(&capture_payload).unwrap();
+        assert_eq!(
+            capture_json.get("action").and_then(OperationValue::as_str),
+            Some("capture"),
+            "game_capture capture action must be serialized: {capture_payload}"
+        );
+        assert_eq!(
+            capture_json.get("output").and_then(OperationValue::as_str),
+            Some(out_str.as_str()),
+            "capture payload must carry output path: {capture_payload}"
+        );
+        assert_eq!(capture_json.get("width").and_then(OperationValue::as_u64), Some(320));
+        assert_eq!(capture_json.get("height").and_then(OperationValue::as_u64), Some(240));
+
+        let validated = crate::engine_cli::operation_input("game_capture", &capture_payload, true)
+            .expect("capture payload with output, width, and height must pass CLI validation");
+        assert_eq!(validated["action"], "capture");
+        assert_eq!(validated["output"], out_str);
+        assert_eq!(validated["width"], 320);
+        assert_eq!(validated["height"], 240);
+
+        // Execute through the real Operations UI run path.
+        execute(&mut app, &mut canvas);
+        assert!(
+            !app.operation.result.contains("Unknown game_capture field"),
+            "UI execution must never fail with unknown field error: {}",
+            app.operation.result
+        );
+        if let Some(resp) = app.operation.last_response.as_ref() {
+            if resp.get("output").is_some() {
+                assert_eq!(resp["output"], out_str);
+                assert_eq!(resp["width"], 320);
+                assert_eq!(resp["height"], 240);
+                assert!(out_path.exists(), "captured PNG must exist on disk");
+            }
+        }
+
+        // Switching back from capture to status/list_targets must drop capture-only
+        // fields so previously typed output/width/height do not fail validation.
+        for non_capture in ["status", "list_targets"] {
+            app.action(&format!("op:action:{non_capture}")).unwrap();
+            app.draw(&mut canvas);
+            let payload = app.operation.payload().unwrap();
+            let parsed: OperationValue = serde_json::from_str(&payload).unwrap();
+            assert_eq!(parsed.get("action").and_then(OperationValue::as_str), Some(non_capture));
+            assert!(parsed.get("output").is_none(), "{non_capture} must omit output: {payload}");
+            assert!(parsed.get("width").is_none(), "{non_capture} must omit width: {payload}");
+            assert!(parsed.get("height").is_none(), "{non_capture} must omit height: {payload}");
+            crate::engine_cli::operation_input("game_capture", &payload, true)
+                .expect("switching back from capture must remain valid");
+        }
+    }
 }

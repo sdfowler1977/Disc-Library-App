@@ -1096,4 +1096,85 @@ mod tests {
         assert_eq!(resolved.id, "100");
         assert_eq!(resolved.pid, Some(4242));
     }
+
+    #[test]
+    fn oversized_and_invalid_dimensions_are_rejected_without_wrapping() {
+        let dir = std::env::temp_dir().join(format!(
+            "game-capture-dim-bounds-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let out = dir.join("should-not-exist.png");
+        let _ = std::fs::remove_file(&out);
+
+        let prefs = Preferences::default();
+        for (label, request) in [
+            (
+                "u32 overflow width 4294967296",
+                json!({
+                    "action": "capture",
+                    "width": 4_294_967_296u64,
+                    "height": 400,
+                    "output": out.display().to_string(),
+                }),
+            ),
+            (
+                "u32 overflow height 4294967296",
+                json!({
+                    "action": "capture",
+                    "width": 400,
+                    "height": 4_294_967_296u64,
+                    "output": out.display().to_string(),
+                }),
+            ),
+            (
+                "u64::MAX width",
+                json!({
+                    "action": "capture",
+                    "width": u64::MAX,
+                    "height": 400,
+                    "output": out.display().to_string(),
+                }),
+            ),
+            (
+                "above maximum picture edge width 16385",
+                json!({
+                    "action": "capture",
+                    "width": 16_385u64,
+                    "height": 400,
+                    "output": out.display().to_string(),
+                }),
+            ),
+            (
+                "zero width",
+                json!({
+                    "action": "capture",
+                    "width": 0,
+                    "height": 400,
+                    "output": out.display().to_string(),
+                }),
+            ),
+            (
+                "negative height",
+                json!({
+                    "action": "capture",
+                    "width": 400,
+                    "height": -16,
+                    "output": out.display().to_string(),
+                }),
+            ),
+        ] {
+            let err = capture(&prefs, &request)
+                .expect_err(&format!("{label} must fail instead of wrapping or clamping"));
+            assert!(
+                err.contains("width") || err.contains("height"),
+                "{label} error must identify the invalid dimension: {err}"
+            );
+            assert!(
+                !out.exists(),
+                "{label} must not write an output file when rejected"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
