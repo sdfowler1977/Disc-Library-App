@@ -638,6 +638,10 @@ impl App {
             self.hk_editing.clear();
             return;
         }
+        if self.page == Page::Operations && self.operation.spectral_open {
+            self.operation.spectral_open = false;
+            return;
+        }
         if self.midi_open {
             self.stop_midi_listener();
             self.midi_open = false;
@@ -1400,6 +1404,7 @@ impl App {
             let target = match self.lib.field.as_str() {
                 "convert-src" => Some(&mut self.lib.convert_src),
                 "convert-out" => Some(&mut self.lib.convert_out),
+                key if key.starts_with("profile-") => self.lib.profiles.fields.get_mut(key),
                 _ => None,
             };
             if let Some(field) = target {
@@ -1453,7 +1458,15 @@ impl App {
             self.batch_text(s);
             return;
         }
-        if self.page == Page::Operations {self.operation.input(s);return}
+        if self.page == Page::Operations {
+            if self.operation.kind == "ab_compare"
+                && (self.operation.editing == "source" || self.operation.dynamic_editing == "second") {
+                self.operation.ab_pair = None;
+                crate::comparison::clear_preview();
+            }
+            self.operation.input(s);
+            return
+        }
         if self.page == Page::Restore {self.restore_input(s);return}
         if self.page==Page::Batch{return self.batch_text(s)}
         if self.page == Page::Settings {
@@ -1792,6 +1805,12 @@ impl App {
             self.settings_editing = None;
         }
         if key == "operations_page" || key.starts_with("op:") {return self.operation_action(key)}
+        if self.page == Page::Operations && self.operation.ab_open {
+            self.operation.ab_open = false;
+            self.operation.ab_pair = None;
+            self.operation.ab_view = None;
+            crate::comparison::clear_preview();
+        }
         if key == "restore_page" || key.starts_with("restore:") {return self.restore_action(key)}
         if let Some(res) = self.handle_advanced_action(key) {
             return res;

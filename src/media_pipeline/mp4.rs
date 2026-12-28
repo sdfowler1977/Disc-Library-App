@@ -1275,7 +1275,7 @@ impl Mp4Writer {
         };
         let first_audio_id: u32 = if has_video { 2 } else { 1 };
         let active_subs = self.subtitles.iter().filter(|s| !s.sizes.is_empty()).count();
-        let next_track_id = (2 + order.len() + active_subs) as u32;
+        let next_track_id = first_audio_id + (order.len() + active_subs) as u32;
 
         let mut mvhd_body = Vec::with_capacity(96);
         mvhd_body.extend_from_slice(&0u32.to_be_bytes()); // creation time
@@ -1454,7 +1454,7 @@ impl Mp4Writer {
         let cfg_box = if has_cfg
             && !matches!(
                 &self.video_fourcc,
-                b"apch" | b"apcn" | b"apcs" | b"apco" | b"png "
+                b"apch" | b"apcn" | b"apcs" | b"apco" | b"ap4h" | b"ap4x" | b"png "
             )
         {
             box_wrap(&self.video_config_fourcc, &self.avcc_record)
@@ -2329,6 +2329,10 @@ pub struct Mp4Track {
     pub channels: u16,
     pub avcc_record: Vec<u8>,
     pub field_order: Option<(u8, u8)>,
+    pub color_primaries: Option<u8>,
+    pub transfer_characteristics: Option<u8>,
+    pub matrix_coefficients: Option<u8>,
+    pub full_range: Option<bool>,
     pub color_nclx: Option<(u16, u16, u16, bool)>,
     /// Container colour description from a `colr` (`nclx`/`nclc`) box:
     /// `(primaries, transfer, matrix_coefficients, full_range)`.
@@ -2339,6 +2343,7 @@ pub struct Mp4Track {
     pub pcm: Option<PcmFormat>,
     pub is_ac3: bool,
     pub timescale: u32,
+    pub pcm_little_endian: bool,
     pub sample_delta: u32,
     /// Decode duration of each sample, expanded from the `stts` runs.
     pub sample_durations: Vec<u32>,
@@ -3318,6 +3323,7 @@ fn inspect_single_track_streaming(
             | b"apcs"
             | b"apco"
             | b"ap4h"
+            | b"ap4x"
             | b"jpeg"
             | b"mjpa"
             | b"mjpg"
@@ -3436,7 +3442,14 @@ fn inspect_single_track_streaming(
 /// returned [`BudgetedMp4Tracks`].
 pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
     let moov_data = top_level_box_budgeted(path, b"moov", yolo)?;
-    let moov = moov_data.as_slice();
+    let budgeted = tracks_from_header_budgeted(moov_data.as_slice(), yolo)?;
+    drop(moov_data);
+    Ok(budgeted)
+}
+
+/// Parse the exact `moov` header that a bounded reader has already admitted,
+/// preserving R16 budget leases for every parsed per-sample table.
+pub fn tracks_from_header_budgeted(moov: &[u8], yolo: bool) -> R<BudgetedMp4Tracks> {
     let movie_clock = find_box(moov, b"mvhd").and_then(|header| {
         let at = if *header.first()? == 1 { 20 } else { 12 };
         Some(u32::from_be_bytes(header.get(at..at + 4)?.try_into().ok()?))
@@ -3474,7 +3487,6 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
             leases.extend(track_leases);
         }
     }
-    drop(moov_data);
     if tracks.is_empty() {
         return Err("The MP4 file has no tracks".into());
     }
@@ -3482,6 +3494,12 @@ pub fn read_tracks_budgeted(path: &Path, yolo: bool) -> R<BudgetedMp4Tracks> {
         tracks,
         _leases: leases,
     })
+}
+
+/// Parse the exact header that a bounded reader has already admitted. Do
+/// not reopen a path whose contents could change after that admission.
+pub fn tracks_from_header(moov: &[u8]) -> R<Vec<Mp4Track>> {
+    Ok(tracks_from_header_budgeted(moov, true)?.tracks)
 }
 
 /// Read the track tables of an existing MP4 file.
@@ -3744,6 +3762,20 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
     else {
         return Ok(None);
     };
+    // The byte order belongs to the sound sample entry, so it is read from
+    // the format description rather than from a second scan of the boxes.
+    let pcm_little_endian = pcm.is_some_and(|fmt| fmt.order == PcmOrder::Little);
+    // ISO BMFF / QuickTime stsd AudioSampleEntry v0/v1 stores sample rate as
+    // 16.16 fixed-point, which wraps modulo 65536 above 65535 Hz; mdhd.timescale
+    // holds the exact 32-bit sample rate in those cases.
+    let sample_rate = if &handler == b"soun"
+        && timescale > u32::from(u16::MAX)
+        && (sample_rate == 0 || sample_rate == (timescale & 0xFFFF))
+    {
+        timescale
+    } else {
+        sample_rate
+    };
 
     let config_bytes = (avcc_record.capacity()
         + audio_specific_config_raw.capacity()
@@ -3961,6 +3993,7 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         name,
         enabled: flags & 1 != 0,
         alternate_group,
+        pcm_little_endian,
         codec,
         width,
         height,
@@ -3968,6 +4001,10 @@ fn read_track_budgeted(trak: &[u8], yolo: bool) -> R<Option<(Mp4Track, Vec<Budge
         channels,
         avcc_record,
         field_order,
+        color_primaries: color_description.and_then(|(p, _, _, _)| u8::try_from(p).ok()),
+        transfer_characteristics: color_description.and_then(|(_, t, _, _)| u8::try_from(t).ok()),
+        matrix_coefficients: color_description.and_then(|(_, _, m, _)| u8::try_from(m).ok()),
+        full_range: color_description.and_then(|(_, _, _, fr)| fr),
         color_nclx,
         color_description,
         audio_specific_config,
@@ -4034,7 +4071,9 @@ fn sample_offsets_budgeted(
                     break;
                 }
                 offsets.push(offset)?;
-                offset += u64::from(sizes[sample_index]);
+                offset = offset
+                    .checked_add(u64::from(sizes[sample_index]))
+                    .ok_or_else(|| "MP4 sample offset overflow".to_owned())?;
                 sample_index += 1;
             }
             chunk += 1;
@@ -4106,7 +4145,9 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b"apch"
             | b"ap4h"
             | b"ap4x"
+            | b"AVdh"
             | b"AVdn"
+            | b"FFV1"
             | b"jpeg"
             | b"mjpa"
             | b"mjpg"
@@ -4131,6 +4172,9 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             if let Some(config) = find_child_box(body, 78, cfg_tag) {
                 avcc_record = config.to_vec();
             }
+        }
+        if &code == b"FFV1" {
+            avcc_record = find_child_box(body, 78, b"glbl").unwrap_or_default().to_vec();
         }
         if let Some(fiel) = find_child_box(body, 78, b"fiel") {
             if fiel.len() >= 2 {
@@ -4158,6 +4202,7 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             | b".mp2"
             | b".mp3"
             | b"alac"
+            | b"fLaC"
             | b"lpcm"
             | b"sowt"
             | b"twos"
@@ -4202,7 +4247,27 @@ fn read_stsd(stsd: &[u8], video: bool) -> Option<StsdInfo> {
             };
             pcm_frame_bytes = bps.saturating_mul(u32::from(channels.max(1)));
         }
-        if &code == b"alac" {
+        if &code == b"fLaC" {
+            let found = find_child_box(body, child_offset, b"dfLa")
+                .or_else(|| find_child_box(body, 28, b"dfLa"));
+            if let Some(raw) = found {
+                let blocks = if raw.len() > 4 { &raw[4..] } else { raw };
+                avcc_record = Vec::with_capacity(4 + blocks.len());
+                avcc_record.extend_from_slice(b"fLaC");
+                avcc_record.extend_from_slice(blocks);
+                if blocks.len() >= 22 {
+                    let sr_ch_bps = u32::from_be_bytes([blocks[14], blocks[15], blocks[16], blocks[17]]);
+                    let flac_sr = sr_ch_bps >> 12;
+                    let flac_ch = ((sr_ch_bps >> 9) & 0x7) + 1;
+                    if flac_sr > 0 {
+                        sample_rate = flac_sr;
+                    }
+                    if flac_ch > 0 {
+                        channels = flac_ch as u16;
+                    }
+                }
+            }
+        } else if &code == b"alac" {
             let found = find_child_box(body, child_offset, b"alac")
                 .or_else(|| {
                     find_child_box(body, child_offset, b"wave")
@@ -4444,6 +4509,33 @@ pub fn clean_aac_sample(sample: &mut [u8]) -> R<()> {
         at = end;
     }
     Ok(())
+}
+
+/// Read consecutive samples, coalescing adjacent byte ranges. PCM has one
+/// entry per sample frame, so seeking separately for each entry is costly.
+pub fn read_sample_range(file: &mut File, track: &Mp4Track, range: std::ops::Range<usize>) -> R<Vec<u8>> {
+    let sizes = track.sizes.get(range.clone()).ok_or("Missing sample sizes")?;
+    let offsets = track.offsets.get(range).ok_or("Missing sample offsets")?;
+    let total = sizes.iter().try_fold(0usize, |n, &s| n.checked_add(s as usize))
+        .ok_or("Sample data size overflow")?;
+    if total as u64 > file.metadata().map_err(|e| e.to_string())?.len() {
+        return Err("Sample data exceeds movie size".into());
+    }
+    let mut out = vec![0; total];
+    let (mut dst, mut i) = (0, 0);
+    while i < sizes.len() {
+        let start = offsets[i];
+        let mut len = sizes[i] as usize;
+        i += 1;
+        while i < sizes.len() && start.checked_add(len as u64) == Some(offsets[i]) {
+            len += sizes[i] as usize;
+            i += 1;
+        }
+        file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+        file.read_exact(&mut out[dst..dst + len]).map_err(|e| e.to_string())?;
+        dst += len;
+    }
+    Ok(out)
 }
 
 /// Read one sample of a track into a caller-owned buffer, so a long

@@ -95,6 +95,15 @@ fn properties(name: &str, props: &mut Value) {
             props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
                 "items":record(json!({"reel":text,"path":text}))});
         }
+        "qoi_sequence" => {
+            props["sources"] = json!({"type":["object","array"],"additionalProperties":text,
+                "items":record(json!({"reel":text,"path":text}))});
+        }
+        "bmp_sequence" => {
+            props["bit_depth"] = json!({"type":"integer","enum":[24,32]});
+            props["sources"] = json!({"type":"object","additionalProperties":text});
+            props["timeline_text"] = json!({"type":"string","format":"multiline"});
+        }
         "proxy_smartrender" => {
             props["spans"]["items"] = record(json!({"start":uint,"end":uint}));
             props["switches"]["items"] = record(json!({"frame":uint,"proxy":{"type":"boolean"}}));
@@ -119,6 +128,11 @@ fn properties(name: &str, props: &mut Value) {
             );
         }
         "scene_collections" => props["replacements"]["additionalProperties"] = text,
+        "watch_folder_auto_convert" => {
+            props["folders"] = json!({"type":["string","array"],"items":{"type":"string"}});
+            props["queue"] = text.clone();
+            props["stream"] = json!({"type":"boolean"});
+        }
         "midi_control" => {
             let color = json!({"type":"array","items":{"type":"integer","minimum":0,"maximum":127},"minItems":3,"maxItems":3});
             let action = json!({"type":"object","properties":{

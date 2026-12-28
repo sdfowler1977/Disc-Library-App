@@ -5,6 +5,7 @@ pub use disc_library::audio_track_splitter;
 pub use disc_library::cd_rip;
 pub use disc_library::media_hub;
 pub use disc_library::memory_budget;
+pub use disc_library::spectral_editor_defaults;
 pub use disc_library::radio_podcast;
 pub use disc_library::premiere_ingest;
 pub use disc_library::render_delay_filter;
@@ -836,8 +837,8 @@ fn the_registry_reads_and_writes_a_file_and_a_profile() {
 
     // The registry is written to a file and read back from it.
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("settings-registry-test");
+        .join("bloat/tmp")
+        .join(format!("settings-registry-test-{}", std::process::id()));
     let path = folder.join("settings.json");
     registry
         .set_user("cap.basic.auto_crop", SettingValue::Bool(false))
@@ -1243,8 +1244,8 @@ fn memory_budget_yolo_persists_reloads_and_strictly_rejects_invalid_inputs() {
     );
 
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("settings-registry-yolo-test");
+        .join("bloat/tmp")
+        .join(format!("settings-registry-yolo-test-{}", std::process::id()));
     let path = folder.join("studio.json");
     registry.save_file(&path).unwrap();
     let disk_reloaded = SettingsRegistry::load_file(&path).unwrap();
@@ -1656,6 +1657,32 @@ fn persisted_stale_custom_default_preset_loads_cleanly_while_writes_stay_strict(
             "malformed restore_presets.default_preset must fail load: {bad_persisted}"
         );
     }
+}
+
+#[test]
+fn ab_compare_and_child_keys_map_to_nle_color_category() {
+    let registry = SettingsRegistry::new();
+    for key in [
+        "ab_compare",
+        "ab_compare.mode",
+        "ab_compare.reference",
+        "ab_compare.alignment",
+        "ab_compare.split_ratio",
+        "ab_compare.difference_gain",
+        "ab_compare.metrics",
+    ] {
+        assert!(
+            registry.descriptor(key).is_some(),
+            "{key} must be registered in SettingsRegistry"
+        );
+        assert_eq!(
+            settings_registry::setting_category(key),
+            "nle_color",
+            "{key} must belong to the nle_color Settings category"
+        );
+    }
+    assert_eq!(registry.get_text("ab_compare.reference").unwrap(), "first");
+    assert_eq!(registry.get_text("ab_compare.alignment").unwrap(), "frame");
 }
 
 #[test]

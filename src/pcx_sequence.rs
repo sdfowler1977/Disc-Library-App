@@ -625,20 +625,6 @@ pub fn export(options: &Options) -> Result<Report, String> {
 
     let (width, height) = (header.width as u32, header.height as u32);
     let source_has_alpha = header.has_alpha;
-    if source_has_alpha
-        && options.alpha == AlphaChoice::Keep
-        && options.pixel_format != PixelFormat::Rgba32
-    {
-        // The paletted and the true colour formats carry no alpha plane, so
-        // a picture written with one of them cannot keep the alpha channel
-        // the source holds. The caller chooses the format and the fate of
-        // the alpha channel, so the two must agree before anything is
-        // written.
-        return Err(format!(
-            "{OPERATION_NAME}: the {} format cannot carry an alpha channel; choose the rgba32 format or discard the alpha",
-            options.pixel_format.name()
-        ));
-    }
 
     fs::create_dir_all(&options.output).map_err(|e| {
         format!(
@@ -683,7 +669,12 @@ pub fn export(options: &Options) -> Result<Report, String> {
             |frame| -> Result<(Vec<u8>, bool, bool), String> {
                 let image = frame_to_image(frame, options.alpha)?;
                 let encoded = pcx::encode(&image, options.pixel_format, options.compression)?;
-                Ok((encoded.bytes, encoded.exact, image.alpha.is_some()))
+                // The paletted and the true colour formats carry no alpha
+                // plane, so a picture written with one of them keeps no
+                // alpha channel even when the caller asked for one.
+                let carries_alpha = image.alpha.is_some()
+                    && matches!(options.pixel_format, PixelFormat::Rgba32);
+                Ok((encoded.bytes, encoded.exact, carries_alpha))
             },
         );
         for result in encoded {

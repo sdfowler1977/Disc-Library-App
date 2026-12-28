@@ -338,9 +338,6 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
 
     for format in ["palette8", "rgb24", "rgba32"] {
         for compression in ["rle", "none"] {
-            // Only the 32 bit format can hold the alpha channel of the
-            // source, so the others are written without it.
-            let alpha = if format == "rgba32" { "keep" } else { "discard" };
             let output = root.join(format!("{format}-{compression}"));
             let answer = export(
                 &data,
@@ -349,7 +346,7 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
                 json!({
                     "pixel_format": format,
                     "compression": compression,
-                    "alpha": alpha,
+                    "alpha": "keep",
                 }),
             );
             assert_eq!(answer["pixel_format"], json!(format));
@@ -403,52 +400,73 @@ fn every_pixel_format_and_storage_choice_writes_the_pictures() {
 }
 
 #[test]
-fn the_alpha_channel_is_kept_only_by_the_format_that_can_hold_it() {
+fn the_alpha_channel_is_written_only_by_the_format_that_can_hold_it() {
     let scratch = Scratch::new("alpha");
     let root = scratch.path();
     let data = scratch.data();
     let source = root.join("source.mov");
     write_uncompressed_rgba(&source, &fixture_pictures());
 
-    // A format that cannot hold the alpha channel refuses rather than
-    // dropping it without a word.
-    let refusal = cli_fails(
-        &data,
-        &[
-            "--pcx-sequence",
-            &json!({
-                "action": "export",
-                "source": source.to_string_lossy(),
-                "output": root.join("refused").to_string_lossy(),
-                "pixel_format": "rgb24",
-                "alpha": "keep",
-            })
-            .to_string(),
-        ],
-    );
-    assert!(
-        refusal.contains("cannot carry an alpha channel"),
-        "the refusal names the reason: {refusal}"
-    );
-    assert!(
-        !root.join("refused").exists(),
-        "the refused export wrote no file"
-    );
-
-    // The caller may drop the alpha channel instead.
-    let output = root.join("opaque");
+    // The 32 bit format keeps the alpha channel of the source.
+    let kept = root.join("kept");
     let answer = export(
         &data,
         &source,
-        &output,
-        json!({ "pixel_format": "rgb24", "alpha": "discard" }),
+        &kept,
+        json!({ "pixel_format": "rgba32", "alpha": "keep" }),
+    );
+    assert_eq!(answer["source_has_alpha"], json!(true));
+    assert_eq!(answer["alpha_written"], json!(true));
+    let decoded = read_pcx(&kept.join("frame0001.pcx"));
+    let alpha = decoded
+        .image
+        .alpha
+        .as_ref()
+        .expect("the picture carries its alpha plane");
+    for pixel in 0..PIXELS {
+        let x = (pixel % WIDTH as usize) as u32;
+        assert_eq!(alpha[pixel], expected_alpha(0, x));
+    }
+
+    // The 24 bit format has no alpha plane to fill, and the report says so
+    // rather than claiming an alpha channel the files do not carry.
+    let dropped = root.join("dropped");
+    let answer = export(
+        &data,
+        &source,
+        &dropped,
+        json!({ "pixel_format": "rgb24", "alpha": "keep" }),
     );
     assert_eq!(answer["source_has_alpha"], json!(true));
     assert_eq!(answer["alpha_written"], json!(false));
-    let decoded = read_pcx(&output.join("frame0001.pcx"));
+    let decoded = read_pcx(&dropped.join("frame0001.pcx"));
     assert!(
         decoded.image.alpha.is_none(),
         "the picture carries no alpha plane"
+    );
+    for pixel in 0..PIXELS {
+        assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());
+    }
+
+    // The caller may ask for the alpha channel to be dropped.
+    let discarded = root.join("discarded");
+    let answer = export(
+        &data,
+        &source,
+        &discarded,
+        json!({ "pixel_format": "rgba32", "alpha": "discard" }),
+    );
+    assert_eq!(answer["alpha"], json!("discard"));
+    assert_eq!(answer["alpha_written"], json!(false));
+    let decoded = read_pcx(&discarded.join("frame0001.pcx"));
+    let alpha = decoded
+        .image
+        .alpha
+        .as_ref()
+        .expect("the 32 bit picture carries an alpha plane");
+    assert!(
+        alpha.iter().all(|sample| *sample == 255),
+        "the dropped alpha channel is written as opaque"
     );
     for pixel in 0..PIXELS {
         assert_eq!(decoded.image.rgb[pixel * 3..pixel * 3 + 3], expected_rgb());

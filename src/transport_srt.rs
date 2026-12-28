@@ -3113,6 +3113,7 @@ pub struct Link {
     loss_reports: u64,
     loss_repairs: u64,
     acknowledgements: u64,
+    last_ack_rtt_us: Option<u64>,
     telemetry_sent_base: u64,
     telemetry_retrans_base: u64,
     telemetry_ack_base: u64,
@@ -3146,6 +3147,7 @@ impl Link {
             loss_reports: 0,
             loss_repairs: 0,
             acknowledgements: 0,
+            last_ack_rtt_us: None,
             telemetry_sent_base: 0,
             telemetry_retrans_base: 0,
             telemetry_ack_base: 0,
@@ -3218,6 +3220,13 @@ impl Link {
         self.acknowledgements
     }
 
+    /// The round-trip time the last acknowledgement measured, in
+    /// microseconds, taken from the moment the acknowledged packet was last
+    /// sent. `None` until the first acknowledgement arrives.
+    pub fn last_ack_round_trip_us(&self) -> Option<u64> {
+        self.last_ack_rtt_us
+    }
+
     /// Smoothed round-trip time measured from ACK timestamps, in milliseconds.
     pub fn rtt_ms(&self) -> Option<f64> {
         self.rtt_ms
@@ -3261,6 +3270,7 @@ impl Link {
         self.telemetry_sent_base = self.sender.total_sent();
         self.telemetry_retrans_base = self.retransmissions;
         self.telemetry_ack_base = self.acknowledgements;
+        self.last_ack_rtt_us = None;
         self.rtt_ms = None;
         self.last_rtt_sample_ms = None;
         self.jitter_ms = None;
@@ -3327,9 +3337,13 @@ impl Link {
                 match control.control_type {
                     ControlType::Ack => {
                         if let Ok(info) = AckInfo::decode(&control.payload) {
+                            // The round-trip is measured before the window
+                            // lets the packet go, because the window keeps the
+                            // only record of when the packet was last sent.
                             if let Some(sent) = self.sender.get(info.ack_sequence) {
-                                let sample_ms =
-                                    now_us.saturating_sub(sent.sent_at_us) as f64 / 1_000.0;
+                                let sample_us = now_us.saturating_sub(sent.sent_at_us);
+                                self.last_ack_rtt_us = Some(sample_us);
+                                let sample_ms = sample_us as f64 / 1_000.0;
                                 if let Some(prev) = self.last_rtt_sample_ms {
                                     let delta = (sample_ms - prev).abs();
                                     self.jitter_ms = Some(match self.jitter_ms {
@@ -3866,6 +3880,12 @@ impl SocketLink {
         &self.link
     }
 
+    /// The round-trip time the last acknowledgement on this socket measured,
+    /// in milliseconds. `None` until an acknowledgement has arrived.
+    pub fn network_rtt_ms(&self) -> Option<u64> {
+        self.link.last_ack_round_trip_us().map(|us| us / 1_000)
+    }
+
     /// The number of datagrams the socket has sent.
     pub fn datagrams_sent(&self) -> u64 {
         self.datagrams_sent
@@ -4077,6 +4097,18 @@ impl SocketLink {
     /// without blocking, then flush any resulting acknowledgements, loss
     /// reports, or retransmissions.
     pub fn pump_nonblocking(&mut self) -> R<Vec<ReassembledMessage>> {
+        self.pump_nonblocking_inner(false)
+    }
+
+    /// Non-blocking pump for an established live output link that surfaces
+    /// ICMP Port Unreachable (`ConnectionReset` / `ConnectionRefused`) as a
+    /// link-loss error so mid-stream failover triggers promptly when the peer
+    /// socket closes.
+    pub fn pump_nonblocking_live(&mut self) -> R<Vec<ReassembledMessage>> {
+        self.pump_nonblocking_inner(true)
+    }
+
+    fn pump_nonblocking_inner(&mut self, fail_on_peer_reset: bool) -> R<Vec<ReassembledMessage>> {
         self.socket
             .set_nonblocking(true)
             .map_err(|error| format!("set nonblocking mode on socket: {error}"))?;
@@ -4106,6 +4138,15 @@ impl SocketLink {
                     }
                 }
                 Err(error) if wait_expired(&error) => break Ok(()),
+                Err(error)
+                    if fail_on_peer_reset
+                        && matches!(
+                            error.kind(),
+                            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset
+                        ) =>
+                {
+                    break Err(format!("SRT peer unreachable: {error}"));
+                }
                 Err(error) if transient_udp_error(&error) => {
                     drained += 1;
                     continue;
@@ -4249,6 +4290,15 @@ impl SocketLink {
     /// buffering any reassembled messages and flushing ACKs/retransmissions.
     pub fn pump(&mut self) -> R<()> {
         let messages = self.pump_nonblocking()?;
+        self.buffered_messages.extend(messages);
+        Ok(())
+    }
+
+    /// Drain immediately available control/data datagrams without sleeping for
+    /// an established live link, buffering reassembled messages and surfacing
+    /// ICMP peer-unreachable resets so mid-stream failover triggers promptly.
+    pub fn pump_live(&mut self) -> R<()> {
+        let messages = self.pump_nonblocking_live()?;
         self.buffered_messages.extend(messages);
         Ok(())
     }
