@@ -2,7 +2,10 @@
 //! pure-Rust audio/container decoders, encoders, and signal engines; inputs
 //! and outputs support WAV, FLAC, ALAC/M4A, MP3, MP2, AAC, AC-3, AIFF/AIFC,
 //! OGG, Opus, MP4, MKV, MOV, and legacy media containers.
-use crate::audio_io::{read_media, write_media, MediaProgram};
+use crate::audio_io::{
+    read_media, read_media_container_order, write_media, write_media_preserving_order,
+    MediaProgram,
+};
 use crate::audio_mastering::Soundtrack;
 use crate::media_pipeline::{active_topology, compute::parallel_map};
 use crate::studio_audio_mixer::{
@@ -86,6 +89,70 @@ fn parse_mastering_cleanup(x: &Value) -> Result<crate::audio_mastering::SpeechCl
         gate_attack_ms: bounded_number(x, "gate_attack_ms", 5.0, 0.0, false, 1_000.0)?,
         gate_release_ms: bounded_number(x, "gate_release_ms", 120.0, 0.0, false, 5_000.0)?,
     })
+}
+/// Read the runtime settings of one speech-boost derivation from a request.
+///
+/// Every field is optional and every one of them reaches the derivation, so
+/// nothing about the extra track is fixed at build time. The settings registry
+/// carries the same fields under the same names, and the ranges the registry
+/// enforces are the ranges this parser accepts: a band with no width, a gate
+/// with its ceiling under its floor or a frequency above the Nyquist limit of
+/// the track is refused by the derivation itself.
+fn parse_speech_boost_settings(
+    x: &Value,
+) -> Result<crate::speech_boost::SpeechBoostSettings, String> {
+    let ctx = "speech_boost";
+    let language = match optional_str(x, "language")? {
+        None => *b"eng",
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let bytes = trimmed.as_bytes();
+            if bytes.len() != 3 || !bytes.iter().all(|b| b.is_ascii_alphabetic()) {
+                return Err(format!(
+                    "Invalid {ctx} language {raw:?}: expected three letters"
+                ));
+            }
+            let mut code = *b"eng";
+            code.copy_from_slice(bytes);
+            code
+        }
+    };
+    let settings = crate::speech_boost::SpeechBoostSettings {
+        enabled: optional_bool(x, "enabled", true)?,
+        boost_db: optional_f64(x, "boost_db", 6.0, ctx)?,
+        band_center_hz: optional_f64(x, "band_center_hz", 1_800.0, ctx)?,
+        band_width_hz: optional_f64(x, "band_width_hz", 2_400.0, ctx)?,
+        reduction_db: optional_f64(x, "reduction_db", 9.0, ctx)?,
+        band_low_hz: optional_f64(x, "band_low_hz", 120.0, ctx)?,
+        band_high_hz: optional_f64(x, "band_high_hz", 8_000.0, ctx)?,
+        gate_floor_db: optional_f64(x, "gate_floor_db", -6.0, ctx)?,
+        gate_ceiling_db: optional_f64(x, "gate_ceiling_db", 6.0, ctx)?,
+        analysis_ms: optional_f64(x, "analysis_ms", 10.0, ctx)?,
+        modulation_window_ms: optional_f64(x, "modulation_window_ms", 120.0, ctx)?,
+        modulation_floor: optional_f64(x, "modulation_floor", 0.08, ctx)?,
+        modulation_ceiling: optional_f64(x, "modulation_ceiling", 0.25, ctx)?,
+        attack_ms: optional_f64(x, "attack_ms", 20.0, ctx)?,
+        release_ms: optional_f64(x, "release_ms", 200.0, ctx)?,
+        rumble_cutoff_hz: optional_f64(x, "rumble_cutoff_hz", 0.0, ctx)?,
+        hum_frequency_hz: optional_f64(x, "hum_frequency_hz", 0.0, ctx)?,
+        hum_harmonics: optional_usize(x, "hum_harmonics", ctx)?.unwrap_or(2),
+        hum_resonance: optional_f64(x, "hum_resonance", 20.0, ctx)?,
+        presence_frequency_hz: optional_f64(x, "presence_frequency_hz", 0.0, ctx)?,
+        presence_gain_db: optional_f64(x, "presence_gain_db", 0.0, ctx)?,
+        trim_db: optional_f64(x, "trim_db", 0.0, ctx)?,
+        limit: optional_bool(x, "limit", true)?,
+        ceiling_db: sound_level(x, "ceiling_db", -1.0)?,
+        limiter_attack_ms: optional_f64(x, "limiter_attack_ms", 0.5, ctx)?,
+        limiter_release_ms: optional_f64(x, "limiter_release_ms", 120.0, ctx)?,
+        limiter_lookahead_ms: optional_f64(x, "limiter_lookahead_ms", 5.0, ctx)?,
+        name: optional_str(x, "name")?
+            .unwrap_or("Speech Boost")
+            .trim()
+            .to_owned(),
+        language,
+    };
+    crate::speech_boost::validate_structure(&settings).map_err(|e| e.to_string())?;
+    Ok(settings)
 }
 fn validate_stem_bus_name(name: &str, ctx: &str) -> Result<(), String> {
     if name.trim().is_empty() || name != name.trim() {
@@ -376,6 +443,25 @@ pub(crate) fn validate_saved_audio_operation_defaults(
             }
             Ok(())
         }
+        "speech_boost" => {
+            let parsed_fmt = match optional_str(&x, "format")? {
+                Some(raw) => AudioFormat::parse_option(raw)?,
+                None => None,
+            };
+            let bitrate_opt = bitrate_from_input(&x)?;
+            if let Some(br) = bitrate_opt {
+                if let Some(fmt) = parsed_fmt {
+                    fmt.validate_bitrate_kbps(br, None, true)?;
+                } else if !(16..=2304).contains(&br) {
+                    return Err(format!(
+                        "Invalid bitrate_kbps {br}: must be between 16 and 2304 kbps"
+                    ));
+                }
+            }
+            let _ = optional_usize(&x, "track", "speech_boost")?;
+            let _ = parse_speech_boost_settings(&x)?;
+            Ok(())
+        }
         _ => Ok(()),
     }
 }
@@ -659,6 +745,55 @@ fn save_program(
     };
     save_program_with_bitrate(x, program, extra_sources, out_bitrate, detail)
 }
+fn save_program_preserving_order(
+    x: &Value,
+    program: &MediaProgram,
+    default_flags: &[bool],
+    extra_sources: &[&str],
+    detail: Value,
+) -> Result<Value, String> {
+    let primary = program.audio.first().ok_or("Invalid output audio")?;
+    if primary.frames() == 0 || primary.samples.iter().any(|v| !v.is_finite()) {
+        return Err("Invalid output audio".into());
+    }
+    let path = field(x, "output")?;
+    let mut all_sources: Vec<&str> = extra_sources.to_vec();
+    for key in ["source", "second"] {
+        if let Some(s) = x[key].as_str() {
+            all_sources.push(s);
+        }
+    }
+    validate_new_output_path(path, &all_sources)?;
+    let destination = Path::new(path);
+    let format_opt = x.get("format").and_then(Value::as_str);
+    let out_fmt = AudioFormat::resolve_output(destination, format_opt)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        for tr in &program.audio {
+            out_fmt.validate_bitrate_kbps(br, Some(tr.channels), true)?;
+        }
+        if program.audio.is_empty() {
+            out_fmt.validate_bitrate_kbps(br, None, true)?;
+        }
+    }
+    let out_bitrate = if out_fmt.uses_lossy_bitrate() {
+        bitrate_opt.unwrap_or(0)
+    } else {
+        0
+    };
+    let receipt =
+        write_media_preserving_order(destination, program, default_flags, format_opt, out_bitrate)?;
+    Ok(json!({
+        "output": path,
+        "format": receipt.format.extension(),
+        "frames": primary.frames(),
+        "channels": primary.channels,
+        "sample_rate": primary.sample_rate,
+        "audio_tracks": receipt.audio_tracks,
+        "video_preserved": receipt.video_preserved,
+        "detail": detail,
+    }))
+}
 fn save(x: &Value, sound: &Soundtrack, detail: Value) -> Result<Value, String> {
     save_program(x, &MediaProgram::audio_only(vec![sound.clone()]), &[], detail)
 }
@@ -702,6 +837,7 @@ pub fn operation(name: &str, x: &Value) -> Result<Value, String> {
         "audio_loudness" => return audio_loudness_operation(x),
         "audio_mastering" => return audio_mastering_operation(x),
         "audio_route" => return audio_route_operation(x),
+        "speech_boost" => return speech_boost_operation(x),
         "live_voice_chain" => return live_voice_chain_operation(x),
         _ => {}
     }
@@ -1374,6 +1510,129 @@ fn audio_mastering_operation(x: &Value) -> Result<Value, String> {
             "tracks": track_reports,
         }),
     )
+}
+
+/// The extra speech-boost track. The audio of the source is read and left
+/// exactly as it was, one of its tracks is lifted in the dialogue band with
+/// the noise and music around speech pulled down, and the result is written as
+/// one more audio track beside the ones that were already there. Turning the
+/// track off writes the source tracks and nothing else.
+fn speech_boost_operation(x: &Value) -> Result<Value, String> {
+    let ctx = "speech_boost";
+    let source_path = field(x, "source")?;
+    refuse_parent_dir_segments(source_path, "source")?;
+    let output_path = field(x, "output")?;
+    validate_new_output_path(output_path, &[source_path])?;
+    let format_opt = optional_str(x, "format")?;
+    let out_fmt = AudioFormat::resolve_output(Path::new(output_path), format_opt)?;
+    let bitrate_opt = bitrate_from_input(x)?;
+    if let Some(br) = bitrate_opt {
+        out_fmt.validate_bitrate_kbps(br, None, true)?;
+    }
+    let settings = parse_speech_boost_settings(x)?;
+    let track_index = optional_usize(x, "track", ctx)?.unwrap_or(0);
+    let (program, mut defaults) = read_media_container_order(Path::new(source_path))?;
+    if program.audio.is_empty() {
+        return Err("Source has no audio".into());
+    }
+    if track_index >= program.audio.len() {
+        return Err(format!(
+            "The source carries {} audio tracks, so track {track_index} is not one of them",
+            program.audio.len()
+        ));
+    }
+    if let Some(br) = bitrate_opt {
+        for track in &program.audio {
+            out_fmt.validate_bitrate_kbps(br, Some(track.channels), true)?;
+        }
+    }
+    if defaults.len() != program.audio.len() {
+        defaults = (0..program.audio.len()).map(|idx| idx == 0).collect();
+    } else if !defaults.iter().any(|&d| d) && !defaults.is_empty() {
+        defaults[0] = true;
+    }
+    let source_track = &program.audio[track_index];
+    crate::speech_boost::validate(&settings, source_track.sample_rate)?;
+    let mut audio = program.audio.clone();
+    let mut extra = json!(null);
+    let mut measured = json!({
+        "analysis_frames": 0,
+        "speech_frames": 0,
+        "mean_activity": 0.0,
+        "peak_before_db": 0.0,
+        "peak_after_db": 0.0,
+        "true_peak_after_dbtp": 0.0,
+        "limited": false,
+        "max_gain_reduction_db": 0.0,
+    });
+    if settings.enabled {
+        let (boosted, report) = crate::speech_boost::boost(source_track, &settings)?;
+        let index = audio.len();
+        audio.push(boosted);
+        defaults.push(false);
+        extra = json!(index);
+        measured = json!({
+            "analysis_frames": report.frames,
+            "speech_frames": report.speech_frames,
+            "mean_activity": report.mean_activity,
+            "peak_before_db": report.peak_before_db,
+            "peak_after_db": report.peak_after_db,
+            "true_peak_after_dbtp": report.true_peak_after_dbtp,
+            "limited": report.limited,
+            "max_gain_reduction_db": report.max_gain_reduction_db,
+        });
+    }
+    let default_track_index = defaults.iter().position(|&d| d).unwrap_or(0);
+    let out_program = MediaProgram {
+        video_compressed: program.video_compressed,
+        video_decoded: program.video_decoded,
+        audio,
+    };
+    let mut detail = json!({
+        "enabled": settings.enabled,
+        "source_track": track_index,
+        "extra_track_index": extra,
+        "default_track_index": default_track_index,
+        "original_tracks": program.audio.len(),
+        "track_name": settings.name,
+        "language": String::from_utf8_lossy(&settings.language),
+        "boost_db": settings.boost_db,
+        "band_center_hz": settings.band_center_hz,
+        "band_width_hz": settings.band_width_hz,
+        "reduction_db": settings.reduction_db,
+        "band_low_hz": settings.band_low_hz,
+        "band_high_hz": settings.band_high_hz,
+        "gate_floor_db": settings.gate_floor_db,
+        "gate_ceiling_db": settings.gate_ceiling_db,
+        "analysis_ms": settings.analysis_ms,
+        "modulation_window_ms": settings.modulation_window_ms,
+        "modulation_floor": settings.modulation_floor,
+        "modulation_ceiling": settings.modulation_ceiling,
+        "attack_ms": settings.attack_ms,
+        "release_ms": settings.release_ms,
+        "rumble_cutoff_hz": settings.rumble_cutoff_hz,
+        "hum_frequency_hz": settings.hum_frequency_hz,
+        "hum_harmonics": settings.hum_harmonics,
+        "hum_resonance": settings.hum_resonance,
+        "presence_frequency_hz": settings.presence_frequency_hz,
+        "presence_gain_db": settings.presence_gain_db,
+        "trim_db": settings.trim_db,
+        "limit": settings.limit,
+        "ceiling_db": settings.ceiling_db,
+        "limiter_attack_ms": settings.limiter_attack_ms,
+        "limiter_release_ms": settings.limiter_release_ms,
+        "limiter_lookahead_ms": settings.limiter_lookahead_ms,
+    });
+    detail
+        .as_object_mut()
+        .ok_or("Invalid speech boost detail")?
+        .extend(
+            measured
+                .as_object()
+                .ok_or("Invalid speech boost measurement")?
+                .clone(),
+        );
+    save_program_preserving_order(x, &out_program, &defaults, &[], detail)
 }
 
 /// Multi-bus routing: every source file is a track on the desk, routed onto

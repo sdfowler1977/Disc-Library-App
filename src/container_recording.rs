@@ -527,6 +527,9 @@ pub enum AudioTrackSource {
     InputDevice(String),
     /// Named mixer bus or source passthrough track.
     MixBus(String),
+    /// A track derived from another track of the same recording rather than
+    /// from a capture device, so nothing opens it.
+    Derived,
 }
 
 impl Default for AudioTrackSource {
@@ -611,6 +614,9 @@ pub struct ContainerEncodeOptions {
     pub primary_audio_name: String,
     pub primary_audio_language: [u8; 3],
     pub extra_audio_tracks: Vec<ExtraAudioTrackConfig>,
+    /// The speech-boost derivation of the primary audio, carried as one more
+    /// extra track beside it. `None` records no speech-boost track.
+    pub speech_boost: Option<crate::speech_boost::SpeechBoostSettings>,
     pub chapters: Vec<MarkerSpan>,
     pub subtitles: Vec<PassthroughSubtitleConfig>,
     pub target_sample_rate_hz: Option<u32>,
@@ -687,6 +693,7 @@ impl ContainerEncodeOptions {
             primary_audio_name: "Sound".into(),
             primary_audio_language: *b"eng",
             extra_audio_tracks: Vec::new(),
+            speech_boost: None,
             chapters: Vec::new(),
             subtitles: Vec::new(),
             target_sample_rate_hz: None,
@@ -1301,6 +1308,118 @@ impl ContainerEncodeOptions {
                 });
             }
         }
+        // The extra speech-boost track is runtime-configurable, so a recording
+        // reads its band, gate and front-end from the registry exactly as an
+        // export does, and keeps the built-in default wherever the registry
+        // holds nothing.
+        let mut speech_boost = crate::speech_boost::SpeechBoostSettings::default();
+        let number = |key: &str, target: &mut f64| {
+            if let Ok(value) = reg.get_float(key) {
+                *target = value;
+            }
+        };
+        number("speech_boost.boost_db", &mut speech_boost.boost_db);
+        number(
+            "speech_boost.band_center_hz",
+            &mut speech_boost.band_center_hz,
+        );
+        number(
+            "speech_boost.band_width_hz",
+            &mut speech_boost.band_width_hz,
+        );
+        number(
+            "speech_boost.reduction_db",
+            &mut speech_boost.reduction_db,
+        );
+        number("speech_boost.band_low_hz", &mut speech_boost.band_low_hz);
+        number(
+            "speech_boost.band_high_hz",
+            &mut speech_boost.band_high_hz,
+        );
+        number(
+            "speech_boost.gate_floor_db",
+            &mut speech_boost.gate_floor_db,
+        );
+        number(
+            "speech_boost.gate_ceiling_db",
+            &mut speech_boost.gate_ceiling_db,
+        );
+        number("speech_boost.analysis_ms", &mut speech_boost.analysis_ms);
+        number(
+            "speech_boost.modulation_window_ms",
+            &mut speech_boost.modulation_window_ms,
+        );
+        number(
+            "speech_boost.modulation_floor",
+            &mut speech_boost.modulation_floor,
+        );
+        number(
+            "speech_boost.modulation_ceiling",
+            &mut speech_boost.modulation_ceiling,
+        );
+        number("speech_boost.attack_ms", &mut speech_boost.attack_ms);
+        number("speech_boost.release_ms", &mut speech_boost.release_ms);
+        number(
+            "speech_boost.rumble_cutoff_hz",
+            &mut speech_boost.rumble_cutoff_hz,
+        );
+        number(
+            "speech_boost.hum_frequency_hz",
+            &mut speech_boost.hum_frequency_hz,
+        );
+        number(
+            "speech_boost.hum_resonance",
+            &mut speech_boost.hum_resonance,
+        );
+        number(
+            "speech_boost.presence_frequency_hz",
+            &mut speech_boost.presence_frequency_hz,
+        );
+        number(
+            "speech_boost.presence_gain_db",
+            &mut speech_boost.presence_gain_db,
+        );
+        number("speech_boost.trim_db", &mut speech_boost.trim_db);
+        if let Ok(value) = reg.get_bool("speech_boost.limit") {
+            speech_boost.limit = value;
+        }
+        number("speech_boost.ceiling_db", &mut speech_boost.ceiling_db);
+        number(
+            "speech_boost.limiter_attack_ms",
+            &mut speech_boost.limiter_attack_ms,
+        );
+        number(
+            "speech_boost.limiter_release_ms",
+            &mut speech_boost.limiter_release_ms,
+        );
+        number(
+            "speech_boost.limiter_lookahead_ms",
+            &mut speech_boost.limiter_lookahead_ms,
+        );
+        if let Ok(value) = reg.get_bool("speech_boost.enabled") {
+            speech_boost.enabled = value;
+        }
+        if let Ok(value) = reg.get_int("speech_boost.hum_harmonics") {
+            if let Ok(count) = usize::try_from(value) {
+                speech_boost.hum_harmonics = count;
+            }
+        }
+        if let Ok(text) = reg.get_text("speech_boost.name") {
+            if !text.trim().is_empty() {
+                speech_boost.name = text.trim().to_owned();
+            }
+        }
+        if let Ok(text) = reg.get_text("speech_boost.language") {
+            if let Ok(code) = disc_library::settings_registry::normalize_audio_language_code(&text)
+            {
+                speech_boost.language = code;
+            }
+        }
+        crate::speech_boost::validate_structure(&speech_boost)?;
+        if self.audio_format.is_some() {
+            crate::speech_boost::validate(&speech_boost, track_rate)?;
+        }
+        self.speech_boost = Some(speech_boost);
         Ok(())
     }
 }
@@ -5510,6 +5629,11 @@ pub struct ContainerMediaSink {
     video_coder: VideoCoder,
     audio_coder: Option<AudioCoder>,
     extra_audio: Vec<ExtraAudioTrackState>,
+    /// The live speech-boost derivation of the primary audio, when this
+    /// recording carries an extra speech-boost track.
+    speech_boost_stream: Option<crate::speech_boost::SpeechBoostStream>,
+    /// Which extra track carries the speech-boost derivation.
+    speech_boost_extra_index: Option<usize>,
     topology: ComputeTopology,
     backend: Option<MuxBackend>,
     frame_index: u64,
@@ -6285,112 +6409,191 @@ impl ContainerMediaSink {
             None
         };
 
-        let mut extra_audio = Vec::with_capacity(options.extra_audio_tracks.len());
-        if options.container != RecordingContainer::Flv {
-            for extra in &options.extra_audio_tracks {
-                if extra.channels == 0 || extra.sample_rate == 0 {
-                    continue;
-                }
-                let ex_channels = if options.container == RecordingContainer::WebM {
-                    extra.channels.clamp(1, 8)
+        // Validate speech-boost settings against the exact live output sample
+        // rate before creating any backend file so live recording reports
+        // invalid or Nyquist-violating settings identically to offline export.
+        if let Some(settings) = options.speech_boost.as_ref() {
+            crate::speech_boost::validate_structure(settings)?;
+            if output_rate > 0 {
+                crate::speech_boost::validate(settings, output_rate)?;
+            }
+        }
+
+        // The speech-boost track is derived from the primary audio rather than
+        // captured, so it joins the extra tracks with the primary's own geometry
+        // and is fed from the primary's own samples.
+        let mut extra_track_configs = options.extra_audio_tracks.clone();
+        let speech_boost_enabled = options
+            .speech_boost
+            .as_ref()
+            .is_some_and(|settings| settings.enabled && output_rate > 0);
+        if let Some(settings) = options.speech_boost.as_ref() {
+            if settings.enabled && output_rate > 0 {
+                extra_track_configs.push(ExtraAudioTrackConfig {
+                    name: settings.name.clone(),
+                    language: settings.language,
+                    sample_rate: output_rate,
+                    channels: audio_channels.max(1),
+                    source: AudioTrackSource::Derived,
+                });
+            }
+        }
+
+        let valid_extra_count = extra_track_configs
+            .iter()
+            .filter(|extra| extra.channels > 0 && extra.sample_rate > 0)
+            .count();
+        if options.container == RecordingContainer::Flv && valid_extra_count > 255 {
+            return Err("FLV multitrack audio supports at most 255 extra audio tracks".into());
+        }
+
+        let mut speech_boost_extra_index = None;
+        let mut extra_audio = Vec::with_capacity(valid_extra_count);
+        for (cfg_idx, extra) in extra_track_configs.iter().enumerate() {
+            if extra.channels == 0 || extra.sample_rate == 0 {
+                continue;
+            }
+            let ex_channels = if options.container == RecordingContainer::WebM {
+                extra.channels.clamp(1, 8)
+            } else if options.container == RecordingContainer::Flv {
+                if aac_channel_supported(extra.channels) {
+                    extra.channels
                 } else {
-                    match effective_audio_codec {
-                        RecordingAudioCodec::Ac3 => extra.channels.clamp(1, 6),
-                        RecordingAudioCodec::Aac => {
-                            if aac_channel_supported(extra.channels) {
-                                extra.channels
-                            } else {
-                                extra.channels.clamp(1, 8)
-                            }
+                    extra.channels.clamp(1, 8)
+                }
+            } else {
+                match effective_audio_codec {
+                    RecordingAudioCodec::Ac3 => extra.channels.clamp(1, 6),
+                    RecordingAudioCodec::Aac => {
+                        if aac_channel_supported(extra.channels) {
+                            extra.channels
+                        } else {
+                            extra.channels.clamp(1, 8)
                         }
-                        RecordingAudioCodec::Flac => extra.channels.clamp(1, 8),
-                        RecordingAudioCodec::Pcm => u16::try_from(extra.channels)
-                            .map_err(|_| "PCM track channel count exceeds the container field")? as usize,
                     }
-                };
-                let ex_rate = if options.container == RecordingContainer::WebM {
-                    if (8_000..=192_000).contains(&extra.sample_rate) {
-                        extra.sample_rate
-                    } else {
-                        48_000
-                    }
-                } else if effective_audio_codec == RecordingAudioCodec::Pcm {
+                    RecordingAudioCodec::Flac => extra.channels.clamp(1, 8),
+                    RecordingAudioCodec::Pcm => u16::try_from(extra.channels)
+                        .map_err(|_| "PCM track channel count exceeds the container field")? as usize,
+                }
+            };
+            let ex_rate = if options.container == RecordingContainer::WebM {
+                if (8_000..=192_000).contains(&extra.sample_rate) {
                     extra.sample_rate
-                } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
-                    ac3::resolve_sample_rate(extra.sample_rate)
-                } else if effective_audio_codec == RecordingAudioCodec::Pcm {
-                    extra.sample_rate.max(1)
-                } else if matches!(
+                } else {
+                    48_000
+                }
+            } else if options.container == RecordingContainer::Flv {
+                if matches!(
                     extra.sample_rate,
                     8_000 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
                 ) {
                     extra.sample_rate
                 } else {
                     48_000
-                };
-                let coder = if options.container == RecordingContainer::WebM {
-                    AudioCoder::Vorbis(VorbisStreamEncoder::new(
+                }
+            } else if effective_audio_codec == RecordingAudioCodec::Pcm {
+                extra.sample_rate
+            } else if effective_audio_codec == RecordingAudioCodec::Ac3 {
+                ac3::resolve_sample_rate(extra.sample_rate)
+            } else if matches!(
+                extra.sample_rate,
+                8_000 | 16_000 | 22_050 | 24_000 | 32_000 | 44_100 | 48_000 | 64_000 | 88_200 | 96_000
+            ) {
+                extra.sample_rate
+            } else {
+                48_000
+            };
+            let coder = if options.container == RecordingContainer::WebM {
+                AudioCoder::Vorbis(VorbisStreamEncoder::new(
+                    ex_rate,
+                    ex_channels,
+                    options.audio_bitrate_kbps.max(1),
+                ))
+            } else if options.container == RecordingContainer::Flv {
+                let enc = AacEncoder::new(
+                    ex_rate,
+                    ex_channels as u16,
+                    options.audio_bitrate_kbps.max(1),
+                );
+                let asc = enc.audio_specific_config();
+                AudioCoder::Aac {
+                    stream: AacPcmStream::new(enc),
+                    asc,
+                    bitrate_bps: options.audio_bitrate_kbps.max(1).saturating_mul(1_000),
+                }
+            } else {
+                match effective_audio_codec {
+                    RecordingAudioCodec::Aac => {
+                        let enc = AacEncoder::new(
+                            ex_rate,
+                            ex_channels as u16,
+                            options.audio_bitrate_kbps.max(1),
+                        );
+                        let asc = enc.audio_specific_config();
+                        AudioCoder::Aac {
+                            stream: AacPcmStream::new(enc),
+                            asc,
+                            bitrate_bps: options.audio_bitrate_kbps.max(1).saturating_mul(1_000),
+                        }
+                    }
+                    RecordingAudioCodec::Pcm => AudioCoder::Pcm {
+                        bits_per_sample: if options.audio_bit_depth >= 24 { 24 } else { 16 },
+                        pending: Vec::new(),
+                        block_frames: 1024,
+                    },
+                    RecordingAudioCodec::Flac => AudioCoder::Flac(FlacStreamEncoder::new(
+                        ex_rate,
+                        ex_channels.clamp(1, 8),
+                        options.audio_bit_depth,
+                    )),
+                    RecordingAudioCodec::Ac3 => AudioCoder::Ac3(ac3::Ac3StreamEncoder::new(
                         ex_rate,
                         ex_channels,
-                        options.audio_bitrate_kbps.max(1),
-                    ))
-                } else {
-                    match effective_audio_codec {
-                        RecordingAudioCodec::Aac => {
-                            let enc = AacEncoder::new(
-                                ex_rate,
-                                ex_channels as u16,
-                                options.audio_bitrate_kbps.max(1),
-                            );
-                            let asc = enc.audio_specific_config();
-                            AudioCoder::Aac {
-                                stream: AacPcmStream::new(enc),
-                                asc,
-                                bitrate_bps: options.audio_bitrate_kbps.max(1).saturating_mul(1_000),
-                            }
-                        }
-                        RecordingAudioCodec::Pcm => AudioCoder::Pcm {
-                            bits_per_sample: if options.audio_bit_depth >= 24 { 24 } else { 16 },
-                            pending: Vec::new(),
-                            block_frames: 1024,
-                        },
-                        RecordingAudioCodec::Flac => AudioCoder::Flac(FlacStreamEncoder::new(
-                            ex_rate,
-                            ex_channels.clamp(1, 8),
-                            options.audio_bit_depth,
-                        )),
-                        RecordingAudioCodec::Ac3 => AudioCoder::Ac3(ac3::Ac3StreamEncoder::new(
-                            ex_rate,
-                            ex_channels,
-                            options.audio_bitrate_kbps,
-                        )?),
-                    }
-                };
-                extra_audio.push(ExtraAudioTrackState {
-                    name: if extra.name.trim().is_empty() {
-                        format!("Sound {}", extra_audio.len() + 2)
-                    } else {
-                        extra.name.clone()
-                    },
-                    language: extra.language,
-                    input_rate: extra.sample_rate,
-                    output_rate: ex_rate,
-                    input_channels: extra.channels,
-                    audio_channels: ex_channels,
-                    coder,
-                    resync: LiveAudioResync::new(extra.sample_rate, ex_rate, ex_channels, 0),
-                    last_input: Vec::new(),
-                    input_frames: 0,
-                    output_frames: 0,
-                    samples_pushed: 0,
-                    samples_emitted: 0,
-                    sync_prepend_frames: ((options.audio_sync_offset_ms.max(0) as u64
-                        * u64::from(ex_rate)) / 1_000) as usize,
-                    sync_drop_frames: ((options.audio_sync_offset_ms.min(0).unsigned_abs()
-                        * u64::from(extra.sample_rate)) / 1_000) as usize,
-                });
+                        options.audio_bitrate_kbps,
+                    )?),
+                }
+            };
+            if speech_boost_enabled && cfg_idx + 1 == extra_track_configs.len() {
+                speech_boost_extra_index = Some(extra_audio.len());
             }
+            extra_audio.push(ExtraAudioTrackState {
+                name: if extra.name.trim().is_empty() {
+                    format!("Sound {}", extra_audio.len() + 2)
+                } else {
+                    extra.name.clone()
+                },
+                language: extra.language,
+                input_rate: extra.sample_rate,
+                output_rate: ex_rate,
+                input_channels: extra.channels,
+                audio_channels: ex_channels,
+                coder,
+                resync: LiveAudioResync::new(extra.sample_rate, ex_rate, ex_channels, 0),
+                last_input: Vec::new(),
+                input_frames: 0,
+                output_frames: 0,
+                samples_pushed: 0,
+                samples_emitted: 0,
+                sync_prepend_frames: ((options.audio_sync_offset_ms.max(0) as u64
+                    * u64::from(ex_rate)) / 1_000) as usize,
+                sync_drop_frames: ((options.audio_sync_offset_ms.min(0).unsigned_abs()
+                    * u64::from(extra.sample_rate)) / 1_000) as usize,
+            });
         }
+        if speech_boost_enabled && speech_boost_extra_index.is_none() {
+            return Err("Enabled speech boost track could not be configured for this recording".into());
+        }
+
+        let speech_boost_stream = match (speech_boost_extra_index, options.speech_boost.as_ref()) {
+            (Some(_), Some(settings)) if settings.enabled => Some(
+                crate::speech_boost::SpeechBoostStream::new(
+                    settings,
+                    output_rate,
+                    audio_channels.max(1),
+                )?,
+            ),
+            _ => None,
+        };
 
         let backend = if let Some(file) = staged_file {
             Self::open_backend_with_file(
@@ -6468,6 +6671,8 @@ impl ContainerMediaSink {
             video_coder,
             audio_coder,
             extra_audio,
+            speech_boost_stream,
+            speech_boost_extra_index,
             topology,
             backend: Some(backend),
             frame_index: 0,
@@ -6542,6 +6747,15 @@ impl ContainerMediaSink {
     /// Number of secondary audio tracks accepted and carried by this container.
     pub fn extra_audio_tracks_carried(&self) -> usize {
         self.extra_audio.len()
+    }
+
+    /// Number of caller-fed secondary audio tracks carried by this container,
+    /// excluding tracks derived internally from the primary audio (such as the
+    /// speech-boost track).
+    pub fn external_extra_audio_tracks_carried(&self) -> usize {
+        self.extra_audio
+            .len()
+            .saturating_sub(usize::from(self.speech_boost_extra_index.is_some()))
     }
 
     /// Number of subtitle tracks carried by this container.
@@ -7110,6 +7324,7 @@ impl ContainerMediaSink {
                 options,
                 &v_config,
                 audio_coder,
+                extra_audio,
                 output_rate,
                 audio_channels as u16,
             )?)),
@@ -8189,7 +8404,16 @@ impl ContainerMediaSink {
                 .saturating_add((resampled_f32.len() / self.audio_channels) as u64);
         }
         let packets = self.encode_audio_packets(&resampled_f32, false);
-        self.write_encoded_audio_packets(packets)
+        self.write_encoded_audio_packets(packets)?;
+        // The speech-boost track is a derivation of the primary audio, so the
+        // very block just encoded for the primary is shaped for it here.
+        if let (Some(stream), Some(index)) =
+            (self.speech_boost_stream.as_mut(), self.speech_boost_extra_index)
+        {
+            let boosted = stream.process(&resampled_f32)?;
+            self.push_extra_audio_internal(index, &boosted, video_pts_us)?;
+        }
+        Ok(())
     }
 
     /// Encode and mux interleaved little-endian `i16` PCM audio bytes.
@@ -8226,6 +8450,15 @@ impl ContainerMediaSink {
         encode_audio_coder_packets(coder, self.audio_channels, samples, finish)
     }
 
+    fn reject_derived_extra_index(&self, extra_index: usize) -> R<()> {
+        if self.speech_boost_extra_index == Some(extra_index) {
+            return Err(format!(
+                "Secondary audio track {extra_index} is derived from the primary audio"
+            ));
+        }
+        Ok(())
+    }
+
     /// Encode and mux interleaved `i16` PCM audio bytes for a secondary audio track.
     pub fn push_extra_audio_i16_le(&mut self, extra_index: usize, bytes: &[u8]) -> R<()> {
         let v_us = self.current_video_pts_us();
@@ -8240,8 +8473,9 @@ impl ContainerMediaSink {
         bytes: &[u8],
         reference_video_us: u64,
     ) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
         let Some(track) = self.extra_audio.get(extra_index) else {
-            return Ok(());
+            return Err(format!("No recording track for audio input {extra_index}"));
         };
         if bytes.len() < 2 {
             return Ok(());
@@ -8263,6 +8497,7 @@ impl ContainerMediaSink {
     }
 
     pub fn push_extra_audio(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
         let v_us = self.current_video_pts_us();
         self.push_extra_audio_internal(extra_index, samples, (v_us > 0).then_some(v_us))
     }
@@ -8270,6 +8505,7 @@ impl ContainerMediaSink {
     /// Encode and mux pre-aligned offline interleaved `f32` audio samples on a
     /// secondary track without live capture drift resync warping.
     pub fn push_extra_audio_exact(&mut self, extra_index: usize, samples: &[f32]) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
         self.push_extra_audio_internal(extra_index, samples, None)
     }
 
@@ -8280,10 +8516,12 @@ impl ContainerMediaSink {
         video_pts_us: Option<u64>,
     ) -> R<()> {
         let Some(track) = self.extra_audio.get_mut(extra_index) else {
-            return Ok(());
+            return Err(format!("No recording track for audio input {extra_index}"));
         };
         if track.audio_channels == 0 || track.input_channels == 0 {
-            return Ok(());
+            return Err(format!(
+                "Secondary audio track {extra_index} has invalid zero channel count"
+            ));
         }
         if samples.iter().any(|s| !s.is_finite()) {
             return Err("Secondary audio stream contains a non-finite sample".into());
@@ -8346,23 +8584,33 @@ impl ContainerMediaSink {
     /// Emit `frames` input-rate silence frames onto secondary audio track `extra_index`
     /// so muted or inactive intervals keep exact timeline alignment with Track 1.
     pub fn push_extra_audio_silence(&mut self, extra_index: usize, frames: usize) -> R<()> {
-        if frames == 0 {
-            return Ok(());
-        }
+        self.reject_derived_extra_index(extra_index)?;
+        self.push_extra_audio_silence_internal(extra_index, frames)
+    }
+
+    fn push_extra_audio_silence_internal(&mut self, extra_index: usize, frames: usize) -> R<()> {
         let Some(in_ch) = self
             .extra_audio
             .get(extra_index)
             .map(|t| t.input_channels)
             .filter(|&c| c > 0)
         else {
-            return Ok(());
+            return Err(format!("No recording track for audio input {extra_index}"));
         };
+        if frames == 0 {
+            return Ok(());
+        }
         const CHUNK_FRAMES: usize = 4096;
         let mut remaining = frames;
         let zero_chunk = vec![0.0f32; remaining.min(CHUNK_FRAMES) * in_ch];
         while remaining > 0 {
             let step = remaining.min(CHUNK_FRAMES);
-            self.push_extra_audio(extra_index, &zero_chunk[..step * in_ch])?;
+            let v_us = self.current_video_pts_us();
+            self.push_extra_audio_internal(
+                extra_index,
+                &zero_chunk[..step * in_ch],
+                (v_us > 0).then_some(v_us),
+            )?;
             remaining -= step;
         }
         Ok(())
@@ -8371,12 +8619,17 @@ impl ContainerMediaSink {
     /// Pad secondary audio track `extra_index` with silence frames until its
     /// pushed sample position matches the primary audio timeline in the current segment.
     pub fn pad_extra_audio_to_primary(&mut self, extra_index: usize) -> R<()> {
+        self.reject_derived_extra_index(extra_index)?;
+        self.pad_extra_audio_to_primary_internal(extra_index)
+    }
+
+    fn pad_extra_audio_to_primary_internal(&mut self, extra_index: usize) -> R<()> {
         let Some((ex_rate, ex_in_rate, ex_pushed)) = self
             .extra_audio
             .get(extra_index)
             .map(|t| (t.output_rate.max(1), t.input_rate.max(1), t.samples_pushed))
         else {
-            return Ok(());
+            return Err(format!("No recording track for audio input {extra_index}"));
         };
         let primary_rate = self.output_rate.max(1);
         let target_ex_out = ((u128::from(self.primary_audio_frames_pushed) * u128::from(ex_rate))
@@ -8388,7 +8641,7 @@ impl ContainerMediaSink {
         let missing_in = ((u128::from(missing_out) * u128::from(ex_in_rate))
             / u128::from(ex_rate))
             .max(1) as usize;
-        self.push_extra_audio_silence(extra_index, missing_in)
+        self.push_extra_audio_silence_internal(extra_index, missing_in)
     }
 
     /// Total output-rate audio frames pushed to the primary track in the current segment.
@@ -8408,14 +8661,16 @@ impl ContainerMediaSink {
         extra_index: usize,
         packets: Vec<(Vec<u8>, u32)>,
     ) -> R<()> {
-        if packets.is_empty() {
-            return Ok(());
-        }
         let sr = u64::from(
             self.extra_audio
                 .get(extra_index)
-                .map_or(48_000, |t| t.output_rate.max(1)),
+                .ok_or_else(|| format!("No recording track for audio input {extra_index}"))?
+                .output_rate
+                .max(1),
         );
+        if packets.is_empty() {
+            return Ok(());
+        }
         if let Some(tp) = self.multipass_staging.as_mut() {
             for (data, sample_frames) in packets {
                 let emitted = &mut self.extra_audio[extra_index].samples_emitted;
@@ -8439,38 +8694,41 @@ impl ContainerMediaSink {
             *emitted += u64::from(sample_frames);
             match backend {
                 MuxBackend::StandardMp4(writer, _, _, extra_slots) => {
-                    if let Some((track_opt, pending_spec)) = extra_slots.get_mut(extra_index) {
-                        if track_opt.is_none() {
-                            if let Some(spec) = pending_spec.take() {
-                                *track_opt = Some(writer.add_audio(spec));
-                            }
-                        }
-                        if let Some(track) = track_opt {
-                            writer.set_audio_frame_samples(*track, sample_frames.max(1));
-                            writer.write_audio_sample_with_duration(
-                                *track,
-                                &data,
-                                sample_frames.max(1),
-                            )?;
+                    let (track_opt, pending_spec) = extra_slots
+                        .get_mut(extra_index)
+                        .ok_or_else(|| format!("No MP4 recording track for audio input {extra_index}"))?;
+                    if track_opt.is_none() {
+                        if let Some(spec) = pending_spec.take() {
+                            *track_opt = Some(writer.add_audio(spec));
                         }
                     }
+                    let track = track_opt.as_ref().ok_or_else(|| {
+                        format!("MP4 recording track {extra_index} could not be initialized")
+                    })?;
+                    writer.set_audio_frame_samples(*track, sample_frames.max(1));
+                    writer.write_audio_sample_with_duration(
+                        *track,
+                        &data,
+                        sample_frames.max(1),
+                    )?;
                 }
                 MuxBackend::CrashSafeMp4 {
                     recorder,
                     extra_audio_track_indices,
                     ..
                 } => {
-                    if let Some(&track_idx) = extra_audio_track_indices.get(extra_index) {
-                        recorder.add_sample(
-                            track_idx,
-                            &FragSample {
-                                data: &data,
-                                duration: sample_frames,
-                                is_key: true,
-                                composition_offset: 0,
-                            },
-                        )?;
-                    }
+                    let &track_idx = extra_audio_track_indices.get(extra_index).ok_or_else(|| {
+                        format!("No fragmented MP4 recording track for audio input {extra_index}")
+                    })?;
+                    recorder.add_sample(
+                        track_idx,
+                        &FragSample {
+                            data: &data,
+                            duration: sample_frames,
+                            is_key: true,
+                            composition_offset: 0,
+                        },
+                    )?;
                 }
                 MuxBackend::Matroska(mkv) => {
                     mkv.write_extra_audio(extra_index, &data, pts_ms)?;
@@ -8481,7 +8739,10 @@ impl ContainerMediaSink {
                 MuxBackend::MpegTs(ts) => {
                     ts.write_extra_audio(extra_index, &data, pts_us)?;
                 }
-                MuxBackend::Flv(_) | MuxBackend::Vc3Elementary(_) => {}
+                MuxBackend::Flv(flv) => {
+                    flv.write_extra_audio(extra_index, &data, pts_ms as u32)?;
+                }
+                MuxBackend::Vc3Elementary(_) => {}
             }
         }
         Ok(())
@@ -8716,13 +8977,23 @@ impl ContainerMediaSink {
         let tail_audio = self.encode_audio_packets(&[], true);
         self.write_encoded_audio_packets(tail_audio)?;
 
+        if let (Some(stream), Some(index)) = (
+            self.speech_boost_stream.as_mut(),
+            self.speech_boost_extra_index,
+        ) {
+            let tail = stream.flush()?;
+            if !tail.is_empty() {
+                self.push_extra_audio_internal(index, &tail, None)?;
+            }
+        }
+
         let extra_count = self.extra_audio.len();
         for idx in 0..extra_count {
             if self.audio_coder.is_some()
                 && self.primary_audio_frames_pushed > 0
                 && self.extra_audio[idx].samples_pushed == 0
             {
-                self.pad_extra_audio_to_primary(idx)?;
+                self.pad_extra_audio_to_primary_internal(idx)?;
             }
             let extra_channels = self.extra_audio[idx].audio_channels;
             let tail = encode_audio_coder_packets(
@@ -9870,12 +10141,12 @@ impl QuickTimeWriter {
     }
 
     fn write_extra_audio(&mut self, index: usize, data: &[u8], duration: u32) -> R<()> {
+        let Some(track) = self.extra_audio.get_mut(index) else {
+            return Err(format!("No recording track for audio input {index}"));
+        };
         if data.is_empty() {
             return Ok(());
         }
-        let Some(track) = self.extra_audio.get_mut(index) else {
-            return Ok(());
-        };
         let offset = self.mdat_size_pos + 16 + self.mdat_payload_len;
         self.file.write_all(data).map_err(|e| e.to_string())?;
         self.mdat_payload_len += data.len() as u64;
@@ -11228,16 +11499,16 @@ impl MpegTsWriter {
     }
 
     fn write_extra_audio(&mut self, extra_index: usize, raw_audio: &[u8], pts_us: u64) -> R<()> {
-        if raw_audio.is_empty() {
-            return Ok(());
-        }
         let Some((pid, adts_cfg, cc_val)) = self
             .extra_audio
             .get(extra_index)
             .map(|e| (e.pid, e.adts_profile_sr_ch, e.cc))
         else {
-            return Ok(());
+            return Err(format!("No recording track for audio input {extra_index}"));
         };
+        if raw_audio.is_empty() {
+            return Ok(());
+        }
         let payload = if let Some((sr_idx, ch)) = adts_cfg {
             let frame_len = (7 + raw_audio.len()) as u16;
             let mut adts = Vec::with_capacity(7 + raw_audio.len());
@@ -11400,12 +11671,18 @@ fn mpeg2_crc32(data: &[u8]) -> u32 {
 // Flash Video v1 Writer (`.flv`)
 // ---------------------------------------------------------------------------
 
+struct FlvExtraAudioTrack {
+    track_id: u8,
+    fourcc: [u8; 4],
+}
+
 struct FlvWriter {
     video_codec: RecordingVideoCodec,
     file: File,
     duration_double_pos: u64,
     audio_is_aac: Option<bool>,
     audio_channels: u16,
+    extra_tracks: Vec<FlvExtraAudioTrack>,
 }
 
 impl FlvWriter {
@@ -11414,11 +11691,28 @@ impl FlvWriter {
         options: &ContainerEncodeOptions,
         avcc: &[u8],
         audio_coder: Option<&AudioCoder>,
+        extra_audio: &[ExtraAudioTrackState],
         audio_rate: u32,
         audio_channels: u16,
     ) -> R<Self> {
+        let mut extra_init: Vec<(FlvExtraAudioTrack, &[u8])> =
+            Vec::with_capacity(extra_audio.len());
+        for (idx, ex) in extra_audio.iter().enumerate() {
+            let track_id = u8::try_from(idx + 1)
+                .map_err(|_| "FLV multitrack audio supports at most 255 extra audio tracks")?;
+            let (fourcc, asc) = match &ex.coder {
+                AudioCoder::Aac { asc, .. } => (*b"mp4a", asc.as_slice()),
+                _ => {
+                    return Err(format!(
+                        "FLV multitrack extra audio track {idx} requires AAC encoding"
+                    ));
+                }
+            };
+            extra_init.push((FlvExtraAudioTrack { track_id, fourcc }, asc));
+        }
 
-        let has_audio = audio_coder.is_some();
+        let has_primary_audio = audio_coder.is_some();
+        let has_audio = has_primary_audio || !extra_audio.is_empty();
         let flags: u8 = 0x01 | if has_audio { 0x04 } else { 0x00 };
         file.write_all(&[b'F', b'L', b'V', 0x01, flags, 0, 0, 0, 9])
             .map_err(|e| e.to_string())?;
@@ -11429,7 +11723,9 @@ impl FlvWriter {
         let mut meta = Vec::new();
         amf0_push_str(&mut meta, "onMetaData");
         meta.push(0x08); // ECMA Array
-        let prop_count: u32 = if has_audio { 7 } else { 4 };
+        let prop_count: u32 = 4
+            + if has_primary_audio { 3 } else { 0 }
+            + if !extra_audio.is_empty() { 1 } else { 0 };
         meta.extend_from_slice(&prop_count.to_be_bytes());
         amf0_push_key(&mut meta, "duration");
         meta.push(0x00);
@@ -11439,11 +11735,29 @@ impl FlvWriter {
         amf0_push_num_prop(&mut meta, "height", options.height as f64);
         let fps_f = f64::from(options.fps.0) / f64::from(options.fps.1.max(1));
         amf0_push_num_prop(&mut meta, "framerate", fps_f);
-        if has_audio {
+        if has_primary_audio {
             let a_id = if matches!(audio_coder, Some(AudioCoder::Pcm { .. })) { 3.0 } else { 10.0 };
             amf0_push_num_prop(&mut meta, "audiocodecid", a_id);
             amf0_push_num_prop(&mut meta, "audiosamplerate", f64::from(audio_rate));
             amf0_push_bool_prop(&mut meta, "stereo", audio_channels >= 2);
+        }
+        if !extra_audio.is_empty() {
+            // Enhanced FLV multitrack audio descriptor map keyed by string trackId.
+            amf0_push_key(&mut meta, "audioTrackIdInfoMap");
+            meta.push(0x03); // AMF0 Object
+            for (idx, ex) in extra_audio.iter().enumerate() {
+                let track_id_str = (idx + 1).to_string();
+                amf0_push_key(&mut meta, &track_id_str);
+                meta.push(0x03); // AMF0 Object
+                amf0_push_str_prop(&mut meta, "name", &ex.name);
+                let lang = std::str::from_utf8(&ex.language).unwrap_or("und");
+                amf0_push_str_prop(&mut meta, "language", lang);
+                amf0_push_num_prop(&mut meta, "samplerate", f64::from(ex.output_rate));
+                amf0_push_num_prop(&mut meta, "channels", ex.audio_channels as f64);
+                amf0_push_str_prop(&mut meta, "fourcc", "mp4a");
+                meta.extend_from_slice(&[0x00, 0x00, 0x09]);
+            }
+            meta.extend_from_slice(&[0x00, 0x00, 0x09]);
         }
         meta.extend_from_slice(&[0x00, 0x00, 0x09]);
         let duration_double_pos = 13 + 11 + duration_rel as u64;
@@ -11481,12 +11795,26 @@ impl FlvWriter {
             }
         }
 
+        // Enhanced FLV multitrack sequence headers (SoundFormat=9, Multitrack=5, OneTrack=0, SequenceStart=0).
+        let mut extra_tracks = Vec::with_capacity(extra_init.len());
+        for (track, asc) in extra_init {
+            let mut seq = Vec::with_capacity(7 + asc.len());
+            seq.push(0x95); // SoundFormat(9) | AudioPacketType::Multitrack(5)
+            seq.push(0x00); // AvMultitrackType::OneTrack(0) | AudioPacketType::SequenceStart(0)
+            seq.extend_from_slice(&track.fourcc);
+            seq.push(track.track_id);
+            seq.extend_from_slice(asc);
+            flv_write_tag(&mut file, 0x08, 0, &seq)?;
+            extra_tracks.push(track);
+        }
+
         Ok(Self {
             video_codec: options.video_codec,
             file,
             duration_double_pos,
             audio_is_aac,
             audio_channels,
+            extra_tracks,
         })
     }
 
@@ -11536,6 +11864,22 @@ impl FlvWriter {
         flv_write_tag(&mut self.file, 0x08, pts_ms, &body)
     }
 
+    fn write_extra_audio(&mut self, extra_index: usize, sample: &[u8], pts_ms: u32) -> R<()> {
+        let Some(track) = self.extra_tracks.get(extra_index) else {
+            return Err(format!("No recording track for audio input {extra_index}"));
+        };
+        if sample.is_empty() {
+            return Ok(());
+        }
+        let mut body = Vec::with_capacity(7 + sample.len());
+        body.push(0x95); // SoundFormat(9) | AudioPacketType::Multitrack(5)
+        body.push(0x01); // AvMultitrackType::OneTrack(0) | AudioPacketType::CodedFrames(1)
+        body.extend_from_slice(&track.fourcc);
+        body.push(track.track_id);
+        body.extend_from_slice(sample);
+        flv_write_tag(&mut self.file, 0x08, pts_ms, &body)
+    }
+
     fn finish(mut self, duration_sec: f64) -> R<()> {
         self.file
             .seek(SeekFrom::Start(self.duration_double_pos))
@@ -11572,6 +11916,11 @@ fn amf0_push_key(out: &mut Vec<u8>, key: &str) {
 fn amf0_push_str(out: &mut Vec<u8>, s: &str) {
     out.push(0x02);
     amf0_push_key(out, s);
+}
+
+fn amf0_push_str_prop(out: &mut Vec<u8>, key: &str, v: &str) {
+    amf0_push_key(out, key);
+    amf0_push_str(out, v);
 }
 
 fn amf0_push_num_prop(out: &mut Vec<u8>, key: &str, v: f64) {
@@ -12212,6 +12561,460 @@ mod tests {
             assert!(partial.tracks[0].samples >= 6, "killed {container:?} must retain flushed video frames");
             assert!(partial.tracks.get(1).is_some_and(|t| t.samples > 0), "killed {container:?} must retain flushed audio samples");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_speech_boost_recording_carries_the_derived_track_beside_the_original() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("disc-speech-boost-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let audio = test_tone_f32(1600, 2);
+        let record = |path: &std::path::Path, settings: crate::speech_boost::SpeechBoostSettings| {
+            let mut opts = ContainerEncodeOptions::basic_default(
+                RecordingContainer::Matroska,
+                64,
+                48,
+                (30, 1),
+                800,
+                Some((48_000, 2)),
+            );
+            opts.speech_boost = Some(settings);
+            let mut sink = ContainerMediaSink::create(path, opts).unwrap();
+            for frame in 0..12 {
+                sink.push_bgra(&test_frame_bgra(64, 48, frame)).unwrap();
+                sink.push_audio(&audio).unwrap();
+            }
+            sink.finish().unwrap();
+            std::fs::read(path).unwrap()
+        };
+
+        let boosted = record(
+            &dir.join("boosted.mka"),
+            crate::speech_boost::SpeechBoostSettings {
+                name: "Speech Boost".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(&boosted[0..4], &[0x1A, 0x45, 0xDF, 0xA3]);
+        assert!(
+            boosted.windows(12).any(|w| w == b"Speech Boost"),
+            "the derived track is not in the recording"
+        );
+        assert!(boosted.len() > 4096, "the recording holds no signal");
+
+        let plain = record(
+            &dir.join("plain.mka"),
+            crate::speech_boost::SpeechBoostSettings {
+                enabled: false,
+                ..Default::default()
+            },
+        );
+        assert!(
+            !plain.windows(12).any(|w| w == b"Speech Boost"),
+            "a disabled derivation still wrote its track"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn flv_speech_boost_recording_preserves_multitrack_boosted_audio_and_decodes_cleanly() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("disc-flv-speech-boost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rate = 48_000u32;
+        let frames_per_video = 1600usize; // 30 fps at 48 kHz
+        let total_video_frames = 60usize; // 2.0 seconds: first 1.0s background, second 1.0s speech + background
+        let total_audio_frames = frames_per_video * total_video_frames;
+        let split_frame = total_audio_frames / 2;
+
+        let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut pcm_stereo = Vec::with_capacity(total_audio_frames * 2);
+        for i in 0..total_audio_frames {
+            let t = i as f64 / f64::from(rate);
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let noise = (((seed >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0) * 0.03;
+            let bg = (0.18 * (2.0 * std::f64::consts::PI * 95.0 * t).sin()
+                + 0.14 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()
+                + 0.10 * (2.0 * std::f64::consts::PI * 6_500.0 * t).sin())
+                * 0.35
+                + noise;
+            let speech = if i >= split_frame {
+                let env = (2.0 * std::f64::consts::PI * 4.0 * t).sin().max(0.0).powf(1.5);
+                let formants = 0.45 * (2.0 * std::f64::consts::PI * 800.0 * t).sin()
+                    + 0.35 * (2.0 * std::f64::consts::PI * 1_600.0 * t).sin()
+                    + 0.20 * (2.0 * std::f64::consts::PI * 2_500.0 * t).sin();
+                formants * env * 0.35
+            } else {
+                0.0
+            };
+            let s = (bg + speech) as f32;
+            pcm_stereo.push(s);
+            pcm_stereo.push(s * 0.95);
+        }
+
+        // 1. FLV recording with enabled speech boost must preserve both the
+        //    primary track and the Enhanced FLV multitrack boosted track.
+        let boosted_path = dir.join("boosted.flv");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Flv,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate, 2)),
+        );
+        opts.speech_boost = Some(crate::speech_boost::SpeechBoostSettings::default());
+        let mut sink = ContainerMediaSink::create(&boosted_path, opts).unwrap();
+        assert_eq!(
+            sink.extra_audio_tracks_carried(),
+            1,
+            "FLV recording must carry the enabled speech boost track"
+        );
+        for f in 0..total_video_frames {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            let start = f * frames_per_video * 2;
+            let end = start + frames_per_video * 2;
+            sink.push_audio(&pcm_stereo[start..end]).unwrap();
+        }
+        sink.finish().unwrap();
+
+        let bytes = std::fs::read(&boosted_path).unwrap();
+        assert_eq!(&bytes[0..4], b"FLV\x01");
+        assert!(
+            bytes.windows(12).any(|w| w == b"Speech Boost"),
+            "FLV metadata must carry the speech boost track name"
+        );
+        let audit = crate::output_audit::audit_file(&boosted_path).unwrap();
+        assert!(audit.clean, "multitrack FLV must audit clean: {:?}", audit.findings);
+
+        // Parse FLV tags directly and decode both Track 0 (legacy AAC) and
+        // Track 1 (Enhanced FLV multitrack AAC) through our owned AAC decoder.
+        let data_offset = u32::from_be_bytes([bytes[5], bytes[6], bytes[7], bytes[8]]) as usize;
+        let mut pos = data_offset + 4;
+        let mut primary_dec: Option<(disc_library::media_pipeline::aac_lc::AacLcStreamDecoder, usize)> = None;
+        let mut boost_dec: Option<(disc_library::media_pipeline::aac_lc::AacLcStreamDecoder, usize)> = None;
+        let mut primary_decoded: Vec<f32> = Vec::new();
+        let mut boost_decoded: Vec<f32> = Vec::new();
+        let mut scratch: Vec<f32> = Vec::new();
+        let mut boost_seq_tags = 0usize;
+        let mut boost_coded_tags = 0usize;
+
+        while pos + 11 <= bytes.len() {
+            let tag_type = bytes[pos];
+            let data_size = ((bytes[pos + 1] as usize) << 16)
+                | ((bytes[pos + 2] as usize) << 8)
+                | (bytes[pos + 3] as usize);
+            let payload = &bytes[pos + 11..pos + 11 + data_size];
+            if tag_type == 0x08 && !payload.is_empty() {
+                let sf = payload[0] >> 4;
+                if sf == 10 && payload.len() >= 2 {
+                    match payload[1] {
+                        0 => {
+                            let (sr, ch) =
+                                disc_library::media_pipeline::aac_lc::validate_aac_lc_config(
+                                    &payload[2..],
+                                )
+                                .unwrap();
+                            primary_dec = Some((
+                                disc_library::media_pipeline::aac_lc::AacLcStreamDecoder::new(
+                                    usize::from(ch),
+                                    sr,
+                                )
+                                .unwrap(),
+                                usize::from(ch),
+                            ));
+                        }
+                        1 => {
+                            let (dec, _) = primary_dec.as_mut().unwrap();
+                            scratch.clear();
+                            dec.decode_frame(&payload[2..], &mut scratch).unwrap();
+                            primary_decoded.extend_from_slice(&scratch);
+                        }
+                        _ => panic!("unexpected legacy AAC packet type"),
+                    }
+                } else if sf == 9 {
+                    assert_eq!(payload[0] & 0x0F, 5, "expected Multitrack audio tag");
+                    assert!(payload.len() >= 7);
+                    assert_eq!(payload[1] >> 4, 0, "expected OneTrack multitrack");
+                    assert_eq!(&payload[2..6], b"mp4a", "expected mp4a fourcc");
+                    assert_eq!(payload[6], 1, "expected track_id 1 for speech boost");
+                    match payload[1] & 0x0F {
+                        0 => {
+                            boost_seq_tags += 1;
+                            let (sr, ch) =
+                                disc_library::media_pipeline::aac_lc::validate_aac_lc_config(
+                                    &payload[7..],
+                                )
+                                .unwrap();
+                            boost_dec = Some((
+                                disc_library::media_pipeline::aac_lc::AacLcStreamDecoder::new(
+                                    usize::from(ch),
+                                    sr,
+                                )
+                                .unwrap(),
+                                usize::from(ch),
+                            ));
+                        }
+                        1 => {
+                            boost_coded_tags += 1;
+                            let (dec, _) = boost_dec.as_mut().unwrap();
+                            scratch.clear();
+                            dec.decode_frame(&payload[7..], &mut scratch).unwrap();
+                            boost_decoded.extend_from_slice(&scratch);
+                        }
+                        other => panic!("unexpected Enhanced FLV audio packet type {other}"),
+                    }
+                }
+            }
+            pos += 11 + data_size + 4;
+        }
+
+        assert_eq!(boost_seq_tags, 1, "expected one Enhanced FLV multitrack sequence header");
+        assert!(boost_coded_tags > 10, "expected decoded Enhanced FLV multitrack AAC frames");
+        assert!(primary_decoded.len() > rate as usize * 2);
+        assert!(boost_decoded.len() > rate as usize * 2);
+
+        let rms = |slice: &[f32]| -> f64 {
+            (slice.iter().map(|&s| f64::from(s) * f64::from(s)).sum::<f64>()
+                / slice.len().max(1) as f64)
+                .sqrt()
+        };
+        let bg_start = (rate as usize / 4) * 2;
+        let bg_end = (split_frame - rate as usize / 8) * 2;
+        let sp_start = (split_frame + rate as usize / 4) * 2;
+        let sp_end = primary_decoded.len().min(boost_decoded.len()) - (rate as usize / 8) * 2;
+        let sbr_primary = 20.0
+            * (rms(&primary_decoded[sp_start..sp_end])
+                / rms(&primary_decoded[bg_start..bg_end]).max(f64::EPSILON))
+                .log10();
+        let sbr_boosted = 20.0
+            * (rms(&boost_decoded[sp_start..sp_end])
+                / rms(&boost_decoded[bg_start..bg_end]).max(f64::EPSILON))
+                .log10();
+        assert!(
+            sbr_boosted > sbr_primary + 2.0,
+            "FLV speech boost track must improve speech-to-background ratio: primary={sbr_primary:.2} dB boosted={sbr_boosted:.2} dB"
+        );
+
+        // 2. FLV with speech boost disabled must not emit multitrack tags.
+        let plain_path = dir.join("plain.flv");
+        let mut plain_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Flv,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate, 2)),
+        );
+        plain_opts.speech_boost = Some(crate::speech_boost::SpeechBoostSettings {
+            enabled: false,
+            ..Default::default()
+        });
+        let mut plain_sink = ContainerMediaSink::create(&plain_path, plain_opts).unwrap();
+        assert_eq!(plain_sink.extra_audio_tracks_carried(), 0);
+        for f in 0..8 {
+            plain_sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            plain_sink.push_audio(&pcm_stereo[..frames_per_video * 2]).unwrap();
+        }
+        plain_sink.finish().unwrap();
+        let plain_bytes = std::fs::read(&plain_path).unwrap();
+        assert!(!plain_bytes.windows(12).any(|w| w == b"Speech Boost"));
+
+        // 3. FLV with primary PCM + enabled speech boost must preserve both tracks cleanly.
+        let pcm_flv_path = dir.join("pcm_boosted.flv");
+        let mut pcm_opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Flv,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate, 2)),
+        );
+        pcm_opts.audio_codec = RecordingAudioCodec::Pcm;
+        pcm_opts.speech_boost = Some(crate::speech_boost::SpeechBoostSettings::default());
+        let mut pcm_sink = ContainerMediaSink::create(&pcm_flv_path, pcm_opts).unwrap();
+        assert_eq!(pcm_sink.extra_audio_tracks_carried(), 1);
+        for f in 0..8 {
+            pcm_sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            pcm_sink.push_audio(&pcm_stereo[..frames_per_video * 2]).unwrap();
+        }
+        pcm_sink.finish().unwrap();
+        let pcm_audit = crate::output_audit::audit_file(&pcm_flv_path).unwrap();
+        assert!(pcm_audit.clean, "PCM+multitrack FLV must audit clean: {:?}", pcm_audit.findings);
+
+        // 4. Exceeding FLV's 255 extra-track ID limit must fail explicitly during setup.
+        let too_many_path = dir.join("too_many_tracks.flv");
+        let mut too_many = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Flv,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((rate, 2)),
+        );
+        for i in 0..255 {
+            too_many.extra_audio_tracks.push(ExtraAudioTrackConfig {
+                name: format!("Extra {i}"),
+                language: *b"eng",
+                sample_rate: rate,
+                channels: 2,
+                source: AudioTrackSource::Derived,
+            });
+        }
+        too_many.speech_boost = Some(crate::speech_boost::SpeechBoostSettings::default());
+        let setup_err = match ContainerMediaSink::create(&too_many_path, too_many) {
+            Ok(_) => panic!("FLV setup with 256 extra tracks must fail explicitly"),
+            Err(err) => err,
+        };
+        assert!(setup_err.contains("255"), "unexpected setup error: {setup_err}");
+        assert!(!too_many_path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn writing_to_missing_extra_audio_track_returns_error_never_noop() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("disc-missing-extra-track-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let samples = test_tone_f32(512, 2);
+        let pcm_bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|&s| ((s * 32767.0) as i16).to_le_bytes())
+            .collect();
+
+        for container in [RecordingContainer::Flv, RecordingContainer::Matroska] {
+            let path = dir.join(format!("missing_{}.{}", container.key(), container.extension()));
+            let opts = ContainerEncodeOptions::basic_default(
+                container,
+                64,
+                48,
+                (30, 1),
+                800,
+                Some((48_000, 2)),
+            );
+            let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+            assert_eq!(sink.extra_audio_tracks_carried(), 0);
+            assert!(
+                sink.push_extra_audio(0, &samples).is_err(),
+                "{container:?}: push_extra_audio on missing track must error"
+            );
+            assert!(
+                sink.push_extra_audio_exact(0, &samples).is_err(),
+                "{container:?}: push_extra_audio_exact on missing track must error"
+            );
+            assert!(
+                sink.push_extra_audio_i16_le(0, &pcm_bytes).is_err(),
+                "{container:?}: push_extra_audio_i16_le on missing track must error"
+            );
+            assert!(
+                sink.push_extra_audio_i16_le_with_pts(0, &pcm_bytes, 33_333).is_err(),
+                "{container:?}: push_extra_audio_i16_le_with_pts on missing track must error"
+            );
+            assert!(
+                sink.push_extra_audio_silence(0, 128).is_err(),
+                "{container:?}: push_extra_audio_silence on missing track must error"
+            );
+            assert!(
+                sink.pad_extra_audio_to_primary(0).is_err(),
+                "{container:?}: pad_extra_audio_to_primary on missing track must error"
+            );
+
+            // Scoped failure isolation: primary recording still finishes cleanly.
+            sink.push_bgra(&test_frame_bgra(64, 48, 0)).unwrap();
+            sink.push_audio(&samples).unwrap();
+            sink.finish().unwrap();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_recording_rejects_invalid_and_nyquist_speech_boost_settings_like_offline_export() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("bloat/tmp")
+            .join(format!("disc-speech-boost-rec-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Default 8 kHz band_high_hz equals the Nyquist limit of 16 kHz audio.
+        let default_settings = crate::speech_boost::SpeechBoostSettings::default();
+        let expected_err = crate::speech_boost::validate(&default_settings, 16_000).unwrap_err();
+        let bad_path = dir.join("nyquist-refused.mka");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((16_000, 2)),
+        );
+        opts.speech_boost = Some(default_settings.clone());
+        let err = match ContainerMediaSink::create(&bad_path, opts) {
+            Ok(_) => panic!("16 kHz recording must refuse 8 kHz band_high_hz at Nyquist"),
+            Err(err) => err,
+        };
+        assert_eq!(
+            err, expected_err,
+            "live recording and offline export must report the same Nyquist error"
+        );
+        assert!(
+            !bad_path.exists(),
+            "refused recording must not leave an output file behind"
+        );
+
+        // 2. apply_registry must also reject Nyquist-violating and structurally
+        // invalid settings instead of silently dropping them.
+        let mut reg = disc_library::settings_registry::SettingsRegistry::new();
+        let mut opts_16k = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((16_000, 2)),
+        );
+        let reg_err = opts_16k
+            .apply_registry(&reg)
+            .expect_err("apply_registry at 16 kHz must refuse default 8 kHz band_high_hz");
+        assert!(reg_err.contains("Nyquist"), "{reg_err}");
+
+        reg.set_user(
+            "speech_boost.band_low_hz",
+            disc_library::settings_registry::SettingValue::Float(500.0),
+        )
+        .unwrap();
+        reg.set_user(
+            "speech_boost.band_high_hz",
+            disc_library::settings_registry::SettingValue::Float(200.0),
+        )
+        .unwrap();
+        let mut opts_48k = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Matroska,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        let struct_err = opts_48k
+            .apply_registry(&reg)
+            .expect_err("apply_registry must refuse inverted band_low_hz/band_high_hz");
+        assert!(struct_err.contains("band_high_hz"), "{struct_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15357,6 +16160,66 @@ mod tests {
         let hw_tracks = disc_library::media_pipeline::mp4::read_tracks(&hw_path).unwrap();
         assert!(hw_tracks.iter().any(|t| t.is_video() && t.sizes.len() == 12));
         assert!(hw_tracks.iter().any(|t| t.is_audio() && !t.sizes.is_empty()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_extra_audio_count_excludes_derived_speech_boost_and_rejects_direct_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "disc-external-extra-count-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("derived_guard.mp4");
+        let mut opts = ContainerEncodeOptions::basic_default(
+            RecordingContainer::Mp4,
+            64,
+            48,
+            (30, 1),
+            800,
+            Some((48_000, 2)),
+        );
+        opts.extra_audio_tracks.push(ExtraAudioTrackConfig {
+            name: "Mic".into(),
+            language: *b"eng",
+            sample_rate: 48_000,
+            channels: 2,
+            source: AudioTrackSource::Microphone,
+        });
+        opts.speech_boost = Some(crate::speech_boost::SpeechBoostSettings::default());
+        let mut sink = ContainerMediaSink::create(&path, opts).unwrap();
+        assert_eq!(sink.extra_audio_tracks_carried(), 2);
+        assert_eq!(sink.external_extra_audio_tracks_carried(), 1);
+
+        let samples = test_tone_f32(1600, 2);
+        let pcm_bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|&s| ((s * 32767.0) as i16).to_le_bytes())
+            .collect();
+        // External writes to the derived speech-boost slot (index 1) must be rejected.
+        assert!(sink.push_extra_audio(1, &samples).is_err());
+        assert!(sink.push_extra_audio_exact(1, &samples).is_err());
+        assert!(sink.push_extra_audio_i16_le(1, &pcm_bytes).is_err());
+        assert!(sink.push_extra_audio_silence(1, 64).is_err());
+        assert!(sink.pad_extra_audio_to_primary(1).is_err());
+
+        // Ordinary primary + caller extra track writes still finish cleanly with all 3 audio tracks.
+        for f in 0..6 {
+            sink.push_bgra(&test_frame_bgra(64, 48, f)).unwrap();
+            sink.push_audio(&samples).unwrap();
+            sink.push_extra_audio(0, &samples).unwrap();
+        }
+        sink.finish().unwrap();
+        let tracks = disc_library::media_pipeline::mp4::read_tracks(&path).unwrap();
+        let audio_names: Vec<&str> = tracks
+            .iter()
+            .filter(|t| t.is_audio())
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(audio_names, vec!["Sound", "Mic", "Speech Boost"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

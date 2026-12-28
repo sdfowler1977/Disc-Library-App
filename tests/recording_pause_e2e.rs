@@ -31,6 +31,18 @@ pub mod overrides;
 #[path = "../src/hw_encoder_tuning.rs"]
 pub mod hw_encoder_tuning;
 
+/// The recording sink derives an extra speech-boost track from the primary
+/// audio, and the derivation is written against the crate's own result alias.
+pub mod disc {
+    pub type R<T> = Result<T, String>;
+}
+#[allow(dead_code)]
+#[path = "../src/audio_mastering.rs"]
+pub mod audio_mastering;
+#[allow(dead_code)]
+#[path = "../src/speech_boost.rs"]
+pub mod speech_boost;
+
 pub mod media_pipeline {
     #[path = "../../src/media_pipeline/aac.rs"]
     pub mod aac;
